@@ -336,7 +336,9 @@ impl UsageHistory {
             _ => return Err("not a crabby-tm-history v1 file".into()),
         }
         let mut h = UsageHistory::default();
-        for line in lines {
+        // Bounded work even for a cap-sized hostile file:
+        // real history is <=512 apps + <=3600 points + meta.
+        for line in lines.take(8_192) {
             let f: Vec<&str> = line.split('\t').collect();
             match f.first().copied() {
                 Some("meta") if f.len() == 5 => {
@@ -373,11 +375,20 @@ impl UsageHistory {
                     if h.points.len() >= MAX_HISTORY_POINTS {
                         h.points.pop_front();
                     }
+                    // Non-finite/hostile magnitudes clamp to a
+                    // sane range instead of poisoning graphs.
+                    let finite = |v: f32, hi: f32| {
+                        if v.is_finite() {
+                            v.clamp(0.0, hi)
+                        } else {
+                            0.0
+                        }
+                    };
                     h.points.push_back(SystemPoint {
                         at_unix: f[1].parse().unwrap_or(0),
-                        cpu_pct: f[2].parse().unwrap_or(0.0),
-                        mem_pct: f[3].parse().unwrap_or(0.0),
-                        load1: f[4].parse().unwrap_or(0.0),
+                        cpu_pct: finite(f[2].parse().unwrap_or(0.0), 100_000.0),
+                        mem_pct: finite(f[3].parse().unwrap_or(0.0), 100.0),
+                        load1: finite(f[4].parse().unwrap_or(0.0), 100_000.0),
                         processes: f[5].parse().unwrap_or(0),
                     });
                 }
@@ -421,27 +432,24 @@ pub fn history_path_from_env(get: impl Fn(&str) -> Option<String>) -> Option<std
 /// non-UTF-8, non-regular or foreign-header files are errors:
 /// the caller must not overwrite them with fresh history.
 pub fn load_history(path: &std::path::Path) -> Result<UsageHistory, String> {
-    use std::io::Read;
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UsageHistory::default()),
-        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    // Race-safe bounded read (bounded::read_capped): a FIFO
+    // or device swapped in at the history path cannot block
+    // the load, and the fstat on the opened handle — not a
+    // path check — decides regular-file/size.
+    let bytes = match crate::bounded::read_capped(path, MAX_HISTORY_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            // Missing file = empty (first run); anything else
+            // is refused so save_history never overwrites it.
+            if !path.symlink_metadata().is_ok() {
+                return Ok(UsageHistory::default());
+            }
+            return Err(format!(
+                "not using {}: {e}; move it aside to record new history",
+                path.display()
+            ));
+        }
     };
-    if !meta.is_file() || meta.len() > MAX_HISTORY_BYTES {
-        return Err(format!(
-            "not using {}: oversized or not a regular file; move it aside to record new history",
-            path.display()
-        ));
-    }
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_HISTORY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_HISTORY_BYTES {
-        return Err(format!("not using {}: oversized", path.display()));
-    }
     let text =
         String::from_utf8(bytes).map_err(|_| format!("not using {}: not UTF-8", path.display()))?;
     UsageHistory::parse(&text).map_err(|e| format!("not using {}: {e}", path.display()))
@@ -646,6 +654,24 @@ mod tests {
         std::fs::write(&path, "foreign").unwrap();
         assert!(save_history(&path, &UsageHistory::default()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "foreign");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn leap4_load_history_refuses_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("crabby-tm-hist-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("task-history.conf");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        // Would hang on a blocking open; must refuse, and the
+        // save path must refuse to overwrite it too.
+        assert!(load_history(&fifo).is_err());
+        assert!(save_history(&fifo, &UsageHistory::default()).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -77,6 +77,15 @@ use crate::{
 
 /// Cap on process rows returned by one read.
 pub const MAX_RESULTS: usize = 200;
+/// Audit ring capacity: oldest entries drop (counted in
+/// [`AgentApi::audit_dropped`]) so a hostile or looping
+/// caller cannot grow the facade without bound.
+pub const MAX_AUDIT_ENTRIES: usize = 512;
+/// Longest agent-supplied string honoured (query,
+/// expected_name). Process names are capped far below this
+/// at ingestion; anything longer is refused/truncated
+/// before it reaches comparisons or the audit.
+pub const MAX_AGENT_INPUT_CHARS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -170,6 +179,10 @@ pub struct ProcessSummary {
     pub io_read_bytes: Option<u64>,
     pub io_write_bytes: Option<u64>,
     pub fd_count: Option<u32>,
+    /// Process start ticks (identity with pid; 0 = unknown
+    /// on Windows/macOS). Lets a host confirm it is acting
+    /// on the same instance it listed.
+    pub start_ticks: u64,
     pub cmdline: String,
 }
 
@@ -295,6 +308,7 @@ pub struct AgentApi {
     /// persisted file on a live facade.
     history: Option<UsageHistory>,
     audit: Vec<AuditEntry>,
+    audit_dropped: u64,
 }
 
 impl AgentApi {
@@ -324,6 +338,7 @@ impl AgentApi {
             resources: None,
             history: None,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
@@ -397,13 +412,26 @@ impl AgentApi {
         &self.audit
     }
 
+    /// Entries dropped from the audit ring at capacity.
+    /// Non-zero means the visible audit is a recent window,
+    /// not the whole history — hosts that need completeness
+    /// must drain it.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped
+    }
+
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
-            detail,
+            // Detail can embed caller/process strings; bound it.
+            detail: crate::bounded::truncate_chars(&detail, 512),
             ok,
-            undo_note: undo.to_string(),
+            undo_note: crate::bounded::truncate_chars(undo, 256),
         });
     }
 
@@ -563,7 +591,10 @@ impl AgentApi {
                 total_samples: h.total_samples,
                 gap_count: h.gap_count,
                 total_cpu_secs: h.total_cpu_secs(),
-                apps: h.top(query.unwrap_or(""), limit.clamp(1, MAX_RESULTS)),
+                apps: h.top(
+                    &crate::bounded::truncate_chars(query.unwrap_or(""), MAX_AGENT_INPUT_CHARS),
+                    limit.clamp(1, MAX_RESULTS),
+                ),
                 points: Vec::new(),
             }),
             Err(e) => Ok(HistorySummary {
@@ -618,8 +649,8 @@ impl AgentApi {
         ProcessSummary {
             pid: p.pid,
             ppid: p.ppid,
-            name: p.name.clone(),
-            user: p.user.clone(),
+            name: crate::bounded::truncate_chars(&p.name, crate::bounded::MAX_NAME_CHARS),
+            user: crate::bounded::truncate_chars(&p.user, crate::bounded::MAX_USER_CHARS),
             state: p.state,
             state_label: p.state_label(),
             cpu_pct: row.cpu_pct,
@@ -629,8 +660,14 @@ impl AgentApi {
             io_read_bytes: p.io_read_bytes,
             io_write_bytes: p.io_write_bytes,
             fd_count: p.fd_count,
+            start_ticks: p.start_ticks,
             cmdline: if self.permissions.can_read_cmdline {
-                p.cmdline.clone()
+                // Redacted/truncated at the boundary too, so an
+                // injected snapshot cannot bypass ingestion.
+                crate::bounded::truncate_chars(
+                    &crate::bounded::redact_cmdline(&p.cmdline),
+                    crate::bounded::MAX_CMDLINE_CHARS,
+                )
             } else {
                 String::new()
             },
@@ -662,11 +699,24 @@ impl AgentApi {
         }
         let mut rows = self.rows.clone();
         sort_rows(&mut rows, sort, descending);
-        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        let query_owned =
+            query.map(|q| crate::bounded::truncate_chars(q.trim(), MAX_AGENT_INPUT_CHARS));
+        let query = query_owned.as_deref().filter(|q| !q.is_empty());
         let filtered: Vec<ProcRow> = match query {
             None => rows,
             Some(q) if self.permissions.can_read_cmdline => {
-                let hits: Vec<ProcRow> = filter_rows(&rows, q).into_iter().cloned().collect();
+                // Search matches the redacted form only: the
+                // grant must not become an oracle for credential
+                // values embedded in argv.
+                let redacted: Vec<ProcRow> = rows
+                    .iter()
+                    .map(|r| {
+                        let mut r = r.clone();
+                        r.proc.cmdline = crate::bounded::redact_cmdline(&r.proc.cmdline);
+                        r
+                    })
+                    .collect();
+                let hits: Vec<ProcRow> = filter_rows(&redacted, q).into_iter().cloned().collect();
                 self.log(
                     now,
                     "list_processes",
@@ -754,11 +804,14 @@ impl AgentApi {
             .iter()
             .take(MAX_RESULTS)
             .map(|e| StartupSummary {
-                id: e.id.clone(),
-                name: e.name.clone(),
-                comment: e.comment.clone(),
+                id: crate::bounded::truncate_chars(&e.id, crate::bounded::MAX_NAME_CHARS),
+                name: crate::bounded::truncate_chars(&e.name, crate::bounded::MAX_NAME_CHARS),
+                comment: crate::bounded::truncate_chars(&e.comment, crate::bounded::MAX_NAME_CHARS),
                 exec: if self.permissions.can_read_cmdline {
-                    e.exec.clone()
+                    crate::bounded::truncate_chars(
+                        &crate::bounded::redact_cmdline(&e.exec),
+                        crate::bounded::MAX_CMDLINE_CHARS,
+                    )
                 } else {
                     String::new()
                 },
@@ -800,7 +853,10 @@ impl AgentApi {
                     true,
                     "read-only",
                 );
-                Ok(cmdline)
+                Ok(crate::bounded::truncate_chars(
+                    &crate::bounded::redact_cmdline(&cmdline),
+                    crate::bounded::MAX_CMDLINE_CHARS,
+                ))
             }
             None => {
                 self.log(
@@ -1145,7 +1201,7 @@ impl AgentApi {
             );
             return Err("confirmation required for this action".into());
         }
-        self.guard_target(action, pid, expected_name, now)?;
+        let _identity = self.guard_target(action, pid, expected_name, now)?;
         match (self.killer)(pid, signal) {
             Ok(msg) => {
                 self.log(
@@ -1191,7 +1247,17 @@ impl AgentApi {
         pid: u32,
         expected_name: &str,
         now: i64,
-    ) -> Result<(), String> {
+    ) -> Result<crate::ProcessIdentity, String> {
+        if expected_name.chars().count() > MAX_AGENT_INPUT_CHARS {
+            self.log(
+                now,
+                action,
+                format!("refused {action} of pid {pid}: expected_name over input cap"),
+                false,
+                "no state changed",
+            );
+            return Err("expected_name is over the input cap".into());
+        }
         if self.resample_before_kill {
             self.snapshot = sample_system();
             self.rows = self.tracker.update(&self.snapshot, 1.0);
@@ -1237,7 +1303,20 @@ impl AgentApi {
                 format!("refusing to act on pid {pid} (ancestor of Crabby Task Manager)"),
             ));
         }
-        Ok(())
+        let identity = crate::ProcessIdentity::of(&row.proc);
+        if self.resample_before_kill {
+            // Last-moment live re-check (pid+name+start): a
+            // pid reused since the re-sample is refused here,
+            // audited, and never reaches the backend.
+            if let Err(e) = crate::verify_process_identity(&identity) {
+                return Err(refuse(
+                    self,
+                    format!("refused {action} of pid {pid}: identity changed"),
+                    e,
+                ));
+            }
+        }
+        Ok(identity)
     }
 
     /// Permission + confirmation gate shared by the priority
@@ -1300,7 +1379,7 @@ impl AgentApi {
             );
             return Err(format!("nice value {nice} out of range -20..=19"));
         }
-        self.guard_target("set_priority", pid, expected_name, now)?;
+        let _identity = self.guard_target("set_priority", pid, expected_name, now)?;
         match (self.renicer)(pid, nice) {
             Ok((previous_nice, message)) => {
                 let undo_note = match previous_nice {
@@ -1359,7 +1438,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<PriorityStep, String> {
         self.priority_gate("step_priority", pid, confirmed, now)?;
-        self.guard_target("step_priority", pid, expected_name, now)?;
+        let _identity = self.guard_target("step_priority", pid, expected_name, now)?;
         let direction = if raise { "raise" } else { "lower" };
         match (self.stepper)(pid, raise) {
             Ok((previous_nice, new_nice, message)) => {
@@ -1434,6 +1513,7 @@ mod tests {
             vsize_kb: 4096,
             swap_kb: 0,
             threads: 2,
+            start_ticks: pid as u64 * 1000,
             io_read_bytes: Some(4096),
             io_write_bytes: Some(8192),
             fd_count: Some(12),
@@ -1507,9 +1587,16 @@ mod tests {
         let mut api = AgentApi::new(snapshot(), perms);
         let now = 1_700_000_100;
         let cmdline = api.read_cmdline(4242, now).unwrap();
-        assert!(cmdline.contains("secret-token-xyz"));
+        // Leap-4: even with the grant, credential-shaped
+        // values are redacted and search cannot probe them.
+        assert!(cmdline.contains("--token •••"), "{cmdline}");
+        assert!(!cmdline.contains("secret-token-xyz"));
         let hits = api
             .list_processes(Some("secret-token-xyz"), SortKey::Pid, false, 10, now)
+            .unwrap();
+        assert_eq!(hits.len(), 0, "search must not oracle credential values");
+        let hits = api
+            .list_processes(Some("crabbyfiles"), SortKey::Pid, false, 10, now)
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert!(api.audit().iter().all(|e| e.ok));
@@ -1981,6 +2068,10 @@ mod tests {
         let mut api = AgentApi::new(snapshot(), perms).with_startup_scan(scan);
         let listed = api.list_startup_apps(now).unwrap();
         assert!(listed[0].exec.contains("sync-thing"));
+        assert!(
+            !listed[0].exec.contains("secret-token-xyz"),
+            "Exec redacted"
+        );
         assert_eq!(api.audit().len(), 1);
         assert!(!api.audit()[0].detail.contains("secret-token-xyz"));
         // Unsupported platform: one explaining row, not a fake empty list.
@@ -2074,5 +2165,28 @@ mod tests {
             let info = api.actions().into_iter().find(|a| a.name == verb).unwrap();
             assert!(info.allowed && !info.requires_confirmation, "{verb}");
         }
+    }
+    #[test]
+    fn leap4_audit_ring_and_input_caps() {
+        let mut api = AgentApi::new(snapshot(), AgentPermissions::default());
+        // Oversized expected_name refused before comparison,
+        // audited, backend never reached.
+        let huge = "x".repeat(MAX_AGENT_INPUT_CHARS + 1);
+        let perms = AgentPermissions {
+            can_kill: true,
+            ..Default::default()
+        };
+        let mut killer_api = AgentApi::new(snapshot(), perms)
+            .with_killer(Box::new(|_, _| panic!("backend must not be reached")));
+        assert!(killer_api
+            .kill_process(4242, &huge, KillSignal::Term, true, 1)
+            .is_err());
+        // Audit ring: bounded, drops counted, details bounded.
+        for i in 0..(MAX_AUDIT_ENTRIES + 50) {
+            let _ = api.kill_by_name(&"y".repeat(5_000), i as i64);
+        }
+        assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
+        assert_eq!(api.audit_dropped(), 50);
+        assert!(api.audit().iter().all(|e| e.detail.chars().count() <= 513));
     }
 }

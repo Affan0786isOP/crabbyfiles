@@ -27,6 +27,7 @@
 //! Windows via the platform layer (`platform::process_control`).
 
 pub mod agent;
+pub mod bounded;
 pub mod history;
 pub mod insights;
 pub mod resource;
@@ -74,6 +75,13 @@ pub use insights::{
     ancestor_chain, evaluate_health, export_findings_csv, rollup_by_name, rollup_by_user,
     state_counts, subtree_summary, AlertThresholds, Finding, HealthReport, Rollup, Severity,
     StateCounts, SubtreeSummary, MAX_FINDINGS_PER_KIND,
+};
+
+pub use bounded::{
+    read_capped, read_capped_text, redact_cmdline, truncate_chars, MAX_ARGS, MAX_ARG_CHARS,
+    MAX_CMDLINE_BYTES, MAX_CMDLINE_CHARS, MAX_FD_COUNT, MAX_NAME_CHARS, MAX_PASSWD_BYTES,
+    MAX_PROCESSES, MAX_PROC_DIR_ITEMS, MAX_PROC_ENTRY_BYTES, MAX_PROC_SYSTEM_BYTES, MAX_SCAN_BYTES,
+    MAX_USER_CHARS,
 };
 
 pub use agent::{
@@ -179,6 +187,15 @@ pub struct ProcInfo {
     pub vsize_kb: u64,
     pub swap_kb: u64,
     pub threads: u32,
+    /// Process start time in clock ticks since boot
+    /// (`/proc/<pid>/stat` field 22 on Linux). Together with
+    /// the pid this identifies one process *instance*: a
+    /// reused pid has a different start time, so identity
+    /// checks before signalling compare both. `0` = unknown
+    /// (Windows/macOS samplers do not report it here), in
+    /// which case only the name check applies — an honest
+    /// limit, documented in the README.
+    pub start_ticks: u64,
     /// Storage bytes actually read/written (`read_bytes` /
     /// `write_bytes` in `/proc/<pid>/io`). `None` when the file is
     /// unreadable (other users' processes without ptrace access) —
@@ -231,23 +248,27 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
         return None;
     }
     let pid: u32 = stat[..open].trim().parse().ok()?;
-    let name = stat[open + 1..close].to_string();
-    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // comm is kernel-capped at 15 chars on Linux, but the
+    // parser must not trust that: a hostile/fake stat line
+    // cannot mint an unbounded process name.
+    let name = bounded::truncate_chars(&stat[open + 1..close], bounded::MAX_NAME_CHARS);
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().take(64).collect();
     let get = |field: usize| rest.get(field - 3).copied();
     let num = |field: usize| get(field).and_then(|v| v.parse::<u64>().ok());
     Some(ProcInfo {
         pid,
-        ppid: num(4)? as u32,
+        ppid: u32::try_from(num(4)?).ok()?,
+        start_ticks: num(22).unwrap_or(0),
         name,
         cmdline: String::new(),
         user: String::new(),
         uid: 0,
         state: get(3)?.chars().next()?,
-        ticks: num(14)? + num(15)?,
+        ticks: num(14)?.saturating_add(num(15)?),
         rss_kb: 0,
         vsize_kb: num(23).unwrap_or(0) / 1024,
         swap_kb: 0,
-        threads: num(20).unwrap_or(1) as u32,
+        threads: u32::try_from(num(20).unwrap_or(1)).unwrap_or(u32::MAX),
         io_read_bytes: None,
         io_write_bytes: None,
         fd_count: None,
@@ -257,7 +278,7 @@ pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
 
 /// Fold `/proc/<pid>/status` fields (VmRSS, VmSwap, Uid, Threads) in.
 pub fn apply_status(p: &mut ProcInfo, status: &str) {
-    for line in status.lines() {
+    for line in status.lines().take(256) {
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
@@ -277,27 +298,54 @@ pub fn apply_status(p: &mut ProcInfo, status: &str) {
 }
 
 /// `/proc/<pid>/cmdline` is NUL-separated argv; empty means kernel thread.
+/// Bounded and redacted at ingestion (Leap-4): at most
+/// [`bounded::MAX_ARGS`] args of [`bounded::MAX_ARG_CHARS`]
+/// chars, [`bounded::MAX_CMDLINE_CHARS`] overall, and
+/// credential-shaped values masked by
+/// [`bounded::redact_cmdline`] before the string can reach
+/// the display, search, export or agent surfaces. Truncation
+/// is marked with `…`, never silent.
 pub fn parse_cmdline(raw: &[u8], name: &str) -> String {
-    let parts: Vec<String> = raw
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut truncated = false;
+    for part in raw.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        if parts.len() >= bounded::MAX_ARGS {
+            truncated = true;
+            break;
+        }
+        let text = String::from_utf8_lossy(part);
+        if text.chars().count() > bounded::MAX_ARG_CHARS {
+            truncated = true;
+        }
+        parts.push(bounded::truncate_chars(&text, bounded::MAX_ARG_CHARS));
+    }
     if parts.is_empty() {
-        format!("[{name}]")
+        return format!(
+            "[{}]",
+            bounded::truncate_chars(name, bounded::MAX_NAME_CHARS)
+        );
+    }
+    let joined = bounded::redact_cmdline(&parts.join(" "));
+    let bounded_join = bounded::truncate_chars(&joined, bounded::MAX_CMDLINE_CHARS);
+    if truncated && !bounded_join.ends_with('…') {
+        format!("{bounded_join} …")
     } else {
-        parts.join(" ")
+        bounded_join
     }
 }
 
 /// uid -> username from `/etc/passwd` contents.
 pub fn parse_passwd(text: &str) -> HashMap<u32, String> {
     let mut map = HashMap::new();
-    for line in text.lines() {
+    for line in text.lines().take(65_536) {
+        if map.len() >= 8_192 {
+            break;
+        }
         let mut f = line.split(':');
         if let (Some(name), Some(_), Some(uid)) = (f.next(), f.next(), f.next()) {
             if let Ok(uid) = uid.parse() {
-                map.entry(uid).or_insert_with(|| name.to_string());
+                map.entry(uid)
+                    .or_insert_with(|| bounded::truncate_chars(name, bounded::MAX_USER_CHARS));
             }
         }
     }
@@ -328,23 +376,25 @@ impl CpuTimes {
 pub fn parse_proc_stat(text: &str) -> (CpuTimes, Vec<CpuTimes>) {
     let mut total = CpuTimes::default();
     let mut cores = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(4_096) {
         let mut it = line.split_whitespace();
         let Some(label) = it.next() else { continue };
         if !label.starts_with("cpu") {
             continue;
         }
-        let vals: Vec<u64> = it.filter_map(|v| v.parse().ok()).collect();
+        let vals: Vec<u64> = it.take(16).filter_map(|v| v.parse().ok()).collect();
         if vals.len() < 5 {
             continue;
         }
         let t = CpuTimes {
-            total: vals.iter().take(8).sum(),
-            idle: vals[3] + vals[4],
+            // Saturating: hostile counters near u64::MAX must
+            // not overflow-panic the sampler.
+            total: vals.iter().take(8).fold(0u64, |a, v| a.saturating_add(*v)),
+            idle: vals[3].saturating_add(vals[4]),
         };
         if label == "cpu" {
             total = t;
-        } else if label[3..].chars().all(|c| c.is_ascii_digit()) {
+        } else if label[3..].chars().all(|c| c.is_ascii_digit()) && cores.len() < 1_024 {
             cores.push(t);
         }
     }
@@ -555,8 +605,8 @@ pub fn windows_snapshot(sample: platform::process_sampler::WindowsSystemSample) 
     };
     let cores: Vec<CpuTimes> = sample.cores.iter().map(ticks).collect();
     let cpu = cores.iter().fold(CpuTimes::default(), |acc, c| CpuTimes {
-        total: acc.total + c.total,
-        idle: acc.idle + c.idle,
+        total: acc.total.saturating_add(c.total),
+        idle: acc.idle.saturating_add(c.idle),
     });
     let mem = sample.memory.map_or_else(MemInfo::default, |m| MemInfo {
         total_kb: m.total_phys_bytes / 1024,
@@ -574,13 +624,14 @@ pub fn windows_snapshot(sample: platform::process_sampler::WindowsSystemSample) 
     let procs = sample
         .processes
         .into_iter()
+        .take(bounded::MAX_PROCESSES)
         .map(|p| {
             let name = if p.name.is_empty() && p.pid == 0 {
                 "System Idle Process".to_string()
             } else if p.name.is_empty() {
                 format!("[pid {}]", p.pid)
             } else {
-                p.name.clone()
+                bounded::truncate_chars(&p.name, bounded::MAX_NAME_CHARS)
             };
             // Windows has no single process state; derive the
             // closest honest letter from thread states: all
@@ -610,6 +661,7 @@ pub fn windows_snapshot(sample: platform::process_sampler::WindowsSystemSample) 
                 // Private bytes are not swap; not mapped here.
                 swap_kb: 0,
                 threads: p.threads,
+                start_ticks: 0, // NT snapshot start time not mapped yet
                 io_read_bytes: Some(p.io.read_transfer_bytes),
                 io_write_bytes: Some(p.io.write_transfer_bytes),
                 fd_count: None,
@@ -651,8 +703,8 @@ pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> S
         })
         .collect();
     let cpu = cores.iter().fold(CpuTimes::default(), |acc, c| CpuTimes {
-        total: acc.total + c.total,
-        idle: acc.idle + c.idle,
+        total: acc.total.saturating_add(c.total),
+        idle: acc.idle.saturating_add(c.idle),
     });
     let mem = sample.memory.map_or_else(MemInfo::default, |m| MemInfo {
         total_kb: m.total_bytes / 1024,
@@ -665,20 +717,27 @@ pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> S
     let procs = sample
         .processes
         .into_iter()
+        .take(bounded::MAX_PROCESSES)
         .map(|p| {
             let name = if p.name.is_empty() && p.pid == 0 {
                 "kernel_task".to_string()
             } else if p.name.is_empty() {
                 format!("[pid {}]", p.pid)
             } else {
-                p.name.clone()
+                bounded::truncate_chars(&p.name, bounded::MAX_NAME_CHARS)
             };
             ProcInfo {
                 pid: p.pid,
                 ppid: p.ppid,
-                cmdline: p.path.clone().unwrap_or_else(|| name.clone()),
+                cmdline: bounded::truncate_chars(
+                    &p.path.clone().unwrap_or_else(|| name.clone()),
+                    bounded::MAX_CMDLINE_CHARS,
+                ),
                 name,
-                user: p.user.clone().unwrap_or_else(|| p.uid.to_string()),
+                user: bounded::truncate_chars(
+                    &p.user.clone().unwrap_or_else(|| p.uid.to_string()),
+                    bounded::MAX_USER_CHARS,
+                ),
                 uid: p.uid,
                 state: p.state_char(),
                 ticks: p.cpu_ticks_100hz(),
@@ -687,6 +746,7 @@ pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> S
                 // macOS swap is system-wide, not per-process.
                 swap_kb: 0,
                 threads: p.threads,
+                start_ticks: 0, // libproc start time not mapped yet
                 io_read_bytes: None,
                 io_write_bytes: None,
                 fd_count: Some(p.open_files),
@@ -709,61 +769,101 @@ pub fn macos_snapshot(sample: platform::process_sampler::MacosSystemSample) -> S
 
 #[cfg(target_os = "linux")]
 fn sample_linux() -> SystemSnapshot {
-    let (cpu, cores) = std::fs::read_to_string("/proc/stat")
+    // Every read is capped and race-safe (bounded::read_capped):
+    // /proc is kernel-generated on a normal system, but a
+    // hostile process controls its argv/comm and a container
+    // can mount a fake /proc, so sizes and file types are
+    // never trusted. A file that fails the cap degrades that
+    // one field to unavailable/default, never the whole scan.
+    let read_text =
+        |path: &str, cap: u64| bounded::read_capped_text(std::path::Path::new(path), cap).ok();
+    let (cpu, cores) = read_text("/proc/stat", bounded::MAX_PROC_SYSTEM_BYTES)
         .map(|s| parse_proc_stat(&s))
         .unwrap_or_default();
-    let mem = std::fs::read_to_string("/proc/meminfo")
+    let mem = read_text("/proc/meminfo", bounded::MAX_PROC_ENTRY_BYTES)
         .map(|s| parse_meminfo(&s))
         .unwrap_or_default();
-    let load = std::fs::read_to_string("/proc/loadavg")
+    let load = read_text("/proc/loadavg", bounded::MAX_PROC_ENTRY_BYTES)
         .map(|s| parse_loadavg(&s))
         .unwrap_or_default();
-    let uptime_secs = std::fs::read_to_string("/proc/uptime")
-        .ok()
+    let uptime_secs = read_text("/proc/uptime", bounded::MAX_PROC_ENTRY_BYTES)
         .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0) as u64;
     let pressure = Pressure {
-        cpu_some_avg10: std::fs::read_to_string("/proc/pressure/cpu")
-            .ok()
+        cpu_some_avg10: read_text("/proc/pressure/cpu", bounded::MAX_PROC_ENTRY_BYTES)
             .and_then(|t| parse_pressure_some_avg10(&t)),
-        memory_some_avg10: std::fs::read_to_string("/proc/pressure/memory")
-            .ok()
+        memory_some_avg10: read_text("/proc/pressure/memory", bounded::MAX_PROC_ENTRY_BYTES)
             .and_then(|t| parse_pressure_some_avg10(&t)),
-        io_some_avg10: std::fs::read_to_string("/proc/pressure/io")
-            .ok()
+        io_some_avg10: read_text("/proc/pressure/io", bounded::MAX_PROC_ENTRY_BYTES)
             .and_then(|t| parse_pressure_some_avg10(&t)),
     };
-    let users = std::fs::read_to_string("/etc/passwd")
+    let users = read_text("/etc/passwd", bounded::MAX_PASSWD_BYTES)
         .map(|s| parse_passwd(&s))
         .unwrap_or_default();
 
     let mut procs = Vec::new();
+    // Aggregate budget across the scan (see MAX_SCAN_BYTES):
+    // per-file caps alone do not bound the total churn.
+    let mut scan_bytes: u64 = 0;
     if let Ok(rd) = std::fs::read_dir("/proc") {
-        for e in rd.flatten() {
+        for (examined, e) in rd.flatten().enumerate() {
+            if examined >= bounded::MAX_PROC_DIR_ITEMS || procs.len() >= bounded::MAX_PROCESSES {
+                break;
+            }
             let name = e.file_name();
             let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
             let base = format!("/proc/{pid}");
-            let Ok(stat) = std::fs::read_to_string(format!("{base}/stat")) else {
-                continue; // exited mid-scan
+            let Ok(stat) = bounded::read_capped_text(
+                std::path::Path::new(&format!("{base}/stat")),
+                bounded::MAX_PROC_ENTRY_BYTES,
+            ) else {
+                continue; // exited mid-scan, or hostile entry
             };
+            scan_bytes = scan_bytes.saturating_add(stat.len() as u64);
             let Some(mut p) = parse_stat(&stat) else {
                 continue;
             };
-            if let Ok(status) = std::fs::read_to_string(format!("{base}/status")) {
-                apply_status(&mut p, &status);
+            if p.pid != pid {
+                continue; // stat disagrees with its directory: fake /proc
             }
-            if let Ok(io) = std::fs::read_to_string(format!("{base}/io")) {
-                let (r, w) = parse_proc_io(&io);
-                p.io_read_bytes = r;
-                p.io_write_bytes = w;
+            // Past the aggregate budget the row is still listed
+            // from stat alone; the optional enrichments degrade
+            // to unavailable instead of being read.
+            if scan_bytes <= bounded::MAX_SCAN_BYTES {
+                if let Ok(status) = bounded::read_capped_text(
+                    std::path::Path::new(&format!("{base}/status")),
+                    bounded::MAX_PROC_ENTRY_BYTES,
+                ) {
+                    scan_bytes = scan_bytes.saturating_add(status.len() as u64);
+                    apply_status(&mut p, &status);
+                }
+                if let Ok(io) = bounded::read_capped_text(
+                    std::path::Path::new(&format!("{base}/io")),
+                    bounded::MAX_PROC_ENTRY_BYTES,
+                ) {
+                    scan_bytes = scan_bytes.saturating_add(io.len() as u64);
+                    let (r, w) = parse_proc_io(&io);
+                    p.io_read_bytes = r;
+                    p.io_write_bytes = w;
+                }
+                p.fd_count = std::fs::read_dir(format!("{base}/fd")).ok().map(|rd| {
+                    // Saturating count: never iterate an
+                    // unbounded fd directory every second.
+                    rd.take(bounded::MAX_FD_COUNT as usize).count() as u32
+                });
+                let raw = bounded::read_capped(
+                    std::path::Path::new(&format!("{base}/cmdline")),
+                    bounded::MAX_CMDLINE_BYTES,
+                )
+                .unwrap_or_default();
+                scan_bytes = scan_bytes.saturating_add(raw.len() as u64);
+                p.cmdline = parse_cmdline(&raw, &p.name);
+            } else {
+                p.cmdline = parse_cmdline(&[], &p.name);
             }
-            p.fd_count = std::fs::read_dir(format!("{base}/fd"))
-                .ok()
-                .map(|rd| rd.count() as u32);
-            let raw = std::fs::read(format!("{base}/cmdline")).unwrap_or_default();
-            p.cmdline = parse_cmdline(&raw, &p.name);
             p.user = users
                 .get(&p.uid)
                 .cloned()
@@ -796,11 +896,12 @@ pub fn parse_loadavg(text: &str) -> (f32, f32, f32) {
 pub fn hostname() -> String {
     std::env::var("HOSTNAME")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| bounded::truncate_chars(s.trim(), bounded::MAX_NAME_CHARS))
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .map(|s| s.trim().to_string())
+            bounded::read_capped_text(std::path::Path::new("/etc/hostname"), 4_096)
                 .ok()
+                .map(|s| bounded::truncate_chars(s.trim(), bounded::MAX_NAME_CHARS))
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "this computer".into())
@@ -822,7 +923,7 @@ pub const LONG_HISTORY_BUCKET: usize = 10;
 /// downsampled long), and per-core CPU%.
 #[derive(Default)]
 pub struct Tracker {
-    prev_ticks: HashMap<u32, u64>,
+    prev_ticks: HashMap<(u32, u64), u64>,
     prev_cpu: Option<CpuTimes>,
     prev_cores: Vec<CpuTimes>,
     pub cpu_pct: f32,
@@ -889,7 +990,7 @@ impl Tracker {
             .map(|p| {
                 let cpu_pct = self
                     .prev_ticks
-                    .get(&p.pid)
+                    .get(&(p.pid, p.start_ticks))
                     .map(|prev| {
                         (p.ticks.saturating_sub(*prev) as f64 / CLK_TCK / dt * 100.0) as f32
                     })
@@ -900,7 +1001,13 @@ impl Tracker {
                 }
             })
             .collect();
-        self.prev_ticks = snap.procs.iter().map(|p| (p.pid, p.ticks)).collect();
+        // Keyed by (pid, start_ticks): a reused pid is a new
+        // process and must not inherit the dead one's CPU delta.
+        self.prev_ticks = snap
+            .procs
+            .iter()
+            .map(|p| ((p.pid, p.start_ticks), p.ticks))
+            .collect();
         rows
     }
 }
@@ -1032,8 +1139,14 @@ pub fn sort_rows(rows: &mut [ProcRow], key: SortKey, descending: bool) {
     });
 }
 
+/// Longest search query honoured; longer input is truncated
+/// (a query is a name/pid fragment, and an unbounded query
+/// makes every row comparison unbounded work).
+pub const MAX_QUERY_CHARS: usize = 256;
+
 pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
-    let q = query.trim().to_lowercase();
+    let query = bounded::truncate_chars(query.trim(), MAX_QUERY_CHARS);
+    let q = query.to_lowercase();
     if q.is_empty() {
         return rows.iter().collect();
     }
@@ -1279,6 +1392,88 @@ pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
     }
 }
 
+/// One process instance's identity: pid + name + start time.
+/// A reused pid fails this check even when the new process
+/// happens to share the name, which is exactly the window
+/// between a confirmation prompt (or an agent's snapshot)
+/// and the signal landing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub name: String,
+    /// `/proc` starttime ticks; `0` = unknown (non-Linux
+    /// samplers), then only pid+name can be checked.
+    pub start_ticks: u64,
+}
+
+impl ProcessIdentity {
+    pub fn of(proc: &ProcInfo) -> Self {
+        Self {
+            pid: proc.pid,
+            name: proc.name.clone(),
+            start_ticks: proc.start_ticks,
+        }
+    }
+}
+
+/// Re-read the live process and refuse unless it is still
+/// the instance `identity` names. Linux checks pid, name and
+/// start time against a fresh capped `/proc/<pid>/stat`
+/// read. Elsewhere there is no start time to check and this
+/// is a no-op beyond the caller's snapshot name check — the
+/// documented limit. A process that already exited is an
+/// error here, not a silent success.
+pub fn verify_process_identity(identity: &ProcessIdentity) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = bounded::read_capped_text(
+            std::path::Path::new(&format!("/proc/{}/stat", identity.pid)),
+            bounded::MAX_PROC_ENTRY_BYTES,
+        )
+        .map_err(|_| {
+            format!(
+                "pid {} ({}) is no longer running; not signalling a possibly reused pid",
+                identity.pid, identity.name
+            )
+        })?;
+        let current = parse_stat(&stat)
+            .ok_or_else(|| format!("could not verify pid {} identity; refusing", identity.pid))?;
+        if current.pid != identity.pid
+            || current.name != identity.name
+            || (identity.start_ticks != 0 && current.start_ticks != identity.start_ticks)
+        {
+            return Err(format!(
+                "pid {} is now {} (started {}), not the confirmed {} (started {});                  refusing to signal a reused pid",
+                identity.pid,
+                current.name,
+                current.start_ticks,
+                identity.name,
+                identity.start_ticks
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = identity;
+        Ok(())
+    }
+}
+
+/// [`kill_process`] with a last-moment identity re-check
+/// (see [`verify_process_identity`]). The check-then-signal
+/// window is narrowed to milliseconds, not eliminated —
+/// without pidfd there is no atomic form, and this crate
+/// does not pretend otherwise.
+pub fn kill_process_verified(
+    identity: &ProcessIdentity,
+    signal: KillSignal,
+) -> Result<String, String> {
+    kill_guard(identity.pid, std::process::id())?;
+    verify_process_identity(identity)?;
+    kill_process(identity.pid, signal)
+}
+
 /// Ancestors of `pid` in this snapshot (parent, grandparent,
 /// ...), nearest first. Cycle-safe; stops at a missing parent.
 pub fn ancestors_of(rows: &[ProcRow], pid: u32) -> Vec<u32> {
@@ -1306,6 +1501,9 @@ pub struct EndTreePlan {
     pub root_name: String,
     /// (pid, name) in signalling order; root is last.
     pub targets: Vec<(u32, String)>,
+    /// Full identities in the same order, for the verified
+    /// signalling path (pid-reuse refusal per target).
+    pub identities: Vec<ProcessIdentity>,
 }
 
 impl EndTreePlan {
@@ -1353,11 +1551,13 @@ pub fn end_tree_plan(
     }
     // Iterative post-order DFS; children in snapshot order.
     let mut targets: Vec<(u32, String)> = Vec::new();
+    let mut identities: Vec<ProcessIdentity> = Vec::new();
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut stack: Vec<(&ProcRow, bool)> = vec![(root, false)];
     while let Some((row, expanded)) = stack.pop() {
         if expanded {
             targets.push((row.proc.pid, row.proc.name.clone()));
+            identities.push(ProcessIdentity::of(&row.proc));
             continue;
         }
         if !seen.insert(row.proc.pid) {
@@ -1380,6 +1580,7 @@ pub fn end_tree_plan(
         root_pid,
         root_name: root.proc.name.clone(),
         targets,
+        identities,
     })
 }
 
@@ -1465,12 +1666,21 @@ pub fn end_process_tree(
     root_pid: u32,
     signal: KillSignal,
 ) -> Result<EndTreeReport, String> {
+    // Verified per target: each descendant's identity is
+    // re-checked immediately before its signal, so a pid
+    // reused mid-walk is refused and reported, not killed.
+    let plan = end_tree_plan(rows, root_pid, std::process::id())?;
+    let by_pid: HashMap<u32, ProcessIdentity> =
+        plan.identities.iter().map(|i| (i.pid, i.clone())).collect();
     end_process_tree_with(
         rows,
         root_pid,
         std::process::id(),
         signal,
-        &mut kill_process,
+        &mut |pid, sig| match by_pid.get(&pid) {
+            Some(identity) => kill_process_verified(identity, sig),
+            None => kill_process(pid, sig),
+        },
     )
 }
 
@@ -1484,7 +1694,11 @@ pub fn end_process_tree(
 pub fn process_nice(pid: u32) -> Option<i32> {
     #[cfg(target_os = "linux")]
     {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let stat = bounded::read_capped_text(
+            std::path::Path::new(&format!("/proc/{pid}/stat")),
+            bounded::MAX_PROC_ENTRY_BYTES,
+        )
+        .ok()?;
         // comm (field 2) may contain spaces/parens; fields after
         // the last ')' start at field 3 (state), so nice (field
         // 19) is index 16 of the remainder.
@@ -1956,7 +2170,9 @@ pub const MAX_COLLAPSED_NAMES: usize = 256;
 /// dropping a newer version's settings.
 pub fn parse_tree_prefs(text: &str) -> TreePrefs {
     let mut prefs = TreePrefs::default();
-    for line in text.lines() {
+    // Bounded work: a prefs file is dozens of lines; a
+    // hostile one cannot make parse iterate without limit.
+    for line in text.lines().take(8_192) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -2248,31 +2464,16 @@ pub const MAX_TREE_PREFS_BYTES: u64 = 256 * 1024;
 /// [`save_tree_prefs`] then refuses to overwrite it, so the
 /// original is never silently destroyed.
 pub fn load_tree_prefs(path: &std::path::Path) -> TreePrefs {
-    // Bounded read of a regular file only (opening a FIFO
-    // could block): a corrupt or hostile prefs file cannot
-    // make the app materialise an unbounded string, and an
-    // oversized file is not silently truncated-and-parsed.
-    use std::io::Read;
-    let Ok(meta) = std::fs::metadata(path) else {
-        return TreePrefs::default();
-    };
-    if !meta.is_file() || meta.len() > MAX_TREE_PREFS_BYTES {
-        return TreePrefs::default();
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return TreePrefs::default();
-    };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_TREE_PREFS_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-        || bytes.len() as u64 > MAX_TREE_PREFS_BYTES
-    {
-        return TreePrefs::default();
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) => parse_tree_prefs(&text),
+    // Race-safe bounded read of a regular file only
+    // (bounded::read_capped: O_NONBLOCK + fstat on the opened
+    // handle, so a FIFO swapped in after any check cannot
+    // block the load, and growth past the cap is refused
+    // rather than truncated-and-parsed).
+    match bounded::read_capped(path, MAX_TREE_PREFS_BYTES) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => parse_tree_prefs(&text),
+            Err(_) => TreePrefs::default(),
+        },
         Err(_) => TreePrefs::default(),
     }
 }
@@ -2289,23 +2490,13 @@ pub fn load_tree_prefs(path: &std::path::Path) -> TreePrefs {
 /// defaults for it, and saving those defaults would destroy
 /// the original. The error tells the user to move it aside.
 pub fn save_tree_prefs(path: &std::path::Path, prefs: &TreePrefs) -> Result<(), String> {
-    use std::io::Read;
     if let Ok(meta) = path.symlink_metadata() {
         if meta.file_type().is_file() {
             // Regular file: only overwrite what load could
-            // actually have read back.
-            let readable = meta.len() <= MAX_TREE_PREFS_BYTES
-                && std::fs::File::open(path)
-                    .and_then(|f| {
-                        let mut bytes = Vec::new();
-                        f.take(MAX_TREE_PREFS_BYTES + 1).read_to_end(&mut bytes)?;
-                        Ok(bytes)
-                    })
-                    .map(|bytes| {
-                        bytes.len() as u64 <= MAX_TREE_PREFS_BYTES
-                            && std::str::from_utf8(&bytes).is_ok()
-                    })
-                    .unwrap_or(false);
+            // actually have read back (race-safe capped read).
+            let readable = bounded::read_capped(path, MAX_TREE_PREFS_BYTES)
+                .map(|bytes| std::str::from_utf8(&bytes).is_ok())
+                .unwrap_or(false);
             if !readable {
                 return Err(format!(
                     "not overwriting {}: it is oversized, unreadable or not UTF-8, \
@@ -2461,7 +2652,10 @@ pub fn export_csv(rows: &[ProcRow]) -> String {
             p.rss_kb.to_string(),
             p.threads.to_string(),
             format!("{:.2}", p.cpu_time_secs()),
-            p.cmdline.clone(),
+            bounded::truncate_chars(
+                &bounded::redact_cmdline(&p.cmdline),
+                bounded::MAX_CMDLINE_CHARS,
+            ),
             p.io_read_bytes.map(|n| n.to_string()).unwrap_or_default(),
             p.io_write_bytes.map(|n| n.to_string()).unwrap_or_default(),
         ];
@@ -2556,7 +2750,10 @@ pub fn export_json(rows: &[ProcRow], snap: &SystemSnapshot) -> String {
             p.rss_kb,
             p.threads,
             json_number(p.cpu_time_secs()),
-            json_escape(&p.cmdline),
+            json_escape(&bounded::truncate_chars(
+                &bounded::redact_cmdline(&p.cmdline),
+                bounded::MAX_CMDLINE_CHARS,
+            )),
             json_opt_u64(p.io_read_bytes),
             json_opt_u64(p.io_write_bytes),
             if i + 1 == rows.len() { "" } else { "," }
@@ -4623,5 +4820,158 @@ mod tests {
         assert_eq!(SamplerKind::current(), SamplerKind::LinuxProc);
         #[cfg(windows)]
         assert_eq!(SamplerKind::current(), SamplerKind::WindowsNtQuery);
+    }
+    // ---------- Leap-4 hostile-input sweeps ----------
+
+    /// Deterministic mutation sweep: parsers must never panic
+    /// and must keep outputs bounded, whatever bytes a hostile
+    /// process/file feeds them. Fixed seed, no randomness
+    /// dependency.
+    #[test]
+    fn leap4_parser_sweep_no_panics_bounded_outputs() {
+        let seeds: &[&str] = &[
+            "4242 (firefox) S 1 4242 4242 0 -1 4194304 100 0 0 0 500 250 0 0 20 0 12 0 987654 5000000 1000",
+            "cpu  100 0 50 800 10 0 5 0 0 0\ncpu0 50 0 25 400 5 0 2 0 0 0\n",
+            "MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\nCached: 1000 kB\n",
+            "root:x:0:0:root:/root:/bin/sh\nada:x:1000:1000:Ada:/home/ada:/bin/bash\n",
+            "some avg10=1.50 avg60=2.00 avg300=3.00 total=12345\nfull avg10=0.50 avg60=0.00 avg300=0.00 total=999\n",
+            "Name:\tfirefox\nVmRSS:\t204800 kB\nUid:\t1000\t1000\t1000\t1000\nThreads:\t12\n",
+            "read_bytes: 4096\nwrite_bytes: 8192\n",
+            "0.50 0.40 0.30 1/234 5678\n",
+        ];
+        let mut state: u64 = 0x5eed_1eaf_0004;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for seed in seeds {
+            for _ in 0..400 {
+                let mut bytes = seed.as_bytes().to_vec();
+                for _ in 0..(next() % 12 + 1) {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    let i = next() % bytes.len();
+                    match next() % 3 {
+                        0 => bytes[i] = (next() % 256) as u8,
+                        1 => bytes.insert(i, b'9'),
+                        _ => {
+                            bytes.remove(i);
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(p) = parse_stat(&text) {
+                    assert!(p.name.chars().count() <= bounded::MAX_NAME_CHARS + 1);
+                }
+                let (_total, cores) = parse_proc_stat(&text);
+                assert!(cores.len() <= 1_024);
+                let _ = parse_meminfo(&text);
+                assert!(parse_passwd(&text).len() <= 8_192);
+                let _ = parse_pressure_some_avg10(&text);
+                let mut p = ProcInfo::default();
+                apply_status(&mut p, &text);
+                let _ = parse_proc_io(&text);
+                let _ = parse_loadavg(&text);
+                let cmd = parse_cmdline(&bytes, "seed");
+                assert!(cmd.chars().count() <= bounded::MAX_CMDLINE_CHARS + 2);
+            }
+        }
+        // Extreme counters saturate instead of overflow-panicking.
+        let huge = format!(
+            "cpu {} {} {} {} {} 0 0 0\n",
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX
+        );
+        let (total, _) = parse_proc_stat(&huge);
+        assert_eq!(total.total, u64::MAX);
+        let stat = format!(
+            "7 (x) S 1 7 7 0 -1 0 0 0 0 0 {} {} 0 0 20 0 1 0 424242 0 0",
+            u64::MAX,
+            u64::MAX
+        );
+        let p = parse_stat(&stat).unwrap();
+        assert_eq!(p.ticks, u64::MAX);
+        assert_eq!(p.start_ticks, 424242);
+    }
+
+    #[test]
+    fn leap4_cmdline_bounded_and_redacted_at_ingestion() {
+        let mut raw = b"app\0--token=supersecret\0".to_vec();
+        for _ in 0..1_000 {
+            raw.extend_from_slice(b"arg\0");
+        }
+        let cmd = parse_cmdline(&raw, "app");
+        assert!(!cmd.contains("supersecret"), "{cmd}");
+        assert!(cmd.contains("--token=•••"));
+        assert!(cmd.chars().count() <= bounded::MAX_CMDLINE_CHARS + 2);
+        assert!(cmd.ends_with('…'), "truncation marked: {cmd}");
+        // One giant arg is cut per-arg, not materialised whole.
+        let raw = [b"app\0".as_slice(), &vec![b'x'; 100_000]].concat();
+        let cmd = parse_cmdline(&raw, "app");
+        assert!(cmd.chars().count() <= bounded::MAX_CMDLINE_CHARS + 2);
+    }
+
+    #[test]
+    fn leap4_tracker_reused_pid_inherits_no_cpu_delta() {
+        let mk = |start: u64, ticks: u64| SystemSnapshot {
+            procs: vec![ProcInfo {
+                pid: 99,
+                name: "x".into(),
+                start_ticks: start,
+                ticks,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut tracker = Tracker::new();
+        let _ = tracker.update(&mk(1000, 10_000), 1.0);
+        // Same pid, new start time, huge tick count: a new
+        // process, so no delta is credited.
+        let rows = tracker.update(&mk(2000, 999_999), 1.0);
+        assert_eq!(rows[0].cpu_pct, 0.0);
+        // Same instance continues to delta normally.
+        let rows = tracker.update(&mk(2000, 1_000_099), 1.0);
+        assert!(rows[0].cpu_pct > 0.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn leap4_verify_identity_refuses_reused_pid_without_signalling() {
+        // Our own pid with a wrong start time: verification
+        // must refuse. No signal is ever sent by this test.
+        let me = sample_system()
+            .procs
+            .into_iter()
+            .find(|p| p.pid == std::process::id())
+            .expect("own process in snapshot");
+        let identity = ProcessIdentity::of(&me);
+        assert!(identity.start_ticks != 0);
+        assert!(verify_process_identity(&identity).is_ok());
+        let reused = ProcessIdentity {
+            start_ticks: identity.start_ticks + 1,
+            ..identity.clone()
+        };
+        assert!(verify_process_identity(&reused).is_err());
+        let renamed = ProcessIdentity {
+            name: "not-us".into(),
+            ..identity
+        };
+        assert!(verify_process_identity(&renamed).is_err());
+    }
+
+    #[test]
+    fn leap4_export_redacts_injected_cmdline() {
+        let mut r = row(42, "app", 1.0, 1024);
+        r.proc.cmdline = "app --password=hunter2 run".into();
+        let csv = export_csv(&[r.clone()]);
+        assert!(!csv.contains("hunter2"), "{csv}");
+        let json = export_json(&[r], &SystemSnapshot::default());
+        assert!(!json.contains("hunter2"), "{json}");
     }
 }
