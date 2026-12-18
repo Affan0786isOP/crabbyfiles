@@ -151,6 +151,7 @@ impl BannerQueue {
     /// center regardless of banner outcome.
     pub fn offer(&mut self, n: &Notification, now: i64) -> BannerOutcome {
         // Coalesce same app+title anywhere in the stack.
+        let policy = self.policy;
         for banner in self.visible.iter_mut() {
             if banner.app_id == n.app_id && banner.title == n.title {
                 banner.count += 1;
@@ -158,7 +159,8 @@ impl BannerQueue {
                 if n.urgency > banner.urgency {
                     banner.urgency = n.urgency;
                 }
-                banner.expires_at = self.expiry(banner.urgency, now);
+                let ttl = policy.ttl(banner.urgency);
+                banner.expires_at = if ttl <= 0 { None } else { Some(now + ttl) };
                 return BannerOutcome::Coalesced;
             }
         }
