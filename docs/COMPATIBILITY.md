@@ -501,7 +501,7 @@ refuse to launch, and `assoc decide` stays decision-only.
   --request focus:ID|close:ID --execute`, EWMH client
   messages, no `wmctrl` needed; an unknown window id is
   refused inside the agent, still exit 0) and the wayland
-  feed (title-matched, below), with
+  and hyprland feeds (title-matched, below), with
   `wmctrl -i -a/-c` for the wmctrl feed (both ids are
   the X window id), or `swaymsg
   [con_id=...] focus/kill` (sway feed), validating the
@@ -519,8 +519,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   unique exact title match on its own connection — zero or
   duplicate title matches are refused inside the agent,
   still exit 0, never guessed at. Hyprland feed ids are
-  folded address hashes with no such mapping, so requests
-  on that feed stay counted unapplied. Host side: `guest-agent serve
+  folded 64-bit addresses, so hyprland-feed requests apply
+  title-matched the same way: the sync loop resolves the
+  id to its exact title in the windows feed (absent id or
+  empty title counted unapplied, never guessed) and runs
+  `crabby-guest-agent window-control --apply hyprland
+  --request focus:ID|close:ID --title TITLE
+  [--hyprctl-bin PATH] --execute` (dry-run plan by default
+  without `--execute`), which re-reads `hyprctl clients
+  -j` and dispatches `focuswindow`/`closewindow` by
+  address only on a unique exact title match — zero or
+  duplicate title matches are refused inside the agent,
+  still exit 0 (`window-control applied=N refused=M`);
+  a hyprctl failure exits non-zero and is counted failed
+  by the sync loop. Evidence is fixture/fake-agent only;
+  no live Hyprland guest run has been verified. Host side: `guest-agent serve
   --focus-window ID` / `--close-window ID` (repeatable,
   strict args) queue requests sent once per session after
   the window is announced open, never for unknown windows
@@ -711,9 +724,11 @@ refuse to launch, and `assoc decide` stays decision-only.
   guest run stays owed. What
   remains owed: live verification (the native X11/Wayland
   enumerators, clipboards, and window-control apply —
-  EWMH on X11, title-matched foreign-toplevel on Wayland —
+  EWMH on X11, title-matched foreign-toplevel on Wayland,
+  title-matched hyprctl dispatch on Hyprland —
   above replace the piped seams on X11 and wlroots guests;
-  no live guest window-control run has been verified)
+  no live guest window-control run, Hyprland included,
+  has been verified)
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a

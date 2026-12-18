@@ -23,6 +23,9 @@ use crabby_compat::guest_agent_daemon::{
     offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
     DEFAULT_DEVICE_PATH,
 };
+use crabby_compat::hyprland_window_control::{
+    apply_hyprland_window_control, HyprlandWindowControlRequest,
+};
 use crabby_compat::wayland_clipboard::{read_wayland_clipboard, serve_wayland_clipboard};
 use crabby_compat::wayland_enum::enumerate_wayland_windows;
 use crabby_compat::wayland_window_control::{
@@ -72,6 +75,11 @@ usage:
                      [--execute]
   crabby-guest-agent window-control --apply wayland
                      [--display DISPLAY]
+                     --request focus:ID --title TITLE
+                     [--request close:ID --title TITLE ...]
+                     [--execute]
+  crabby-guest-agent window-control --apply hyprland
+                     [--hyprctl-bin PATH]
                      --request focus:ID --title TITLE
                      [--request close:ID --title TITLE ...]
                      [--execute]
@@ -164,13 +172,19 @@ compositor socket (--display overrides $WAYLAND_DISPLAY);
 handle ids are connection-local, so each --request must be
 immediately followed by --title TITLE and is matched by
 exact title only — zero or duplicate title matches are
-refused, never guessed. Dry run prints the plan (title
-length only) and connects nothing; --execute sends,
-printing counts only. Only ids the WM lists in
-_NET_CLIENT_LIST are acted on for x11 — unknown ids are
-refused, never guessed — and the WM/compositor may still
-ignore a request; the host confirms via window
-announcements.
+refused, never guessed. --apply hyprland runs
+`hyprctl clients -j` (--hyprctl-bin PATH overrides the
+binary, default `hyprctl` on $PATH) and dispatches
+focuswindow/closewindow by client address; feed ids are
+folded addresses that cannot be dispatched on, so each
+--request likewise needs its --title TITLE and is matched
+by exact title only, hidden/unmapped clients excluded.
+Dry run prints the plan (title length only) and connects
+and spawns nothing; --execute sends/dispatches, printing
+counts only. Only ids the WM lists in _NET_CLIENT_LIST
+are acted on for x11 — unknown ids are refused, never
+guessed — and the WM/compositor may still ignore a
+request; the host confirms via window announcements.
 
 Without seams only the heartbeat cap is offered: this build has
 no display protocol, and the agent never invents windows,
@@ -1263,6 +1277,7 @@ fn run_drag_drop(args: &[String]) -> ExitCode {
 enum WindowControlBackend {
     X11,
     Wayland,
+    Hyprland,
 }
 
 struct WindowControlArgs {
@@ -1270,9 +1285,14 @@ struct WindowControlArgs {
     /// X11: always resolved (--display or $DISPLAY).
     /// Wayland: as given; `None` lets the apply resolve
     /// $WAYLAND_DISPLAY / the default socket itself.
+    /// Hyprland: always `None` (--display is refused).
     display: Option<String>,
     requests: Vec<(WindowControlAction, u32)>,
     wayland_requests: Vec<WaylandWindowControlRequest>,
+    hyprland_requests: Vec<HyprlandWindowControlRequest>,
+    /// Hyprland only: `--hyprctl-bin PATH` as given; `None`
+    /// lets the apply use `hyprctl` on `$PATH`.
+    hyprctl_bin: Option<PathBuf>,
     execute: bool,
 }
 
@@ -1304,6 +1324,7 @@ fn parse_window_control_args(
 ) -> Result<WindowControlArgs, String> {
     let mut backend: Option<WindowControlBackend> = None;
     let mut display: Option<String> = None;
+    let mut hyprctl_bin: Option<PathBuf> = None;
     // Each request with its paired --title, if any. Pairing
     // is structural: --title is only accepted immediately
     // after a --request value, so a title can never drift
@@ -1314,7 +1335,7 @@ fn parse_window_control_args(
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--apply" | "--display" | "--request" | "--title" => {
+            "--apply" | "--display" | "--hyprctl-bin" | "--request" | "--title" => {
                 // --request/--title are the repeatable flags;
                 // the others may not repeat.
                 if arg == "--apply" && backend.is_some() {
@@ -1322,6 +1343,9 @@ fn parse_window_control_args(
                 }
                 if arg == "--display" && display.is_some() {
                     return Err("--display given twice".into());
+                }
+                if arg == "--hyprctl-bin" && hyprctl_bin.is_some() {
+                    return Err("--hyprctl-bin given twice".into());
                 }
                 i += 1;
                 let v = args
@@ -1333,7 +1357,12 @@ fn parse_window_control_args(
                         backend = Some(match v.as_str() {
                             "x11" => WindowControlBackend::X11,
                             "wayland" => WindowControlBackend::Wayland,
-                            _ => return Err(format!("--apply needs x11 or wayland, got {v:?}")),
+                            "hyprland" => WindowControlBackend::Hyprland,
+                            _ => {
+                                return Err(format!(
+                                    "--apply needs x11, wayland, or hyprland, got {v:?}"
+                                ))
+                            }
                         });
                     }
                     "--display" => {
@@ -1341,6 +1370,14 @@ fn parse_window_control_args(
                             return Err("--display needs a display name, got an empty value".into());
                         }
                         display = Some(v);
+                    }
+                    "--hyprctl-bin" => {
+                        if v.trim().is_empty() {
+                            return Err(
+                                "--hyprctl-bin needs a binary path, got an empty value".into()
+                            );
+                        }
+                        hyprctl_bin = Some(PathBuf::from(v));
                     }
                     "--request" => {
                         let (action, id) = parse_window_control_request(&v)?;
@@ -1376,7 +1413,8 @@ fn parse_window_control_args(
         }
         i += 1;
     }
-    let backend = backend.ok_or("window-control needs --apply x11 or --apply wayland")?;
+    let backend =
+        backend.ok_or("window-control needs --apply x11, --apply wayland, or --apply hyprland")?;
     if entries.is_empty() {
         return Err("window-control needs at least one --request focus:ID or close:ID".into());
     }
@@ -1389,7 +1427,10 @@ fn parse_window_control_args(
     match backend {
         WindowControlBackend::X11 => {
             if entries.iter().any(|e| e.2.is_some()) {
-                return Err("--title only applies with --apply wayland".into());
+                return Err("--title only applies with --apply wayland or --apply hyprland".into());
+            }
+            if hyprctl_bin.is_some() {
+                return Err("--hyprctl-bin only applies with --apply hyprland".into());
             }
             let display = display
                 .or(env_display)
@@ -1399,38 +1440,78 @@ fn parse_window_control_args(
                 display: Some(display),
                 requests: entries.into_iter().map(|(a, id, _)| (a, id)).collect(),
                 wayland_requests: Vec::new(),
+                hyprland_requests: Vec::new(),
+                hyprctl_bin: None,
                 execute,
             })
         }
         WindowControlBackend::Wayland => {
-            // Handle ids are connection-local: every request
-            // needs its exact title, and a repeated
-            // action+id is refused rather than applied twice.
-            let mut wayland_requests = Vec::with_capacity(entries.len());
-            for (action, id, title) in entries {
-                let title = title.ok_or(
-                    "window-control --apply wayland needs --title TITLE immediately after each --request",
-                )?;
-                if wayland_requests
-                    .iter()
-                    .any(|r: &WaylandWindowControlRequest| r.action == action && r.id == id)
-                {
-                    return Err(format!(
-                        "duplicate window-control request {}:{id}",
-                        action.label()
-                    ));
-                }
-                wayland_requests.push(WaylandWindowControlRequest { action, id, title });
+            if hyprctl_bin.is_some() {
+                return Err("--hyprctl-bin only applies with --apply hyprland".into());
             }
+            let wayland_requests = titled_entries(entries, "wayland")?
+                .into_iter()
+                .map(|(action, id, title)| WaylandWindowControlRequest { action, id, title })
+                .collect();
             Ok(WindowControlArgs {
                 backend,
                 display,
                 requests: Vec::new(),
                 wayland_requests,
+                hyprland_requests: Vec::new(),
+                hyprctl_bin: None,
+                execute,
+            })
+        }
+        WindowControlBackend::Hyprland => {
+            if display.is_some() {
+                return Err(
+                    "--display only applies with --apply x11 or --apply wayland; \
+                     hyprctl finds the compositor itself"
+                        .into(),
+                );
+            }
+            let hyprland_requests = titled_entries(entries, "hyprland")?
+                .into_iter()
+                .map(|(action, id, title)| HyprlandWindowControlRequest { action, id, title })
+                .collect();
+            Ok(WindowControlArgs {
+                backend,
+                display: None,
+                requests: Vec::new(),
+                wayland_requests: Vec::new(),
+                hyprland_requests,
+                hyprctl_bin,
                 execute,
             })
         }
     }
+}
+
+/// Title-matched backends (wayland, hyprland): every
+/// request needs its exact title, and a repeated action+id
+/// is refused rather than applied twice.
+fn titled_entries(
+    entries: Vec<(WindowControlAction, u32, Option<String>)>,
+    backend_label: &str,
+) -> Result<Vec<(WindowControlAction, u32, String)>, String> {
+    let mut titled: Vec<(WindowControlAction, u32, String)> = Vec::with_capacity(entries.len());
+    for (action, id, title) in entries {
+        let title = title.ok_or_else(|| {
+            format!(
+                "window-control --apply {backend_label} needs --title TITLE \
+                 immediately after each --request"
+            )
+        })?;
+        if titled.iter().any(|(a, i, _)| *a == action && *i == id) {
+            return Err(format!(
+                "duplicate window-control request {}:{id}",
+                action.label()
+            ));
+        }
+        titled.push((action, id, title));
+    }
+    Ok(titled)
 }
 
 fn run_window_control(args: &[String]) -> ExitCode {
@@ -1481,6 +1562,33 @@ fn run_window_control(args: &[String]) -> ExitCode {
                     parsed.wayland_requests.len()
                 );
             }
+            WindowControlBackend::Hyprland => {
+                // Title length only, as for wayland.
+                let bin = parsed
+                    .hyprctl_bin
+                    .as_deref()
+                    .map(|b| b.display().to_string())
+                    .unwrap_or_else(|| "hyprctl".to_string());
+                for req in &parsed.hyprland_requests {
+                    println!(
+                        "dry run: would {} window {} (title {} chars) via {} dispatch {} \
+                         matched by exact title",
+                        req.action.label(),
+                        req.id,
+                        req.title.chars().count(),
+                        bin,
+                        match req.action {
+                            WindowControlAction::Focus => "focuswindow",
+                            WindowControlAction::Close => "closewindow",
+                        }
+                    );
+                }
+                eprintln!(
+                    "dry run: {} window-control request(s); nothing spawned; \
+                     re-run with --execute to apply",
+                    parsed.hyprland_requests.len()
+                );
+            }
         }
         return ExitCode::SUCCESS;
     }
@@ -1491,6 +1599,9 @@ fn run_window_control(args: &[String]) -> ExitCode {
         ),
         WindowControlBackend::Wayland => {
             apply_wayland_window_control(parsed.display.as_deref(), &parsed.wayland_requests)
+        }
+        WindowControlBackend::Hyprland => {
+            apply_hyprland_window_control(parsed.hyprctl_bin.as_deref(), &parsed.hyprland_requests)
         }
     };
     match report {
@@ -2169,10 +2280,10 @@ mod tests {
             // Missing --apply / missing --request.
             vec!["--request".into(), "focus:1".into()],
             vec!["--apply".into(), "x11".into()],
-            // Only x11/wayland are supported.
+            // Only x11/wayland/hyprland are supported.
             vec![
                 "--apply".into(),
-                "hyprland".into(),
+                "sway".into(),
                 "--request".into(),
                 "focus:1".into(),
             ],
@@ -2226,20 +2337,23 @@ mod tests {
                 "must refuse {bad:?}"
             );
         }
-        // The unsupported-backend refusal names both
+        // The unsupported-backend refusal names all
         // supported backends.
         let err = parse_window_control_args(
             &[
                 "--apply".into(),
-                "hyprland".into(),
+                "sway".into(),
                 "--request".into(),
                 "focus:1".into(),
             ],
             Some(":0".into()),
         )
         .err()
-        .expect("hyprland apply must refuse");
-        assert!(err.contains("x11") && err.contains("wayland"), "{err}");
+        .expect("sway apply must refuse");
+        assert!(
+            err.contains("x11") && err.contains("wayland") && err.contains("hyprland"),
+            "{err}"
+        );
         // Malformed request values: non-canonical ids are
         // usage errors, never guessed windows.
         for bad_request in [
@@ -2522,5 +2636,190 @@ mod tests {
             args.push("T".into());
         }
         assert!(parse_window_control_args(&args, None).is_err());
+    }
+
+    #[test]
+    fn window_control_hyprland_args_parse_and_refuse() {
+        // Title pairing mirrors wayland; --hyprctl-bin is
+        // carried through, display stays None.
+        let ok = parse_window_control_args(
+            &[
+                "--apply".into(),
+                "hyprland".into(),
+                "--hyprctl-bin".into(),
+                "/usr/bin/hyprctl".into(),
+                "--request".into(),
+                "focus:513".into(),
+                "--title".into(),
+                "Editor".into(),
+                "--request".into(),
+                "close:514".into(),
+                "--title".into(),
+                "Terminal".into(),
+                "--execute".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.display, None);
+        assert!(ok.requests.is_empty() && ok.wayland_requests.is_empty());
+        assert_eq!(ok.hyprctl_bin, Some(PathBuf::from("/usr/bin/hyprctl")));
+        assert_eq!(ok.hyprland_requests.len(), 2);
+        assert_eq!(ok.hyprland_requests[0].action, WindowControlAction::Focus);
+        assert_eq!(ok.hyprland_requests[0].id, 513);
+        assert_eq!(ok.hyprland_requests[0].title, "Editor");
+        assert_eq!(ok.hyprland_requests[1].action, WindowControlAction::Close);
+        assert!(ok.execute);
+        // No --hyprctl-bin: None, so the apply uses $PATH.
+        let ok = parse_window_control_args(
+            &[
+                "--apply".into(),
+                "hyprland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.hyprctl_bin, None);
+        assert!(!ok.execute, "dry run by default");
+        for bad in [
+            // Request without its --title.
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            // --title not immediately after its --request.
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--execute".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            // Duplicate action+id refused.
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            // --display does not apply to hyprland.
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--display".into(),
+                "wayland-1".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            // --hyprctl-bin only applies to hyprland.
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--display".into(),
+                ":0".into(),
+                "--hyprctl-bin".into(),
+                "/usr/bin/hyprctl".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--hyprctl-bin".into(),
+                "/usr/bin/hyprctl".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            // Repeated / empty --hyprctl-bin.
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--hyprctl-bin".into(),
+                "/usr/bin/hyprctl".into(),
+                "--hyprctl-bin".into(),
+                "/opt/hyprctl".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--hyprctl-bin".into(),
+                "".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            // Empty / control-character titles, bad ids:
+            // same canonical rules as wayland.
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "hyprland".into(),
+                "--request".into(),
+                "focus:0".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+        ] {
+            assert!(
+                parse_window_control_args(&bad, None).is_err(),
+                "must refuse {bad:?}"
+            );
+        }
+        // Dry run spawns nothing (the binary need not even
+        // exist); --execute against a missing binary is rc1,
+        // not a usage error.
+        let plan = run_window_control(&[
+            "--apply".into(),
+            "hyprland".into(),
+            "--hyprctl-bin".into(),
+            "/nonexistent/hyprctl".into(),
+            "--request".into(),
+            "focus:1".into(),
+            "--title".into(),
+            "No Such Window".into(),
+        ]);
+        assert_eq!(plan, ExitCode::SUCCESS);
+        let failed = run_window_control(&[
+            "--apply".into(),
+            "hyprland".into(),
+            "--hyprctl-bin".into(),
+            "/nonexistent/hyprctl".into(),
+            "--request".into(),
+            "focus:1".into(),
+            "--title".into(),
+            "No Such Window".into(),
+            "--execute".into(),
+        ]);
+        assert_eq!(failed, ExitCode::from(1));
     }
 }

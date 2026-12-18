@@ -258,7 +258,7 @@ fn parse_hex_u32(text: &str) -> Option<u32> {
     u32::from_str_radix(digits, 16).ok().filter(|id| *id != 0)
 }
 
-fn parse_hex_u64(text: &str) -> Option<u64> {
+pub(crate) fn parse_hex_u64(text: &str) -> Option<u64> {
     let digits = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))?;
@@ -470,7 +470,7 @@ pub fn write_windows_feed(path: &Path, windows: &[GuestWindow]) -> Result<(), St
 // duplicate keys refused, strings bounded by the input cap.
 
 #[derive(Clone, Debug, PartialEq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(String),
@@ -480,19 +480,19 @@ enum Json {
 }
 
 impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Self::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),
             _ => None,
         }
     }
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
@@ -512,7 +512,7 @@ struct Parser<'a> {
     nodes: usize,
 }
 
-fn parse_json(text: &str) -> Result<Json, String> {
+pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,

@@ -33,10 +33,16 @@
 # only a unique exact title match (zero/duplicate matches
 # refused inside the agent, still rc0; an id absent from
 # the feed or with an empty title is counted unapplied,
-# never guessed at). Hyprland feed ids are folded hashes
-# with no such mapping, so those requests stay counted
-# unapplied. Best effort: the host confirms via the
-# focus/close announcements that follow.
+# never guessed at). Hyprland feed ids are folded 64-bit
+# addresses, so hyprland-feed requests apply title-matched
+# the same way: the id is resolved to its exact feed title
+# and the agent re-reads `hyprctl clients -j`, acting only
+# on a unique exact title match (dispatching by address;
+# zero/duplicate matches refused inside the agent, still
+# rc0; absent id / empty title counted unapplied, never
+# guessed at). Best effort: the host confirms via the
+# focus/close announcements that follow; live Hyprland
+# guest proof is still owed.
 #
 # Drag-drop is names only: each cycle the agent syncs the
 # watched drop dir ($state_dir/drag-drop/drop — files placed
@@ -92,10 +98,16 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                    wmctrl needed), wayland feed applies
                    natively title-matched (handle ids
                    are connection-local; duplicates
-                   refused by the agent), wmctrl feed
+                   refused by the agent), hyprland feed
+                   applies title-matched via the agent
+                   (feed ids are folded addresses; the
+                   agent re-reads hyprctl clients and
+                   dispatches by address on a unique
+                   exact title match), wmctrl feed
                    via wmctrl, sway via swaymsg;
-                   hyprland ids unapplied, never
-                   guessed; none disables it
+                   absent id / empty title counted
+                   unapplied, never guessed;
+                   none disables it
   --interval-ms N  loop interval, 100..60000 (default 1000)
   --agent-bin PATH crabby-guest-agent binary (default: PATH lookup)
   --execute        actually sync; without it, print the plan only
@@ -635,6 +647,35 @@ sync_window_control() {
                                 unapplied=$((unapplied + 1)); continue
                             fi
                             "$agent_bin" window-control --apply wayland --request "$action:$wid" --title "$title" --execute >/dev/null 2>&1
+                            ;;
+                        hyprland)
+                            # Title-matched apply via the
+                            # agent: feed ids are folded
+                            # 64-bit addresses, so resolve
+                            # wid to its exact feed title
+                            # (id<TAB>title [<TAB>focused];
+                            # titles carry spaces but no
+                            # tabs) and let the agent
+                            # re-read `hyprctl clients -j`
+                            # and dispatch focuswindow/
+                            # closewindow by address only
+                            # on a unique exact title
+                            # match. Absent id / empty
+                            # title is counted unapplied,
+                            # never guessed; rc0 counts
+                            # applied even when the agent
+                            # refused a zero/duplicate
+                            # title match.
+                            title=
+                            if [ -f "$feed_file" ] && [ ! -L "$feed_file" ]; then
+                                title=$(awk -F '\t' -v wid="$wid" \
+                                    '($1 "") == (wid "") { print $2; exit }' \
+                                    "$feed_file" 2>/dev/null)
+                            fi
+                            if [ -z "$title" ]; then
+                                unapplied=$((unapplied + 1)); continue
+                            fi
+                            "$agent_bin" window-control --apply hyprland --request "$action:$wid" --title "$title" --hyprctl-bin "$hyprctl_bin" --execute >/dev/null 2>&1
                             ;;
                         *)
                             unapplied=$((unapplied + 1)); continue ;;

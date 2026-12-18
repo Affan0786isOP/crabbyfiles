@@ -58,7 +58,9 @@ def problems(root):
         '"$wmctrl_bin" -i -a', '"$wmctrl_bin" -i -c',
         'window-control --apply x11', '--request "$action:$wid"',
         'window-control --apply wayland', '--title "$title"',
-        "title-matched", "connection-local",
+        'window-control --apply hyprland',
+        '--hyprctl-bin "$hyprctl_bin"',
+        "title-matched", "connection-local", "folded 64-bit",
         "awk -F '\\t'", '($1 "") == (wid "")',
         "[con_id=$wid] focus", "[con_id=$wid] kill",
         "unapplied (feed", "refusing whole",
@@ -116,6 +118,7 @@ def problems(root):
     for needle in ["systemctl --user", "never run these as root",
                    "no live QEMU", "crabby-guest-sync.sh --once",
                    "window-control --apply wayland",
+                   "window-control --apply hyprland",
                    "title-matched"]:
         if needle not in readme:
             out.append(f"README.md missing {needle!r}")
