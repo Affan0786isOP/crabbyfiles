@@ -1299,6 +1299,846 @@ fn segment_distance(px: f32, py: f32, a: Point, b: Point) -> f32 {
     ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
 }
 
+/// One stop of a multi-stop gradient: `offset` in `0.0..=1.0`
+/// along the gradient axis (values outside are clamped when
+/// sampling), `color` the color at that offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: Color,
+}
+
+impl GradientStop {
+    pub fn new(offset: f32, color: Color) -> GradientStop {
+        GradientStop {
+            offset: if offset.is_finite() {
+                offset.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            color,
+        }
+    }
+}
+
+/// Sample a gradient at `t` (clamped to `0.0..=1.0`). Stops
+/// need not be sorted; an empty stop list samples transparent,
+/// a single stop samples that color everywhere. Between stops
+/// colors lerp linearly (the same lerp the vertical gradient
+/// quad uses, so CPU and recorded output agree in spirit).
+pub fn sample_gradient(stops: &[GradientStop], t: f32) -> Color {
+    if stops.is_empty() {
+        return Color::TRANSPARENT;
+    }
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut sorted: Vec<GradientStop> = stops.to_vec();
+    sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    if t <= sorted[0].offset {
+        return sorted[0].color;
+    }
+    let last = sorted[sorted.len() - 1];
+    if t >= last.offset {
+        return last.color;
+    }
+    for pair in sorted.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t >= a.offset && t <= b.offset {
+            let span = b.offset - a.offset;
+            let local = if span > 0.0 {
+                (t - a.offset) / span
+            } else {
+                0.0
+            };
+            return a.color.lerp(b.color, local);
+        }
+    }
+    last.color
+}
+
+/// Dash pattern for stroked lines/borders, in logical pixels:
+/// `on` painted, `off` skipped, repeating, starting `phase`
+/// pixels into the pattern (phase animates the marching-ants
+/// selection marquee). Non-positive/non-finite lengths degrade
+/// to a solid stroke.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DashPattern {
+    pub on: f32,
+    pub off: f32,
+    pub phase: f32,
+}
+
+impl DashPattern {
+    pub const DASHED: DashPattern = DashPattern {
+        on: 6.0,
+        off: 4.0,
+        phase: 0.0,
+    };
+    pub const DOTTED: DashPattern = DashPattern {
+        on: 1.5,
+        off: 3.0,
+        phase: 0.0,
+    };
+    pub const SOLID: DashPattern = DashPattern {
+        on: f32::INFINITY,
+        off: 0.0,
+        phase: 0.0,
+    };
+
+    pub fn new(on: f32, off: f32) -> DashPattern {
+        DashPattern {
+            on,
+            off,
+            phase: 0.0,
+        }
+    }
+    pub fn with_phase(mut self, phase: f32) -> DashPattern {
+        self.phase = if phase.is_finite() { phase } else { 0.0 };
+        self
+    }
+    fn is_solid(&self) -> bool {
+        !(self.on > 0.0) || !(self.off > 0.0) || !self.on.is_finite()
+    }
+    /// Is the stroke painted at arc-length `distance`?
+    pub fn is_on(&self, distance: f32) -> bool {
+        if self.is_solid() {
+            return true;
+        }
+        let period = self.on + self.off;
+        let d = (distance + self.phase).rem_euclid(period);
+        d < self.on
+    }
+    /// Painted sub-intervals of `[0, length]` as
+    /// `(start, end)` arc-length pairs, in order.
+    pub fn intervals(&self, length: f32) -> Vec<(f32, f32)> {
+        if !(length > 0.0) || !length.is_finite() {
+            return Vec::new();
+        }
+        if self.is_solid() {
+            return vec![(0.0, length)];
+        }
+        let period = self.on + self.off;
+        // Position of distance 0 inside the pattern.
+        let start = self.phase.rem_euclid(period);
+        let mut out = Vec::new();
+        let mut d = 0.0f32;
+        let mut pos = start;
+        // Bounded: each iteration advances by at least the
+        // smaller of on/off, both positive here.
+        while d < length {
+            if pos < self.on {
+                let end = (d + (self.on - pos)).min(length);
+                if end > d {
+                    out.push((d, end));
+                }
+                d = end;
+                pos = self.on;
+            } else {
+                let advance = period - pos;
+                d += advance;
+                pos = 0.0;
+            }
+        }
+        out
+    }
+}
+
+/// Point on a circle; angles are radians, 0 = +x axis,
+/// positive clockwise (screen coordinates, y down) — so
+/// `-FRAC_PI_2` is the top, where progress rings start.
+fn arc_point(center: Point, radius: f32, angle: f32) -> Point {
+    Point::new(
+        center.x + radius * angle.cos(),
+        center.y + radius * angle.sin(),
+    )
+}
+
+/// Segment count for approximating an arc/ellipse of the given
+/// radius and sweep so chord error stays sub-pixel, capped so
+/// huge radii cannot explode tile rasterization.
+fn arc_segments(radius: f32, sweep: f32) -> usize {
+    let by_sweep = (sweep.abs() / (std::f32::consts::PI / 24.0)).ceil() as usize;
+    let by_radius = (radius.abs() / 3.0).ceil() as usize;
+    by_sweep.max(by_radius).clamp(4, 128)
+}
+
+impl<'a> Painter<'a> {
+    /// Dashed/dotted straight line (round caps per dash, like
+    /// [`Painter::line`]). Recording mode decomposes into the
+    /// same dash segments, so CPU and GPU output match.
+    pub fn dashed_line(
+        &mut self,
+        from: Point,
+        to: Point,
+        width: f32,
+        color: Color,
+        dash: DashPattern,
+    ) {
+        let length = from.distance(to);
+        if !(length > 0.0) || !length.is_finite() {
+            // Zero-length: a dot, matching round-cap line().
+            self.line(from, to, width, color);
+            return;
+        }
+        let (ux, uy) = ((to.x - from.x) / length, (to.y - from.y) / length);
+        for (a, b) in dash.intervals(length) {
+            self.line(
+                Point::new(from.x + ux * a, from.y + uy * a),
+                Point::new(from.x + ux * b, from.y + uy * b),
+                width,
+                color,
+            );
+        }
+    }
+
+    /// Dashed border inside a rounded rectangle — the
+    /// selection marquee / drop-target outline. Dashes follow
+    /// arc length around the whole perimeter (corner arcs
+    /// included) so the pattern is continuous at corners;
+    /// animate `dash.phase` for marching ants.
+    pub fn dashed_border(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        color: Color,
+        dash: DashPattern,
+    ) {
+        if rect.is_empty() || width <= 0.0 || color.a == 0 {
+            return;
+        }
+        if dash.is_solid() {
+            self.border(rect, radius, width, color);
+            return;
+        }
+        // Walk the border path (inset by half width, like
+        // border()) as a dense polyline with cumulative length.
+        let half = width / 2.0;
+        let path = rect.inflate(-half);
+        if path.is_empty() {
+            self.border(rect, radius, width, color);
+            return;
+        }
+        let r = clamp_radius(rect, radius);
+        let pr = (r - half).max(0.0);
+        let corners = [
+            // (center, start angle) clockwise from top-left.
+            (
+                Point::new(path.left() + pr, path.top() + pr),
+                std::f32::consts::PI,
+            ),
+            (
+                Point::new(path.right() - pr, path.top() + pr),
+                -std::f32::consts::FRAC_PI_2,
+            ),
+            (Point::new(path.right() - pr, path.bottom() - pr), 0.0),
+            (
+                Point::new(path.left() + pr, path.bottom() - pr),
+                std::f32::consts::FRAC_PI_2,
+            ),
+        ];
+        let mut points: Vec<Point> = Vec::new();
+        if pr <= 0.0 {
+            points = vec![
+                Point::new(path.left(), path.top()),
+                Point::new(path.right(), path.top()),
+                Point::new(path.right(), path.bottom()),
+                Point::new(path.left(), path.bottom()),
+            ];
+        } else {
+            let segments = arc_segments(pr, std::f32::consts::FRAC_PI_2);
+            for (center, start) in corners {
+                for i in 0..=segments {
+                    let angle = start + std::f32::consts::FRAC_PI_2 * i as f32 / segments as f32;
+                    points.push(arc_point(center, pr, angle));
+                }
+            }
+        }
+        // Cumulative arc length, closed loop.
+        let n = points.len();
+        let mut cum = vec![0.0f32; n + 1];
+        for i in 0..n {
+            cum[i + 1] = cum[i] + points[i].distance(points[(i + 1) % n]);
+        }
+        let total = cum[n];
+        let point_at = |d: f32| -> Point {
+            let d = d.clamp(0.0, total);
+            let mut i = 0;
+            while i + 1 < n && cum[i + 1] < d {
+                i += 1;
+            }
+            let seg = cum[i + 1] - cum[i];
+            let t = if seg > 0.0 { (d - cum[i]) / seg } else { 0.0 };
+            let a = points[i];
+            let b = points[(i + 1) % n];
+            Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+        };
+        for (a, b) in dash.intervals(total) {
+            // Subdivide long dashes at path vertices so corner
+            // arcs are followed, not chorded across.
+            let mut d = a;
+            while d < b {
+                let next_vertex = cum
+                    .iter()
+                    .copied()
+                    .filter(|&c| c > d + 0.01 && c < b)
+                    .fold(b, f32::min);
+                self.line(point_at(d), point_at(next_vertex), width, color);
+                d = next_vertex;
+            }
+        }
+    }
+
+    /// Filled ellipse, anti-aliased. CPU mode uses the
+    /// implicit-function SDF; recording mode a polygon tile.
+    pub fn ellipse(&mut self, center: Point, rx: f32, ry: f32, color: Color) {
+        if !(rx > 0.0) || !(ry > 0.0) || color.a == 0 {
+            return;
+        }
+        if (rx - ry).abs() < 0.01 {
+            self.circle(center, rx, color);
+            return;
+        }
+        let (center, rx, ry) = (self.point_s(center), self.s(rx), self.s(ry));
+        if matches!(self.target, Target::Scene(_)) {
+            let segments = arc_segments(rx.max(ry), std::f32::consts::TAU);
+            let points: Vec<Point> = (0..segments)
+                .map(|i| {
+                    let a = std::f32::consts::TAU * i as f32 / segments as f32;
+                    Point::new(center.x + rx * a.cos(), center.y + ry * a.sin())
+                })
+                .collect();
+            self.polygon_phys(&points, color);
+            return;
+        }
+        let bounds = Rect::new(center.x - rx, center.y - ry, rx * 2.0, ry * 2.0);
+        self.rasterize(bounds, color, |px, py| ellipse_sdf(px, py, center, rx, ry));
+    }
+
+    /// Stroked ellipse outline, centered on the ellipse curve.
+    pub fn ellipse_border(&mut self, center: Point, rx: f32, ry: f32, width: f32, color: Color) {
+        if !(rx > 0.0) || !(ry > 0.0) || width <= 0.0 || color.a == 0 {
+            return;
+        }
+        if (rx - ry).abs() < 0.01 {
+            self.circle_border(center, rx, width, color);
+            return;
+        }
+        let (center, rx, ry, width) = (self.point_s(center), self.s(rx), self.s(ry), self.s(width));
+        if matches!(self.target, Target::Scene(_)) {
+            // Ring tile: outer loop bridged to reversed inner.
+            let segments = arc_segments(rx.max(ry), std::f32::consts::TAU);
+            let half = width / 2.0;
+            let mut points: Vec<Point> = (0..segments)
+                .map(|i| {
+                    let a = std::f32::consts::TAU * i as f32 / segments as f32;
+                    Point::new(
+                        center.x + (rx + half) * a.cos(),
+                        center.y + (ry + half) * a.sin(),
+                    )
+                })
+                .collect();
+            let inner: Vec<Point> = (0..segments)
+                .rev()
+                .map(|i| {
+                    let a = std::f32::consts::TAU * i as f32 / segments as f32;
+                    Point::new(
+                        center.x + (rx - half).max(0.0) * a.cos(),
+                        center.y + (ry - half).max(0.0) * a.sin(),
+                    )
+                })
+                .collect();
+            points.extend(inner);
+            self.polygon_phys(&points, color);
+            return;
+        }
+        let half = width / 2.0;
+        let bounds = Rect::new(
+            center.x - rx - half,
+            center.y - ry - half,
+            (rx + half) * 2.0,
+            (ry + half) * 2.0,
+        );
+        self.rasterize(bounds, color, |px, py| {
+            ellipse_sdf(px, py, center, rx, ry).abs() - half
+        });
+    }
+
+    /// Stroked circular arc from `start` sweeping `sweep`
+    /// radians (positive = clockwise, y down; negative sweeps
+    /// counter-clockwise). Round caps. The spinner /
+    /// progress-ring primitive; a full `TAU` sweep is a ring.
+    pub fn arc(
+        &mut self,
+        center: Point,
+        radius: f32,
+        start: f32,
+        sweep: f32,
+        width: f32,
+        color: Color,
+    ) {
+        if !(radius > 0.0) || width <= 0.0 || color.a == 0 || !start.is_finite() {
+            return;
+        }
+        let sweep = if sweep.is_finite() {
+            sweep.clamp(-std::f32::consts::TAU, std::f32::consts::TAU)
+        } else {
+            0.0
+        };
+        if sweep.abs() >= std::f32::consts::TAU - 0.001 {
+            self.circle_border(center, radius, width, color);
+            return;
+        }
+        let segments = arc_segments(radius, sweep);
+        let mut prev = arc_point(center, radius, start);
+        if sweep == 0.0 {
+            self.circle(prev, width / 2.0, color);
+            return;
+        }
+        for i in 1..=segments {
+            let angle = start + sweep * i as f32 / segments as f32;
+            let point = arc_point(center, radius, angle);
+            self.line(prev, point, width, color);
+            prev = point;
+        }
+    }
+
+    /// Filled pie wedge from `start` sweeping `sweep` radians
+    /// (clockwise positive). Full sweep is a disc.
+    pub fn pie(&mut self, center: Point, radius: f32, start: f32, sweep: f32, color: Color) {
+        if !(radius > 0.0) || color.a == 0 || !start.is_finite() {
+            return;
+        }
+        let sweep = if sweep.is_finite() {
+            sweep.clamp(-std::f32::consts::TAU, std::f32::consts::TAU)
+        } else {
+            0.0
+        };
+        if sweep.abs() >= std::f32::consts::TAU - 0.001 {
+            self.circle(center, radius, color);
+            return;
+        }
+        if sweep == 0.0 {
+            return;
+        }
+        let segments = arc_segments(radius, sweep);
+        let mut points = vec![center];
+        for i in 0..=segments {
+            points.push(arc_point(
+                center,
+                radius,
+                start + sweep * i as f32 / segments as f32,
+            ));
+        }
+        self.polygon(&points, color);
+    }
+
+    /// Filled ring segment between `inner` and `outer` radius
+    /// (donut slice) — the determinate progress ring with
+    /// flat radial ends. Full sweep is a complete ring.
+    pub fn ring_segment(
+        &mut self,
+        center: Point,
+        outer: f32,
+        inner: f32,
+        start: f32,
+        sweep: f32,
+        color: Color,
+    ) {
+        if !(outer > 0.0) || color.a == 0 || !start.is_finite() {
+            return;
+        }
+        let inner = inner.clamp(0.0, outer);
+        if inner <= 0.0 {
+            self.pie(center, outer, start, sweep, color);
+            return;
+        }
+        let sweep = if sweep.is_finite() {
+            sweep.clamp(-std::f32::consts::TAU, std::f32::consts::TAU)
+        } else {
+            0.0
+        };
+        if sweep == 0.0 {
+            return;
+        }
+        let segments = arc_segments(outer, sweep);
+        let mut points: Vec<Point> = (0..=segments)
+            .map(|i| arc_point(center, outer, start + sweep * i as f32 / segments as f32))
+            .collect();
+        points.extend(
+            (0..=segments)
+                .rev()
+                .map(|i| arc_point(center, inner, start + sweep * i as f32 / segments as f32)),
+        );
+        self.polygon(&points, color);
+    }
+
+    /// Stroked polyline through `points` with round joins and
+    /// caps; `closed` joins the last point back to the first.
+    pub fn polyline(&mut self, points: &[Point], width: f32, color: Color, closed: bool) {
+        if points.len() < 2 || width <= 0.0 || color.a == 0 {
+            if points.len() == 1 && width > 0.0 {
+                self.circle(points[0], width / 2.0, color);
+            }
+            return;
+        }
+        for pair in points.windows(2) {
+            self.line(pair[0], pair[1], width, color);
+        }
+        if closed {
+            self.line(points[points.len() - 1], points[0], width, color);
+        }
+    }
+
+    /// Stroked cubic Bezier, adaptively flattened to sub-pixel
+    /// chord error (recursion capped; degenerate control
+    /// points degrade to a line/dot, never a hang).
+    pub fn cubic_bezier(
+        &mut self,
+        p0: Point,
+        p1: Point,
+        p2: Point,
+        p3: Point,
+        width: f32,
+        color: Color,
+    ) {
+        if width <= 0.0 || color.a == 0 {
+            return;
+        }
+        let mut points = vec![p0];
+        flatten_cubic(p0, p1, p2, p3, 0.25, 0, &mut points);
+        self.polyline(&points, width, color, false);
+    }
+
+    /// Stroked quadratic Bezier (see [`Painter::cubic_bezier`]).
+    pub fn quadratic_bezier(&mut self, p0: Point, p1: Point, p2: Point, width: f32, color: Color) {
+        // Degree-elevate to cubic and reuse the flattener.
+        let c1 = Point::new(
+            p0.x + (p1.x - p0.x) * 2.0 / 3.0,
+            p0.y + (p1.y - p0.y) * 2.0 / 3.0,
+        );
+        let c2 = Point::new(
+            p2.x + (p1.x - p2.x) * 2.0 / 3.0,
+            p2.y + (p1.y - p2.y) * 2.0 / 3.0,
+        );
+        self.cubic_bezier(p0, c1, c2, p2, width, color);
+    }
+
+    /// Multi-stop linear gradient inside a rounded rectangle,
+    /// along `angle` radians (0 = left-to-right, `FRAC_PI_2`
+    /// = top-to-bottom, clockwise positive). The gradient axis
+    /// spans the rect's projection extent, CSS-style, so stops
+    /// 0 and 1 land on the extreme corners. CPU mode is exact
+    /// per-pixel; recording mode decomposes a square-corner
+    /// rect into clipped band polygons along the axis, and a
+    /// rounded rect into the vertical gradient quad sampled at
+    /// the top/bottom edge midpoints (labeled approximation —
+    /// the scene has no angled-gradient quad yet).
+    pub fn linear_gradient(&mut self, rect: Rect, radius: f32, angle: f32, stops: &[GradientStop]) {
+        if rect.is_empty() || stops.is_empty() || !angle.is_finite() {
+            return;
+        }
+        let (dx, dy) = (angle.cos(), angle.sin());
+        let center = rect.center();
+        // Half-extent of the rect projected on the axis.
+        let half = (rect.width() / 2.0 * dx.abs()) + (rect.height() / 2.0 * dy.abs());
+        if !(half > 0.0) {
+            return;
+        }
+        let t_at = |px: f32, py: f32| -> f32 {
+            (((px - center.x) * dx + (py - center.y) * dy) / (2.0 * half) + 0.5).clamp(0.0, 1.0)
+        };
+        if matches!(self.target, Target::Scene(_)) {
+            if radius > 0.5 {
+                let top = sample_gradient(stops, t_at(center.x, rect.top()));
+                let bottom = sample_gradient(stops, t_at(center.x, rect.bottom()));
+                self.rounded_rect_gradient(rect, radius, top, bottom);
+                return;
+            }
+            // Band polygons: strips perpendicular to the axis,
+            // clipped to the rect (Sutherland-Hodgman).
+            const BANDS: usize = 48;
+            let (px, py) = (-dy, dx); // perpendicular
+            let reach = rect.width().max(rect.height());
+            for i in 0..BANDS {
+                let t0 = i as f32 / BANDS as f32;
+                let t1 = (i + 1) as f32 / BANDS as f32;
+                let a0 = (t0 - 0.5) * 2.0 * half;
+                let a1 = (t1 - 0.5) * 2.0 * half;
+                let strip = [
+                    Point::new(
+                        center.x + dx * a0 - px * reach,
+                        center.y + dy * a0 - py * reach,
+                    ),
+                    Point::new(
+                        center.x + dx * a1 - px * reach,
+                        center.y + dy * a1 - py * reach,
+                    ),
+                    Point::new(
+                        center.x + dx * a1 + px * reach,
+                        center.y + dy * a1 + py * reach,
+                    ),
+                    Point::new(
+                        center.x + dx * a0 + px * reach,
+                        center.y + dy * a0 + py * reach,
+                    ),
+                ];
+                let clipped = clip_polygon_to_rect(&strip, rect);
+                if clipped.len() >= 3 {
+                    let color = sample_gradient(stops, (t0 + t1) / 2.0);
+                    self.polygon(&clipped, color);
+                }
+            }
+            return;
+        }
+        let (rect_d, radius_d) = (self.rect_s(rect), self.s(radius));
+        // Sample in logical space: convert device pixel back.
+        let k = self.scale.get();
+        self.gradient_phys(rect_d, radius_d, |px, py| {
+            sample_gradient(stops, t_at(px / k, py / k))
+        });
+    }
+
+    /// Multi-stop radial gradient inside a rounded rectangle,
+    /// centered at `center` (logical pixels) reaching stop 1
+    /// at `radius` logical pixels. CPU mode exact per-pixel;
+    /// recording mode draws concentric clipped discs from the
+    /// outside in (square corners), or the vertical gradient
+    /// approximation for rounded corners (labeled, as
+    /// [`Painter::linear_gradient`]).
+    pub fn radial_gradient(
+        &mut self,
+        rect: Rect,
+        corner_radius: f32,
+        center: Point,
+        radius: f32,
+        stops: &[GradientStop],
+    ) {
+        if rect.is_empty() || stops.is_empty() || !(radius > 0.0) {
+            return;
+        }
+        if matches!(self.target, Target::Scene(_)) {
+            if corner_radius > 0.5 {
+                let top = sample_gradient(
+                    stops,
+                    ((center.y - rect.top()).abs() / radius).clamp(0.0, 1.0),
+                );
+                let bottom = sample_gradient(
+                    stops,
+                    ((rect.bottom() - center.y).abs() / radius).clamp(0.0, 1.0),
+                );
+                self.rounded_rect_gradient(rect, corner_radius, top, bottom);
+                return;
+            }
+            const RINGS: usize = 48;
+            self.push_clip(rect);
+            // Base: outermost stop everywhere, then discs inward.
+            self.fill_rect(rect, sample_gradient(stops, 1.0));
+            for i in (0..RINGS).rev() {
+                let t = i as f32 / RINGS as f32;
+                self.circle(
+                    center,
+                    radius * (i + 1) as f32 / RINGS as f32,
+                    sample_gradient(stops, t),
+                );
+            }
+            self.pop_clip();
+            return;
+        }
+        let (rect_d, radius_d) = (self.rect_s(rect), self.s(corner_radius));
+        let k = self.scale.get();
+        self.gradient_phys(rect_d, radius_d, |px, py| {
+            let (lx, ly) = (px / k, py / k);
+            let d = ((lx - center.x).powi(2) + (ly - center.y).powi(2)).sqrt();
+            sample_gradient(stops, (d / radius).clamp(0.0, 1.0))
+        });
+    }
+
+    /// Per-pixel gradient fill of a rounded rect (device px),
+    /// color from `color_at(device_x, device_y)`, coverage
+    /// from the rounded-rect SDF — the shared engine behind
+    /// the angled/radial gradients, mirroring
+    /// `rounded_rect_gradient_phys`.
+    fn gradient_phys<F: Fn(f32, f32) -> Color>(&mut self, rect: Rect, radius: f32, color_at: F) {
+        if rect.is_empty() {
+            return;
+        }
+        let r = clamp_radius(rect, radius);
+        let region = match rect.inflate(1.0).intersect(self.clip) {
+            Some(region) => region,
+            None => return,
+        };
+        let cx0 = (region.left().floor() as i32).max((self.clip.left() - 0.5).ceil() as i32);
+        let cy0 = (region.top().floor() as i32).max((self.clip.top() - 0.5).ceil() as i32);
+        let cx1 = (region.right().ceil() as i32).min((self.clip.right() - 0.5).ceil() as i32);
+        let cy1 = (region.bottom().ceil() as i32).min((self.clip.bottom() - 0.5).ceil() as i32);
+        for y in cy0..cy1 {
+            let cy = y as f32 + 0.5;
+            for x in cx0..cx1 {
+                let cx = x as f32 + 0.5;
+                let d = rounded_rect_sdf(cx, cy, rect, r);
+                let mut coverage = (0.5 - d).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                if !self.rounded_clips.is_empty() {
+                    coverage *= self.rounded_clip_coverage(cx, cy);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                }
+                let color = color_at(cx, cy);
+                if color.a == 0 {
+                    continue;
+                }
+                self.fb().set_pixel(x, y, color.scale_alpha(coverage));
+            }
+        }
+    }
+
+    /// Transparency checkerboard (image viewer / paint canvas
+    /// backdrop): alternating `light`/`dark` squares of
+    /// `cell` logical pixels, anchored to the rect's top-left
+    /// so it does not swim when the rect moves by whole cells.
+    /// Exact in both modes (decomposes to fill_rect cells).
+    pub fn checkerboard(&mut self, rect: Rect, cell: f32, light: Color, dark: Color) {
+        if rect.is_empty() || !(cell > 0.0) || !cell.is_finite() {
+            return;
+        }
+        self.fill_rect(rect, light);
+        let cols = (rect.width() / cell).ceil() as i32;
+        let rows = (rect.height() / cell).ceil() as i32;
+        // Cap cell count so a tiny cell on a huge rect cannot
+        // explode into millions of quads; below the cap the
+        // board is visually solid anyway.
+        if cols.saturating_mul(rows) > 65_536 {
+            return;
+        }
+        self.push_clip(rect);
+        for row in 0..rows {
+            for col in 0..cols {
+                if (row + col) % 2 == 1 {
+                    self.fill_rect(
+                        Rect::new(
+                            rect.left() + col as f32 * cell,
+                            rect.top() + row as f32 * cell,
+                            cell,
+                            cell,
+                        ),
+                        dark,
+                    );
+                }
+            }
+        }
+        self.pop_clip();
+    }
+
+    /// Two-tone focus ring: an `outer` border just outside
+    /// `rect` and an `inner` border just inside it, so the
+    /// ring stays visible on any background (WinUI focus
+    /// visual). `width` is each ring's thickness.
+    pub fn focus_ring(&mut self, rect: Rect, radius: f32, width: f32, inner: Color, outer: Color) {
+        if rect.is_empty() || width <= 0.0 {
+            return;
+        }
+        self.border(rect.inflate(width), radius + width, width, outer);
+        self.border(rect, radius, width, inner);
+    }
+}
+
+/// Ellipse signed distance approximation (implicit function
+/// over gradient magnitude), accurate near the curve where
+/// the 1px AA band reads it — same technique as the
+/// per-corner radii SDF.
+fn ellipse_sdf(px: f32, py: f32, center: Point, rx: f32, ry: f32) -> f32 {
+    let (dx, dy) = (px - center.x, py - center.y);
+    let f = (dx / rx).powi(2) + (dy / ry).powi(2) - 1.0;
+    let grad = ((2.0 * dx / (rx * rx)).powi(2) + (2.0 * dy / (ry * ry)).powi(2)).sqrt();
+    if grad > 0.0 {
+        f / grad
+    } else {
+        -rx.min(ry)
+    }
+}
+
+/// Adaptive cubic flattening: subdivide until both control
+/// points lie within `tolerance` of the chord (or depth 12).
+fn flatten_cubic(
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    p3: Point,
+    tolerance: f32,
+    depth: u32,
+    out: &mut Vec<Point>,
+) {
+    let flat = segment_distance(p1.x, p1.y, p0, p3).max(segment_distance(p2.x, p2.y, p0, p3));
+    if flat <= tolerance || depth >= 12 {
+        out.push(p3);
+        return;
+    }
+    let mid = |a: Point, b: Point| Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    let (a, b, c) = (mid(p0, p1), mid(p1, p2), mid(p2, p3));
+    let (d, e) = (mid(a, b), mid(b, c));
+    let m = mid(d, e);
+    flatten_cubic(p0, a, d, m, tolerance, depth + 1, out);
+    flatten_cubic(m, e, c, p3, tolerance, depth + 1, out);
+}
+
+/// Sutherland-Hodgman clip of a polygon to an axis-aligned
+/// rect (recording-mode gradient bands).
+fn clip_polygon_to_rect(points: &[Point], rect: Rect) -> Vec<Point> {
+    let mut poly: Vec<Point> = points.to_vec();
+    // (keep predicate axis, bound, keep greater?)
+    let edges: [(bool, f32, bool); 4] = [
+        (true, rect.left(), true),
+        (true, rect.right(), false),
+        (false, rect.top(), true),
+        (false, rect.bottom(), false),
+    ];
+    for (is_x, bound, keep_greater) in edges {
+        if poly.is_empty() {
+            break;
+        }
+        let coord = |p: Point| if is_x { p.x } else { p.y };
+        let inside = |p: Point| {
+            if keep_greater {
+                coord(p) >= bound
+            } else {
+                coord(p) <= bound
+            }
+        };
+        let mut next = Vec::with_capacity(poly.len() + 1);
+        for i in 0..poly.len() {
+            let cur = poly[i];
+            let prev = poly[(i + poly.len() - 1) % poly.len()];
+            if inside(cur) {
+                if !inside(prev) {
+                    next.push(edge_intersect(prev, cur, is_x, bound));
+                }
+                next.push(cur);
+            } else if inside(prev) {
+                next.push(edge_intersect(prev, cur, is_x, bound));
+            }
+        }
+        poly = next;
+    }
+    poly
+}
+
+fn edge_intersect(a: Point, b: Point, is_x: bool, bound: f32) -> Point {
+    let (ca, cb) = if is_x { (a.x, b.x) } else { (a.y, b.y) };
+    let t = if (cb - ca).abs() > f32::EPSILON {
+        ((bound - ca) / (cb - ca)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1779,5 +2619,422 @@ mod tests {
         assert_eq!(fb.get_pixel(50, 50), Color::BLACK);
         assert_eq!(fb.get_pixel(27, 27), Color::WHITE, "inner corner cut");
         assert_eq!(fb.get_pixel(10, 50), Color::WHITE, "outside inner box");
+    }
+
+    #[test]
+    fn gradient_sampling() {
+        let stops = [
+            GradientStop::new(1.0, Color::WHITE),
+            GradientStop::new(0.0, Color::BLACK),
+            GradientStop::new(0.5, Color::rgb(255, 0, 0)),
+        ];
+        assert_eq!(sample_gradient(&stops, 0.0), Color::BLACK);
+        assert_eq!(sample_gradient(&stops, 0.5), Color::rgb(255, 0, 0));
+        assert_eq!(sample_gradient(&stops, 1.0), Color::WHITE);
+        assert_eq!(sample_gradient(&stops, -1.0), Color::BLACK);
+        assert_eq!(sample_gradient(&[], 0.5), Color::TRANSPARENT);
+        let mid = sample_gradient(&stops, 0.25);
+        assert!(mid.r > 100 && mid.g < 10, "black->red midpoint {mid:?}");
+    }
+
+    #[test]
+    fn dash_intervals_and_phase() {
+        let dash = DashPattern::new(6.0, 4.0);
+        assert_eq!(
+            dash.intervals(25.0),
+            vec![(0.0, 6.0), (10.0, 16.0), (20.0, 25.0)]
+        );
+        assert!(dash.is_on(3.0) && !dash.is_on(8.0) && dash.is_on(13.0));
+        let phased = dash.with_phase(8.0);
+        // Starts 8 into the pattern: 2 off, then on at 2..8.
+        assert_eq!(
+            phased.intervals(12.0),
+            vec![(2.0, 8.0), (12.0, 12.0)]
+                .into_iter()
+                .filter(|(a, b)| b > a)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(DashPattern::SOLID.intervals(10.0), vec![(0.0, 10.0)]);
+        assert!(DashPattern::new(0.0, 0.0).is_on(123.0));
+        assert!(dash.intervals(0.0).is_empty());
+    }
+
+    #[test]
+    fn dashed_line_has_gaps() {
+        let mut fb = fb_with_bg(60, 20);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.dashed_line(
+                Point::new(2.0, 10.0),
+                Point::new(58.0, 10.0),
+                3.0,
+                Color::BLACK,
+                DashPattern::new(8.0, 8.0),
+            );
+        }
+        assert_eq!(fb.get_pixel(5, 10), Color::BLACK, "first dash");
+        assert_eq!(fb.get_pixel(14, 10), Color::WHITE, "gap");
+        assert_eq!(fb.get_pixel(21, 10), Color::BLACK, "second dash");
+    }
+
+    #[test]
+    fn dashed_border_marquee() {
+        let mut fb = fb_with_bg(80, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.dashed_border(
+                Rect::new(10.0, 10.0, 60.0, 40.0),
+                6.0,
+                2.0,
+                Color::BLACK,
+                DashPattern::new(8.0, 8.0),
+            );
+        }
+        assert_eq!(fb.get_pixel(40, 30), Color::WHITE, "interior hollow");
+        // Some top-edge pixels painted, some gap: not solid.
+        let painted = (15..65)
+            .filter(|&x| fb.get_pixel(x, 10) == Color::BLACK)
+            .count();
+        assert!(
+            painted > 5 && painted < 45,
+            "dashed top edge painted={painted}"
+        );
+    }
+
+    #[test]
+    fn ellipse_and_border() {
+        let mut fb = fb_with_bg(80, 50);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.ellipse(Point::new(40.0, 25.0), 30.0, 12.0, Color::BLACK);
+        }
+        assert_eq!(fb.get_pixel(40, 25), Color::BLACK);
+        assert_eq!(fb.get_pixel(68, 25), Color::BLACK, "wide axis reaches");
+        assert_eq!(fb.get_pixel(40, 8), Color::WHITE, "short axis does not");
+        assert_eq!(fb.get_pixel(66, 14), Color::WHITE, "corner outside curve");
+
+        let mut fb = fb_with_bg(80, 50);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.ellipse_border(Point::new(40.0, 25.0), 30.0, 12.0, 2.0, Color::BLACK);
+        }
+        assert_eq!(fb.get_pixel(40, 25), Color::WHITE, "hollow");
+        assert!(
+            fb.get_pixel(40, 13).r < 20,
+            "top of ring {:?}",
+            fb.get_pixel(40, 13)
+        );
+    }
+
+    #[test]
+    fn arc_pie_and_ring_segment() {
+        // Quarter arc top -> right (start -pi/2, sweep +pi/2).
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.arc(
+                Point::new(30.0, 30.0),
+                20.0,
+                -std::f32::consts::FRAC_PI_2,
+                std::f32::consts::FRAC_PI_2,
+                4.0,
+                Color::BLACK,
+            );
+        }
+        assert_eq!(fb.get_pixel(30, 10), Color::BLACK, "arc top");
+        assert_eq!(fb.get_pixel(50, 30), Color::BLACK, "arc right");
+        assert_eq!(fb.get_pixel(30, 50), Color::WHITE, "no bottom arc");
+        assert_eq!(fb.get_pixel(30, 30), Color::WHITE, "hollow center");
+
+        // Half pie to the right.
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.pie(
+                Point::new(30.0, 30.0),
+                20.0,
+                -std::f32::consts::FRAC_PI_2,
+                std::f32::consts::PI,
+                Color::BLACK,
+            );
+        }
+        assert_eq!(fb.get_pixel(42, 30), Color::BLACK, "right half filled");
+        assert_eq!(fb.get_pixel(18, 30), Color::WHITE, "left half empty");
+
+        // Ring segment: top quarter, hollow middle.
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.ring_segment(
+                Point::new(30.0, 30.0),
+                22.0,
+                14.0,
+                -std::f32::consts::FRAC_PI_2,
+                std::f32::consts::FRAC_PI_2,
+                Color::BLACK,
+            );
+        }
+        assert_eq!(fb.get_pixel(43, 17), Color::BLACK, "on the ring band");
+        assert_eq!(fb.get_pixel(30, 30), Color::WHITE, "donut hole");
+        assert_eq!(fb.get_pixel(17, 43), Color::WHITE, "outside sweep");
+    }
+
+    #[test]
+    fn polyline_and_bezier() {
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.polyline(
+                &[
+                    Point::new(5.0, 50.0),
+                    Point::new(30.0, 10.0),
+                    Point::new(55.0, 50.0),
+                ],
+                3.0,
+                Color::BLACK,
+                false,
+            );
+        }
+        assert_eq!(fb.get_pixel(30, 10), Color::BLACK, "apex join");
+        assert_eq!(fb.get_pixel(30, 50), Color::WHITE, "open polyline");
+
+        let mut fb = fb_with_bg(80, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            // Symmetric arch peaking near y=15 at x=40.
+            p.cubic_bezier(
+                Point::new(5.0, 50.0),
+                Point::new(5.0, 5.0),
+                Point::new(75.0, 5.0),
+                Point::new(75.0, 50.0),
+                3.0,
+                Color::BLACK,
+            );
+            p.quadratic_bezier(
+                Point::new(5.0, 55.0),
+                Point::new(40.0, 35.0),
+                Point::new(75.0, 55.0),
+                2.0,
+                Color::rgb(255, 0, 0),
+            );
+        }
+        let arch = (10..30).any(|y| fb.get_pixel(40, y) == Color::BLACK);
+        assert!(arch, "bezier arch crosses center column");
+        assert_eq!(fb.get_pixel(40, 50), Color::WHITE, "under the arch");
+    }
+
+    #[test]
+    fn linear_and_radial_gradients() {
+        let stops = [
+            GradientStop::new(0.0, Color::BLACK),
+            GradientStop::new(1.0, Color::WHITE),
+        ];
+        // Horizontal: dark left, light right, uniform vertically.
+        let mut fb = fb_with_bg(60, 40);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.linear_gradient(Rect::new(0.0, 0.0, 60.0, 40.0), 0.0, 0.0, &stops);
+        }
+        assert!(
+            fb.get_pixel(2, 20).r < 30,
+            "left dark {:?}",
+            fb.get_pixel(2, 20)
+        );
+        assert!(fb.get_pixel(57, 20).r > 225, "right light");
+        assert_eq!(
+            fb.get_pixel(30, 5),
+            fb.get_pixel(30, 35),
+            "vertical uniform"
+        );
+
+        // Diagonal rounded: corners cut, center mid-gray.
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.linear_gradient(
+                Rect::new(5.0, 5.0, 50.0, 50.0),
+                12.0,
+                std::f32::consts::FRAC_PI_4,
+                &stops,
+            );
+        }
+        assert_eq!(fb.get_pixel(5, 5), Color::WHITE, "rounded corner cut");
+        let center = fb.get_pixel(30, 30);
+        assert!(center.r > 100 && center.r < 155, "center mid {center:?}");
+
+        // Radial: center dark, edge light.
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.radial_gradient(
+                Rect::new(0.0, 0.0, 60.0, 60.0),
+                0.0,
+                Point::new(30.0, 30.0),
+                30.0,
+                &stops,
+            );
+        }
+        assert!(fb.get_pixel(30, 30).r < 30, "center dark");
+        assert!(fb.get_pixel(57, 30).r > 200, "edge light");
+    }
+
+    #[test]
+    fn checkerboard_and_focus_ring() {
+        let mut fb = fb_with_bg(40, 40);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.checkerboard(
+                Rect::new(0.0, 0.0, 40.0, 40.0),
+                10.0,
+                Color::WHITE,
+                Color::rgb(180, 180, 180),
+            );
+        }
+        assert_eq!(fb.get_pixel(5, 5), Color::WHITE);
+        assert_eq!(fb.get_pixel(15, 5), Color::rgb(180, 180, 180));
+        assert_eq!(fb.get_pixel(15, 15), Color::WHITE);
+        assert_eq!(fb.get_pixel(25, 15), Color::rgb(180, 180, 180));
+
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.focus_ring(
+                Rect::new(15.0, 15.0, 30.0, 30.0),
+                4.0,
+                2.0,
+                Color::WHITE,
+                Color::BLACK,
+            );
+        }
+        assert_eq!(fb.get_pixel(30, 13), Color::BLACK, "outer ring above rect");
+        assert_eq!(fb.get_pixel(30, 15), Color::WHITE, "inner ring inside edge");
+        assert_eq!(fb.get_pixel(30, 30), Color::WHITE, "interior untouched");
+    }
+
+    #[test]
+    fn new_primitives_record_to_scene() {
+        // Recording mode must not panic and must emit quads for
+        // every new primitive (CPU/GPU parity contract).
+        let mut scene = Scene::new(120, 90);
+        {
+            let mut p = Painter::recording(&mut scene);
+            p.dashed_line(
+                Point::new(0.0, 0.0),
+                Point::new(100.0, 0.0),
+                2.0,
+                Color::BLACK,
+                DashPattern::DASHED,
+            );
+            p.dashed_border(
+                Rect::new(5.0, 5.0, 80.0, 50.0),
+                8.0,
+                2.0,
+                Color::BLACK,
+                DashPattern::DOTTED,
+            );
+            p.ellipse(Point::new(60.0, 45.0), 30.0, 15.0, Color::BLACK);
+            p.ellipse_border(Point::new(60.0, 45.0), 35.0, 20.0, 2.0, Color::BLACK);
+            p.arc(Point::new(30.0, 30.0), 18.0, 0.0, 2.0, 3.0, Color::BLACK);
+            p.pie(Point::new(90.0, 30.0), 15.0, 0.0, 1.5, Color::BLACK);
+            p.ring_segment(Point::new(90.0, 65.0), 18.0, 10.0, 0.0, 3.0, Color::BLACK);
+            p.polyline(
+                &[
+                    Point::new(0.0, 80.0),
+                    Point::new(40.0, 60.0),
+                    Point::new(80.0, 80.0),
+                ],
+                2.0,
+                Color::BLACK,
+                true,
+            );
+            p.cubic_bezier(
+                Point::new(0.0, 90.0),
+                Point::new(30.0, 40.0),
+                Point::new(90.0, 40.0),
+                Point::new(120.0, 90.0),
+                2.0,
+                Color::BLACK,
+            );
+            let stops = [
+                GradientStop::new(0.0, Color::BLACK),
+                GradientStop::new(1.0, Color::WHITE),
+            ];
+            p.linear_gradient(Rect::new(0.0, 0.0, 60.0, 30.0), 0.0, 0.6, &stops);
+            p.linear_gradient(Rect::new(60.0, 0.0, 60.0, 30.0), 8.0, 0.0, &stops);
+            p.radial_gradient(
+                Rect::new(0.0, 45.0, 60.0, 45.0),
+                0.0,
+                Point::new(30.0, 67.0),
+                30.0,
+                &stops,
+            );
+            p.checkerboard(
+                Rect::new(60.0, 45.0, 60.0, 45.0),
+                8.0,
+                Color::WHITE,
+                Color::BLACK,
+            );
+            p.focus_ring(
+                Rect::new(20.0, 20.0, 40.0, 30.0),
+                6.0,
+                2.0,
+                Color::WHITE,
+                Color::BLACK,
+            );
+        }
+        scene.finish();
+        assert!(scene.stats().quads > 100, "quads {}", scene.stats().quads);
+        // CPU replay of the recorded scene paints something.
+        let mut fb = Framebuffer::new(120, 90);
+        fb.fill(Color::WHITE);
+        scene.render_cpu(&mut fb);
+        let painted = fb
+            .pixels()
+            .iter()
+            .filter(|&&px| px != Color::WHITE.to_argb_u32())
+            .count();
+        assert!(painted > 500, "replayed painted pixels {painted}");
+    }
+
+    #[test]
+    fn degenerate_primitives_do_not_panic() {
+        let mut fb = fb_with_bg(30, 30);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.ellipse(Point::new(15.0, 15.0), 0.0, -3.0, Color::BLACK);
+            p.arc(
+                Point::new(15.0, 15.0),
+                f32::NAN,
+                0.0,
+                1.0,
+                2.0,
+                Color::BLACK,
+            );
+            p.pie(
+                Point::new(15.0, 15.0),
+                10.0,
+                0.0,
+                f32::INFINITY,
+                Color::BLACK,
+            );
+            p.ring_segment(Point::new(15.0, 15.0), 10.0, 99.0, 0.0, 1.0, Color::BLACK);
+            p.polyline(&[], 2.0, Color::BLACK, true);
+            p.cubic_bezier(
+                Point::new(5.0, 5.0),
+                Point::new(5.0, 5.0),
+                Point::new(5.0, 5.0),
+                Point::new(5.0, 5.0),
+                2.0,
+                Color::BLACK,
+            );
+            p.linear_gradient(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0, f32::NAN, &[]);
+            p.checkerboard(
+                Rect::new(0.0, 0.0, 30.0, 30.0),
+                0.001,
+                Color::WHITE,
+                Color::BLACK,
+            );
+            p.dashed_border(Rect::ZERO, 4.0, 2.0, Color::BLACK, DashPattern::DASHED);
+        }
     }
 }

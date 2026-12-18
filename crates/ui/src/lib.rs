@@ -13,6 +13,7 @@ pub mod animation;
 pub mod atspi;
 #[cfg(unix)]
 pub mod atspi_server;
+pub mod controls;
 pub mod density;
 pub mod dialog;
 pub mod focus;
@@ -71,4 +72,9 @@ pub use semantics::{
 pub use a11y_wiring::{enrich_semantics, publish_semantics, A11ySurface, FocusRing, NavResult};
 pub use input_aids::{
     key_code, modifier_for_key, DeliveredKey, InputAids, KeyDownOutcome, KeyUpOutcome,
+};
+
+pub use controls::{
+    ProgressBar, ProgressRing, Scrollbar, SegmentedControl, Slider, SliderKey, Spinner,
+    ToggleSwitch,
 };
