@@ -17,8 +17,10 @@ Type=simple
 # events are not captured or claimed.
 # Host window focus/close requests are queued by the daemon
 # in %t/crabby-guest/window-control.seam; the sync unit
-# applies them via wmctrl/swaymsg where the feed id maps
-# directly (Hyprland/native-Wayland ids do not).
+# applies them natively via the agent for the x11 feed
+# (no wmctrl needed), via wmctrl/swaymsg for those feeds
+# where the id maps directly (Hyprland/native-Wayland
+# ids do not).
 RuntimeDirectory=crabby-guest
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/bin/mkdir -p %h/.local/share/crabby/guest-agent/files-inbox %h/.local/share/crabby/guest-agent/files-outbox

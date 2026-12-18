@@ -56,6 +56,7 @@ def problems(root):
         "--window-control apply|none", "window_control=apply",
         "window-control.seam", "window-control.applied",
         '"$wmctrl_bin" -i -a', '"$wmctrl_bin" -i -c',
+        'window-control --apply x11', '--request "$action:$wid"',
         "[con_id=$wid] focus", "[con_id=$wid] kill",
         "unapplied (feed", "refusing whole",
     ]:

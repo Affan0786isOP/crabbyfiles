@@ -30,6 +30,9 @@ use crabby_compat::window_feed::{
 };
 use crabby_compat::x11_clipboard::{read_x11_clipboard, serve_x11_clipboard};
 use crabby_compat::x11_enum::enumerate_x11_windows;
+use crabby_compat::x11_window_control::{
+    apply_x11_window_control, WindowControlAction, MAX_WINDOW_CONTROL_REQUESTS,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -61,6 +64,9 @@ usage:
   crabby-guest-agent drag-drop --dir DIR --clear [--execute]
   crabby-guest-agent drag-drop --dir DIR --show-inbox
   crabby-guest-agent drag-drop --dir DIR --sync-drop DROP_DIR [--execute]
+  crabby-guest-agent window-control --apply x11 [--display DISPLAY]
+                     --request focus:ID [--request close:ID ...]
+                     [--execute]
   crabby-guest-agent --help
 
   --socket PATH        connect to an existing Unix socket (host serve end)
@@ -140,6 +146,17 @@ without writing; --execute writes atomically (0600), sync
 printing counts only. Names only: nothing is materialized as
 files.
 
+window-control: apply host focus/close requests to guest
+windows natively. --apply x11 sends EWMH client messages
+(_NET_ACTIVE_WINDOW / _NET_CLOSE_WINDOW) to the window
+manager over the display socket (local displays only;
+--display overrides $DISPLAY). Dry run prints the plan and
+connects nothing; --execute sends, printing counts only.
+Only ids the WM lists in _NET_CLIENT_LIST are acted on —
+unknown ids are refused, never guessed — and the WM may
+still ignore a request; the host confirms via window
+announcements.
+
 Without seams only the heartbeat cap is offered: this build has
 no display protocol, and the agent never invents windows,
 clipboard contents, or drag offers. File transfer is likewise
@@ -147,8 +164,9 @@ opt-in: the file-transfer and file-resume caps are offered
 only with --file-inbox and/or --file-outbox configured. Window
 control is likewise opt-in: the window-control cap is offered
 only with both --windows-feed and --window-control-file, and the
-agent records requests for a bridge — it never focuses or closes
-a window itself.";
+serving agent records requests for a bridge rather than acting
+on them; applying them natively is the separate window-control
+subcommand above, run explicitly with --execute.";
 
 struct Args {
     socket: Option<PathBuf>,
@@ -1226,6 +1244,155 @@ fn run_drag_drop(args: &[String]) -> ExitCode {
     }
 }
 
+struct WindowControlArgs {
+    display: String,
+    requests: Vec<(WindowControlAction, u32)>,
+    execute: bool,
+}
+
+/// One `--request focus:ID` / `--request close:ID` value.
+/// The id must be canonical decimal — no sign, spaces, hex,
+/// or leading zeros — nonzero, and fit a `u32`; anything
+/// else is a usage error, never a guessed window.
+fn parse_window_control_request(v: &str) -> Result<(WindowControlAction, u32), String> {
+    let bad =
+        || format!("--request needs focus:ID or close:ID with a decimal window id, got {v:?}");
+    let (action, id) = v.split_once(':').ok_or_else(bad)?;
+    let action = WindowControlAction::parse(action).map_err(|_| bad())?;
+    if id.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || (id.len() > 1 && id.starts_with('0'))
+    {
+        return Err(bad());
+    }
+    let id: u32 = id.parse().map_err(|_| bad())?;
+    if id == 0 {
+        return Err(format!("--request window id must be nonzero, got {v:?}"));
+    }
+    Ok((action, id))
+}
+
+fn parse_window_control_args(
+    args: &[String],
+    env_display: Option<String>,
+) -> Result<WindowControlArgs, String> {
+    let mut apply: Option<()> = None;
+    let mut display: Option<String> = None;
+    let mut requests: Vec<(WindowControlAction, u32)> = Vec::new();
+    let mut execute = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--apply" | "--display" | "--request" => {
+                // --request is the one repeatable flag; the
+                // others may not repeat.
+                if arg == "--apply" && apply.is_some() {
+                    return Err("--apply given twice".into());
+                }
+                if arg == "--display" && display.is_some() {
+                    return Err("--display given twice".into());
+                }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("{arg} needs a value"))?;
+                match arg {
+                    "--apply" => {
+                        if v != "x11" {
+                            return Err(format!(
+                                "--apply needs x11 (the only supported \
+                                 window-control backend), got {v:?}"
+                            ));
+                        }
+                        apply = Some(());
+                    }
+                    "--display" => {
+                        if v.trim().is_empty() {
+                            return Err("--display needs a display name, got an empty value".into());
+                        }
+                        display = Some(v);
+                    }
+                    _ => requests.push(parse_window_control_request(&v)?),
+                }
+            }
+            "--execute" => {
+                if execute {
+                    return Err("--execute given twice".into());
+                }
+                execute = true;
+            }
+            other => return Err(format!("unknown window-control argument {other:?}")),
+        }
+        i += 1;
+    }
+    if apply.is_none() {
+        return Err("window-control needs --apply x11".into());
+    }
+    if requests.is_empty() {
+        return Err("window-control needs at least one --request focus:ID or close:ID".into());
+    }
+    if requests.len() > MAX_WINDOW_CONTROL_REQUESTS {
+        return Err(format!(
+            "{} window-control requests, over the {MAX_WINDOW_CONTROL_REQUESTS} cap",
+            requests.len()
+        ));
+    }
+    let display = display
+        .or(env_display)
+        .ok_or("window-control needs --display DISPLAY or $DISPLAY set")?;
+    Ok(WindowControlArgs {
+        display,
+        requests,
+        execute,
+    })
+}
+
+fn run_window_control(args: &[String]) -> ExitCode {
+    let env_display = std::env::var("DISPLAY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let parsed = match parse_window_control_args(args, env_display) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("crabby-guest-agent window-control: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if !parsed.execute {
+        for (action, id) in &parsed.requests {
+            println!(
+                "dry run: would {} window {} on {} via a native X11/EWMH client message",
+                action.label(),
+                id,
+                parsed.display
+            );
+        }
+        eprintln!(
+            "dry run: {} window-control request(s); nothing connected; \
+             re-run with --execute to apply",
+            parsed.requests.len()
+        );
+        return ExitCode::SUCCESS;
+    }
+    match apply_x11_window_control(&parsed.display, &parsed.requests) {
+        Ok(report) => {
+            // Counts only; a refused unknown id is reported,
+            // not a failure.
+            println!(
+                "window-control applied={} refused={}",
+                report.applied, report.refused_unknown
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("crabby-guest-agent window-control: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args = match utf8_args(raw.into_iter()) {
@@ -1243,6 +1410,9 @@ fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("drag-drop") {
         return run_drag_drop(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("window-control") {
+        return run_window_control(&args[1..]);
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         if args.len() == 1 {
@@ -1835,5 +2005,191 @@ mod tests {
         ] {
             assert!(parse_args(&bad).is_err(), "must refuse {bad:?}");
         }
+    }
+
+    #[test]
+    fn window_control_subcommand_args_parse_and_refuse() {
+        let ok = parse_window_control_args(
+            &[
+                "--apply".into(),
+                "x11".into(),
+                "--display".into(),
+                ":0".into(),
+                "--request".into(),
+                "focus:513".into(),
+                "--request".into(),
+                "close:514".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.display, ":0");
+        assert_eq!(
+            ok.requests,
+            vec![
+                (WindowControlAction::Focus, 513),
+                (WindowControlAction::Close, 514),
+            ],
+            "request order is preserved"
+        );
+        assert!(!ok.execute, "dry run by default");
+        // $DISPLAY supplies the display when --display is
+        // absent; the largest u32 id is accepted.
+        let ok = parse_window_control_args(
+            &[
+                "--apply".into(),
+                "x11".into(),
+                "--request".into(),
+                "focus:4294967295".into(),
+                "--execute".into(),
+            ],
+            Some(":1".into()),
+        )
+        .unwrap();
+        assert_eq!(ok.display, ":1");
+        assert!(ok.execute);
+        for bad in [
+            // Missing --apply / missing --request.
+            vec!["--request".into(), "focus:1".into()],
+            vec!["--apply".into(), "x11".into()],
+            // Only x11 is supported.
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            // Repeated non-repeatable flags.
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--apply".into(),
+                "x11".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--display".into(),
+                ":0".into(),
+                "--display".into(),
+                ":1".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--execute".into(),
+                "--execute".into(),
+            ],
+            // Missing values and unknown flags.
+            vec!["--apply".into()],
+            vec!["--apply".into(), "x11".into(), "--request".into()],
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--bogus".into(),
+            ],
+            // No --display and no $DISPLAY.
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+        ] {
+            assert!(
+                parse_window_control_args(&bad, None).is_err(),
+                "must refuse {bad:?}"
+            );
+        }
+        // The wayland refusal names the supported backend.
+        let err = parse_window_control_args(
+            &[
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            Some(":0".into()),
+        )
+        .err()
+        .expect("wayland apply must refuse");
+        assert!(err.contains("x11"), "{err}");
+        // Malformed request values: non-canonical ids are
+        // usage errors, never guessed windows.
+        for bad_request in [
+            "focus:0",
+            "focus:",
+            "focus",
+            "focus:+5",
+            "focus: 5",
+            "focus:5 ",
+            "focus:0x10",
+            "focus:0123",
+            "focus:4294967296",
+            "focus:5:6",
+            "raise:5",
+            "FOCUS:5",
+            ":5",
+        ] {
+            let args = vec![
+                "--apply".into(),
+                "x11".into(),
+                "--display".into(),
+                ":0".into(),
+                "--request".into(),
+                bad_request.into(),
+            ];
+            assert!(
+                parse_window_control_args(&args, None).is_err(),
+                "must refuse --request {bad_request:?}"
+            );
+        }
+        // Over the request cap.
+        let mut args = vec![
+            "--apply".into(),
+            "x11".into(),
+            "--display".into(),
+            ":0".into(),
+        ];
+        for _ in 0..=MAX_WINDOW_CONTROL_REQUESTS {
+            args.push("--request".into());
+            args.push("focus:1".into());
+        }
+        assert!(parse_window_control_args(&args, None).is_err());
+    }
+
+    #[test]
+    fn window_control_dry_run_connects_nothing_and_execute_failure_is_rc1() {
+        // Display :999 has no server in the test
+        // environment: dry run still succeeds (it connects
+        // nothing), while --execute fails as a runtime
+        // error (rc1), not a usage error (rc2).
+        let plan = run_window_control(&[
+            "--apply".into(),
+            "x11".into(),
+            "--display".into(),
+            ":999".into(),
+            "--request".into(),
+            "focus:1".into(),
+        ]);
+        assert_eq!(plan, ExitCode::SUCCESS);
+        let failed = run_window_control(&[
+            "--apply".into(),
+            "x11".into(),
+            "--display".into(),
+            ":999".into(),
+            "--request".into(),
+            "focus:1".into(),
+            "--execute".into(),
+        ]);
+        assert_eq!(failed, ExitCode::from(1));
     }
 }
