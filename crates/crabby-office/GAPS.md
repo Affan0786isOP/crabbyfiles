@@ -28,7 +28,14 @@ external dependencies, no telemetry):
   smallest->=), INDEX (one- and two-dimensional) and
   XLOOKUP/XMATCH (exact, next smaller/larger, wildcard,
   reverse/binary search modes, lazy if-not-found for
-  XLOOKUP; one-dimensional arrays only, no spill return); cycle detection (`#CYCLE!`), spreadsheet
+  XLOOKUP; one-dimensional arrays only, no spill return),
+  TEXTJOIN/IFS/IFNA (lazy branches, `_xlfn.` in .xlsx),
+  ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/FLOOR/GCD/LCM,
+  SUBSTITUTE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/VALUE,
+  COUNTBLANK/ISBLANK/ISNUMBER/ISTEXT/ISERROR/ISNA/ISLOGICAL
+  and DATE/YEAR/MONTH/DAY/WEEKDAY on Excel 1900 serials
+  (overflow normalisation, fictitious 1900-02-29 = serial 60;
+  Leap-2); cycle detection (`#CYCLE!`), spreadsheet
   error codes (incl. `#REF!` literals after deletes), number
   formats (General/0.00/Percent/Currency/thousands),
   merged cells (model + own format + .xlsx `<mergeCells>` and
