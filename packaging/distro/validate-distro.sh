@@ -50,6 +50,56 @@ MANIFEST="$ROOT/packaging/suite-apps.tsv"
 FAIL=0
 err() { echo "FAIL: $*" >&2; FAIL=1; }
 
+# --- checked-tree preflight ---
+# The embedded-Python reads below are bounded regular-file reads,
+# but the shell-level grep/awk/sed/sh -n/cp reads of checked-tree
+# files are not: a fifo anywhere in the distro tree (package
+# list, mimeapps, hooks, autostart, fixtures, includes.chroot)
+# or a fifo catalog hangs the validator forever, and a huge file
+# loads whole into grep/awk. Refuse non-regular or oversize
+# entries fail-closed before any shell read. A symlink is only
+# accepted when it resolves to a regular file within the cap
+# (the systemd .wants link); symlinked directories are refused
+# so cp -r / grep -R cannot be redirected out of the tree.
+python3 - "$DISTRO" "$MANIFEST" <<'PY' || { echo "FAIL: checked-tree preflight" >&2; exit 1; }
+import os, stat, sys
+CAP = 1048576
+MAX_ENTRIES = 4096
+problems = []
+count = 0
+def check_file(path):
+    global count
+    count += 1
+    if count > MAX_ENTRIES:
+        problems.append(f"checked tree implausibly large: >{MAX_ENTRIES} entries")
+        return
+    try:
+        st = os.stat(path)  # follows the one legitimate symlink
+    except OSError as exc:
+        problems.append(f"unreadable checked-tree entry {path}: {exc.strerror}")
+        return
+    if not stat.S_ISREG(st.st_mode):
+        problems.append(f"refusing non-regular checked-tree file: {path}")
+    elif st.st_size > CAP:
+        problems.append(f"checked-tree file exceeds {CAP} bytes: {path}")
+check_file(sys.argv[2])
+for dirpath, dirnames, filenames in os.walk(sys.argv[1]):
+    for name in dirnames:
+        count += 1
+        path = os.path.join(dirpath, name)
+        if os.path.islink(path):
+            problems.append(f"refusing symlinked checked-tree directory: {path}")
+    dirnames[:] = [d for d in dirnames
+                   if not os.path.islink(os.path.join(dirpath, d))]
+    for name in filenames:
+        check_file(os.path.join(dirpath, name))
+    if count > MAX_ENTRIES:
+        break
+for problem in problems:
+    print(f"FAIL: {problem}", file=sys.stderr)
+sys.exit(1 if problems else 0)
+PY
+
 # --- catalog vs every workspace binary target (exact set) ---
 python3 - "$ROOT" "$MANIFEST" <<'PY' || FAIL=1
 import os, pathlib, re, stat, sys

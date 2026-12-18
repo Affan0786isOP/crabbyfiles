@@ -501,6 +501,29 @@ def test_checker(rows, tmp):
     drift_src = (ROOT / "packaging/distro/check-doc-drift.py").read_text()
     check("O_NONBLOCK" in drift_src and "S_ISREG" in drift_src,
           "check-doc-drift reads stay non-blocking regular-file")
+    # Shell-level grep/awk/cp reads in validate-distro are covered
+    # by the checked-tree preflight: a fifo package list must
+    # refuse fail-closed, never hang the validator.
+    check("checked-tree preflight" in validate_src
+          and "refusing non-regular checked-tree file" in validate_src,
+          "validate-distro checked-tree preflight present")
+    preflight_fixture = tmp / "preflight-fixture"
+    shutil.copytree(ROOT / "packaging/distro",
+                    preflight_fixture / "packaging/distro")
+    shutil.copy(ROOT / "packaging/suite-apps.tsv",
+                preflight_fixture / "packaging/suite-apps.tsv")
+    fifo_pkglist = (preflight_fixture / "packaging/distro/live-build"
+                    / "config/package-lists/crabby.list.chroot")
+    fifo_pkglist.unlink()
+    os.mkfifo(fifo_pkglist)
+    proc = subprocess.run(["sh", "packaging/distro/validate-distro.sh"],
+                          cwd=preflight_fixture, text=True,
+                          capture_output=True, timeout=30)
+    check(proc.returncode == 1
+          and "refusing non-regular checked-tree file" in proc.stderr,
+          "validate-distro refuses fifo package list without hanging"
+          + ("" if proc.returncode == 1 else
+             f"\n{proc.stdout}\n{proc.stderr}"))
 
     # Negative fixture: only what the checker reads.
     fixture = tmp / "fixture"
