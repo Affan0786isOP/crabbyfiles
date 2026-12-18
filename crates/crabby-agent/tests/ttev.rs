@@ -57,11 +57,11 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Full catalog is 401 host-side; bus.actions under `*`
+    // Full catalog is 402 host-side; bus.actions under `*`
     // lists every granted (available) action and hides the
     // unavailable honest stubs.
-    assert_eq!(reg.descriptors().len(), 401);
-    assert!(list.len() < 401);
+    assert_eq!(reg.descriptors().len(), 402);
+    assert!(list.len() < 402);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -443,8 +443,8 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap();
     // Granted tools only: unavailable stubs are not listed,
     // even under `*`.
-    assert_eq!(host.registry().descriptors().len(), 401);
-    assert!(tools.len() < 401);
+    assert_eq!(host.registry().descriptors().len(), 402);
+    assert!(tools.len() < 402);
     assert!(!tools
         .iter()
         .any(|t| t.get("name").and_then(Json::as_str) == Some("terminal__send_input")));
@@ -991,7 +991,7 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
     let mut reg = opts.build_registry().unwrap();
     reg.set_prompt(Box::new(|_| true));
     // Catalog: available, honest classification, totals unchanged.
-    assert_eq!(reg.descriptors().len(), 401);
+    assert_eq!(reg.descriptors().len(), 402);
     for (id, mutates, sensitive) in [
         ("text_editor.replace_all_regex", true, false),
         ("text_editor.sort_lines", true, false),
@@ -1196,4 +1196,32 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
         assert_eq!(err.code(), "permission_denied", "{id}");
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn text_editor_health_readonly_counts_without_paths() {
+    let base = temp_workspace("editor-health");
+    let mut reg = registry(&base, &["readonly"]);
+    let out = reg
+        .call(
+            "test",
+            "text_editor.health",
+            &args(vec![]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(out.get("tabs_total").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        out.get("can_read_body").and_then(Json::as_bool),
+        Some(false)
+    );
+    assert_eq!(out.get("write_roots").and_then(Json::as_u64), Some(1));
+    let rendered = format!("{out:?}");
+    assert!(
+        !rendered.contains(&base.to_string_lossy().to_string()),
+        "health must not leak paths: {rendered}"
+    );
+    assert!(!rendered.contains("note.txt"), "{rendered}");
+    std::fs::remove_dir_all(&base).ok();
 }

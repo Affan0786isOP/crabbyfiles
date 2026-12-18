@@ -228,6 +228,21 @@ fn confine_parent(path: &Path, roots: &[PathBuf], what: &str) -> Result<PathBuf,
     Ok(confine_existing(parent, roots, what)?.join(name))
 }
 
+/// Previous-contents snapshot for undo, bounded *before*
+/// allocating: a multi-GB target must not be read whole and
+/// then discarded by a length filter. `None` when the file
+/// is missing/unreadable or over the 4 MiB undo cap.
+fn snapshot_capped(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= 4 * 1024 * 1024).then_some(bytes)
+}
+
 fn basename(program: &str) -> &str {
     program.rsplit(['/', '\\']).next().unwrap_or(program)
 }
@@ -1045,6 +1060,7 @@ impl SemanticApp for TextEditorApp {
             .map(|a| (a.name, a.description, a.requires_confirmation))
             .collect();
         descriptors("text_editor", actions, &|name| match name {
+            "health" => Some(read(schema(&[]))),
             "list_tabs" => Some(read(schema(&[]))),
             "read_document" => Some(sensitive_read(schema(&[("tab", "integer", true)]))),
             "read_lines" => Some(sensitive_read(schema(&[
@@ -1154,6 +1170,7 @@ impl SemanticApp for TextEditorApp {
                 arg_usize(args, "tab")?,
                 opt_bool(args, "discard_dirty", false)
             ),
+            "health" => "Read editor health (counts/flags only)".into(),
             other => format!("text_editor.{other}"),
         })
     }
@@ -1165,6 +1182,36 @@ impl SemanticApp for TextEditorApp {
         now: i64,
     ) -> Result<CallOutcome, BusError> {
         match action {
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("tabs_total", Json::Num(h.tabs_total as f64)),
+                    ("tabs_dirty", Json::Num(h.tabs_dirty as f64)),
+                    ("tabs_file_backed", Json::Num(h.tabs_file_backed as f64)),
+                    ("tabs_untitled", Json::Num(h.tabs_untitled as f64)),
+                    ("can_read", Json::Bool(h.can_read)),
+                    ("can_read_body", Json::Bool(h.can_read_body)),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("can_save", Json::Bool(h.can_save)),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
+                    ("read_roots", Json::Num(self.read_roots.len() as f64)),
+                    ("write_roots", Json::Num(self.write_roots.len() as f64)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                    (
+                        "max_tabs",
+                        Json::Num(crabby_text_editor::agent::MAX_TABS as f64),
+                    ),
+                    (
+                        "max_document_bytes",
+                        Json::Num(crabby_text_editor::agent::MAX_DOCUMENT_BYTES as f64),
+                    ),
+                    (
+                        "max_open_bytes",
+                        Json::Num(crabby_text_editor::agent::MAX_OPEN_BYTES as f64),
+                    ),
+                ])))
+            }
             "list_tabs" => {
                 let tabs: Vec<Json> = self
                     .api
@@ -1443,10 +1490,14 @@ impl SemanticApp for TextEditorApp {
                     .tab_state(tab)
                     .and_then(|(_, _, path)| path)
                     .map(PathBuf::from);
-                let previous = previous_path
-                    .as_ref()
-                    .and_then(|p| std::fs::read(p).ok())
-                    .filter(|bytes| bytes.len() <= 4 * 1024 * 1024);
+                // In-place save writes the tab's own path, so
+                // it is confined to the host write roots like
+                // save_as/rename: a tab opened from a read-only
+                // root cannot be overwritten through the bus.
+                if let Some(path) = &previous_path {
+                    confine_existing(path, &self.write_roots, "editor save")?;
+                }
+                let previous = previous_path.as_deref().and_then(snapshot_capped);
                 let path = self.api.save(tab, confirmed, now).map_err(classify)?;
                 match previous {
                     Some(bytes) => {
@@ -1479,10 +1530,7 @@ impl SemanticApp for TextEditorApp {
                 )?;
                 let existed = path.exists();
                 let previous = if existed {
-                    std::fs::read(&path)
-                        .ok()
-                        .filter(|bytes| bytes.len() <= 4 * 1024 * 1024)
-                        .map(Some)
+                    snapshot_capped(&path).map(Some)
                 } else {
                     Some(None)
                 };

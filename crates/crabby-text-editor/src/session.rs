@@ -73,9 +73,10 @@ pub const MAX_TABS: usize = 128;
 /// Total unsaved recovery text across all tabs. The per-tab
 /// cap alone allowed `MAX_TABS * MAX_RECOVERY_BYTES`.
 pub const MAX_TOTAL_RECOVERY_BYTES: usize = 16 * 1024 * 1024;
-/// Whole session file cap. Escaping at most doubles recovery
-/// text, so a serialized session (16 MiB recovery + capped
-/// paths/folds) always fits comfortably under this.
+/// Whole session file cap. Recovery is budgeted on its
+/// escaped length in `serialize` (control characters expand
+/// 4x), so a serialized session always fits under this and
+/// `parse` never refuses what `serialize` wrote.
 pub const MAX_SESSION_BYTES: usize = 40 * 1024 * 1024;
 /// Per-path cap (bytes). Longer paths are dropped (recent /
 /// file-folds) or degrade their tab to untitled, never
@@ -306,15 +307,23 @@ impl SessionState {
             }
         }
         let mut recovery_budget = MAX_TOTAL_RECOVERY_BYTES;
+        // Escaped-length budget: control characters expand 4x
+        // under escape(), so budgeting raw bytes alone could
+        // serialize past MAX_SESSION_BYTES and the next launch
+        // would refuse (and lose) the whole session. 24 MiB
+        // escaped recovery + capped paths/folds/find stays
+        // under the 40 MiB file cap.
+        let mut recovery_escaped_budget = 24 * 1024 * 1024usize;
         for (i, tab) in tabs.iter().enumerate() {
             if let Some(text) = &tab.recovery {
-                if text.len() <= MAX_RECOVERY_BYTES && text.len() <= recovery_budget {
+                let escaped = escape(text);
+                if text.len() <= MAX_RECOVERY_BYTES
+                    && text.len() <= recovery_budget
+                    && escaped.len() <= recovery_escaped_budget
+                {
                     recovery_budget -= text.len();
-                    out.push_str(&format!(
-                        "recovery	{i}	{}
-",
-                        escape(text)
-                    ));
+                    recovery_escaped_budget -= escaped.len();
+                    out.push_str(&format!("recovery\t{i}\t{escaped}\n"));
                 }
             }
         }
@@ -1078,6 +1087,35 @@ mod tests {
         state.tabs[1].recovery = Some("x".repeat(MAX_RECOVERY_BYTES + 1));
         let parsed = SessionState::parse(&state.serialize()).unwrap();
         assert_eq!(parsed.tabs[1].recovery, None);
+    }
+
+    #[test]
+    fn control_char_recovery_serializes_within_file_cap() {
+        // Regression: recovery budgeted on raw bytes could
+        // serialize past MAX_SESSION_BYTES because control
+        // characters escape 4x, and parse then refused the
+        // whole session. 8 tabs x 2 MiB of \x01 must fit and
+        // round-trip (later tabs dropped whole, never a
+        // refused file).
+        let mut state = SessionState::default();
+        for _ in 0..8 {
+            state.tabs.push(TabState {
+                path: None,
+                cursor: 0,
+                scroll_line: 0,
+                recovery: Some("\u{1}".repeat(MAX_RECOVERY_BYTES)),
+                folds: Vec::new(),
+            });
+        }
+        let text = state.serialize();
+        assert!(text.len() <= MAX_SESSION_BYTES, "{}", text.len());
+        let parsed = SessionState::parse(&text).unwrap();
+        let kept = parsed.tabs.iter().filter(|t| t.recovery.is_some()).count();
+        assert!(kept >= 1 && kept < 8, "kept {kept}");
+        assert_eq!(
+            parsed.tabs[0].recovery.as_deref(),
+            Some("\u{1}".repeat(MAX_RECOVERY_BYTES).as_str())
+        );
     }
 
     #[test]

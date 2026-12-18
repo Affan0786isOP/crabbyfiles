@@ -129,6 +129,25 @@ pub struct TabSummary {
     pub has_selection: bool,
 }
 
+/// Counts/flags-only health snapshot for the readonly
+/// `health` verb: no titles, paths, language or content, so
+/// it is safe for readonly callers (unlike `list_tabs`,
+/// whose titles/paths/counts are metadata-grant only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Health {
+    pub tabs_total: usize,
+    pub tabs_dirty: usize,
+    pub tabs_file_backed: usize,
+    pub tabs_untitled: usize,
+    pub can_read: bool,
+    pub can_read_body: bool,
+    pub can_control: bool,
+    pub can_save: bool,
+    pub require_confirmation: bool,
+    pub audit_entries: usize,
+    pub audit_dropped: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchMatch {
     pub tab: usize,
@@ -207,6 +226,26 @@ impl AgentApi {
             caret_col,
             has_selection: doc.has_selection(),
         }
+    }
+
+    /// Readonly health: tab/grant/audit counts and flags
+    /// only — never titles, paths or document content.
+    pub fn health(&self) -> Result<Health, String> {
+        self.read_gate()?;
+        let tabs = &self.editor.tabs;
+        Ok(Health {
+            tabs_total: tabs.len(),
+            tabs_dirty: tabs.iter().filter(|d| d.dirty).count(),
+            tabs_file_backed: tabs.iter().filter(|d| d.path.is_some()).count(),
+            tabs_untitled: tabs.iter().filter(|d| d.path.is_none()).count(),
+            can_read: self.permissions.can_read,
+            can_read_body: self.permissions.can_read_body,
+            can_control: self.permissions.can_control,
+            can_save: self.permissions.can_save,
+            require_confirmation: self.permissions.require_confirmation,
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit_dropped,
+        })
     }
 
     pub fn list_tabs(&self) -> Result<Vec<TabSummary>, String> {
@@ -466,6 +505,13 @@ impl AgentApi {
             reason,
         };
         vec![
+            info(
+                "health",
+                "Editor health: tab/grant/audit counts and flags only (no titles, paths or content)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
             info(
                 "list_tabs",
                 "List tab metadata (no body text)",
@@ -1340,15 +1386,19 @@ impl AgentApi {
         trial.text = self.editor.tabs[tab].text.clone();
         let count = match trial.replace_all_regex(pattern, replacement, case_sensitive) {
             Ok(count) => count,
-            Err(e) => {
+            Err(_e) => {
+                // Regex errors can echo pattern fragments
+                // (group names, chars); neither the audit
+                // detail nor the caller-visible error may
+                // carry the caller's pattern.
                 self.log(
                     now,
                     "replace_all_regex",
-                    format!("refused regex replace on tab {tab}: {e}"),
+                    format!("refused regex replace on tab {tab}: invalid pattern"),
                     false,
                     "no state changed",
                 );
-                return Err(e);
+                return Err("invalid regex pattern".into());
             }
         };
         if trial.text.len() > MAX_DOCUMENT_BYTES {
@@ -2196,5 +2246,46 @@ mod tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
+    }
+
+    #[test]
+    fn health_counts_only_and_regex_error_redacted() {
+        let now = 1_700_000_200;
+        // Default (read-metadata) grant: health works and
+        // carries counts/flags only.
+        let api = AgentApi::new(editor_with("secret body\n"), AgentPermissions::default());
+        let h = api.health().unwrap();
+        assert_eq!(h.tabs_total, 1);
+        assert_eq!(h.tabs_file_backed, 1);
+        assert_eq!(h.tabs_untitled, 0);
+        assert!(h.can_read && !h.can_read_body && !h.can_control && !h.can_save);
+        let health = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "health")
+            .expect("health in catalog");
+        assert!(health.allowed && !health.requires_confirmation);
+        // No read grant: health refuses like list_tabs.
+        let api = AgentApi::new(
+            editor_with("x"),
+            AgentPermissions {
+                can_read: false,
+                ..Default::default()
+            },
+        );
+        assert!(api.health().is_err());
+        // Invalid regex: error and audit carry no pattern
+        // fragments (group name must not leak).
+        let perms = AgentPermissions {
+            can_control: true,
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("abc\n"), perms);
+        let err = api
+            .replace_all_regex(0, "(?<secretname>[a-z]+", "x", true, true, now)
+            .unwrap_err();
+        assert_eq!(err, "invalid regex pattern");
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretname")));
     }
 }
