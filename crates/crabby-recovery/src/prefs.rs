@@ -104,15 +104,40 @@ impl Prefs {
     }
 
     pub fn load() -> Prefs {
-        use std::io::Read;
-        // Bounded load: an oversized or non-UTF8 prefs file is
-        // ignored (defaults), never read whole into memory.
         let Some(path) = Self::path() else {
             return Prefs::default();
         };
-        let Ok(file) = std::fs::File::open(&path) else {
+        Self::load_from(&path)
+    }
+
+    fn load_from(path: &std::path::Path) -> Prefs {
+        use std::io::Read;
+        // Bounded load: an oversized or non-UTF8 prefs file is
+        // ignored (defaults), never read whole into memory. A
+        // symlinked prefs file is not read through (save
+        // replaces it by rename, so load must not trust a
+        // target save would never write), and a fifo at the
+        // prefs path refuses instead of blocking on open.
+        // Defaults cover every refusal.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // O_NOFOLLOW | O_NONBLOCK raw values (no libc dep):
+            // Linux/Android vs macOS/BSD, as in crabby-login.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x0004;
+            options.custom_flags(flags);
+        }
+        let Ok(file) = options.open(path) else {
             return Prefs::default();
         };
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Prefs::default();
+        }
         let mut buf = Vec::new();
         if file.take(64 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 64 * 1024 {
             return Prefs::default();
@@ -298,6 +323,33 @@ mod tests {
         );
         // Relative destination refuses outright.
         assert!(p.save_to(std::path::Path::new("rel/prefs.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_symlinked_and_fifo_prefs() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-recovery-prefs-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Marked prefs at the link target: load must not trust
+        // a target save would never write.
+        let target = base.join("target.txt");
+        std::fs::write(&target, "theme=dark\nsection=reset\n").unwrap();
+        let link = base.join("prefs.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(Prefs::load_from(&link), Prefs::default());
+        // A fifo prefs file loads as defaults, never blocks.
+        let fifo = base.join("fifo.txt");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(Prefs::load_from(&fifo), Prefs::default());
+        // A plain prefs file still loads.
+        assert_eq!(Prefs::load_from(&target).theme, ThemeChoice::Dark);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

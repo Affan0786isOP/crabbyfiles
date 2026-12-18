@@ -18,6 +18,21 @@
 use crate::vm::GuestOs;
 use std::path::{Path, PathBuf};
 
+/// Read an existing config for comparison against the planned
+/// contents, bounded to `expected_len + 1` bytes. Callers
+/// size-gate by metadata first, but a fifo or multi-GB file
+/// swapped in after that stat must not block the open or load
+/// whole: the open is non-blocking with a regular-file
+/// re-check, and the extra byte proves oversize.
+fn read_existing_config(path: &Path, expected_len: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    crate::textfmt::open_regular_file(path)?
+        .take(expected_len as u64 + 1)
+        .read_to_end(&mut buf)?;
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 #[derive(Clone, Debug)]
 pub struct LookingGlassRequest {
     pub width: u32,
@@ -418,7 +433,7 @@ pub fn write_looking_glass_config(
                     path.display()
                 ));
             }
-            Ok(_) => match std::fs::read_to_string(&path) {
+            Ok(_) => match read_existing_config(&path, contents.len()) {
                 Ok(existing) if existing == *contents => {
                     pending.push((path, contents.clone(), false));
                 }
@@ -561,7 +576,7 @@ pub fn plan_client_spawn(
              against a config this plan did not write (reconcile it yourself)",
             client_ini_path.display()
         )),
-        Ok(_) => match std::fs::read_to_string(&client_ini_path) {
+        Ok(_) => match read_existing_config(&client_ini_path, plan.client_ini.len()) {
             Ok(existing) if existing == plan.client_ini => {}
             Ok(_) => errors.push(format!(
                 "client.ini {} differs from the planned config; refusing to spawn \
@@ -852,6 +867,28 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_config_read_refuses_fifo_and_oversize() {
+        let dir = std::env::temp_dir().join(format!("crabby-lg-readcfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A fifo swapped in after the caller's size gate must
+        // refuse, never block the compare read.
+        let fifo = dir.join("client.ini");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(read_existing_config(&fifo, 16).is_err());
+        // Oversize is proven by the extra byte, not loaded whole.
+        let big = dir.join("big.ini");
+        std::fs::write(&big, vec![b'x'; 4096]).unwrap();
+        assert_eq!(read_existing_config(&big, 16).unwrap().len(), 17);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn shm_size_matches_documented_table() {
