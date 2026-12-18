@@ -580,18 +580,47 @@ impl App {
         } else {
             (1, self.row_h())
         };
-        if cols == 1 && !self.dual && !self.tab_ref().group_headers.is_empty() {
-            // Grouped list: row tops include header bands.
+        if !self.dual && !self.tab_ref().group_headers.is_empty() {
+            // Grouped list/grid: row tops include header bands.
             let tab = self.tab_ref();
-            let row_top =
-                crabby_core::grouped_row_top(vi, &tab.group_headers, row_h, crate::GROUP_BAND_H);
-            let max_scroll = (crabby_core::grouped_content_height(
-                tab.visible.len(),
-                tab.group_headers.len(),
-                row_h,
-                crate::GROUP_BAND_H,
-            ) - content_h)
-                .max(0.0);
+            let (row_top, max_scroll) = if cols > 1 {
+                (
+                    10.0 + crabby_core::grouped_grid_cell_top(
+                        vi,
+                        tab.visible.len(),
+                        &tab.group_headers,
+                        cols,
+                        row_h,
+                        crate::GROUP_BAND_H,
+                    ),
+                    (10.0
+                        + crabby_core::grouped_grid_content_height(
+                            tab.visible.len(),
+                            &tab.group_headers,
+                            cols,
+                            row_h,
+                            crate::GROUP_BAND_H,
+                        )
+                        - content_h)
+                        .max(0.0),
+                )
+            } else {
+                (
+                    crabby_core::grouped_row_top(
+                        vi,
+                        &tab.group_headers,
+                        row_h,
+                        crate::GROUP_BAND_H,
+                    ),
+                    (crabby_core::grouped_content_height(
+                        tab.visible.len(),
+                        tab.group_headers.len(),
+                        row_h,
+                        crate::GROUP_BAND_H,
+                    ) - content_h)
+                        .max(0.0),
+                )
+            };
             let mut scroll = tab.scroll.clamp(0.0, max_scroll);
             if row_top < scroll {
                 scroll = row_top;
@@ -653,8 +682,7 @@ impl App {
                 }
             }
             FocusTarget::Sort(key) => {
-                self.sort_spec.click_column(key);
-                self.reload();
+                self.click_sort_column(key);
             }
             FocusTarget::ToggleHidden => self.toggle_show_hidden(),
             FocusTarget::Row(_) => return false, // Enter/Space keep list meanings

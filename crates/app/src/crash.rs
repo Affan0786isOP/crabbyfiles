@@ -180,15 +180,38 @@ impl App {
             ViewMode::Columns => crabby_core::ViewMode::Columns,
             ViewMode::Gallery => crabby_core::ViewMode::Gallery,
         };
-        let pane = |state: &TabState| crabby_core::PaneState {
-            path: state.current.clone(),
-            // Session stores the primary level only; secondary
-            // tie-break levels are not persisted yet (owed).
-            sort: self.primary_sort().0,
-            ascending: self.primary_sort().1,
-            view,
-            show_hidden: self.show_hidden,
-            selected: state.selected.iter().next().cloned(),
+        let pane = |state: &TabState| {
+            // Full multi-key spec (secondary levels included),
+            // group-by key, and collapsed groups persist per pane;
+            // legacy primary fields stay synced for older builds.
+            // A pane showing a different folder than the active one
+            // carries that folder's remembered view when it has one.
+            let remembered = if state.current == self.tab_ref().current {
+                None
+            } else {
+                self.folder_views.get(&state.current).cloned()
+            };
+            let (sort_spec, group_key, collapsed_groups) = match remembered {
+                Some(view) => (view.sort_spec, view.group_key, view.collapsed_groups),
+                None => (
+                    self.sort_spec.clone(),
+                    self.group_key,
+                    self.collapsed_groups.clone(),
+                ),
+            };
+            let mut pane = crabby_core::PaneState {
+                path: state.current.clone(),
+                sort: self.primary_sort().0,
+                ascending: self.primary_sort().1,
+                sort_spec,
+                group_key,
+                collapsed_groups,
+                view,
+                show_hidden: self.show_hidden,
+                selected: state.selected.iter().next().cloned(),
+            };
+            pane.sync_primary();
+            pane
         };
         let main_state = self
             .tabs
@@ -267,7 +290,14 @@ impl App {
             }
         }
         if let Some(pane) = session.panes.first() {
-            self.sort_spec = crabby_core::SortSpec::single(pane.sort, pane.ascending);
+            // Full spec + group-by + collapsed groups restore with
+            // the pane; the per-folder store is updated to match so
+            // leaving and re-entering the folder keeps them.
+            self.sort_spec = pane.sort_spec.clone();
+            self.group_key = pane.group_key;
+            self.collapsed_groups = pane.collapsed_groups.clone();
+            self.folder_view_customized = pane.path == self.tab_ref().current;
+            self.remember_current_folder_view();
             self.show_hidden = pane.show_hidden;
             self.settings.show_hidden = pane.show_hidden;
             self.view = match pane.view {

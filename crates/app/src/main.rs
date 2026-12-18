@@ -99,10 +99,11 @@ use crabby_core::ops;
 use crabby_core::thumb_cache::{PendingThumbs, ThumbCache, ThumbKey};
 use crabby_core::viewport::Viewport;
 use crabby_core::{
-    format_size, grouped_content_height, grouped_header_top, grouped_hit, grouped_row_top,
-    grouped_visible_order, list_directory, places, sort_entries_spec, spawn_loader,
-    CollapsedGroups, Entry, GroupHeader, GroupKey, GroupedHit, LoadEvent, Loader, Place, SortKey,
-    SortSpec,
+    format_size, grouped_content_height, grouped_grid_cell_top, grouped_grid_col,
+    grouped_grid_content_height, grouped_grid_header_top, grouped_grid_hit, grouped_header_top,
+    grouped_hit, grouped_row_top, grouped_visible_order, list_directory, places, sort_entries_spec,
+    spawn_loader, CollapsedGroups, Entry, FolderViewState, FolderViewStore, GroupHeader, GroupKey,
+    GroupedHit, LoadEvent, Loader, Place, SortKey, SortSpec,
 };
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect, ScaleFactor};
@@ -184,8 +185,7 @@ pub(crate) const GROUP_BAND_H: f32 = 26.0;
 /// display order, header bands, and collapse accounting land on
 /// the tab together so draw/click/status can never disagree.
 /// Group direction follows the primary sort direction; relative
-/// date buckets use the UTC day (no local-offset source yet, same
-/// limitation as the structured filter).
+/// date buckets use the local day (settings::local_utc_offset_minutes).
 fn apply_grouping(
     tab: &mut TabState,
     base: Vec<usize>,
@@ -197,8 +197,15 @@ fn apply_grouping(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let grouped =
-        grouped_visible_order(&tab.entries, &base, group_key, ascending, now, 0, collapsed);
+    let grouped = grouped_visible_order(
+        &tab.entries,
+        &base,
+        group_key,
+        ascending,
+        now,
+        settings::local_utc_offset_minutes(now),
+        collapsed,
+    );
     tab.visible = grouped.order;
     tab.group_headers = grouped.headers;
     tab.group_count = grouped.group_count;
@@ -758,6 +765,14 @@ struct App {
     /// collapsed-group set, toggled from header bands / menu.
     group_key: GroupKey,
     collapsed_groups: CollapsedGroups,
+    /// Per-folder remembered sort/group/collapse (folder-views
+    /// sidecar) plus whether the current folder's arrangement was
+    /// customized (stored or changed here) vs inherited globally.
+    /// Only customized folders are recorded, so browsing through a
+    /// folder never stamps the previous folder's grouping onto it.
+    folder_views: FolderViewStore,
+    folder_views_path: PathBuf,
+    folder_view_customized: bool,
     properties: Option<PropertiesDlg>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
@@ -904,6 +919,18 @@ impl App {
             sort_spec: SortSpec::default(),
             group_key: GroupKey::None,
             collapsed_groups: CollapsedGroups::new(),
+            folder_views: {
+                let path = settings::folder_views_path();
+                match FolderViewStore::load(&path) {
+                    Ok(store) => store,
+                    Err(_) => {
+                        crabby_core::library::preserve_unreadable(&path);
+                        FolderViewStore::new()
+                    }
+                }
+            },
+            folder_views_path: settings::folder_views_path(),
+            folder_view_customized: false,
             properties: None,
             last_click: None,
             hover: Point::ZERO,
@@ -1006,6 +1033,8 @@ impl App {
             ime_anchor: RefCell::new(None),
             last_window_title: None,
         };
+        let start_folder = app.tab_ref().current.clone();
+        app.apply_folder_view(&start_folder);
         app.reload();
         let plugin_status = app.reload_plugins();
         if !app.plugins.is_empty()
@@ -1363,12 +1392,13 @@ impl App {
     pub(crate) fn set_group_key(&mut self, key: GroupKey) {
         self.group_key = key;
         self.tab().scroll = 0.0;
+        self.note_folder_view_changed();
         self.refilter();
         self.announce(
             if key == GroupKey::None {
-                "Grouping off".to_string()
+                i18n::t("group.off")
             } else {
-                format!("Grouped by {}", key.label())
+                i18n::tf("group.grouped_by", &[("key", &i18n::group_key_label(key))])
             },
             false,
         );
@@ -1376,7 +1406,83 @@ impl App {
 
     pub(crate) fn toggle_group_collapsed(&mut self, id: &str) {
         self.collapsed_groups.toggle(id);
+        self.note_folder_view_changed();
         self.refilter();
+    }
+
+    /// Current sort/group/collapse as a per-folder view state.
+    pub(crate) fn current_folder_view(&self) -> FolderViewState {
+        FolderViewState {
+            sort_spec: self.sort_spec.clone(),
+            group_key: self.group_key,
+            collapsed_groups: self.collapsed_groups.clone(),
+        }
+    }
+
+    /// Record the current folder's arrangement if it was customized
+    /// here (or restored from the store); inherited global state is
+    /// never stamped onto folders merely browsed through.
+    pub(crate) fn remember_current_folder_view(&mut self) {
+        if !self.folder_view_customized {
+            return;
+        }
+        let current = self.tab_ref().current.clone();
+        let state = self.current_folder_view();
+        self.folder_views.remember(current, state);
+        let _ = self.folder_views.save(&self.folder_views_path);
+    }
+
+    /// A sort/group/collapse change in the current folder: mark it
+    /// customized and persist immediately (crash-safe per folder).
+    pub(crate) fn note_folder_view_changed(&mut self) {
+        self.folder_view_customized = true;
+        self.remember_current_folder_view();
+    }
+
+    /// Apply the remembered arrangement for `path`, if any. An
+    /// unremembered folder keeps the current global arrangement
+    /// (not customized, so leaving it records nothing).
+    pub(crate) fn apply_folder_view(&mut self, path: &Path) {
+        match self.folder_views.get(path).cloned() {
+            Some(state) => {
+                self.sort_spec = state.sort_spec;
+                self.group_key = state.group_key;
+                self.collapsed_groups = state.collapsed_groups;
+                self.folder_view_customized = true;
+            }
+            None => self.folder_view_customized = false,
+        }
+    }
+
+    /// Leave the current folder's view behind and adopt `path`'s:
+    /// remember outgoing (when customized), apply incoming, and
+    /// re-sort/re-filter already-loaded entries so tab/pane
+    /// switches show the right order without waiting for a reload.
+    pub(crate) fn switch_folder_view(&mut self, path: &Path) {
+        if self.tab_ref().current != path {
+            self.remember_current_folder_view();
+        }
+        self.apply_folder_view(path);
+        let spec = self.sort_spec.clone();
+        sort_entries_spec(&mut self.tab().entries, &spec);
+        self.refilter();
+        self.sync_columns();
+    }
+
+    /// Header sort click: promote/flip the key, remember the
+    /// folder's new spec (secondary levels included), reload.
+    pub(crate) fn click_sort_column(&mut self, key: SortKey) {
+        self.sort_spec.click_column(key);
+        self.note_folder_view_changed();
+        self.reload();
+    }
+
+    /// Replace the whole sort spec (palette presets), remembering
+    /// it for the current folder.
+    pub(crate) fn set_sort_spec(&mut self, spec: SortSpec) {
+        self.sort_spec = spec;
+        self.note_folder_view_changed();
+        self.reload();
     }
 
     fn refilter(&mut self) {
@@ -1385,12 +1491,14 @@ impl App {
         // Structured filter (ext:/kind:/size:/modified:/hidden:)
         // when the query uses a known key; plain substring search
         // otherwise, unchanged. Relative modified: forms use the
-        // UTC day (the app has no local-offset source yet).
+        // local day.
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let offset_minutes = settings::local_utc_offset_minutes(now_unix);
         let structured = if crabby_core::is_structured_filter_query(&raw_query) {
-            let today = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| (d.as_secs() / 86_400) as i64)
-                .unwrap_or(0);
+            let today = crabby_core::local_day(now_unix, offset_minutes);
             Some(crabby_core::parse_filter_query(&raw_query, today))
         } else {
             None
@@ -1425,7 +1533,7 @@ impl App {
                     _ => show_hidden || !e.is_hidden,
                 })
                 .filter(|(_, e)| match &structured {
-                    Some(Ok(f)) => f.matches(e, 0),
+                    Some(Ok(f)) => f.matches(e, offset_minutes),
                     // Malformed structured query: show nothing and
                     // surface the error in the status bar rather
                     // than silently filtering by a wrong guess.
@@ -1445,6 +1553,7 @@ impl App {
     }
 
     pub(crate) fn navigate(&mut self, path: PathBuf) {
+        self.remember_current_folder_view();
         self.network.session = None;
         self.archive.session = None;
         self.tag_filter = None;
@@ -1461,6 +1570,8 @@ impl App {
             tab.anchor = None;
             tab.scroll = 0.0;
         }
+        let here = self.tab_ref().current.clone();
+        self.apply_folder_view(&here);
         self.search.set_text("");
         self.reload();
         self.sync_address();
@@ -1473,6 +1584,7 @@ impl App {
     }
 
     fn go_history(&mut self, delta: isize) {
+        self.remember_current_folder_view();
         let target = {
             let tab = self.tab();
             let next = tab.hist_idx as isize + delta;
@@ -1486,7 +1598,7 @@ impl App {
             tab.scroll = 0.0;
             tab.current.clone()
         };
-        let _ = target;
+        self.apply_folder_view(&target);
         self.search.set_text("");
         self.reload();
         self.sync_address();
@@ -2775,14 +2887,22 @@ impl App {
             && self.network.session.is_none()
         {
             let mut s = format!(
-                "{left}    Grouped by {} · {} groups",
-                self.group_key.label(),
-                i18n::fmt_int(tab.group_count as i64)
+                "{left}    {}",
+                i18n::tf(
+                    "group.status",
+                    &[
+                        ("key", &i18n::group_key_label(self.group_key)),
+                        ("count", &i18n::fmt_int(tab.group_count as i64)),
+                    ],
+                )
             );
             if tab.group_hidden > 0 {
                 s.push_str(&format!(
-                    " · {} hidden in collapsed groups",
-                    i18n::fmt_int(tab.group_hidden as i64)
+                    " · {}",
+                    i18n::tf(
+                        "group.hidden",
+                        &[("count", &i18n::fmt_int(tab.group_hidden as i64))],
+                    )
                 ));
             }
             s
@@ -2884,7 +3004,7 @@ impl App {
             let mut label = format!(
                 "{} {}  ({})",
                 if header.collapsed { "▸" } else { "▾" },
-                header.label,
+                i18n::group_bucket_label(&header.id, &header.label),
                 i18n::fmt_int(header.count as i64)
             );
             if header.total_size > 0 {
@@ -3014,26 +3134,112 @@ impl App {
         }
         let list_x = self.content_left(self.win_w);
         let cols = grid_cols(w - list_x);
-        // Grid content starts 10px below the top edge; fold that
-        // into the viewport height so the window covers every
-        // intersecting cell plus overscan, bounded at 100k items.
-        let window = Viewport::new(
-            tab.visible.len(),
-            cols,
-            self.cell_h(),
-            (content_h - 10.0).max(0.0),
-        )
-        .visible_window(tab.scroll);
-        for vi in window.items {
+        // Grouped grid: full-width header bands, each group starts
+        // a fresh cell row (core grouped-grid geometry shared with
+        // hit-testing/wheel/keyboard). Ungrouped keeps the plain
+        // virtualized viewport window.
+        let headers: &[GroupHeader] = if self.dual { &[] } else { &tab.group_headers };
+        let (scroll, range) = if headers.is_empty() {
+            // Grid content starts 10px below the top edge; fold that
+            // into the viewport height so the window covers every
+            // intersecting cell plus overscan, bounded at 100k items.
+            let window = Viewport::new(
+                tab.visible.len(),
+                cols,
+                self.cell_h(),
+                (content_h - 10.0).max(0.0),
+            )
+            .visible_window(tab.scroll);
+            (window.scroll, window.items)
+        } else {
+            let max_scroll = (10.0
+                + grouped_grid_content_height(
+                    tab.visible.len(),
+                    headers,
+                    cols,
+                    self.cell_h(),
+                    GROUP_BAND_H,
+                )
+                - content_h)
+                .max(0.0);
+            let scroll = tab.scroll.clamp(0.0, max_scroll);
+            // First cell whose row intersects the viewport (cell
+            // tops are monotonic in vi, so binary search).
+            let mut lo = 0usize;
+            let mut hi = tab.visible.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let cell_top = grouped_grid_cell_top(
+                    mid,
+                    tab.visible.len(),
+                    headers,
+                    cols,
+                    self.cell_h(),
+                    GROUP_BAND_H,
+                );
+                if cell_top + self.cell_h() + 10.0 <= scroll {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            (scroll, lo..tab.visible.len())
+        };
+        for (hi, header) in headers.iter().enumerate() {
+            let y = top
+                + 10.0
+                + grouped_grid_header_top(
+                    hi,
+                    tab.visible.len(),
+                    headers,
+                    cols,
+                    self.cell_h(),
+                    GROUP_BAND_H,
+                )
+                - scroll;
+            if y + GROUP_BAND_H < top || y > top + content_h {
+                continue;
+            }
+            let band = Rect::new(list_x + 6.0, y + 2.0, w - list_x - 12.0, GROUP_BAND_H - 4.0);
+            p.rounded_rect(band, 6.0, t.surface_hover);
+            let mut label = format!(
+                "{} {}  ({})",
+                if header.collapsed { "▸" } else { "▾" },
+                i18n::group_bucket_label(&header.id, &header.label),
+                i18n::fmt_int(header.count as i64)
+            );
+            if header.total_size > 0 {
+                label.push_str(&format!("  ·  {}", i18n::fmt_size(header.total_size)));
+            }
+            let lx = if i18n::is_rtl() {
+                w - 18.0 - text.width(&label, 12.5)
+            } else {
+                list_x + 16.0
+            };
+            text.draw(p, &label, lx, y + GROUP_BAND_H / 2.0 + 4.5, 12.5, t.text);
+        }
+        for vi in range {
             {
-                let row = vi / cols;
-                let col = vi % cols;
+                let col = grouped_grid_col(vi, headers, cols);
                 let Some(entry) = self.visible_entry(vi) else {
                     continue;
                 };
                 let vis_col = if i18n::is_rtl() { cols - 1 - col } else { col };
                 let x = list_x + 12.0 + vis_col as f32 * CELL_W;
-                let y = top + 10.0 + row as f32 * self.cell_h() - window.scroll;
+                let y = top
+                    + 10.0
+                    + grouped_grid_cell_top(
+                        vi,
+                        tab.visible.len(),
+                        headers,
+                        cols,
+                        self.cell_h(),
+                        GROUP_BAND_H,
+                    )
+                    - scroll;
+                if y > top + content_h {
+                    break;
+                }
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
@@ -3191,7 +3397,57 @@ impl App {
             return self.gallery_tile_at(x, y, w, h);
         }
         let tab = self.tab_ref();
-        let vi = if self.is_grid() {
+        let vi = if self.is_grid() && !self.dual && !tab.group_headers.is_empty() {
+            // Grouped grid: bands + fresh row per group (core
+            // grouped_grid_hit); a band hit is not a cell.
+            let cols = grid_cols(self.content_right(w) - self.content_left(w));
+            let raw_col = ((x - self.content_left(w) - 12.0) / CELL_W).floor();
+            let col = if i18n::is_rtl() && raw_col >= 0.0 && (raw_col as usize) < cols {
+                cols - 1 - raw_col as usize
+            } else if raw_col >= 0.0 {
+                raw_col as usize
+            } else {
+                return None;
+            };
+            if col >= cols {
+                return None;
+            }
+            match grouped_grid_hit(
+                y - top - 10.0 + tab.scroll,
+                tab.visible.len(),
+                &tab.group_headers,
+                cols,
+                self.cell_h(),
+                GROUP_BAND_H,
+            ) {
+                GroupedHit::Row(first) => {
+                    let vi = first + col;
+                    // Reject spill past a group's last partial row.
+                    if vi >= tab.visible.len()
+                        || grouped_grid_col(vi, &tab.group_headers, cols) != col
+                        || grouped_grid_cell_top(
+                            vi,
+                            tab.visible.len(),
+                            &tab.group_headers,
+                            cols,
+                            self.cell_h(),
+                            GROUP_BAND_H,
+                        ) != grouped_grid_cell_top(
+                            first,
+                            tab.visible.len(),
+                            &tab.group_headers,
+                            cols,
+                            self.cell_h(),
+                            GROUP_BAND_H,
+                        )
+                    {
+                        return None;
+                    }
+                    vi
+                }
+                _ => return None,
+            }
+        } else if self.is_grid() {
             let cols = grid_cols(self.content_right(w) - self.content_left(w));
             let raw_col = ((x - self.content_left(w) - 12.0) / CELL_W).floor();
             let col = if i18n::is_rtl() && raw_col >= 0.0 && (raw_col as usize) < cols {
@@ -3224,11 +3480,11 @@ impl App {
         (vi < tab.visible.len()).then_some(vi)
     }
 
-    /// Group header band under a content click, if any (list view,
+    /// Group header band under a content click, if any (list/grid,
     /// single pane). Returns the stable group id for collapse
-    /// toggling; geometry matches draw_list via core grouped_hit.
+    /// toggling; geometry matches draw via core grouped geometry.
     fn group_header_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<String> {
-        if self.dual || self.view != ViewMode::List {
+        if self.dual || !matches!(self.view, ViewMode::List | ViewMode::Grid) {
             return None;
         }
         let tab = self.tab_ref();
@@ -3236,13 +3492,25 @@ impl App {
             return None;
         }
         let _ = h;
-        match grouped_hit(
-            y - content_top() + tab.scroll,
-            tab.visible.len(),
-            &tab.group_headers,
-            self.row_h(),
-            GROUP_BAND_H,
-        ) {
+        let hit = if self.view == ViewMode::Grid {
+            grouped_grid_hit(
+                y - content_top() - 10.0 + tab.scroll,
+                tab.visible.len(),
+                &tab.group_headers,
+                grid_cols(self.content_right(w) - self.content_left(w)),
+                self.cell_h(),
+                GROUP_BAND_H,
+            )
+        } else {
+            grouped_hit(
+                y - content_top() + tab.scroll,
+                tab.visible.len(),
+                &tab.group_headers,
+                self.row_h(),
+                GROUP_BAND_H,
+            )
+        };
+        match hit {
             GroupedHit::Header(hi) => tab.group_headers.get(hi).map(|g| g.id.clone()),
             _ => None,
         }
@@ -3389,39 +3657,39 @@ impl App {
                     i18n::t("menu.gallery_view"),
                     self.view == ViewMode::Gallery,
                 ),
-                header("Group by".to_string()),
+                header(i18n::t("group.by")),
                 checked(
                     "group-none",
-                    "None".to_string(),
+                    i18n::t("group.none"),
                     self.group_key == GroupKey::None,
                 ),
                 checked(
                     "group-name",
-                    "Name".to_string(),
+                    i18n::t("group.name"),
                     self.group_key == GroupKey::Name,
                 ),
                 checked(
                     "group-type",
-                    "Type".to_string(),
+                    i18n::t("group.type"),
                     self.group_key == GroupKey::Type,
                 ),
                 checked(
                     "group-size",
-                    "Size".to_string(),
+                    i18n::t("group.size"),
                     self.group_key == GroupKey::Size,
                 ),
                 checked(
                     "group-modified",
-                    "Date modified".to_string(),
+                    i18n::t("group.modified"),
                     self.group_key == GroupKey::Modified,
                 ),
                 checked(
                     "group-extension",
-                    "Extension".to_string(),
+                    i18n::t("group.extension"),
                     self.group_key == GroupKey::Extension,
                 ),
-                item("group-collapse-all", "Collapse all groups".to_string(), ""),
-                item("group-expand-all", "Expand all groups".to_string(), ""),
+                item("group-collapse-all", i18n::t("group.collapse_all"), ""),
+                item("group-expand-all", i18n::t("group.expand_all"), ""),
                 item("toggle-terminal", i18n::t("menu.terminal"), "Ctrl+`"),
                 MenuEntry::Separator,
                 item("refresh", i18n::t("menu.refresh"), "F5"),
@@ -3519,10 +3787,12 @@ impl App {
                     })
                     .collect();
                 self.collapsed_groups.collapse_all(&groups);
+                self.note_folder_view_changed();
                 self.refilter();
             }
             "group-expand-all" => {
                 self.collapsed_groups.expand_all();
+                self.note_folder_view_changed();
                 self.refilter();
             }
             "toggle-terminal" => self.toggle_terminal(),
@@ -3800,8 +4070,7 @@ impl App {
                     let list_x = self.content_left(w);
                     let key = sort_key_at(x, list_x, right, i18n::is_rtl());
                     self.kb_focus = Some(FocusTarget::Sort(key));
-                    self.sort_spec.click_column(key);
-                    self.reload();
+                    self.click_sort_column(key);
                 }
             }
             return;
@@ -3887,17 +4156,21 @@ impl App {
     }
 
     fn activate_tab(&mut self, id: u64) {
+        self.remember_current_folder_view();
         self.active_pane = 0;
         if self.tabs.activate(id) {
             self.menu = None;
             self.rename = None;
             self.focus = Focus::None;
             self.search.set_text("");
+            let here = self.tab_ref().current.clone();
+            self.switch_folder_view(&here);
             self.reload();
             self.sync_address();
         }
     }
     fn new_tab(&mut self) {
+        self.remember_current_folder_view();
         let current = self.tab_ref().current.clone();
         let id = self.tabs.open(&i18n::t("main.tab"));
         self.states.insert(id, TabState::new(current));
@@ -3929,6 +4202,8 @@ impl App {
         self.tabs.close(id);
         self.states.remove(&id);
         self.search.set_text("");
+        let here = self.tab_ref().current.clone();
+        self.switch_folder_view(&here);
         self.reload();
         self.sync_address();
     }
