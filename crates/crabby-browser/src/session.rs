@@ -145,7 +145,11 @@ impl Tab {
 
     pub fn set_zoom(&mut self, zoom: f32) {
         // NaN/inf from a corrupt profile must not poison layout.
-        self.zoom = if zoom.is_finite() { zoom.clamp(0.25, 5.0) } else { 1.0 };
+        self.zoom = if zoom.is_finite() {
+            zoom.clamp(0.25, 5.0)
+        } else {
+            1.0
+        };
     }
     /// Standard browser zoom ladder (percent).
     pub fn zoom_in(&mut self) {
@@ -501,28 +505,44 @@ impl Session {
             match fields[0] {
                 "tab" if fields.len() == 7 && session.tabs.len() < MAX_TABS => {
                     let id = session.alloc_id();
-                    let mut tab =
-                        Tab::new(id, restored_entry(&unescape(fields[5]), &unescape(fields[6])));
+                    let mut tab = Tab::new(
+                        id,
+                        restored_entry(&unescape(fields[5]), &unescape(fields[6])),
+                    );
                     tab.pinned = fields[2] == "1";
                     if let Ok(z) = fields[3].parse::<f32>() {
                         tab.set_zoom(z);
                     }
-                    tab.scroll = fields[4].parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 10_000_000.0);
+                    tab.scroll = fields[4]
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 10_000_000.0);
                     if fields[1] == "1" {
                         session.active = session.tabs.len();
                     }
                     session.tabs.push(tab);
                     attach = Some((false, session.tabs.len() - 1));
                 }
-                "closed" if fields.len() == 6 && session.recently_closed.len() < MAX_RECENTLY_CLOSED => {
+                "closed"
+                    if fields.len() == 6 && session.recently_closed.len() < MAX_RECENTLY_CLOSED =>
+                {
                     let id = session.alloc_id();
-                    let mut tab =
-                        Tab::new(id, restored_entry(&unescape(fields[4]), &unescape(fields[5])));
+                    let mut tab = Tab::new(
+                        id,
+                        restored_entry(&unescape(fields[4]), &unescape(fields[5])),
+                    );
                     tab.pinned = fields[1] == "1";
                     if let Ok(z) = fields[2].parse::<f32>() {
                         tab.set_zoom(z);
                     }
-                    tab.scroll = fields[3].parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 10_000_000.0);
+                    tab.scroll = fields[3]
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 10_000_000.0);
                     session.recently_closed.push(tab);
                     attach = Some((true, session.recently_closed.len() - 1));
                 }
@@ -547,10 +567,15 @@ impl Session {
                     }
                 }
                 // v1 line.
-                _ if fields.len() == 5 && matches!(fields[0], "0" | "1") && session.tabs.len() < MAX_TABS => {
+                _ if fields.len() == 5
+                    && matches!(fields[0], "0" | "1")
+                    && session.tabs.len() < MAX_TABS =>
+                {
                     let id = session.alloc_id();
-                    let mut tab =
-                        Tab::new(id, restored_entry(&unescape(fields[3]), &unescape(fields[4])));
+                    let mut tab = Tab::new(
+                        id,
+                        restored_entry(&unescape(fields[3]), &unescape(fields[4])),
+                    );
                     tab.pinned = fields[1] == "1";
                     if let Ok(z) = fields[2].parse::<f32>() {
                         tab.set_zoom(z);
@@ -593,7 +618,11 @@ fn restored_entry(url: &str, title: &str) -> NavEntry {
         Some(normalized) => NavEntry::new(normalized, title),
         None => NavEntry::new(
             InternalPage::Start.url(),
-            if title.is_empty() { InternalPage::Start.title().to_string() } else { title },
+            if title.is_empty() {
+                InternalPage::Start.title().to_string()
+            } else {
+                title
+            },
         ),
     }
 }

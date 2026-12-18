@@ -104,7 +104,11 @@ impl History {
                 visit_count: 1,
             },
         );
-        let cap = if self.max_entries == 0 { 5_000 } else { self.max_entries };
+        let cap = if self.max_entries == 0 {
+            5_000
+        } else {
+            self.max_entries
+        };
         self.entries.truncate(cap);
     }
 
@@ -583,7 +587,11 @@ pub fn sanitize_filename(name: &str) -> String {
             | "LPT6"
             | "LPT7"
             | "LPT8"
-            | "LPT9" | "COM0" | "LPT0" | "CONIN$" | "CONOUT$"
+            | "LPT9"
+            | "COM0"
+            | "LPT0"
+            | "CONIN$"
+            | "CONOUT$"
     ) {
         format!("_{trimmed}")
     } else {
@@ -664,8 +672,8 @@ impl Downloads {
         }
         // A data: source URL is the file body itself; never
         // persist it into the profile/download list.
-        let source_url = storable_url(url, false)
-            .unwrap_or_else(|| "data: (embedded download)".to_string());
+        let source_url =
+            storable_url(url, false).unwrap_or_else(|| "data: (embedded download)".to_string());
         self.items.insert(
             0,
             Download {
@@ -955,7 +963,11 @@ mod tests {
         let mut h = History::new();
         h.record("data:text/html,<h1>secret</h1>", "Data", 1);
         h.record("javascript:alert(1)", "JS", 2);
-        h.record("https://user:pass@example.com/a?x=1", "Ex\nample\u{202e}", 3);
+        h.record(
+            "https://user:pass@example.com/a?x=1",
+            "Ex\nample\u{202e}",
+            3,
+        );
         assert_eq!(h.len(), 1);
         assert_eq!(h.entries()[0].url, "https://example.com/a?x=1");
         assert!(!h.entries()[0].title.contains('\n'));
@@ -965,11 +977,18 @@ mod tests {
         assert!(b.add("Ok", "https://user:pass@example.com/", "", 1));
         assert_eq!(b.items()[0].url, "https://example.com/");
         // Import cannot plant script bookmarks either.
-        let html = "<DT><A HREF=\"javascript:alert(1)\">x</A><DT><A HREF=\"https://ok.example/\">ok</A>";
+        let html =
+            "<DT><A HREF=\"javascript:alert(1)\">x</A><DT><A HREF=\"https://ok.example/\">ok</A>";
         assert_eq!(b.import_html(html, 2), 1);
         // Restore filters hostile profile rows.
         let mut b2 = Bookmarks::new();
-        b2.restore(vec![Bookmark { id: 9, title: "x".into(), url: "javascript:alert(1)".into(), folder: "".into(), added: 0 }]);
+        b2.restore(vec![Bookmark {
+            id: 9,
+            title: "x".into(),
+            url: "javascript:alert(1)".into(),
+            folder: "".into(),
+            added: 0,
+        }]);
         assert!(b2.is_empty());
         // Filename spoofing / reserved / flag names.
         assert_eq!(sanitize_filename("-rf.txt"), "rf.txt");

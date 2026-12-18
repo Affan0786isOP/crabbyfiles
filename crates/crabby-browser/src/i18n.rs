@@ -687,18 +687,33 @@ mod tests {
 
     #[test]
     fn leap2_keys_translate_es_fr_de() {
-        assert_eq!(tr(&Locale::parse("es"), "no_history"), "Aún no hay historial");
+        assert_eq!(
+            tr(&Locale::parse("es"), "no_history"),
+            "Aún no hay historial"
+        );
         assert_eq!(tr(&Locale::parse("fr"), "paper_size"), "Format de papier");
         assert_eq!(tr(&Locale::parse("de"), "shortcuts"), "Verknüpfungen");
         assert!(tr(&Locale::parse("fr"), "clear_on_exit_desc").contains("historique"));
         assert!(tr(&Locale::parse("de"), "privacy_note").contains("Telemetrie"));
-        assert_eq!(tr(&Locale::english(), "clear_on_exit_desc"),
-            "History, cookies, cache and site storage are cleared when the browser closes");
+        assert_eq!(
+            tr(&Locale::english(), "clear_on_exit_desc"),
+            "History, cookies, cache and site storage are cleared when the browser closes"
+        );
         // No leap-2 key silently falls back to English in es/fr/de
         // (except identical cognates like Pause/Standard/Scale-ish).
-        for key in ["print_note","history_note","bookmarks_note","downloads_note","privacy_note"] {
-            for loc in ["es","fr","de"] {
-                assert_ne!(tr(&Locale::parse(loc), key), tr(&Locale::english(), key), "{key} {loc}");
+        for key in [
+            "print_note",
+            "history_note",
+            "bookmarks_note",
+            "downloads_note",
+            "privacy_note",
+        ] {
+            for loc in ["es", "fr", "de"] {
+                assert_ne!(
+                    tr(&Locale::parse(loc), key),
+                    tr(&Locale::english(), key),
+                    "{key} {loc}"
+                );
             }
         }
     }

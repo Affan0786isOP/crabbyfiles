@@ -2960,7 +2960,14 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    text.draw(p, &app.tr("print"), rect.x() + 28.0, rect.y() + 42.0, 20.0, t.text);
+    text.draw(
+        p,
+        &app.tr("print"),
+        rect.x() + 28.0,
+        rect.y() + 42.0,
+        20.0,
+        t.text,
+    );
     text.draw(
         p,
         &app.tr("print_note"),
@@ -3068,16 +3075,28 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     // Settings column.
     let col = Rect::new(rect.x() + 556.0, rect.y() + 88.0, 336.0, 452.0);
     let rows: [(String, String, &'static str); 4] = [
-        (app.tr("paper_size"), settings.size.label().to_string(), "size"),
+        (
+            app.tr("paper_size"),
+            settings.size.label().to_string(),
+            "size",
+        ),
         (
             app.tr("orientation"),
             settings.orientation.label().to_string(),
             "orientation",
         ),
-        (app.tr("margins"), settings.margins.label().to_string(), "margins"),
+        (
+            app.tr("margins"),
+            settings.margins.label().to_string(),
+            "margins",
+        ),
         (
             app.tr("headers_footers"),
-            app.tr(if settings.headers_footers { "on" } else { "off" }),
+            app.tr(if settings.headers_footers {
+                "on"
+            } else {
+                "off"
+            }),
             "headers",
         ),
     ];
@@ -3137,7 +3156,15 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         Action::PrintSavePdf,
     );
     let cancel = Rect::new(col.right() - 124.0, rect.bottom() - 64.0, 124.0, 44.0);
-    button(app, text, p, cancel, &app.tr("cancel"), false, Action::PrintClose);
+    button(
+        app,
+        text,
+        p,
+        cancel,
+        &app.tr("cancel"),
+        false,
+        Action::PrintClose,
+    );
 }
 
 fn chrome_panel(app: &App, p: &mut Painter, rect: Rect) {
@@ -3533,7 +3560,14 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     }
     tiles.truncate(6);
     let tiles_y = hero.bottom() + 26.0;
-    text.draw(p, &app.tr("shortcuts"), col.x(), tiles_y + 4.0, 15.0, t.text);
+    text.draw(
+        p,
+        &app.tr("shortcuts"),
+        col.x(),
+        tiles_y + 4.0,
+        15.0,
+        t.text,
+    );
     let tile_count = tiles.len().max(1) as f32;
     let tile_w = (col.width() - (tile_count - 1.0) * 14.0) / tile_count;
     for (i, (title, url)) in tiles.iter().enumerate() {
@@ -3758,14 +3792,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
     let title = app.tr("history");
-    let mut y = page_title(
-        app,
-        text,
-        p,
-        col,
-        &title,
-        &app.tr("history_note"),
-    );
+    let mut y = page_title(app, text, p, col, &title, &app.tr("history_note"));
     let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
     button(
         app,
@@ -3875,14 +3902,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
     let t = app.theme;
     let col = column(content, 920.0);
     let title = app.tr("bookmarks");
-    let mut y = page_title(
-        app,
-        text,
-        p,
-        col,
-        &title,
-        &app.tr("bookmarks_note"),
-    );
+    let mut y = page_title(app, text, p, col, &title, &app.tr("bookmarks_note"));
     let total = app.bookmarks.len();
     let filtered: Vec<(u64, String, String, String)> = app
         .bookmarks
@@ -3950,14 +3970,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
     let title = app.tr("downloads");
-    let mut y = page_title(
-        app,
-        text,
-        p,
-        col,
-        &title,
-        &app.tr("downloads_note"),
-    );
+    let mut y = page_title(app, text, p, col, &title, &app.tr("downloads_note"));
     let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
     button(
         app,
@@ -4217,14 +4230,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let t = app.theme;
     let col = column(content, 920.0);
     let settings_title = app.tr("settings");
-    let mut y = page_title(
-        app,
-        text,
-        p,
-        col,
-        &settings_title,
-        &app.tr("privacy_note"),
-    );
+    let mut y = page_title(app, text, p, col, &settings_title, &app.tr("privacy_note"));
     // Tracking protection card.
     let card1 = Rect::new(col.x(), y, col.width(), 118.0);
     card(p, app, card1);
@@ -4258,8 +4264,14 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         seg,
         &[
             (TrackingProtection::Off, app.tr("tracking_off").as_str()),
-            (TrackingProtection::Standard, app.tr("tracking_standard").as_str()),
-            (TrackingProtection::Strict, app.tr("tracking_strict").as_str()),
+            (
+                TrackingProtection::Standard,
+                app.tr("tracking_standard").as_str(),
+            ),
+            (
+                TrackingProtection::Strict,
+                app.tr("tracking_strict").as_str(),
+            ),
         ],
         app.privacy.tracking_protection,
         Action::Tracking,

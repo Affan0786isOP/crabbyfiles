@@ -50,13 +50,17 @@ pub fn redact_url_for_audit(url: &str) -> String {
     let cleaned = crate::url::preprocess_url_input(url);
     let redacted = match crate::url::parse_absolute(&cleaned) {
         Some(parsed) => format!("{}{}", parsed.origin(), parsed.path),
-        None if cleaned.to_ascii_lowercase().starts_with("crabby://") => {
-            cleaned.split(['?', '#']).next().unwrap_or("crabby://").to_string()
-        }
+        None if cleaned.to_ascii_lowercase().starts_with("crabby://") => cleaned
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("crabby://")
+            .to_string(),
         None => {
             let scheme = cleaned.split(':').next().unwrap_or("");
             if !scheme.is_empty()
-                && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
             {
                 format!("{scheme}: (redacted)")
             } else {
@@ -205,7 +209,11 @@ impl AgentApi {
         self.read_gate()?;
         use crate::library::DownloadState;
         let count = |state: DownloadState| {
-            self.downloads.items().iter().filter(|d| d.state == state).count()
+            self.downloads
+                .items()
+                .iter()
+                .filter(|d| d.state == state)
+                .count()
         };
         Ok(BrowserHealth {
             tabs: self.session.tabs().len(),
@@ -217,7 +225,10 @@ impl AgentApi {
             downloads_active: count(DownloadState::Active),
             downloads_complete: count(DownloadState::Complete),
             downloads_failed: count(DownloadState::Failed),
-            history_entries: self.permissions.can_read_history.then(|| self.history.len()),
+            history_entries: self
+                .permissions
+                .can_read_history
+                .then(|| self.history.len()),
             audit_entries: self.audit.len(),
             audit_dropped: self.audit_dropped,
             https_only: self.privacy.https_only,
@@ -315,7 +326,11 @@ impl AgentApi {
         self.log(
             now,
             "search_history",
-            format!("query ({} chars): {} entries returned", query.chars().count(), hits.len()),
+            format!(
+                "query ({} chars): {} entries returned",
+                query.chars().count(),
+                hits.len()
+            ),
             true,
             "read-only",
         );
@@ -616,7 +631,13 @@ impl AgentApi {
             }
         };
         if self.session.tabs().len() >= crate::session::MAX_TABS {
-            self.log(now, "open_tab", "refused: tab limit reached".into(), false, "no state changed");
+            self.log(
+                now,
+                "open_tab",
+                "refused: tab limit reached".into(),
+                false,
+                "no state changed",
+            );
             return Err("tab limit reached; close a tab first".into());
         }
         self.history
@@ -626,7 +647,11 @@ impl AgentApi {
         self.log(
             now,
             "open_tab",
-            format!("opened {} ({})", redact_url_for_audit(&view.url), view.load_state),
+            format!(
+                "opened {} ({})",
+                redact_url_for_audit(&view.url),
+                view.load_state
+            ),
             true,
             "close the tab to undo",
         );
@@ -661,7 +686,12 @@ impl AgentApi {
         self.log(
             now,
             "navigate_active",
-            format!("{} -> {} ({})", redact_url_for_audit(&before), redact_url_for_audit(&view.url), view.load_state),
+            format!(
+                "{} -> {} ({})",
+                redact_url_for_audit(&before),
+                redact_url_for_audit(&view.url),
+                view.load_state
+            ),
             true,
             "navigate back in the tab to undo",
         );
@@ -721,8 +751,14 @@ impl AgentApi {
                 return Err(reason);
             }
         };
-        let title = if title.trim().is_empty() { entry.title.as_str() } else { title };
-        let created = self.bookmarks.add(title, &entry.url, folder, now.max(0) as u64);
+        let title = if title.trim().is_empty() {
+            entry.title.as_str()
+        } else {
+            title
+        };
+        let created = self
+            .bookmarks
+            .add(title, &entry.url, folder, now.max(0) as u64);
         self.log(
             now,
             "add_bookmark",
@@ -737,27 +773,61 @@ impl AgentApi {
         Ok(created)
     }
 
-    pub fn activate_tab(&mut self, index: usize, confirmed: bool, now: i64) -> Result<TabView, String> {
+    pub fn activate_tab(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabView, String> {
         self.gate("activate_tab", confirmed, now)?;
         if index >= self.session.tabs().len() {
-            self.log(now, "activate_tab", format!("no tab at index {index}"), false, "no state changed");
+            self.log(
+                now,
+                "activate_tab",
+                format!("no tab at index {index}"),
+                false,
+                "no state changed",
+            );
             return Err(format!("no tab at index {index}"));
         }
         self.session.activate(index);
-        self.log(now, "activate_tab", format!("activated tab {index}"), true, "activate another tab to undo");
+        self.log(
+            now,
+            "activate_tab",
+            format!("activated tab {index}"),
+            true,
+            "activate another tab to undo",
+        );
         Ok(self.tab_view(index))
     }
 
-    pub fn toggle_pin_tab(&mut self, index: usize, confirmed: bool, now: i64) -> Result<TabView, String> {
+    pub fn toggle_pin_tab(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabView, String> {
         self.gate("toggle_pin_tab", confirmed, now)?;
         match self.session.toggle_pin(index) {
             Some(new_index) => {
                 let pinned = self.session.tabs()[new_index].pinned;
-                self.log(now, "toggle_pin_tab", format!("tab {} pinned={pinned}", new_index), true, "toggle pin again to undo");
+                self.log(
+                    now,
+                    "toggle_pin_tab",
+                    format!("tab {} pinned={pinned}", new_index),
+                    true,
+                    "toggle pin again to undo",
+                );
                 Ok(self.tab_view(new_index))
             }
             None => {
-                self.log(now, "toggle_pin_tab", format!("no tab at index {index}"), false, "no state changed");
+                self.log(
+                    now,
+                    "toggle_pin_tab",
+                    format!("no tab at index {index}"),
+                    false,
+                    "no state changed",
+                );
                 Err(format!("no tab at index {index}"))
             }
         }
@@ -768,11 +838,23 @@ impl AgentApi {
         match self.session.restore_closed() {
             Some(index) => {
                 let view = self.tab_view(index);
-                self.log(now, "restore_closed_tab", format!("restored {}", redact_url_for_audit(&view.url)), true, "close the tab to undo");
+                self.log(
+                    now,
+                    "restore_closed_tab",
+                    format!("restored {}", redact_url_for_audit(&view.url)),
+                    true,
+                    "close the tab to undo",
+                );
                 Ok(view)
             }
             None => {
-                self.log(now, "restore_closed_tab", "no closed tabs".into(), false, "no state changed");
+                self.log(
+                    now,
+                    "restore_closed_tab",
+                    "no closed tabs".into(),
+                    false,
+                    "no state changed",
+                );
                 Err("no closed tabs to restore".into())
             }
         }
@@ -790,7 +872,10 @@ impl AgentApi {
             self.log(
                 now,
                 "remove_bookmark",
-                format!("removed bookmark {id} {}", redact_url_for_audit(&url.unwrap_or_default())),
+                format!(
+                    "removed bookmark {id} {}",
+                    redact_url_for_audit(&url.unwrap_or_default())
+                ),
                 true,
                 "re-add the bookmark to undo",
             );
@@ -894,7 +979,10 @@ impl AgentApi {
                 self.log(
                     now,
                     "start_download",
-                    format!("refused download URL {}: {reason}", redact_url_for_audit(url)),
+                    format!(
+                        "refused download URL {}: {reason}",
+                        redact_url_for_audit(url)
+                    ),
                     false,
                     "no state changed",
                 );
@@ -952,7 +1040,10 @@ impl AgentApi {
             api.log(
                 now,
                 "start_download",
-                format!("failed {}: {message}", redact_url_for_audit(&fetched.final_url)),
+                format!(
+                    "failed {}: {message}",
+                    redact_url_for_audit(&fetched.final_url)
+                ),
                 false,
                 "failed entry can be cleared",
             );
@@ -995,7 +1086,9 @@ impl AgentApi {
                     format!(
                         "downloaded {} to {}{warning}",
                         redact_url_for_audit(&fetched.final_url),
-                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
                     ),
                     true,
                     "delete the saved file to undo",
@@ -1266,19 +1359,40 @@ mod tests {
 
     #[test]
     fn leap2_agent_health_redaction_and_tab_verbs() {
-        let mut api = demo_api(AgentPermissions { can_read: true, can_read_history: false, can_control: true, require_confirmation: false });
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_history: false,
+            can_control: true,
+            require_confirmation: false,
+        });
         let now = 1_700_000_200;
         let health = api.health().unwrap();
         assert_eq!(health.tabs, 1);
         assert_eq!(health.history_entries, None); // no history grant
         assert!(health.https_only);
         // Audit never carries query tokens or credentials.
-        api.open_tab("https://user:pass@example.com/a?token=secret#frag", false, now).unwrap();
-        assert!(api.audit().iter().all(|e| !e.detail.contains("secret") && !e.detail.contains("pass")));
-        assert_eq!(redact_url_for_audit("https://example.com/a?x=1"), "https://example.com/a");
+        api.open_tab(
+            "https://user:pass@example.com/a?token=secret#frag",
+            false,
+            now,
+        )
+        .unwrap();
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret") && !e.detail.contains("pass")));
+        assert_eq!(
+            redact_url_for_audit("https://example.com/a?x=1"),
+            "https://example.com/a"
+        );
         // Bookmark stores the normalized URL, not raw input.
-        api.add_bookmark("", "example.org/docs?x=1", "", false, now).unwrap();
-        assert!(api.list_bookmarks("example.org").unwrap().iter().any(|b| b.url == "https://example.org/docs?x=1"));
+        api.add_bookmark("", "example.org/docs?x=1", "", false, now)
+            .unwrap();
+        assert!(api
+            .list_bookmarks("example.org")
+            .unwrap()
+            .iter()
+            .any(|b| b.url == "https://example.org/docs?x=1"));
         // New tab verbs are gated and audited.
         let view = api.toggle_pin_tab(0, false, now).unwrap();
         assert!(view.pinned);
@@ -1288,11 +1402,19 @@ mod tests {
         let restored = api.restore_closed_tab(false, now).unwrap();
         assert_eq!(restored.url, "https://example.com/a?token=secret#frag");
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
-        for verb in ["health", "activate_tab", "toggle_pin_tab", "restore_closed_tab"] {
+        for verb in [
+            "health",
+            "activate_tab",
+            "toggle_pin_tab",
+            "restore_closed_tab",
+        ] {
             assert!(names.contains(&verb), "{verb}");
         }
         // History search audit records length, not the query.
-        let mut api2 = demo_api(AgentPermissions { can_read_history: true, ..AgentPermissions::default() });
+        let mut api2 = demo_api(AgentPermissions {
+            can_read_history: true,
+            ..AgentPermissions::default()
+        });
         api2.search_history("secretquery", now).unwrap();
         assert!(!api2.audit()[0].detail.contains("secretquery"));
     }

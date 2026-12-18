@@ -285,12 +285,61 @@ pub fn is_executable_name(filename: &str) -> bool {
     let ext = lower.rsplit('.').next().unwrap_or("");
     if matches!(
         ext,
-        "exe" | "msi" | "bat" | "cmd" | "com" | "scr" | "ps1" | "psm1" | "vbs" | "vbe"
-            | "js" | "jse" | "wsf" | "wsh" | "hta" | "cpl" | "msc" | "reg" | "lnk" | "url"
-            | "scf" | "pif" | "gadget" | "jar" | "app" | "dmg" | "pkg" | "deb" | "rpm"
-            | "sh" | "bash" | "zsh" | "run" | "bin" | "elf" | "so" | "dll" | "sys" | "ocx"
-            | "inf" | "ins" | "isp" | "lib" | "mde" | "msp" | "nsh" | "sct" | "shb"
-            | "vb" | "vxd" | "wsc" | "workflow" | "action" | "command" | "terminal"
+        "exe"
+            | "msi"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "hta"
+            | "cpl"
+            | "msc"
+            | "reg"
+            | "lnk"
+            | "url"
+            | "scf"
+            | "pif"
+            | "gadget"
+            | "jar"
+            | "app"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "run"
+            | "bin"
+            | "elf"
+            | "so"
+            | "dll"
+            | "sys"
+            | "ocx"
+            | "inf"
+            | "ins"
+            | "isp"
+            | "lib"
+            | "mde"
+            | "msp"
+            | "nsh"
+            | "sct"
+            | "shb"
+            | "vb"
+            | "vxd"
+            | "wsc"
+            | "workflow"
+            | "action"
+            | "command"
+            | "terminal"
     ) {
         return true;
     }
@@ -300,9 +349,12 @@ pub fn is_executable_name(filename: &str) -> bool {
     // executable extension hides mid-name before a document one.
     let parts: Vec<&str> = lower.split('.').collect();
     parts.len() > 2
-        && parts[1..parts.len() - 1]
-            .iter()
-            .any(|p| matches!(*p, "exe" | "scr" | "bat" | "cmd" | "ps1" | "vbs" | "jar" | "msi" | "hta" | "lnk"))
+        && parts[1..parts.len() - 1].iter().any(|p| {
+            matches!(
+                *p,
+                "exe" | "scr" | "bat" | "cmd" | "ps1" | "vbs" | "jar" | "msi" | "hta" | "lnk"
+            )
+        })
 }
 
 /// Hard cap enforced at save time as defense in depth: callers
@@ -607,10 +659,13 @@ mod tests {
             ("content-disposition", "inline"),
             ("content-disposition", "attachment; filename=\"a.zip\""),
         ]);
-        assert!(matches!(decide("https://x.example/", "text/html", &h, None),
-            NavigationDisposition::Download { filename, .. } if filename == "a.zip"));
+        assert!(
+            matches!(decide("https://x.example/", "text/html", &h, None),
+            NavigationDisposition::Download { filename, .. } if filename == "a.zip")
+        );
         // Oversize save refused, nothing written.
-        let dir = std::env::temp_dir().join(format!("crabby-browser-oversize-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("crabby-browser-oversize-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let big = vec![0u8; MAX_SAVE_BYTES + 1];
         assert!(save_download(&dir, "big.bin", &big).is_err());

@@ -246,10 +246,7 @@ impl Profile {
                         continue;
                     };
                     let url = unescape(fields[1]);
-                    if url.is_empty()
-                        || url.starts_with("crabby://")
-                        || history.len() >= 5_000
-                    {
+                    if url.is_empty() || url.starts_with("crabby://") || history.len() >= 5_000 {
                         false
                     } else {
                         history.push(HistoryEntry {
@@ -492,7 +489,8 @@ mod tests {
 
     #[test]
     fn leap2_profile_bak_fallback_and_permissions() {
-        let dir = std::env::temp_dir().join(format!("crabby-browser-profile-bak-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("crabby-browser-profile-bak-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let profile = sample_profile();
         profile.save_to(&dir).unwrap();
@@ -500,7 +498,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join(PROFILE_FILE)).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.join(PROFILE_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::write(dir.join(PROFILE_FILE), [0xff, 0xfe, 0xfd]).unwrap();

@@ -333,10 +333,11 @@ fn host_is_valid(host: &str) -> bool {
     }
     // Numeric-only hosts must be a real IPv4/atons form, never a
     // partial like 999.1.1.1 that some resolvers reinterpret.
-    let numericish = host
-        .split('.')
-        .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric())
-            && l.bytes().next().is_some_and(|b| b.is_ascii_digit()));
+    let numericish = host.split('.').all(|l| {
+        !l.is_empty()
+            && l.bytes().all(|b| b.is_ascii_alphanumeric())
+            && l.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    });
     if numericish && parse_aton_ipv4(host).is_none() {
         return false;
     }
@@ -345,9 +346,7 @@ fn host_is_valid(host: &str) -> bool {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '-')
+            && label.chars().all(|c| c.is_alphanumeric() || c == '-')
     })
 }
 
@@ -460,7 +459,10 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
     let (scheme, rest) = raw.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme.is_empty()
-        || !scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        || !scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
         || !scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
@@ -841,17 +843,40 @@ mod tests {
     #[test]
     fn leap2_hostile_url_spellings() {
         // Tab/control smuggling cannot hide a script scheme.
-        for bad in ["java\tscript:alert(1)", "\u{1}javascript:alert(1)", " javascript:x"] {
-            assert!(matches!(parse_address(bad, SearchEngine::DuckDuckGo), Address::Invalid { .. }), "{bad:?}");
+        for bad in [
+            "java\tscript:alert(1)",
+            "\u{1}javascript:alert(1)",
+            " javascript:x",
+        ] {
+            assert!(
+                matches!(
+                    parse_address(bad, SearchEngine::DuckDuckGo),
+                    Address::Invalid { .. }
+                ),
+                "{bad:?}"
+            );
         }
         // Backslash authority confusion resolves to the real host.
-        assert_eq!(web("https://example.com\\@evil.example/").host, "example.com");
-        assert_eq!(parse_absolute("https:\\\\evil.example/x").unwrap().host, "evil.example");
+        assert_eq!(
+            web("https://example.com\\@evil.example/").host,
+            "example.com"
+        );
+        assert_eq!(
+            parse_absolute("https:\\\\evil.example/x").unwrap().host,
+            "evil.example"
+        );
         // Percent-encoded dot segments resolve.
         assert_eq!(web("example.com/a/b/%2e%2e/c").path, "/a/c");
         assert_eq!(web("example.com/a/%2E/b").path, "/a/b");
         // Invalid hosts / ports refused, not searched or fetched.
-        for bad in ["https://exa mple.com/", "https://-bad-.example/", "https://a..b.example/", "https://example.com:0/", "https://999.1.1.1/", "1http://example.com/"] {
+        for bad in [
+            "https://exa mple.com/",
+            "https://-bad-.example/",
+            "https://a..b.example/",
+            "https://example.com:0/",
+            "https://999.1.1.1/",
+            "1http://example.com/",
+        ] {
             assert!(parse_absolute(bad).is_none(), "{bad}");
         }
         // Loopback spellings are local (http, no https upgrade).
@@ -861,7 +886,10 @@ mod tests {
         assert!(!is_local_host("example.com"));
         assert!(!is_local_host("192.168.1.1"));
         // Bare Windows drive path.
-        assert_eq!(web("C:\\Users\\test\\page.html").display(), "file:///C:/Users/test/page.html");
+        assert_eq!(
+            web("C:\\Users\\test\\page.html").display(),
+            "file:///C:/Users/test/page.html"
+        );
     }
 
     #[test]
