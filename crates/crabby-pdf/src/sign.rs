@@ -57,7 +57,13 @@
 //!   there (the certificate CN and `/Name` keep the real name).
 //! - Verification checks the cryptographic facts (byte-range
 //!   digest, signed-attributes signature, certificate
-//!   self-signature) for signatures in this profile. It does
+//!   self-signature) for signatures in this profile, and
+//!   parses that profile exactly (one certificate, one
+//!   SignerInfo naming it, required signed attributes once
+//!   each, signing time inside the certificate validity
+//!   window, no non-zero bytes after the CMS value), so
+//!   hostile or malformed input is reported unsupported
+//!   rather than panicking or silently passing. It does
 //!   not establish trust, and signatures using other algorithms
 //!   are reported as unsupported rather than silently passed.
 
@@ -852,9 +858,17 @@ fn read_tlv(input: &[u8]) -> Option<(Tlv<'_>, usize)> {
         if width == 0 || width > 4 || input.len() < 2 + width {
             return None; // indefinite length is not DER
         }
+        // DER lengths are minimal: no leading zero length
+        // octet, and the long form only for lengths >= 128.
+        if input[2] == 0 {
+            return None;
+        }
         let mut len = 0usize;
         for &b in &input[2..2 + width] {
             len = (len << 8) | b as usize;
+        }
+        if len < 0x80 {
+            return None;
         }
         (len, 2 + width)
     };
@@ -901,9 +915,14 @@ fn name_cn(name: &Tlv) -> Option<String> {
 }
 
 /// Parse UTCTime/GeneralizedTime content to Unix seconds.
+/// Hostile content is refused, never sliced on a non-char
+/// boundary or normalised into a nonsense date.
 fn parse_der_time(tlv: &Tlv) -> Option<i64> {
     let text = std::str::from_utf8(tlv.content).ok()?;
     let digits = text.strip_suffix('Z')?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let (year, rest) = match tlv.tag {
         0x17 if digits.len() == 12 => {
             let yy: i64 = digits[..2].parse().ok()?;
@@ -920,6 +939,9 @@ fn parse_der_time(tlv: &Tlv) -> Option<i64> {
         field(&rest[6..8])?,
         field(&rest[8..10])?,
     );
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
     Some(days_from_civil(year, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
 }
 
@@ -1003,13 +1025,18 @@ fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
         if close < open {
             continue;
         }
-        let numbers: Vec<usize> = rest_text[open + 1..close]
-            .split_whitespace()
-            .filter_map(|t| t.parse().ok())
-            .collect();
-        if numbers.len() != 4 {
+        // Exactly four unsigned decimal tokens: salvaging a
+        // range by filtering junk tokens out of a malformed
+        // array would verify against ranges the producer
+        // never declared.
+        let tokens: Vec<&str> = rest_text[open + 1..close].split_whitespace().collect();
+        if tokens.len() != 4 || !tokens.iter().all(|t| t.bytes().all(|b| b.is_ascii_digit())) {
             continue;
         }
+        let numbers: Vec<usize> = match tokens.iter().map(|t| t.parse()).collect() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
         // /Contents within the same object (before its endobj,
         // or before the ByteRange if a writer ordered it first).
         let window_end = data.len().min(at + SIGNATURE_OBJECT_WINDOW);
@@ -1046,14 +1073,23 @@ fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
     found
 }
 
+/// Decode a PDF hex string strictly: hex digits and
+/// whitespace only (anything else is refused, not silently
+/// filtered out — filtered garbage inside `/Contents` would
+/// be unauthenticated bytes the digest never covers). An odd
+/// digit count pads the final nibble with `0`, per ISO 32000
+/// §7.3.4.1.
 fn decode_hex(data: &[u8]) -> Option<Vec<u8>> {
-    let digits: Vec<u8> = data
-        .iter()
-        .copied()
-        .filter(|b| b.is_ascii_hexdigit())
-        .collect();
+    let mut digits: Vec<u8> = Vec::with_capacity(data.len());
+    for &b in data {
+        if b.is_ascii_hexdigit() {
+            digits.push(b);
+        } else if !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0) {
+            return None;
+        }
+    }
     if digits.len() % 2 != 0 {
-        return None;
+        digits.push(b'0');
     }
     digits
         .chunks_exact(2)
@@ -1116,16 +1152,34 @@ fn verify_one(
         fail(&mut report, "ByteRange does not bracket the Contents value");
         return report;
     }
+    // Bound the CMS before decoding: this profile's value is
+    // well under a KiB, and even a chain-carrying external
+    // CMS is far below the cap. An unbounded hex span would
+    // otherwise allocate proportionally to a planted file.
+    const MAX_CMS_BYTES: usize = 1024 * 1024;
+    if hex_end - hex_start > 2 * MAX_CMS_BYTES + 4096 {
+        fail(&mut report, "Contents is too large for a CMS signature");
+        return report;
+    }
     let Some(cms_bytes) = decode_hex(&data[hex_start..hex_end]) else {
         fail(&mut report, "Contents is not valid hex");
         return report;
     };
+    if cms_bytes.len() > MAX_CMS_BYTES {
+        fail(&mut report, "Contents is too large for a CMS signature");
+        return report;
+    }
     // Trailing zero padding after the DER is expected
-    // (reserved space); read_tlv stops at the real end.
-    let Some((content_info, _)) = read_tlv(&cms_bytes) else {
+    // (reserved space); anything else back there is
+    // unauthenticated smuggled bytes and refuses the report.
+    let Some((content_info, cms_len)) = read_tlv(&cms_bytes) else {
         fail(&mut report, "Contents is not DER");
         return report;
     };
+    if cms_bytes[cms_len..].iter().any(|&b| b != 0) {
+        fail(&mut report, "non-zero data after the CMS value in Contents");
+        return report;
+    }
     let parsed = parse_cms(&content_info);
     let Some(parsed) = parsed else {
         fail(
@@ -1147,6 +1201,19 @@ fn verify_one(
         &parsed.signature,
     );
     report.certificate_self_signed = parsed.cert_self_signed;
+    // A claimed signing time outside the certificate's
+    // validity window is not a valid signature in this
+    // profile, even when every cryptographic check passes
+    // (the booleans above still report those facts).
+    if let Some(at) = parsed.signing_time_unix {
+        let (not_before, not_after) = parsed.cert_validity;
+        if at < not_before || at > not_after {
+            fail(
+                &mut report,
+                "signing time is outside the certificate validity window",
+            );
+        }
+    }
     report
 }
 
@@ -1160,42 +1227,92 @@ struct ParsedCms {
     signed_attrs_set: Vec<u8>,
     signature: [u8; 64],
     cert_self_signed: bool,
+    /// Certificate validity window (notBefore, notAfter).
+    cert_validity: (i64, i64),
 }
 
+/// An AlgorithmIdentifier whose OID is `arcs` (parameters, when
+/// present, are not interpreted in this profile).
+fn alg_is(tlv: &Tlv, arcs: &[u32]) -> bool {
+    tlv.tag == 0x30
+        && children(tlv.content)
+            .map(|parts| !parts.is_empty() && oid_is(&parts[0], arcs))
+            .unwrap_or(false)
+}
+
+fn integer_is(tlv: &Tlv, value: u8) -> bool {
+    tlv.tag == 0x02 && tlv.content == [value]
+}
+
+/// Parse the supported CMS profile exactly: detached
+/// SignedData v1, one SHA-512 digest algorithm, one
+/// certificate, one SignerInfo v1 whose sid names that
+/// certificate, signed attributes carrying contentType,
+/// messageDigest and signingTime exactly once each. Anything
+/// looser (extra infos/certs/values silently ignored,
+/// unchecked version/sid/algorithm fields) would let bytes
+/// the signature does not cover ride along inside a "valid"
+/// report, so every field is either checked here or covered
+/// by a signature verified in `verify_one`.
 fn parse_cms(content_info: &Tlv) -> Option<ParsedCms> {
+    if content_info.tag != 0x30 {
+        return None;
+    }
     let parts = children(content_info.content)?;
     if parts.len() != 2 || !oid_is(&parts[0], OID_SIGNED_DATA) || parts[1].tag != 0xa0 {
         return None;
     }
-    let (signed_data, _) = read_tlv(parts[1].content)?;
+    let (signed_data, used) = read_tlv(parts[1].content)?;
+    if used != parts[1].content.len() || signed_data.tag != 0x30 {
+        return None;
+    }
     let fields = children(signed_data.content)?;
     // version, digestAlgorithms, encapContentInfo, [0] certs,
     // signerInfos. (CRLs [1] are not in this profile.)
-    let certs = fields.iter().find(|f| f.tag == 0xa0)?;
-    let signer_infos = fields.last().filter(|f| f.tag == 0x31)?;
+    if fields.len() != 5
+        || !integer_is(&fields[0], 1)
+        || fields[1].tag != 0x31
+        || fields[2].tag != 0x30
+        || fields[3].tag != 0xa0
+        || fields[4].tag != 0x31
+    {
+        return None;
+    }
+    let digest_algs = children(fields[1].content)?;
+    if digest_algs.len() != 1 || !alg_is(&digest_algs[0], OID_SHA512) {
+        return None;
+    }
     let encap = children(fields[2].content)?;
-    if encap.is_empty() || !oid_is(&encap[0], OID_DATA) || encap.len() != 1 {
+    if encap.len() != 1 || !oid_is(&encap[0], OID_DATA) {
         return None; // attached content is not a PDF signature
     }
-    let (cert, _) = read_tlv(certs.content)?;
-    let (public_key, signer_name, cert_self_signed) = parse_certificate(&cert)?;
+    let (cert, used) = read_tlv(fields[3].content)?;
+    if used != fields[3].content.len() {
+        return None; // exactly one certificate in this profile
+    }
+    let parsed_cert = parse_certificate(&cert)?;
 
-    let infos = children(signer_infos.content)?;
-    let info = children(infos.first()?.content)?;
+    let infos = children(fields[4].content)?;
+    if infos.len() != 1 || infos[0].tag != 0x30 {
+        return None;
+    }
+    let info = children(infos[0].content)?;
     // version, sid, digestAlgorithm, [0] signedAttrs,
     // signatureAlgorithm, signature.
-    if info.len() != 6 {
+    if info.len() != 6
+        || !integer_is(&info[0], 1)
+        || info[1].tag != 0x30
+        || info[3].tag != 0xa0
+        || info[5].tag != 0x04
+    {
         return None;
     }
-    let digest_alg = children(info[2].content)?;
-    if digest_alg.is_empty() || !oid_is(&digest_alg[0], OID_SHA512) {
+    // The sid must name the embedded certificate
+    // (issuerAndSerialNumber), not some other signer.
+    if info[1].raw != parsed_cert.sid_raw.as_slice() {
         return None;
     }
-    let sig_alg = children(info[4].content)?;
-    if sig_alg.is_empty() || !oid_is(&sig_alg[0], OID_ED25519) {
-        return None;
-    }
-    if info[3].tag != 0xa0 || info[5].tag != 0x04 {
+    if !alg_is(&info[2], OID_SHA512) || !alg_is(&info[4], OID_ED25519) {
         return None;
     }
     let signature: [u8; 64] = info[5].content.try_into().ok()?;
@@ -1204,19 +1321,40 @@ fn parse_cms(content_info: &Tlv) -> Option<ParsedCms> {
     let mut signing_time_unix = None;
     let mut content_type_ok = false;
     for attr in children(info[3].content)? {
+        if attr.tag != 0x30 {
+            return None;
+        }
         let pair = children(attr.content)?;
         if pair.len() != 2 || pair[1].tag != 0x31 {
             return None;
         }
         let values = children(pair[1].content)?;
-        let value = values.first()?;
+        if values.len() != 1 {
+            return None;
+        }
+        let value = &values[0];
         if oid_is(&pair[0], OID_MESSAGE_DIGEST) {
+            if message_digest.is_some() || value.tag != 0x04 {
+                return None;
+            }
             message_digest = Some(<[u8; 64]>::try_from(value.content).ok()?);
         } else if oid_is(&pair[0], OID_CONTENT_TYPE) {
+            if content_type_ok {
+                return None;
+            }
             content_type_ok = oid_is(value, OID_DATA);
+            if !content_type_ok {
+                return None;
+            }
         } else if oid_is(&pair[0], OID_SIGNING_TIME) {
-            signing_time_unix = parse_der_time(value);
+            if signing_time_unix.is_some() {
+                return None;
+            }
+            // Present but unparseable is malformed, not absent.
+            signing_time_unix = Some(parse_der_time(value)?);
         }
+        // Unknown attributes are allowed: the signature
+        // covers them, so they cannot be smuggled in.
     }
     if !content_type_ok {
         return None;
@@ -1227,41 +1365,72 @@ fn parse_cms(content_info: &Tlv) -> Option<ParsedCms> {
     let mut signed_attrs_set = info[3].raw.to_vec();
     signed_attrs_set[0] = 0x31;
     Some(ParsedCms {
-        signer_name,
-        signing_time_unix,
+        signer_name: parsed_cert.signer_name,
+        // Required in this profile: without a claimed signing
+        // time the certificate validity window cannot be
+        // checked at all.
+        signing_time_unix: Some(signing_time_unix?),
         message_digest: message_digest?,
-        public_key,
+        public_key: parsed_cert.public_key,
         signed_attrs_set,
         signature,
-        cert_self_signed,
+        cert_self_signed: parsed_cert.self_signed,
+        cert_validity: parsed_cert.validity,
     })
 }
 
-/// (public key, CN, self-signature verifies) for an Ed25519
-/// X.509 certificate.
-fn parse_certificate(cert: &Tlv) -> Option<([u8; 32], Option<String>, bool)> {
+struct ParsedCert {
+    public_key: [u8; 32],
+    signer_name: Option<String>,
+    self_signed: bool,
+    /// Expected SignerInfo sid: issuerAndSerialNumber DER.
+    sid_raw: Vec<u8>,
+    validity: (i64, i64),
+}
+
+/// Parse an Ed25519 X.509 v3 certificate in this profile.
+fn parse_certificate(cert: &Tlv) -> Option<ParsedCert> {
+    if cert.tag != 0x30 {
+        return None;
+    }
     let parts = children(cert.content)?;
     if parts.len() != 3 {
         return None;
     }
     let (tbs, alg, cert_sig) = (&parts[0], &parts[1], &parts[2]);
-    let alg_parts = children(alg.content)?;
-    if alg_parts.is_empty() || !oid_is(&alg_parts[0], OID_ED25519) {
+    if tbs.tag != 0x30 || !alg_is(alg, OID_ED25519) {
         return None;
     }
     let fields = children(tbs.content)?;
     // [0] version, serial, signature, issuer, validity,
     // subject, spki, ...
-    if fields.len() < 7 || fields[0].tag != 0xa0 {
+    if fields.len() < 7 || fields[0].tag != 0xa0 || fields[1].tag != 0x02 {
         return None;
     }
-    let (issuer, subject, spki) = (&fields[3], &fields[5], &fields[6]);
+    let version = children(fields[0].content)?;
+    if version.len() != 1 || !integer_is(&version[0], 2) {
+        return None; // v3 only
+    }
+    if !alg_is(&fields[2], OID_ED25519) {
+        return None;
+    }
+    let (issuer, validity, subject, spki) = (&fields[3], &fields[4], &fields[5], &fields[6]);
+    if issuer.tag != 0x30 || subject.tag != 0x30 || spki.tag != 0x30 || validity.tag != 0x30 {
+        return None;
+    }
+    let validity_parts = children(validity.content)?;
+    if validity_parts.len() != 2 {
+        return None;
+    }
+    let validity = (
+        parse_der_time(&validity_parts[0])?,
+        parse_der_time(&validity_parts[1])?,
+    );
+    if validity.0 > validity.1 {
+        return None;
+    }
     let spki_parts = children(spki.content)?;
-    if spki_parts.len() != 2 {
-        return None;
-    }
-    let spki_alg = children(spki_parts[0].content)?;
-    if spki_alg.is_empty() || !oid_is(&spki_alg[0], OID_ED25519) {
+    if spki_parts.len() != 2 || !alg_is(&spki_parts[0], OID_ED25519) {
         return None;
     }
     let key_bits = spki_parts[1];
@@ -1269,12 +1438,17 @@ fn parse_certificate(cert: &Tlv) -> Option<([u8; 32], Option<String>, bool)> {
         return None;
     }
     let public_key: [u8; 32] = key_bits.content[1..].try_into().ok()?;
-    let sig_bits = cert_sig;
     let self_signed = issuer.raw == subject.raw
-        && sig_bits.tag == 0x03
-        && sig_bits.content.first() == Some(&0)
-        && foundation::verify::verify_ed25519(&public_key, tbs.raw, &sig_bits.content[1..]);
-    Some((public_key, name_cn(subject), self_signed))
+        && cert_sig.tag == 0x03
+        && cert_sig.content.first() == Some(&0)
+        && foundation::verify::verify_ed25519(&public_key, tbs.raw, &cert_sig.content[1..]);
+    Some(ParsedCert {
+        public_key,
+        signer_name: name_cn(subject),
+        self_signed,
+        sid_raw: seq(&[issuer.raw.to_vec(), fields[1].raw.to_vec()]),
+        validity,
+    })
 }
 
 // ---------------------------------------------------------------- tests
@@ -1549,6 +1723,261 @@ mod tests {
         println!("external-check artifacts in {}", dir.display());
         assert!(cms_len < CONTENTS_RESERVED);
         assert!(verify_pdf_signatures(&signed).unwrap()[0].valid());
+    }
+
+    /// Replace the Contents hex of a signed document with
+    /// `cms` (zero-padded to the reserved span, as signing
+    /// leaves it). ByteRange is unchanged because Contents is
+    /// exactly the excluded gap.
+    fn replace_contents(signed: &[u8], cms: &[u8]) -> Vec<u8> {
+        let (_, (hex_start, hex_end)) = find_signatures(signed)[0];
+        let mut hex: String = cms.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(hex.len() <= hex_end - hex_start);
+        hex.push_str(&"0".repeat(hex_end - hex_start - hex.len()));
+        let mut out = signed.to_vec();
+        out[hex_start..hex_end].copy_from_slice(hex.as_bytes());
+        out
+    }
+
+    fn signed_cms(signed: &[u8]) -> Vec<u8> {
+        let (_, (hex_start, hex_end)) = find_signatures(signed)[0];
+        let cms = decode_hex(&signed[hex_start..hex_end]).unwrap();
+        let (_, len) = read_tlv(&cms).unwrap();
+        cms[..len].to_vec()
+    }
+
+    /// Decompose a CMS we produced into the raw pieces a
+    /// hostile variant can splice: (signed-data fields,
+    /// signer-info fields, cert raw).
+    fn cms_pieces(cms: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<u8>) {
+        let (content_info, _) = read_tlv(cms).unwrap();
+        let parts = children(content_info.content).unwrap();
+        let (signed_data, _) = read_tlv(parts[1].content).unwrap();
+        let fields = children(signed_data.content).unwrap();
+        let (cert, _) = read_tlv(fields[3].content).unwrap();
+        let infos = children(fields[4].content).unwrap();
+        let info = children(infos[0].content).unwrap();
+        (
+            fields.iter().map(|f| f.raw.to_vec()).collect(),
+            info.iter().map(|f| f.raw.to_vec()).collect(),
+            cert.raw.to_vec(),
+        )
+    }
+
+    fn rebuild_cms(fields: &[Vec<u8>], info: &[Vec<u8>]) -> Vec<u8> {
+        let mut fields = fields.to_vec();
+        fields[4] = set_of(vec![seq(info)]);
+        seq(&[oid(OID_SIGNED_DATA), tlv(0xa0, &seq(&fields))])
+    }
+
+    #[test]
+    fn hostile_cms_mutation_sweep_never_valid() {
+        // Every DER byte is either structurally checked or
+        // covered by the CMS/cert signature: flipping any one
+        // must never leave a "valid" report.
+        let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
+        let cms = signed_cms(&signed);
+        for at in 0..cms.len() {
+            let mut mutated = cms.clone();
+            mutated[at] ^= 0xff;
+            let doc = replace_contents(&signed, &mutated);
+            let reports = verify_pdf_signatures(&doc).unwrap();
+            assert_eq!(reports.len(), 1, "byte {at}");
+            assert!(
+                !reports[0].valid(),
+                "byte {at} flip stayed valid: {:?}",
+                reports[0]
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_truncation_sweep_never_valid() {
+        let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
+        let (_, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let mut lengths: Vec<usize> = (0..signed.len()).step_by(61).collect();
+        lengths.extend([
+            5,
+            hex_start,
+            hex_start + 1,
+            hex_end - 1,
+            hex_end,
+            hex_end + 1,
+        ]);
+        for len in lengths {
+            if len >= signed.len() {
+                continue;
+            }
+            // A truncated file that no longer starts %PDF- is
+            // the one hard error; everything else reports.
+            if let Ok(reports) = verify_pdf_signatures(&signed[..len]) {
+                assert!(
+                    reports.iter().all(|r| !r.valid()),
+                    "truncation to {len} stayed valid"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_cms_structure_is_refused_not_panicked() {
+        let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
+        let cms = signed_cms(&signed);
+        let (fields, info, cert) = cms_pieces(&cms);
+
+        // SignedData with too few fields (used to index
+        // fields[2] and panic).
+        let short = seq(&[
+            oid(OID_SIGNED_DATA),
+            tlv(0xa0, &seq(&[tlv(0xa0, &[]), set_of(vec![])])),
+        ]);
+        let report = &verify_pdf_signatures(&replace_contents(&signed, &short)).unwrap()[0];
+        assert!(
+            report.unsupported.is_some() && !report.valid(),
+            "{report:?}"
+        );
+
+        // Duplicate messageDigest attribute.
+        let (attrs, _) = read_tlv(&info[3]).unwrap();
+        let attr_list = children(attrs.content).unwrap();
+        let digest_attr = attr_list
+            .iter()
+            .find(|a| {
+                children(a.content)
+                    .map(|p| oid_is(&p[0], OID_MESSAGE_DIGEST))
+                    .unwrap_or(false)
+            })
+            .unwrap();
+        let mut dup_info = info.clone();
+        let mut dup_attrs = attrs.content.to_vec();
+        dup_attrs.extend_from_slice(digest_attr.raw);
+        dup_info[3] = tlv(0xa0, &dup_attrs);
+        let report =
+            &verify_pdf_signatures(&replace_contents(&signed, &rebuild_cms(&fields, &dup_info)))
+                .unwrap()[0];
+        assert!(
+            report.unsupported.is_some() && !report.valid(),
+            "dup attr: {report:?}"
+        );
+
+        // Two SignerInfos / two certificates: the second must
+        // not be silently ignored.
+        let mut two_infos = fields.clone();
+        two_infos[4] = tlv(0x31, &[seq(&info), seq(&info)].concat());
+        let doc = replace_contents(
+            &signed,
+            &seq(&[oid(OID_SIGNED_DATA), tlv(0xa0, &seq(&two_infos))]),
+        );
+        let report = &verify_pdf_signatures(&doc).unwrap()[0];
+        assert!(
+            report.unsupported.is_some() && !report.valid(),
+            "two infos: {report:?}"
+        );
+
+        let mut two_certs = fields.clone();
+        two_certs[3] = tlv(0xa0, &[cert.clone(), cert].concat());
+        let doc = replace_contents(
+            &signed,
+            &seq(&[oid(OID_SIGNED_DATA), tlv(0xa0, &seq(&two_certs))]),
+        );
+        let report = &verify_pdf_signatures(&doc).unwrap()[0];
+        assert!(
+            report.unsupported.is_some() && !report.valid(),
+            "two certs: {report:?}"
+        );
+    }
+
+    #[test]
+    fn hostile_contents_encoding_is_refused() {
+        let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
+        let (_, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let cms_len = signed_cms(&signed).len();
+        // Non-zero garbage after the DER (in the zero padding):
+        // unauthenticated bytes inside Contents.
+        let mut doc = signed.clone();
+        let pad = hex_start + cms_len * 2;
+        doc[pad] = b'f';
+        doc[pad + 1] = b'f';
+        let report = &verify_pdf_signatures(&doc).unwrap()[0];
+        assert!(
+            report.unsupported.is_some() && !report.valid(),
+            "trailing: {report:?}"
+        );
+        // Non-hex garbage in the padding (used to be filtered
+        // out by decode_hex and still verify).
+        let mut doc = signed.clone();
+        doc[pad] = b'z';
+        let report = &verify_pdf_signatures(&doc).unwrap()[0];
+        assert!(
+            report.unsupported.is_some() && !report.valid(),
+            "non-hex: {report:?}"
+        );
+        assert!(hex_end > pad);
+        // Multibyte signingTime content (used to panic slicing
+        // the time fields on a non-char-boundary).
+        let mut cms = signed_cms(&signed);
+        let time_at = find_subslice(&cms, b"261216194252Z").unwrap();
+        cms[time_at] = 0xc3;
+        cms[time_at + 1] = 0xa9; // 'é'
+        let report = &verify_pdf_signatures(&replace_contents(&signed, &cms)).unwrap()[0];
+        assert!(!report.valid(), "multibyte time: {report:?}");
+        // ByteRange with junk tokens must not be salvaged by
+        // filtering non-numbers out.
+        let junk = b"%PDF-1.7\n1 0 obj\n<< /Type /Sig /ByteRange [0 10 junk 20 30] /Contents <00> >>\nendobj\n%%EOF\n";
+        assert!(verify_pdf_signatures(junk).unwrap().is_empty());
+        // Oversize Contents is refused before decoding it.
+        let hex = "0".repeat(2_200_000);
+        let suffix = " >>\nendobj\n%%EOF\n";
+        let header = |len1: usize, off2: usize| {
+            format!(
+                "%PDF-1.7\n1 0 obj\n<< /Type /Sig /ByteRange [0 {len1:010} {off2:010} {:010}] /Contents <",
+                suffix.len()
+            )
+        };
+        let contents_at = header(0, 0).len() - 1;
+        let contents_end = contents_at + 1 + hex.len() + 1;
+        let doc = format!("{}{hex}>{suffix}", header(contents_at, contents_end));
+        let report = &verify_pdf_signatures(doc.as_bytes()).unwrap()[0];
+        assert!(
+            report
+                .unsupported
+                .as_deref()
+                .is_some_and(|u| u.contains("too large")),
+            "{report:?}"
+        );
+        // Hex decoding: whitespace tolerated, odd nibble
+        // zero-padded (ISO 32000), other bytes refused.
+        assert_eq!(decode_hex(b"a B\nc").unwrap(), vec![0xab, 0xc0]);
+        assert_eq!(decode_hex(b"0az"), None);
+    }
+
+    #[test]
+    fn signing_time_outside_certificate_validity_is_refused() {
+        // Correctly signed CMS, but the claimed signing time
+        // is ~20 years after the certificate was issued
+        // (validity ~10 years): not a valid report.
+        let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
+        let (byte_range, _) = find_signatures(&signed)[0];
+        let mut hasher = foundation::crypto::Sha512::new();
+        hasher.update(&signed[byte_range[0]..byte_range[0] + byte_range[1]]);
+        hasher.update(&signed[byte_range[2]..byte_range[2] + byte_range[3]]);
+        let digest = hasher.finalize();
+        let identity = self_signed_identity(&request().seed, "Roshan Kumar Singh", SIGNING_TIME);
+        let cms = cms_signed_data(
+            &request().seed,
+            &identity,
+            &digest,
+            SIGNING_TIME + 20 * 365 * 86_400,
+        );
+        let report = &verify_pdf_signatures(&replace_contents(&signed, &cms)).unwrap()[0];
+        assert!(
+            report.digest_matches && report.signature_valid,
+            "{report:?}"
+        );
+        assert!(
+            report.unsupported.is_some() && !report.valid(),
+            "{report:?}"
+        );
     }
 
     #[test]

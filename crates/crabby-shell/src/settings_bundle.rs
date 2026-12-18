@@ -826,6 +826,12 @@ pub fn category_for_page(page: &str) -> Option<Category> {
         "color" => Category::Display,
         "fonts" => Category::Personalization,
         "charmap" => Category::Accessibility,
+        "remote" | "phone_modem" => Category::Network,
+        "power_plans" => Category::Power,
+        "graphics_diag" => Category::Display,
+        "family" => Category::Users,
+        "explorer_options" => Category::Personalization,
+        "speech" => Category::Accessibility,
         _ => return None,
     })
 }

@@ -1,0 +1,701 @@
+//! Settings complete-OS depth: Speech Recognition —
+//! profile model with no bundled engine.
+//!
+//! The classic Speech Recognition applet manages recognizer
+//! profiles per language and microphone, microphone
+//! calibration, and voice training, and toggles dictation
+//! and voice commands. This module is the pure model:
+//! profiles, calibration state as reported by the backend,
+//! training progress, validation, and bounded text
+//! serialization. It performs no I/O and contains no
+//! recognition engine — the engine is supplied by the
+//! backend and is absent by default, the microphone is
+//! never probed here, and calibration or training state is
+//! only ever what the backend reported, never invented.
+
+pub const MAX_PROFILES: usize = 16;
+pub const MAX_NAME_LEN: usize = 64;
+/// Simple language tags only: `xx` or `xx-XX`.
+pub const MAX_LANGUAGE_TAG_LEN: usize = 5;
+pub const MAX_MICROPHONE_NAME_LEN: usize = 128;
+pub const MAX_TRAINING_SESSIONS: u32 = 10_000;
+pub const MAX_TRAINING_PROGRESS_PCT: u8 = 100;
+pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalibrationState {
+    NotCalibrated,
+    Calibrated,
+    NeedsRecalibration,
+}
+
+impl CalibrationState {
+    pub fn slug(self) -> &'static str {
+        match self {
+            CalibrationState::NotCalibrated => "not-calibrated",
+            CalibrationState::Calibrated => "calibrated",
+            CalibrationState::NeedsRecalibration => "needs-recalibration",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            CalibrationState::NotCalibrated => "Not calibrated",
+            CalibrationState::Calibrated => "Calibrated",
+            CalibrationState::NeedsRecalibration => "Needs recalibration",
+        }
+    }
+    pub fn from_slug(s: &str) -> Option<CalibrationState> {
+        match s {
+            "not-calibrated" => Some(CalibrationState::NotCalibrated),
+            "calibrated" => Some(CalibrationState::Calibrated),
+            "needs-recalibration" => Some(CalibrationState::NeedsRecalibration),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechError {
+    InvalidName(String),
+    InvalidLanguageTag(String),
+    InvalidMicrophoneName(String),
+    CalibrationWithoutMicrophone(String),
+    InvalidTrainingProgress(u8),
+    TooManyTrainingSessions(u32),
+    DuplicateProfile(String),
+    UnknownProfile(String),
+    ProfilesFull,
+    NoActiveProfile,
+    ActiveProfileNotCalibrated(String),
+    TextTooLong(usize),
+}
+
+impl std::fmt::Display for SpeechError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpeechError::InvalidName(n) => write!(f, "invalid speech profile name: {n:?}"),
+            SpeechError::InvalidLanguageTag(t) => {
+                write!(f, "invalid language tag: {t:?} (expected xx or xx-XX)")
+            }
+            SpeechError::InvalidMicrophoneName(n) => {
+                write!(f, "invalid microphone name: {n:?}")
+            }
+            SpeechError::CalibrationWithoutMicrophone(n) => {
+                write!(f, "profile {n} claims calibration without a microphone")
+            }
+            SpeechError::InvalidTrainingProgress(p) => {
+                write!(f, "invalid training progress: {p}% (0..=100)")
+            }
+            SpeechError::TooManyTrainingSessions(n) => {
+                write!(f, "training sessions {n} exceed the model cap")
+            }
+            SpeechError::DuplicateProfile(n) => write!(f, "speech profile already exists: {n}"),
+            SpeechError::UnknownProfile(n) => write!(f, "no such speech profile: {n}"),
+            SpeechError::ProfilesFull => {
+                write!(f, "speech settings hold at most {MAX_PROFILES} profiles")
+            }
+            SpeechError::NoActiveProfile => {
+                write!(
+                    f,
+                    "speech recognition needs an active profile before it can be enabled"
+                )
+            }
+            SpeechError::ActiveProfileNotCalibrated(n) => {
+                write!(f, "active profile {n} has no calibrated microphone")
+            }
+            SpeechError::TextTooLong(n) => write!(f, "text is {n} bytes (max {MAX_TEXT_BYTES})"),
+        }
+    }
+}
+impl std::error::Error for SpeechError {}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name
+            .chars()
+            .all(|c| !c.is_control() && c != '=' && c != ':')
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+}
+
+/// Simple `xx` or `xx-XX` shape: a lowercase two-letter
+/// language, optionally followed by an uppercase two-letter
+/// region. The backend normalizes richer tags before
+/// supplying them; the model does not guess at them.
+fn valid_language_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    let language_ok =
+        bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1].is_ascii_lowercase();
+    match bytes.len() {
+        2 => language_ok,
+        5 => {
+            language_ok
+                && bytes[2] == b'-'
+                && bytes[3].is_ascii_uppercase()
+                && bytes[4].is_ascii_uppercase()
+        }
+        _ => false,
+    }
+}
+
+fn valid_microphone_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MICROPHONE_NAME_LEN
+        && name.chars().all(|c| !c.is_control())
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechProfile {
+    pub name: String,
+    /// Simple language tag, `xx` or `xx-XX` (e.g. `en`,
+    /// `en-US`).
+    pub language_tag: String,
+    /// Microphone the backend assigned to this profile;
+    /// `None` until one is chosen.
+    pub microphone_name: Option<String>,
+    pub calibration: CalibrationState,
+    pub training_sessions_completed: u32,
+    /// 0..=100, as reported by the backend's training flow.
+    pub training_progress_pct: u8,
+}
+
+impl SpeechProfile {
+    /// A new profile with no microphone, no calibration, and
+    /// no training — the honest starting state.
+    pub fn new(name: &str, language_tag: &str) -> Result<SpeechProfile, SpeechError> {
+        let profile = SpeechProfile {
+            name: name.to_string(),
+            language_tag: language_tag.to_string(),
+            microphone_name: None,
+            calibration: CalibrationState::NotCalibrated,
+            training_sessions_completed: 0,
+            training_progress_pct: 0,
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn validate(&self) -> Result<(), SpeechError> {
+        if !valid_name(&self.name) {
+            return Err(SpeechError::InvalidName(self.name.clone()));
+        }
+        if self.language_tag.len() > MAX_LANGUAGE_TAG_LEN || !valid_language_tag(&self.language_tag)
+        {
+            return Err(SpeechError::InvalidLanguageTag(self.language_tag.clone()));
+        }
+        if let Some(mic) = &self.microphone_name {
+            if !valid_microphone_name(mic) {
+                return Err(SpeechError::InvalidMicrophoneName(mic.clone()));
+            }
+        }
+        // Calibration is a property of a real microphone the
+        // backend measured; it cannot exist without one.
+        if self.calibration != CalibrationState::NotCalibrated && self.microphone_name.is_none() {
+            return Err(SpeechError::CalibrationWithoutMicrophone(self.name.clone()));
+        }
+        if self.training_sessions_completed > MAX_TRAINING_SESSIONS {
+            return Err(SpeechError::TooManyTrainingSessions(
+                self.training_sessions_completed,
+            ));
+        }
+        if self.training_progress_pct > MAX_TRAINING_PROGRESS_PCT {
+            return Err(SpeechError::InvalidTrainingProgress(
+                self.training_progress_pct,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this profile could drive recognition if the
+    /// backend supplies an engine: a chosen microphone that
+    /// the backend reports as calibrated.
+    pub fn has_calibrated_microphone(&self) -> bool {
+        self.microphone_name.is_some() && self.calibration == CalibrationState::Calibrated
+    }
+}
+
+/// Page preferences rendered as the Speech Recognition rows.
+/// Dictation and voice commands are preferences that only
+/// take effect while recognition is enabled and the backend
+/// supplies an engine; both default off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeechSettings {
+    pub enabled: bool,
+    pub profiles: Vec<SpeechProfile>,
+    pub active_profile: Option<String>,
+    pub dictation_enabled: bool,
+    pub voice_commands_enabled: bool,
+    pub start_on_login: bool,
+    pub push_to_talk: bool,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        SpeechSettings {
+            enabled: false,
+            profiles: Vec::new(),
+            active_profile: None,
+            dictation_enabled: false,
+            voice_commands_enabled: false,
+            start_on_login: false,
+            push_to_talk: true,
+        }
+    }
+}
+
+impl SpeechSettings {
+    pub fn validate(&self) -> Result<(), SpeechError> {
+        if self.profiles.len() > MAX_PROFILES {
+            return Err(SpeechError::ProfilesFull);
+        }
+        for (i, profile) in self.profiles.iter().enumerate() {
+            profile.validate()?;
+            if self.profiles[..i]
+                .iter()
+                .any(|p| p.name.to_lowercase() == profile.name.to_lowercase())
+            {
+                return Err(SpeechError::DuplicateProfile(profile.name.clone()));
+            }
+        }
+        if let Some(active) = &self.active_profile {
+            let profile = self
+                .profile(active)
+                .ok_or_else(|| SpeechError::UnknownProfile(active.clone()))?;
+            if self.enabled && !profile.has_calibrated_microphone() {
+                return Err(SpeechError::ActiveProfileNotCalibrated(active.clone()));
+            }
+        } else if self.enabled {
+            return Err(SpeechError::NoActiveProfile);
+        }
+        Ok(())
+    }
+
+    /// Profile names are unique case-insensitively.
+    pub fn add_profile(&mut self, profile: SpeechProfile) -> Result<(), SpeechError> {
+        profile.validate()?;
+        if self
+            .profiles
+            .iter()
+            .any(|p| p.name.to_lowercase() == profile.name.to_lowercase())
+        {
+            return Err(SpeechError::DuplicateProfile(profile.name));
+        }
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(SpeechError::ProfilesFull);
+        }
+        self.profiles.push(profile);
+        Ok(())
+    }
+
+    /// Removing the active profile clears the selection and
+    /// disables recognition, so the settings never claim to
+    /// be enabled with nothing to recognize through.
+    pub fn remove_profile(&mut self, name: &str) -> Result<SpeechProfile, SpeechError> {
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
+        let removed = self.profiles.remove(idx);
+        if self.active_profile.as_deref() == Some(name) {
+            self.active_profile = None;
+            self.enabled = false;
+        }
+        Ok(removed)
+    }
+
+    pub fn profile(&self, name: &str) -> Option<&SpeechProfile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    pub fn active(&self) -> Option<&SpeechProfile> {
+        self.active_profile
+            .as_deref()
+            .and_then(|name| self.profile(name))
+    }
+
+    /// Choose the active profile. While recognition is
+    /// enabled, switching to a profile without a calibrated
+    /// microphone (or to none) is refused rather than
+    /// silently breaking the enabled state.
+    pub fn set_active_profile(&mut self, name: Option<&str>) -> Result<(), SpeechError> {
+        if let Some(name) = name {
+            let profile = self
+                .profile(name)
+                .ok_or_else(|| SpeechError::UnknownProfile(name.into()))?;
+            if self.enabled && !profile.has_calibrated_microphone() {
+                return Err(SpeechError::ActiveProfileNotCalibrated(name.into()));
+            }
+        } else if self.enabled {
+            return Err(SpeechError::NoActiveProfile);
+        }
+        self.active_profile = name.map(|n| n.to_string());
+        Ok(())
+    }
+
+    /// Enabling requires an active profile with a calibrated
+    /// microphone; disabling always succeeds. Even enabled,
+    /// recognition only runs if the backend supplies an
+    /// engine — this model has none.
+    pub fn set_enabled(&mut self, enabled: bool) -> Result<(), SpeechError> {
+        if enabled {
+            let active = self
+                .active_profile
+                .clone()
+                .ok_or(SpeechError::NoActiveProfile)?;
+            let profile = self
+                .profile(&active)
+                .ok_or_else(|| SpeechError::UnknownProfile(active.clone()))?;
+            if !profile.has_calibrated_microphone() {
+                return Err(SpeechError::ActiveProfileNotCalibrated(active));
+            }
+        }
+        self.enabled = enabled;
+        Ok(())
+    }
+
+    /// Bounded by the caps above: the largest valid settings
+    /// serialize well under `MAX_TEXT_BYTES`.
+    pub fn to_text(&self) -> String {
+        let mut lines = vec![
+            "# speech recognition engine: supplied by backend; absent by default".to_string(),
+            format!("speech.enabled={}", self.enabled),
+            format!("speech.dictation_enabled={}", self.dictation_enabled),
+            format!(
+                "speech.voice_commands_enabled={}",
+                self.voice_commands_enabled
+            ),
+            format!("speech.start_on_login={}", self.start_on_login),
+            format!("speech.push_to_talk={}", self.push_to_talk),
+            format!(
+                "speech.active_profile={}",
+                self.active_profile.as_deref().map(esc).unwrap_or_default()
+            ),
+        ];
+        for profile in &self.profiles {
+            lines.push(format!(
+                "speech.profile={}:{}:{}:{}:{}:{}",
+                esc(&profile.name),
+                profile.language_tag,
+                profile
+                    .microphone_name
+                    .as_deref()
+                    .map(esc)
+                    .unwrap_or_default(),
+                profile.calibration.slug(),
+                profile.training_sessions_completed,
+                profile.training_progress_pct
+            ));
+        }
+        lines.join("\n")
+    }
+
+    pub fn from_text(text: &str) -> Result<(SpeechSettings, usize), SpeechError> {
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(SpeechError::TextTooLong(text.len()));
+        }
+        let mut settings = SpeechSettings::default();
+        let mut skipped = 0usize;
+        // Applied after the loop so line order cannot matter:
+        // the active profile and the enabled flag are checked
+        // against the profiles actually present.
+        let mut pending_active: Option<String> = None;
+        let mut pending_enabled = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let ok = (|| {
+                let (key, value) = line.split_once('=')?;
+                match key {
+                    "speech.enabled" => pending_enabled = parse_bool(value)?,
+                    "speech.dictation_enabled" => settings.dictation_enabled = parse_bool(value)?,
+                    "speech.voice_commands_enabled" => {
+                        settings.voice_commands_enabled = parse_bool(value)?
+                    }
+                    "speech.start_on_login" => settings.start_on_login = parse_bool(value)?,
+                    "speech.push_to_talk" => settings.push_to_talk = parse_bool(value)?,
+                    "speech.active_profile" => {
+                        pending_active = if value.is_empty() {
+                            None
+                        } else {
+                            Some(unesc(value))
+                        };
+                    }
+                    "speech.profile" => {
+                        let parts: Vec<&str> = value.split(':').collect();
+                        if parts.len() != 6 {
+                            return None;
+                        }
+                        let profile = SpeechProfile {
+                            name: unesc(parts[0]),
+                            language_tag: parts[1].to_string(),
+                            microphone_name: if parts[2].is_empty() {
+                                None
+                            } else {
+                                Some(unesc(parts[2]))
+                            },
+                            calibration: CalibrationState::from_slug(parts[3])?,
+                            training_sessions_completed: parts[4].parse().ok()?,
+                            training_progress_pct: parts[5].parse().ok()?,
+                        };
+                        settings.add_profile(profile).ok()?;
+                    }
+                    _ => return None,
+                }
+                Some(())
+            })();
+            if ok.is_none() {
+                skipped += 1;
+            }
+        }
+        if let Some(active) = pending_active {
+            if settings.set_active_profile(Some(&active)).is_err() {
+                skipped += 1;
+            }
+        }
+        // An enabled flag with no calibrated active profile
+        // is not honoured: recognition stays off rather than
+        // claiming to run.
+        if pending_enabled && settings.set_enabled(true).is_err() {
+            skipped += 1;
+        }
+        Ok((settings, skipped))
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace(':', "%3A")
+        .replace('=', "%3D")
+        .replace('\n', "%0A")
+}
+
+fn unesc(s: &str) -> String {
+    s.replace("%0A", "\n")
+        .replace("%3D", "=")
+        .replace("%3A", ":")
+        .replace("%25", "%")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calibrated_profile() -> SpeechProfile {
+        let mut profile = SpeechProfile::new("Sam", "en-US").unwrap();
+        profile.microphone_name = Some("Headset Mic".into());
+        profile.calibration = CalibrationState::Calibrated;
+        profile.training_sessions_completed = 3;
+        profile.training_progress_pct = 60;
+        profile
+    }
+
+    #[test]
+    fn defaults_disabled_and_no_engine() {
+        let settings = SpeechSettings::default();
+        assert!(!settings.enabled);
+        assert!(settings.profiles.is_empty());
+        assert_eq!(settings.active_profile, None);
+        assert!(!settings.dictation_enabled);
+        assert!(!settings.voice_commands_enabled);
+        assert!(!settings.start_on_login);
+        assert!(settings.push_to_talk);
+        assert!(settings.to_text().contains("absent by default"));
+        let profile = SpeechProfile::new("Sam", "en").unwrap();
+        assert_eq!(profile.microphone_name, None);
+        assert_eq!(profile.calibration, CalibrationState::NotCalibrated);
+        assert!(!profile.has_calibrated_microphone());
+    }
+
+    #[test]
+    fn validation_refusals() {
+        for tag in ["", "e", "eng", "EN", "en-us", "en_US", "e1", "en-USA"] {
+            assert!(
+                matches!(
+                    SpeechProfile::new("Sam", tag),
+                    Err(SpeechError::InvalidLanguageTag(_))
+                ),
+                "tag {tag:?} must be refused"
+            );
+        }
+        assert!(SpeechProfile::new("Sam", "fr").is_ok());
+        assert!(SpeechProfile::new("Sam", "fr-FR").is_ok());
+        assert!(matches!(
+            SpeechProfile::new("", "en"),
+            Err(SpeechError::InvalidName(_))
+        ));
+        let mut settings = SpeechSettings::default();
+        let mut no_mic = SpeechProfile::new("Sam", "en").unwrap();
+        no_mic.calibration = CalibrationState::Calibrated;
+        assert!(matches!(
+            settings.add_profile(no_mic),
+            Err(SpeechError::CalibrationWithoutMicrophone(_))
+        ));
+        let mut over = calibrated_profile();
+        over.training_progress_pct = 101;
+        assert!(matches!(
+            settings.add_profile(over),
+            Err(SpeechError::InvalidTrainingProgress(101))
+        ));
+        settings.add_profile(calibrated_profile()).unwrap();
+        assert!(matches!(
+            settings.add_profile(SpeechProfile::new("sam", "en").unwrap()),
+            Err(SpeechError::DuplicateProfile(_))
+        ));
+        assert!(matches!(
+            settings.remove_profile("Jo"),
+            Err(SpeechError::UnknownProfile(_))
+        ));
+    }
+
+    #[test]
+    fn enabling_requires_calibrated_active_profile() {
+        let mut settings = SpeechSettings::default();
+        assert!(matches!(
+            settings.set_enabled(true),
+            Err(SpeechError::NoActiveProfile)
+        ));
+        settings
+            .add_profile(SpeechProfile::new("Sam", "en-US").unwrap())
+            .unwrap();
+        settings.set_active_profile(Some("Sam")).unwrap();
+        assert!(matches!(
+            settings.set_enabled(true),
+            Err(SpeechError::ActiveProfileNotCalibrated(_))
+        ));
+        assert!(!settings.enabled);
+        settings.remove_profile("Sam").unwrap();
+        settings.add_profile(calibrated_profile()).unwrap();
+        settings.set_active_profile(Some("Sam")).unwrap();
+        settings.set_enabled(true).unwrap();
+        assert!(settings.enabled);
+        // While enabled, the active profile cannot be
+        // dropped out from under recognition.
+        assert!(settings.set_active_profile(None).is_err());
+        settings
+            .add_profile(SpeechProfile::new("Jo", "en").unwrap())
+            .unwrap();
+        assert!(settings.set_active_profile(Some("Jo")).is_err());
+        // Removing the active profile disables recognition.
+        settings.remove_profile("Sam").unwrap();
+        assert!(!settings.enabled);
+        assert_eq!(settings.active_profile, None);
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn text_round_trip_and_bounds() {
+        let mut settings = SpeechSettings::default();
+        settings.add_profile(calibrated_profile()).unwrap();
+        settings.set_active_profile(Some("Sam")).unwrap();
+        settings.set_enabled(true).unwrap();
+        settings.dictation_enabled = true;
+        let (parsed, skipped) = SpeechSettings::from_text(&settings.to_text()).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(parsed, settings);
+        // Enabled in text but nothing calibrated: stays off.
+        let (parsed, skipped) = SpeechSettings::from_text("speech.enabled=true\ngarbage").unwrap();
+        assert!(!parsed.enabled);
+        assert_eq!(skipped, 2);
+        assert!(SpeechSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    }
+}
+
+// ------------------------------------------------------------ native rows
+
+impl SpeechSettings {
+    /// Native Settings rows. Scalar ids match the serialized
+    /// text keys. The recognition engine is honestly absent:
+    /// profiles and calibration state exist, dictation does not
+    /// run until a backend provides it.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let mut rows = vec![
+            row_toggle(
+                "speech.enabled",
+                "Speech recognition",
+                "Master switch; stored preference — no recognition engine is bundled yet",
+                self.enabled,
+            ),
+            row_toggle(
+                "speech.dictation_enabled",
+                "Dictation",
+                "Type by speaking; needs a recognition backend",
+                self.dictation_enabled,
+            ),
+            row_toggle(
+                "speech.voice_commands_enabled",
+                "Voice commands",
+                "Control the shell by voice; needs a recognition backend",
+                self.voice_commands_enabled,
+            ),
+            row_toggle(
+                "speech.start_on_login",
+                "Start on login",
+                "Start speech services at sign-in; stored preference",
+                self.start_on_login,
+            ),
+            row_toggle(
+                "speech.push_to_talk",
+                "Push to talk",
+                "Only listen while the talk key is held; stored preference",
+                self.push_to_talk,
+            ),
+            row_info(
+                "speech.active_profile",
+                "Active profile",
+                "Speaker profile used for recognition",
+                self.active_profile.clone().unwrap_or_else(|| "None".into()),
+            ),
+            row_info(
+                "speech.profile_count",
+                "Speaker profiles",
+                "Profiles with language and calibration state",
+                format!("{} profiles", self.profiles.len()),
+            ),
+        ];
+        for profile in self.profiles.iter().take(16) {
+            rows.push(row_info(
+                &format!("speech.profile.{}", profile.name),
+                &profile.name,
+                &profile.language_tag,
+                if self.active_profile.as_deref() == Some(profile.name.as_str()) {
+                    "Active".into()
+                } else {
+                    "Inactive".into()
+                },
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_keys() {
+        let rows = SpeechSettings::default().rows();
+        for id in [
+            "speech.enabled",
+            "speech.dictation_enabled",
+            "speech.active_profile",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "missing {id}");
+        }
+    }
+}

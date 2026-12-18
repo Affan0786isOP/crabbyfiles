@@ -446,3 +446,45 @@ mod tests {
         assert!(ConfigTree::import(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl ConfigEditorSettings {
+    /// Native Settings rows. The show-protected id matches the
+    /// serialized text key; the tree itself renders as a count
+    /// (values can be sensitive and stay in the editor).
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        vec![
+            row_toggle(
+                "config_editor.show_protected",
+                "Show system subtrees",
+                "Show system-owned (read-only) subtrees in the tree pane; stored preference",
+                self.show_protected,
+            ),
+            row_info(
+                "config_editor.entry_count",
+                "Configuration entries",
+                "Plain config tree; protected system subtrees are read-only",
+                format!("{} entries", self.tree.entries.len()),
+            ),
+            row_info(
+                "config_editor.export_note",
+                "Export / import",
+                "Bounded export and import of the config tree",
+                "Available in editor".into(),
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key() {
+        let rows = ConfigEditorSettings::default().rows();
+        assert!(rows.iter().any(|r| r.id == "config_editor.show_protected"));
+    }
+}

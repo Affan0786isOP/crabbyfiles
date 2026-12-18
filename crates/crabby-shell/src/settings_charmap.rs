@@ -457,3 +457,61 @@ mod tests {
         assert!(CharmapSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl CharmapSettings {
+    /// Native Settings rows. The block id matches the serialized
+    /// text key; favorites/recents/copy buffer are counts and
+    /// content the user built, shown as-is.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::row_info;
+        vec![
+            row_info(
+                "charmap.block",
+                "Unicode block",
+                "Block shown in the character map",
+                self.block.clone(),
+            ),
+            row_info(
+                "charmap.block_count",
+                "Available blocks",
+                "Unicode blocks the character map can page through",
+                format!("{} blocks", BLOCKS.len()),
+            ),
+            row_info(
+                "charmap.favorites",
+                "Favorites",
+                "Characters pinned for quick copy",
+                format!("{} characters", self.favorites.len()),
+            ),
+            row_info(
+                "charmap.recents",
+                "Recently used",
+                "Most recent first, deduplicated",
+                format!("{} characters", self.recents.len()),
+            ),
+            row_info(
+                "charmap.copy_buffer",
+                "Copy buffer",
+                "String being built for copying",
+                if self.copy_buffer.is_empty() {
+                    "Empty".into()
+                } else {
+                    self.copy_buffer.clone()
+                },
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key() {
+        let rows = CharmapSettings::default().rows();
+        assert!(rows.iter().any(|r| r.id == "charmap.block"));
+    }
+}

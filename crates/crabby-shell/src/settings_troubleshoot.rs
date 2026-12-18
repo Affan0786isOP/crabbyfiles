@@ -852,3 +852,55 @@ mod tests {
         assert!(!TroubleshootSettings::default().share_results);
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl TroubleshootSettings {
+    /// Native Settings rows. The share-results id matches the
+    /// serialized text key; each guided flow renders as an info
+    /// row (starting one is an integrator session, and a flow
+    /// never claims a fix it did not apply).
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let mut rows = vec![
+            row_toggle(
+                "troubleshoot.share_results",
+                "Share diagnostic results",
+                "Off by default; Crabby has no telemetry, so this only gates a future explicit, user-initiated report",
+                self.share_results,
+            ),
+            row_info(
+                "troubleshoot.history_count",
+                "Past sessions",
+                "Troubleshooting sessions and their honest outcomes",
+                format!("{} sessions", self.history.len()),
+            ),
+        ];
+        for flow in FLOWS {
+            rows.push(row_info(
+                &format!("troubleshoot.flow.{}", flow.id),
+                flow.title,
+                flow.description,
+                flow.category.to_string(),
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_list_every_flow() {
+        let rows = TroubleshootSettings::default().rows();
+        assert!(rows.iter().any(|r| r.id == "troubleshoot.share_results"));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.id.starts_with("troubleshoot.flow."))
+                .count(),
+            FLOWS.len()
+        );
+    }
+}
