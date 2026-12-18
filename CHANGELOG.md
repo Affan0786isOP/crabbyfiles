@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Installer disk serial/WWN binding (2026-12-18)
+- **Sealed target identity in the privileged helper**: the
+  install manifest seals the target disk's serial/WWN
+  (`disk_serial`, empty when the probe exposed none) and
+  `validate_request` binds the helper's re-probe to it —
+  a different or absent probed serial refuses
+  (`target-serial-mismatch`, so a same-model disk swapped
+  onto the same device node cannot inherit the approval),
+  and a plan sealed without a serial the helper's probe can
+  see refuses (`target-serial-unbound`, re-approve with the
+  current probe; a probe downgrade cannot silently drop
+  the binding). Neither side having a serial (demo/
+  file-backed/virtual disks) keeps the existing
+  device+model+size+removable checks. Malformed serial
+  forms refuse at manifest parse; the audit log still
+  carries sanitised codes only. Fixture evidence;
+  real-hardware serial proof remains gate 5, destructive
+  execution still refused.
+
 ### Native X11 window-control apply (2026-12-18)
 - **Guest focus/close without wmctrl on X11 feeds**: new
   `x11_window_control` module sends EWMH

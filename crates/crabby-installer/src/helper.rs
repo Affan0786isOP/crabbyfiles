@@ -14,7 +14,8 @@
 //! own allowlist/order/destructive-flag table, partition
 //! geometry and generated-file entries are re-checked, and the
 //! target disk is re-probed and identity-matched at validation
-//! time (device, model, size, removable flag), with the probe
+//! time (device, model, size, removable flag, and the sealed
+//! serial/WWN where the probe exposes one), with the probe
 //! refusal rules re-applied.
 //!
 //! Security-review hardening (gate-blocking for any backend):
@@ -226,8 +227,6 @@ pub(crate) fn valid_bootloader(label: &str) -> bool {
     )
 }
 
-/// `^/dev/[A-Za-z0-9._-]+$`: one plain device node, no path
-/// traversal, no trailing dot/space, basename not `.`/`..`.
 /// Probe-normalised serial/WWN form (see `probe`): printable
 /// ASCII, trimmed, internal whitespace collapsed to single
 /// spaces, at most 64 characters. Empty means "probe exposed
@@ -241,6 +240,8 @@ pub(crate) fn valid_disk_serial(serial: &str) -> bool {
         && !serial.contains("  ")
 }
 
+/// `^/dev/[A-Za-z0-9._-]+$`: one plain device node, no path
+/// traversal, no trailing dot/space, basename not `.`/`..`.
 pub(crate) fn valid_disk_device(device: &str) -> bool {
     let Some(base) = device.strip_prefix("/dev/") else {
         return false;
@@ -767,7 +768,8 @@ pub fn parse_manifest(text: &str) -> Result<ParsedManifest, Vec<Refusal>> {
     if !disk_serial.is_empty() && !valid_disk_serial(&disk_serial) {
         bad!(
             "manifest-disk-serial",
-            "disk_serial must be the probe-normalised form: 1-64 printable ASCII              characters, no leading/trailing or repeated spaces"
+            "disk_serial must be the probe-normalised form: 1-64 printable ASCII \
+             characters, no leading/trailing or repeated spaces"
                 .into(),
         );
     }
@@ -1486,6 +1488,47 @@ pub fn validate_request(
                     ),
                 ));
             }
+            // Serial/WWN binding, on top of path+model+size+
+            // removable: a same-model disk swapped onto the
+            // same device node must not inherit the approval.
+            // Both directions fail closed. A sealed serial the
+            // re-probe cannot confirm (different value, or the
+            // device now exposes none) refuses; so does a plan
+            // sealed with no serial when the helper's probe can
+            // see one, so a GUI/probe downgrade cannot silently
+            // drop the binding. Only when neither side has a
+            // serial (demo/file-backed/virtual disks) does
+            // identity rest on the checks above. Serials appear
+            // in these local refusal messages deliberately, as
+            // model/device already do; the audit log carries
+            // only sanitised refusal codes, never messages.
+            if !manifest.disk_serial.is_empty() {
+                if d.serial.as_deref() != Some(manifest.disk_serial.as_str()) {
+                    let probed = match &d.serial {
+                        Some(serial) => format!("serial {serial:?}"),
+                        None => "no serial exposed".to_string(),
+                    };
+                    refusals.push(refusal(
+                        "target-serial-mismatch",
+                        format!(
+                            "probed target ({probed}) does not match the sealed plan \
+                             (serial {:?}); the disk may have been swapped since approval",
+                            manifest.disk_serial
+                        ),
+                    ));
+                }
+            } else if let Some(serial) = &d.serial {
+                refusals.push(refusal(
+                    "target-serial-unbound",
+                    format!(
+                        "the sealed plan carries no disk serial, but the helper's probe \
+                         sees serial {serial:?} on {:?}; the plan was sealed without an \
+                         identity the helper can see, so re-approve the plan with the \
+                         current probe before installing",
+                        manifest.disk_device
+                    ),
+                ));
+            }
             for r in &found.refusals {
                 let code = match r {
                     TargetRefusal::BootMedium => "boot-medium",
@@ -1876,9 +1919,41 @@ mod tests {
             disk: Disk {
                 device: m.disk_device.clone(),
                 model: m.disk_model.clone(),
-                serial: if m.disk_serial.is_empty() { None } else { Some(m.disk_serial.clone()) },
+                serial: if m.disk_serial.is_empty() {
+                    None
+                } else {
+                    Some(m.disk_serial.clone())
+                },
                 size_gib: m.disk_size_gib,
                 removable: m.disk_removable,
+                is_boot_medium: false,
+                refusal: None,
+                partitions: Vec::new(),
+            },
+            refusals: Vec::new(),
+        }]
+    }
+
+    /// Seal a manifest whose state disk carries `serial`
+    /// (`None` = probe exposed none, sealed empty).
+    fn sealed_with_serial(serial: Option<&str>) -> (String, String, String) {
+        let mut state = ready();
+        let index = state.disk;
+        state.disks[index].serial = serial.map(str::to_string);
+        let m = build_manifest(&state).unwrap();
+        (m.render_text(), m.digest_hex.clone(), m.disk_device.clone())
+    }
+
+    /// Helper re-probe of the sealed target, identical to the
+    /// manifest except for the probed serial under test.
+    fn probed_with_serial(manifest: &ParsedManifest, serial: Option<&str>) -> Vec<ProbedDisk> {
+        vec![ProbedDisk {
+            disk: Disk {
+                device: manifest.disk_device.clone(),
+                model: manifest.disk_model.clone(),
+                serial: serial.map(str::to_string),
+                size_gib: manifest.disk_size_gib,
+                removable: manifest.disk_removable,
                 is_boot_medium: false,
                 refusal: None,
                 partitions: Vec::new(),
@@ -1991,6 +2066,101 @@ mod tests {
             .collect();
         assert!(codes.contains(&"boot-medium"), "{codes:?}");
         assert!(codes.contains(&"target-mounted"), "{codes:?}");
+    }
+
+    #[test]
+    fn serial_binding_matrix() {
+        // Sealed serial (single internal space is the
+        // probe-normalised form) + matching re-probe passes.
+        let (text, digest, device) = sealed_with_serial(Some("WD ABC123"));
+        let parsed = parse_manifest(&text).unwrap();
+        assert_eq!(parsed.disk_serial, "WD ABC123");
+        let req = request(&text, &digest, &device);
+        assert!(validate_request(
+            &req,
+            &parsed,
+            &probed_with_serial(&parsed, Some("WD ABC123"))
+        )
+        .is_empty());
+        // Sealed + different probed serial: same-model swap.
+        let refusals = validate_request(
+            &req,
+            &parsed,
+            &probed_with_serial(&parsed, Some("WD XYZ999")),
+        );
+        let mismatch = refusals
+            .iter()
+            .find(|r| r.code == "target-serial-mismatch")
+            .expect("different probed serial must refuse");
+        assert!(mismatch.message.contains("\"WD ABC123\""), "{mismatch:?}");
+        assert!(mismatch.message.contains("\"WD XYZ999\""), "{mismatch:?}");
+        assert!(mismatch.message.contains("swapped"), "{mismatch:?}");
+        // The audit log carries only the sanitised code, never
+        // the serial-bearing message, so no line can be forged.
+        let audit = audit_line("123", Some(0), None, Some(&parsed), "refused", &refusals);
+        assert_eq!(audit.matches('\n').count(), 1, "{audit:?}");
+        assert!(audit.contains("target-serial-mismatch"), "{audit:?}");
+        assert!(!audit.contains("WD ABC123"), "{audit:?}");
+        assert_eq!(
+            event_line("refused", &[("serial", "WD ABC=123\nforged=1")]),
+            "event=refused serial=WD_ABC_123_forged_1\n"
+        );
+        // Sealed + probed exposes none: identity unconfirmable.
+        let refusals = validate_request(&req, &parsed, &probed_with_serial(&parsed, None));
+        let mismatch = refusals
+            .iter()
+            .find(|r| r.code == "target-serial-mismatch")
+            .expect("probed None against a sealed serial must refuse");
+        assert!(
+            mismatch.message.contains("no serial exposed"),
+            "{mismatch:?}"
+        );
+        assert!(mismatch.message.contains("\"WD ABC123\""), "{mismatch:?}");
+
+        // Empty sealed + probed serial: the plan was sealed
+        // without an identity the helper can see (downgrade).
+        let (text, digest, device) = sealed_with_serial(None);
+        let parsed = parse_manifest(&text).unwrap();
+        assert!(parsed.disk_serial.is_empty());
+        let req = request(&text, &digest, &device);
+        let refusals = validate_request(
+            &req,
+            &parsed,
+            &probed_with_serial(&parsed, Some("WD ABC123")),
+        );
+        let unbound = refusals
+            .iter()
+            .find(|r| r.code == "target-serial-unbound")
+            .expect("empty sealed serial against a probed serial must refuse");
+        assert!(unbound.message.contains("\"WD ABC123\""), "{unbound:?}");
+        assert!(unbound.message.contains("re-approve"), "{unbound:?}");
+        // Empty sealed + probed None: no new refusal (demo /
+        // file-backed / virtual disks keep the other checks).
+        assert!(validate_request(&req, &parsed, &probed_with_serial(&parsed, None)).is_empty());
+    }
+
+    #[test]
+    fn malformed_disk_serial_forms_refuse_at_parse() {
+        let (text, _, _) = sealed();
+        assert!(text.contains("disk_serial=\"\""), "{text}");
+        // A well-formed serial with a single internal space
+        // parses, resealed digest notwithstanding.
+        let good = reseal(&text, "disk_serial=\"\"", "disk_serial=\"WD ABC123\"");
+        assert_eq!(parse_manifest(&good).unwrap().disk_serial, "WD ABC123");
+        for bad in [
+            format!("disk_serial=\"{}\"", "A".repeat(65)), // too long
+            "disk_serial=\" ABC123\"".to_string(),         // leading space
+            "disk_serial=\"ABC123 \"".to_string(),         // trailing space
+            "disk_serial=\"ABC  123\"".to_string(),        // double space
+            // Control character, JSON-escaped as json_str emits.
+            "disk_serial=\"ABC\\u0001123\"".to_string(),
+        ] {
+            let resealed = reseal(&text, "disk_serial=\"\"", &bad);
+            assert!(
+                codes(&resealed).contains(&"manifest-disk-serial"),
+                "{bad:?} must refuse at parse"
+            );
+        }
     }
 
     #[test]

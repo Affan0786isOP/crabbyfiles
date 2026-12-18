@@ -205,10 +205,15 @@ deterministic, digest-sealed install manifest (schema 1, text or
 JSON via `--install-manifest [--json]`). The digest seals a
 canonical body, so any choice changed after the Summary step
 changes the digest; `verify_rendered` re-checks a carried copy
-and any tampering fails. The password never enters the manifest;
-placeholder UUIDs stay labelled. Options a mode would silently
-ignore (separate `/home` outside erase-disk, swap toggle in
-manual mode) refuse instead of sealing a misleading plan, and
+and any tampering fails. The target disk's serial/WWN is sealed
+in the manifest (`disk_serial`, empty when the probe exposed
+none) and the helper binds its own re-probe to it — mismatch
+or a plan sealed without a serial the helper can see both
+refuse (see `docs/DISTRO_HELPER.md`). The password never
+enters the manifest; placeholder UUIDs stay labelled. Options
+a mode would silently ignore (separate `/home` outside
+erase-disk, swap toggle in manual mode) refuse instead of
+sealing a misleading plan, and
 LUKS + autologin seals with an explicit warning.
 
 `--preflight` enumerates every reason real execution refuses,
