@@ -98,6 +98,28 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Synchronisation...",
         "Synchronisiert...",
     ),
+    ("pgp_sign", "Sign (PGP)", "Firmar (PGP)", "Signer (PGP)", "Signieren (PGP)"),
+    (
+        "pgp_encrypt",
+        "Encrypt (PGP)",
+        "Cifrar (PGP)",
+        "Chiffrer (PGP)",
+        "Verschlüsseln (PGP)",
+    ),
+    (
+        "pgp_reveal",
+        "Show decrypted text",
+        "Mostrar texto descifrado",
+        "Afficher le texte déchiffré",
+        "Entschlüsselten Text zeigen",
+    ),
+    (
+        "pgp_hide",
+        "Hide decrypted text",
+        "Ocultar texto descifrado",
+        "Masquer le texte déchiffré",
+        "Entschlüsselten Text verbergen",
+    ),
     ("account", "Account", "Cuenta", "Compte", "Konto"),
     ("accounts", "Accounts", "Cuentas", "Comptes", "Konten"),
     (

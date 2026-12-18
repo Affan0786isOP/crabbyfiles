@@ -114,10 +114,10 @@ pub use sieve::{
 pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,
-    parse_vcards, plausible_email, suggest_contacts, write_contacts_csv, write_vcards,
-    AddressBook, AutocompleteHit, Contact, ContactEmail, ContactError, ContactGroup,
-    ContactImportReport, ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE,
-    MAX_CONTACTS, MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
+    parse_vcards, plausible_email, suggest_contacts, write_contacts_csv, write_vcards, AddressBook,
+    AutocompleteHit, Contact, ContactEmail, ContactError, ContactGroup, ContactImportReport,
+    ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE, MAX_CONTACTS,
+    MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
 };
 pub mod conversation;
 pub mod deferral;
@@ -162,12 +162,25 @@ pub use outbox_planner::{
     MAX_OUTBOX_AGE_SECS, MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ID_BYTES, MAX_OUTBOX_MESSAGE_BYTES,
     MAX_OUTBOX_PLAN_ENTRIES, MAX_OUTBOX_RECIPIENTS,
 };
+pub mod openpgp;
+pub use openpgp::{
+    assess_message, build_autocrypt_header, build_encrypted_mime, build_signed_mime, clearsign,
+    contains_armor, decrypt_encrypted_mime, decrypt_message, encrypt_symmetric, encrypt_to,
+    encrypt_to_bytes, export_public_key, export_secret_key, fingerprint_grouped, generate_key,
+    key_summary, parse_armor, parse_autocrypt_header, parse_keys, parse_packets, parse_pgp_mime,
+    protect_key, revoke_key, sign_detached, sign_inline, unlock_key, verify_clearsigned,
+    verify_detached, verify_signed_mime, AeadMode, ArmorBlock, ArmorKind, AutocryptHeader,
+    DecryptedMessage, EncryptOptions, ImportReport as PgpImportReport, KeyComponent, KeyStatus,
+    KeyTrust, Keyring, MessageSecurity, MessageSecurityKind, MimeSecurity, Packet, PgpCipher,
+    PgpError, PgpHash, PgpKey, PgpResult, PublicMaterial, SigVerdict, SigVerdictKind,
+    Signature as PgpSignature, Subkey, UserId,
+};
 pub mod safety;
 pub use safety::{
     assess_attachment, assess_attachments, assess_link, assess_message_safety, assess_sender,
     build_mdn_draft, extract_links_html, extract_links_text, parse_mdn_request, plan_mdn,
-    AttachmentAssessment, AttachmentKind, AttachmentReport, LinkAssessment, MdnDecision,
-    MdnPlan, MdnPolicy, MessageSafety, RiskLevel, SenderAssessment, MAX_ATTACHMENTS_ASSESSED,
+    AttachmentAssessment, AttachmentKind, AttachmentReport, LinkAssessment, MdnDecision, MdnPlan,
+    MdnPolicy, MessageSafety, RiskLevel, SenderAssessment, MAX_ATTACHMENTS_ASSESSED,
     MAX_BODY_SCAN_BYTES, MAX_LINKS_ASSESSED,
 };
 pub mod search_index;
@@ -5805,6 +5818,10 @@ pub enum ViewChoice {
     /// Reading pane on a calendar-invite message with the
     /// RSVP card (render/demo surface).
     Invite,
+    /// Reading pane on an OpenPGP-signed message with the
+    /// verification banner (render/demo surface; demo key
+    /// generated in memory, nothing contacted).
+    Pgp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5877,6 +5894,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
                     _ => {
                         return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
@@ -5909,6 +5927,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
                     _ => {
                         return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
@@ -5938,6 +5957,14 @@ Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
                    unsupported tags error; env CRABBY_LOCALE /
                    LC_ALL / LANG stay lenient)
   --once           Print a one-shot mailbox summary and exit
+  --pgp-list       List OpenPGP keys in the keyring and exit
+  --pgp-generate 'Name' you@example.com
+                   Generate an own OpenPGP key (passphrase
+                   from CRABBY_PGP_PASSPHRASE, required)
+  --pgp-import <file.asc>   Import a public/secret key block
+  --pgp-export <fingerprint-or-email>  Print a public key
+  --pgp-trust <fingerprint> verified|unverified|revoked
+  --pgp-remove <fingerprint>
   --version, -V    Print version and exit
   --help           This text
 
