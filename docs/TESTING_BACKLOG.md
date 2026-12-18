@@ -1393,3 +1393,16 @@ app, the testing still owed before the app can be called done.
 - [ ] Feed producer against real `wmctrl`/`swaymsg`/`hyprctl`
       output inside a guest (fixture text only so far);
       service-unit loop that re-runs the producer on change
+- [x] Clipboard-seam bridge (`clipboard_bridge.rs` +
+      `crabby-guest-agent clipboard --from/--apply
+      xclip|xsel|wl`, 2026-12-18, glint): intake validation
+      matches daemon announce rules (empty/oversize/binary/
+      control/truncated-PNG refuse, at-cap text passes);
+      atomic 0600 seam write + symlinked parent/target
+      refusal with victim intact; format-aware apply-plan
+      (PNG target for xclip/wl, xsel+PNG refuses, shell
+      quoting); bounded regular-only intake read
+- [ ] Clipboard bridge against real `xclip`/`xsel`/
+      `wl-clipboard` inside a guest (fixture bytes only so
+      far); service-unit loop syncing both directions
+      without echo loops

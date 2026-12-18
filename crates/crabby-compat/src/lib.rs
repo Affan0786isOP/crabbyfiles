@@ -27,6 +27,7 @@
 //!   the machine.
 
 pub mod association;
+pub mod clipboard_bridge;
 pub mod daemon;
 pub mod detection;
 pub mod exec;

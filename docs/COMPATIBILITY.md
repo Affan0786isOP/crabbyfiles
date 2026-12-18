@@ -433,7 +433,29 @@ refuse to launch, and `assoc decide` stays decision-only.
   on `--execute`. The agent never spawns the enumerator; an
   operator or guest service pipes its output in. Evidence is
   fixture enumerator text round-tripping through the daemon
-  feed parser. What
+  feed parser. The clipboard seam likewise now has an
+  in-tree bridge (`clipboard_bridge.rs`, CLI
+  `crabby-guest-agent clipboard --from xclip|xsel|wl
+  [--input FILE] [--out FILE] [--execute]` and
+  `clipboard --apply xclip|xsel|wl --seam FILE`): intake
+  bytes piped from a real clipboard reader (`xclip
+  -selection clipboard -o`, `xsel --clipboard --output`,
+  `wl-paste --no-newline`) are validated against exactly
+  what the daemon will announce (non-empty, 1 MiB seam cap,
+  validated text or PNG; binary/control/truncated-PNG
+  intake refuses here instead of being skipped and counted
+  by the daemon) and written atomically at 0600 with
+  symlinked parent/target refusal; dry-run reports byte
+  count and format only, never contents. The apply side
+  prints the exact format-aware writer command for the
+  seam's current bytes (`xclip -selection clipboard -i`,
+  `-t image/png` for PNG; `wl-copy [--type image/png]`;
+  `xsel` is text-only, so a PNG apply-plan for it refuses)
+  with the seam path shell-quoted, and runs nothing. The
+  agent never spawns a clipboard tool in either direction.
+  Evidence is fixture intake bytes and apply-plan strings;
+  no real `xclip`/`xsel`/`wl-clipboard` run has been
+  verified. What
   remains owed: a native display-protocol enumerator/clipboard
   inside the guest (replacing the seams) and live verification
   — no live guest channel has been verified; evidence is the

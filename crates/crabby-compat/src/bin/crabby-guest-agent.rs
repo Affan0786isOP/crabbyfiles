@@ -13,6 +13,10 @@
 //! heartbeat is always real. See the daemon module docs for
 //! the honest capability model.
 
+use crabby_compat::clipboard_bridge::{
+    clipboard_apply_plan, read_clipboard_input, validate_clipboard_bytes, write_clipboard_seam,
+    ClipboardTool,
+};
 use crabby_compat::guest_agent::caps;
 use crabby_compat::guest_agent_daemon::{
     offered_caps, probe_environment, run_guest_agent, EndReason, GuestAgentConfig,
@@ -36,6 +40,9 @@ usage:
   crabby-guest-agent --probe
   crabby-guest-agent feed --from wmctrl|sway|hyprland
                      [--input FILE] [--out FILE] [--execute]
+  crabby-guest-agent clipboard --from xclip|xsel|wl
+                     [--input FILE] [--out FILE] [--execute]
+  crabby-guest-agent clipboard --apply xclip|xsel|wl --seam FILE
   crabby-guest-agent --help
 
   --socket PATH        connect to an existing Unix socket (host serve end)
@@ -60,6 +67,16 @@ feed: turn enumerator output into a --windows-feed file. Pipe
 output on stdin (or --input FILE); dry run prints the feed,
 --execute --out FILE writes it atomically (0600). The agent
 never spawns the enumerator itself.
+
+clipboard: bridge the --clipboard-file seam. Intake pipes a
+clipboard reader's output (`xclip -selection clipboard -o`,
+`xsel --clipboard --output`, `wl-paste --no-newline`) on
+stdin (or --input FILE); dry run validates and reports byte
+count/format only (contents are never printed), --execute
+--out FILE writes the seam atomically (0600). --apply prints
+the exact writer command for the seam's current bytes
+(format-aware; xsel cannot apply PNG) and runs nothing. The
+agent never spawns a clipboard tool itself.
 
 Without --windows-feed/--clipboard-file only the heartbeat cap is
 offered: this build has no display protocol, and the agent never
@@ -391,6 +408,179 @@ fn run_feed(args: &[String]) -> ExitCode {
     }
 }
 
+enum ClipboardMode {
+    Intake {
+        tool: ClipboardTool,
+        input: Option<PathBuf>,
+        out: Option<PathBuf>,
+        execute: bool,
+    },
+    Apply {
+        tool: ClipboardTool,
+        seam: PathBuf,
+    },
+}
+
+fn parse_clipboard_args(args: &[String]) -> Result<ClipboardMode, String> {
+    let mut from: Option<ClipboardTool> = None;
+    let mut apply: Option<ClipboardTool> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut seam: Option<PathBuf> = None;
+    let mut execute = false;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--from" | "--apply" | "--input" | "--out" | "--seam" => {
+                if seen.contains(&arg) {
+                    return Err(format!("{arg} given twice"));
+                }
+                seen.push(match arg {
+                    "--from" => "--from",
+                    "--apply" => "--apply",
+                    "--input" => "--input",
+                    "--out" => "--out",
+                    _ => "--seam",
+                });
+                i += 1;
+                let v = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| format!("{arg} needs a value"))?;
+                match arg {
+                    "--from" => {
+                        from =
+                            Some(ClipboardTool::parse(&v).ok_or_else(|| {
+                                format!("--from needs xclip, xsel, or wl, got {v:?}")
+                            })?)
+                    }
+                    "--apply" => {
+                        apply = Some(ClipboardTool::parse(&v).ok_or_else(|| {
+                            format!("--apply needs xclip, xsel, or wl, got {v:?}")
+                        })?)
+                    }
+                    "--input" => input = Some(PathBuf::from(v)),
+                    "--out" => out = Some(PathBuf::from(v)),
+                    _ => seam = Some(PathBuf::from(v)),
+                }
+            }
+            "--execute" => {
+                if execute {
+                    return Err("--execute given twice".into());
+                }
+                execute = true;
+            }
+            other => return Err(format!("unknown clipboard argument {other:?}")),
+        }
+        i += 1;
+    }
+    match (from, apply) {
+        (Some(_), Some(_)) => Err("clipboard takes either --from or --apply, not both".into()),
+        (None, None) => Err("clipboard needs --from xclip|xsel|wl or --apply xclip|xsel|wl".into()),
+        (Some(tool), None) => {
+            if seam.is_some() {
+                return Err("clipboard --seam only applies with --apply".into());
+            }
+            if execute && out.is_none() {
+                return Err("clipboard --execute needs --out FILE".into());
+            }
+            Ok(ClipboardMode::Intake {
+                tool,
+                input,
+                out,
+                execute,
+            })
+        }
+        (None, Some(tool)) => {
+            if input.is_some() || out.is_some() || execute {
+                return Err("clipboard --apply only prints the writer command; \
+                     --input/--out/--execute do not apply"
+                    .into());
+            }
+            let seam = seam.ok_or("clipboard --apply needs --seam FILE")?;
+            Ok(ClipboardMode::Apply { tool, seam })
+        }
+    }
+}
+
+fn run_clipboard(args: &[String]) -> ExitCode {
+    let mode = match parse_clipboard_args(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("crabby-guest-agent clipboard: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match mode {
+        ClipboardMode::Apply { tool, seam } => match clipboard_apply_plan(tool, &seam) {
+            Ok(plan) => {
+                println!("{plan}");
+                eprintln!(
+                    "apply plan only: nothing was run; execute the printed command \
+                     to put the seam bytes on the guest clipboard"
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("crabby-guest-agent clipboard: {e}");
+                ExitCode::from(1)
+            }
+        },
+        ClipboardMode::Intake {
+            tool,
+            input,
+            out,
+            execute,
+        } => {
+            let data = match read_clipboard_input(input.as_deref()) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("crabby-guest-agent clipboard: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if execute {
+                let out = out.as_deref().expect("checked in parse_clipboard_args");
+                match write_clipboard_seam(out, &data) {
+                    Ok(format) => {
+                        println!(
+                            "wrote {} byte(s) of {} clipboard from {} to {}",
+                            data.len(),
+                            format.label(),
+                            tool.read_command(),
+                            out.display()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent clipboard: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match validate_clipboard_bytes(&data) {
+                    Ok(format) => {
+                        eprintln!(
+                            "dry run: {} byte(s) of {} clipboard from {}; contents not \
+                             printed; re-run with --execute --out FILE to write the seam",
+                            data.len(),
+                            format.label(),
+                            tool.read_command()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-guest-agent clipboard: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let args = match utf8_args(raw.into_iter()) {
@@ -402,6 +592,9 @@ fn main() -> ExitCode {
     };
     if args.first().map(String::as_str) == Some("feed") {
         return run_feed(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("clipboard") {
+        return run_clipboard(&args[1..]);
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         if args.len() == 1 {
