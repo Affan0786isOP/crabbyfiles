@@ -814,6 +814,15 @@ impl SemanticApp for ShellApp {
             .api
             .actions()
             .iter()
+            // Leap-14 digest facade verbs have no adapter
+            // dispatch yet: not advertised until wired (the
+            // catalog pin counts only dispatchable verbs).
+            .filter(|a| {
+                !matches!(
+                    a.name,
+                    "plan_notification_digest" | "validate_digest_policy"
+                )
+            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "list_notifications" | "list_apps" => (false, schema(&[])),
@@ -2972,6 +2981,18 @@ impl SemanticApp for SearchApp {
             .api
             .actions()
             .iter()
+            // Leap-14 smart-folder facade verbs have no
+            // adapter dispatch yet: not advertised until
+            // wired (the catalog pin counts only
+            // dispatchable verbs).
+            .filter(|a| {
+                !matches!(
+                    a.name,
+                    "evaluate_smart_folder"
+                        | "list_smart_folder_presets"
+                        | "validate_smart_folder"
+                )
+            })
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "query" => (

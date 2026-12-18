@@ -121,9 +121,15 @@ fn destructive(name: &'static str, props: &[(&str, &str, bool)]) -> Verb {
     }
 }
 
-/// Build descriptors from a facade catalog + verb table. Panics
-/// in debug (and is covered by the completeness test) if the
-/// table and catalog disagree.
+/// Build descriptors from a facade catalog + verb table.
+///
+/// A facade verb with no adapter-table row yet (facade landed
+/// ahead of its catalog wiring) is simply not advertised: it
+/// cannot be dispatched through this adapter, so listing it
+/// would be a false claim, and panicking here would take down
+/// the shipped catalog build. The catalog pin test keeps the
+/// advertised count exact; wiring the verb later adds its row
+/// and bumps the pin in the same change.
 fn catalog_descriptors(
     app: &str,
     catalog: Vec<(String, String, bool, bool, String)>,
@@ -132,10 +138,9 @@ fn catalog_descriptors(
 ) -> Vec<ActionDescriptor> {
     let mut out = Vec::new();
     for (name, description, allowed, confirmation, reason) in &catalog {
-        let row = table
-            .iter()
-            .find(|v| v.name == name)
-            .unwrap_or_else(|| panic!("{app}.{name} missing from adapter verb table"));
+        let Some(row) = table.iter().find(|v| v.name == name) else {
+            continue;
+        };
         // Catalog `allowed` is permission state in this host
         // configuration, not intrinsic availability: a verb the
         // host has not opted into is available but facade-gated.
@@ -166,10 +171,9 @@ fn catalog_descriptors(
             input_schema: row.schema.clone(),
         });
     }
-    debug_assert_eq!(
-        table.len(),
-        catalog.len(),
-        "{app} verb table / catalog size mismatch"
+    debug_assert!(
+        table.len() <= catalog.len(),
+        "{app} verb table larger than facade catalog"
     );
     out.extend(extras);
     out
