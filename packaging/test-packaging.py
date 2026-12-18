@@ -26,6 +26,9 @@ where:
 - brand/check-brand.py passes, and fails on a fixture whose
   social-preview PNG is the wrong size for its filename/README
   claim (asset honesty only -- uploads stay manual);
+- packaging/check-dependencies.py passes, and fails on a fixture
+  whose ci.yml allowlist drops a shipped crate (local ADR 0002
+  parity -- advisory status stays with CI cargo audit);
 - every repo path referenced by a workflow file (run scripts,
   path filters) exists / glob-matches, so a rename cannot
   silently break a CI trigger or step;
@@ -280,6 +283,28 @@ def test_checker(rows, tmp):
     lockup.write_text(orig)
     check(brand_on_fixture().returncode == 0,
           "brand asset check passes again after fixture restore")
+    proc = run([sys.executable, "packaging/check-dependencies.py"])
+    check(proc.returncode == 0,
+          f"dependency allowlist parity passes ({proc.stdout.strip()})")
+    dep_fixture = tmp / "dep-fixture"
+    for rel in ("Cargo.lock", "crates/tls-rustls/Cargo.lock",
+                ".github/workflows/ci.yml", "docs/DEPENDENCY_AUDIT.md"):
+        dest = dep_fixture / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, dest)
+    def dep_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "packaging/check-dependencies.py"),
+                    "--root", str(dep_fixture)])
+    check(dep_on_fixture().returncode == 0,
+          "dependency parity passes on unmutated fixture")
+    ci_yml = dep_fixture / ".github/workflows/ci.yml"
+    ci_yml.write_text(ci_yml.read_text().replace(
+        '              ("aead", "0.6.1"),\n', "", 1))
+    proc = dep_on_fixture()
+    check(proc.returncode == 1 and "aead" in proc.stdout
+          and "not in ci.yml allowlist" in proc.stdout,
+          "dependency parity fails on dropped allowlist entry (drift guard)")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
 
