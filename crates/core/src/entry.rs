@@ -355,6 +355,24 @@ pub fn home_dir() -> Option<PathBuf> {
 /// this way; the English subfolder name is only a fallback.
 #[cfg(not(windows))]
 fn xdg_user_dir(home: &Path, key: &str) -> Option<PathBuf> {
+    let env_value = std::env::var(key).ok();
+    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    xdg_user_dir_with(home, key, env_value.as_deref(), config_home.as_deref())
+}
+
+/// Pure core of [`xdg_user_dir`]: the environment value for
+/// `key` and `XDG_CONFIG_HOME` are injected so tests never
+/// depend on (or mutate) the process environment — a CI
+/// machine with `XDG_CONFIG_HOME` set must not change what
+/// the file-parsing test observes. A relative
+/// `XDG_CONFIG_HOME` is ignored per the basedir spec.
+#[cfg(not(windows))]
+fn xdg_user_dir_with(
+    home: &Path,
+    key: &str,
+    env_value: Option<&str>,
+    config_home: Option<&Path>,
+) -> Option<PathBuf> {
     let expand = |value: &str| -> Option<PathBuf> {
         let value = value.trim().trim_matches('"');
         if value.is_empty() {
@@ -368,13 +386,14 @@ fn xdg_user_dir(home: &Path, key: &str) -> Option<PathBuf> {
         // xdg-user-dirs convention; ignore it.
         (path != home).then_some(path)
     };
-    if let Ok(value) = std::env::var(key) {
-        if let Some(path) = expand(&value) {
+    if let Some(value) = env_value {
+        if let Some(path) = expand(value) {
             return Some(path);
         }
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
+    let config = config_home
+        .filter(|p| p.is_absolute())
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join(".config"));
     let text = fs::read_to_string(config.join("user-dirs.dirs")).ok()?;
     for line in text.lines() {
@@ -735,7 +754,14 @@ mod tests {
         let dir = testutil::TempDir::new("entry-mtime");
         let file = dir.write("old.txt", b"x");
         let when = UNIX_EPOCH - std::time::Duration::from_secs(86_400 * 365);
-        fs::File::open(&file).unwrap().set_modified(when).unwrap();
+        // Write access: Windows refuses set_modified on a
+        // read-only handle (PermissionDenied).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
         let entry = Entry::from_path(&file).unwrap();
         assert_eq!(entry.modified_unix, -86_400 * 365);
     }
@@ -751,17 +777,42 @@ mod tests {
             "# comment\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\nXDG_MUSIC_DIR=\"$HOME/\"\n",
         )
         .unwrap();
-        // Env may carry XDG_* on the test machine; only assert
-        // when it does not override the file.
-        if std::env::var_os("XDG_DOCUMENTS_DIR").is_none() {
-            assert_eq!(
-                xdg_user_dir(home, "XDG_DOCUMENTS_DIR"),
-                Some(home.join("Dokumente"))
-            );
-        }
-        if std::env::var_os("XDG_MUSIC_DIR").is_none() {
-            assert_eq!(xdg_user_dir(home, "XDG_MUSIC_DIR"), None);
-        }
+        // Injected env/config: the result must not depend on
+        // XDG_* variables on the test machine (CI may set
+        // XDG_CONFIG_HOME, which used to redirect the file
+        // lookup away from the fixture and return None).
+        assert_eq!(
+            xdg_user_dir_with(home, "XDG_DOCUMENTS_DIR", None, None),
+            Some(home.join("Dokumente"))
+        );
+        assert_eq!(xdg_user_dir_with(home, "XDG_MUSIC_DIR", None, None), None);
+        // An environment value wins over the file, and a
+        // relative XDG_CONFIG_HOME is ignored (basedir spec),
+        // so the fixture file is still found.
+        assert_eq!(
+            xdg_user_dir_with(
+                home,
+                "XDG_DOCUMENTS_DIR",
+                Some("$HOME/EnvDocs"),
+                Some(Path::new("relative/config")),
+            ),
+            Some(home.join("EnvDocs"))
+        );
+        assert_eq!(
+            xdg_user_dir_with(
+                home,
+                "XDG_DOCUMENTS_DIR",
+                None,
+                Some(Path::new("relative/config")),
+            ),
+            Some(home.join("Dokumente"))
+        );
+        // An absolute XDG_CONFIG_HOME redirects the lookup.
+        let other = testutil::TempDir::new("entry-xdg-other");
+        assert_eq!(
+            xdg_user_dir_with(home, "XDG_DOCUMENTS_DIR", None, Some(other.path())),
+            None
+        );
     }
 }
 
