@@ -237,7 +237,7 @@ fn command_words(line: &str) -> Vec<String> {
     let mut at_command = true;
     let mut quote: Option<char> = None;
     let mut chars = line.chars().peekable();
-    let mut flush = |cur: &mut String, at_command: &mut bool, words: &mut Vec<String>| {
+    let flush = |cur: &mut String, at_command: &mut bool, words: &mut Vec<String>| {
         if !cur.is_empty() {
             if *at_command {
                 words.push(std::mem::take(cur));
