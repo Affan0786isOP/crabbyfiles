@@ -16,6 +16,7 @@ image registry list|add|remove|orphans <registry.txt> |
 tools | run <program> [--execute] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
+vm-run --registry <registry.txt> <name> [--execute] |
 gaming import <settings.txt> [--program <exe>] |
  guest-agent check <capture.bin> | guest-agent serve <socket> |
   guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
@@ -89,7 +90,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   home) and argv-unsafe paths; no shares means no host filesystem
   access by default. Specs persist in a VM registry
   (`vmstore.rs`, CLI `vm registry list|add|remove|show
-  <registry.txt>`, `vm-plan --registry <registry.txt> <name>`):
+  <registry.txt>`, `vm-plan --registry <registry.txt> <name>`,
+  `vm-run --registry <registry.txt> <name> [--execute]` —
+  the saved spec plans/runs as-is, guest/share/disk overrides
+  refused):
   guest, vCPUs/RAM/disk, network, seamless toggles, and shared
   folders round-trip as capped text, re-validated with the same
   structural rules on add and on load (duplicate names and
