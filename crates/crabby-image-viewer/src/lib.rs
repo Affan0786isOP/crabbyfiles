@@ -20,6 +20,10 @@
 //!   and the composed edit->filter->resize->encode export pipeline.
 //! - [`library`]: albums (folder/month/favorites/top-rated/user),
 //!   ratings, tags, favorites, search, curation sidecar.
+//! - [`analysis`]: palette, perceptual hashes, sharpness and
+//!   exposure summaries for Info/duplicates/agent reads.
+//! - [`metadata`]: XMP title/description/keywords/rating from
+//!   JPEG/PNG/WebP containers.
 //! - [`tiff`]: baseline TIFF decoding (strips/tiles,
 //!   LZW/PackBits/Deflate, palette/gray/RGB/CMYK, every page of
 //!   multi-page files).
@@ -29,6 +33,7 @@
 //! slideshow, drag-and-drop, paste.
 
 pub mod agent;
+pub mod analysis;
 pub mod anim;
 pub mod color;
 pub mod edit;
@@ -39,6 +44,8 @@ pub mod gallery;
 pub mod i18n;
 pub mod jpeg_encode;
 pub mod library;
+pub mod metadata;
+pub mod prefs;
 pub mod recents;
 pub mod safeio;
 pub mod slideshow;
@@ -46,8 +53,12 @@ pub mod tiff;
 pub mod view;
 
 pub use agent::{
-    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    EditOutcome, ExifReport, ImageSummary, ViewState,
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AnalysisReport,
+    AuditEntry as AgentAuditEntry, EditOutcome, ExifReport, HealthReport, ImageSummary,
+    MetadataReport, ViewState,
+};
+pub use analysis::{
+    analyze, duplicate_groups, hamming, similarity_label, ImageAnalysis, PaletteColor,
 };
 pub use anim::{decode_animation, AnimFrame, AnimKind, Animation, Player};
 pub use color::{apply_color_profile, color_info, ColorInfo, Conversion};
@@ -63,12 +74,17 @@ pub use filters::{
     apply_filter, convolve3, fit_dims, gaussian_blur, render_export, render_export_with_quality,
     resize_image, Filter, Resample,
 };
-pub use formats::{decode_qoi, decode_tga, encode_qoi, is_qoi, is_tga};
+pub use formats::{
+    decode_farbfeld, decode_ico, decode_pam, decode_pfm, decode_qoi, decode_tga, encode_qoi,
+    is_farbfeld, is_ico, is_pam, is_pfm, is_qoi, is_tga,
+};
 pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
 pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
+pub use metadata::{parse_xmp, xmp_metadata, XmpMetadata};
+pub use prefs::{default_prefs_path, ViewerPrefs};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
 pub use tiff::{decode_tiff, decode_tiff_page, is_tiff, tiff_info, tiff_page_info, TiffInfo};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
@@ -112,7 +128,31 @@ fn decode_still_page_raw(data: &[u8], page: usize) -> Result<Image, String> {
             "{kind} is not supported yet (no AV1/HEVC decoder); convert to JPEG/PNG to view"
         ));
     }
-    if formats::is_qoi(data) {
+    if formats::is_ico(data) {
+        if page == 0 {
+            formats::decode_ico(data)
+        } else {
+            Err(format!("ICO has no page {}", page + 1))
+        }
+    } else if formats::is_pam(data) {
+        if page == 0 {
+            formats::decode_pam(data)
+        } else {
+            Err(format!("PAM has no page {}", page + 1))
+        }
+    } else if formats::is_pfm(data) {
+        if page == 0 {
+            formats::decode_pfm(data)
+        } else {
+            Err(format!("PFM has no page {}", page + 1))
+        }
+    } else if formats::is_farbfeld(data) {
+        if page == 0 {
+            formats::decode_farbfeld(data)
+        } else {
+            Err(format!("farbfeld has no page {}", page + 1))
+        }
+    } else if formats::is_qoi(data) {
         if page == 0 {
             formats::decode_qoi(data)
         } else {

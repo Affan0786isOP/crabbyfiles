@@ -1,0 +1,255 @@
+//! Persisted viewer preferences: theme, library sort order and
+//! export defaults, so a relaunch resumes where the last session
+//! left off instead of resetting every choice. Slideshow
+//! settings and recents keep their own files (older, separate);
+//! this file is the rest.
+//!
+//! Same contract as the other prefs: small `key=value` text,
+//! unknown keys ignored, values clamped/validated on load,
+//! bounded read, atomic symlink-refusing write via
+//! [`crate::safeio`]. A hand-edited or hostile file degrades to
+//! defaults, never wedges startup.
+
+use crate::edit::ExportFormat;
+use crate::filters::Resample;
+use crate::library::PhotoSort;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewerPrefs {
+    /// "light" / "dark" / "glass"; `None` = suite default.
+    /// An explicit `--theme` flag still wins over the file.
+    pub theme: Option<String>,
+    pub sort: PhotoSort,
+    pub export_format: ExportFormat,
+    /// JPEG export quality 1..=100.
+    pub export_jpeg_quality: u8,
+    /// Export long-edge cap; 0 = full size.
+    pub export_max_dim: u32,
+    pub resample: Resample,
+    /// Reopen with the Info panel showing.
+    pub info_open: bool,
+}
+
+impl Default for ViewerPrefs {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            sort: PhotoSort::NewestFirst,
+            export_format: ExportFormat::Png,
+            export_jpeg_quality: crate::jpeg_encode::DEFAULT_JPEG_QUALITY,
+            export_max_dim: 0,
+            resample: Resample::Bicubic,
+            info_open: false,
+        }
+    }
+}
+
+fn sort_name(sort: PhotoSort) -> &'static str {
+    match sort {
+        PhotoSort::NewestFirst => "newest",
+        PhotoSort::OldestFirst => "oldest",
+        PhotoSort::Name => "name",
+        PhotoSort::LargestFirst => "largest",
+        PhotoSort::Rating => "rating",
+    }
+}
+
+fn parse_sort(v: &str) -> Option<PhotoSort> {
+    match v {
+        "newest" => Some(PhotoSort::NewestFirst),
+        "oldest" => Some(PhotoSort::OldestFirst),
+        "name" => Some(PhotoSort::Name),
+        "largest" => Some(PhotoSort::LargestFirst),
+        "rating" => Some(PhotoSort::Rating),
+        _ => None,
+    }
+}
+
+fn format_name(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Png => "png",
+        ExportFormat::Jpeg => "jpg",
+        ExportFormat::Ppm => "ppm",
+        ExportFormat::Bmp => "bmp",
+        ExportFormat::Qoi => "qoi",
+    }
+}
+
+fn parse_format(v: &str) -> Option<ExportFormat> {
+    match v {
+        "png" => Some(ExportFormat::Png),
+        "jpg" | "jpeg" => Some(ExportFormat::Jpeg),
+        "ppm" => Some(ExportFormat::Ppm),
+        "bmp" => Some(ExportFormat::Bmp),
+        "qoi" => Some(ExportFormat::Qoi),
+        _ => None,
+    }
+}
+
+fn resample_name(resample: Resample) -> &'static str {
+    match resample {
+        Resample::Nearest => "nearest",
+        Resample::Bilinear => "bilinear",
+        Resample::Bicubic => "bicubic",
+        Resample::AreaAverage => "area",
+    }
+}
+
+fn parse_resample(v: &str) -> Option<Resample> {
+    match v {
+        "nearest" => Some(Resample::Nearest),
+        "bilinear" => Some(Resample::Bilinear),
+        "bicubic" => Some(Resample::Bicubic),
+        "area" => Some(Resample::AreaAverage),
+        _ => None,
+    }
+}
+
+impl ViewerPrefs {
+    pub fn clamped(mut self) -> Self {
+        self.export_jpeg_quality = self.export_jpeg_quality.clamp(1, 100);
+        // Export caps the GUI cycles through; anything else a
+        // hand edit invents is clamped to a sane ceiling.
+        self.export_max_dim = self.export_max_dim.min(65_536);
+        if let Some(theme) = &self.theme {
+            if !matches!(theme.as_str(), "light" | "dark" | "glass") {
+                self.theme = None;
+            }
+        }
+        self
+    }
+
+    pub fn to_text(&self) -> String {
+        let p = self.clone().clamped();
+        let mut out = String::from("# Crabby Image Viewer preferences\n");
+        if let Some(theme) = &p.theme {
+            out.push_str(&format!("theme={theme}\n"));
+        }
+        out.push_str(&format!(
+            "sort={}\nexport_format={}\nexport_jpeg_quality={}\nexport_max_dim={}\nresample={}\ninfo_open={}\n",
+            sort_name(p.sort),
+            format_name(p.export_format),
+            p.export_jpeg_quality,
+            p.export_max_dim,
+            resample_name(p.resample),
+            if p.info_open { "on" } else { "off" },
+        ));
+        out
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let mut p = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "theme" => p.theme = Some(v.to_ascii_lowercase()),
+                "sort" => {
+                    if let Some(sort) = parse_sort(v) {
+                        p.sort = sort;
+                    }
+                }
+                "export_format" => {
+                    if let Some(format) = parse_format(v) {
+                        p.export_format = format;
+                    }
+                }
+                "export_jpeg_quality" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        p.export_jpeg_quality = n;
+                    }
+                }
+                "export_max_dim" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.export_max_dim = n;
+                    }
+                }
+                "resample" => {
+                    if let Some(resample) = parse_resample(v) {
+                        p.resample = resample;
+                    }
+                }
+                "info_open" => {
+                    p.info_open = matches!(v, "on" | "true" | "yes" | "1");
+                }
+                _ => {}
+            }
+        }
+        p.clamped()
+    }
+
+    pub fn load(path: &std::path::Path) -> Self {
+        crate::safeio::read_text_bounded(path, crate::safeio::MAX_PREFS_BYTES, "viewer prefs")
+            .map(|t| Self::from_text(&t))
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::safeio::write_prefs_atomic(path, &self.to_text())
+    }
+}
+
+/// `$CRABBY_IMAGE_PREFS` override (tests/QA), else
+/// `~/.config/crabby/image-viewer-prefs.txt` beside the
+/// slideshow settings and recents.
+pub fn default_prefs_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CRABBY_IMAGE_PREFS") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/crabby/image-viewer-prefs.txt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_clamps() {
+        let p = ViewerPrefs {
+            theme: Some("glass".into()),
+            sort: PhotoSort::Rating,
+            export_format: ExportFormat::Jpeg,
+            export_jpeg_quality: 85,
+            export_max_dim: 2048,
+            resample: Resample::AreaAverage,
+            info_open: true,
+        };
+        assert_eq!(ViewerPrefs::from_text(&p.to_text()), p);
+        let hostile = ViewerPrefs::from_text(
+            "theme=neon\nsort=sideways\nexport_jpeg_quality=0\nexport_max_dim=999999999\nresample=magic\nbogus=1\nno-equals\n",
+        );
+        assert_eq!(hostile.theme, None);
+        assert_eq!(hostile.sort, PhotoSort::NewestFirst);
+        assert_eq!(hostile.export_jpeg_quality, 1);
+        assert_eq!(hostile.export_max_dim, 65_536);
+        assert_eq!(hostile.resample, Resample::Bicubic);
+        assert_eq!(ViewerPrefs::from_text(""), ViewerPrefs::default());
+    }
+
+    #[test]
+    fn save_load_and_missing_file() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-prefs-{}", std::process::id()));
+        let path = dir.join("prefs.txt");
+        let p = ViewerPrefs {
+            theme: Some("dark".into()),
+            ..Default::default()
+        };
+        p.save(&path).unwrap();
+        assert_eq!(ViewerPrefs::load(&path), p);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ViewerPrefs::load(&path), ViewerPrefs::default());
+    }
+}

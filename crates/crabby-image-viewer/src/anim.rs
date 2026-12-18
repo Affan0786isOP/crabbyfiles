@@ -516,6 +516,21 @@ impl Player {
         self.playing = true;
     }
 
+    /// Step one frame forward/backward (wrapping), pausing
+    /// playback so the chosen frame stays up for inspection.
+    /// Returns the new frame index.
+    pub fn step_frame(&mut self, delta: i32) -> usize {
+        let n = self.anim.frames.len();
+        if n == 0 {
+            return 0;
+        }
+        self.playing = false;
+        self.finished = false;
+        self.carry_ms = 0;
+        self.frame = (self.frame as i32 + delta).rem_euclid(n as i32) as usize;
+        self.frame
+    }
+
     /// Advance by `elapsed_ms`. Returns true when the shown frame
     /// changed (or playback finished), so the chrome redraws.
     /// Large elapsed values skip whole passes arithmetically
@@ -873,5 +888,26 @@ mod tests {
         assert_eq!(blend_over(0x80ff_ffff, 0xff00_0000), 0xff80_8080);
         // Half over half: alpha 128 + 128*127/255 = 192.
         assert_eq!(blend_over(0x80ff_0000, 0x8000_00ff) >> 24, 192);
+    }
+    #[test]
+    fn step_frame_wraps_and_pauses() {
+        let frames: Vec<AnimFrame> = (0..3)
+            .map(|i| AnimFrame {
+                image: Image::new(1, 1, vec![0xff00_0000 | i]),
+                delay_ms: 100,
+            })
+            .collect();
+        let mut player = Player::new(Animation {
+            kind: AnimKind::Gif,
+            width: 1,
+            height: 1,
+            frames,
+            loop_count: None,
+        });
+        assert_eq!(player.step_frame(1), 1);
+        assert!(!player.playing);
+        assert_eq!(player.step_frame(-1), 0);
+        assert_eq!(player.step_frame(-1), 2, "wraps backward");
+        assert_eq!(player.step_frame(1), 0, "wraps forward");
     }
 }

@@ -166,6 +166,12 @@ pub struct Adjustments {
     pub tint: f32,
     /// 0..=1 corner darkening.
     pub vignette: f32,
+    /// -1..=1 black point: deepens/lifts only the darkest tones
+    /// (cubic falloff, narrower than `shadows`).
+    pub blacks: f32,
+    /// -1..=1 white point: brightens/dims only the brightest
+    /// tones (cubic falloff, narrower than `highlights`).
+    pub whites: f32,
 }
 
 impl Default for Adjustments {
@@ -180,6 +186,8 @@ impl Default for Adjustments {
             temperature: 0.0,
             tint: 0.0,
             vignette: 0.0,
+            blacks: 0.0,
+            whites: 0.0,
         }
     }
 }
@@ -196,6 +204,8 @@ impl Adjustments {
             temperature: self.temperature.clamp(-1.0, 1.0),
             tint: self.tint.clamp(-1.0, 1.0),
             vignette: self.vignette.clamp(0.0, 1.0),
+            blacks: self.blacks.clamp(-1.0, 1.0),
+            whites: self.whites.clamp(-1.0, 1.0),
         }
     }
 
@@ -204,7 +214,7 @@ impl Adjustments {
     }
 
     /// Slider rows for the editor UI: (label, value, min, max).
-    pub fn sliders(&self) -> [(&'static str, f32, f32, f32); 9] {
+    pub fn sliders(&self) -> [(&'static str, f32, f32, f32); 11] {
         [
             ("Exposure", self.exposure_ev, -3.0, 3.0),
             ("Brightness", self.brightness, -1.0, 1.0),
@@ -215,6 +225,8 @@ impl Adjustments {
             ("Temperature", self.temperature, -1.0, 1.0),
             ("Tint", self.tint, -1.0, 1.0),
             ("Vignette", self.vignette, 0.0, 1.0),
+            ("Blacks", self.blacks, -1.0, 1.0),
+            ("Whites", self.whites, -1.0, 1.0),
         ]
     }
 
@@ -229,6 +241,8 @@ impl Adjustments {
             6 => self.temperature = value,
             7 => self.tint = value,
             8 => self.vignette = value,
+            9 => self.blacks = value,
+            10 => self.whites = value,
             _ => {}
         }
         *self = self.clamped();
@@ -315,7 +329,7 @@ impl EditStack {
         format!(
             "crabby-edit 1\ncrop {:.5} {:.5} {:.5} {:.5}\nturns {}\nflip {} {}\nstraighten {:.3}\n\
              exposure {:.4}\nbrightness {:.4}\ncontrast {:.4}\nhighlights {:.4}\nshadows {:.4}\n\
-             saturation {:.4}\ntemperature {:.4}\ntint {:.4}\nvignette {:.4}\n",
+             saturation {:.4}\ntemperature {:.4}\ntint {:.4}\nvignette {:.4}\nblacks {:.4}\nwhites {:.4}\n",
             s.crop.x,
             s.crop.y,
             s.crop.w,
@@ -333,6 +347,8 @@ impl EditStack {
             s.adj.temperature,
             s.adj.tint,
             s.adj.vignette,
+            s.adj.blacks,
+            s.adj.whites,
         )
     }
 
@@ -371,6 +387,8 @@ impl EditStack {
                 ("temperature", 1) => stack.adj.temperature = nums[0],
                 ("tint", 1) => stack.adj.tint = nums[0],
                 ("vignette", 1) => stack.adj.vignette = nums[0],
+                ("blacks", 1) => stack.adj.blacks = nums[0],
+                ("whites", 1) => stack.adj.whites = nums[0],
                 _ => {} // forward-compatible: ignore unknown keys
             }
         }
@@ -623,6 +641,10 @@ fn apply_adjustments(src: &Image, adj: &Adjustments) -> Image {
                 let l = *c;
                 *c += adj.shadows * 0.35 * (1.0 - l.clamp(0.0, 1.0)).powi(2);
                 *c += adj.highlights * 0.35 * l.clamp(0.0, 1.0).powi(2);
+                // Black/white points: cubic, endpoint-weighted.
+                let lc = l.clamp(0.0, 1.0);
+                *c += adj.blacks * 0.30 * (1.0 - lc).powi(3);
+                *c += adj.whites * 0.30 * lc.powi(3);
                 // Contrast around mid-gray.
                 *c = (*c - 0.5) * contrast_factor + 0.5;
             }
@@ -806,6 +828,9 @@ pub fn auto_enhance(img: &Image) -> Adjustments {
     adj.saturation = 0.12;
     adj.shadows = if lo < 0.04 { 0.18 } else { 0.0 };
     adj.highlights = if hi > 0.97 { -0.22 } else { 0.0 };
+    // Endpoint stretch when the tonal range stops short.
+    adj.blacks = if lo > 0.08 { -0.35 } else { 0.0 };
+    adj.whites = if hi < 0.92 { 0.35 } else { 0.0 };
     adj.clamped()
 }
 
@@ -1269,5 +1294,26 @@ mod tests {
         let empty = Histogram::compute(&Image::new(0, 0, Vec::new()));
         assert_eq!(empty.channel_means(), [0.0; 3]);
         assert!(empty.channel_bars(0)[0].is_empty());
+    }
+    #[test]
+    fn blacks_whites_endpoints_and_sidecar() {
+        let mut stack = EditStack::default();
+        stack.adj.blacks = -1.0;
+        stack.adj.whites = 1.0;
+        let dark = stack.render(&img(1, 1, 0xff20_2020));
+        let bright = stack.render(&img(1, 1, 0xffdf_dfdf));
+        let mid = stack.render(&img(1, 1, 0xff80_8080));
+        assert!((dark.pixels[0] & 0xff) < 0x20, "blacks deepen dark tones");
+        assert!((bright.pixels[0] & 0xff) > 0xdf, "whites lift bright tones");
+        // Mid-gray barely moves (cubic endpoint weighting).
+        assert!(((mid.pixels[0] & 0xff) as i32 - 0x80).abs() <= 12);
+        let back = EditStack::from_sidecar(&stack.to_sidecar()).unwrap();
+        assert_eq!(back.adj.blacks, -1.0);
+        assert_eq!(back.adj.whites, 1.0);
+        assert_eq!(stack.adj.sliders().len(), 11);
+        assert_eq!(stack.adj.sliders()[9].0, "Blacks");
+        // Old sidecars without the keys still parse neutral.
+        let old = EditStack::from_sidecar("crabby-edit 1\nbrightness 0.1000\n").unwrap();
+        assert_eq!(old.adj.blacks, 0.0);
     }
 }
