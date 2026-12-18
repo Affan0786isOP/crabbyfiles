@@ -70,6 +70,9 @@
 //!   archive/Office/table/structured/text/binary), EXIF/ID3/FLAC/PDF
 //!   metadata, text + hex preview
 //! - [`watch`]: inotify filesystem watcher (Linux)
+//! - [`watch_coalesce`]: debounced watch-event coalescing into
+//!   semantic changes, Explorer/index refresh planning, and the
+//!   polling snapshot differ for platforms without a native watcher
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
 //! - [`library`]: tags/ratings/comments, collections, session, recents/
@@ -126,6 +129,7 @@ pub mod trash;
 pub mod update;
 pub mod viewport;
 pub mod watch;
+pub mod watch_coalesce;
 pub mod xz;
 pub mod zipcrypto;
 pub mod zstd;
@@ -318,6 +322,10 @@ pub use transfer_plan::{
 };
 pub use trash::{Trash, TrashItem};
 pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
+pub use watch_coalesce::{
+    diff_snapshots as watch_diff_snapshots, plan_refresh, Change, CoalesceStats, Coalescer,
+    RawEvent, RawKind, RefreshPlan, SnapshotDiff as WatchSnapshotDiff, SnapshotEntry,
+};
 
 pub use net::{
     base64_encode, build_http_request, decode_chunked, format_mlsd_time, parse_epsv_response,
