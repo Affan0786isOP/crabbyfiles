@@ -955,18 +955,19 @@ impl App {
                             .role(ui::Role::Label)
                             .disabled(true),
                     );
-                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 240.0);
+                    let facts = Rect::new(cx + cw - 252.0, header.bottom() + 16.0, 252.0, 330.0);
                     if facts.bottom() < h - status_h() {
                         self.hits.push_semantic(
                             facts,
                             "detail-facts",
                             HitMeta::button(format!(
-                                "Version {}, download size {}, license {}, platforms {}, app ID {}",
+                                "Version {}, download size {}, license {}, platforms {}, app ID {}, offline bundle: {}",
                                 entry.version_label(),
                                 entry.size_label(),
                                 entry.license,
                                 entry.platforms.join(", "),
-                                entry.id
+                                entry.id,
+                                offline_bundle_detail(self, &entry.id)
                             ))
                             .role(ui::Role::Label)
                             .disabled(true),
@@ -3909,6 +3910,47 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     }
 }
 
+/// Leap-15 GUI wiring: offline-bundle state for one app in
+/// the detail facts panel. Only a signature-verified manifest
+/// (the gated check path sets `remote_manifest`) can pin
+/// bundle artifacts; without one this says so instead of
+/// inventing sizes/hashes from the local catalog. Plan only:
+/// nothing is downloaded, copied or installed.
+fn offline_bundle_detail(app: &App, app_id: &str) -> String {
+    let Some(manifest) = &app.remote_manifest else {
+        return "needs a signature-verified manifest (run Check for updates first);                 plan only via --offline-bundle"
+            .into();
+    };
+    let installed: Vec<(String, Version)> = app
+        .state
+        .installed
+        .iter()
+        .map(|(id, v)| (id.clone(), v.clone()))
+        .collect();
+    let generated_unix =
+        generated_at_epoch(&manifest.generated_at).and_then(|t| u64::try_from(t).ok());
+    match plan_offline_bundle(
+        &[app_id.to_string()],
+        &relations_from_manifest(manifest),
+        &manifest.entries,
+        &installed,
+        generated_unix,
+        &BundlePolicy::default(),
+        now_unix().max(0) as u64,
+    ) {
+        Ok(plan) if plan.can_proceed() => format!(
+            "fresh-machine bundle ready: {} item(s), {} (plan only)",
+            plan.items.len(),
+            format_bytes(plan.total_bytes)
+        ),
+        Ok(plan) => match plan.blockers.first() {
+            Some(blocker) => format!("blocked: {}", blocker.describe()),
+            None => format!("blocked: {}", plan.summary()),
+        },
+        Err(e) => format!("bundle plan refused: {e}"),
+    }
+}
+
 fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw: f32, h: f32) {
     let theme = &app.theme;
     let Some(entry) = app.catalog.get(&app.selected) else {
@@ -4103,7 +4145,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         cx + cw - 252.0,
         header.origin.y + header.size.height + 16.0,
         252.0,
-        240.0,
+        330.0,
     );
     if facts.origin.y + facts.size.height < h - status_h() {
         p.rounded_rect(facts, 10.0, theme.dialog_card());
@@ -4123,6 +4165,20 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
                 text.draw(p, &line, facts.origin.x + 16.0, fy, 12.5, theme.text);
             }
             fy += 24.0;
+        }
+        // Leap-15: offline-bundle row (verified-manifest
+        // pinned or honestly blocked; plan only).
+        text.draw(
+            p,
+            "Offline bundle",
+            facts.origin.x + 16.0,
+            fy,
+            11.5,
+            theme.text_faint,
+        );
+        for line in text.wrap(&offline_bundle_detail(app, &entry.id), 12.5, 220.0, 4) {
+            fy += 16.0;
+            text.draw(p, &line, facts.origin.x + 16.0, fy, 12.5, theme.text);
         }
     }
 }
@@ -4199,6 +4255,23 @@ Usage:
                --depends/--conflicts may add or tighten but
                never weaken signed relations; plan only,
                exits nonzero when blocked)
+  crabby-store --offline-bundle --request <app-id> ...
+               --manifest-file <signed manifest> --pubkey <64 hex>
+               [--depends <app>:<dependency>[@<min-version>] ...]
+               [--conflicts <app>:<other-app> ...]
+               [--installed <app-id>=<version> ...]
+               [--purpose fresh|update] [--volume-bytes <n>]
+               [--max-manifest-age-days <n>]
+               [--target-free-bytes <n>] [--now <epoch>]
+               [--present <app>:<version>:<bytes>:<sha256hex> ...]
+               (Leap-15 wiring of the Leap-14 offline bundle
+               planner: dependency-closed, size+SHA-256-pinned
+               artifacts in install order, sequential volume
+               packing, manifest freshness budget; signed
+               manifest required, plan only, exits nonzero
+               when blocked. With --present rows the receiving
+               side is checked instead: exact-match contents
+               verification, extra/missing/mismatched named)
   crabby-store --check-remote <https-url> --pubkey <64 hex> [--installed <app-id>=<version> ...]
   crabby-store --check-manifest <path> --pubkey <64 hex>
   crabby-store --download <app-id> (--manifest-url <https-url> | --manifest-file <path>)
@@ -4627,6 +4700,76 @@ fn format_resolution_plan(plan: &ResolutionPlan, free_disk_bytes: Option<u64>) -
     lines
 }
 
+/// `--present app:version:bytes:sha256hex` for
+/// `--offline-bundle` receiving-side verification. App ids and
+/// versions carry no `:`, so the split is unambiguous; the
+/// hash must be exactly 64 hex chars.
+fn parse_present_spec(spec: &str) -> Result<PresentArtifact, String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 4
+        || parts[0].is_empty()
+        || parts[0].chars().count() > 128
+        || parts[0].chars().any(char::is_control)
+        || Version::parse(parts[1]).is_none()
+        || parts[3].len() != 64
+        || !parts[3].chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "bad --present {spec:?} (want app:version:bytes:sha256hex)"
+        ));
+    }
+    Ok(PresentArtifact {
+        app_id: parts[0].to_string(),
+        version: parts[1].to_string(),
+        size_bytes: parts[2]
+            .parse()
+            .map_err(|_| format!("bad byte count in --present {spec:?}"))?,
+        sha256_hex: parts[3].to_ascii_lowercase(),
+    })
+}
+
+/// Human lines for an `--offline-bundle` plan: install order
+/// with pinned hashes, volume packing, blockers, warnings.
+fn format_offline_bundle(plan: &OfflineBundlePlan) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in &plan.items {
+        lines.push(format!(
+            "bundle: #{} {} v{} ({} byte(s), sha256 {}, volume {})",
+            item.install_order + 1,
+            item.app_id,
+            item.version,
+            item.size_bytes,
+            item.sha256_hex,
+            item.volume
+        ));
+    }
+    for volume in &plan.volumes {
+        lines.push(format!(
+            "volume {}: {} item(s), {} byte(s) used{}",
+            volume.index,
+            volume.item_count,
+            volume.used_bytes,
+            volume
+                .capacity_bytes
+                .map(|c| format!(" of {c}"))
+                .unwrap_or_default()
+        ));
+    }
+    for warning in &plan.warnings {
+        lines.push(format!("warning: {warning}"));
+    }
+    for blocker in &plan.blockers {
+        lines.push(format!("blocked: {}", blocker.describe()));
+    }
+    lines.push(format!(
+        "offline bundle plan: {}; target peak {} byte(s)",
+        plan.summary(),
+        plan.target_peak_bytes
+    ));
+    lines.push("plan only: nothing was downloaded, copied or installed".to_string());
+    lines
+}
+
 /// Handle the non-GUI commands. Returns Some(exit code) when the
 /// invocation was a CLI command, None to continue into the GUI.
 fn run_cli(args: &[String]) -> Option<i32> {
@@ -4658,10 +4801,149 @@ fn run_cli(args: &[String]) -> Option<i32> {
             "--battery-pct",
             "--free-disk-bytes",
             "--throughput-bps",
+            "--volume-bytes",
+            "--purpose",
+            "--max-manifest-age-days",
+            "--target-free-bytes",
         ] {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
             }
+        }
+        // Bundle-only flags without --offline-bundle would be
+        // silently ignored on the way into the GUI; refuse.
+        if !has("--offline-bundle") {
+            for flag in [
+                "--present",
+                "--volume-bytes",
+                "--purpose",
+                "--max-manifest-age-days",
+                "--target-free-bytes",
+            ] {
+                if has(flag) {
+                    return Err(format!("{flag} needs --offline-bundle"));
+                }
+            }
+        }
+        if has("--offline-bundle") {
+            // Leap-15 wiring of the Leap-14 offline bundle
+            // planner. Unlike --resolve-install a signed
+            // manifest is required: bundle artifacts are pinned
+            // by size+SHA-256 from it, and planning a bundle
+            // around unknown bytes is exactly what the planner
+            // refuses. Signed relations always apply; caller
+            // relations may only add/tighten. Plan only; with
+            // --present rows, receiving-side exact-match
+            // contents verification instead.
+            let mut requested: Vec<String> = Vec::new();
+            let mut present: Vec<PresentArtifact> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--request" => {
+                        let id = args.get(i + 1).ok_or("--request needs an app id")?;
+                        if id.is_empty()
+                            || id.chars().count() > 128
+                            || id.starts_with('-')
+                            || id.chars().any(char::is_control)
+                        {
+                            return Err(format!("bad --request app id {id:?}"));
+                        }
+                        requested.push(id.clone());
+                        i += 1;
+                    }
+                    "--present" => {
+                        let spec = args.get(i + 1).ok_or("--present needs a spec")?;
+                        present.push(parse_present_spec(spec)?);
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if requested.is_empty() {
+                return Err("--offline-bundle needs at least one --request <app-id>".into());
+            }
+            if requested.len() > MAX_BUNDLE_ITEMS || present.len() > MAX_BUNDLE_ITEMS {
+                return Err(format!("over the {MAX_BUNDLE_ITEMS}-item bundle cap"));
+            }
+            let manifest_path = arg_value(args, "--manifest-file").ok_or(
+                "--offline-bundle needs --manifest-file <signed manifest> --pubkey <64 hex>: bundle artifacts are pinned from the verified manifest",
+            )?;
+            let manifest =
+                load_signed_manifest_file(std::path::Path::new(manifest_path), &cli_pubkey(args)?)
+                    .map_err(|e| e.to_string())?;
+            cli_manifest_freshness(&manifest)?;
+            cli_channel_gate(args, &manifest)?;
+            let caller_relations = parse_relation_specs(args)?;
+            let relations = merge_relations(&relations_from_manifest(&manifest), &caller_relations);
+            let parse_u64 = |flag: &str| -> Result<Option<u64>, String> {
+                match arg_value(args, flag) {
+                    Some(v) => v
+                        .parse::<u64>()
+                        .map(Some)
+                        .map_err(|_| format!("{flag} needs a byte count, got {v:?}")),
+                    None => Ok(None),
+                }
+            };
+            let mut policy = BundlePolicy::default();
+            policy.volume_capacity_bytes = parse_u64("--volume-bytes")?;
+            policy.target_free_bytes = parse_u64("--target-free-bytes")?;
+            if let Some(days) = arg_value(args, "--max-manifest-age-days") {
+                policy.max_manifest_age_days = days.parse().map_err(|_| {
+                    format!("--max-manifest-age-days needs a day count, got {days:?}")
+                })?;
+            }
+            match arg_value(args, "--purpose") {
+                None | Some("fresh") => policy.purpose = BundlePurpose::FreshMachine,
+                Some("update") => policy.purpose = BundlePurpose::UpdateThisMachine,
+                Some(other) => {
+                    return Err(format!("bad --purpose {other:?} (want fresh|update)"));
+                }
+            }
+            let now = match arg_value(args, "--now") {
+                Some(v) => v
+                    .parse::<i64>()
+                    .map_err(|_| format!("--now needs epoch seconds, got {v:?}"))?,
+                None => now_unix(),
+            };
+            let generated_unix =
+                generated_at_epoch(&manifest.generated_at).and_then(|t| u64::try_from(t).ok());
+            let plan = plan_offline_bundle(
+                &requested,
+                &relations,
+                &manifest.entries,
+                &installed_set(args)?,
+                generated_unix,
+                &policy,
+                now.max(0) as u64,
+            )?;
+            for line in format_offline_bundle(&plan) {
+                println!("{line}");
+            }
+            if !plan.can_proceed() {
+                return Err(format!("offline bundle blocked: {}", plan.summary()));
+            }
+            if !present.is_empty() || has("--present") {
+                let report = verify_bundle_contents(&plan, &present)?;
+                println!("{}", report.summary());
+                for app in &report.missing {
+                    println!("missing: {app}");
+                }
+                for app in &report.extra {
+                    println!("extra (not in plan, never ignored): {app}");
+                }
+                for detail in &report.mismatched {
+                    println!("mismatched: {detail}");
+                }
+                for app in &report.duplicates {
+                    println!("duplicate: {app}");
+                }
+                if !report.complete {
+                    return Err("bundle contents do not exactly match the plan".into());
+                }
+            }
+            return Ok(());
         }
         if has("--resolve-install") {
             // Leap-6 wiring of the Leap-2 deps planner, Leap-8
@@ -5356,6 +5638,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--history",
         "--plan-updates",
         "--resolve-install",
+        "--offline-bundle",
+        "--present",
+        "--volume-bytes",
+        "--purpose",
+        "--max-manifest-age-days",
+        "--target-free-bytes",
         "--host-conditions",
     ]
     .iter()
@@ -6831,5 +7119,69 @@ mod gui_wiring_tests {
         assert!(lines.iter().any(|l| l.starts_with("blocked:")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("plan only")), "{lines:?}");
         assert!(HELP.contains("--resolve-install"));
+    }
+
+    #[test]
+    fn leap15_offline_bundle_present_specs_and_format() {
+        let hash = "a".repeat(64);
+        let spec = format!("com.example.app:2.0.0:1234:{hash}");
+        let present = parse_present_spec(&spec).unwrap();
+        assert_eq!(present.app_id, "com.example.app");
+        assert_eq!(present.size_bytes, 1234);
+        for bad in [
+            "com.example.app:2.0.0:1234:short".to_string(),
+            "com.example.app:banana:1234:".to_string() + &hash,
+            ":2.0.0:1234:".to_string() + &hash,
+            "com.example.app:2.0.0:many:".to_string() + &hash,
+            "com.example.app:2.0.0:1234".to_string(),
+        ] {
+            assert!(parse_present_spec(&bad).is_err(), "{bad:?}");
+        }
+        let plan = plan_offline_bundle(
+            &["com.example.app".to_string()],
+            &[],
+            &[ManifestEntry {
+                app_id: "com.example.app".into(),
+                version: Version::parse("2.0.0").unwrap(),
+                size_bytes: 1234,
+                sha256_hex: hash.clone(),
+                url: "https://example.invalid/app.zip".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+            }],
+            &[],
+            Some(1_800_000_000 - 86_400),
+            &BundlePolicy::default(),
+            1_800_000_000,
+        )
+        .unwrap();
+        assert!(plan.can_proceed(), "{:?}", plan.blockers);
+        let lines = format_offline_bundle(&plan);
+        assert!(lines.iter().any(|l| l.contains("sha256")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("plan only")), "{lines:?}");
+        assert!(verify_bundle_contents(&plan, &[present]).unwrap().complete);
+        assert!(HELP.contains("--offline-bundle"));
+        // Orphan bundle flags refuse instead of opening the GUI.
+        for args in [
+            vec!["--present".to_string(), spec.clone()],
+            vec!["--volume-bytes".to_string(), "100".to_string()],
+            vec!["--purpose".to_string(), "fresh".to_string()],
+        ] {
+            assert_eq!(run_cli(&args), Some(1), "{args:?}");
+        }
+        // GUI detail row is honest without a verified manifest.
+        let app = App::with_home(
+            suite::theme_for(ThemeKind::Light),
+            std::env::temp_dir().join("crabby-store-bundle-detail-test"),
+        );
+        assert!(
+            offline_bundle_detail(&app, "com.example.app").contains("signature-verified"),
+            "{}",
+            offline_bundle_detail(&app, "com.example.app")
+        );
     }
 }

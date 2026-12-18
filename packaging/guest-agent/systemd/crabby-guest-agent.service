@@ -1,0 +1,25 @@
+[Unit]
+Description=CrabbyFiles guest agent (seamless VM windows/clipboard)
+Documentation=https://github.com/crabbyfiles/crabbyfiles/blob/main/docs/COMPATIBILITY.md
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+# Seam files live in the private runtime dir the sync unit
+# maintains; caps are offered only for configured seams.
+RuntimeDirectory=crabby-guest
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/crabby-guest-agent --windows-feed %t/crabby-guest/windows.feed --clipboard-file %t/crabby-guest/clipboard.seam --reconnect-secs 5 --execute
+Restart=on-failure
+RestartSec=5
+# The agent only reads/writes its seam files and the
+# virtio-serial device; keep the sandbox tight.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t/crabby-guest
+
+[Install]
+WantedBy=graphical-session.target

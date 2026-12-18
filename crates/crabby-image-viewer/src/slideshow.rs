@@ -87,11 +87,14 @@ pub const DEFAULT_INTERVAL_SECS: u64 = 3;
 /// as a small `key=value` text file — human-editable,
 /// unknown keys ignored, values clamped on load so a
 /// hand-edited file cannot wedge the show.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlideshowSettings {
     pub interval_secs: u64,
     pub loop_on: bool,
     pub shuffle: bool,
+    /// Unknown `key=value` lines preserved verbatim on save
+    /// (see `ViewerPrefs::preserved`).
+    pub preserved: Vec<String>,
 }
 
 impl Default for SlideshowSettings {
@@ -100,25 +103,30 @@ impl Default for SlideshowSettings {
             interval_secs: DEFAULT_INTERVAL_SECS,
             loop_on: true,
             shuffle: false,
+            preserved: Vec::new(),
         }
     }
 }
 
 impl SlideshowSettings {
-    pub fn clamped(mut self) -> Self {
-        self.interval_secs = self
-            .interval_secs
-            .clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
-        self
+    pub fn clamped(&self) -> Self {
+        let mut s = self.clone();
+        s.interval_secs = s.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
+        s
     }
 
     pub fn to_text(&self) -> String {
-        format!(
+        let mut out = format!(
             "# Crabby Image Viewer slideshow settings\ninterval_secs={}\nloop={}\nshuffle={}\n",
             self.interval_secs,
             if self.loop_on { "on" } else { "off" },
             if self.shuffle { "on" } else { "off" },
-        )
+        );
+        for line in &self.preserved {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
     }
 
     pub fn from_text(text: &str) -> Self {
@@ -139,7 +147,7 @@ impl SlideshowSettings {
                 }
                 ("loop", v) => s.loop_on = parse_on_off(v).unwrap_or(s.loop_on),
                 ("shuffle", v) => s.shuffle = parse_on_off(v).unwrap_or(s.shuffle),
-                _ => {}
+                _ => s.preserved.push(line.to_string()),
             }
         }
         s.clamped()
@@ -186,8 +194,7 @@ pub fn default_settings_path() -> Option<std::path::PathBuf> {
             return Some(std::path::PathBuf::from(p));
         }
     }
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::PathBuf::from(home).join(".config/crabby/image-viewer-slideshow.txt"))
+    crate::safeio::home_config_path("image-viewer-slideshow.txt")
 }
 
 #[cfg(test)]
@@ -254,7 +261,11 @@ mod tests {
             interval_secs: 5,
             loop_on: false,
             shuffle: true,
+            preserved: Vec::new(),
         };
+        // Unknown keys survive round trips.
+        let future = SlideshowSettings::from_text("interval_secs=7\nfuture=zap\n");
+        assert!(future.to_text().contains("future=zap\n"));
         assert_eq!(SlideshowSettings::from_text(&s.to_text()), s);
         assert_eq!(s.label(), "5s \u{b7} loop off \u{b7} shuffle on");
         let s = SlideshowSettings::from_text(

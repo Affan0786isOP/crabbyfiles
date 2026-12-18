@@ -83,7 +83,16 @@ fn channels(px: u32) -> [f32; 4] {
 }
 
 fn pack(c: [f32; 4]) -> u32 {
-    let q = |v: f32| (v.clamp(0.0, 255.0).round() as u32) & 0xff;
+    // NaN channels (hostile filter params) pack as 0, never
+    // propagate into a silently-black-but-valid-looking image
+    // via `NaN as u32` without a decision.
+    let q = |v: f32| {
+        if v.is_nan() {
+            0
+        } else {
+            (v.clamp(0.0, 255.0).round() as u32) & 0xff
+        }
+    };
     (q(c[0]) << 24) | (q(c[1]) << 16) | (q(c[2]) << 8) | q(c[3])
 }
 
@@ -135,7 +144,11 @@ pub fn gaussian_blur(img: &Image, sigma: f32) -> Image {
     if img.width == 0 || img.height == 0 {
         return Image::new(0, 0, Vec::new());
     }
-    let sigma = sigma.clamp(0.3, 32.0);
+    let sigma = if sigma.is_nan() {
+        1.0
+    } else {
+        sigma.clamp(0.3, 32.0)
+    };
     let radius = ((sigma * 3.0).ceil() as i32).max(1);
     let mut weights: Vec<f32> = (-radius..=radius)
         .map(|i| (-(i as f32).powi(2) / (2.0 * sigma * sigma)).exp())
@@ -183,7 +196,11 @@ pub fn apply_filter(img: &Image, filter: Filter) -> Image {
         Filter::None => Image::new(img.width, img.height, img.pixels.clone()),
         Filter::GaussianBlur { sigma } => gaussian_blur(img, sigma),
         Filter::Sharpen { amount, sigma } => {
-            let amount = amount.clamp(0.0, 4.0);
+            let amount = if amount.is_nan() {
+                0.0
+            } else {
+                amount.clamp(0.0, 4.0)
+            };
             let blurred = gaussian_blur(img, sigma);
             let out = img
                 .pixels
@@ -361,7 +378,16 @@ fn catmull_rom(t: f32) -> f32 {
 /// Resize to exact dimensions with the chosen resampler.
 /// Same-size resize returns an exact copy for every algorithm.
 pub fn resize_image(img: &Image, width: u32, height: u32, how: Resample) -> Image {
-    if img.width == 0 || img.height == 0 || width == 0 || height == 0 {
+    // Output pixel cap matching the decoders: width*height as
+    // u32 overflowed (panic in debug) for absurd targets, and
+    // a mismatched source would panic in pixel().
+    if img.width == 0
+        || img.height == 0
+        || width == 0
+        || height == 0
+        || width as u64 * height as u64 > 100_000_000
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
         return Image::new(0, 0, Vec::new());
     }
     if width == img.width && height == img.height {
@@ -369,7 +395,7 @@ pub fn resize_image(img: &Image, width: u32, height: u32, how: Resample) -> Imag
     }
     let sx = img.width as f32 / width as f32;
     let sy = img.height as f32 / height as f32;
-    let mut out = Vec::with_capacity((width * height) as usize);
+    let mut out = Vec::with_capacity((width as u64 * height as u64) as usize);
     for dy in 0..height {
         for dx in 0..width {
             let px = match how {

@@ -18,6 +18,16 @@
 //! `ewmh_control` can ask that WM to focus/move/restate/close
 //! them, but only behind a deny-by-default gate plus per-call
 //! confirmation for close, and the GUI does not drive it yet.
+//! `rules` adds declarative window rules (app/title pattern
+//! matching merged per-field with a provenance trace, applied
+//! to model windows); `placement` adds strut/work-area
+//! computation, smart least-overlap placement, stacking
+//! layers with a stable restack planner, and focus-stealing
+//! prevention; `drag` adds interactive move/resize geometry
+//! (handles, size constraints, threshold, edge resistance,
+//! magnetic guides, snap preview, off-screen rescue). All
+//! three are pure planners: they decide, the platform paths
+//! apply.
 //! `probe` reads real session/DRM/process
 //! state on Linux and documents the Wayland
 //! foreign-toplevel, Win32 and macOS Accessibility paths that
@@ -26,10 +36,13 @@
 //! no kill/force-close anywhere in the API.
 
 pub mod agent;
+pub mod drag;
 pub mod ewmh;
 pub mod ewmh_control;
 pub mod model;
 pub mod persist;
+pub mod placement;
+pub mod rules;
 pub use crabby_suite_ui::png;
 pub mod probe;
 pub mod shell;
@@ -38,6 +51,11 @@ pub mod shortcuts;
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, MonitorView, WindowView, WorkspaceView,
     MAX_AUDIT_ENTRIES,
+};
+pub use drag::{
+    clamp_titlebar_visible, hit_test, is_offscreen, keyboard_move, keyboard_resize,
+    rescue_offscreen, DragConfig, DragStep, Guide, MoveDrag, ResizeDrag, ResizeHandle,
+    SizeConstraints,
 };
 pub use ewmh::{
     list_windows as ewmh_list_windows, sync_into as ewmh_sync_into, EwmhSnapshot, EwmhWindow,
@@ -55,8 +73,19 @@ pub use persist::{
     alt_tab_filter, deserialize_wm, load_wm, save_wm, serialize_wm, workspace_overview,
     RestoreReport, WorkspaceCard,
 };
+pub use placement::{
+    focus_decision, focus_fallback, is_top_of_layer, layer_of, lower_within_layer, occupying_rects,
+    overlap_area, place_window, push_out_of_struts, raise_within_layer, rect_avoids_struts,
+    restack, smart_place, total_overlap, work_area_with_struts, Edge, FocusDecision,
+    FocusRequestSource, PlacementOutcome, PlacementRequest, PlacementStrategy, StackLayer, Strut,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_host, SessionKind, SessionProbe};
+pub use rules::{
+    apply_to_window, glob_match, resolve_monitor, resolve_workspace, validate_rule, window_matches,
+    ApplyReport, MatchKind, MonitorTarget, Pattern, ResolvedPlacement, RuleActions, RuleDiagnostic,
+    RuleSet, WindowRule, WorkspaceTarget, MAX_PATTERN_CHARS, MAX_RULES, MAX_SUBJECT_CHARS,
+};
 pub use shell::{
     accessibility_tree, diagnose, initial_focus, is_clean_label, is_healthy, next_focus,
     sanitize_display_text, task_switcher_tree, AccessNode, AccessRole, Diagnostic,

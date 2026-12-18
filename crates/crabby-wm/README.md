@@ -57,6 +57,18 @@ cargo run --manifest-path crates/crabby-wm/Cargo.toml -- --view overview --rende
   audit; read-gated accessibility tree/diagnostics, and a
   generic `attempt_action` dispatch that refuses every
   mutating/unknown verb (typed permission-gated methods only).
+- `src/rules.rs` — window rules: app/title patterns (exact/
+  contains/prefix/suffix/glob), per-field priority merge with
+  provenance trace, once-rules, validation, apply-to-model.
+- `src/placement.rs` — struts/work-area, placement strategies
+  (centre/cascade/smart least-overlap/under-pointer), stacking
+  layers + stable restack/raise/lower, focus-stealing
+  prevention and focus fallback.
+- `src/drag.rs` — interactive move/resize geometry: resize
+  handles, size constraints (min/max/aspect/increments), drag
+  threshold, edge resistance, magnetic snapping with guides,
+  snap preview, titlebar reachability, off-screen rescue,
+  keyboard move/resize.
 - `src/main.rs` — GUI demo: tiling canvas, workspace overview,
   Alt-Tab overlay, opaque close-confirmation dialog.
 - `src/chrome.rs`, `src/png.rs` — suite chrome/palette and PNG

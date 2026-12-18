@@ -53,7 +53,7 @@ mAB/mBA/non-RGB profiles are named in Info and left
 unconverted; QOI-linear converts too. AVIF/HEIC are not
 decoded (no AV1/HEVC decoder): the gallery never lists them
 and an explicit open is a named refusal. Chrome labels are
-localized en/fr/de/es, 55 keys (`--locale`,
+localized en/fr/de/es, 56 keys (`--locale`,
 `CRABBY_VIEWER_LOCALE`): toolbar, panels, status hints,
 empty/error and compare labels; long status prose with
 embedded counts remains English. Multi-page files page through every IFD with `[` / `]`
@@ -105,6 +105,39 @@ applies; budgets are generous usability bounds, not a sandbox
 directories of sidecars/exports are the folder the user
 opened; only the final component is symlink-checked. No
 network, share or wallpaper surface exists to harden.
+
+## Release readiness (Leap-5)
+
+Corrupt state is preserved, never clobbered: `.crabbyedit`,
+`.crabby-library` and `.crabby-duplicates` sidecars are
+structurally validated on load (exact version header, known
+records, field/tag/album/member caps mirroring the writer, no
+duplicates, valid escapes); a present-but-invalid,
+oversized or symlinked sidecar blocks saving over it with a
+status explanation, in the GUI and in the agent edit verbs
+(undo included). Library saves validate the serialized text
+against the loader before writing. Unknown prefs/slideshow
+keys are preserved verbatim across saves, and recents
+round-trip `#`-leading, space-padded and CR-bearing paths.
+Hostile-input coverage now includes every-byte mutation and
+truncation sweeps of valid QOI/TGA/ICO/PAM/PFM/farbfeld/JPEG/
+XMP seeds through all parsers; QOI/TGA preflight pixel counts
+against input size before allocating, PAM TUPLTYPE must agree
+with DEPTH, ICO entries must match their directory size, and
+NaN edit/filter values clamp to neutral instead of panicking
+(`crop 0 0 NaN 1` in a sidecar previously panicked on open).
+Draw paths borrow the current/compare/preview/thumbnail
+images instead of cloning them per frame, and the edit
+preview/analysis caches key on image generation so frame
+steps and pastes cannot serve stale results.
+
+Honest limits: validation is synthetic-fixture based — no
+real camera corpus, screen-reader pass, or Windows/macOS run
+backs this bundle; a corrupt sidecar now requires manual
+repair/removal before curation or edits save again (by
+design); stale library records for deleted photos are still
+dropped on the next save; recents for missing files are
+still pruned on load.
 
 ## Agent API
 

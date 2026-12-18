@@ -34,13 +34,15 @@ use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, PillTone, Text, CRAB, STATUS_H, TITLE_H};
 use crabby_installer::firstboot::{FirstBootState, FirstBootStep, ThemeChoice, ACCENTS};
+use crabby_installer::helper_client::default_helper_path;
 use crabby_installer::model::{
-    derive_username, password_strength, InstallerState, PartitionMode, Progress, RootFs, Step,
-    KEYBOARDS, LANGUAGES, TIMEZONES,
+    derive_username, password_strength, InstallerState, PartitionMode, RootFs, Step, KEYBOARDS,
+    LANGUAGES, TIMEZONES,
 };
 use crabby_installer::persistence::{
     check_conf, read_conf_file, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
 };
+use crabby_installer::wizard_run::{JobRowState, PkexecTransport, RunPhase, WizardRun};
 use crabby_installer::{encode_png_argb, UpdateChannel};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -62,7 +64,11 @@ struct App {
     hover: Point,
     status: String,
     focus: Option<String>,
-    progress: Option<Progress>,
+    /// Sealed wizard run rendered by the Install step
+    /// (wizard_run bridge); None until Summary seals a plan.
+    wizard: Option<WizardRun>,
+    /// Typed target-device confirmation for the sealed run.
+    typed_device: String,
 }
 
 impl App {
@@ -74,20 +80,27 @@ impl App {
             fb: FirstBootState::default(),
             hits: Hits::default(),
             hover: Point::new(-10.0, -10.0),
-            status: "Prototype: dry-run only, no disk writes".into(),
+            status: "Prototype: helper-gated, no disk writes".into(),
             focus: None,
-            progress: None,
+            wizard: None,
+            typed_device: String::new(),
         }
     }
 
-    fn ensure_progress(&mut self, fraction: f32) {
-        if self.progress.is_none() {
+    /// Screenshot/demo path (`--step install`): seal the demo
+    /// plan and bind its confirmation so the rendered Install
+    /// step shows the Ready view. The helper is never invoked
+    /// for a render; the status line labels it demo data.
+    fn ensure_wizard_demo(&mut self) {
+        if self.wizard.is_none() {
             self.state.erase_acknowledged = true;
-            if let Ok(plan) = self.state.build_plan() {
-                let mut p = Progress::new(plan);
-                let total = p.plan.total_weight() as f32;
-                p.advance(total * fraction);
-                self.progress = Some(p);
+            if let Ok(mut run) = WizardRun::prepare(&self.state) {
+                let device = run.manifest().disk_device.clone();
+                let digest = run.manifest().digest_hex.clone();
+                self.typed_device = device.clone();
+                let _ = run.confirm(&device, &digest);
+                self.wizard = Some(run);
+                self.status = "Demo data: sealed plan, helper not invoked".into();
             }
         }
     }
@@ -119,6 +132,89 @@ impl App {
     }
 
     fn activate_installer(&mut self, id: &str) {
+        // Install-step run actions first: they borrow the
+        // wizard run, not the wizard state.
+        match id {
+            "nav:install" => {
+                match WizardRun::prepare(&self.state) {
+                    Ok(run) => {
+                        self.wizard = Some(run);
+                        self.typed_device.clear();
+                        self.focus = Some("typed_device".into());
+                        self.state.step = Step::Install;
+                        self.status = "Plan sealed; confirm the target device".into();
+                    }
+                    Err(errors) => self.status = errors.join("; "),
+                }
+                return;
+            }
+            "run:confirm" => {
+                if let Some(run) = &mut self.wizard {
+                    let digest = run.manifest().digest_hex.clone();
+                    match run.confirm(&self.typed_device.clone(), &digest) {
+                        Ok(()) => {
+                            self.focus = None;
+                            self.status = "Confirmation bound to the sealed plan".into();
+                        }
+                        Err(refusals) => {
+                            self.status = refusals
+                                .iter()
+                                .map(|r| r.message.clone())
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                        }
+                    }
+                }
+                return;
+            }
+            "run:validate" | "run:execute" => {
+                if let Some(run) = &mut self.wizard {
+                    if id == "run:execute" && run.secret_required() {
+                        // No passphrase field yet: do not burn
+                        // the run on a secret-missing refusal.
+                        self.status =
+                            "LUKS passphrase entry is not wired yet; execute not dispatched".into();
+                        return;
+                    }
+                    let mut transport = PkexecTransport::new(default_helper_path());
+                    let result = if id == "run:validate" {
+                        run.run_validate(&mut transport)
+                    } else {
+                        run.run_execute(&mut transport, None)
+                    };
+                    self.status = match result {
+                        Ok(()) => format!("Helper phase: {}", run.phase().label()),
+                        Err(e) => e,
+                    };
+                    if matches!(run.phase(), RunPhase::Finished { .. }) {
+                        self.state.step = Step::Finished;
+                    }
+                }
+                return;
+            }
+            "run:cancel" => {
+                if let Some(run) = &mut self.wizard {
+                    self.status = match run.cancel() {
+                        crabby_installer::wizard_run::CancelOutcome::Cancelled => {
+                            "Cancelled before dispatch; nothing written".into()
+                        }
+                        crabby_installer::wizard_run::CancelOutcome::NotCancellable => {
+                            "Already dispatched or finished; cannot cancel".into()
+                        }
+                    };
+                }
+                return;
+            }
+            "run:back" => {
+                self.wizard = None;
+                self.typed_device.clear();
+                self.focus = None;
+                self.state.step = Step::Summary;
+                self.status = "Step: Summary".into();
+                return;
+            }
+            _ => {}
+        }
         let s = &mut self.state;
         if let Some(v) = id.strip_prefix("lang:") {
             s.language = v.parse().unwrap_or(0);
@@ -197,14 +293,6 @@ impl App {
                         self.status = errors.join("; ");
                     }
                 },
-                "nav:install" => match s.build_plan() {
-                    Ok(plan) => {
-                        self.progress = Some(Progress::new(plan));
-                        s.step = Step::Install;
-                        self.status = "Simulating install (dry run)".into();
-                    }
-                    Err(errors) => self.status = errors.join("; "),
-                },
                 "nav:restart" => {
                     self.status = "Prototype: restart is not performed".into();
                 }
@@ -263,6 +351,14 @@ impl App {
         let Some(focus) = self.focus.clone() else {
             return;
         };
+        if focus == "typed_device" {
+            for c in s.chars() {
+                if !c.is_control() && !c.is_whitespace() && self.typed_device.len() < 64 {
+                    self.typed_device.push(c);
+                }
+            }
+            return;
+        }
         let st = &mut self.state;
         let field = match focus.as_str() {
             "full_name" => &mut st.user.full_name,
@@ -291,6 +387,10 @@ impl App {
         let Some(focus) = self.focus.clone() else {
             return;
         };
+        if focus == "typed_device" {
+            self.typed_device.pop();
+            return;
+        }
         let st = &mut self.state;
         let field = match focus.as_str() {
             "full_name" => &mut st.user.full_name,
@@ -305,14 +405,14 @@ impl App {
     }
 
     fn tick(&mut self) {
+        // No simulated progress: the Install step renders the
+        // wizard run's real phase. A helper Finished verdict
+        // (sandbox/executed) advances to the Finished step.
         if self.mode == GuiMode::Installer && self.state.step == Step::Install {
-            if let Some(p) = &mut self.progress {
-                if !p.is_done() {
-                    p.advance(0.55);
-                    if p.is_done() {
-                        self.state.step = Step::Finished;
-                        self.status = "Dry-run install simulation complete".into();
-                    }
+            if let Some(run) = &self.wizard {
+                if matches!(run.phase(), RunPhase::Finished { .. }) {
+                    self.state.step = Step::Finished;
+                    self.status = "Helper finished; see verdict".into();
                 }
             }
         }
@@ -1005,7 +1105,7 @@ fn draw_installer(
         Step::Summary => {
             text.draw(
                 p,
-                "Review the plan. Installing is simulated in this prototype.",
+                "Review the plan. Next seals it and asks for typed confirmation.",
                 x,
                 y + 6.0,
                 13.0,
@@ -1131,53 +1231,48 @@ fn draw_installer(
             }
         }
         Step::Install => {
-            app.ensure_progress(0.62);
-            if let Some(prog) = &app.progress {
-                let frac = prog.fraction();
-                text.draw(
-                    p,
-                    "Simulating the job plan. No disk is being written.",
-                    x,
-                    y + 6.0,
-                    13.0,
-                    pal.muted,
-                );
-                let bar = Rect::new(x, y + 30.0, cw, 22.0);
+            app.ensure_wizard_demo();
+            if let Some(run) = &app.wizard {
+                let view = run.install_step_view();
+                text.draw_bold(p, &view.headline, x, y + 8.0, 17.0, pal.ink);
+                let mut dy = y + 30.0;
+                for line in text.wrap(&view.detail, 13.0, cw, 3) {
+                    text.draw(p, &line, x, dy, 13.0, pal.muted);
+                    dy += 18.0;
+                }
+                let bar = Rect::new(x, dy + 6.0, cw, 22.0);
                 p.rounded_rect(bar, 11.0, pal.chip);
-                if frac > 0.0 {
+                if view.fraction > 0.0 {
                     p.rounded_rect(
-                        Rect::new(bar.x(), bar.y(), bar.width() * frac, bar.height()),
+                        Rect::new(bar.x(), bar.y(), bar.width() * view.fraction, bar.height()),
                         11.0,
                         CRAB,
                     );
                 }
                 text.draw_bold(
                     p,
-                    &format!("{:.0}%", frac * 100.0),
+                    &format!("{:.0}%", view.fraction * 100.0),
                     x,
-                    y + 82.0,
+                    dy + 58.0,
                     20.0,
                     pal.ink,
                 );
-                if let Some(job) = prog.current_job() {
+                if view.secret_required {
                     text.draw(
                         p,
-                        &format!("{}: {}", job.module, job.title),
+                        "LUKS passphrase required at execute (entry not wired yet)",
                         x + 90.0,
-                        y + 82.0,
-                        13.5,
-                        pal.muted,
+                        dy + 58.0,
+                        13.0,
+                        pal.warn,
                     );
                 }
-                let mut jy = y + 108.0;
-                let completed = prog.completed_jobs();
-                for (i, job) in prog.plan.jobs.iter().enumerate() {
-                    let (mark, color) = if i < completed {
-                        ("done", pal.good)
-                    } else if i == completed {
-                        ("running", CRAB)
-                    } else {
-                        ("waiting", pal.faint)
+                let mut jy = dy + 76.0;
+                for job in &view.jobs {
+                    let color = match job.state {
+                        JobRowState::Done => pal.good,
+                        JobRowState::Running => CRAB,
+                        JobRowState::Waiting => pal.faint,
                     };
                     text.draw_bold(p, &job.module, x, jy + 14.0, 12.5, pal.ink);
                     text.draw(
@@ -1188,8 +1283,85 @@ fn draw_installer(
                         12.5,
                         pal.muted,
                     );
-                    text.draw_right(p, mark, x + cw, jy + 14.0, 12.0, color, true);
-                    jy += 30.0;
+                    text.draw_right(p, job.state.label(), x + cw, jy + 14.0, 12.0, color, true);
+                    jy += 26.0;
+                }
+                for (code, message) in &view.refusals {
+                    text.draw(
+                        p,
+                        &text.fit(&format!("Refused [{code}] {message}"), 12.5, cw),
+                        x,
+                        jy + 14.0,
+                        12.5,
+                        pal.danger,
+                    );
+                    jy += 22.0;
+                }
+                for line in &view.log_tail {
+                    text.draw(p, &text.fit(line, 11.5, cw), x, jy + 14.0, 11.5, pal.faint);
+                    jy += 18.0;
+                }
+                if view.primary_action == Some(("run:confirm", "Confirm target")) {
+                    field(
+                        text,
+                        p,
+                        Rect::new(x, jy + 26.0, 360.0, 44.0),
+                        "Type the target device to confirm",
+                        &app.typed_device.clone(),
+                        false,
+                        app.focus.as_deref() == Some("typed_device"),
+                        pal,
+                        &mut app.hits,
+                        "typed_device",
+                    );
+                    jy += 78.0;
+                }
+                // Action row: primary, secondary, cancel.
+                let mut bx = x;
+                let by = jy + 16.0;
+                if let Some((id, label)) = view.primary_action {
+                    let r = Rect::new(bx, by, 230.0, 44.0);
+                    chrome::button(
+                        text,
+                        p,
+                        r,
+                        label,
+                        Btn::Accent,
+                        pal,
+                        r.contains(app.hover),
+                        14.0,
+                    );
+                    app.hits.push(r, id.to_string());
+                    bx += 244.0;
+                }
+                if let Some((id, label)) = view.secondary_action {
+                    let r = Rect::new(bx, by, 160.0, 44.0);
+                    chrome::button(
+                        text,
+                        p,
+                        r,
+                        label,
+                        Btn::Normal,
+                        pal,
+                        r.contains(app.hover),
+                        14.0,
+                    );
+                    app.hits.push(r, id.to_string());
+                    bx += 174.0;
+                }
+                if view.cancel_available {
+                    let r = Rect::new(bx, by, 160.0, 44.0);
+                    chrome::button(
+                        text,
+                        p,
+                        r,
+                        "Cancel run",
+                        Btn::Normal,
+                        pal,
+                        r.contains(app.hover),
+                        14.0,
+                    );
+                    app.hits.push(r, "run:cancel".to_string());
                 }
             }
         }
@@ -1210,7 +1382,7 @@ fn draw_installer(
             );
             text.draw_center(
                 p,
-                "Dry-run complete",
+                "Helper finished",
                 card.center().x,
                 c.y + 96.0,
                 24.0,
@@ -1219,7 +1391,7 @@ fn draw_installer(
             );
             for (i, line) in text
                 .wrap(
-                    "The plan validated and the simulated install finished. Nothing was written to any disk. A real install needs the privileged helper and hardware gates in docs/DISTRO_INSTALLER.md.",
+                    "The helper returned a finished verdict for the sealed plan. A real install still needs the QEMU and hardware gates in docs/DISTRO_INSTALLER.md.",
                     13.5,
                     cw - 160.0,
                     4,
@@ -1296,7 +1468,7 @@ fn draw_installer(
             card,
             pal,
             Some("nav:back"),
-            "Install (dry run)",
+            "Install (gated)",
             "nav:install",
             app.state.can_advance(),
         ),
@@ -3267,7 +3439,7 @@ fn main() {
             app.state.erase_acknowledged = true;
         }
         if step == Step::Install {
-            app.ensure_progress(0.62);
+            app.ensure_wizard_demo();
         }
     }
     if let Some(step) = args.fb_step {

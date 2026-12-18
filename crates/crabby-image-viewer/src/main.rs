@@ -299,7 +299,19 @@ struct App {
     /// Last sidecar text written for the current photo, so
     /// autosave only touches disk when edits actually change.
     sidecar_written: Option<String>,
-    preview_cache: Option<(usize, EditStack, Filter, Image)>,
+    /// Present-but-unreadable/corrupt `.crabbyedit` for the
+    /// current photo: autosave/export must not overwrite it.
+    edit_sidecar_blocked: bool,
+    /// Same no-clobber guard for `.crabby-library` /
+    /// `.crabby-duplicates` in the current folder.
+    library_blocked: bool,
+    dismissed_blocked: bool,
+    /// Unknown prefs lines preserved across saves.
+    prefs_preserved: Vec<String>,
+    /// (index, image generation, stack, filter, preview): the
+    /// generation keeps frame-step/paste from serving a stale
+    /// preview at the same index/stack.
+    preview_cache: Option<(usize, u64, EditStack, Filter, Image)>,
     album_filter: Option<Vec<usize>>,
     album_title: String,
     edit_drag: Option<(usize, EditStack)>,
@@ -408,6 +420,10 @@ impl App {
             resample: Resample::Bicubic,
             edit_focus: 0,
             sidecar_written: None,
+            edit_sidecar_blocked: false,
+            library_blocked: false,
+            dismissed_blocked: false,
+            prefs_preserved: Vec::new(),
             preview_cache: None,
             album_filter: None,
             album_title: String::new(),
@@ -475,33 +491,24 @@ impl App {
             .and_then(|i| i.path.as_ref())
             .and_then(|p| p.parent().map(|d| d.join(".crabby-library")));
         self.rebuild_library();
-        self.dismissed = self
+        self.dismissed_blocked = false;
+        self.dismissed = match self
             .items
             .first()
             .and_then(|i| i.path.as_ref())
-            .and_then(|p| {
-                p.parent()
-                    .map(|d| DismissedGroups::load(&d.join(".crabby-duplicates")))
-            })
-            .unwrap_or_default();
-        if let Some(path) = self.library_path.clone() {
-            match safeio::read_text_bounded_nofollow(
-                &path,
-                safeio::MAX_LIBRARY_SIDECAR_BYTES,
-                "library sidecar",
-            ) {
-                Ok(text) => {
-                    let applied = self.library.apply_sidecar(&text);
-                    if applied > 0 {
-                        self.status = format!("Library curation loaded ({applied} photos)");
-                    }
+            .and_then(|p| p.parent().map(|d| d.join(".crabby-duplicates")))
+        {
+            Some(path) => match DismissedGroups::load_checked(&path) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.dismissed_blocked = true;
+                    self.status = format!("{e} — preserved; dismissals will not be saved");
+                    DismissedGroups::default()
                 }
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    self.status = format!("Library sidecar ignored: {e}");
-                }
-                Err(_) => {}
-            }
-        }
+            },
+            None => DismissedGroups::default(),
+        };
+        self.load_library_sidecar();
         if let Some(path) = self.items.get(self.index).and_then(|i| i.path.clone()) {
             self.recents.record(path);
             if let Some(rp) = &self.recents_path {
@@ -509,6 +516,40 @@ impl App {
             }
         }
         self.load_current();
+    }
+
+    /// Load `.crabby-library` curation for the current items.
+    /// A present-but-corrupt/oversized/symlinked sidecar sets
+    /// `library_blocked`: curation stays in memory and the
+    /// file is preserved, never overwritten with the empty
+    /// state its failed load produced.
+    fn load_library_sidecar(&mut self) {
+        self.library_blocked = false;
+        let Some(path) = self.library_path.clone() else {
+            return;
+        };
+        match safeio::read_text_bounded_nofollow(
+            &path,
+            safeio::MAX_LIBRARY_SIDECAR_BYTES,
+            "library sidecar",
+        ) {
+            Ok(text) => match self.library.apply_sidecar_checked(&text) {
+                Ok(applied) => {
+                    if applied > 0 {
+                        self.status = format!("Library curation loaded ({applied} photos)");
+                    }
+                }
+                Err(e) => {
+                    self.library_blocked = true;
+                    self.status = format!("{e} — preserved; curation will not be saved");
+                }
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                self.library_blocked = true;
+                self.status = format!("Library sidecar ignored ({e}) — preserved, not saved over");
+            }
+            Err(_) => {}
+        }
     }
 
     /// Reopen a recent photo (empty-state list / AT activation):
@@ -534,6 +575,8 @@ impl App {
         self.dup_scan = None;
         self.dup_selected = 0;
         self.dismissed = DismissedGroups::default();
+        self.library_blocked = false;
+        self.dismissed_blocked = false;
         self.compare_pin = None;
         self.compare_image = None;
         let names = [
@@ -591,6 +634,7 @@ impl App {
         self.history = EditHistory::default();
         self.filter = Filter::None;
         self.sidecar_written = None;
+        self.edit_sidecar_blocked = false;
         self.preview_cache = None;
         self.compare_before = false;
         self.analysis_cache = None;
@@ -625,32 +669,51 @@ impl App {
         // later TIFF page would silently edit the wrong image.
         let sidecar = format!("{}.crabbyedit", path.display());
         if self.tiff_page == 0 {
-            if let Ok(text) = safeio::read_text_bounded_nofollow(
+            match safeio::read_text_bounded_nofollow(
                 std::path::Path::new(&sidecar),
                 safeio::MAX_EDIT_SIDECAR_BYTES,
                 "edit sidecar",
             ) {
-                if let Some(stack) = EditStack::from_sidecar(&text) {
+                Ok(text) => {
                     // The filter rides in the same sidecar as an
-                    // extra line EditStack ignores (forward
-                    // compatible); a filter-only sidecar counts.
-                    let filter = text
+                    // extra line; an unknown filter label is
+                    // structural corruption, not "no filter".
+                    let filter_label = text
                         .lines()
                         .find_map(|l| l.strip_prefix("filter "))
-                        .and_then(|name| {
-                            FILTERS
-                                .iter()
-                                .find(|(_, label)| *label == name.trim())
-                                .map(|(f, _)| *f)
-                        })
-                        .unwrap_or(Filter::None);
-                    if !stack.is_identity() || !filter.is_none() {
-                        self.history = EditHistory::new_with_filter(stack, filter);
-                        self.filter = filter;
-                        self.sidecar_written = Some(text);
-                        self.status = "Edits loaded from sidecar".into();
+                        .map(|name| name.trim());
+                    let filter = match filter_label {
+                        None => Some(Filter::None),
+                        Some(name) => FILTERS
+                            .iter()
+                            .find(|(_, label)| *label == name)
+                            .map(|(f, _)| *f),
+                    };
+                    match (EditStack::from_sidecar(&text), filter) {
+                        (Some(stack), Some(filter)) => {
+                            if !stack.is_identity() || !filter.is_none() {
+                                self.history = EditHistory::new_with_filter(stack, filter);
+                                self.filter = filter;
+                                self.status = "Edits loaded from sidecar".into();
+                            }
+                            // Even an identity sidecar is tracked,
+                            // so resetting edits removes exactly
+                            // the file we loaded.
+                            self.sidecar_written = Some(text);
+                        }
+                        _ => {
+                            self.edit_sidecar_blocked = true;
+                            self.status = "Edit sidecar is corrupt/unsupported — preserved; edits will not be saved over it".into();
+                        }
                     }
                 }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    self.edit_sidecar_blocked = true;
+                    self.status = format!(
+                        "Edit sidecar unreadable ({e}) — preserved; edits will not be saved over it"
+                    );
+                }
+                Err(_) => {}
             }
         }
         let data = match safeio::read_bounded(path, safeio::MAX_IMAGE_BYTES, "image file") {
@@ -922,6 +985,7 @@ impl App {
         self.info = prefs.info_open;
         self.batch_scope = prefs.batch_scope;
         self.contact_cols = prefs.contact_cols;
+        self.prefs_preserved = prefs.preserved.clone();
     }
 
     fn persist_prefs(&self) {
@@ -943,6 +1007,7 @@ impl App {
                 info_open: self.info,
                 batch_scope: self.batch_scope,
                 contact_cols: self.contact_cols,
+                preserved: self.prefs_preserved.clone(),
             };
             let _ = prefs.save(path);
         }
@@ -1298,7 +1363,23 @@ impl App {
     fn persist_library(&mut self) {
         match &self.library_path {
             Some(path) => {
-                if let Err(e) = safeio::write_sidecar_atomic(path, &self.library.to_sidecar()) {
+                if self.library_blocked {
+                    self.status =
+                        "Library sidecar not saved: existing sidecar is corrupt/unreadable and was preserved"
+                            .into();
+                    return;
+                }
+                // Save validation mirrors the loader: never
+                // persist a sidecar the next load would reject
+                // or truncate (over-cap album/tag/path).
+                let text = self.library.to_sidecar();
+                if let Err(e) =
+                    crabby_image_viewer::library::PhotoLibrary::validate_sidecar_text(&text)
+                {
+                    self.status = format!("Library sidecar not saved: {e}");
+                    return;
+                }
+                if let Err(e) = safeio::write_sidecar_atomic(path, &text) {
                     self.status = format!("Library sidecar not saved: {e}");
                 }
             }
@@ -1507,25 +1588,39 @@ impl App {
 
     /// Edited preview, rendered from a downscaled source and cached
     /// per (item, stack) so slider drags stay fluid.
-    fn edited_preview(&mut self) -> Option<Image> {
+    /// Borrowed preview: callers draw/compute from it in place.
+    /// Returning an owned clone copied up to 960px-wide pixels
+    /// on every draw (and every a11y sync) for no reason.
+    fn edited_preview(&mut self) -> Option<&Image> {
         let stack = self.history.current();
-        if let Some((idx, cached_stack, cached_filter, img)) = &self.preview_cache {
-            if *idx == self.index && *cached_stack == stack && *cached_filter == self.filter {
-                return Some(img.clone());
-            }
+        let fresh = matches!(
+            &self.preview_cache,
+            Some((idx, generation, cached_stack, cached_filter, _))
+                if *idx == self.index
+                    && *generation == self.image_generation
+                    && *cached_stack == stack
+                    && *cached_filter == self.filter
+        );
+        if !fresh {
+            let src = self.image.as_ref()?;
+            let small = if src.width > 960 {
+                let h = (src.height as f32 * 960.0 / src.width as f32)
+                    .round()
+                    .max(1.0) as u32;
+                src.scale_bilinear(960, h)
+            } else {
+                src.clone()
+            };
+            let rendered = apply_filter(&stack.render(&small), self.filter);
+            self.preview_cache = Some((
+                self.index,
+                self.image_generation,
+                stack,
+                self.filter,
+                rendered,
+            ));
         }
-        let src = self.image.as_ref()?;
-        let small = if src.width > 960 {
-            let h = (src.height as f32 * 960.0 / src.width as f32)
-                .round()
-                .max(1.0) as u32;
-            src.scale_bilinear(960, h)
-        } else {
-            src.clone()
-        };
-        let rendered = apply_filter(&stack.render(&small), self.filter);
-        self.preview_cache = Some((self.index, stack, self.filter, rendered.clone()));
-        Some(rendered)
+        self.preview_cache.as_ref().map(|(_, _, _, _, img)| img)
     }
 
     /// Sidecar text for the current edit stack + filter.
@@ -1553,6 +1648,12 @@ impl App {
     /// true when disk was touched.
     fn persist_edit_sidecar(&mut self) -> bool {
         if self.tiff_page != 0 {
+            return false;
+        }
+        if self.edit_sidecar_blocked {
+            self.status =
+                "Edit sidecar not saved: existing sidecar is corrupt/unreadable and was preserved"
+                    .into();
             return false;
         }
         let Some(path) = self.current().and_then(|i| i.path.clone()) else {
@@ -1619,12 +1720,14 @@ impl App {
         match write_export_new(&desired_path, &bytes) {
             Ok(out_path) => {
                 if let Some(path) = item.as_ref().and_then(|i| i.path.clone()) {
-                    let sidecar = format!("{}.crabbyedit", path.display());
-                    let text = self.edit_sidecar_text();
-                    if safeio::write_edit_sidecar_atomic(std::path::Path::new(&sidecar), &text)
-                        .is_ok()
-                    {
-                        self.sidecar_written = Some(text);
+                    if !self.edit_sidecar_blocked {
+                        let sidecar = format!("{}.crabbyedit", path.display());
+                        let text = self.edit_sidecar_text();
+                        if safeio::write_edit_sidecar_atomic(std::path::Path::new(&sidecar), &text)
+                            .is_ok()
+                        {
+                            self.sidecar_written = Some(text);
+                        }
                     }
                 }
                 let quality_note = if self.export_format == ExportFormat::Jpeg {
@@ -1903,11 +2006,11 @@ impl App {
         let names = self.group_names(&group.members);
         self.dismissed.dismiss(&names);
         let persisted = match self.tools_base_dir() {
-            Some(base) => self
+            Some(base) if !self.dismissed_blocked => self
                 .dismissed
                 .save(&base.join(".crabby-duplicates"))
                 .is_ok(),
-            None => false,
+            _ => false,
         };
         if let Some(scan) = &mut self.dup_scan {
             scan.groups.remove(self.dup_selected);
@@ -1917,6 +2020,10 @@ impl App {
             "Group dismissed (not duplicates){}",
             if persisted {
                 " · saved to .crabby-duplicates"
+            } else if self.dismissed_blocked {
+                " · existing .crabby-duplicates is corrupt and was preserved (not saved)"
+            } else if self.tools_base_dir().is_some() {
+                " · could not save .crabby-duplicates"
             } else {
                 " · demo in-memory"
             }
@@ -2139,7 +2246,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                     .checked(app.grid)
                     .access_key('g')
                     .shortcut("G"),
-                Action::Albums => HitMeta::button("Albums")
+                Action::Albums => HitMeta::button(strings(app.locale).albums)
                     .role(ui::Role::ToggleButton)
                     .checked(app.albums_open)
                     .access_key('a')
@@ -2415,7 +2522,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         // histogram previously had no accessible presence).
         let hist_label = match app.edited_preview() {
             Some(preview) => {
-                let hist = Histogram::compute(&preview);
+                let hist = Histogram::compute(preview);
                 let means = hist.channel_means();
                 let (black, white) = hist.clipped();
                 format!(
@@ -3075,8 +3182,10 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
     if app.edit_open {
         // Editor canvas: fit the rendered preview (or the original
         // while comparing), with rule-of-thirds guides.
-        let shown = if app.compare_before {
-            app.image.clone()
+        // Borrowed, not cloned: a full-size clone per draw was
+        // the single most expensive thing the canvas did.
+        let shown: Option<&Image> = if app.compare_before {
+            app.image.as_ref()
         } else {
             app.edited_preview()
         };
@@ -3092,7 +3201,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                 dh,
             );
             drop(p_owned);
-            blit_fit(fb, &img, rect, scale, false);
+            blit_fit(fb, img, rect, scale, false);
             let mut p2 = Painter::new(fb);
             p2.set_scale(scale);
             p2.border(rect, 2.0, 1.5, ACCENT.with_alpha(200));
@@ -3127,8 +3236,9 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         // A/B compare: pinned photo left, current right, each
         // fit into its half with a name pill. Zoom/pan apply to
         // the single-photo view again once unpinned.
-        let (pin, pinned_img) = app.compare_image.clone().unwrap();
-        let current_img = app.image.clone();
+        let (pin, pinned_img) = app.compare_image.as_ref().unwrap();
+        let pin = *pin;
+        let current_img = app.image.as_ref();
         let half = vp.width() / 2.0;
         let left = Rect::new(vp.x(), vp.y(), half, vp.height());
         let right = Rect::new(vp.x() + half, vp.y(), half, vp.height());
@@ -3144,7 +3254,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
                     dw,
                     dh,
                 );
-                blit_fit(fb, &img, rect, scale, false);
+                blit_fit(fb, img, rect, scale, false);
             }
         }
         let mut p2 = Painter::new(fb);
@@ -3179,7 +3289,9 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         }
         return;
     }
-    let Some(img) = app.image.clone() else { return };
+    let Some(img) = app.image.as_ref() else {
+        return;
+    };
     let rect = app.transform.display_rect(vp, img.width, img.height);
     // Checkerboard under transparency, only where the image lands.
     if let Some(clip) = rect.intersect(vp) {
@@ -3206,7 +3318,7 @@ fn draw_canvas(app: &mut App, text: &Text, fb: &mut Framebuffer, vp: Rect, scale
         }
     }
     drop(p_owned);
-    blit_transformed(fb, &img, vp, &app.transform, scale);
+    blit_transformed(fb, img, vp, &app.transform, scale);
     let mut p_owned = Painter::new(fb);
     p_owned.set_scale(scale);
     let p = &mut p_owned;
@@ -3368,19 +3480,21 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         Rect::new(0.0, strip.y(), w, 1.0),
         Color::WHITE.with_alpha(40),
     );
-    // Collect thumbs first (mutable cache), then paint.
-    let mut thumbs: Vec<(usize, Rect, Option<Image>)> = Vec::new();
-    for (i, r) in rects {
-        thumbs.push((i, r, app.thumb(i).cloned()));
+    // Warm the thumb cache first (mutable), then paint from
+    // borrowed thumbs: cloning every visible thumbnail per
+    // draw was pure waste (Leap-2 review).
+    for (i, _) in &rects {
+        let _ = app.thumb(*i);
     }
     drop(p_owned);
-    for (i, r, thumb) in thumbs {
+    for (i, r) in rects {
+        let thumb = app.thumbs.get(&i).and_then(|t| t.as_ref());
         {
             let mut p = Painter::new(fb);
             p.set_scale(scale);
             p.rounded_rect(r, 8.0, Color::rgb(0x1a, 0x1a, 0x1e));
         }
-        if let Some(img) = &thumb {
+        if let Some(img) = thumb {
             blit_fit(fb, img, r.inset(3.0, 3.0, 3.0, 3.0), scale, false);
         }
         let mut p = Painter::new(fb);
@@ -3425,25 +3539,21 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
         return;
     }
     if !app.album_title.is_empty() {
-        text.draw(
-            p,
-            &app.album_title.clone(),
-            20.0,
-            area.y() + 30.0,
-            20.0,
-            theme.text,
-        );
+        text.draw(p, &app.album_title, 20.0, area.y() + 30.0, 20.0, theme.text);
     }
-    let mut cells: Vec<(usize, Rect, Option<Image>, String)> = Vec::new();
+    let mut cells: Vec<(usize, Rect)> = Vec::new();
     for (pos, i) in app.display_indices().into_iter().enumerate() {
         let r = grid_cell(app, area.width(), pos);
         if r.bottom() < area.y() || r.y() > area.bottom() {
             continue;
         }
-        cells.push((i, r, app.thumb(i).cloned(), app.items[i].name.clone()));
+        let _ = app.thumb(i);
+        cells.push((i, r));
     }
     drop(p_owned);
-    for (i, r, thumb, name) in cells {
+    for (i, r) in cells {
+        let thumb = app.thumbs.get(&i).and_then(|t| t.as_ref());
+        let name = &app.items[i].name;
         let img_rect = Rect::new(r.x(), r.y(), r.width(), r.height() - 26.0);
         {
             let mut p = Painter::new(fb);
@@ -3459,7 +3569,7 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
             );
             p.rounded_rect(img_rect, 10.0, Color::rgb(0x1a, 0x1a, 0x1e));
         }
-        if let Some(img) = &thumb {
+        if let Some(img) = thumb {
             blit_fit(fb, img, img_rect.inset(4.0, 4.0, 4.0, 4.0), scale, false);
         }
         let mut p = Painter::new(fb);
@@ -3473,7 +3583,7 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
             p.border(r, 10.0, 1.5, theme.border);
         }
         // Library overlay: favorite dot + star rating pill.
-        if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id).cloned()) {
+        if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id)) {
             if entry.favorite {
                 let c = Point::new(img_rect.right() - 14.0, img_rect.y() + 14.0);
                 p.circle(c, 7.0, ACCENT);
@@ -3498,7 +3608,7 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
                 );
             }
         }
-        let label = text.fit(&name, 12.0, r.width() - 12.0);
+        let label = text.fit(name, 12.0, r.width() - 12.0);
         text.draw(
             &mut p,
             &label,
@@ -3905,7 +4015,7 @@ fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, 
             if active { Color::WHITE } else { theme.text },
         );
     }
-    let Some(scan) = app.dup_scan.clone() else {
+    let Some(scan) = &app.dup_scan else {
         return;
     };
     if scan.groups.is_empty() {
@@ -3982,25 +4092,30 @@ fn draw_tools(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, 
     }
 }
 
+/// The 10 vertices of a 5-point star (alternating outer/inner
+/// radius, first point up). Split out for testing: the loop
+/// once ran 0..12 over a TAU/10 step, drawing two extra
+/// vertices past a full turn and distorting every star
+/// (Leap-2 review regression).
+fn star_points(center: Point, r: f32) -> Vec<Point> {
+    (0..10)
+        .map(|i| {
+            let rad = if i % 2 == 0 { r } else { r * 0.45 };
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
+            Point::new(center.x + a.cos() * rad, center.y + a.sin() * rad)
+        })
+        .collect()
+}
+
 /// Drawn star (never a glyph/emoji), filled or muted.
 fn draw_star(p: &mut Painter, center: Point, r: f32, color: Color) {
-    let mut pts = Vec::with_capacity(10);
-    for i in 0..12 {
-        let rad = if i % 2 == 0 { r } else { r * 0.45 };
-        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
-        pts.push(Point::new(
-            center.x + a.cos() * rad,
-            center.y + a.sin() * rad,
-        ));
-    }
-    p.polygon(&pts, color);
+    p.polygon(&star_points(center, r), color);
 }
 
 fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let theme = app.theme;
     let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
     let albums = app.library.albums();
-    let index_of = app.lib_index_of.clone();
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
@@ -4012,7 +4127,14 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
                 theme.content
             },
         );
-        text.draw(&mut p, "Albums", 20.0, area.y() + 40.0, 26.0, theme.text);
+        text.draw(
+            &mut p,
+            strings(app.locale).albums,
+            20.0,
+            area.y() + 40.0,
+            26.0,
+            theme.text,
+        );
         let (count, bytes, favorites) = app.library.totals();
         let mut sub = format!(
             "{count} photos · {} · {favorites} favorites · {} albums",
@@ -4096,26 +4218,27 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             }
         }
     }
-    // Collect covers first (mutable thumb cache), then paint.
-    let mut cards: Vec<(Rect, String, String, AlbumKind, Option<Image>)> = Vec::new();
+    // Warm cover thumbs first (mutable cache), then paint
+    // borrowed: no per-draw clone of the index, album names or
+    // cover images.
+    let mut cards: Vec<(Rect, usize, Option<usize>)> = Vec::new();
     for (i, album) in albums.iter().enumerate() {
         let r = album_card_rect(area, i);
         if r.y() > area.bottom() {
             continue;
         }
-        let cover = album
+        let cover_idx = album
             .cover()
-            .and_then(|id| index_of.get((id - 1) as usize).copied())
-            .and_then(|idx| app.thumb(idx).cloned());
-        cards.push((
-            r,
-            album.name.clone(),
-            album.count_label(),
-            album.kind,
-            cover,
-        ));
+            .and_then(|id| app.lib_index_of.get((id - 1) as usize).copied());
+        if let Some(idx) = cover_idx {
+            let _ = app.thumb(idx);
+        }
+        cards.push((r, i, cover_idx));
     }
-    for (r, name, count, kind, cover) in cards {
+    for (r, album_i, cover_idx) in cards {
+        let album = &albums[album_i];
+        let (name, count, kind) = (&album.name, album.count_label(), album.kind);
+        let cover = cover_idx.and_then(|idx| app.thumbs.get(&idx).and_then(|t| t.as_ref()));
         let img_rect = Rect::new(r.x(), r.y(), r.width(), r.height() - 52.0);
         {
             let mut p = Painter::new(fb);
@@ -4131,7 +4254,7 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             );
             p.rounded_rect(img_rect, 12.0, Color::rgb(0x1a, 0x1a, 0x1e));
         }
-        if let Some(img) = &cover {
+        if let Some(img) = cover {
             blit_fit(fb, img, img_rect.inset(3.0, 3.0, 3.0, 3.0), scale, true);
         }
         let mut p = Painter::new(fb);
@@ -4151,7 +4274,7 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
         let pill = Rect::new(r.x() + 10.0, r.y() + 10.0, pill_w, 20.0);
         p.rounded_rect(pill, 10.0, ACCENT);
         text.centered(&mut p, kind_label, pill, 10.0, Color::WHITE);
-        let name = text.fit(&name, 15.0, r.width() - 20.0);
+        let name = text.fit(name, 15.0, r.width() - 20.0);
         text.draw(
             &mut p,
             &name,
@@ -4411,7 +4534,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     let hist_rect = Rect::new(x, panel.y() + 58.0, panel.width() - 32.0, 56.0);
     p.rounded_rect(hist_rect, 10.0, Color::rgb(0x14, 0x16, 0x1c));
     if let Some(preview) = app.edited_preview() {
-        let hist = Histogram::compute(&preview);
+        let hist = Histogram::compute(preview);
         // RGB channels (common-normalized, translucent so
         // overlaps read as mixes) with the luma shape overlaid
         // as a narrow pale bar; edge bins keep the accent
@@ -4657,7 +4780,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
     let f = grown(1.0, ui_scale(), 0.45);
     text.draw(
         p,
-        "Library",
+        strings(app.locale).library,
         card.x() + 14.0,
         card.y() + 24.0 * f,
         14.0,
@@ -4666,7 +4789,7 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
     let entry = app.current_entry();
     let favorite = entry.map(|e| e.favorite).unwrap_or(false);
     let rating = entry.map(|e| e.rating).unwrap_or(0);
-    let tags = entry.map(|e| e.tags.clone()).unwrap_or_default();
+    let tags: &[String] = entry.map(|e| e.tags.as_slice()).unwrap_or(&[]);
     // Favorite toggle.
     let style = if favorite {
         suite::Btn::Accent
@@ -4685,7 +4808,11 @@ fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f
     );
     text.centered(
         p,
-        if favorite { "Favorited" } else { "Favorite" },
+        if favorite {
+            strings(app.locale).favorited
+        } else {
+            strings(app.locale).favorite
+        },
         layout.favorite,
         12.5,
         if favorite { Color::WHITE } else { theme.text },
@@ -6645,7 +6772,10 @@ fn main() {
             }
         }
         if joined {
+            // Rebuild drops applied curation; re-apply the
+            // sidecar over the enlarged catalog.
             app.rebuild_library();
+            app.load_library_sidecar();
         }
     }
     if let Some(path) = default_prefs_path() {
@@ -6945,11 +7075,36 @@ fn main() {
                             }];
                             app.index = 0;
                             app.image = Some(img);
+                            // Same invalidation as a load: without
+                            // the generation bump + cache clears,
+                            // Info analysis and the edit preview
+                            // kept describing the previous photo
+                            // at this index (stale-after-replace,
+                            // the frame-step bug's sibling).
+                            app.image_generation += 1;
+                            app.analysis_cache = None;
+                            app.preview_cache = None;
+                            app.history = EditHistory::default();
+                            app.filter = Filter::None;
+                            app.sidecar_written = None;
+                            app.edit_sidecar_blocked = false;
+                            app.library_blocked = false;
+                            app.dismissed_blocked = false;
+                            app.compare_pin = None;
+                            app.compare_image = None;
+                            app.compare_before = false;
+                            app.dup_scan = None;
+                            app.tiff_page = 0;
+                            app.tiff_pages = 0;
+                            app.thumbs.clear();
+                            app.transform = ViewTransform::default();
                             app.anim = None;
                             app.error = None;
                             app.fit_mode = true;
                             app.fit_pending = true;
                             app.grid = false;
+                            app.albums_open = false;
+                            app.tools_open = false;
                             app.library_path = None;
                             app.rebuild_library();
                             app.status = "Pasted image".into();
@@ -7198,6 +7353,56 @@ mod gui_wiring_tests {
         assert!(edit_buttons(&app, &layout)
             .iter()
             .any(|(_, b, _)| *b == EditBtn::RotateEdit));
+    }
+
+    #[test]
+    fn corrupt_sidecars_are_preserved_not_clobbered() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-viewer-corrupt-sidecars-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scan-pages.tiff");
+        std::fs::write(&path, demo_multipage_tiff()).unwrap();
+        let edit_sidecar = dir.join("scan-pages.tiff.crabbyedit");
+        let library_sidecar = dir.join(".crabby-library");
+        let dismissed_sidecar = dir.join(".crabby-duplicates");
+        std::fs::write(&edit_sidecar, "crabby-edit 99\nbrightness 0.5\n").unwrap();
+        std::fs::write(&library_sidecar, "crabby-library 1\nfuture\trecord\n").unwrap();
+        std::fs::write(&dismissed_sidecar, "garbage\n").unwrap();
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_paths(vec![path.clone()], 0);
+        assert!(app.edit_sidecar_blocked);
+        assert!(app.library_blocked);
+        assert!(app.dismissed_blocked);
+        // Curation + edit autosave refuse; files byte-identical.
+        app.toggle_favorite();
+        assert!(app.status.contains("preserved"), "{}", app.status);
+        app.history.apply(
+            "Brightness",
+            EditStack {
+                adj: crabby_image_viewer::Adjustments {
+                    brightness: 0.5,
+                    ..crabby_image_viewer::Adjustments::default()
+                },
+                ..EditStack::default()
+            },
+        );
+        assert!(!app.persist_edit_sidecar());
+        assert_eq!(
+            std::fs::read_to_string(&edit_sidecar).unwrap(),
+            "crabby-edit 99\nbrightness 0.5\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&library_sidecar).unwrap(),
+            "crabby-library 1\nfuture\trecord\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dismissed_sidecar).unwrap(),
+            "garbage\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7891,6 +8096,7 @@ mod gui_wiring_tests {
             info_open: true,
             batch_scope: BatchScope::Keepers,
             contact_cols: 6,
+            preserved: Vec::new(),
         };
         app.apply_prefs(&prefs, true);
         assert_eq!(app.batch_scope, BatchScope::Keepers);
@@ -7959,6 +8165,20 @@ mod gui_wiring_tests {
         sync_a11y(&mut app, 1280.0, 800.0);
         activate_id(&mut app, "dup-group:0", vp);
         assert_eq!(app.index, keeper);
+    }
+
+    #[test]
+    fn star_has_ten_vertices_first_point_up() {
+        let pts = star_points(Point::new(50.0, 50.0), 10.0);
+        assert_eq!(pts.len(), 10);
+        assert!((pts[0].x - 50.0).abs() < 0.01 && (pts[0].y - 40.0).abs() < 0.01);
+        // Alternating radii, all inside the bounding circle, and
+        // no vertex repeats (the 0..12 loop retraced two).
+        for (i, p) in pts.iter().enumerate() {
+            let d = ((p.x - 50.0).powi(2) + (p.y - 50.0).powi(2)).sqrt();
+            let want = if i % 2 == 0 { 10.0 } else { 4.5 };
+            assert!((d - want).abs() < 0.01, "vertex {i} radius {d}");
+        }
     }
 
     #[test]
