@@ -536,3 +536,124 @@ mod tests {
         assert!(ExplorerSettings::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl ExplorerSettings {
+    /// Native Settings rows. Scalar ids match the serialized
+    /// text keys so stored overrides keep applying.
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_choice, row_info, row_toggle};
+        let o = &self.options;
+        vec![
+            row_toggle(
+                "explorer.show_hidden_files",
+                "Show hidden files",
+                "Show files and folders marked hidden; stored preference",
+                o.show_hidden_files,
+            ),
+            row_toggle(
+                "explorer.show_file_extensions",
+                "Show file extensions",
+                "Always show extensions for known file types; stored preference",
+                o.show_file_extensions,
+            ),
+            row_toggle(
+                "explorer.hide_protected_system_files",
+                "Hide protected system files",
+                "Keep protected operating-system files hidden (recommended)",
+                o.hide_protected_system_files,
+            ),
+            row_toggle(
+                "explorer.single_click_open",
+                "Single-click to open",
+                "Open items with a single click instead of double; stored preference",
+                o.single_click_open,
+            ),
+            row_toggle(
+                "explorer.show_nav_pane",
+                "Navigation pane",
+                "Show the folder tree pane; stored preference",
+                o.show_nav_pane,
+            ),
+            row_toggle(
+                "explorer.show_preview_pane",
+                "Preview pane",
+                "Show a preview of the selected file; stored preference",
+                o.show_preview_pane,
+            ),
+            row_toggle(
+                "explorer.show_details_pane",
+                "Details pane",
+                "Show file details beside the list; stored preference",
+                o.show_details_pane,
+            ),
+            row_toggle(
+                "explorer.launch_folder_windows_separate_process",
+                "Separate process per folder window",
+                "Isolate folder windows so one crash cannot take the others; stored preference",
+                o.launch_folder_windows_separate_process,
+            ),
+            row_toggle(
+                "explorer.restore_previous_folders",
+                "Restore previous folders",
+                "Reopen folders that were open at sign-out; stored preference",
+                o.restore_previous_folders,
+            ),
+            row_toggle(
+                "explorer.recent_files_in_quick_access",
+                "Recent files in Quick Access",
+                "Show recently used files in Quick Access; stored preference",
+                o.recent_files_in_quick_access,
+            ),
+            row_toggle(
+                "explorer.frequent_folders_in_quick_access",
+                "Frequent folders in Quick Access",
+                "Show frequently used folders in Quick Access; stored preference",
+                o.frequent_folders_in_quick_access,
+            ),
+            row_toggle(
+                "explorer.search_include_subfolders",
+                "Search subfolders",
+                "Include subfolders when searching from a folder; stored preference",
+                o.search_include_subfolders,
+            ),
+            row_toggle(
+                "explorer.search_system_files",
+                "Search system files",
+                "Include system files and folders in search; stored preference",
+                o.search_system_files,
+            ),
+            row_choice(
+                "explorer.default_open_location",
+                "File Explorer opens to",
+                "Start page for new Explorer windows; stored preference",
+                &[("quick-access", "Quick Access"), ("this-pc", "This PC")],
+                o.default_open_location.slug(),
+            ),
+            row_info(
+                "explorer.folder_view_count",
+                "Remembered folder views",
+                "Per-folder view settings kept within a bounded memory",
+                format!("{} folders", self.folder_views.entries.len()),
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_keys() {
+        let rows = ExplorerSettings::default().rows();
+        for id in [
+            "explorer.show_hidden_files",
+            "explorer.show_file_extensions",
+            "explorer.default_open_location",
+        ] {
+            assert!(rows.iter().any(|r| r.id == id), "missing {id}");
+        }
+    }
+}

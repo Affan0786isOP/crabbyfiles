@@ -735,16 +735,39 @@ impl AnnotationStore {
         crate::atomic_write(sidecar, self.to_json(document_name).to_pretty().as_bytes())
     }
 
+    /// Like [`save`](Self::save), but never replaces anything
+    /// already at `sidecar` (`AlreadyExists`, left untouched).
+    /// For the create case after a probe found no sidecar: a
+    /// file planted between probe and write is preserved and
+    /// reported instead of clobbered.
+    pub fn save_new(&self, sidecar: &Path, document_name: &str) -> std::io::Result<()> {
+        crate::atomic_write_new(sidecar, self.to_json(document_name).to_pretty().as_bytes())
+    }
+
     /// Load a sidecar; a missing file is an empty store, a
     /// corrupt file is an error the caller can surface (never
     /// silently discard someone's notes).
     pub fn load(sidecar: &Path) -> Result<AnnotationStore, String> {
+        Ok(Self::load_if_present(sidecar)?.unwrap_or_default())
+    }
+
+    /// Like [`load`](Self::load), but distinguishes "no sidecar
+    /// yet" (`Ok(None)`) from "a sidecar exists and parsed"
+    /// (`Ok(Some(_))`), so a saver can create-without-clobber
+    /// in the first case and refuse an unreadable existing
+    /// file in the second. Valid JSON that is not a sidecar
+    /// (not an object, no `annotations` array, another app's
+    /// marker, a newer format version) is corrupt for this
+    /// purpose: treating it as an empty store would let the
+    /// next save silently destroy whatever it actually was.
+    pub fn load_if_present(sidecar: &Path) -> Result<Option<AnnotationStore>, String> {
         match crate::read_text_capped(sidecar, 16 * 1024 * 1024) {
             Ok(Some(text)) => {
                 let json = Json::parse(&text).map_err(|e| e.to_string())?;
-                Ok(Self::from_json(&json))
+                validate_sidecar_json(&json)?;
+                Ok(Some(Self::from_json(&json)))
             }
-            Ok(None) => Ok(Self::new()),
+            Ok(None) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
@@ -836,6 +859,38 @@ impl AnnotationStore {
         let new_id = copy.id;
         self.items.push(copy);
         Some(new_id)
+    }
+}
+
+/// Structural check for a parsed sidecar document. Legacy
+/// sidecars carry only `annotations`; `app`/`version` are
+/// checked when present so a foreign or newer-format file at
+/// the sidecar path is refused, never read as empty and then
+/// overwritten by the next save.
+fn validate_sidecar_json(v: &Json) -> Result<(), String> {
+    if !matches!(v, Json::Obj(_)) {
+        return Err("annotations sidecar is not a JSON object".into());
+    }
+    if let Some(app) = v.get("app") {
+        if app.as_str() != Some("crabby-pdf") {
+            return Err("annotations sidecar belongs to another app".into());
+        }
+    }
+    if let Some(version) = v.get("version") {
+        match version.as_f64() {
+            Some(n) if n == 1.0 => {}
+            Some(n) if n > 1.0 => {
+                return Err(format!(
+                    "annotations sidecar format version {n} is newer than this build understands"
+                ));
+            }
+            _ => return Err("annotations sidecar has an invalid format version".into()),
+        }
+    }
+    match v.get("annotations") {
+        Some(Json::Arr(_)) => Ok(()),
+        Some(_) => Err("annotations sidecar: \"annotations\" is not an array".into()),
+        None => Err("annotations sidecar has no \"annotations\" array".into()),
     }
 }
 
@@ -1299,6 +1354,56 @@ mod tests {
         // symlink likewise) is refused before opening, never
         // streamed into a backup.
         assert!(backup_corrupt_sidecar(&dir, 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_json_that_is_not_a_sidecar() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-pdf-sidecar-shape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("report.pdf.crabby.json");
+        // Each of these used to load as an empty store, so the
+        // next save would silently destroy the file.
+        for bad in [
+            "123",
+            "[1,2,3]",
+            "{}",
+            "{\"annotations\":\"nope\"}",
+            "{\"app\":\"other-app\",\"version\":1,\"annotations\":[]}",
+            "{\"app\":\"crabby-pdf\",\"version\":2,\"annotations\":[]}",
+            "{\"app\":\"crabby-pdf\",\"version\":\"1\",\"annotations\":[]}",
+            "",
+        ] {
+            std::fs::write(&sidecar, bad).unwrap();
+            assert!(
+                AnnotationStore::load(&sidecar).is_err(),
+                "must refuse: {bad:?}"
+            );
+            assert!(AnnotationStore::load_if_present(&sidecar).is_err());
+        }
+        // Legacy shape (no app/version) and the current shape
+        // both load; missing is None, present-but-empty Some.
+        std::fs::write(&sidecar, "{\"annotations\":[]}").unwrap();
+        assert!(AnnotationStore::load(&sidecar).unwrap().items.is_empty());
+        assert!(AnnotationStore::load_if_present(&sidecar)
+            .unwrap()
+            .is_some());
+        let missing = dir.join("nope.crabby.json");
+        assert!(AnnotationStore::load_if_present(&missing)
+            .unwrap()
+            .is_none());
+        // save_new never clobbers what is already there.
+        let store = AnnotationStore::new();
+        assert_eq!(
+            store.save_new(&sidecar, "report.pdf").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        store.save_new(&missing, "report.pdf").unwrap();
+        assert!(AnnotationStore::load_if_present(&missing)
+            .unwrap()
+            .is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

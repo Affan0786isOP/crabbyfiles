@@ -2446,6 +2446,9 @@ impl SemanticApp for NotificationsApp {
             .api
             .actions()
             .iter()
+            // list_redacted facade verb has no adapter
+            // dispatch yet: not advertised until wired.
+            .filter(|a| a.name != "list_redacted")
             .map(|a| {
                 let (mutates, input) = match a.name {
                     "list" | "summary" | "history" | "health" => (false, schema(&[])),

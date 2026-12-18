@@ -541,3 +541,60 @@ mod tests {
         assert!(StoragePool::from_text(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }
+
+// ------------------------------------------------------------ native rows
+
+impl StorageSpacesSettings {
+    /// Native Settings rows. The warn-overcommit id matches the
+    /// serialized text key; pool/space rows are informational
+    /// (creating or deleting a space is a confirmation-gated
+    /// privileged action, not a row toggle).
+    pub fn rows(&self) -> Vec<crate::settings::Row> {
+        use crate::settings::{row_info, row_toggle};
+        let mut rows = vec![
+            row_toggle(
+                "storage_spaces.warn_overcommit",
+                "Warn on thin overcommit",
+                "Warn before creating a thin space larger than the pool can hold; stored preference",
+                self.warn_overcommit,
+            ),
+            row_info(
+                "storage_spaces.pool",
+                "Storage pool",
+                "Disks pooled for resilient spaces",
+                format!(
+                    "{} disks, {} spaces",
+                    self.pool.disks.len(),
+                    self.pool.spaces.len()
+                ),
+            ),
+        ];
+        for space in self.pool.spaces.iter().take(32) {
+            rows.push(row_info(
+                &format!("storage_spaces.space.{}", space.name),
+                &space.name,
+                space.resiliency.label(),
+                if space.thin {
+                    "Thin provisioned".into()
+                } else {
+                    "Fixed".into()
+                },
+            ));
+        }
+        rows
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    #[test]
+    fn rows_keep_text_key() {
+        let rows = StorageSpacesSettings::default().rows();
+        assert!(rows
+            .iter()
+            .any(|r| r.id == "storage_spaces.warn_overcommit"));
+        assert!(rows.iter().any(|r| r.id == "storage_spaces.pool"));
+    }
+}

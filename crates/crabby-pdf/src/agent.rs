@@ -167,9 +167,14 @@ impl AgentApi {
     }
 
     /// Host: the annotation store came from a sidecar that
-    /// failed to load (store started empty). The next
+    /// failed to load (store started empty), or the host is
+    /// acknowledging an unreadable sidecar that
+    /// `save_annotations` refused to overwrite. The next
     /// `save_annotations` preserves the unreadable file as
-    /// `.corrupt-<unix>` before writing, or refuses.
+    /// `.corrupt-<unix>` before writing, or refuses. Hosts
+    /// that never call this are still protected: the save
+    /// probes the existing sidecar itself and refuses an
+    /// unreadable one untouched.
     pub fn set_sidecar_load_failed(&mut self, failed: bool) {
         self.sidecar_load_failed = failed;
     }
@@ -661,6 +666,16 @@ impl AgentApi {
 
     /// Write the sidecar to the host-configured path only.
     /// The PDF itself is never modified.
+    ///
+    /// Corrupt-sidecar no-clobber does not rely on the host
+    /// remembering [`set_sidecar_load_failed`](Self::set_sidecar_load_failed):
+    /// unless the host already acknowledged a load failure
+    /// (in which case the unreadable file is backed up first,
+    /// as in the GUI), the existing sidecar is probed here.
+    /// An unreadable existing sidecar is preserved untouched
+    /// and the save is refused with the reason; a missing
+    /// sidecar is created without clobbering anything that
+    /// appeared in the meantime; a valid sidecar is replaced.
     pub fn save_annotations(&mut self, confirmed: bool, now: i64) -> Result<PathBuf, String> {
         self.gate("save_annotations", confirmed, now)?;
         let Some(sidecar) = self.sidecar.clone() else {
@@ -674,6 +689,7 @@ impl AgentApi {
             return Err("no annotation sidecar configured by host".into());
         };
         let mut backup_note = String::new();
+        let mut create_only = false;
         if self.sidecar_load_failed {
             match backup_corrupt_sidecar(&sidecar, now.max(0) as u64) {
                 Ok(Some(backup)) => {
@@ -696,8 +712,35 @@ impl AgentApi {
                     ));
                 }
             }
+        } else {
+            match AnnotationStore::load_if_present(&sidecar) {
+                Ok(Some(_)) => {}
+                Ok(None) => create_only = true,
+                Err(e) => {
+                    self.log(
+                        now,
+                        "save_annotations",
+                        format!("refused: existing sidecar unreadable: {e}"),
+                        false,
+                        "no file written; unreadable sidecar untouched",
+                    );
+                    return Err(format!(
+                        "existing annotation sidecar {} is unreadable ({e}); \
+                         refusing to overwrite it — move or repair it, or have \
+                         the host acknowledge it via set_sidecar_load_failed(true) \
+                         so it is preserved as .corrupt-<time> before saving; \
+                         nothing saved",
+                        sidecar.display()
+                    ));
+                }
+            }
         }
-        match self.annotations.save(&sidecar, &self.document.title) {
+        let save_result = if create_only {
+            self.annotations.save_new(&sidecar, &self.document.title)
+        } else {
+            self.annotations.save(&sidecar, &self.document.title)
+        };
+        match save_result {
             Ok(()) => {
                 self.sidecar_load_failed = false;
                 self.log(
@@ -1041,7 +1084,22 @@ impl AgentApi {
         if !self.annotations.items.is_empty() {
             let (remapped, dropped) = plan.remap_annotations(&self.annotations);
             let sidecar = sidecar_path(&path);
-            match remapped.save(&sidecar, &self.document.title) {
+            // Same no-clobber rule as save_annotations: an
+            // unreadable sidecar already sitting at the copy's
+            // path is preserved and reported, never silently
+            // replaced by the remapped store.
+            let save_result = match AnnotationStore::load_if_present(&sidecar) {
+                Ok(Some(_)) => remapped.save(&sidecar, &self.document.title),
+                Ok(None) => remapped.save_new(&sidecar, &self.document.title),
+                Err(e) => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "existing sidecar {} is unreadable ({e}) and was preserved untouched",
+                        sidecar.display()
+                    ),
+                )),
+            };
+            match save_result {
                 Ok(()) => warnings.push(format!(
                     "annotation sidecar remapped to {} ({dropped} on removed pages dropped)",
                     sidecar.display()
@@ -1271,6 +1329,148 @@ mod tests {
         );
         assert_ne!(std::fs::read(&sidecar).unwrap(), corrupt);
         assert!(api.audit().last().unwrap().detail.contains("preserved"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn agent_with_sidecar(sidecar: PathBuf) -> AgentApi {
+        AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            Some(sidecar),
+            AgentPermissions {
+                can_read: true,
+                can_read_text: false,
+                can_control: true,
+                require_confirmation: false,
+            },
+        )
+    }
+
+    #[test]
+    fn save_annotations_without_host_flag_refuses_corrupt_sidecar() {
+        // The owed gap: the host supplied a store + sidecar
+        // path but never reported a load failure. The save
+        // itself must probe and refuse, not clobber.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pdf-agent-corrupt-unflagged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, corrupt) in [
+            ("broken.json", &b"{corrupt sidecar, do not lose me"[..]),
+            // Valid JSON that is not a sidecar is just as
+            // clobberable if read as an empty store.
+            ("foreign.json", &b"{\"annotations\":\"nope\"}"[..]),
+            (
+                "future.json",
+                &b"{\"app\":\"crabby-pdf\",\"version\":2,\"annotations\":[]}"[..],
+            ),
+        ] {
+            let sidecar = dir.join(name);
+            std::fs::write(&sidecar, corrupt).unwrap();
+            let mut api = agent_with_sidecar(sidecar.clone());
+            api.add_note(0, "fresh note", 700).unwrap();
+            let err = api.save_annotations(true, 701).unwrap_err();
+            assert!(err.contains("unreadable"), "{name}: {err}");
+            assert!(err.contains("refusing to overwrite"), "{name}: {err}");
+            assert_eq!(
+                std::fs::read(&sidecar).unwrap(),
+                corrupt,
+                "{name}: corrupt sidecar preserved byte-identical"
+            );
+            assert!(!api.audit().last().unwrap().ok, "{name}: refusal audited");
+            // No backup was made behind the host's back either.
+            assert!(
+                !dir.join(format!("{name}.corrupt-701")).exists(),
+                "{name}: no silent backup"
+            );
+        }
+        // Recovery path: the host acknowledges the unreadable
+        // file, and the retry backs it up before saving.
+        let sidecar = dir.join("broken.json");
+        let mut api = agent_with_sidecar(sidecar.clone());
+        api.add_note(0, "fresh note", 702).unwrap();
+        assert!(api.save_annotations(true, 703).is_err());
+        api.set_sidecar_load_failed(true);
+        api.save_annotations(true, 704).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("broken.json.corrupt-704")).unwrap(),
+            b"{corrupt sidecar, do not lose me"
+        );
+        assert_eq!(AnnotationStore::load(&sidecar).unwrap().items.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_annotations_valid_sidecar_saves_and_missing_creates() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pdf-agent-sidecar-ok-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Missing sidecar: created.
+        let sidecar = dir.join("doc.pdf.crabby.json");
+        let mut api = agent_with_sidecar(sidecar.clone());
+        api.add_note(0, "first", 800).unwrap();
+        api.save_annotations(true, 801).unwrap();
+        assert_eq!(AnnotationStore::load(&sidecar).unwrap().items.len(), 1);
+        // Valid existing sidecar: replaced by the host store,
+        // no corrupt backup, no refusal.
+        let mut api = agent_with_sidecar(sidecar.clone());
+        api.add_note(1, "second", 802).unwrap();
+        api.add_note(1, "third", 803).unwrap();
+        api.save_annotations(true, 804).unwrap();
+        let loaded = AnnotationStore::load(&sidecar).unwrap();
+        assert_eq!(loaded.items.len(), 2);
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert!(backups.is_empty(), "valid sidecar needs no backup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn organize_pages_preserves_corrupt_destination_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pdf-agent-organize-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("sample.organized.pdf");
+        let sidecar = sidecar_path(&out);
+        let corrupt: &[u8] = b"{someone else's unreadable notes";
+        std::fs::write(&sidecar, corrupt).unwrap();
+        let mut api = AgentApi::new(
+            Document::sample(),
+            AnnotationStore::new(),
+            None,
+            AgentPermissions {
+                can_read: true,
+                can_read_text: false,
+                can_control: true,
+                require_confirmation: false,
+            },
+        );
+        api.set_organized_output(crate::sample::sample_pdf(), out.clone());
+        api.add_note(0, "keep me", 900).unwrap();
+        let (_, _, warnings) = api.organize_pages(&[2, 0], &[], true, 901).unwrap();
+        assert!(out.exists(), "organized copy still written");
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            corrupt,
+            "corrupt destination sidecar preserved byte-identical"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("unreadable") && w.contains("preserved untouched")),
+            "{warnings:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
