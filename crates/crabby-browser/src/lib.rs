@@ -113,8 +113,9 @@ pub use js::{
     PageRuntime, ScriptReport,
 };
 pub use library::{
-    filename_from_url, history_day_label, human_bytes, sanitize_filename, Bookmark, Bookmarks,
-    Download, DownloadState, Downloads, History, HistoryEntry,
+    clean_display_text, filename_from_url, history_day_label, human_bytes, sanitize_filename,
+    storable_url, Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
+    MAX_BOOKMARKS, MAX_DOWNLOADS, MAX_TITLE_CHARS, MAX_URL_BYTES,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use pickers::{
@@ -127,7 +128,10 @@ pub use print::{
     PrintLine, PrintPage, PrintSettings,
 };
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
-pub use session::{host_key, LoadState, NavEntry, Session, SiteZoom, Tab, ZOOM_LADDER};
+pub use session::{
+    host_key, LoadState, NavEntry, Session, SiteZoom, Tab, MAX_RECENTLY_CLOSED, MAX_TABS,
+    MAX_TAB_STACK, ZOOM_LADDER,
+};
 pub use storage::{
     clear_web_storage, open_web_storage, origin_for_url, storage_counts,
     MAX_STORAGE_BYTES_PER_ORIGIN,
