@@ -5,6 +5,7 @@
 //!   crabby-recovery [--theme light|dark|glass] [--section points|backup|startup|reset|drive]
 //!   crabby-recovery --render out.png [--demo] [--dialog create|drive|reset]
 //!   crabby-recovery --once | --json [--demo]
+//!   crabby-recovery --boot-status[-json] [--cmdline-file path]
 //! Env equivalents: CRABBY_RECOVERY_THEME, CRABBY_RECOVERY_RENDER.
 //!
 //! Scanning is read-only. Restore / reset / drive writes are
@@ -2573,6 +2574,25 @@ fn main() {
     if args.help {
         print!("{HELP}");
         return;
+    }
+    if args.boot_status {
+        let path = args
+            .cmdline_file
+            .clone()
+            .or_else(|| std::env::var("CRABBY_CMDLINE_FILE").ok())
+            .unwrap_or_else(|| "/proc/cmdline".to_string());
+        // Lossy UTF-8: a hostile/non-UTF8 command line must classify
+        // (or fail closed), never panic.
+        let status = match std::fs::read(&path) {
+            Ok(bytes) => boot_status_from_cmdline(&String::from_utf8_lossy(&bytes)),
+            Err(e) => boot_status_unknown(&format!("cannot read {path}: {e}")),
+        };
+        if args.boot_status_json {
+            print!("{}", status.render_json());
+        } else {
+            print!("{}", status.render_text());
+        }
+        std::process::exit(status.mode.exit_code());
     }
     if args.export_csv {
         let state = if args.demo {

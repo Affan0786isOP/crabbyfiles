@@ -680,6 +680,49 @@ fi
 rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
+# --- recovery boot status (read-only probe, plan + refusals) ---
+REC_STATUS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
+[ -x "$REC_STATUS" ] || err "missing executable crabby-recovery-status wrapper"
+REC_TMP=$(mktemp -d)
+rec_case() { # $1 cmdline, $2 want exit, $3 want mode line
+  printf '%s\n' "$1" > "$REC_TMP/cmdline"
+  set +e
+  OUT=$(CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --status 2>&1)
+  RC=$?
+  set -e
+  [ "$RC" = "$2" ] || err "recovery-status [$1] exit $RC, want $2"
+  printf '%s' "$OUT" | grep -qx "boot mode: $3" \
+    || err "recovery-status [$1] did not report mode $3"
+}
+rec_case 'boot=live quiet' 0 normal
+rec_case 'boot=live crabby.recovery=1 quiet' 0 recovery
+rec_case 'boot=live persistence persistence-encryption=luks crabby.recovery=1' 3 inconsistent
+rec_case 'crabby.recovery=1 crabby.recovery=0' 3 inconsistent
+rec_case 'crabby.recovery=true' 3 inconsistent
+rec_case 'crabby.recovery=1 crabby.smoke=1' 3 inconsistent
+rec_case 'root=UUID=a root=UUID=b' 3 inconsistent
+printf 'boot=live crabby.recovery=1\n' > "$REC_TMP/cmdline"
+CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --status \
+  | grep -q 'recovery plan (plan only, nothing executed)' \
+  || err "recovery-status recovery boot lacks the safe plan"
+CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --json \
+  | grep -q '"mode":"recovery"' \
+  || err "recovery-status --json did not report recovery"
+set +e
+CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/missing" sh "$REC_STATUS" --status >/dev/null 2>&1
+[ "$?" = "3" ] || err "recovery-status unreadable cmdline must exit 3 (unknown)"
+CRABBY_RECOVERY_BIN= sh "$REC_STATUS" --restore >/dev/null 2>&1
+[ "$?" = "2" ] || err "recovery-status accepted --restore (must refuse)"
+set -e
+# Delegation: a present crabby-recovery binary is preferred.
+printf '#!/bin/sh\necho "delegated $*"\n' > "$REC_TMP/crabby-recovery"
+chmod +x "$REC_TMP/crabby-recovery"
+CRABBY_RECOVERY_BIN="$REC_TMP/crabby-recovery" CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" \
+  sh "$REC_STATUS" --status | grep -q 'delegated --boot-status --cmdline-file' \
+  || err "recovery-status does not delegate to crabby-recovery --boot-status"
+rm -rf "$REC_TMP"
+echo "recovery status: normal/recovery/inconsistent/unknown verdicts, plan + refusals, delegation"
+
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1
 python3 "$DISTRO/check-doc-drift.py" --self-test || FAIL=1
