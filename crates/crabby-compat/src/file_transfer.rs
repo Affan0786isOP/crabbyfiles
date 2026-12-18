@@ -231,10 +231,7 @@ impl FileReceiver {
         let meta = std::fs::symlink_metadata(inbox)
             .map_err(|e| format!("cannot stat file inbox {}: {e}", inbox.display()))?;
         if !meta.is_dir() {
-            return Err(format!(
-                "file inbox {} is not a directory",
-                inbox.display()
-            ));
+            return Err(format!("file inbox {} is not a directory", inbox.display()));
         }
         let final_path = inbox.join(name);
         if std::fs::symlink_metadata(&final_path).is_ok() {
@@ -259,12 +256,9 @@ impl FileReceiver {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&temp_path).map_err(|e| {
-            format!(
-                "cannot create transfer temp {}: {e}",
-                temp_path.display()
-            )
-        })?;
+        let file = options
+            .open(&temp_path)
+            .map_err(|e| format!("cannot create transfer temp {}: {e}", temp_path.display()))?;
         Ok(Self {
             transfer_id,
             name: name.to_string(),
@@ -390,12 +384,8 @@ impl FileReceiver {
                         self.final_path.display()
                     ));
                 }
-                std::fs::rename(&self.temp_path, &self.final_path).map_err(|e| {
-                    format!(
-                        "cannot publish {}: {e}",
-                        self.final_path.display()
-                    )
-                })?;
+                std::fs::rename(&self.temp_path, &self.final_path)
+                    .map_err(|e| format!("cannot publish {}: {e}", self.final_path.display()))?;
             }
         }
         self.finished = true;
@@ -554,10 +544,7 @@ impl FileSender {
     /// has been sent. A short read before the declared size
     /// (file shrank mid-send) is an error, never a silent
     /// truncation the receiver would reject at complete time.
-    pub fn next_chunk(
-        &mut self,
-        transfer_id: u32,
-    ) -> Option<Result<AgentMessage, String>> {
+    pub fn next_chunk(&mut self, transfer_id: u32) -> Option<Result<AgentMessage, String>> {
         if self.is_exhausted() {
             return None;
         }
@@ -577,10 +564,7 @@ impl FileSender {
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    return Some(Err(format!(
-                        "cannot read {}: {e}",
-                        self.path.display()
-                    )));
+                    return Some(Err(format!("cannot read {}: {e}", self.path.display())));
                 }
             }
         }
@@ -674,10 +658,8 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "crabby-filexfer-{tag}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("crabby-filexfer-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -705,16 +687,11 @@ mod tests {
         // No temp left behind.
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1);
         // Second transfer of the same name refused at begin.
-        assert!(FileReceiver::begin(
-            &inbox,
-            2,
-            "a.bin",
-            1,
-            sha256(b"x"),
-            MAX_FILE_BYTES
-        )
-        .unwrap_err()
-        .contains("refusing to overwrite"));
+        assert!(
+            FileReceiver::begin(&inbox, 2, "a.bin", 1, sha256(b"x"), MAX_FILE_BYTES)
+                .unwrap_err()
+                .contains("refusing to overwrite")
+        );
         let _ = std::fs::remove_dir_all(&inbox);
     }
 
@@ -727,16 +704,28 @@ mod tests {
         assert!(rx.finish().unwrap_err().contains("SHA-256 mismatch"));
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
         // Abort mid-transfer removes the temp.
-        let mut rx =
-            FileReceiver::begin(&inbox, 2, "c.bin", 10, sha256(b"0123456789"), MAX_FILE_BYTES)
-                .unwrap();
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            2,
+            "c.bin",
+            10,
+            sha256(b"0123456789"),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
         rx.write_chunk(0, b"0123").unwrap();
         rx.abort();
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
         // Incomplete finish refuses and cleans up.
-        let mut rx =
-            FileReceiver::begin(&inbox, 3, "d.bin", 10, sha256(b"0123456789"), MAX_FILE_BYTES)
-                .unwrap();
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            3,
+            "d.bin",
+            10,
+            sha256(b"0123456789"),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
         rx.write_chunk(0, b"0123").unwrap();
         assert!(rx.finish().unwrap_err().contains("incomplete"));
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
@@ -755,18 +744,14 @@ mod tests {
         std::fs::create_dir(&real).unwrap();
         let link = base.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(
-            FileReceiver::begin(&link, 1, "a.bin", 1, sha256(b"x"), MAX_FILE_BYTES).is_err()
-        );
+        assert!(FileReceiver::begin(&link, 1, "a.bin", 1, sha256(b"x"), MAX_FILE_BYTES).is_err());
         // Planted symlink at the temp name: O_EXCL refuses, the
         // victim is untouched.
         let victim = base.join("victim");
         std::fs::write(&victim, b"precious").unwrap();
         let temp = real.join(format!(".crabby-xfer-{}-9.part", std::process::id()));
         std::os::unix::fs::symlink(&victim, &temp).unwrap();
-        assert!(
-            FileReceiver::begin(&real, 9, "a.bin", 1, sha256(b"x"), MAX_FILE_BYTES).is_err()
-        );
+        assert!(FileReceiver::begin(&real, 9, "a.bin", 1, sha256(b"x"), MAX_FILE_BYTES).is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -775,13 +760,18 @@ mod tests {
     fn sender_hashes_chunks_and_refuses_non_regular() {
         let dir = temp_dir("send");
         let path = dir.join("payload.bin");
-        let data: Vec<u8> = (0..(MAX_CHUNK_BYTES + 5)).map(|i| (i % 253) as u8).collect();
+        let data: Vec<u8> = (0..(MAX_CHUNK_BYTES + 5))
+            .map(|i| (i % 253) as u8)
+            .collect();
         std::fs::write(&path, &data).unwrap();
         let mut tx = FileSender::open(&path, MAX_FILE_BYTES).unwrap();
         assert_eq!(tx.size(), data.len() as u64);
         match tx.offer(4, true) {
             AgentMessage::FileOffer {
-                name, size, sha256: digest, ..
+                name,
+                size,
+                sha256: digest,
+                ..
             } => {
                 assert_eq!(name, "payload.bin");
                 assert_eq!(size, data.len() as u64);

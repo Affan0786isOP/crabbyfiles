@@ -298,7 +298,9 @@ impl ClientSession {
             } => {
                 self.require_cap(caps::FILE_TRANSFER, "file-offer")?;
                 if !guest_to_host {
-                    return Err("host->guest file offer is host-originated, refused outbound".into());
+                    return Err(
+                        "host->guest file offer is host-originated, refused outbound".into(),
+                    );
                 }
                 if self.outbound_transfers.contains_key(transfer_id)
                     || self.inbound_transfers.contains_key(transfer_id)
@@ -381,9 +383,7 @@ impl ClientSession {
                         "file complete for transfer {transfer_id} with {} of {} bytes sent",
                         state.moved, state.size
                     )),
-                    None => Err(format!(
-                        "file complete for unknown transfer {transfer_id}"
-                    )),
+                    None => Err(format!("file complete for unknown transfer {transfer_id}")),
                 }
             }
             AgentMessage::FileAbort { transfer_id, .. } => {
@@ -555,9 +555,7 @@ impl ClientSession {
                         "file complete for transfer {transfer_id} with {} of {} bytes received",
                         state.moved, state.size
                     )),
-                    None => Err(format!(
-                        "file complete for unknown transfer {transfer_id}"
-                    )),
+                    None => Err(format!("file complete for unknown transfer {transfer_id}")),
                 }
             }
             AgentMessage::FileAbort { transfer_id, .. } => {
@@ -833,11 +831,7 @@ pub fn run_client_with_files(
     let mut files_sent = Vec::new();
     let mut files_received = Vec::new();
     let mut receivers: BTreeMap<u32, FileReceiver> = BTreeMap::new();
-    let collect_for = if send_done {
-        wait
-    } else {
-        wait.max(timeout)
-    };
+    let collect_for = if send_done { wait } else { wait.max(timeout) };
     if !collect_for.is_zero() && !session.is_closed() {
         let deadline = Instant::now() + collect_for;
         let mut control_messages = 0usize;
@@ -910,9 +904,7 @@ pub fn run_client_with_files(
                     transfer_id,
                     reason,
                 } if Some(*transfer_id) == send_id => {
-                    return Err(format!(
-                        "host aborted the file transfer: {reason}"
-                    ));
+                    return Err(format!("host aborted the file transfer: {reason}"));
                 }
                 AgentMessage::FileOffer {
                     transfer_id,
@@ -1032,7 +1024,6 @@ pub fn run_client(
 ) -> Result<ClientReport, String> {
     Err("guest-agent client Unix-socket transport is only available on Unix hosts".into())
 }
-
 
 /// Non-Unix stub, same treatment as [`run_client`].
 #[cfg(not(unix))]
@@ -1516,11 +1507,7 @@ mod tests {
                 }
                 other => panic!("expected offer, got {}", other.describe()),
             };
-            write_frame(
-                &mut stream,
-                &AgentMessage::FileAccept { transfer_id: id },
-            )
-            .unwrap();
+            write_frame(&mut stream, &AgentMessage::FileAccept { transfer_id: id }).unwrap();
             let mut received = Vec::new();
             loop {
                 match read_frame(&mut stream).unwrap().unwrap() {
@@ -1534,11 +1521,7 @@ mod tests {
             }
             assert_eq!(received.len() as u64, size);
             assert_eq!(crate::file_transfer::sha256(&received), digest);
-            write_frame(
-                &mut stream,
-                &AgentMessage::FileStored { transfer_id: id },
-            )
-            .unwrap();
+            write_frame(&mut stream, &AgentMessage::FileStored { transfer_id: id }).unwrap();
             // Now offer a host file; client must accept, store,
             // and confirm.
             write_frame(
@@ -1565,11 +1548,7 @@ mod tests {
                 },
             )
             .unwrap();
-            write_frame(
-                &mut stream,
-                &AgentMessage::FileComplete { transfer_id: 77 },
-            )
-            .unwrap();
+            write_frame(&mut stream, &AgentMessage::FileComplete { transfer_id: 77 }).unwrap();
             match read_frame(&mut stream).unwrap().unwrap() {
                 AgentMessage::FileStored { transfer_id: 77 } => {}
                 other => panic!("expected stored, got {}", other.describe()),

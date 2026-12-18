@@ -1216,8 +1216,7 @@ impl AgentSession {
                         self.require_cap(caps::FILE_TRANSFER, "file-offer")?;
                         if !guest_to_host {
                             return Err(
-                                "host->guest file offer is host-originated, refused inbound"
-                                    .into(),
+                                "host->guest file offer is host-originated, refused inbound".into(),
                             );
                         }
                         if !file_policy.enabled || !file_policy.guest_to_host {
@@ -1232,9 +1231,7 @@ impl AgentSession {
                         if self.inbound_transfers.contains_key(transfer_id)
                             || self.outbound_transfers.contains_key(transfer_id)
                         {
-                            return Err(format!(
-                                "file transfer id {transfer_id} already in use"
-                            ));
+                            return Err(format!("file transfer id {transfer_id} already in use"));
                         }
                         if self.active_transfers() >= file_policy.effective_max_concurrent() {
                             return Err(format!(
@@ -1257,9 +1254,7 @@ impl AgentSession {
                         match self.outbound_transfers.get_mut(transfer_id) {
                             Some(state) if !state.accepted => state.accepted = true,
                             Some(_) => {
-                                return Err(format!(
-                                    "file transfer {transfer_id} accepted twice"
-                                ))
+                                return Err(format!("file transfer {transfer_id} accepted twice"))
                             }
                             None => {
                                 return Err(format!(
@@ -1335,9 +1330,7 @@ impl AgentSession {
                         if self.inbound_transfers.remove(transfer_id).is_none()
                             && self.outbound_transfers.remove(transfer_id).is_none()
                         {
-                            return Err(format!(
-                                "file abort for unknown transfer {transfer_id}"
-                            ));
+                            return Err(format!("file abort for unknown transfer {transfer_id}"));
                         }
                     }
                     AgentMessage::FileStored { transfer_id } => {
@@ -1499,17 +1492,27 @@ mod tests {
         let mut session = AgentSession::new();
         // Anything before hello is refused.
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 1 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err());
         // Wrong version refused.
         let mut wrong = hello(caps::KNOWN);
         if let AgentMessage::Hello { version, .. } = &mut wrong {
             *version = 99;
         }
-        assert!(session.accept(&wrong, &policy(), &FileTransferPolicy::disabled()).is_err());
+        assert!(session
+            .accept(&wrong, &policy(), &FileTransferPolicy::disabled())
+            .is_err());
         // Unknown cap bits masked; ack carries the intersection.
         let ack = session
-            .accept(&hello(caps::KNOWN | (1 << 30)), &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &hello(caps::KNOWN | (1 << 30)),
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1522,20 +1525,30 @@ mod tests {
         );
         assert_eq!(session.state(), SessionState::Ready);
         // Duplicate hello refused.
-        assert!(session.accept(&hello(caps::KNOWN), &policy(), &FileTransferPolicy::disabled()).is_err());
+        assert!(session
+            .accept(
+                &hello(caps::KNOWN),
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
+            .is_err());
         // Clipboard over the policy cap refused; within cap ok.
         let big = AgentMessage::Clipboard {
             guest_to_host: true,
             format: ClipboardFormat::Text,
             data: vec![b'x'; 1025],
         };
-        assert!(session.accept(&big, &policy(), &FileTransferPolicy::disabled()).is_err());
+        assert!(session
+            .accept(&big, &policy(), &FileTransferPolicy::disabled())
+            .is_err());
         let small = AgentMessage::Clipboard {
             guest_to_host: true,
             format: ClipboardFormat::Text,
             data: b"ok".to_vec(),
         };
-        assert!(session.accept(&small, &policy(), &FileTransferPolicy::disabled()).is_ok());
+        assert!(session
+            .accept(&small, &policy(), &FileTransferPolicy::disabled())
+            .is_ok());
         // Policy-disabled clipboard refused even when negotiated.
         let off = ClipboardPolicy {
             enabled: false,
@@ -1543,13 +1556,23 @@ mod tests {
             guest_to_host: false,
             max_bytes: 0,
         };
-        assert!(session.accept(&small, &off, &FileTransferPolicy::disabled()).is_err());
+        assert!(session
+            .accept(&small, &off, &FileTransferPolicy::disabled())
+            .is_err());
         // Heartbeat must advance.
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 5 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 5 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_ok());
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 5 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 5 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err());
         // Shutdown closes; later messages refused.
         assert!(session
@@ -1563,41 +1586,77 @@ mod tests {
             .is_ok());
         assert_eq!(session.state(), SessionState::Closed);
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 6 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 6 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err());
     }
 
     #[test]
     fn session_window_lifecycle_and_caps() {
         let mut session = AgentSession::new();
-        session.accept(&hello(caps::WINDOWS), &policy(), &FileTransferPolicy::disabled()).unwrap();
+        session
+            .accept(
+                &hello(caps::WINDOWS),
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
+            .unwrap();
         // Unnegotiated capability refused.
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 1 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .unwrap_err()
             .contains("not negotiated"));
         let open = AgentMessage::WindowOpened {
             id: 1,
             title: "App".into(),
         };
-        assert!(session.accept(&open, &policy(), &FileTransferPolicy::disabled()).is_ok());
-        assert!(session.accept(&open, &policy(), &FileTransferPolicy::disabled()).is_err()); // dup id
         assert!(session
-            .accept(&AgentMessage::WindowFocused { id: 2 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(&open, &policy(), &FileTransferPolicy::disabled())
+            .is_ok());
+        assert!(session
+            .accept(&open, &policy(), &FileTransferPolicy::disabled())
+            .is_err()); // dup id
+        assert!(session
+            .accept(
+                &AgentMessage::WindowFocused { id: 2 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err()); // unknown id
         assert!(session
-            .accept(&AgentMessage::WindowClosed { id: 1 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowClosed { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_ok());
         assert_eq!(session.open_windows(), 0);
         assert!(session
-            .accept(&AgentMessage::WindowClosed { id: 1 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowClosed { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err()); // double close
     }
 
     #[test]
     fn session_focus_tracking_and_clear() {
         let mut session = AgentSession::new();
-        session.accept(&hello(caps::WINDOWS), &policy(), &FileTransferPolicy::disabled()).unwrap();
+        session
+            .accept(
+                &hello(caps::WINDOWS),
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
+            .unwrap();
         for id in [1, 2] {
             session
                 .accept(
@@ -1613,34 +1672,67 @@ mod tests {
         assert_eq!(session.focused_window(), None);
         // Clearing with nothing focused is an accepted no-op.
         session
-            .accept(&AgentMessage::WindowFocusCleared, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowFocusCleared,
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         session
-            .accept(&AgentMessage::WindowFocused { id: 1 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowFocused { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         assert_eq!(session.focused_window(), Some(1));
         // Focus moves, then clears while the window stays open.
         session
-            .accept(&AgentMessage::WindowFocused { id: 2 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowFocused { id: 2 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         session
-            .accept(&AgentMessage::WindowFocusCleared, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowFocusCleared,
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         assert_eq!(session.focused_window(), None);
         assert_eq!(session.open_windows(), 2);
         // Closing the focused window clears focus too.
         session
-            .accept(&AgentMessage::WindowFocused { id: 1 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowFocused { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         session
-            .accept(&AgentMessage::WindowClosed { id: 1 }, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowClosed { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         assert_eq!(session.focused_window(), None);
         // Without the WINDOWS cap, focus-clear is refused.
         let mut bare = AgentSession::new();
-        bare.accept(&hello(caps::HEARTBEAT), &policy(), &FileTransferPolicy::disabled()).unwrap();
+        bare.accept(
+            &hello(caps::HEARTBEAT),
+            &policy(),
+            &FileTransferPolicy::disabled(),
+        )
+        .unwrap();
         assert!(bare
-            .accept(&AgentMessage::WindowFocusCleared, &policy(), &FileTransferPolicy::disabled())
+            .accept(
+                &AgentMessage::WindowFocusCleared,
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .unwrap_err()
             .contains("not negotiated"));
     }
@@ -1704,7 +1796,11 @@ mod tests {
         let mut pol = policy();
         pol.guest_to_host = false;
         let ack = session
-            .accept(&hello(caps::CLIPBOARD), &pol, &FileTransferPolicy::disabled())
+            .accept(
+                &hello(caps::CLIPBOARD),
+                &pol,
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -1825,7 +1921,13 @@ mod tests {
         let pol = policy();
         // Cap not negotiated.
         let mut session = AgentSession::new();
-        session.accept(&hello(caps::HEARTBEAT), &pol, &FileTransferPolicy::permissive()).unwrap();
+        session
+            .accept(
+                &hello(caps::HEARTBEAT),
+                &pol,
+                &FileTransferPolicy::permissive(),
+            )
+            .unwrap();
         assert!(session
             .accept(&offer(1, 5), &pol, &FileTransferPolicy::permissive())
             .unwrap_err()
@@ -1833,7 +1935,11 @@ mod tests {
         // Policy disabled / direction off / oversize / concurrent.
         let mut session = AgentSession::new();
         session
-            .accept(&hello(caps::FILE_TRANSFER), &pol, &FileTransferPolicy::disabled())
+            .accept(
+                &hello(caps::FILE_TRANSFER),
+                &pol,
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         assert!(session
             .accept(&offer(1, 5), &pol, &FileTransferPolicy::disabled())
