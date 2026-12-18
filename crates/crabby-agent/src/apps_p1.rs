@@ -38,6 +38,11 @@
 //! Extras beyond the facades' catalogs (real facade methods the
 //! catalogs omit, registered so the registry is complete):
 //! `pdf.add_highlight`, `backup.list_snapshots`, `backup.history`.
+//! The browser reading-list verbs are extras too: the Leap-4
+//! `crabby_browser::ReadingList` model has no facade catalog
+//! yet, so the adapter holds it directly (persisted beside the
+//! browser profile when the host wired a profile dir; the
+//! browser UI does not read that file yet).
 
 use std::path::PathBuf;
 
@@ -235,7 +240,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         (app, name),
         (
             "browser",
-            "search_history" | "top_sites" | "list_tabs" | "list_bookmarks" | "list_downloads"
+            "search_history"
+                | "top_sites"
+                | "list_tabs"
+                | "list_bookmarks"
+                | "list_downloads"
+                // Saved URLs/titles/notes/tags: history by
+                // another name, never a readonly freebie.
+                | "list_reading_list"
         ) | (
             "mail",
             "read_message"
@@ -246,6 +258,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "export_folder_mbox"
                 | "unsubscribe_actions"
                 | "calendar_invite"
+                // Sieve preview outcome can reveal body-test
+                // matches; generated script carries rule
+                // names/conditions. Facade still gates body
+                // tests behind can_read_body and audits.
+                | "sieve_preview"
+                | "generate_sieve_from_rules"
         ) | (
             "calendar",
             "get_event"
@@ -258,6 +276,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // like the other title-bearing calendar reads.
                 // (`health` is counts-only and stays readonly.)
                 | "upcoming_reminders"
+                // Journal titles/categories, excerpts under
+                // the details grant (facade-gated/audited).
+                | "search_journal"
         ) | (
             "notes",
             "read_note"
@@ -269,7 +290,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "diff_revision"
         ) | (
             "pdf",
-            "page_text" | "search" | "info" | "list_attachments" | "extract_attachment"
+            "page_text"
+                | "search"
+                | "info"
+                | "list_attachments"
+                | "extract_attachment"
+                | "list_pages"
         ) | (
             "archive",
             "read_entry" | "list" | "test_integrity" | "health"
@@ -277,6 +303,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
         ) | ("media", "search" | "player_info" | "queue" | "settings")
+            // Install/uninstall journal with timestamps.
+            | ("store", "history")
     )
 }
 
@@ -395,6 +423,11 @@ fn ensure_parent(path: &std::path::Path) -> Result<(), String> {
 pub struct BrowserApp {
     api: crabby_browser::AgentApi,
     store: Option<PathBuf>,
+    /// Leap-4 reading list, held by the adapter (no facade
+    /// catalog verb exists yet). Persisted to
+    /// `reading-list.txt` beside the browser profile when a
+    /// profile dir is wired; session-only otherwise.
+    reading: crabby_browser::ReadingList,
 }
 
 impl BrowserApp {
@@ -408,6 +441,7 @@ impl BrowserApp {
     ) -> BrowserApp {
         BrowserApp {
             store: None,
+            reading: crabby_browser::ReadingList::new(),
             api: crabby_browser::AgentApi::new(
                 session,
                 history,
@@ -445,7 +479,20 @@ impl BrowserApp {
     /// directory after every mutation/undo — the same
     /// `profile.txt` Crabby Browser itself loads.
     pub fn with_profile_dir(mut self, dir: PathBuf) -> BrowserApp {
+        // Load the agent-persisted reading list beside the
+        // profile, if one exists. Deserialize is tolerant:
+        // corrupt/hostile lines drop, never fatal.
+        if let Ok(text) = std::fs::read_to_string(dir.join(READING_LIST_FILE)) {
+            self.reading = crabby_browser::ReadingList::deserialize(&text);
+        }
         self.store = Some(dir);
+        self
+    }
+
+    /// Host-supplied reading-list state (tests, hosts owning
+    /// the list). Replaces whatever was loaded.
+    pub fn with_reading_list(mut self, reading: crabby_browser::ReadingList) -> BrowserApp {
+        self.reading = reading;
         self
     }
 }
@@ -469,6 +516,77 @@ fn history_json(h: &crabby_browser::HistoryEntry) -> Json {
         ("last_visited", Json::Num(h.last_visited as f64)),
         ("visit_count", Json::Num(h.visit_count as f64)),
     ])
+}
+
+/// Reading-list file beside `profile.txt` in the profile dir.
+const READING_LIST_FILE: &str = "reading-list.txt";
+
+fn reading_item_json(item: &crabby_browser::ReadingItem) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(item.id as f64)),
+        ("url", Json::s(&item.url)),
+        ("title", Json::s(&item.title)),
+        ("host", Json::s(item.host())),
+        ("tags", strs_json(&item.tags)),
+        ("note", Json::s(&item.note)),
+        ("added_unix", Json::Num(item.added_unix as f64)),
+        (
+            "read_unix",
+            item.read_unix
+                .map(|t| Json::Num(t as f64))
+                .unwrap_or(Json::Null),
+        ),
+        ("unread", Json::Bool(item.is_unread())),
+    ])
+}
+
+/// Exact snapshot for undo payloads (id excluded: a restored
+/// item gets a fresh id, like a restored bookmark).
+fn reading_snapshot_json(item: &crabby_browser::ReadingItem) -> Json {
+    reading_item_json(item)
+}
+
+impl BrowserApp {
+    /// Re-save a snapshot (undo of remove/clear/save-refresh).
+    /// Original added time and read state are restored; the id
+    /// is new. Refuses if the URL is back on the list already
+    /// (undo would clobber the newer entry).
+    fn restore_reading_snapshot(&mut self, snap: &Json) -> Result<u64, BusError> {
+        let url = snap.get("url").and_then(Json::as_str).unwrap_or("");
+        if self.reading.contains_url(url) {
+            return Err(BusError::Failed {
+                reason: format!("reading item {url} is already back on the list"),
+            });
+        }
+        let tags: Vec<String> = snap
+            .get("tags")
+            .and_then(Json::as_arr)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let added = snap.get("added_unix").and_then(Json::as_u64).unwrap_or(0);
+        let id = self
+            .reading
+            .save(
+                url,
+                snap.get("title").and_then(Json::as_str).unwrap_or(""),
+                &tag_refs,
+                snap.get("note").and_then(Json::as_str).unwrap_or(""),
+                added,
+            )
+            .ok_or_else(|| BusError::Failed {
+                reason: format!("reading item {url} could not be restored"),
+            })?;
+        if let Some(read) = snap.get("read_unix").and_then(Json::as_u64) {
+            self.reading.mark_read(id, read);
+        }
+        Ok(id)
+    }
 }
 
 impl SemanticApp for BrowserApp {
@@ -506,6 +624,7 @@ impl SemanticApp for BrowserApp {
                 ),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
                 verb("cancel_download", true, &[("id", "integer", true)]),
+                verb("retry_download", true, &[("id", "integer", true)]),
                 destructive("remove_history_entry", &[("url", "string", true)]),
                 destructive(
                     "clear_data",
@@ -520,7 +639,61 @@ impl SemanticApp for BrowserApp {
                 destructive("start_download", &[("url", "string", true)]),
                 destructive("set_privacy_settings", &[]),
             ],
-            vec![],
+            // Reading-list extras (Leap-4 model, no facade
+            // catalog yet). List is sensitive like bookmarks;
+            // remove/clear are confirmation-gated destructive.
+            vec![
+                extra(
+                    "browser",
+                    "list_reading_list",
+                    "List/search the reading list (saved URLs, titles, tags, notes, read state) with tag counts and unread total",
+                    false,
+                    false,
+                    &[
+                        ("query", "string", false),
+                        ("tag", "string", false),
+                        ("unread_only", "boolean", false),
+                        ("limit", "integer", false),
+                    ],
+                ),
+                extra(
+                    "browser",
+                    "save_reading_item",
+                    "Save a page to the reading list (http/https/file URLs only; re-saving refreshes and marks unread)",
+                    true,
+                    false,
+                    &[
+                        ("url", "string", true),
+                        ("title", "string", false),
+                        ("tags", "array", false),
+                        ("note", "string", false),
+                    ],
+                ),
+                extra(
+                    "browser",
+                    "mark_reading_item",
+                    "Mark a reading-list item read or unread by id",
+                    true,
+                    false,
+                    &[("id", "integer", true), ("read", "boolean", true)],
+                ),
+                extra(
+                    "browser",
+                    "remove_reading_item",
+                    "Remove a reading-list item by id (undoable)",
+                    true,
+                    true,
+                    &[("id", "integer", true)],
+                ),
+                extra(
+                    "browser",
+                    "clear_read_reading_items",
+                    "Remove every read item from the reading list (undoable)",
+                    true,
+                    true,
+                    &[],
+                ),
+            ],
         )
     }
     fn call(
@@ -841,6 +1014,17 @@ impl SemanticApp for BrowserApp {
                     "a cancelled download cannot be resumed by agents",
                 )
             }
+            "retry_download" => {
+                let id = arg_u64(args, "id")?;
+                let plan = self
+                    .api
+                    .retry_download(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64)), ("plan", Json::s(plan))]),
+                    "cancel the download to undo the queued retry",
+                )
+            }
             "remove_history_entry" => {
                 let url = arg_str(args, "url")?.to_string();
                 let snapshot = self
@@ -929,6 +1113,181 @@ impl SemanticApp for BrowserApp {
                     "delete the saved file to undo the download",
                 )
             }
+            "list_reading_list" => {
+                let query = opt_str(args, "query").unwrap_or("");
+                let tag = opt_str(args, "tag").unwrap_or("").to_lowercase();
+                let unread_only = opt_bool(args, "unread_only", false);
+                let limit = (opt_u64(args, "limit").unwrap_or(100) as usize).clamp(1, 500);
+                let matched: Vec<&crabby_browser::ReadingItem> = self
+                    .reading
+                    .search(query)
+                    .into_iter()
+                    .filter(|i| !unread_only || i.is_unread())
+                    .filter(|i| tag.is_empty() || i.tags.iter().any(|t| t == &tag))
+                    .collect();
+                let total = matched.len();
+                let items: Vec<Json> = matched
+                    .iter()
+                    .take(limit)
+                    .map(|i| reading_item_json(i))
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("items", Json::Arr(items)),
+                    ("total", Json::Num(total as f64)),
+                    ("unread", Json::Num(self.reading.unread_count() as f64)),
+                    (
+                        "tags",
+                        Json::Arr(
+                            self.reading
+                                .tag_counts()
+                                .iter()
+                                .map(|(tag, count)| {
+                                    Json::obj(vec![
+                                        ("tag", Json::s(tag)),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "save_reading_item" => {
+                let url = arg_str(args, "url")?.to_string();
+                // Snapshot any existing entry for this URL
+                // (normalized form may differ from raw input)
+                // so undo restores it instead of just removing.
+                let normalized = crabby_browser::storable_url(&url, false);
+                let previous = normalized
+                    .as_ref()
+                    .and_then(|n| self.reading.items().iter().find(|i| &i.url == n).cloned());
+                let tags: Vec<String> = match args.get("tags") {
+                    Some(_) => str_arr(args, "tags")?,
+                    None => Vec::new(),
+                };
+                let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+                let now_u = now.max(0) as u64;
+                let Some(id) = self.reading.save(
+                    &url,
+                    opt_str(args, "title").unwrap_or(""),
+                    &tag_refs,
+                    opt_str(args, "note").unwrap_or(""),
+                    now_u,
+                ) else {
+                    return Err(BusError::InvalidInput {
+                        reason: "invalid reading-list URL (only http/https/file URLs                                  without credentials are storable) or list is full"
+                            .into(),
+                    });
+                };
+                let item = self
+                    .reading
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(reading_item_json)
+                    .unwrap_or(Json::Null);
+                let payload = match previous {
+                    Some(prev) => Json::obj(vec![
+                        ("op", Json::s("restore_reading_snapshot_over")),
+                        ("id", Json::Num(id as f64)),
+                        ("snapshot", reading_snapshot_json(&prev)),
+                    ]),
+                    None => Json::obj(vec![
+                        ("op", Json::s("remove_reading_item_id")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
+                };
+                ok_undoable(
+                    Json::obj(vec![("item", item)]),
+                    format!("Undo reading-list save of {url}"),
+                    payload,
+                )
+            }
+            "mark_reading_item" => {
+                let id = arg_u64(args, "id")?;
+                let read = args.get("read").and_then(Json::as_bool).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing boolean argument \"read\"".into(),
+                    }
+                })?;
+                let previous = self
+                    .reading
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.read_unix);
+                let Some(previous) = previous else {
+                    return Err(BusError::NotFound {
+                        reason: format!("no reading-list item {id}"),
+                    });
+                };
+                if read {
+                    self.reading.mark_read(id, now.max(0) as u64);
+                } else {
+                    self.reading.mark_unread(id);
+                }
+                ok_undoable(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("read", Json::Bool(read)),
+                    ]),
+                    format!("Restore reading item {id} read state"),
+                    Json::obj(vec![
+                        ("op", Json::s("set_reading_read_state")),
+                        ("id", Json::Num(id as f64)),
+                        (
+                            "read_unix",
+                            previous.map(|t| Json::Num(t as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "remove_reading_item" => {
+                if !confirmed {
+                    return Err(classify(
+                        "confirmation required to remove a reading-list item".into(),
+                    ));
+                }
+                let id = arg_u64(args, "id")?;
+                let snapshot = self.reading.items().iter().find(|i| i.id == id).cloned();
+                let Some(snapshot) = snapshot else {
+                    return Err(BusError::NotFound {
+                        reason: format!("no reading-list item {id}"),
+                    });
+                };
+                self.reading.remove(id);
+                ok_undoable(
+                    Json::obj(vec![("removed", reading_item_json(&snapshot))]),
+                    format!("Restore reading item {:?}", snapshot.title),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_reading_snapshot")),
+                        ("snapshot", reading_snapshot_json(&snapshot)),
+                    ]),
+                )
+            }
+            "clear_read_reading_items" => {
+                if !confirmed {
+                    return Err(classify(
+                        "confirmation required to clear read reading-list items".into(),
+                    ));
+                }
+                let removed: Vec<Json> = self
+                    .reading
+                    .items()
+                    .iter()
+                    .filter(|i| !i.is_unread())
+                    .map(reading_snapshot_json)
+                    .collect();
+                let count = self.reading.clear_read();
+                ok_undoable(
+                    Json::obj(vec![("removed", Json::Num(count as f64))]),
+                    format!("Restore {count} cleared reading item(s)"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_reading_snapshots")),
+                        ("snapshots", Json::Arr(removed)),
+                    ]),
+                )
+            }
             "set_privacy_settings" => Err(unavailable(
                 "browser",
                 action,
@@ -961,6 +1320,15 @@ impl SemanticApp for BrowserApp {
                     skipped_lines: 0,
                 }
                 .save_to(dir)
+                .and_then(|()| {
+                    // Reading list beside the profile, atomic
+                    // tmp+rename like the profile itself.
+                    let path = dir.join(READING_LIST_FILE);
+                    let tmp = dir.join(format!("{READING_LIST_FILE}.tmp"));
+                    std::fs::create_dir_all(dir)
+                        .and_then(|()| std::fs::write(&tmp, self.reading.serialize()))
+                        .and_then(|()| std::fs::rename(&tmp, &path))
+                })
             }
             .map_err(|e| format!("save browser profile {}: {e}", dir.display())),
         }
@@ -1112,6 +1480,58 @@ impl SemanticApp for BrowserApp {
                 );
                 self.api.history.restore(entries);
                 Ok(Json::obj(vec![("url", Json::s(url))]))
+            }
+            Some("remove_reading_item_id") => {
+                let id = arg_u64(payload, "id")?;
+                if !self.reading.remove(id) {
+                    return Err(BusError::Failed {
+                        reason: format!("reading item {id} is already gone"),
+                    });
+                }
+                Ok(Json::obj(vec![("removed_id", Json::Num(id as f64))]))
+            }
+            Some("restore_reading_snapshot") => {
+                let snap = payload.get("snapshot").cloned().unwrap_or(Json::Null);
+                let id = self.restore_reading_snapshot(&snap)?;
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            Some("restore_reading_snapshot_over") => {
+                // Undo of a re-save refresh: drop the refreshed
+                // entry, then restore the prior snapshot.
+                let id = arg_u64(payload, "id")?;
+                self.reading.remove(id);
+                let snap = payload.get("snapshot").cloned().unwrap_or(Json::Null);
+                let restored = self.restore_reading_snapshot(&snap)?;
+                Ok(Json::obj(vec![("id", Json::Num(restored as f64))]))
+            }
+            Some("restore_reading_snapshots") => {
+                let snaps = payload
+                    .get("snapshots")
+                    .and_then(Json::as_arr)
+                    .map(<[Json]>::to_vec)
+                    .unwrap_or_default();
+                let mut restored = 0usize;
+                for snap in &snaps {
+                    // Skip any already back on the list rather
+                    // than failing the whole undo.
+                    if self.restore_reading_snapshot(snap).is_ok() {
+                        restored += 1;
+                    }
+                }
+                Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
+            }
+            Some("set_reading_read_state") => {
+                let id = arg_u64(payload, "id")?;
+                let ok = match payload.get("read_unix").and_then(Json::as_u64) {
+                    Some(t) => self.reading.mark_read(id, t),
+                    None => self.reading.mark_unread(id),
+                };
+                if !ok {
+                    return Err(BusError::Failed {
+                        reason: format!("reading item {id} no longer exists"),
+                    });
+                }
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
             _ => Err(BusError::Failed {
                 reason: "unknown browser undo token".into(),
@@ -1271,6 +1691,12 @@ impl SemanticApp for MailApp {
                     true,
                     &[("id", "string", true), ("rsvp", "string", true)],
                 ),
+                verb(
+                    "sieve_preview",
+                    false,
+                    &[("script", "string", true), ("id", "string", true)],
+                ),
+                verb("generate_sieve_from_rules", false, &[]),
                 destructive("send_message", &[("draft_id", "string", true)]),
                 destructive("delete_permanently", &[("id", "string", true)]),
                 destructive("sync_account", &[("account_id", "string", false)]),
@@ -1699,6 +2125,30 @@ impl SemanticApp for MailApp {
                     Json::obj(vec![("op", Json::s("discard_draft")), ("id", Json::s(id))]),
                 )
             }
+            "sieve_preview" => {
+                // Facade gates body tests behind can_read_body
+                // and audits either way; preview files/sends
+                // nothing.
+                let preview = self
+                    .api
+                    .sieve_preview(arg_str(args, "script")?, arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("diagnostics", strs_json(&preview.diagnostics)),
+                    ("outcome_lines", strs_json(&preview.outcome_lines)),
+                    ("implicit_keep", Json::Bool(preview.implicit_keep)),
+                    ("stopped", Json::Bool(preview.stopped)),
+                ]))
+            }
+            "generate_sieve_from_rules" => {
+                // Never uploaded; unmapped list is part of the
+                // result (non-empty = not equivalent).
+                let generated = self.api.generate_sieve_from_rules(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("script", Json::s(&generated.script)),
+                    ("unmapped", strs_json(&generated.unmapped)),
+                ]))
+            }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
             "send_message" => {
@@ -1950,6 +2400,7 @@ impl SemanticApp for CalendarApp {
                     false,
                     &[("query", "string", true), ("from_unix", "integer", false)],
                 ),
+                verb("search_journal", false, &[("query", "string", false)]),
                 verb(
                     "upcoming_reminders",
                     false,
@@ -2148,6 +2599,36 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("events", Json::Arr(items))]))
+            }
+            "search_journal" => {
+                // Empty query lists newest first; description
+                // text/excerpts only under the details grant,
+                // facade-gated and audited.
+                let excerpts_included = self.api.permissions.can_read_details;
+                let items: Vec<Json> = self
+                    .api
+                    .search_journal(opt_str(args, "query").unwrap_or(""), now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("uid", Json::s(&e.uid)),
+                            ("calendar_id", Json::s(&e.calendar_id)),
+                            ("summary", Json::s(&e.summary)),
+                            ("status", Json::s(e.status.ics_name())),
+                            ("starts", e.starts.map(dt_json).unwrap_or(Json::Null)),
+                            ("categories", strs_json(&e.categories)),
+                            (
+                                "excerpt",
+                                e.excerpt.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("entries", Json::Arr(items)),
+                    ("excerpts_included", Json::Bool(excerpts_included)),
+                ]))
             }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -4084,6 +4565,12 @@ impl PdfApp {
             })
             .collect()
     }
+    /// Host: enable `pdf.organize_pages` (source bytes + the
+    /// one output path). Without this the verb is listed but
+    /// refused, like `save_annotations` without a sidecar.
+    pub fn set_organized_output(&mut self, source: Vec<u8>, path: PathBuf) {
+        self.api.set_organized_output(source, path);
+    }
 }
 
 impl PdfApp {
@@ -4135,6 +4622,11 @@ impl SemanticApp for PdfApp {
                 destructive("clear_annotations", &[]),
                 verb("list_attachments", false, &[]),
                 verb("extract_attachment", false, &[("index", "integer", true)]),
+                verb("list_pages", false, &[]),
+                destructive(
+                    "organize_pages",
+                    &[("order", "array", true), ("rotations", "array", false)],
+                ),
                 destructive("save_annotations", &[]),
             ],
             vec![],
@@ -4390,6 +4882,66 @@ impl SemanticApp for PdfApp {
                         ("op", Json::s("goto_page")),
                         ("page", Json::Num(previous as f64)),
                     ]),
+                )
+            }
+            "list_pages" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_pages()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|p| {
+                        Json::obj(vec![
+                            ("page", Json::Num(p.page as f64)),
+                            ("label", Json::s(&p.label)),
+                            ("width", Json::Num(p.width as f64)),
+                            ("height", Json::Num(p.height as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("pages", Json::Arr(items))]))
+            }
+            "organize_pages" => {
+                let ints = |key: &str, required: bool| -> Result<Vec<i64>, BusError> {
+                    match args.get(key) {
+                        Some(Json::Arr(items)) => items
+                            .iter()
+                            .map(|i| {
+                                i.as_i64().ok_or_else(|| BusError::InvalidInput {
+                                    reason: format!("{key} must be an array of integers"),
+                                })
+                            })
+                            .collect(),
+                        _ if required => Err(BusError::InvalidInput {
+                            reason: format!("missing integer-array argument {key:?}"),
+                        }),
+                        _ => Ok(Vec::new()),
+                    }
+                };
+                let order = ints("order", true)?;
+                let rotations: Vec<i32> = ints("rotations", false)?
+                    .into_iter()
+                    .map(|r| r as i32)
+                    .collect();
+                let (path, summary, warnings) = self
+                    .api
+                    .organize_pages(&order, &rotations, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("path", Json::s(path.to_string_lossy())),
+                        ("output_pages", Json::Num(summary.output_pages as f64)),
+                        ("kept", Json::Num(summary.kept as f64)),
+                        ("removed", Json::Num(summary.removed as f64)),
+                        ("duplicates", Json::Num(summary.duplicates as f64)),
+                        ("blanks", Json::Num(summary.blanks as f64)),
+                        ("rotated", Json::Num(summary.rotated as f64)),
+                        (
+                            "warnings",
+                            Json::Arr(warnings.iter().map(Json::s).collect()),
+                        ),
+                    ]),
+                    "the organized copy was written; delete it to undo",
                 )
             }
             "save_annotations" => {
@@ -5622,6 +6174,9 @@ impl SemanticApp for StoreApp {
                 verb("installed", false, &[]),
                 verb("update_offers", false, &[]),
                 verb("revoked_installed", false, &[]),
+                // Catalogued by the facade but previously
+                // missing here, which panicked descriptors().
+                verb("history", false, &[("limit", "integer", false)]),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -5843,6 +6398,37 @@ impl SemanticApp for StoreApp {
                         Json::Bool(plan.requires_confirmation),
                     ),
                 ]))
+            }
+            "history" => {
+                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let items: Vec<Json> = self
+                    .api
+                    .history(limit)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("epoch", Json::Num(e.epoch as f64)),
+                            ("kind", Json::s(e.kind.code())),
+                            ("app_id", Json::s(&e.app_id)),
+                            (
+                                "from_version",
+                                e.from_version
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            (
+                                "to_version",
+                                e.to_version
+                                    .as_ref()
+                                    .map(|v| Json::s(v.to_string()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("history", Json::Arr(items))]))
             }
             "installed" => {
                 let items: Vec<Json> = self
@@ -6137,5 +6723,244 @@ mod notes_leap2_bus_tests {
             Some(1)
         );
         assert!(app.api.store.note(note_id).is_some());
+    }
+}
+
+#[cfg(test)]
+mod reading_list_bus_tests {
+    use super::*;
+    use crate::bus::{CallOptions, Registry};
+
+    fn browser_app() -> BrowserApp {
+        BrowserApp::new(
+            crabby_browser::Session::new(),
+            crabby_browser::History::new(),
+            crabby_browser::Bookmarks::new(),
+            crabby_browser::Downloads::new(),
+            crabby_browser::PrivacySettings::default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn reading_list_verbs_described_called_and_undone() {
+        let mut app = browser_app();
+        let descriptors = app.descriptors();
+        for verb in [
+            "list_reading_list",
+            "save_reading_item",
+            "mark_reading_item",
+            "remove_reading_item",
+            "clear_read_reading_items",
+        ] {
+            assert!(
+                descriptors
+                    .iter()
+                    .any(|d| d.id == format!("browser.{verb}")),
+                "descriptor browser.{verb}"
+            );
+        }
+        let list_desc = descriptors
+            .iter()
+            .find(|d| d.id == "browser.list_reading_list")
+            .unwrap();
+        assert!(list_desc.sensitive && !list_desc.mutates);
+        let remove_desc = descriptors
+            .iter()
+            .find(|d| d.id == "browser.remove_reading_item")
+            .unwrap();
+        assert!(remove_desc.mutates && remove_desc.requires_confirmation);
+
+        let now = 1_797_372_330;
+        // Hostile URLs refuse, nothing stored.
+        let err = app
+            .call(
+                "save_reading_item",
+                &Json::obj(vec![("url", Json::s("javascript:alert(1)"))]),
+                false,
+                now,
+            )
+            .err()
+            .expect("hostile URL must refuse");
+        assert_eq!(err.code(), "invalid_input");
+        assert!(app.reading.is_empty());
+
+        let saved = app
+            .call(
+                "save_reading_item",
+                &Json::obj(vec![
+                    ("url", Json::s("https://example.com/article")),
+                    ("title", Json::s("Article")),
+                    ("tags", Json::Arr(vec![Json::s("Rust")])),
+                    ("note", Json::s("later")),
+                ]),
+                false,
+                now,
+            )
+            .unwrap();
+        let id = saved
+            .result
+            .get("item")
+            .and_then(|i| i.get("id"))
+            .and_then(Json::as_u64)
+            .unwrap();
+        let listed = app
+            .call(
+                "list_reading_list",
+                &Json::obj(vec![("tag", Json::s("rust"))]),
+                false,
+                now,
+            )
+            .unwrap();
+        assert_eq!(listed.result.get("total").and_then(Json::as_u64), Some(1));
+        assert_eq!(listed.result.get("unread").and_then(Json::as_u64), Some(1));
+
+        // Mark read + undo restores unread exactly.
+        let marked = app
+            .call(
+                "mark_reading_item",
+                &Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("read", Json::Bool(true)),
+                ]),
+                false,
+                now + 10,
+            )
+            .unwrap();
+        assert_eq!(app.reading.unread_count(), 0);
+        app.undo(&marked.undo.unwrap(), now + 11).unwrap();
+        assert_eq!(app.reading.unread_count(), 1);
+
+        // Remove needs confirmation; confirmed remove undoes.
+        let err = app
+            .call(
+                "remove_reading_item",
+                &Json::obj(vec![("id", Json::Num(id as f64))]),
+                false,
+                now,
+            )
+            .err()
+            .expect("unconfirmed remove must refuse");
+        assert_eq!(err.code(), "needs_confirmation");
+        let removed = app
+            .call(
+                "remove_reading_item",
+                &Json::obj(vec![("id", Json::Num(id as f64))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(app.reading.is_empty());
+        app.undo(&removed.undo.unwrap(), now).unwrap();
+        assert_eq!(app.reading.len(), 1);
+        assert_eq!(app.reading.items()[0].title, "Article");
+        assert_eq!(app.reading.items()[0].added_unix, now as u64);
+
+        // Clear-read + undo restores the cleared items.
+        let restored_id = app.reading.items()[0].id;
+        app.reading.mark_read(restored_id, now as u64 + 5);
+        let cleared = app
+            .call("clear_read_reading_items", &Json::obj(vec![]), true, now)
+            .unwrap();
+        assert_eq!(
+            cleared.result.get("removed").and_then(Json::as_u64),
+            Some(1)
+        );
+        assert!(app.reading.is_empty());
+        app.undo(&cleared.undo.unwrap(), now).unwrap();
+        assert_eq!(app.reading.len(), 1);
+        assert!(!app.reading.items()[0].is_unread());
+    }
+
+    #[test]
+    fn reading_list_readonly_denied_and_persists_beside_profile() {
+        // Deny-by-default: readonly covers neither the sensitive
+        // list nor the mutations.
+        let mut registry = Registry::new();
+        registry.register(Box::new(browser_app()));
+        registry.grant("readonly");
+        for (action, args) in [
+            ("browser.list_reading_list", Json::obj(vec![])),
+            (
+                "browser.save_reading_item",
+                Json::obj(vec![("url", Json::s("https://example.com/"))]),
+            ),
+        ] {
+            let err = registry
+                .call("agent", action, &args, CallOptions::default(), 1)
+                .unwrap_err();
+            assert_eq!(err.code(), "permission_denied", "{action}");
+        }
+
+        // Persistence: save through a profile-dir app, reload.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-agent-reading-list-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = browser_app().with_profile_dir(dir.clone());
+        app.call(
+            "save_reading_item",
+            &Json::obj(vec![
+                ("url", Json::s("https://example.com/kept")),
+                ("title", Json::s("Kept")),
+            ]),
+            false,
+            1_797_372_330,
+        )
+        .unwrap();
+        app.persist().unwrap();
+        let reloaded = browser_app().with_profile_dir(dir.clone());
+        assert_eq!(reloaded.reading.len(), 1);
+        assert_eq!(reloaded.reading.items()[0].title, "Kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pdf_leap3_bus_tests {
+    use super::*;
+
+    #[test]
+    fn pdf_organize_verbs_described_called_and_refused_without_host_output() {
+        let mut app = PdfApp::new(
+            crabby_pdf::Document::sample(),
+            crabby_pdf::AnnotationStore::new(),
+            None,
+            false,
+        );
+        let ids: Vec<String> = app.descriptors().into_iter().map(|d| d.id).collect();
+        for verb in ["list_pages", "organize_pages"] {
+            assert!(
+                ids.contains(&format!("pdf.{verb}")),
+                "descriptor pdf.{verb}"
+            );
+        }
+        let now = 2_000;
+        let pages = app
+            .call("list_pages", &Json::obj(vec![]), false, now)
+            .unwrap();
+        assert!(pages.result.to_string_compact().contains("\"label\":\"1\""));
+        // No host-configured output: refused even confirmed.
+        let order = Json::obj(vec![(
+            "order",
+            Json::Arr(vec![Json::Num(2.0), Json::Num(0.0)]),
+        )]);
+        assert!(app.call("organize_pages", &order, true, now).is_err());
+        // Host-configured: writes the copy, reports counts.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-agent-pdf-organize-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("sample.organized.pdf");
+        app.set_organized_output(crabby_pdf::sample::sample_pdf(), out.clone());
+        let done = app.call("organize_pages", &order, true, now).unwrap();
+        assert_eq!(
+            done.result.get("output_pages").and_then(Json::as_u64),
+            Some(2)
+        );
+        assert_eq!(done.result.get("removed").and_then(Json::as_u64), Some(1));
+        assert!(out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

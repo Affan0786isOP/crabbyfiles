@@ -379,11 +379,7 @@ fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
             }
         }
     }
-    // 439 at base 6cb73838 +1 archive.convert (Archive
-    // Leap-3) = 440. (Base already counted
-    // browser.retry_download, whose adapter row is missing
-    // there; union stays 440 once chief wires it.)
-    assert_eq!(descriptors.len(), 440);
+    assert_eq!(descriptors.len(), 469);
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -777,7 +773,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
         Some(120)
     );
     let counts = view.get("counts").unwrap();
-    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(439));
+    assert_eq!(counts.get("total").and_then(Json::as_u64), Some(469));
     assert_eq!(
         counts.get("allowed_mutating").and_then(Json::as_u64),
         Some(0)
@@ -832,7 +828,7 @@ fn session_introspection_is_session_effective_and_leaks_nothing() {
             .unwrap()
             .get("total")
             .and_then(Json::as_u64),
-        Some(439)
+        Some(469)
     );
 
     // Pending counts are per-session and carry no token.

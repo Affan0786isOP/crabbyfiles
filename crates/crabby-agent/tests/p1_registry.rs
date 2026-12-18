@@ -218,6 +218,13 @@ fn every_facade_action_registered_exactly_once() {
         "pdf.add_highlight",
         "backup.list_snapshots",
         "backup.history",
+        // Browser Leap-4 reading list: adapter-held model, no
+        // facade catalog verbs yet.
+        "browser.list_reading_list",
+        "browser.save_reading_item",
+        "browser.mark_reading_item",
+        "browser.remove_reading_item",
+        "browser.clear_read_reading_items",
     ]
     .into_iter()
     .collect();
@@ -235,11 +242,18 @@ fn every_facade_action_registered_exactly_once() {
     // the real check; this pins the total.
     // +1 browser.retry_download (Browser Leap-3, chief
     // recount 2026-12-17): 152 -> 153.
-    // +1 archive.convert (Archive Leap-3): 153 -> 154. (The
-    // browser.retry_download adapter row is missing at base
-    // 6cb73838, so this panics before the assert until chief
-    // wires it; union stays 154.)
-    assert_eq!(actual.len(), 154);
+    // +5 browser reading-list extras and +1 store.history
+    // (catalogued by the facade, previously missing from the
+    // adapter table): 153 -> 159.
+    // Recount 2026-12-18: pin was stale at 159 (measured
+    // 163: +4 media settings/set_setting/ab_loop/bookmark
+    // from the Media Leap-3 union); +2 mail sieve_preview/
+    // generate_sieve_from_rules and +1 calendar
+    // search_journal wired (same missing-table wiring)
+    // = 166; +2 PDF Leap-3 list_pages/organize_pages = 168;
+    // +1 archive.convert (Archive Leap-3, on main) = 169
+    // (measured at landing 2026-12-18).
+    assert_eq!(actual.len(), 169);
 }
 
 #[test]
