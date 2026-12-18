@@ -194,6 +194,7 @@ impl Profile {
     }
 
     pub fn deserialize(text: &str) -> Profile {
+        let text = &text[..text.len().min(32 * 1024 * 1024)];
         let mut profile = Profile::default();
         let mut history: Vec<HistoryEntry> = Vec::new();
         let mut bookmarks: Vec<Bookmark> = Vec::new();
@@ -245,7 +246,7 @@ impl Profile {
                         continue;
                     };
                     let url = unescape(fields[1]);
-                    if url.is_empty() || url.starts_with("crabby://") {
+                    if url.is_empty() || url.starts_with("crabby://") || history.len() >= 5_000 {
                         false
                     } else {
                         history.push(HistoryEntry {
@@ -259,7 +260,7 @@ impl Profile {
                 }
                 "bookmark" if fields.len() == 5 => {
                     let url = unescape(fields[2]);
-                    if url.is_empty() {
+                    if url.is_empty() || bookmarks.len() >= crate::library::MAX_BOOKMARKS {
                         false
                     } else {
                         bookmarks.push(Bookmark {
@@ -277,6 +278,10 @@ impl Profile {
                         profile.skipped_lines += 1;
                         continue;
                     };
+                    if downloads.len() >= crate::library::MAX_DOWNLOADS {
+                        profile.skipped_lines += 1;
+                        continue;
+                    }
                     downloads.push(Download {
                         id: (downloads.len() + 1) as u64,
                         source_url: unescape(fields[1]),
@@ -325,12 +330,32 @@ impl Profile {
         profile
     }
 
-    /// Load from `dir/profile.txt`; missing file = fresh profile.
+    /// Load from `dir/profile.txt`; missing file = fresh
+    /// profile. Reads are size-bounded, and a corrupt/oversize
+    /// main file falls back to `profile.txt.bak` (the previous
+    /// save) instead of losing the whole profile.
     pub fn load_from(dir: &Path) -> std::io::Result<Profile> {
-        match std::fs::read_to_string(dir.join(PROFILE_FILE)) {
+        fn read_bounded(path: &Path) -> std::io::Result<String> {
+            use std::io::Read;
+            let file = std::fs::File::open(path)?;
+            let mut buf = Vec::new();
+            file.take(32 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+            if buf.len() > 32 * 1024 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "profile.txt exceeds the profile size bound",
+                ));
+            }
+            String::from_utf8(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }
+        match read_bounded(&dir.join(PROFILE_FILE)) {
             Ok(text) => Ok(Profile::deserialize(&text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Profile::default()),
-            Err(e) => Err(e),
+            Err(main_err) => match read_bounded(&dir.join("profile.txt.bak")) {
+                Ok(text) => Ok(Profile::deserialize(&text)),
+                Err(_) => Err(main_err),
+            },
         }
     }
 
@@ -341,7 +366,17 @@ impl Profile {
         let tmp = dir.join("profile.txt.tmp");
         let target = dir.join(PROFILE_FILE);
         {
-            let mut file = std::fs::File::create(&tmp)?;
+            // History/bookmarks are private: owner-only on Unix,
+            // and never write through a planted tmp symlink.
+            let _ = std::fs::remove_file(&tmp);
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
             file.write_all(self.serialize().as_bytes())?;
             file.sync_all()?;
         }
@@ -450,5 +485,28 @@ mod tests {
         // Missing dir/file loads as fresh.
         let fresh = Profile::load_from(&dir).unwrap();
         assert!(fresh.history.is_empty());
+    }
+
+    #[test]
+    fn leap2_profile_bak_fallback_and_permissions() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-browser-profile-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = sample_profile();
+        profile.save_to(&dir).unwrap();
+        profile.save_to(&dir).unwrap(); // creates .bak
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(PROFILE_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::write(dir.join(PROFILE_FILE), [0xff, 0xfe, 0xfd]).unwrap();
+        let loaded = Profile::load_from(&dir).unwrap();
+        assert_eq!(loaded.history.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

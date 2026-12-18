@@ -51,15 +51,9 @@ fn lock() -> std::sync::MutexGuard<'static, Store> {
 pub fn origin_for_url(url: &str) -> Option<String> {
     let parsed = crate::url::parse_absolute(url)?;
     match parsed.scheme.as_str() {
-        "http" | "https" => {
-            let default_port = if parsed.scheme == "https" { 443 } else { 80 };
-            match parsed.port {
-                Some(port) if port != default_port => {
-                    Some(format!("{}://{}:{}", parsed.scheme, parsed.host, port))
-                }
-                _ => Some(format!("{}://{}", parsed.scheme, parsed.host)),
-            }
-        }
+        // parse_absolute strips default ports; origin() brackets
+        // IPv6 hosts, so storage partitions match URL origins.
+        "http" | "https" => Some(parsed.origin()),
         "file" => Some("file://".to_string()),
         _ => None,
     }
@@ -298,6 +292,10 @@ mod tests {
         assert_eq!(
             origin_for_url("file:///home/user/page.html").as_deref(),
             Some("file://")
+        );
+        assert_eq!(
+            origin_for_url("http://[::1]:8080/a").as_deref(),
+            Some("http://[::1]:8080")
         );
         assert_eq!(origin_for_url("data:text/html,hi"), None);
         assert_eq!(origin_for_url("crabby://start"), None);

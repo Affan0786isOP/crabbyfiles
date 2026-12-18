@@ -18,9 +18,11 @@ what is real today; this file is the owed list.
   extensions, no sync account, no password manager.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 63 keys en/es/fr/de/ar; dialog
-  bodies, engine/error text and long status strings remain
-  English (fallback, labeled in the settings language row).
+- Chrome i18n is partial: 104 keys en/es/fr/de/ar (print,
+  start, manager empty states/search hints, settings
+  descriptions wired); engine/error text, page content and
+  long dynamic status strings remain English (fallback,
+  labeled in the settings language row).
 - Mirrored RTL chrome layout owed: Arabic sets RTL tab order
   only; chrome does not mirror.
 - Screen-reader bridge owed: semantic labels/roles exist
@@ -32,6 +34,10 @@ what is real today; this file is the owed list.
   associations are proposed, unregistered. Desktop file
   declares HTML MIME types but `Exec=` passes no file/URL
   argument yet (`%u` owed with the handler decision).
+- Agent catalog wiring owed for Leap-2 facade verbs
+  (`health`, `activate_tab`, `toggle_pin_tab`,
+  `restore_closed_tab`) in `crates/crabby-agent` (shared
+  lane); facade methods + gating/audit are in and tested.
 - Live host wiring owed: agent facade is a library over
   in-process models; the running GUI does not yet serve the
   agent bus live (host opt-in), and tab open/navigate record

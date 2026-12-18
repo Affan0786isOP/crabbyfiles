@@ -393,3 +393,46 @@ transport layer.
   Downloads or reach an internal service), with a 32 MiB cap
   and atomic save. User-initiated GUI downloads are
   unaffected and keep executable-type warnings.
+
+## Leap-2 depth bundle (2026-12-17)
+
+- **URL/origin correctness**: IPv6 origins/displays are
+  bracketed and re-parse identically (storage origins match);
+  WHATWG tab/LF/CR and leading-control stripping closes
+  `java\tscript:` smuggling in the address bar, page links and
+  link resolution; backslash authority confusion, percent-encoded
+  dot segments (`%2e%2e`), invalid hosts (empty/over-long/hyphen-edge
+  labels, partial numeric IPs) and port 0 are refused or
+  canonicalized; loopback spellings (`127.1`, `*.localhost`,
+  expanded `::1`) are local for the http default and HTTPS-only
+  exemption; bare `[::1]:8080` and `C:\\path` inputs parse.
+- **Privacy/bounds**: history/bookmarks/downloads store only
+  normalized http/https/file (bookmarks also internal) URLs --
+  credentials, `data:` bodies and `javascript:` payloads never
+  persist, including via import, agent calls or a tampered
+  profile; titles/folders/URLs and list sizes are capped;
+  session restore caps tabs/stacks, drops script tabs to the
+  start page, and rejects NaN/inf zoom/scroll; profile load is
+  size-bounded with `.bak` fallback and saves owner-only
+  (0600, no tmp-symlink follow). Clear-on-exit now actually
+  clears history, cookies, cache and site storage and resets
+  the session, as the settings row promises (bookmarks,
+  settings and the downloads list stay).
+- **Downloads**: multiple `Content-Disposition` headers cannot
+  mask an attachment; executable-warning set widened (hta/lnk/
+  reg/cpl/msc/... and double-extension spoofs); the writer
+  itself refuses over 32 MiB, on top of fetch caps, atomic
+  no-clobber save and traversal/symlink defenses.
+- **Agent facade**: counts-only `health()` (history count only
+  with the history grant), `activate_tab` / `toggle_pin_tab` /
+  `restore_closed_tab` verbs (confirmation-gated, audited;
+  suite catalog wiring in `crabby-agent` is the integration
+  step), audit details redact query/fragment/userinfo and
+  history-search queries, audit ring capped at 1,000 with a
+  dropped count, tab/input caps, bookmarks store the resolved
+  URL never raw input.
+- **i18n**: 104 chrome keys en/es/fr/de/ar (was 63), wiring
+  print dialog, start page, history/bookmarks/downloads empty
+  states and search hints, settings descriptions and common
+  status strings. Deeper engine/error text still falls back
+  to English (labeled); mirrored RTL chrome still owed.

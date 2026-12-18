@@ -6,6 +6,53 @@
 
 use std::collections::BTreeSet;
 
+/// Bounds so a hostile page, import file, agent call or corrupt
+/// profile cannot grow the library (and the profile file on
+/// disk) without limit. Titles/folders are display text, URLs
+/// are capped well above any real address.
+pub const MAX_URL_BYTES: usize = 8192;
+pub const MAX_TITLE_CHARS: usize = 512;
+pub const MAX_BOOKMARKS: usize = 10_000;
+pub const MAX_DOWNLOADS: usize = 1_000;
+
+/// Strip control/bidi-format characters (title spoofing, profile
+/// line injection) and cap length on a char boundary.
+pub fn clean_display_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// A URL safe to store in history/bookmarks/downloads: http,
+/// https or file (plus crabby:// for bookmarks), normalized
+/// through the URL parser so userinfo credentials never persist
+/// and hostile spellings canonicalize. `data:`/`javascript:`
+/// and friends are refused: a stored script/data URL is a
+/// click-to-run payload and leaks its whole body into history.
+pub fn storable_url(url: &str, allow_internal: bool) -> Option<String> {
+    let cleaned = crate::url::preprocess_url_input(url);
+    if cleaned.is_empty() || cleaned.len() > MAX_URL_BYTES {
+        return None;
+    }
+    if allow_internal && cleaned.to_ascii_lowercase().starts_with("crabby://") {
+        let name = cleaned[9..].split(['/', '?', '#']).next().unwrap_or("");
+        return crate::url::InternalPage::from_name(&name.to_ascii_lowercase())
+            .map(|page| page.url().to_string());
+    }
+    let parsed = crate::url::parse_absolute(&cleaned)?;
+    if matches!(parsed.scheme.as_str(), "http" | "https" | "file") {
+        Some(parsed.display())
+    } else {
+        None
+    }
+}
+
 // ---------------- history ----------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,18 +77,20 @@ impl History {
         }
     }
 
-    /// Record a visit. Internal pages are not history. Re-visiting
-    /// a URL bumps its count and moves it to the front.
+    /// Record a visit. Internal/data/script pages are not
+    /// history. Re-visiting a URL bumps its count and moves it
+    /// to the front. Credentials in the URL never persist.
     pub fn record(&mut self, url: &str, title: &str, now: u64) {
-        if url.starts_with("crabby://") || url.is_empty() {
+        let Some(url) = storable_url(url, false) else {
             return;
-        }
+        };
+        let title = clean_display_text(title, MAX_TITLE_CHARS);
         if let Some(pos) = self.entries.iter().position(|e| e.url == url) {
             let mut e = self.entries.remove(pos);
-            e.visit_count += 1;
+            e.visit_count = e.visit_count.saturating_add(1);
             e.last_visited = now;
             if !title.is_empty() {
-                e.title = title.to_string();
+                e.title = title;
             }
             self.entries.insert(0, e);
             return;
@@ -49,17 +98,18 @@ impl History {
         self.entries.insert(
             0,
             HistoryEntry {
-                url: url.to_string(),
-                title: if title.is_empty() {
-                    url.to_string()
-                } else {
-                    title.to_string()
-                },
+                title: if title.is_empty() { url.clone() } else { title },
+                url,
                 last_visited: now,
                 visit_count: 1,
             },
         );
-        self.entries.truncate(self.max_entries);
+        let cap = if self.max_entries == 0 {
+            5_000
+        } else {
+            self.max_entries
+        };
+        self.entries.truncate(cap);
     }
 
     pub fn entries(&self) -> &[HistoryEntry] {
@@ -120,8 +170,22 @@ impl History {
         if self.max_entries == 0 {
             self.max_entries = 5_000;
         }
-        self.entries = entries;
-        self.entries.truncate(self.max_entries);
+        // A corrupt/hostile profile gets the same rules as live
+        // recording: storable URLs only, deduped, capped.
+        let mut seen = std::collections::HashSet::new();
+        self.entries = entries
+            .into_iter()
+            .filter_map(|mut e| {
+                e.url = storable_url(&e.url, false)?;
+                e.title = clean_display_text(&e.title, MAX_TITLE_CHARS);
+                if e.title.is_empty() {
+                    e.title = e.url.clone();
+                }
+                e.visit_count = e.visit_count.max(1);
+                seen.insert(e.url.clone()).then_some(e)
+            })
+            .take(self.max_entries)
+            .collect();
     }
 }
 
@@ -165,40 +229,51 @@ impl Bookmarks {
         }
     }
 
-    /// Add, or update the title/folder if the URL is already saved.
-    /// Returns true when a new bookmark was created.
+    /// Add, or update the title/folder if the URL is already
+    /// saved. Returns true when a new bookmark was created.
+    /// Non-storable schemes (javascript:/data:/...) are refused
+    /// outright, so an import or agent call cannot plant a
+    /// click-to-run bookmark; credentials never persist.
     pub fn add(&mut self, title: &str, url: &str, folder: &str, now: u64) -> bool {
+        let Some(url) = storable_url(url, true) else {
+            return false;
+        };
+        let title = clean_display_text(title, MAX_TITLE_CHARS);
+        let folder = clean_display_text(folder, 128);
         if let Some(existing) = self.items.iter_mut().find(|b| b.url == url) {
             if !title.is_empty() {
-                existing.title = title.to_string();
+                existing.title = title;
             }
-            existing.folder = folder.to_string();
+            existing.folder = folder;
+            return false;
+        }
+        if self.items.len() >= MAX_BOOKMARKS {
             return false;
         }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.items.push(Bookmark {
             id,
-            title: if title.is_empty() {
-                url.to_string()
-            } else {
-                title.to_string()
-            },
-            url: url.to_string(),
-            folder: folder.to_string(),
+            title: if title.is_empty() { url.clone() } else { title },
+            url,
+            folder,
             added: now,
         });
         true
     }
 
     pub fn contains(&self, url: &str) -> bool {
-        self.items.iter().any(|b| b.url == url)
+        match storable_url(url, true) {
+            Some(normalized) => self.items.iter().any(|b| b.url == normalized),
+            None => false,
+        }
     }
 
     /// Star-button behavior. Returns true if now bookmarked.
     pub fn toggle(&mut self, title: &str, url: &str, now: u64) -> bool {
         if self.contains(url) {
-            self.items.retain(|b| b.url != url);
+            let normalized = storable_url(url, true).unwrap_or_default();
+            self.items.retain(|b| b.url != normalized);
             false
         } else {
             self.add(title, url, "", now);
@@ -215,7 +290,7 @@ impl Bookmarks {
     pub fn rename(&mut self, id: u64, title: &str) -> bool {
         match self.items.iter_mut().find(|b| b.id == id) {
             Some(b) if !title.trim().is_empty() => {
-                b.title = title.trim().to_string();
+                b.title = clean_display_text(title, MAX_TITLE_CHARS);
                 true
             }
             _ => false,
@@ -224,7 +299,7 @@ impl Bookmarks {
     pub fn set_folder(&mut self, id: u64, folder: &str) -> bool {
         match self.items.iter_mut().find(|b| b.id == id) {
             Some(b) => {
-                b.folder = folder.trim().to_string();
+                b.folder = clean_display_text(folder, 128);
                 true
             }
             _ => false,
@@ -269,8 +344,25 @@ impl Bookmarks {
 
     /// Replace contents from a loaded profile.
     pub fn restore(&mut self, items: Vec<Bookmark>) {
-        self.next_id = items.iter().map(|b| b.id).max().unwrap_or(0) + 1;
-        self.items = items;
+        let mut seen = std::collections::HashSet::new();
+        self.items = items
+            .into_iter()
+            .filter_map(|mut b| {
+                b.url = storable_url(&b.url, true)?;
+                b.title = clean_display_text(&b.title, MAX_TITLE_CHARS);
+                if b.title.is_empty() {
+                    b.title = b.url.clone();
+                }
+                b.folder = clean_display_text(&b.folder, 128);
+                seen.insert(b.url.clone()).then_some(b)
+            })
+            .take(MAX_BOOKMARKS)
+            .collect();
+        // Renumber: profile ids may collide after filtering.
+        for (i, b) in self.items.iter_mut().enumerate() {
+            b.id = (i + 1) as u64;
+        }
+        self.next_id = self.items.len() as u64 + 1;
     }
 
     /// Netscape bookmark-file export (the format every browser
@@ -298,6 +390,8 @@ impl Bookmarks {
     /// every `HREF="..."` anchor becomes a bookmark. Returns count
     /// of newly added bookmarks.
     pub fn import_html(&mut self, html: &str, now: u64) -> usize {
+        // Bound the scan: a multi-GB "bookmark file" is not one.
+        let html = &html[..html.len().min(16 * 1024 * 1024)];
         let mut added = 0;
         let lower = html.to_lowercase();
         let mut cursor = 0;
@@ -454,15 +548,17 @@ pub fn sanitize_filename(name: &str) -> String {
             c if c.is_control() => '_',
             // Bidi/format controls can spoof the displayed name
             // (e.g. U+202E reversing the extension).
-            '\u{200e}'
-            | '\u{200f}'
+            '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => '_',
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{00ad}' => '_',
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.').trim();
+    let trimmed = cleaned.trim().trim_matches(['.', ' ']).trim();
+    // A leading dash reads as a flag to tools that open the file.
+    let trimmed = trimmed.strip_prefix('-').unwrap_or(trimmed).trim_start();
     if trimmed.is_empty() {
         return "download".to_string();
     }
@@ -492,6 +588,10 @@ pub fn sanitize_filename(name: &str) -> String {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "COM0"
+            | "LPT0"
+            | "CONIN$"
+            | "CONOUT$"
     ) {
         format!("_{trimmed}")
     } else {
@@ -560,13 +660,26 @@ impl Downloads {
 
     pub fn start(&mut self, url: &str, total_bytes: Option<u64>, now: u64) -> u64 {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
+        // Cap the list: prune oldest finished first, then oldest.
+        while self.items.len() >= MAX_DOWNLOADS {
+            let victim = self
+                .items
+                .iter()
+                .rposition(|d| d.state.is_finished())
+                .unwrap_or(self.items.len() - 1);
+            self.items.remove(victim);
+        }
+        // A data: source URL is the file body itself; never
+        // persist it into the profile/download list.
+        let source_url =
+            storable_url(url, false).unwrap_or_else(|| "data: (embedded download)".to_string());
         self.items.insert(
             0,
             Download {
                 id,
                 filename: filename_from_url(url),
-                source_url: url.to_string(),
+                source_url,
                 total_bytes,
                 received_bytes: 0,
                 state: DownloadState::Active,
@@ -679,7 +792,7 @@ impl Downloads {
         match self.get_mut(id) {
             Some(d) if !d.state.is_finished() => {
                 d.state = DownloadState::Failed;
-                d.error = Some(error.into());
+                d.error = Some(clean_display_text(&error.into(), MAX_TITLE_CHARS));
                 true
             }
             _ => false,
@@ -712,8 +825,24 @@ impl Downloads {
 
     /// Replace contents from a loaded profile.
     pub fn restore(&mut self, items: Vec<Download>) {
-        self.next_id = items.iter().map(|d| d.id).max().unwrap_or(0) + 1;
-        self.items = items;
+        self.items = items
+            .into_iter()
+            .map(|mut d| {
+                d.filename = sanitize_filename(&d.filename);
+                d.source_url = storable_url(&d.source_url, false)
+                    .unwrap_or_else(|| "data: (embedded download)".to_string());
+                d.error = d.error.map(|e| clean_display_text(&e, MAX_TITLE_CHARS));
+                if d.state == DownloadState::Active {
+                    d.state = DownloadState::Paused;
+                }
+                d
+            })
+            .take(MAX_DOWNLOADS)
+            .collect();
+        for (i, d) in self.items.iter_mut().enumerate() {
+            d.id = (i + 1) as u64;
+        }
+        self.next_id = self.items.len() as u64 + 1;
     }
 }
 
@@ -827,5 +956,44 @@ mod tests {
         assert_eq!(history_day_label(now, now), "Today");
         assert_eq!(history_day_label(now - 86_400, now), "Yesterday");
         assert_eq!(history_day_label(now - 86_400 * 9, now), "Earlier");
+    }
+
+    #[test]
+    fn leap2_library_privacy_and_bounds() {
+        let mut h = History::new();
+        h.record("data:text/html,<h1>secret</h1>", "Data", 1);
+        h.record("javascript:alert(1)", "JS", 2);
+        h.record(
+            "https://user:pass@example.com/a?x=1",
+            "Ex\nample\u{202e}",
+            3,
+        );
+        assert_eq!(h.len(), 1);
+        assert_eq!(h.entries()[0].url, "https://example.com/a?x=1");
+        assert!(!h.entries()[0].title.contains('\n'));
+        let mut b = Bookmarks::new();
+        assert!(!b.add("Evil", "javascript:alert(1)", "", 1));
+        assert!(!b.add("Evil", "data:text/html,hi", "", 1));
+        assert!(b.add("Ok", "https://user:pass@example.com/", "", 1));
+        assert_eq!(b.items()[0].url, "https://example.com/");
+        // Import cannot plant script bookmarks either.
+        let html =
+            "<DT><A HREF=\"javascript:alert(1)\">x</A><DT><A HREF=\"https://ok.example/\">ok</A>";
+        assert_eq!(b.import_html(html, 2), 1);
+        // Restore filters hostile profile rows.
+        let mut b2 = Bookmarks::new();
+        b2.restore(vec![Bookmark {
+            id: 9,
+            title: "x".into(),
+            url: "javascript:alert(1)".into(),
+            folder: "".into(),
+            added: 0,
+        }]);
+        assert!(b2.is_empty());
+        // Filename spoofing / reserved / flag names.
+        assert_eq!(sanitize_filename("-rf.txt"), "rf.txt");
+        assert_eq!(sanitize_filename("CONIN$.txt"), "_CONIN$.txt");
+        assert!(!sanitize_filename("report\u{202e}fdp.exe").contains('\u{202e}'));
+        assert_eq!(sanitize_filename("name.txt. ."), "name.txt");
     }
 }

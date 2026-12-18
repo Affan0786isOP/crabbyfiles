@@ -39,6 +39,63 @@ use crate::url::{parse_address, Address};
 /// Cap on rows returned by one read, so a single call cannot
 /// dump an entire history/bookmark/download list.
 pub const MAX_RESULTS: usize = 200;
+/// Audit ring bound: oldest entries drop (counted in health)
+/// rather than growing without limit in a long-lived host.
+pub const MAX_AUDIT_ENTRIES: usize = 1_000;
+
+/// URL form safe for audit logs: scheme, host and path only.
+/// Query/fragment (tokens, search terms) and userinfo never
+/// enter the audit trail, and length is capped.
+pub fn redact_url_for_audit(url: &str) -> String {
+    let cleaned = crate::url::preprocess_url_input(url);
+    let redacted = match crate::url::parse_absolute(&cleaned) {
+        Some(parsed) => format!("{}{}", parsed.origin(), parsed.path),
+        None if cleaned.to_ascii_lowercase().starts_with("crabby://") => cleaned
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("crabby://")
+            .to_string(),
+        None => {
+            let scheme = cleaned.split(':').next().unwrap_or("");
+            if !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+            {
+                format!("{scheme}: (redacted)")
+            } else {
+                "(redacted)".to_string()
+            }
+        }
+    };
+    crate::library::clean_display_text(&redacted, 256)
+}
+
+/// Counts-only health snapshot: no URLs, titles, paths or
+/// history contents. `history_entries` is None without the
+/// history grant (even the count is history-derived).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrowserHealth {
+    pub tabs: usize,
+    pub pinned_tabs: usize,
+    pub active_index: usize,
+    pub recently_closed: usize,
+    pub bookmarks: usize,
+    pub downloads_total: usize,
+    pub downloads_active: usize,
+    pub downloads_complete: usize,
+    pub downloads_failed: usize,
+    pub history_entries: Option<usize>,
+    pub audit_entries: usize,
+    pub audit_dropped: usize,
+    pub https_only: bool,
+    pub block_third_party_cookies: bool,
+    pub clear_on_exit: bool,
+    pub can_read: bool,
+    pub can_read_history: bool,
+    pub can_control: bool,
+    pub require_confirmation: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -104,6 +161,7 @@ pub struct AgentApi {
     pub stores: DataStores,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
+    audit_dropped: usize,
 }
 
 impl AgentApi {
@@ -124,17 +182,63 @@ impl AgentApi {
             stores: DataStores::default(),
             permissions,
             audit: Vec::new(),
+            audit_dropped: 0,
         }
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        if self.audit.len() >= MAX_AUDIT_ENTRIES {
+            self.audit.remove(0);
+            self.audit_dropped = self.audit_dropped.saturating_add(1);
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
             action: action.to_string(),
-            detail,
+            detail: crate::library::clean_display_text(&detail, 512),
             ok,
             undo_note: undo.to_string(),
         });
+    }
+
+    pub fn audit_dropped(&self) -> usize {
+        self.audit_dropped
+    }
+
+    /// Counts-only health; read-gated, no sensitive contents.
+    pub fn health(&self) -> Result<BrowserHealth, String> {
+        self.read_gate()?;
+        use crate::library::DownloadState;
+        let count = |state: DownloadState| {
+            self.downloads
+                .items()
+                .iter()
+                .filter(|d| d.state == state)
+                .count()
+        };
+        Ok(BrowserHealth {
+            tabs: self.session.tabs().len(),
+            pinned_tabs: self.session.tabs().iter().filter(|t| t.pinned).count(),
+            active_index: self.session.active_index(),
+            recently_closed: self.session.recently_closed().len(),
+            bookmarks: self.bookmarks.len(),
+            downloads_total: self.downloads.len(),
+            downloads_active: count(DownloadState::Active),
+            downloads_complete: count(DownloadState::Complete),
+            downloads_failed: count(DownloadState::Failed),
+            history_entries: self
+                .permissions
+                .can_read_history
+                .then(|| self.history.len()),
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit_dropped,
+            https_only: self.privacy.https_only,
+            block_third_party_cookies: self.privacy.block_third_party_cookies,
+            clear_on_exit: self.privacy.clear_on_exit,
+            can_read: self.permissions.can_read,
+            can_read_history: self.permissions.can_read_history,
+            can_control: self.permissions.can_control,
+            require_confirmation: self.permissions.require_confirmation,
+        })
     }
 
     fn read_gate(&self) -> Result<(), String> {
@@ -164,7 +268,7 @@ impl AgentApi {
 
     pub fn list_tabs(&self) -> Result<Vec<TabView>, String> {
         self.read_gate()?;
-        Ok((0..self.session.tabs().len())
+        Ok((0..self.session.tabs().len().min(MAX_RESULTS))
             .map(|i| self.tab_view(i))
             .collect())
     }
@@ -222,7 +326,11 @@ impl AgentApi {
         self.log(
             now,
             "search_history",
-            format!("query {query:?}: {} entries returned", hits.len()),
+            format!(
+                "query ({} chars): {} entries returned",
+                query.chars().count(),
+                hits.len()
+            ),
             true,
             "read-only",
         );
@@ -316,7 +424,7 @@ impl AgentApi {
                 "Read privacy settings (never agent-writable)",
                 p.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
             ),
             info(
                 "search_history",
@@ -331,6 +439,13 @@ impl AgentApi {
                 p.can_read_history,
                 false,
                 history_reason,
+            ),
+            info(
+                "health",
+                "Counts-only browser health (no URLs or history contents)",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "open_tab",
@@ -349,6 +464,27 @@ impl AgentApi {
             info(
                 "close_tab",
                 "Close a tab by index (restorable in the GUI)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "activate_tab",
+                "Make a tab active by index",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "toggle_pin_tab",
+                "Pin or unpin a tab by index",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "restore_closed_tab",
+                "Restore the most recently closed tab",
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
@@ -454,6 +590,9 @@ impl AgentApi {
     /// including the HTTPS-only upgrade. `Err` is the refusal
     /// reason (`javascript:`/`data:` and friends).
     fn resolve(&self, input: &str) -> Result<NavEntry, String> {
+        if input.len() > crate::library::MAX_URL_BYTES {
+            return Err("address is too long".into());
+        }
         match parse_address(input, self.privacy.search_engine) {
             Address::Internal(page) => Ok(NavEntry::new(page.url(), page.title())),
             Address::Web(mut url) => {
@@ -484,13 +623,23 @@ impl AgentApi {
                 self.log(
                     now,
                     "open_tab",
-                    format!("refused address {input:?}: {reason}"),
+                    format!("refused address {}: {reason}", redact_url_for_audit(input)),
                     false,
                     "no state changed",
                 );
                 return Err(reason);
             }
         };
+        if self.session.tabs().len() >= crate::session::MAX_TABS {
+            self.log(
+                now,
+                "open_tab",
+                "refused: tab limit reached".into(),
+                false,
+                "no state changed",
+            );
+            return Err("tab limit reached; close a tab first".into());
+        }
         self.history
             .record(&entry.url, &entry.title, now.max(0) as u64);
         let index = self.session.open_tab(entry, true);
@@ -498,7 +647,11 @@ impl AgentApi {
         self.log(
             now,
             "open_tab",
-            format!("opened {} ({})", view.url, view.load_state),
+            format!(
+                "opened {} ({})",
+                redact_url_for_audit(&view.url),
+                view.load_state
+            ),
             true,
             "close the tab to undo",
         );
@@ -518,7 +671,7 @@ impl AgentApi {
                 self.log(
                     now,
                     "navigate_active",
-                    format!("refused address {input:?}: {reason}"),
+                    format!("refused address {}: {reason}", redact_url_for_audit(input)),
                     false,
                     "no state changed",
                 );
@@ -533,7 +686,12 @@ impl AgentApi {
         self.log(
             now,
             "navigate_active",
-            format!("{before} -> {} ({})", view.url, view.load_state),
+            format!(
+                "{} -> {} ({})",
+                redact_url_for_audit(&before),
+                redact_url_for_audit(&view.url),
+                view.load_state
+            ),
             true,
             "navigate back in the tab to undo",
         );
@@ -547,7 +705,7 @@ impl AgentApi {
                 self.log(
                     now,
                     "close_tab",
-                    format!("closed tab {index} {title:?}"),
+                    format!("closed tab {index}"),
                     true,
                     "restore-closed in the GUI to undo",
                 );
@@ -576,29 +734,130 @@ impl AgentApi {
     ) -> Result<bool, String> {
         self.gate("add_bookmark", confirmed, now)?;
         // Only real web/internal addresses may be bookmarked;
-        // refused schemes must not enter the library via an agent.
-        if let Err(reason) = self.resolve(url) {
-            self.log(
-                now,
-                "add_bookmark",
-                format!("refused url {url:?}: {reason}"),
-                false,
-                "no state changed",
-            );
-            return Err(reason);
-        }
-        let created = self.bookmarks.add(title, url, folder, now.max(0) as u64);
+        // refused schemes must not enter the library via an
+        // agent, and the stored URL is the resolved/normalized
+        // one (never raw input with credentials or a search
+        // query masquerading as an address).
+        let entry = match self.resolve(url) {
+            Ok(entry) => entry,
+            Err(reason) => {
+                self.log(
+                    now,
+                    "add_bookmark",
+                    format!("refused url {}: {reason}", redact_url_for_audit(url)),
+                    false,
+                    "no state changed",
+                );
+                return Err(reason);
+            }
+        };
+        let title = if title.trim().is_empty() {
+            entry.title.as_str()
+        } else {
+            title
+        };
+        let created = self
+            .bookmarks
+            .add(title, &entry.url, folder, now.max(0) as u64);
         self.log(
             now,
             "add_bookmark",
             format!(
-                "{} bookmark {url:?}",
-                if created { "added" } else { "updated" }
+                "{} bookmark {}",
+                if created { "added" } else { "updated" },
+                redact_url_for_audit(&entry.url)
             ),
             true,
             "remove the bookmark to undo",
         );
         Ok(created)
+    }
+
+    pub fn activate_tab(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabView, String> {
+        self.gate("activate_tab", confirmed, now)?;
+        if index >= self.session.tabs().len() {
+            self.log(
+                now,
+                "activate_tab",
+                format!("no tab at index {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no tab at index {index}"));
+        }
+        self.session.activate(index);
+        self.log(
+            now,
+            "activate_tab",
+            format!("activated tab {index}"),
+            true,
+            "activate another tab to undo",
+        );
+        Ok(self.tab_view(index))
+    }
+
+    pub fn toggle_pin_tab(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<TabView, String> {
+        self.gate("toggle_pin_tab", confirmed, now)?;
+        match self.session.toggle_pin(index) {
+            Some(new_index) => {
+                let pinned = self.session.tabs()[new_index].pinned;
+                self.log(
+                    now,
+                    "toggle_pin_tab",
+                    format!("tab {} pinned={pinned}", new_index),
+                    true,
+                    "toggle pin again to undo",
+                );
+                Ok(self.tab_view(new_index))
+            }
+            None => {
+                self.log(
+                    now,
+                    "toggle_pin_tab",
+                    format!("no tab at index {index}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no tab at index {index}"))
+            }
+        }
+    }
+
+    pub fn restore_closed_tab(&mut self, confirmed: bool, now: i64) -> Result<TabView, String> {
+        self.gate("restore_closed_tab", confirmed, now)?;
+        match self.session.restore_closed() {
+            Some(index) => {
+                let view = self.tab_view(index);
+                self.log(
+                    now,
+                    "restore_closed_tab",
+                    format!("restored {}", redact_url_for_audit(&view.url)),
+                    true,
+                    "close the tab to undo",
+                );
+                Ok(view)
+            }
+            None => {
+                self.log(
+                    now,
+                    "restore_closed_tab",
+                    "no closed tabs".into(),
+                    false,
+                    "no state changed",
+                );
+                Err("no closed tabs to restore".into())
+            }
+        }
     }
 
     pub fn remove_bookmark(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
@@ -613,7 +872,10 @@ impl AgentApi {
             self.log(
                 now,
                 "remove_bookmark",
-                format!("removed bookmark {id} {:?}", url.unwrap_or_default()),
+                format!(
+                    "removed bookmark {id} {}",
+                    redact_url_for_audit(&url.unwrap_or_default())
+                ),
                 true,
                 "re-add the bookmark to undo",
             );
@@ -664,7 +926,7 @@ impl AgentApi {
             self.log(
                 now,
                 "remove_history_entry",
-                format!("erased history entry {url:?}"),
+                format!("erased history entry {}", redact_url_for_audit(url)),
                 true,
                 "history erasure cannot be undone",
             );
@@ -673,7 +935,7 @@ impl AgentApi {
             self.log(
                 now,
                 "remove_history_entry",
-                format!("no history entry {url:?}"),
+                format!("no history entry {}", redact_url_for_audit(url)),
                 false,
                 "no state changed",
             );
@@ -717,7 +979,10 @@ impl AgentApi {
                 self.log(
                     now,
                     "start_download",
-                    format!("refused download URL {url:?}: {reason}"),
+                    format!(
+                        "refused download URL {}: {reason}",
+                        redact_url_for_audit(url)
+                    ),
                     false,
                     "no state changed",
                 );
@@ -738,7 +1003,7 @@ impl AgentApi {
                 self.log(
                     now,
                     "start_download",
-                    format!("failed {url}: {e}"),
+                    format!("failed {}: {e}", redact_url_for_audit(url)),
                     false,
                     "failed entry can be cleared",
                 );
@@ -775,7 +1040,10 @@ impl AgentApi {
             api.log(
                 now,
                 "start_download",
-                format!("failed {}: {message}", fetched.final_url),
+                format!(
+                    "failed {}: {message}",
+                    redact_url_for_audit(&fetched.final_url)
+                ),
                 false,
                 "failed entry can be cleared",
             );
@@ -817,8 +1085,10 @@ impl AgentApi {
                     "start_download",
                     format!(
                         "downloaded {} to {}{warning}",
-                        fetched.final_url,
-                        path.display()
+                        redact_url_for_audit(&fetched.final_url),
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
                     ),
                     true,
                     "delete the saved file to undo",
@@ -1085,5 +1355,67 @@ mod tests {
         let saved = done.saved_path.expect("saved path");
         assert_eq!(std::fs::read(&saved).unwrap(), b"hello download");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap2_agent_health_redaction_and_tab_verbs() {
+        let mut api = demo_api(AgentPermissions {
+            can_read: true,
+            can_read_history: false,
+            can_control: true,
+            require_confirmation: false,
+        });
+        let now = 1_700_000_200;
+        let health = api.health().unwrap();
+        assert_eq!(health.tabs, 1);
+        assert_eq!(health.history_entries, None); // no history grant
+        assert!(health.https_only);
+        // Audit never carries query tokens or credentials.
+        api.open_tab(
+            "https://user:pass@example.com/a?token=secret#frag",
+            false,
+            now,
+        )
+        .unwrap();
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secret") && !e.detail.contains("pass")));
+        assert_eq!(
+            redact_url_for_audit("https://example.com/a?x=1"),
+            "https://example.com/a"
+        );
+        // Bookmark stores the normalized URL, not raw input.
+        api.add_bookmark("", "example.org/docs?x=1", "", false, now)
+            .unwrap();
+        assert!(api
+            .list_bookmarks("example.org")
+            .unwrap()
+            .iter()
+            .any(|b| b.url == "https://example.org/docs?x=1"));
+        // New tab verbs are gated and audited.
+        let view = api.toggle_pin_tab(0, false, now).unwrap();
+        assert!(view.pinned);
+        api.activate_tab(0, false, now).unwrap();
+        assert!(api.activate_tab(99, false, now).is_err());
+        api.close_tab(1, false, now).unwrap();
+        let restored = api.restore_closed_tab(false, now).unwrap();
+        assert_eq!(restored.url, "https://example.com/a?token=secret#frag");
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "health",
+            "activate_tab",
+            "toggle_pin_tab",
+            "restore_closed_tab",
+        ] {
+            assert!(names.contains(&verb), "{verb}");
+        }
+        // History search audit records length, not the query.
+        let mut api2 = demo_api(AgentPermissions {
+            can_read_history: true,
+            ..AgentPermissions::default()
+        });
+        api2.search_history("secretquery", now).unwrap();
+        assert!(!api2.audit()[0].detail.contains("secretquery"));
     }
 }
