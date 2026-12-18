@@ -22,7 +22,12 @@
 //!   get`, `defaults write` -> `defaults read`, audio writes
 //!   -> the same tool's volume/mute query, `lpoptions`
 //!   default/options -> `lpstat -d` / `lpoptions` listing,
-//!   and the other stock tools with a query form); a step
+//!   radios -> `nmcli radio` / `rfkill list` parsed state,
+//!   time zone/locale -> each tool's get form, display
+//!   mode -> the `*` current mode in `xrandr --query`,
+//!   Windows volume/brightness/culture -> the same fixed
+//!   PowerShell templates in get mode, and the other stock
+//!   tools with a query form); a step
 //!   may instead carry
 //!   an explicit `verify_key` for the caller-supplied
 //!   verifier. A mismatch is reported `VerifyFailed` even
@@ -572,6 +577,18 @@ pub enum ReadBackExpect {
     /// (parsed, not substring: `Laser` must not pass when
     /// the default is `LaserJet`).
     DefaultPrinter(String),
+    /// `nmcli radio` table: this field (`wifi`/`wwan`, or
+    /// `airplane` = wifi off and wwan not on) reads `on`.
+    /// Parsed, not substring: the table's `enabled` words
+    /// appear in several columns.
+    NmcliRadio { field: &'static str, on: bool },
+    /// `rfkill list`: `kind` (`wlan`/`bluetooth`/`all`)
+    /// soft-block state equals `blocked`. `all` requires
+    /// every listed device to agree.
+    Rfkill { kind: &'static str, blocked: bool },
+    /// `xrandr --query`: `output`'s current (`*`) mode is
+    /// `mode`. A merely-advertised mode does not pass.
+    DisplayMode { output: String, mode: String },
 }
 
 /// Which audio tool's query output a volume read-back parses.
@@ -582,6 +599,8 @@ pub enum VolumeTool {
     PactlMute,
     Amixer,
     Osascript,
+    /// Windows CoreAudio get script prints `<pct> <True|False>`.
+    WinPowerShell,
 }
 
 impl VolumeTool {
@@ -590,7 +609,7 @@ impl VolumeTool {
     /// raw steps and ALSA hardware steps quantize coarsely.
     fn pct_tolerance(self) -> i32 {
         match self {
-            VolumeTool::Wpctl | VolumeTool::Osascript => 1,
+            VolumeTool::Wpctl | VolumeTool::Osascript | VolumeTool::WinPowerShell => 1,
             VolumeTool::PactlVolume | VolumeTool::PactlMute | VolumeTool::Amixer => 2,
         }
     }
@@ -654,6 +673,12 @@ fn volume_matches(tool: VolumeTool, pct: Option<u8>, muted: Option<bool>, stdout
         },
         VolumeTool::Osascript => {
             match crate::settings_backends_platform::parse_osascript_volume(stdout) {
+                Some((p, m)) => (Some(p), Some(m)),
+                None => (None, None),
+            }
+        }
+        VolumeTool::WinPowerShell => {
+            match crate::settings_backends_platform::parse_win_volume(stdout) {
                 Some((p, m)) => (Some(p), Some(m)),
                 None => (None, None),
             }
@@ -832,6 +857,121 @@ fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn nmcli_radio_matches(field: &str, on: bool, stdout: &str) -> bool {
+    let st = crate::settings_backends::parse_nmcli_radio(stdout);
+    let got = match field {
+        "wifi" => st.wifi,
+        "wwan" => st.wwan,
+        "airplane" => st.airplane,
+        _ => None,
+    };
+    got == Some(on)
+}
+
+fn rfkill_matches(kind: &str, blocked: bool, stdout: &str) -> bool {
+    // Parse every block: `all` must hold for each device,
+    // a named kind for its first device of that kind.
+    let mut cur = "";
+    let mut seen = false;
+    for line in stdout.lines() {
+        let l = line.trim();
+        if l.contains(": wlan") || l.ends_with("Wireless LAN") {
+            cur = "wlan";
+        } else if l.contains(": bluetooth") || l.ends_with("Bluetooth") {
+            cur = "bluetooth";
+        } else if l.contains(':') && !l.starts_with("Soft") && !l.starts_with("Hard") {
+            cur = "other";
+        } else if let Some(v) = l.strip_prefix("Soft blocked:") {
+            if kind == "all" || cur == kind {
+                seen = true;
+                if (v.trim() == "yes") != blocked {
+                    return false;
+                }
+                if kind != "all" {
+                    return true;
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Current mode of `output` in `xrandr --query`: the mode
+/// line carrying `*` inside that output's block.
+fn xrandr_current_mode_is(output: &str, mode: &str, stdout: &str) -> bool {
+    let mut in_output = false;
+    for line in stdout.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            in_output = line.split_whitespace().next() == Some(output);
+            continue;
+        }
+        if in_output {
+            let mut fields = line.split_whitespace();
+            if fields.next() == Some(mode) && line.contains('*') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Read-back for one fixed-template PowerShell write.
+/// Only the exact templates Crabby itself plans derive a
+/// check (volume Set, WmiSetBrightness, Set-Culture);
+/// any other script is unverifiable, never guessed at.
+fn powershell_check(a: &[&str]) -> Option<ReadBackCheck> {
+    use crate::settings_backends_platform as pb;
+    if a.first() != Some(&"powershell") {
+        return None;
+    }
+    let script = *a.last()?;
+    if let Some(rest) = script.split("[CrabbyAudio]::Set(").nth(1) {
+        // `60 / 100.0, $true) } else { ...`
+        let pct: i64 = rest.split_whitespace().next()?.parse().ok()?;
+        let muted = if rest.contains("$true") {
+            true
+        } else if rest.contains("$false") {
+            false
+        } else {
+            return None;
+        };
+        return Some(ReadBackCheck {
+            argv: pb::win_volume_get_argv(),
+            expect: ReadBackExpect::Volume {
+                tool: VolumeTool::WinPowerShell,
+                pct: Some(pct.clamp(0, 100) as u8),
+                muted: Some(muted),
+            },
+            label: "powershell CoreAudio volume".into(),
+        });
+    }
+    if script.contains("WmiSetBrightness") {
+        let pct: i64 = script
+            .split("Brightness=")
+            .nth(1)?
+            .trim_end_matches(['}', ' '])
+            .parse()
+            .ok()?;
+        return Some(ReadBackCheck {
+            argv: pb::win_brightness_get_argv(),
+            expect: ReadBackExpect::Exact(pct.clamp(0, 100).to_string()),
+            label: "powershell WMI brightness".into(),
+        });
+    }
+    if let Some(tag) = script.split("Set-Culture -CultureInfo ").nth(1) {
+        let tag = tag.trim();
+        if !pb::valid_locale_tag(tag) {
+            return None;
+        }
+        return Some(ReadBackCheck {
+            argv: pb::win_culture_get_argv(),
+            expect: ReadBackExpect::Exact(tag.into()),
+            label: "powershell Get-Culture".into(),
+        });
+    }
+    None
+}
+
 /// Derive read-back checks from the argv steps of the
 /// alternative that actually applied (`via`). Only stock
 /// tools with a trustworthy query form derive checks;
@@ -929,6 +1069,8 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
             }),
             ["localectl", "set-locale", locale] => Some(ReadBackCheck {
                 argv: argv(&["localectl", "status"]),
+                // Plan argv is `LANG=en_US.UTF-8`; status
+                // prints `System Locale: LANG=en_US.UTF-8`.
                 expect: ReadBackExpect::Contains(format!("System Locale: {locale}")),
                 label: "localectl locale".into(),
             }),
@@ -1025,6 +1167,121 @@ pub fn read_back_checks(plan: &BackendPlan, via: &str) -> Vec<ReadBackCheck> {
                     label: format!("powercfg {setting}"),
                 })
             }
+            ["nmcli", "radio", field @ ("wifi" | "bluetooth"), state] => {
+                // nmcli has no bluetooth column in `nmcli
+                // radio` on older versions; wifi is parsed,
+                // bluetooth derives no check (honest).
+                if *field == "wifi" {
+                    Some(ReadBackCheck {
+                        argv: argv(&["nmcli", "radio"]),
+                        expect: ReadBackExpect::NmcliRadio {
+                            field: "wifi",
+                            on: *state == "on",
+                        },
+                        label: "nmcli radio wifi".into(),
+                    })
+                } else {
+                    None
+                }
+            }
+            ["nmcli", "radio", "all", state] => Some(ReadBackCheck {
+                argv: argv(&["nmcli", "radio"]),
+                expect: ReadBackExpect::NmcliRadio {
+                    field: "airplane",
+                    // Airplane on = radios off.
+                    on: *state == "off",
+                },
+                label: "nmcli radio airplane".into(),
+            }),
+            ["rfkill", action @ ("block" | "unblock"), kind @ ("wlan" | "bluetooth" | "all")] => {
+                Some(ReadBackCheck {
+                    argv: argv(&["rfkill", "list"]),
+                    expect: ReadBackExpect::Rfkill {
+                        kind: match *kind {
+                            "wlan" => "wlan",
+                            "bluetooth" => "bluetooth",
+                            _ => "all",
+                        },
+                        blocked: *action == "block",
+                    },
+                    label: format!("rfkill {kind}"),
+                })
+            }
+            ["timedatectl", "set-timezone", zone] => Some(ReadBackCheck {
+                argv: argv(&["timedatectl", "show"]),
+                expect: ReadBackExpect::Contains(format!("Timezone={zone}")),
+                label: "timedatectl timezone".into(),
+            }),
+            ["tzutil", "/s", zone] => Some(ReadBackCheck {
+                argv: argv(&["tzutil", "/g"]),
+                expect: ReadBackExpect::Exact((*zone).into()),
+                label: "tzutil timezone".into(),
+            }),
+            ["systemsetup", "-settimezone", zone] => Some(ReadBackCheck {
+                argv: argv(&["systemsetup", "-gettimezone"]),
+                expect: ReadBackExpect::Contains(format!("Time Zone: {zone}")),
+                label: "systemsetup timezone".into(),
+            }),
+            ["networksetup", "-setairportpower", dev, state] => Some(ReadBackCheck {
+                argv: argv(&["networksetup", "-getairportpower", dev]),
+                expect: ReadBackExpect::Contains(
+                    if *state == "on" { ": On" } else { ": Off" }.into(),
+                ),
+                label: format!("networksetup airport power {dev}"),
+            }),
+            ["blueutil", "--power", state] => Some(ReadBackCheck {
+                argv: argv(&["blueutil", "--power"]),
+                expect: ReadBackExpect::Exact((*state).into()),
+                label: "blueutil power".into(),
+            }),
+            ["xdg-mime", "default", desktop, mime] => Some(ReadBackCheck {
+                argv: argv(&["xdg-mime", "query", "default", mime]),
+                expect: ReadBackExpect::Exact((*desktop).into()),
+                label: format!("xdg-mime default {mime}"),
+            }),
+            ["duti", "-s", bundle, scheme] => Some(ReadBackCheck {
+                argv: argv(&["duti", "-x", scheme]),
+                // `duti -x http` prints name/path/bundle-id
+                // lines; the bundle id line must appear.
+                expect: ReadBackExpect::Contains((*bundle).into()),
+                label: format!("duti {scheme} handler"),
+            }),
+            ["defaults", "write", domain, key, "-array", value] => Some(ReadBackCheck {
+                argv: argv(&["defaults", "read", domain, key]),
+                expect: ReadBackExpect::Contains((*value).into()),
+                label: format!("defaults {domain} {key}"),
+            }),
+            ["powercfg", "/change", kind, minutes] => {
+                // standby/monitor timeouts, AC and DC: query
+                // the matching setting; value is seconds hex.
+                let mapped = match *kind {
+                    "standby-timeout-ac" | "standby-timeout-dc" => {
+                        Some(("SUB_SLEEP", "STANDBYIDLE"))
+                    }
+                    "monitor-timeout-ac" | "monitor-timeout-dc" => Some(("SUB_VIDEO", "VIDEOIDLE")),
+                    _ => None,
+                };
+                match (mapped, minutes.parse::<u32>()) {
+                    (Some((sub, setting)), Ok(mins)) => Some(ReadBackCheck {
+                        argv: argv(&["powercfg", "/QUERY", "SCHEME_CURRENT", sub, setting]),
+                        expect: ReadBackExpect::Contains(format!("0x{:08x}", mins * 60)),
+                        label: format!(
+                            "powercfg {}",
+                            kind.trim_end_matches("-ac").trim_end_matches("-dc")
+                        ),
+                    }),
+                    _ => None,
+                }
+            }
+            ["xrandr", "--output", output, "--mode", mode, ..] => Some(ReadBackCheck {
+                argv: argv(&["xrandr", "--query"]),
+                expect: ReadBackExpect::DisplayMode {
+                    output: (*output).into(),
+                    mode: (*mode).into(),
+                },
+                label: format!("xrandr {output} mode"),
+            }),
+            ["powershell", ..] => powershell_check(&a),
             _ => None,
         };
         if let Some(check) = check {
@@ -1078,6 +1335,13 @@ pub fn verify_plan(runner: &dyn CommandRunner, plan: &BackendPlan, via: &str) ->
             }
             ReadBackExpect::DefaultPrinter(want) => {
                 parse_lpstat_default(&out.stdout).as_deref() == Some(want.as_str())
+            }
+            ReadBackExpect::NmcliRadio { field, on } => {
+                nmcli_radio_matches(field, *on, &out.stdout)
+            }
+            ReadBackExpect::Rfkill { kind, blocked } => rfkill_matches(kind, *blocked, &out.stdout),
+            ReadBackExpect::DisplayMode { output, mode } => {
+                xrandr_current_mode_is(output, mode, &out.stdout)
             }
         };
         if !matched {
@@ -2048,5 +2312,213 @@ mod tests {
         let mut journal = ApplyJournal::default();
         journal.record(&report, 100);
         assert!(journal.entries.is_empty(), "dry runs are not history");
+    }
+
+    #[test]
+    fn read_back_derivation_covers_radios_timezone_defaults_display() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "nmcli",
+                &["nmcli", "radio", "wifi", "off"],
+                &["nmcli", "radio"],
+            ),
+            (
+                "nmcli",
+                &["nmcli", "radio", "all", "off"],
+                &["nmcli", "radio"],
+            ),
+            ("rfkill", &["rfkill", "block", "all"], &["rfkill", "list"]),
+            (
+                "timedatectl",
+                &["timedatectl", "set-timezone", "Europe/Paris"],
+                &["timedatectl", "show"],
+            ),
+            (
+                "tzutil",
+                &["tzutil", "/s", "India Standard Time"],
+                &["tzutil", "/g"],
+            ),
+            (
+                "systemsetup",
+                &["systemsetup", "-settimezone", "Europe/Paris"],
+                &["systemsetup", "-gettimezone"],
+            ),
+            (
+                "networksetup",
+                &["networksetup", "-setairportpower", "en0", "on"],
+                &["networksetup", "-getairportpower", "en0"],
+            ),
+            (
+                "blueutil",
+                &["blueutil", "--power", "1"],
+                &["blueutil", "--power"],
+            ),
+            (
+                "xdg-mime",
+                &[
+                    "xdg-mime",
+                    "default",
+                    "firefox.desktop",
+                    "x-scheme-handler/https",
+                ],
+                &["xdg-mime", "query", "default", "x-scheme-handler/https"],
+            ),
+            (
+                "duti",
+                &["duti", "-s", "org.mozilla.firefox", "https"],
+                &["duti", "-x", "https"],
+            ),
+            (
+                "xrandr",
+                &[
+                    "xrandr",
+                    "--output",
+                    "eDP-1",
+                    "--mode",
+                    "1920x1080",
+                    "--rate",
+                    "60",
+                ],
+                &["xrandr", "--query"],
+            ),
+        ];
+        for (via, write, query) in cases {
+            let checks = read_back_checks(&plan_via("x", via, &[write]), via);
+            assert_eq!(checks.len(), 1, "{write:?}");
+            assert_eq!(checks[0].argv, *query, "{write:?}");
+        }
+        // defaults -array (AppleLanguages) verifies by containment.
+        let checks = read_back_checks(
+            &plan_via(
+                "time.locale",
+                "defaults",
+                &[&[
+                    "defaults",
+                    "write",
+                    "NSGlobalDomain",
+                    "AppleLanguages",
+                    "-array",
+                    "es-ES",
+                ]],
+            ),
+            "defaults",
+        );
+        assert_eq!(checks[0].expect, ReadBackExpect::Contains("es-ES".into()));
+        // powercfg /change maps to the QUERY setting, seconds hex.
+        let checks = read_back_checks(
+            &plan_via(
+                "power.sleep_timeout",
+                "powercfg",
+                &[
+                    &["powercfg", "/change", "standby-timeout-ac", "10"],
+                    &["powercfg", "/change", "standby-timeout-dc", "10"],
+                ],
+            ),
+            "powercfg",
+        );
+        assert_eq!(checks.len(), 1, "AC+DC dedupe to one query");
+        assert_eq!(
+            checks[0].expect,
+            ReadBackExpect::Contains("0x00000258".into())
+        );
+        // Honestly unverifiable shapes derive nothing.
+        for (via, write) in [
+            ("nmcli", &["nmcli", "radio", "bluetooth", "on"][..]),
+            (
+                "netsh",
+                &[
+                    "netsh",
+                    "interface",
+                    "set",
+                    "interface",
+                    "name=Wi-Fi",
+                    "admin=enabled",
+                ][..],
+            ),
+            ("explorer", &["explorer.exe", "ms-settings:defaultapps"][..]),
+            (
+                "powercfg",
+                &["powercfg", "/SETACTIVE", "SCHEME_CURRENT"][..],
+            ),
+        ] {
+            assert!(
+                read_back_checks(&plan_via("x", via, &[write]), via).is_empty(),
+                "{write:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn radio_and_display_read_back_parsers_are_exact() {
+        let table = "WIFI-HW  WIFI     WWAN-HW  WWAN\nenabled  disabled enabled  disabled\n";
+        assert!(nmcli_radio_matches("wifi", false, table));
+        assert!(!nmcli_radio_matches("wifi", true, table));
+        assert!(nmcli_radio_matches("airplane", true, table));
+        let rf = "0: phy0: Wireless LAN\n\tSoft blocked: yes\n\tHard blocked: no\n1: hci0: Bluetooth\n\tSoft blocked: no\n";
+        assert!(rfkill_matches("wlan", true, rf));
+        assert!(!rfkill_matches("all", true, rf), "bluetooth unblocked");
+        assert!(rfkill_matches("bluetooth", false, rf));
+        assert!(!rfkill_matches("wlan", true, ""));
+        let xr = "eDP-1 connected primary 1920x1080+0+0\n   1920x1080     60.00*+  59.94\n   1280x720      60.00\nHDMI-1 connected\n   1280x720      60.00*\n";
+        assert!(xrandr_current_mode_is("eDP-1", "1920x1080", xr));
+        assert!(
+            !xrandr_current_mode_is("eDP-1", "1280x720", xr),
+            "advertised, not current"
+        );
+        assert!(xrandr_current_mode_is("HDMI-1", "1280x720", xr));
+    }
+
+    #[test]
+    fn powershell_template_read_back() {
+        use crate::settings_backends_platform as pb;
+        use crate::settings_display::Platform;
+        let caps = pb::ToolCaps::all();
+        // Real planned shapes derive checks through the same templates.
+        let vol = pb::plan_volume_for(Platform::Windows, &caps, 60, true);
+        let checks = read_back_checks(&vol, "powershell");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].argv, pb::win_volume_get_argv());
+        assert_eq!(
+            checks[0].expect,
+            ReadBackExpect::Volume {
+                tool: VolumeTool::WinPowerShell,
+                pct: Some(60),
+                muted: Some(true)
+            }
+        );
+        let bright = pb::plan_brightness_for(Platform::Windows, &caps, 70);
+        let checks = read_back_checks(&bright, "powershell");
+        assert_eq!(checks[0].argv, pb::win_brightness_get_argv());
+        assert_eq!(checks[0].expect, ReadBackExpect::Exact("70".into()));
+        let locale = pb::plan_locale_for(Platform::Windows, &caps, "es").unwrap();
+        let checks = read_back_checks(&locale, "powershell");
+        assert_eq!(checks[0].argv, pb::win_culture_get_argv());
+        assert_eq!(checks[0].expect, ReadBackExpect::Exact("es-ES".into()));
+        // Arbitrary scripts derive nothing.
+        let p = plan_via(
+            "x",
+            "powershell",
+            &[&["powershell", "-Command", "Remove-Item C:\\"]],
+        );
+        assert!(read_back_checks(&p, "powershell").is_empty());
+        // End to end: write ok, get-script agrees -> verified.
+        let get_argv = pb::win_volume_get_argv();
+        let get_refs: Vec<&str> = get_argv.iter().map(|s| s.as_str()).collect();
+        let write_argv = &vol.alternatives[0].1[0];
+        let write_refs: Vec<&str> = write_argv.iter().map(|s| s.as_str()).collect();
+        let r = MockRunner::new()
+            .on(&write_refs, CommandOutput::ok(""))
+            .on(&get_refs, CommandOutput::ok("60 True\n"));
+        assert_eq!(
+            verify_plan(&r, &vol, "powershell"),
+            VerifyOutcome::Verified { checks: 1 }
+        );
+        let r = MockRunner::new()
+            .on(&write_refs, CommandOutput::ok(""))
+            .on(&get_refs, CommandOutput::ok("30 False\n"));
+        assert!(matches!(
+            verify_plan(&r, &vol, "powershell"),
+            VerifyOutcome::Mismatch { .. }
+        ));
     }
 }

@@ -954,6 +954,33 @@ impl Shell {
     fn refresh_alt_tab_prefs(&mut self) {
         let cfg = settings::load_config_file();
         self.alt_tab_prefs = AltTabPrefs::from_overrides(|k| cfg.get_string(k));
+        self.apply_alt_tab_prefs_to_open_strip();
+    }
+
+    /// Push current multitasking prefs into an OPEN strip
+    /// so an external edit (or a Settings write in this
+    /// process) resizes/reorders it live instead of only
+    /// affecting the next Alt-Tab. Turning the switcher
+    /// off, or prefs that leave no tiles, closes it with
+    /// an honest status. Returns true when the strip
+    /// visibly changed.
+    fn apply_alt_tab_prefs_to_open_strip(&mut self) -> bool {
+        let Some(session) = &mut self.alt_tab else {
+            return false;
+        };
+        session.set_viewport_width(self.viewport_w);
+        let out = session.apply_live_prefs(&self.alt_tab_prefs);
+        if out.disabled {
+            self.close_switcher();
+            self.status = "Alt-Tab switcher turned off in Settings; strip closed".into();
+            return true;
+        }
+        if out.empty {
+            self.close_switcher();
+            self.status = "No windows match the updated Alt-Tab settings; strip closed".into();
+            return true;
+        }
+        out.geometry_changed || out.tiles_changed
     }
 
     /// Poll the shared settings file for external edits and
@@ -994,7 +1021,17 @@ impl Shell {
                 }
                 self.settings.publish_density();
                 self.snapshot = settings::snapshot();
-                self.status = "Settings reloaded (changed on disk)".into();
+                // An open Alt-Tab strip resizes/reorders
+                // live; the helper may replace the status
+                // when it has to close the strip.
+                let strip_changed = self.apply_alt_tab_prefs_to_open_strip();
+                if self.alt_tab.is_some() || !strip_changed {
+                    self.status = if strip_changed {
+                        "Settings reloaded (changed on disk); Alt-Tab strip updated".into()
+                    } else {
+                        "Settings reloaded (changed on disk)".into()
+                    };
+                }
                 true
             }
             Some(ConfigReload::Corrupt { detail }) => {
@@ -4528,7 +4565,13 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let channel = switcher::probe_thumbnail_channel(switcher::ThumbnailProbe {
         wayland_display: std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
         x11_display: std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+        // No capture handshake exists yet, so this stays
+        // false even when a socket path is configured;
+        // socket presence only sharpens the footer reason.
         crabby_compositor: false,
+        compositor_socket_present: std::env::var_os("CRABBY_COMPOSITOR_SOCKET")
+            .is_some_and(|v| !v.is_empty() && std::path::Path::new(&v).exists()),
+        x11_window_mapping: false,
     });
     let gate = switcher::thumbnail_availability_for(channel, shell.alt_tab_prefs.show_thumbnails);
     text.draw(
@@ -12198,6 +12241,59 @@ mod layout_tests {
         assert!(shell.poll_config_reload_at(30_400));
         assert_eq!(shell.settings.theme, "light");
         assert!(shell.status.contains("keeping current settings"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_edit_resizes_open_strip_live() {
+        let mut shell = Shell::new(View::Desktop);
+        shell
+            .workspaces
+            .add_window(1, "Files", "crabbyfiles", Some(0));
+        shell
+            .workspaces
+            .add_window(2, "Terminal", "terminal", Some(0));
+        shell.workspaces.add_window(3, "Mail", "mail", Some(0));
+        shell.workspaces.focus(1);
+        shell.viewport_w = 1280.0;
+        shell.begin_switcher(false, false, None);
+        let session = shell.alt_tab.as_ref().expect("strip open");
+        assert_eq!(session.geometry().plate_w, 220.0);
+        let selected = session.selected_tile().unwrap().window_id;
+        // External edit widens thumbnails while strip is open.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-shell-strip-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[ext.multitasking.alt_tab]\nthumbnail_width_px = \"220 px\"\n",
+        )
+        .unwrap();
+        shell.config_watch = ConfigWatcher::new(path.clone());
+        assert!(!shell.poll_config_reload_at(10_000));
+        std::fs::write(
+            &path,
+            "[ext.multitasking.alt_tab]\nthumbnail_width_px = \"420 px\"\n",
+        )
+        .unwrap();
+        assert!(!shell.poll_config_reload_at(20_000));
+        assert!(shell.poll_config_reload_at(20_400));
+        let session = shell.alt_tab.as_ref().expect("strip still open");
+        assert_eq!(session.geometry().plate_w, 420.0, "open strip resized live");
+        assert_eq!(session.selected_tile().unwrap().window_id, selected);
+        assert!(shell.status.contains("strip updated"), "{}", shell.status);
+        // Turning the switcher off externally closes the strip.
+        std::fs::write(
+            &path,
+            "[ext.multitasking.alt_tab]\nthumbnail_width_px = \"420 px\"\nenabled = \"off\"\n",
+        )
+        .unwrap();
+        assert!(!shell.poll_config_reload_at(30_000));
+        assert!(shell.poll_config_reload_at(30_400));
+        assert!(shell.alt_tab.is_none());
+        assert!(shell.status.contains("strip closed"), "{}", shell.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

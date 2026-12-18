@@ -357,16 +357,33 @@ impl ThumbnailChannel {
 pub struct ThumbnailProbe {
     pub wayland_display: bool,
     pub x11_display: bool,
-    /// A Crabby compositor/WM pixel channel is attached.
-    /// Nothing sets this today; it exists so the flip is a
-    /// wiring change, not a redesign.
+    /// A Crabby compositor/WM pixel channel is attached
+    /// AND completed its handshake. Nothing sets this
+    /// today; it exists so the flip is a wiring change,
+    /// not a redesign. A socket file merely existing is
+    /// `compositor_socket_present`, never this.
     pub crabby_compositor: bool,
+    /// `CRABBY_COMPOSITOR_SOCKET` names a path that exists.
+    /// Presence alone proves nothing about the peer, so it
+    /// only sharpens the unavailable reason.
+    pub compositor_socket_present: bool,
+    /// Switcher window ids map to X11 XIDs the grab path
+    /// can capture. False today (workspace-model ids).
+    pub x11_window_mapping: bool,
 }
 
 pub fn probe_thumbnail_channel(probe: ThumbnailProbe) -> ThumbnailChannel {
     if probe.crabby_compositor {
         ThumbnailChannel::Connected {
             via: "Crabby compositor",
+        }
+    } else if probe.x11_display && probe.x11_window_mapping {
+        ThumbnailChannel::Connected {
+            via: "X11 window capture",
+        }
+    } else if probe.compositor_socket_present {
+        ThumbnailChannel::Unavailable {
+            reason: "Live previews need a compositor capture channel; a compositor socket is present but no capture handshake is implemented yet. Showing window details",
         }
     } else if probe.wayland_display {
         ThumbnailChannel::Unavailable {
@@ -402,6 +419,104 @@ pub fn thumbnail_availability_for(
             }
         }
     }
+}
+
+/// Largest frame the thumbnail channel will ever accept
+/// (480px plate at 2x, 16:9, with headroom). A peer
+/// offering more is refused, not downscaled silently:
+/// unbounded frames are a memory-exhaustion vector from a
+/// socket peer.
+pub const MAX_THUMBNAIL_WIDTH: u32 = 960;
+pub const MAX_THUMBNAIL_HEIGHT: u32 = 540;
+pub const MAX_THUMBNAIL_BYTES: usize = (MAX_THUMBNAIL_WIDTH * MAX_THUMBNAIL_HEIGHT * 4) as usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailPixelFormat {
+    Argb8888,
+    Xrgb8888,
+}
+
+impl ThumbnailPixelFormat {
+    pub fn bytes_per_pixel(self) -> usize {
+        4
+    }
+}
+
+/// One frame offered by a compositor channel. Descriptor
+/// only: pixel bytes travel with the transport that does
+/// not exist yet, so validation is over the claim (window,
+/// size, stride, byte count) and acceptance requires a
+/// connected channel. Nothing here fabricates pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThumbnailFrame {
+    pub window_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: usize,
+    pub format: ThumbnailPixelFormat,
+    pub byte_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailReject {
+    ChannelUnavailable,
+    WrongWindow,
+    Empty,
+    Oversized,
+    StrideTooSmall,
+    ByteCountMismatch,
+}
+
+impl ThumbnailReject {
+    pub fn reason(self) -> &'static str {
+        match self {
+            ThumbnailReject::ChannelUnavailable => "no compositor capture channel connected",
+            ThumbnailReject::WrongWindow => "frame is for a different window",
+            ThumbnailReject::Empty => "frame has zero size",
+            ThumbnailReject::Oversized => "frame exceeds the thumbnail size cap",
+            ThumbnailReject::StrideTooSmall => "frame stride is smaller than one row",
+            ThumbnailReject::ByteCountMismatch => "frame byte count does not match stride x height",
+        }
+    }
+}
+
+/// Gate + validate one offered frame for `expected_window`.
+/// The channel check comes first: while no compositor
+/// channel is connected every frame is refused, however
+/// well-formed, so a stray peer can never inject previews
+/// the UI would label live.
+pub fn accept_thumbnail_frame(
+    channel: ThumbnailChannel,
+    frame: ThumbnailFrame,
+    expected_window: u64,
+) -> Result<ThumbnailFrame, ThumbnailReject> {
+    if !channel.is_connected() {
+        return Err(ThumbnailReject::ChannelUnavailable);
+    }
+    if frame.window_id != expected_window {
+        return Err(ThumbnailReject::WrongWindow);
+    }
+    if frame.width == 0 || frame.height == 0 {
+        return Err(ThumbnailReject::Empty);
+    }
+    if frame.width > MAX_THUMBNAIL_WIDTH || frame.height > MAX_THUMBNAIL_HEIGHT {
+        return Err(ThumbnailReject::Oversized);
+    }
+    let row = frame.width as usize * frame.format.bytes_per_pixel();
+    if frame.stride_bytes < row {
+        return Err(ThumbnailReject::StrideTooSmall);
+    }
+    let want = frame
+        .stride_bytes
+        .checked_mul(frame.height as usize)
+        .ok_or(ThumbnailReject::Oversized)?;
+    if want > MAX_THUMBNAIL_BYTES + frame.height as usize * 64 {
+        return Err(ThumbnailReject::Oversized);
+    }
+    if frame.byte_len != want {
+        return Err(ThumbnailReject::ByteCountMismatch);
+    }
+    Ok(frame)
 }
 
 /// Config-document keys for the multitasking Alt-Tab rows
@@ -615,6 +730,26 @@ pub struct SwitcherSession {
     opened_at_ms: u64,
     strip_shown: bool,
     cols: usize,
+    /// Last viewport width the renderer reported, so a
+    /// live geometry reload can recompute columns without
+    /// waiting for the next key/frame.
+    viewport_w: f32,
+    /// Scope was chosen in-session (Alt+` or the strip
+    /// chip); a Settings reload must not clobber it.
+    scope_locked: bool,
+}
+
+/// What a live preference reload did to an open strip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LivePrefsOutcome {
+    pub geometry_changed: bool,
+    pub tiles_changed: bool,
+    /// Multitasking switcher turned off in Settings; the
+    /// shell closes the strip.
+    pub disabled: bool,
+    /// No tiles survive the new prefs (e.g. minimized
+    /// excluded and everything left is minimized).
+    pub empty: bool,
 }
 
 impl SwitcherSession {
@@ -650,6 +785,8 @@ impl SwitcherSession {
             opened_at_ms: now_ms,
             strip_shown: false,
             cols: 1,
+            viewport_w: 0.0,
+            scope_locked: false,
         };
         s.rebuild_tiles();
         if s.tiles.is_empty() {
@@ -825,7 +962,48 @@ impl SwitcherSession {
     /// Renderer reports viewport width; geometry + arrow
     /// navigation share the resulting column count.
     pub fn set_viewport_width(&mut self, width: f32) {
+        self.viewport_w = width;
         self.cols = TileGeometry::from_prefs(self.prefs).columns_for_width(width, self.tiles.len());
+    }
+    /// Geometry the renderer/hit-testing should use now.
+    pub fn geometry(&self) -> TileGeometry {
+        TileGeometry::from_prefs(self.prefs)
+    }
+    /// Apply reloaded multitasking preferences to this
+    /// OPEN strip: thumbnail width/on-off resize the tiles
+    /// live, order/include-minimized rebuild the tile list
+    /// keeping the selection on the same window, wrap and
+    /// delay take effect for the next key. Grouping, the
+    /// type-to-filter text, strip-shown state and an
+    /// in-session scope choice survive; scope follows
+    /// Settings only when the user has not overridden it
+    /// in this session. `enabled=false` is reported, not
+    /// acted on here: closing is the shell's call.
+    pub fn apply_live_prefs(&mut self, alt: &AltTabPrefs) -> LivePrefsOutcome {
+        let old_geometry = self.geometry();
+        let old_tiles: Vec<u64> = self.tiles.iter().map(|t| t.window_id).collect();
+        let keep = self.selected_tile().map(|t| t.window_id);
+        alt.apply_to(&mut self.prefs);
+        if !self.scope_locked {
+            self.scope = alt.scope;
+        }
+        self.rebuild_tiles();
+        if let Some(id) = keep {
+            if let Some(pos) = self.tiles.iter().position(|t| t.group_ids.contains(&id)) {
+                self.selected = pos;
+            }
+        }
+        if self.viewport_w > 0.0 {
+            let w = self.viewport_w;
+            self.set_viewport_width(w);
+        }
+        let new_geometry = self.geometry();
+        LivePrefsOutcome {
+            geometry_changed: old_geometry != new_geometry,
+            tiles_changed: old_tiles != self.tiles.iter().map(|t| t.window_id).collect::<Vec<_>>(),
+            disabled: !alt.enabled,
+            empty: self.tiles.is_empty(),
+        }
     }
     pub fn columns(&self) -> usize {
         self.cols.max(1)
@@ -842,6 +1020,7 @@ impl SwitcherSession {
     pub fn set_scope(&mut self, scope: SwitcherScope) {
         let keep = self.selected_tile().map(|t| t.window_id);
         self.scope = scope;
+        self.scope_locked = true;
         self.rebuild_tiles();
         if let Some(id) = keep {
             if let Some(pos) = self.tiles.iter().position(|t| t.group_ids.contains(&id)) {
@@ -872,6 +1051,7 @@ impl SwitcherSession {
         }
         self.scope_app = Some(tile.app.clone());
         self.scope = SwitcherScope::App;
+        self.scope_locked = true;
         self.prefs.grouping = SwitcherGrouping::Flat;
         self.rebuild_tiles();
         self.selected = 0;
@@ -1740,6 +1920,139 @@ mod tests {
         s.handle_key(SwitcherKey::Home, 0);
         s.handle_key(SwitcherKey::ShiftTab, 0);
         assert_eq!(s.selected(), 0);
+    }
+
+    #[test]
+    fn live_prefs_resize_open_strip_and_keep_selection() {
+        let mut s = session(SwitcherPrefs::default());
+        s.set_viewport_width(1280.0);
+        s.mark_shown();
+        let before_cols = s.columns();
+        let selected = s.selected_tile().unwrap().window_id;
+        // External edit: much wider thumbnails.
+        let alt = AltTabPrefs {
+            thumbnail_width_px: 480,
+            ..AltTabPrefs::default()
+        };
+        let out = s.apply_live_prefs(&alt);
+        assert!(out.geometry_changed && !out.disabled && !out.empty);
+        assert_eq!(s.geometry().plate_w, 480.0);
+        assert!(s.columns() < before_cols, "wider tiles, fewer columns");
+        assert_eq!(s.selected_tile().unwrap().window_id, selected);
+        assert!(s.strip_shown());
+        // Thumbnails off live: compact geometry.
+        let alt = AltTabPrefs {
+            show_thumbnails: false,
+            ..AltTabPrefs::default()
+        };
+        let out = s.apply_live_prefs(&alt);
+        assert!(out.geometry_changed);
+        assert_eq!(s.geometry().tile_w, TILE_W);
+        // Order change rebuilds tiles, selection follows window.
+        let alt = AltTabPrefs {
+            order: SwitcherOrder::Alphabetical,
+            ..AltTabPrefs::default()
+        };
+        let out = s.apply_live_prefs(&alt);
+        assert!(out.tiles_changed);
+        assert_eq!(s.selected_tile().unwrap().window_id, selected);
+        // Disabled is reported for the shell to close on.
+        let alt = AltTabPrefs {
+            enabled: false,
+            ..AltTabPrefs::default()
+        };
+        assert!(s.apply_live_prefs(&alt).disabled);
+    }
+
+    #[test]
+    fn live_prefs_respect_in_session_scope_and_filter() {
+        let mut s = session(SwitcherPrefs::default());
+        s.set_scope(SwitcherScope::App);
+        for c in "files".chars() {
+            s.handle_key(SwitcherKey::Char(c), 1_100);
+        }
+        let alt = AltTabPrefs {
+            scope: SwitcherScope::CurrentWorkspace,
+            thumbnail_width_px: 320,
+            ..AltTabPrefs::default()
+        };
+        s.apply_live_prefs(&alt);
+        assert_eq!(s.scope(), SwitcherScope::App, "Alt+` scope survives reload");
+        assert_eq!(s.filter(), "files");
+        assert!(s.tiles().iter().all(|t| t.app == "crabbyfiles"));
+        // Unlocked scope follows Settings.
+        let mut s = session(SwitcherPrefs::default());
+        s.apply_live_prefs(&alt);
+        assert_eq!(s.scope(), SwitcherScope::CurrentWorkspace);
+    }
+
+    #[test]
+    fn thumbnail_frame_gate_and_validation() {
+        let frame = ThumbnailFrame {
+            window_id: 7,
+            width: 320,
+            height: 180,
+            stride_bytes: 320 * 4,
+            format: ThumbnailPixelFormat::Argb8888,
+            byte_len: 320 * 4 * 180,
+        };
+        let gated = probe_thumbnail_channel(ThumbnailProbe {
+            wayland_display: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            accept_thumbnail_frame(gated, frame, 7),
+            Err(ThumbnailReject::ChannelUnavailable)
+        );
+        // Socket present without handshake: still gated, sharper reason.
+        let sock = probe_thumbnail_channel(ThumbnailProbe {
+            compositor_socket_present: true,
+            wayland_display: true,
+            ..Default::default()
+        });
+        assert!(!sock.is_connected());
+        assert!(sock.reason().contains("socket is present"));
+        // X11 connects only with a window mapping.
+        assert!(!probe_thumbnail_channel(ThumbnailProbe {
+            x11_display: true,
+            ..Default::default()
+        })
+        .is_connected());
+        let x11 = probe_thumbnail_channel(ThumbnailProbe {
+            x11_display: true,
+            x11_window_mapping: true,
+            ..Default::default()
+        });
+        assert!(x11.is_connected());
+        assert_eq!(accept_thumbnail_frame(x11, frame, 7), Ok(frame));
+        assert_eq!(
+            accept_thumbnail_frame(x11, frame, 8),
+            Err(ThumbnailReject::WrongWindow)
+        );
+        let mut bad = frame;
+        bad.width = MAX_THUMBNAIL_WIDTH + 1;
+        assert_eq!(
+            accept_thumbnail_frame(x11, bad, 7),
+            Err(ThumbnailReject::Oversized)
+        );
+        let mut bad = frame;
+        bad.stride_bytes = 100;
+        assert_eq!(
+            accept_thumbnail_frame(x11, bad, 7),
+            Err(ThumbnailReject::StrideTooSmall)
+        );
+        let mut bad = frame;
+        bad.byte_len -= 4;
+        assert_eq!(
+            accept_thumbnail_frame(x11, bad, 7),
+            Err(ThumbnailReject::ByteCountMismatch)
+        );
+        let mut bad = frame;
+        bad.height = 0;
+        assert_eq!(
+            accept_thumbnail_frame(x11, bad, 7),
+            Err(ThumbnailReject::Empty)
+        );
     }
 
     #[test]
