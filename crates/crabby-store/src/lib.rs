@@ -109,6 +109,12 @@ pub use entitlement::{
     MAX_AUDIT_ENTRIES, MAX_CHANNEL_OFFERS, MAX_ENTITLEMENT_BATCH,
 };
 pub mod library;
+pub mod offline_bundle;
+pub use offline_bundle::{
+    plan_offline_bundle, verify_bundle_contents, BundleBlocker, BundleContentsReport, BundleItem,
+    BundlePolicy, BundlePurpose, BundleVolume, OfflineBundlePlan, PresentArtifact,
+    MAX_BUNDLE_ITEMS, MAX_BUNDLE_VOLUMES,
+};
 pub mod remote;
 pub mod rollout_plan;
 pub use rollout_plan::{

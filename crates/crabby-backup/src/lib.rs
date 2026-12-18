@@ -193,10 +193,16 @@ pub use coverage::{
     MAX_COVERAGE_POLICY_TEXT_BYTES, MAX_GAPS_LISTED,
 };
 pub mod diffplan;
+pub mod drill;
 pub use diffplan::{
     diff_manifests_detailed, diff_snapshots_detailed, dry_run_restore, parse_conflict_policy,
     summarize_plan, EntryKind, KeptNewer, KeptNewerReason, KindChange, LargestChange, MovedFile,
     RestoreDryRun, SnapshotDiffDetail, MAX_LARGEST_CHANGES,
+};
+pub use drill::{
+    assess_drill_outcome, plan_drill, DrillDue, DrillFinding, DrillOutcome, DrillOutcomeAssessment,
+    DrillOutcomeVerdict, DrillPlan, DrillPoint, DrillPolicy, DrillStep, DrillStepKind,
+    DrillVerdict, MAX_DRILL_POINTS, MAX_DRILL_POLICY_TEXT_BYTES,
 };
 pub mod excludes;
 pub use excludes::{ExcludePattern, ExcludeSet};

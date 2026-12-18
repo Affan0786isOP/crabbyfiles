@@ -47,6 +47,7 @@ use crate::entitlement::{
     plan_update_access, resolve_channel, ChannelOffer, ChannelResolution, UpdateAccessInput,
     UpdateAccessPlan,
 };
+use crate::offline_bundle::{plan_offline_bundle, BundlePolicy, OfflineBundlePlan};
 use crate::rollout_plan::{
     device_wave_decision, plan_channel_promotion, plan_rollout, DeviceWave, PromotionFacts,
     PromotionGate, PromotionPlan, RolloutPlan, RolloutSchedule, WaveOutcomes,
@@ -1151,6 +1152,104 @@ impl AgentApi {
         }
     }
 
+    /// Leap-14 offline install-bundle plan: dependency
+    /// closure, size/SHA-256-pinned artifacts, manifest
+    /// freshness and sequential volume packing for carrying
+    /// apps to a machine with no network, over the last
+    /// verified manifest (signed relations merged exactly as
+    /// `resolve_plan` does; with no verified manifest the
+    /// bundle blocks instead of simulating). Plan only:
+    /// downloads, copies and installs nothing. Read-only;
+    /// audited.
+    pub fn offline_bundle_plan(
+        &mut self,
+        requested: &[String],
+        relations: &[AppRelations],
+        policy: &BundlePolicy,
+        now: i64,
+    ) -> Result<OfflineBundlePlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "offline_bundle_plan",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        if requested.len() > crate::offline_bundle::MAX_BUNDLE_ITEMS
+            || relations.len() > crate::deps::MAX_RELATIONS
+        {
+            let e = "requested/relation rows over cap".to_string();
+            self.log(
+                now,
+                "offline_bundle_plan",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let installed: Vec<(String, crate::Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let (offered, generated_unix) = match &self.verified_manifest {
+            Some(m) => (
+                m.entries.clone(),
+                generated_at_epoch(&m.generated_at).and_then(|t| u64::try_from(t).ok()),
+            ),
+            None => (Vec::new(), None),
+        };
+        let signed_relations = self
+            .verified_manifest
+            .as_ref()
+            .map(relations_from_manifest)
+            .unwrap_or_default();
+        let merged = merge_relations(&signed_relations, relations);
+        match plan_offline_bundle(
+            requested,
+            &merged,
+            &offered,
+            &installed,
+            generated_unix,
+            policy,
+            now.max(0) as u64,
+        ) {
+            Ok(mut plan) => {
+                if self.verified_manifest.is_none() && !requested.is_empty() {
+                    plan.blockers.insert(
+                        0,
+                        crate::offline_bundle::BundleBlocker::Resolver(
+                            "no verified manifest loaded; bundle artifacts are unknown".into(),
+                        ),
+                    );
+                }
+                self.log(
+                    now,
+                    "offline_bundle_plan",
+                    format!("requested {requested:?}: {}", plan.summary()),
+                    plan.can_proceed(),
+                    "plan only; nothing downloaded, copied or installed",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "offline_bundle_plan",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// Probe real host device conditions (Leap-7): Linux sysfs
     /// power-supply/net facts for the scheduling planner, with
     /// unknowable fields named unknown instead of guessed.
@@ -1298,6 +1397,13 @@ impl AgentApi {
             mk(
                 "channel_promotion_plan",
                 "Beta to stable promotion gate checklist (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "offline_bundle_plan",
+                "Offline install bundle: dependency closure, pinned artifacts, manifest freshness, volume packing (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2764,5 +2870,38 @@ mod tests {
             .channel_resolution_plan("com.crabbyfiles.files", &offers, 1)
             .is_err());
         assert!(blind.entitlement_update_plan(&input, 1).is_err());
+    }
+
+    #[test]
+    fn offline_bundle_plan_without_manifest_blocks_honestly() {
+        let mut api = AgentApi::new(None, "stable", AgentPermissions::default());
+        let plan = api
+            .offline_bundle_plan(
+                &["com.crabbyfiles.files".to_string()],
+                &[],
+                &BundlePolicy::default(),
+                1_700_000_000,
+            )
+            .unwrap();
+        assert!(!plan.can_proceed());
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.describe().contains("no verified manifest")));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "offline_bundle_plan" && a.allowed));
+        let mut blind = AgentApi::new(
+            None,
+            "stable",
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind
+            .offline_bundle_plan(&[], &[], &BundlePolicy::default(), 1)
+            .is_err());
     }
 }

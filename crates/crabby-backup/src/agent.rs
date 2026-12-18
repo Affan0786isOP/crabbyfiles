@@ -33,6 +33,7 @@ use crate::coverage::{plan_coverage, CoveragePlan, CoveragePoint, CoveragePolicy
 use crate::diffplan::{
     diff_snapshots_detailed, dry_run_restore, RestoreDryRun, SnapshotDiffDetail,
 };
+use crate::drill::{plan_drill, DrillPlan, DrillPoint, DrillPolicy, DrillVerdict};
 use crate::integrity::verify_chain;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
@@ -903,6 +904,74 @@ impl AgentApi {
         }
     }
 
+    /// Leap-14 restore-drill plan: cadence due state,
+    /// rotation-selected point and the rehearsal checklist
+    /// for one job. This facade persists no drill history,
+    /// verification history or location registry, so points
+    /// are honestly never-drilled / `verified: None` /
+    /// location unknown (never assumed drilled, verified or
+    /// offsite); the plan therefore reports never-drilled
+    /// until a host supplies real history through the
+    /// library API. Plan only; restores/copies/deletes
+    /// nothing. Read-only; audited.
+    pub fn restore_drill_plan(
+        &mut self,
+        job_id: &str,
+        policy_text: Option<&str>,
+        now: i64,
+    ) -> Result<DrillPlan, String> {
+        self.read_gate("restore_drill_plan", now)?;
+        let policy = match policy_text {
+            Some(text) => DrillPolicy::from_text(text).map_err(|e| {
+                self.log(
+                    now,
+                    "restore_drill_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?,
+            None => DrillPolicy::default(),
+        };
+        let job = self.job(job_id)?.clone();
+        let points: Vec<DrillPoint> = list_snapshots(&job)
+            .iter()
+            .map(|s| DrillPoint {
+                id: s.id.clone(),
+                created_unix: s.manifest.created_unix,
+                logical_bytes: s.manifest.total_bytes(),
+                file_count: s.manifest.files.len() as u64,
+                verified: None,
+                location: LocationClass::Unknown,
+                last_drill_unix: None,
+                last_drill_ok: None,
+            })
+            .collect();
+        match plan_drill(&points, &policy, now.max(0) as u64) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "restore_drill_plan",
+                    format!("{job_id}: {}", plan.summary()),
+                    plan.verdict != DrillVerdict::Blocked,
+                    "plan only; nothing restored, copied or deleted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "restore_drill_plan",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
     /// Build the cross-snapshot timeline for a job from its
     /// on-disk manifests (Leap-5: the Leap-4 timeline was
     /// library-only; these verbs are its agent surface).
@@ -1588,6 +1657,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "restore_drill_plan",
+                "Restore-drill rehearsal: cadence due state, rotation-selected point, checklist, scratch/duration budgets (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "file_history",
                 "Every version of one path across snapshots (bounded)",
                 self.permissions.can_read,
@@ -2247,6 +2323,26 @@ mod tests {
         assert!(api.execute_restore(true, 1_700_000_001).is_err());
         assert!(api.apply_retention(&id, true, 1_700_000_002).is_err());
         assert_eq!(api.audit().len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_drill_plan_is_read_only_and_honest() {
+        let (root, job) = setup("drill");
+        let id = job.id.clone();
+        let mut api = AgentApi::new(vec![job], AgentPermissions::default());
+        // No snapshots yet: blocked, never a fabricated drill.
+        let plan = api.restore_drill_plan(&id, None, 1_700_000_000).unwrap();
+        assert_eq!(plan.verdict, DrillVerdict::Blocked);
+        assert_eq!(plan.selected_id, None);
+        // Bad policy text refused and audited.
+        assert!(api
+            .restore_drill_plan(&id, Some("nope=1"), 1_700_000_001)
+            .is_err());
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "restore_drill_plan" && a.allowed));
         let _ = std::fs::remove_dir_all(&root);
     }
 

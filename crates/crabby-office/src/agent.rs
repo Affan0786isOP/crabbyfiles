@@ -13,6 +13,7 @@
 
 use crate::compare::{compare_documents, plan_merge, MergePolicy};
 use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
+use crate::lint::{lint_all, LintPolicy};
 use crate::sheet::{CellAddr, Sheet};
 use crate::slides::{Deck, Layout};
 use crate::writer::{Document, Paragraph};
@@ -70,6 +71,10 @@ pub enum OfficeAction {
         base_text: String,
         theirs_text: String,
     },
+    /// Leap-14 document lint: heading structure, placeholders,
+    /// tables, sheet names/formula errors and slide density
+    /// across all three models. Read-only; fixes nothing.
+    LintPlan,
 }
 
 impl OfficeAction {
@@ -100,6 +105,7 @@ impl OfficeAction {
             Self::HistoryPlan { .. } => "history.plan",
             Self::WriterComparePlan { .. } => "writer.compare_plan",
             Self::WriterMergePlan { .. } => "writer.merge_plan",
+            Self::LintPlan => "lint.plan",
         }
     }
 }
@@ -369,6 +375,29 @@ impl OfficeAgent {
                 let plan = plan_merge(&base, models.doc, &theirs, MergePolicy::Manual)?;
                 Ok(format!("merge plan only (manual): {}", plan.summary()))
             }
+            OfficeAction::LintPlan => {
+                let report = lint_all(
+                    models.doc,
+                    models.sheets,
+                    models.deck,
+                    &LintPolicy::default(),
+                )?;
+                let top: Vec<String> = report
+                    .findings
+                    .iter()
+                    .take(5)
+                    .map(|f| format!("{:?} at {}", f.kind, f.location))
+                    .collect();
+                Ok(format!(
+                    "lint plan only: {}{}",
+                    report.summary(),
+                    if top.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; first findings: {}", top.join(", "))
+                    }
+                ))
+            }
         }
     }
 }
@@ -420,6 +449,22 @@ mod tests {
                 },
             )
             .is_err());
+    }
+
+    #[test]
+    fn lint_plan_is_read_only() {
+        let mut doc = Document::demo();
+        let mut sheets = vec![Sheet::demo()];
+        let mut deck = Deck::demo();
+        let mut agent = OfficeAgent::new(); // read-only
+        let out = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::LintPlan,
+            )
+            .unwrap();
+        assert!(out.contains("lint plan only"), "{out}");
+        assert!(agent.audit_log().iter().any(|a| a.contains("lint.plan")));
     }
 
     #[test]
