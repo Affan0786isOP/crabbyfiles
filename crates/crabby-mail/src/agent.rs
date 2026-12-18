@@ -43,6 +43,7 @@ use crate::interop::{
     Rsvp, UnsubscribeAction,
 };
 use crate::outbox_planner::{plan_outbox, snapshots_from_queue, OutboxPlan, OutboxPolicy};
+use crate::safety::{assess_message_safety, MessageSafety};
 use crate::retention::{
     plan_retention, storage_report, RetentionConfig, RetentionPlan, RetentionPolicy, StorageReport,
 };
@@ -1196,6 +1197,37 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Message safety assessment (Leap-14): attachment risk,
+    /// link/phishing heuristics, and sender-spoof signals with
+    /// reasons. Read-only and audited. Link scanning reads the
+    /// body, so without `can_read_body` only attachment and
+    /// sender metadata are assessed and the summary says so.
+    pub fn assess_message_safety(
+        &mut self,
+        message_id: &str,
+        now: i64,
+    ) -> Result<MessageSafety, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "assess_message_safety", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let Some(message) = self.store.messages.iter().find(|m| m.id == message_id) else {
+            return Err(format!("message not found: {message_id}"));
+        };
+        let mut scoped = message.clone();
+        let body_scanned = self.permissions.can_read_body;
+        if !body_scanned {
+            scoped.body_text.clear();
+            scoped.body_html = None;
+        }
+        let mut report = assess_message_safety(&scoped);
+        if !body_scanned {
+            report.summary.push_str("; body links not scanned (no body permission)");
+        }
+        self.log(now, "assess_message_safety", report.summary.clone(), true, "read-only assessment");
+        Ok(report)
+    }
+
     /// Retention dry run (Leap-13): what the supplied policies
     /// would archive/trash/review, what is protected and why, and
     /// the quota projection (reclaimed only after a user expunge).
@@ -1571,6 +1603,13 @@ impl AgentApi {
             info(
                 "plan_outbox_drain",
                 "Plan an outbox drain: release/hold/defer/dead-letter decisions with reasons (undo window, backoff, auth hold, batch caps); metadata only, nothing sent",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "assess_message_safety",
+                "Assess a message for attachment risk, link/phishing heuristics, and sender-spoof signals with reasons; body links only with body permission; nothing opened or fetched",
                 p.can_read,
                 false,
                 read_reason.clone(),

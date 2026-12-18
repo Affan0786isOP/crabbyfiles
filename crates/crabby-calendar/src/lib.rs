@@ -50,6 +50,14 @@ pub use journal::{
 };
 pub mod model;
 pub mod persist;
+pub mod presence;
+pub use presence::{
+    audit_focus, countdown_label, day_brief, focus_blocks_between, next_focus_block, next_up,
+    ooo_conflicts, parse_presence, plan_invite_during_ooo, serialize_presence, DayBrief,
+    FocusAudit, FocusBlock, FocusIntrusion, FocusWindow, InviteDecision, InvitePlan,
+    LocationCounts, LocationSchedule, OooDeclinePolicy, OutOfOffice, PresenceProfile,
+    WorkingLocation, MAX_FOCUS_WINDOWS, MAX_LOCATION_OVERRIDES, MAX_OOO_BLOCKS,
+};
 pub mod reminders;
 pub mod scheduling;
 pub use scheduling::{
