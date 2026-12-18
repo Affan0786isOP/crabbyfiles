@@ -341,12 +341,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`qmp_transport.rs`, CLI `qmp exec <socket> <command>
   [--execute]`, dry-run by default): an allowlist of commands
   (capabilities, query-status, stop/cont, system_powerdown,
-  quit, snapshot-save/load/delete — no human-monitor escape
+  quit, snapshot-save/load/delete, set_password — no
+  human-monitor escape
   hatch) encodes to JSON lines, inbound greeting/return/error/
   event messages parse under size/depth caps, and a session
   validator enforces greeting-first, capabilities-first
   negotiation, and id-matched responses over the live stream
   (capped lines/messages, read timeout, events collected).
+  `set_password` rotates the SPICE/VNC ticket over the monitor
+  so it never sits in QEMU argv (world-readable via /proc):
+  the CLI reads the ticket from `--password-file` only, plan
+  and dry-run output print it redacted, and `Debug`/notes never
+  carry it; only the wire encoding does.
   Evidence is fixture Unix-socket servers only — no live QMP
   session against real QEMU has been verified;
   `system_powerdown` is an ACPI request the guest may ignore,

@@ -3603,8 +3603,44 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         t.border,
     );
 
-    // HTML-only mail: safe extracted text, never rendered HTML.
+    // Sender-authentication banner (Leap-8): only failed /
+    // caution verdicts banner; verified and unknown mail
+    // stays quiet. Detail line is the recorded SPF/DKIM/DMARC
+    // summary (English status detail, like sync errors).
     let mut body_top = body_top;
+    if let Some(auth) = msg
+        .authentication
+        .as_ref()
+        .filter(|a| a.verdict.banner_key().is_some())
+    {
+        let banner = app.t(auth.verdict.banner_key().unwrap());
+        let lines = text.wrap(banner, 12.5, content_w - 24.0);
+        let shown = lines.len().min(2);
+        let note = Rect::new(x, body_top - 4.0, content_w, 34.0 + shown as f32 * 16.0);
+        p.rounded_rect(note, 8.0, t.control);
+        let edge = if auth.verdict == AuthVerdict::Failed {
+            t.danger
+        } else {
+            BRAND
+        };
+        p.border(note, 8.0, 1.0, edge);
+        let mut ly = note.y() + 18.0;
+        for line in lines.iter().take(2) {
+            text.draw_bold(p, line, note.x() + 12.0, ly, 12.5, t.text);
+            ly += 16.0;
+        }
+        text.draw(
+            p,
+            &text.fit(&auth.summary_line(), 11.5, content_w - 24.0),
+            note.x() + 12.0,
+            ly + 2.0,
+            11.5,
+            t.text_muted,
+        );
+        body_top = note.bottom() + 14.0;
+    }
+
+    // HTML-only mail: safe extracted text, never rendered HTML.
     if msg.is_html_only() {
         let note = Rect::new(x, body_top - 4.0, content_w, 30.0);
         p.rounded_rect(note, 8.0, t.control);
