@@ -6,10 +6,10 @@
 //! a bounded size walk) and reports what is actually there.
 //! The registry of Crabby-managed prefixes persists as local text.
 //!
-//! What is a plan: creating, deleting, and adding drive mappings
-//! produce argv/steps/warnings for a future confirmed backend.
-//! Nothing here runs `wineboot`, Proton, or deletes a directory —
-//! a half-created prefix must never be mistaken for an initialized
+//! Creating and deleting also have guarded executors
+//! ([`execute_create_prefix`], [`execute_delete_prefix`]) behind
+//! explicit confirmation; drive mappings are still plans. A
+//! half-created prefix must never be mistaken for an initialized
 //! one, and deletion of a directory tree is exactly the kind of
 //! action that needs explicit user confirmation at execution time.
 
@@ -648,6 +648,198 @@ pub fn plan_create_prefix(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixCreateReport {
+    /// Directory that was created.
+    pub path: PathBuf,
+    pub kind: PrefixKind,
+    /// True only when post-init inspection sees an initialized
+    /// prefix. Proton compatdata is honestly `false` here: it
+    /// initializes on first launch, not at create time.
+    pub initialized: bool,
+    /// Inspection health after creation/init, as a label.
+    pub health: String,
+    /// Init command outcome (`wineboot --init`), when one ran.
+    pub outcome: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Execute a prefix creation behind the caller's explicit
+/// confirmation (the CLI's `--execute`; dry-run stays
+/// [`plan_create_prefix`]).
+///
+/// The plan is re-run against the live filesystem first. The base
+/// must already exist as a real directory (never a symlink — the
+/// caller owns the dedicated base; this never creates parent
+/// chains), and only the allocated target directory is created:
+/// an existing file/dir/symlink at the target is refused, never
+/// replaced. Wine init runs only through the guarded exec harness
+/// with the exact `wineboot --init` argv and `WINEPREFIX`/
+/// `WINEARCH` env from the plan, and only from a probed absolute
+/// runtime executable — without a runtime the plan's bare `wine`
+/// is a guess and execution refuses before creating anything.
+/// Proton compatdata has no init command: the directory is
+/// created and reported uninitialized. A failed/timed-out init
+/// leaves the created directory in place and says so (it may be
+/// partial; `execute_delete_prefix` is the way back), and a
+/// zero-exit init whose markers are missing is reported partial,
+/// never rounded up to initialized.
+pub fn execute_create_prefix(
+    base: &Path,
+    name: &str,
+    kind: PrefixKind,
+    arch: PrefixArch,
+    runtime: Option<&RuntimeInstall>,
+    timeout: std::time::Duration,
+) -> Result<PrefixCreateReport, Vec<String>> {
+    use crate::exec::{execute, CommandPlan, ExecMode, ExecOutcome, PlanKind};
+    let mut errors = Vec::new();
+    if timeout.is_zero() || timeout > std::time::Duration::from_secs(24 * 3600) {
+        errors.push(format!("timeout {timeout:?} outside (0, 24h]"));
+    }
+    if !base.is_absolute()
+        || base
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        errors.push(format!(
+            "prefix base {} must be an absolute path without .. components",
+            base.display()
+        ));
+    }
+    match std::fs::symlink_metadata(base) {
+        Ok(md) if md.file_type().is_symlink() => errors.push(format!(
+            "prefix base {} is a symlink; refusing to create through it",
+            base.display()
+        )),
+        Ok(md) if !md.is_dir() => {
+            errors.push(format!("prefix base {} is not a directory", base.display()))
+        }
+        Ok(_) => {}
+        Err(_) => errors.push(format!(
+            "prefix base {} does not exist; create the dedicated base directory first",
+            base.display()
+        )),
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let plan = plan_create_prefix(base, name, kind, arch, runtime)?;
+    if plan.path.parent() != Some(base) {
+        return Err(vec![format!(
+            "allocated prefix {} is not directly under base {}; refusing",
+            plan.path.display(),
+            base.display()
+        )]);
+    }
+    if std::fs::symlink_metadata(&plan.path).is_ok() {
+        return Err(vec![format!(
+            "{} already exists; refusing to replace it",
+            plan.path.display()
+        )]);
+    }
+    // Build and validate the init command before creating
+    // anything, so a bad runtime refuses with nothing on disk.
+    let cmd = match kind {
+        PrefixKind::Wine => {
+            let Some(rt) = runtime else {
+                return Err(vec![
+                    "no probed Wine runtime; refusing to spawn a bare `wine` guess \
+                     (detect a runtime first, or create Proton compatdata)"
+                        .into(),
+                ]);
+            };
+            let argv = plan.argv.clone().unwrap_or_default();
+            let expected = vec![
+                rt.executable.to_string_lossy().into_owned(),
+                "wineboot".into(),
+                "--init".into(),
+            ];
+            if argv != expected {
+                return Err(vec![format!(
+                    "init argv {argv:?} is not the exact wineboot --init shape; refusing"
+                )]);
+            }
+            let cmd = CommandPlan {
+                kind: PlanKind::WineLaunch,
+                program: rt.executable.clone(),
+                argv,
+                env: plan.env.clone(),
+                cwd: None,
+                timeout: Some(timeout),
+                capture_cap_bytes: 64 * 1024,
+                prefix: Some(plan.path.clone()),
+                create_prefix_dir: false,
+                disk_image: None,
+                notes: Vec::new(),
+            };
+            cmd.validate().map_err(|e| vec![e.to_string()])?;
+            Some(cmd)
+        }
+        PrefixKind::ProtonCompatData => None,
+    };
+    std::fs::create_dir(&plan.path).map_err(|e| {
+        vec![format!(
+            "creating {} failed: {e}; nothing initialized",
+            plan.path.display()
+        )]
+    })?;
+    let mut warnings = plan.warnings.clone();
+    let outcome = match cmd {
+        None => {
+            warnings.push(
+                "Proton compatdata initializes on first launch; the directory is \
+                 created but not yet a prefix"
+                    .into(),
+            );
+            None
+        }
+        Some(cmd) => match execute(&cmd, ExecMode::Execute) {
+            Ok(
+                out @ ExecOutcome::Completed {
+                    exit_code: Some(0), ..
+                },
+            ) => Some(out.describe()),
+            Ok(out) => {
+                return Err(vec![format!(
+                    "wineboot --init {} — {} was created and may be partial; \
+                     inspect it, or remove it with prefix delete --confirm {}",
+                    out.describe(),
+                    plan.path.display(),
+                    plan.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )]);
+            }
+            Err(e) => {
+                return Err(vec![format!(
+                    "wineboot --init could not run ({e}) — {} was created and is \
+                     uninitialized",
+                    plan.path.display()
+                )]);
+            }
+        },
+    };
+    let inspection = inspect_prefix(&plan.path);
+    let initialized = inspection.health == PrefixHealth::Initialized;
+    if kind == PrefixKind::Wine && !initialized {
+        warnings.push(format!(
+            "wineboot exited 0 but inspection reports {}; treating the prefix as \
+             not initialized",
+            inspection.health.label()
+        ));
+    }
+    Ok(PrefixCreateReport {
+        path: plan.path,
+        kind,
+        initialized,
+        health: inspection.health.label(),
+        outcome,
+        warnings,
+    })
+}
+
 /// Deletion plan with hard refusals. Execution is separate
 /// (`execute_delete_prefix`) and re-runs this plan at delete time.
 pub fn plan_delete_prefix(prefix: &ManagedPrefix) -> Result<PrefixPlan, Vec<String>> {
@@ -1208,6 +1400,159 @@ mod tests {
         #[cfg(not(unix))]
         assert!(plan_add_drive_mapping(&pfx, 'z', &games).is_ok());
         assert!(plan_add_drive_mapping(&pfx, 'e', &home.join("nope")).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn create_executor_refuses_and_initializes() {
+        use crate::detection::{RuntimeKind, RuntimeSource};
+        use std::time::Duration;
+        let home = fixture_dir("prefix-create");
+        let base = home.join("prefixes");
+        std::fs::create_dir_all(&base).unwrap();
+        let t = Duration::from_secs(30);
+        // Missing base, relative base, zero timeout: refused,
+        // nothing created.
+        assert!(execute_create_prefix(
+            &home.join("nope"),
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t
+        )
+        .is_err());
+        assert!(execute_create_prefix(
+            Path::new("relative/base"),
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t
+        )
+        .is_err());
+        assert!(execute_create_prefix(
+            &base,
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            Duration::ZERO
+        )
+        .is_err());
+        // Wine without a probed runtime refuses before creating.
+        let errs =
+            execute_create_prefix(&base, "Game", PrefixKind::Wine, PrefixArch::Win64, None, t)
+                .unwrap_err();
+        assert!(errs[0].contains("no probed Wine runtime"), "{errs:?}");
+        assert!(!base.join("game").exists());
+        // Proton compatdata: directory only, honestly
+        // uninitialized; a second create allocates game-2 rather
+        // than replacing.
+        let report = execute_create_prefix(
+            &base,
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t,
+        )
+        .unwrap();
+        assert_eq!(report.path, base.join("game"));
+        assert!(!report.initialized);
+        assert!(report.outcome.is_none());
+        let again = execute_create_prefix(
+            &base,
+            "Game",
+            PrefixKind::ProtonCompatData,
+            PrefixArch::Win64,
+            None,
+            t,
+        )
+        .unwrap();
+        assert_eq!(again.path, base.join("game-2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Symlinked base refused.
+            let link = home.join("link-base");
+            std::os::unix::fs::symlink(&base, &link).unwrap();
+            assert!(execute_create_prefix(
+                &link,
+                "Other",
+                PrefixKind::ProtonCompatData,
+                PrefixArch::Win64,
+                None,
+                t
+            )
+            .is_err());
+            // Fake wine: exact argv + env, creates the markers a
+            // real wineboot would.
+            let exe = home.join("bin/wine");
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(
+                &exe,
+                "#!/bin/sh\n\
+                 [ \"$1\" = wineboot ] && [ \"$2\" = --init ] && [ $# -eq 2 ] || exit 9\n\
+                 [ \"$WINEARCH\" = win64 ] || exit 10\n\
+                 mkdir -p \"$WINEPREFIX/drive_c\" \"$WINEPREFIX/dosdevices\" || exit 11\n\
+                 printf 'WINE REGISTRY\\n' > \"$WINEPREFIX/system.reg\"\n\
+                 printf 'WINE REGISTRY\\n' > \"$WINEPREFIX/user.reg\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let rt = RuntimeInstall {
+                id: "wine:wine".into(),
+                kind: RuntimeKind::Wine,
+                name: "wine".into(),
+                version: String::new(),
+                executable: exe.clone(),
+                source: RuntimeSource::SystemPath,
+                steam_root: None,
+            };
+            let report = execute_create_prefix(
+                &base,
+                "Starfall",
+                PrefixKind::Wine,
+                PrefixArch::Win64,
+                Some(&rt),
+                t,
+            )
+            .unwrap();
+            assert!(report.initialized, "{report:?}");
+            assert_eq!(report.path, base.join("starfall"));
+            // Failing init: error names the created partial dir.
+            std::fs::write(&exe, "#!/bin/sh\nexit 3\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let errs = execute_create_prefix(
+                &base,
+                "Broken",
+                PrefixKind::Wine,
+                PrefixArch::Win64,
+                Some(&rt),
+                t,
+            )
+            .unwrap_err();
+            assert!(errs[0].contains("may be partial"), "{errs:?}");
+            assert!(base.join("broken").is_dir());
+            // Zero-exit init with no markers: partial, not rounded up.
+            std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let report = execute_create_prefix(
+                &base,
+                "Hollow",
+                PrefixKind::Wine,
+                PrefixArch::Win64,
+                Some(&rt),
+                t,
+            )
+            .unwrap();
+            assert!(!report.initialized);
+            assert!(report
+                .warnings
+                .iter()
+                .any(|w| w.contains("not initialized")));
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 }

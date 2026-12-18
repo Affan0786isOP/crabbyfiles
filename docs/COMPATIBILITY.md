@@ -4,7 +4,8 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> |
 open <program> [--execute] [--prefix DIR] [--timeout-secs N] |
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
-[--win32] | prefix plan-delete <dir> |
+[--win32] | prefix create <base> <name> [--proton] [--win32]
+[--execute] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
 image inspect <disk> | media inspect <install.iso> |
 profile templates | vm-plan [name] [--guest windows|linux]
@@ -101,7 +102,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   orphan detection by re-inspection). Create/delete/drive-mapping
   are plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`); Proton compatdata honestly has no
-  init command — it initializes on first launch.
+  init command — it initializes on first launch. Creation also
+  has a guarded executor (`prefix create <base> <name>
+  [--execute]`, dry-run by default): the base must already exist
+  as a real directory, only the allocated target is created
+  (never replaced), Wine init runs the exact `wineboot --init`
+  argv through the guarded exec harness from a probed runtime
+  only (no runtime = refusal before anything is created), and
+  post-init inspection decides `initialized` — a failed or
+  marker-less init is reported partial, not rounded up. Proton
+  compatdata creation makes the directory only and reports it
+  uninitialized. Evidence is a fake-`wine` fixture; no real
+  Wine prefix has been created on this VM.
 - **Per-app profiles** (`profile.rs`): runtime choice, managed
   prefix, DXVK/VKD3D/esync/fsync, DLL overrides
   (`WINEDLLOVERRIDES`), extra env, args, Windows version, and a
