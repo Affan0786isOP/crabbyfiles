@@ -52,9 +52,30 @@ err() { echo "FAIL: $*" >&2; FAIL=1; }
 
 # --- catalog vs every workspace binary target (exact set) ---
 python3 - "$ROOT" "$MANIFEST" <<'PY' || FAIL=1
-import pathlib, re, sys
+import os, pathlib, re, stat, sys
+def _bounded(path, limit=1048576, head=False):
+    # O_NONBLOCK + fstat: a fifo/huge file in the checked tree
+    # refuses instead of hanging the validator or loading whole.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        assert stat.S_ISREG(os.fstat(fd).st_mode), \
+            f"refusing to read non-regular file: {path}"
+        chunks, total = [], 0
+        want = limit if head else limit + 1
+        while total < want:
+            chunk = os.read(fd, min(65536, want - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        assert head or total <= limit, f"file exceeds {limit} bytes: {path}"
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+def _text(path):
+    return _bounded(path).decode()
 root, manifest = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-rows = [l.rstrip("\n").split("\t") for l in manifest.read_text().splitlines()
+rows = [l.rstrip("\n").split("\t") for l in _text(manifest).splitlines()
         if l.strip() and not l.startswith("#") and not l.startswith("id\t")]
 assert all(len(r) == 13 for r in rows), "catalog rows must have 13 fields"
 bins = [r[1] for r in rows]
@@ -62,11 +83,13 @@ assert len(bins) == len(set(bins)), "duplicate binaries in catalog"
 # Enumerate binary targets the way cargo does: explicit [[bin]] names,
 # else src/main.rs -> package name, plus src/bin/*.rs stems.
 targets = {}
-for crate in sorted((root / "crates").iterdir()):
+crates = sorted((root / "crates").iterdir())
+assert len(crates) <= 4096, "crates/ listing implausibly large"
+for crate in crates:
     toml = crate / "Cargo.toml"
     if not toml.is_file():
         continue
-    text = toml.read_text()
+    text = _text(toml)
     pkg = re.search(r'\[package\][^[]*?name = "([^"]+)"', text, re.S).group(1)
     explicit = re.findall(r'\[\[bin\]\]\s*name = "([^"]+)"', text)
     found = set(explicit)
@@ -97,12 +120,33 @@ if [ -f "$MIME" ]; then
       || err "mimeapps.list default $id.desktop not in manifest"
   done
   python3 - "$MANIFEST" "$MIME" <<'PY' || FAIL=1
-import sys
+import os, stat, sys
+def _bounded(path, limit=1048576, head=False):
+    # O_NONBLOCK + fstat: a fifo/huge file in the checked tree
+    # refuses instead of hanging the validator or loading whole.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        assert stat.S_ISREG(os.fstat(fd).st_mode), \
+            f"refusing to read non-regular file: {path}"
+        chunks, total = [], 0
+        want = limit if head else limit + 1
+        while total < want:
+            chunk = os.read(fd, min(65536, want - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        assert head or total <= limit, f"file exceeds {limit} bytes: {path}"
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+def _text(path):
+    return _bounded(path).decode()
 claimed = set()
-for line in open(sys.argv[1]):
+for line in _text(sys.argv[1]).splitlines(True):
     if line.strip() and not line.startswith("#") and not line.startswith("id\t"):
         claimed.update(m for m in line.rstrip("\n").split("\t")[8].split(";") if m)
-defaults = {l.split("=")[0] for l in open(sys.argv[2]) if "=" in l}
+defaults = {l.split("=")[0] for l in _text(sys.argv[2]).splitlines() if "=" in l}
 missing = sorted(claimed - defaults)
 assert not missing, f"catalog MimeTypes with no mimeapps.list default: {missing}"
 print(f"mimeapps: all {len(claimed)} claimed MimeTypes have a suite default")
@@ -215,8 +259,29 @@ done
 
 # --- splash dimensions (PNG IHDR width/height, big-endian) ---
 python3 - "$CFG/includes.binary/isolinux/splash.png" <<'PY' || FAIL=1
-import struct, sys
-data = open(sys.argv[1], "rb").read(24)
+import os, stat, struct, sys
+def _bounded(path, limit=1048576, head=False):
+    # O_NONBLOCK + fstat: a fifo/huge file in the checked tree
+    # refuses instead of hanging the validator or loading whole.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        assert stat.S_ISREG(os.fstat(fd).st_mode), \
+            f"refusing to read non-regular file: {path}"
+        chunks, total = [], 0
+        want = limit if head else limit + 1
+        while total < want:
+            chunk = os.read(fd, min(65536, want - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        assert head or total <= limit, f"file exceeds {limit} bytes: {path}"
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+def _text(path):
+    return _bounded(path).decode()
+data = _bounded(sys.argv[1], 24, head=True)
 assert data[:8] == b"\x89PNG\r\n\x1a\n", "splash is not a PNG"
 w, h = struct.unpack(">II", data[16:24])
 assert (w, h) == (640, 480), f"splash is {w}x{h}, isolinux wants 640x480"
@@ -225,8 +290,29 @@ PY
 
 # --- dry-run staging (stub binaries through the real stage script) ---
 python3 - "$MANIFEST" <<'PY' || FAIL=1
-import sys
-rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])
+import os, stat, sys
+def _bounded(path, limit=1048576, head=False):
+    # O_NONBLOCK + fstat: a fifo/huge file in the checked tree
+    # refuses instead of hanging the validator or loading whole.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        assert stat.S_ISREG(os.fstat(fd).st_mode), \
+            f"refusing to read non-regular file: {path}"
+        chunks, total = [], 0
+        want = limit if head else limit + 1
+        while total < want:
+            chunk = os.read(fd, min(65536, want - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        assert head or total <= limit, f"file exceeds {limit} bytes: {path}"
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+def _text(path):
+    return _bounded(path).decode()
+rows = [l.rstrip("\n").split("\t") for l in _text(sys.argv[1]).splitlines(True)
         if l.strip() and not l.startswith("#") and not l.startswith("id\t")]
 for _id, bin_, name, _group, cats, comment, nodisp, generic, mime, kw, args, _pkg, term in rows:
     assert name and generic and comment and cats.endswith(";"), bin_
@@ -244,13 +330,34 @@ for bin in $BINS; do
 done
 if sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" "$STAGE_TMP/includes.chroot"; then
   python3 - "$MANIFEST" "$STAGE_TMP/includes.chroot" <<'PY' || FAIL=1
-import pathlib, sys
-rows = [l.rstrip("\n").split("\t") for l in open(sys.argv[1])
+import os, pathlib, stat, sys
+def _bounded(path, limit=1048576, head=False):
+    # O_NONBLOCK + fstat: a fifo/huge file in the checked tree
+    # refuses instead of hanging the validator or loading whole.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        assert stat.S_ISREG(os.fstat(fd).st_mode), \
+            f"refusing to read non-regular file: {path}"
+        chunks, total = [], 0
+        want = limit if head else limit + 1
+        while total < want:
+            chunk = os.read(fd, min(65536, want - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        assert head or total <= limit, f"file exceeds {limit} bytes: {path}"
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+def _text(path):
+    return _bounded(path).decode()
+rows = [l.rstrip("\n").split("\t") for l in _text(sys.argv[1]).splitlines(True)
         if l.strip() and not l.startswith("#") and not l.startswith("id\t")]
 inc = pathlib.Path(sys.argv[2])
 for _id, bin_, name, _group, cats, comment, nodisp, generic, mime, kw, args, _pkg, term in rows:
     assert (inc / "usr/local/bin" / bin_).stat().st_mode & 0o111, bin_
-    text = (inc / "usr/share/applications" / f"{bin_}.desktop").read_text()
+    text = _text(inc / "usr/share/applications" / f"{bin_}.desktop")
     kv = dict(l.split("=", 1) for l in text.splitlines() if "=" in l)
     assert kv["Name"] == name and kv["Terminal"] == term, bin_
     assert kv["Exec"] == (f"{bin_} {args}" if args else bin_), bin_
@@ -269,12 +376,12 @@ for _id, bin_, name, _group, cats, comment, nodisp, generic, mime, kw, args, _pk
         assert kv["Icon"] == bin_, (bin_, kv.get("Icon"))
         staged = (inc / "usr/share/icons/hicolor/scalable/apps"
                   / f"{bin_}.svg")
-        assert staged.read_bytes() == (
-            root / "assets/icons/suite" / f"{asset}.svg").read_bytes(), bin_
+        assert _bounded(staged, 4194304) == _bounded(
+            root / "assets/icons/suite" / f"{asset}.svg", 4194304), bin_
     else:
         assert kv["Icon"] == "crabbyfiles", (bin_, kv.get("Icon"))
-skel = (inc / "etc/skel/.config/mimeapps.list").read_text()
-mirror = (inc / "usr/share/applications/mimeapps.list").read_text()
+skel = _text(inc / "etc/skel/.config/mimeapps.list")
+mirror = _text(inc / "usr/share/applications/mimeapps.list")
 assert skel == mirror, "system mimeapps.list must mirror skel"
 assert (inc / "usr/share/icons/hicolor/256x256/apps/crabbyfiles.png").is_file()
 print(f"dry-run staging: {len(rows)} binaries + desktop entries staged, mimeapps mirrored")
@@ -588,15 +695,36 @@ echo "branding hook: symlinked destinations replaced, conf.d link refused"
 
 # --- GRUB theme + boot-menu hook (fixture, idempotent) ---
 python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1
-import pathlib, re, struct, sys
+import os, pathlib, re, stat, struct, sys
+def _bounded(path, limit=1048576, head=False):
+    # O_NONBLOCK + fstat: a fifo/huge file in the checked tree
+    # refuses instead of hanging the validator or loading whole.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        assert stat.S_ISREG(os.fstat(fd).st_mode), \
+            f"refusing to read non-regular file: {path}"
+        chunks, total = [], 0
+        want = limit if head else limit + 1
+        while total < want:
+            chunk = os.read(fd, min(65536, want - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        assert head or total <= limit, f"file exceeds {limit} bytes: {path}"
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+def _text(path):
+    return _bounded(path).decode()
 theme_dir = pathlib.Path(sys.argv[1])
-text = (theme_dir / "theme.txt").read_text()
+text = _text(theme_dir / "theme.txt")
 assert text.count("{") == text.count("}"), "theme.txt braces unbalanced"
 assert 'desktop-image: "background.png"' in text, "theme has no background"
 assert "Crabby Linux (prototype, based on Debian)" in text, "theme title dishonest/missing"
 for ref in re.findall(r'"([A-Za-z0-9_.-]+\.png)"', text):
     assert (theme_dir / ref).is_file(), f"theme references missing {ref}"
-data = (theme_dir / "background.png").read_bytes()[:24]
+data = _bounded(theme_dir / "background.png", 24, head=True)
 assert data[:8] == b"\x89PNG\r\n\x1a\n", "GRUB background is not a PNG"
 w, h = struct.unpack(">II", data[16:24])
 assert (w, h) == (1024, 768), f"GRUB background is {w}x{h}, want 1024x768"

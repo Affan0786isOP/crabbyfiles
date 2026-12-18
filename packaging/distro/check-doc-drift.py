@@ -41,9 +41,11 @@ the clean tree passes and that a mutated binary count and a
 reintroduced stale claim are both caught.
 Exit 1 with one line per drift.
 """
+import os
 import pathlib
 import re
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -92,15 +94,38 @@ def read(root, rel, problems=None):
     an empty surface that could pass.
     """
     path = root / rel
-    if not path.is_file():
-        return None
+    # O_NONBLOCK + fstat regular-file check: a fifo planted at a
+    # checked surface (or swapped in after a stat) must refuse,
+    # never hang the checker on open. Symlink-to-regular is
+    # still followed, as before.
     try:
-        with path.open("rb") as fh:
-            data = fh.read(MAX_READ + 1)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return None
     except OSError as exc:
         if problems is not None:
             problems.append(f"{rel}: unreadable ({exc.strerror or exc})")
         return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if problems is not None:
+                problems.append(f"{rel}: refusing to read "
+                                "non-regular file")
+            return None
+        chunks, total = [], 0
+        while total < MAX_READ + 1:
+            chunk = os.read(fd, min(65536, MAX_READ + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+    except OSError as exc:
+        if problems is not None:
+            problems.append(f"{rel}: unreadable ({exc.strerror or exc})")
+        return None
+    finally:
+        os.close(fd)
     if len(data) > MAX_READ:
         if problems is not None:
             problems.append(f"{rel}: over {MAX_READ} bytes, refusing")
@@ -326,13 +351,22 @@ def self_test(root):
             f"self-test missed non-UTF-8 surface: {caught}"
 
         readme.write_text(original)
+        if hasattr(os, "mkfifo"):
+            readme.unlink()
+            os.mkfifo(readme)
+            caught = check(tree)
+            assert any("non-regular" in p for p in caught), \
+                f"self-test missed fifo surface: {caught}"
+            readme.unlink()
+            readme.write_text(original)
+
         draft = tree / "packaging/distro/ci-distro-iso.yml.draft"
         draft.write_text("name: stale draft\n")
         caught = check(tree)
         assert any("stale workflow draft" in p for p in caught), \
             f"self-test missed a workflow draft: {caught}"
     print("doc-drift self-test: clean tree passes, wrong count, "
-          "stale claim, non-UTF-8 surface and workflow draft caught")
+          "stale claim, non-UTF-8/fifo surface and workflow draft caught")
     return 0
 
 
