@@ -234,6 +234,11 @@ fn confine_parent(path: &Path, roots: &[PathBuf], what: &str) -> Result<PathBuf,
 /// is missing/unreadable or over the 4 MiB undo cap.
 fn snapshot_capped(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
+    // Regular files only: opening a FIFO/device would block
+    // forever waiting for a writer (cross-review #267).
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.by_ref()

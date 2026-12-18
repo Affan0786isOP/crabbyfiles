@@ -1,0 +1,33 @@
+{
+  "generated_from": "apps/clipboard/app.toml",
+  "name": "Crabby Clipboard",
+  "slug": "clipboard",
+  "tier": 3,
+  "pitch": "Clipboard history with search, pins, kind detection and sensitive-entry masking.",
+  "category": "clipboard",
+  "accent": "#9333EA",
+  "icon_master": "assets/icons/suite/crabby-clipboard.svg",
+  "path": "/apps/clipboard",
+  "page_status": "planned",
+  "screenshots_dir": "screenshots/apps/clipboard",
+  "platforms": [
+    "windows",
+    "linux",
+    "macos"
+  ],
+  "platform_status": "not-yet-standalone-released",
+  "version": "0.2.0",
+  "package_id": "crabby-clipboard",
+  "honest_limits": [
+    "Companion app (tier 3): page + bundled download, no solo launch.",
+    "No background watcher: capture is on-demand or poll-while-open, so copies made while closed are not recorded.",
+    "Secret detection is heuristic; sensitive entries are masked and never stored, but detection can miss or over-flag.",
+    "Store and backup are plain text (owner-only 0600 on Unix); sensitive entries are excluded, other history is readable by anyone with the file.",
+    "Real-OS clipboard interop and real screen-reader (Orca/Narrator/VoiceOver) proof still owed (see docs/TESTING_BACKLOG.md).",
+    "Chrome localized en/fr/de/es; status messages, transform names and relative times stay English pending native-speaker review.",
+    "Not yet released as a standalone download; no signing or store submission claimed.",
+    "No file associations are claimed and it is never a default handler."
+  ],
+  "long_description_status": "hand-written",
+  "long_description": "Crabby Clipboard is a clipboard history for the Crabby suite on Crabby's own UI engine: pure Rust, no webview, no frameworks, no telemetry. Capture is explicit (Capture now) or poll-while-open (Watch) \u2014 there is no background watcher, so copies made while the app is closed are not recorded, and the app says so. Entries are kind-detected (URL, email, path, colour, number, code, text), searchable with a small grammar (kind:, #pin, quoted phrases, -exclude), pinnable past retention, and transformable in a preview-before-apply strip. Sensitive-looking entries are masked everywhere by default, revealed only on demand for 30 seconds, never written to the on-disk store, and expire after an hour; ordinary entries expire after 30 days unless pinned. The store is a plain-text local file written atomically with owner-only permissions on Unix, with a last-good backup and itemised recovery reporting. Agents get semantic verbs behind permission and confirmation gates: sensitive content is masked in list/search, revealed only through an audited get with a separate grant, and never retained in undo tokens. Honest limits: secret detection is heuristic, the store is plain text (sensitive entries excluded), real-OS clipboard and screen-reader proof is still owed, chrome is localized en/fr/de/es while status messages and transform names stay English, and it is not yet released as a standalone download."
+}

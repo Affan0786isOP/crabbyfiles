@@ -13,6 +13,7 @@
 //! the agent API is a library facade, not a network endpoint.
 
 pub mod agent;
+pub mod i18n;
 pub mod model;
 pub mod persist;
 pub mod transform;
