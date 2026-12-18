@@ -45,6 +45,7 @@ pub mod profile;
 pub mod qmp;
 pub mod qmp_transport;
 pub mod spice;
+pub mod swtpm;
 mod textfmt;
 pub mod vfio;
 pub mod virtio_serial;
@@ -122,6 +123,7 @@ pub use qmp::{
 pub use qmp_transport::qmp_exchange;
 pub use qmp_transport::{qmp_exec_unix, render_json, QmpOutcome, MAX_QMP_MESSAGES};
 pub use spice::{plan_spice, SpiceDisplay, SpiceListen, SpicePlan, SpiceRequest};
+pub use swtpm::{detect_swtpm, parse_swtpm_argv, plan_swtpm, SwtpmSpec, SwtpmSupervisor};
 pub use vfio::{
     execute_vfio_steps, load_prepared_state, parse_prepared_state, plan_passthrough,
     probe_iommu_groups, render_prepared_state, restore_steps_for, save_prepared_state, IommuGroup,
@@ -133,10 +135,10 @@ pub use virtio_serial::{
 };
 pub use vm::{
     build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,
-    snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path, ClipboardPolicy, GuestOs,
-    GuestWindowState, HostCaps, HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind,
-    LookingGlassVm, SeamlessVmSpec, SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan,
-    VmState,
+    snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path, ClipboardPolicy, FirmwareSpec,
+    GuestOs, GuestWindowState, HostCaps, HostOs, HypervisorAvailability, HypervisorCap,
+    HypervisorKind, LookingGlassVm, SeamlessVmSpec, SharedFolder, SharedFolderBackend,
+    SnapshotPolicy, VmPlan, VmState,
 };
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,

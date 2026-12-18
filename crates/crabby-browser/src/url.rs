@@ -25,6 +25,7 @@ pub enum InternalPage {
     ReadingList,
     Downloads,
     Settings,
+    Permissions,
     About,
 }
 
@@ -37,6 +38,7 @@ impl InternalPage {
             InternalPage::ReadingList => "crabby://reading-list",
             InternalPage::Downloads => "crabby://downloads",
             InternalPage::Settings => "crabby://settings",
+            InternalPage::Permissions => "crabby://permissions",
             InternalPage::About => "crabby://about",
         }
     }
@@ -48,6 +50,7 @@ impl InternalPage {
             InternalPage::ReadingList => "Reading List",
             InternalPage::Downloads => "Downloads",
             InternalPage::Settings => "Settings",
+            InternalPage::Permissions => "Site Permissions",
             InternalPage::About => "About Crabby Browser",
         }
     }
@@ -59,11 +62,12 @@ impl InternalPage {
             "reading-list" | "reading" => InternalPage::ReadingList,
             "downloads" => InternalPage::Downloads,
             "settings" | "privacy" => InternalPage::Settings,
+            "permissions" | "site-permissions" => InternalPage::Permissions,
             "about" => InternalPage::About,
             _ => return None,
         })
     }
-    pub fn all() -> [InternalPage; 7] {
+    pub fn all() -> [InternalPage; 8] {
         [
             InternalPage::Start,
             InternalPage::History,
@@ -71,6 +75,7 @@ impl InternalPage {
             InternalPage::ReadingList,
             InternalPage::Downloads,
             InternalPage::Settings,
+            InternalPage::Permissions,
             InternalPage::About,
         ]
     }
@@ -785,7 +790,7 @@ mod tests {
             Address::Internal(InternalPage::ReadingList)
         );
         assert_eq!(InternalPage::ReadingList.url(), "crabby://reading-list");
-        assert_eq!(InternalPage::all().len(), 7);
+        assert_eq!(InternalPage::all().len(), 8);
         for page in InternalPage::all() {
             assert_eq!(
                 parse_address(page.url(), SearchEngine::DuckDuckGo),

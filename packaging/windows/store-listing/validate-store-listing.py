@@ -118,8 +118,18 @@ def validate(listing, repo=REPO):
 
 
 def main(argv):
-    path = Path(argv[1]) if len(argv) > 1 else HERE / "listing.json"
-    listing = json.loads(path.read_text())
+    args = argv[1:]
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        print("usage: validate-store-listing.py [listing.json]",
+              file=sys.stderr)
+        return 2
+    path = Path(args[0]) if args else HERE / "listing.json"
+    try:
+        listing = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        print(f"Store listing NOT submittable: cannot read "
+              f"{path}: {e}")
+        return 1
     problems = validate(listing)
     if problems:
         print(f"Store listing NOT submittable ({len(problems)} problem(s)):")

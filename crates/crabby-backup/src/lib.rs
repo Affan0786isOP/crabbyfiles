@@ -186,6 +186,12 @@ pub use encryption::{
     is_encrypted_file, EncryptedHeader,
 };
 pub mod compare;
+pub mod diffplan;
+pub use diffplan::{
+    diff_manifests_detailed, diff_snapshots_detailed, dry_run_restore, parse_conflict_policy,
+    summarize_plan, EntryKind, KeptNewer, KeptNewerReason, KindChange, LargestChange, MovedFile,
+    RestoreDryRun, SnapshotDiffDetail, MAX_LARGEST_CHANGES,
+};
 pub mod excludes;
 pub use excludes::{ExcludePattern, ExcludeSet};
 pub mod daemon;
@@ -3068,6 +3074,11 @@ pub enum ConflictPolicy {
     KeepBoth,
     /// Refuse the whole restore if anything would be overwritten.
     FailOnConflict,
+    /// Overwrite only when the snapshot copy is strictly newer
+    /// (recorded mtime) than the existing target file. A newer,
+    /// equal-mtime or unknown-age target is kept; symlinks have
+    /// no recorded age, so a different existing link is kept.
+    KeepNewer,
 }
 
 impl ConflictPolicy {
@@ -3077,6 +3088,7 @@ impl ConflictPolicy {
             ConflictPolicy::SkipExisting => "Skip existing",
             ConflictPolicy::KeepBoth => "Keep both (rename)",
             ConflictPolicy::FailOnConflict => "Fail on conflict",
+            ConflictPolicy::KeepNewer => "Keep newer",
         }
     }
 }
@@ -3471,6 +3483,24 @@ pub fn plan_restore(
                     destination = keep_both_name(&destination);
                     RestoreActionKind::Rename
                 }
+                ConflictPolicy::KeepNewer => {
+                    // Only a strictly newer snapshot copy replaces
+                    // an existing regular file. Equal mtime with
+                    // different bytes, unknown snapshot age (0),
+                    // an unreadable target mtime, or a non-file
+                    // target all keep what is there: age must
+                    // prove the overwrite, never guess it.
+                    let target_mtime = fs::symlink_metadata(&destination)
+                        .ok()
+                        .filter(|md| md.is_file() && !md.file_type().is_symlink())
+                        .map(|md| modified_unix(&md))
+                        .unwrap_or(0);
+                    if f.modified_unix != 0 && target_mtime != 0 && f.modified_unix > target_mtime {
+                        RestoreActionKind::Overwrite
+                    } else {
+                        RestoreActionKind::Skip
+                    }
+                }
             }
         };
         actions.push(RestoreAction {
@@ -3619,11 +3649,16 @@ pub fn plan_restore(
                                 destination = keep_both_name(&destination);
                                 RestoreLinkActionKind::Rename
                             }
+                            // Links record no mtime, so age can
+                            // never prove a replacement.
+                            ConflictPolicy::KeepNewer => RestoreLinkActionKind::Skip,
                         }
                     }
                 }
                 Ok(_) => match policy {
-                    ConflictPolicy::SkipExisting => RestoreLinkActionKind::Skip,
+                    ConflictPolicy::SkipExisting | ConflictPolicy::KeepNewer => {
+                        RestoreLinkActionKind::Skip
+                    }
                     ConflictPolicy::KeepBoth => {
                         destination = keep_both_name(&destination);
                         RestoreLinkActionKind::Rename
@@ -4482,6 +4517,21 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                     a.destination.display()
                 ))
             }
+            RestoreActionKind::Overwrite if plan.policy == ConflictPolicy::KeepNewer => {
+                // The overwrite was justified by age at planning
+                // time; if the target has since become newer
+                // than (or as new as) the snapshot copy, that
+                // justification is gone.
+                let target_mtime = fs::symlink_metadata(&a.destination)
+                    .map(|md| modified_unix(&md))
+                    .unwrap_or(0);
+                if a.modified_unix == 0 || target_mtime == 0 || target_mtime >= a.modified_unix {
+                    return invalid(format!(
+                        "restore refused: {} is no longer older than the snapshot copy; re-plan",
+                        a.destination.display()
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -4705,7 +4755,10 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 }
                 RestoreLinkActionKind::Skip => {
                     let honest_skip = same_link
-                        || (plan.policy == ConflictPolicy::SkipExisting && existing.is_some());
+                        || (matches!(
+                            plan.policy,
+                            ConflictPolicy::SkipExisting | ConflictPolicy::KeepNewer
+                        ) && existing.is_some());
                     if !honest_skip {
                         return invalid(format!(
                             "restore refused: {} changed since planning; re-plan",
@@ -5268,6 +5321,22 @@ pub struct Args {
     pub timeline_quota: Option<u64>,
     /// `--timeline-limit <n>`: bound listed rows (default 20).
     pub timeline_limit: Option<usize>,
+    /// `--diff <id>`: snapshot diff with moved-file detection
+    /// for a job (default: previous -> latest snapshot).
+    pub diff: Option<String>,
+    /// `--diff-from <snapshot-id>` / `--diff-to <snapshot-id>`.
+    pub diff_from: Option<String>,
+    pub diff_to: Option<String>,
+    /// `--diff-limit <n>`: bound listed rows (default 20).
+    pub diff_limit: Option<usize>,
+    /// `--restore-plan <id>`: dry-run restore report for a job
+    /// (writes nothing; `--destination` is the target folder).
+    pub restore_plan: Option<String>,
+    /// `--restore-snapshot <snapshot-id>` (default: latest).
+    pub restore_snapshot: Option<String>,
+    /// `--policy <keep-newer|overwrite|skip|keep-both|fail>`
+    /// for `--restore-plan` (default keep-newer).
+    pub restore_policy: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5432,6 +5501,55 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 a.timeline_limit = Some(v.parse().map_err(|_| {
                     BackupError::Invalid(format!("--timeline-limit needs a row count, got {v:?}"))
                 })?);
+            }
+            "--diff" => {
+                a.diff = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--diff needs a job id".into()))?,
+                );
+            }
+            "--diff-from" => {
+                a.diff_from = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--diff-from needs a snapshot id".into())
+                })?);
+            }
+            "--diff-to" => {
+                a.diff_to =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--diff-to needs a snapshot id".into())
+                    })?);
+            }
+            "--diff-limit" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid("--diff-limit needs a row count".into()))?;
+                a.diff_limit = Some(v.parse().map_err(|_| {
+                    BackupError::Invalid(format!("--diff-limit needs a row count, got {v:?}"))
+                })?);
+            }
+            "--restore-plan" => {
+                a.restore_plan =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--restore-plan needs a job id".into())
+                    })?);
+            }
+            "--restore-snapshot" => {
+                a.restore_snapshot = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--restore-snapshot needs a snapshot id".into())
+                })?);
+            }
+            "--policy" => {
+                let v = it.next().ok_or_else(|| {
+                    BackupError::Invalid(
+                        "--policy needs keep-newer|overwrite|skip|keep-both|fail".into(),
+                    )
+                })?;
+                if crate::diffplan::parse_conflict_policy(&v).is_none() {
+                    return Err(BackupError::Invalid(format!(
+                        "unknown --policy {v:?} (keep-newer|overwrite|skip|keep-both|fail)"
+                    )));
+                }
+                a.restore_policy = Some(v);
             }
             "--destination" => {
                 a.destination =
