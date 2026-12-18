@@ -1021,3 +1021,28 @@ app, the testing still owed before the app can be called done.
       drag/drop highlight, overflow flyout, settings search
       overlay); real-input drag proof Win/Mac; Settings GUI
       chord-capture surface
+
+## Chief Leap-8 bundles (2026-12-18 cycle, catalog 505 -> 518)
+- [ ] Explorer Leap-8 checksum: Tools-menu + status
+      Light/Dark/Glass screenshots (create/verify entries,
+      created/skipped/exists/truncated/empty/clean/failed
+      status states); real-input create + verify on a real
+      folder (incl. existing-manifest refusal and a tampered
+      file reporting mismatch)
+- [ ] Mail Leap-8 sender authentication: reading-pane auth
+      banner Light/Dark/Glass screenshots (verified/caution/
+      failed/unknown + display-name warning states); needs
+      imported mail carrying real Authentication-Results /
+      DKIM-Signature headers (demo mail has none)
+- [ ] Browser Leap-8 tab groups: Glass trio (group chips,
+      collapsed group, group-by-site result) plus gallery
+      indexing of the new shots; chip-click real input
+      (collapse/expand, rename/color via menu, close group)
+- [ ] Store Leap-8 signed relations: GUI detail surface for
+      depends/conflicts lines + install-gate refusal/allow
+      states (screenshot Light/Dark/Glass); docs/UPDATES.md
+      lines for the signed-manifest relations + gate
+- [ ] Shell/Settings Leap-8 Search overlay: GUI render/drive
+      wiring of the overlay model (open, type, filter chips,
+      keyboard navigation, activate result) plus
+      Light/Dark/Glass screenshots
