@@ -289,6 +289,10 @@ struct Shell {
     /// Chord -> action map (core::ShortcutRegistry); defaults
     /// mirror the key handler, persisted overrides load here.
     shortcuts: ShortcutRegistry,
+    /// In-progress Settings chord capture (Personalization >
+    /// Keyboard shortcuts); nothing persists until Enter
+    /// confirms a valid chord, Escape cancels.
+    shortcut_edit: Option<ShortcutEditSession>,
     /// Settings back/forward page history (Alt+Left/Right),
     /// persisted across sessions.
     settings_nav: crabby_shell::settings_core::SettingsNavHistory,
@@ -435,6 +439,11 @@ impl Shell {
             locale: ShellLocale::from_env(),
             launch_history: LaunchHistory::load_from(&launch_history_path(&data_dir())),
             shortcuts: ShortcutRegistry::load_from(&shortcuts_path(&data_dir())),
+            // Screenshot QA: preselect a capture session.
+            shortcut_edit: std::env::var("CRABBY_SHELL_SHORTCUT_EDIT")
+                .ok()
+                .and_then(|id| ShellAction::from_id(id.trim()))
+                .map(ShortcutEditSession::new),
             settings_nav: crabby_shell::settings_core::SettingsNavHistory::load_from(
                 &crabby_shell::settings_core::settings_nav_path(&data_dir()),
             ),
@@ -1029,7 +1038,41 @@ impl Shell {
             }
             return;
         }
+        // Shell-owned Personalization rows (shortcut reset /
+        // launch-history clear) confirm through the same
+        // dialog but execute here, not in core settings.
+        match pending.id.as_str() {
+            "shell.reset_shortcuts" => {
+                self.shortcuts.reset_all();
+                self.shortcut_edit = None;
+                self.status = match self.shortcuts.save_to(&shortcuts_path(&data_dir())) {
+                    Ok(()) => "Keyboard shortcuts reset to defaults".into(),
+                    Err(e) => format!("Could not save shortcuts: {e}"),
+                };
+                return;
+            }
+            "shell.clear_launch_history" => {
+                let n = self.launch_history.len();
+                self.launch_history.clear();
+                self.status = match self
+                    .launch_history
+                    .save_to(&launch_history_path(&data_dir()))
+                {
+                    Ok(()) => format!("Cleared {n} launch-history record(s)"),
+                    Err(e) => format!("Could not save launch history: {e}"),
+                };
+                return;
+            }
+            _ => {}
+        }
         self.execute_settings_action(&pending.id, pending.action, pending.choice_value);
+    }
+
+    fn persist_shortcuts(&mut self, done: String) {
+        self.status = match self.shortcuts.save_to(&shortcuts_path(&data_dir())) {
+            Ok(()) => done,
+            Err(e) => format!("Could not save shortcuts: {e}"),
+        };
     }
 
     /// Persist + apply one confirmed (or non-consequential) Settings
@@ -5340,6 +5383,9 @@ fn settings_rows(shell: &Shell) -> Vec<settings::Row> {
             shell.category,
             &shell.snapshot,
         ));
+        if shell.category == Category::Personalization {
+            rows.extend(shell_settings_rows(shell));
+        }
         rows
     } else {
         // Core pages first: searching "firewall" or "sistema"
@@ -5394,7 +5440,163 @@ fn settings_search_hits(shell: &Shell) -> Vec<settings_registry::SearchHit> {
             all.push((cat, row));
         }
     }
+    for row in shell_settings_rows(shell) {
+        all.push((Category::Personalization, row));
+    }
     settings_registry::search(&shell.settings_query, &all)
+}
+
+/// Shell-owned Personalization rows: keyboard-shortcut
+/// editing (chord capture via `ShortcutEditSession`, the same
+/// model as the `settings shortcuts` CLI) plus Recommended
+/// launch-history clearing. Ids are `shell.*`, intercepted in
+/// the Settings click/confirm paths; they are not core
+/// settings and never reach `settings::apply`.
+fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
+    let mut rows = vec![settings::Row {
+        id: "shell.shortcuts.__header".into(),
+        label: "Keyboard shortcuts".into(),
+        desc: "Change a shortcut, then press the new key combination. Enter confirms, Esc cancels, Delete unbinds.".into(),
+        kind: RowKind::Info("Shell".into()),
+    }];
+    for action in ShellAction::all() {
+        let capturing = shell
+            .shortcut_edit
+            .as_ref()
+            .is_some_and(|e| e.action == action);
+        let current = shell
+            .shortcuts
+            .chord_for(action)
+            .map(|c| c.display())
+            .unwrap_or_else(|| "Unbound".into());
+        let desc = if capturing {
+            match shell.shortcut_edit.as_ref().and_then(|e| e.captured()) {
+                Some(chord) => {
+                    format!("Captured {} - Enter confirms, Esc cancels", chord.display())
+                }
+                None => "Press a key combination now (Esc cancels)".into(),
+            }
+        } else if shell.shortcuts.is_modified(action) {
+            format!("Keyboard shortcuts: {current} (modified from default)")
+        } else {
+            format!("Keyboard shortcuts: {current}")
+        };
+        rows.push(settings::Row {
+            id: format!("shell.shortcut.{}", action.id()),
+            label: action.label(),
+            desc,
+            kind: RowKind::Button {
+                label: if capturing {
+                    "Listening...".into()
+                } else {
+                    "Change".into()
+                },
+                danger: false,
+            },
+        });
+    }
+    rows.push(settings::Row {
+        id: "shell.reset_shortcuts".into(),
+        label: "Reset keyboard shortcuts".into(),
+        desc: "Restore every shell shortcut to its default chord".into(),
+        kind: RowKind::Button {
+            label: "Reset".into(),
+            danger: false,
+        },
+    });
+    rows.push(settings::Row {
+        id: "shell.clear_launch_history".into(),
+        label: "Clear Recommended history".into(),
+        desc: format!(
+            "{} launch record(s) feed Start Recommended frecency",
+            shell.launch_history.len()
+        ),
+        kind: RowKind::Button {
+            label: "Clear".into(),
+            danger: true,
+        },
+    });
+    rows
+}
+
+/// Platform key -> chord key name (`None` for keys a chord
+/// cannot name, e.g. unknown codes).
+fn chord_key_name(key: Key) -> Option<String> {
+    Some(match key {
+        Key::Char(c) => c.to_ascii_lowercase().to_string(),
+        Key::Enter => "enter".into(),
+        Key::Escape => "escape".into(),
+        Key::Backspace => "backspace".into(),
+        Key::Delete => "delete".into(),
+        Key::Tab => "tab".into(),
+        Key::Space => "space".into(),
+        Key::Left => "left".into(),
+        Key::Right => "right".into(),
+        Key::Up => "up".into(),
+        Key::Down => "down".into(),
+        Key::Home => "home".into(),
+        Key::End => "end".into(),
+        Key::PageUp => "pageup".into(),
+        Key::PageDown => "pagedown".into(),
+        Key::F(n) => format!("f{n}"),
+        Key::Unknown(_) => return None,
+    })
+}
+
+enum ShortcutCapture {
+    Cancelled,
+    /// Chord applied to the registry; caller persists.
+    Confirmed(Chord),
+    /// Binding removed; caller persists.
+    Unbound,
+    /// Inline problem to show; session stays open.
+    Problem(String),
+    /// Valid chord captured; waiting for Enter.
+    Captured(Chord),
+}
+
+/// One key press inside a Settings chord-capture session.
+/// Plain Escape cancels, plain Enter confirms a captured
+/// chord, plain Delete unbinds; anything else is captured
+/// (with its modifiers) and validated by the session model,
+/// so reserved/conflicting chords refuse inline and leave
+/// the registry untouched.
+fn apply_shortcut_capture(
+    edit: &mut ShortcutEditSession,
+    registry: &mut ShortcutRegistry,
+    key: Key,
+    modifiers: platform::Modifiers,
+) -> ShortcutCapture {
+    let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.meta;
+    match key {
+        Key::Escape if plain => ShortcutCapture::Cancelled,
+        Key::Enter if plain => match edit.confirm(registry) {
+            Ok(chord) => ShortcutCapture::Confirmed(chord),
+            Err(problem) => ShortcutCapture::Problem(problem),
+        },
+        Key::Delete if plain => {
+            registry.unbind(edit.action);
+            ShortcutCapture::Unbound
+        }
+        _ => {
+            let Some(name) = chord_key_name(key) else {
+                return ShortcutCapture::Problem("That key cannot be part of a shortcut".into());
+            };
+            let Some(chord) = Chord::new(
+                modifiers.ctrl,
+                modifiers.alt,
+                modifiers.shift,
+                modifiers.meta,
+                &name,
+            ) else {
+                return ShortcutCapture::Problem("That key cannot be part of a shortcut".into());
+            };
+            match edit.capture(registry, chord.clone()) {
+                Some(problem) => ShortcutCapture::Problem(problem),
+                None => ShortcutCapture::Captured(chord),
+            }
+        }
+    }
 }
 
 struct SettingsLayout {
@@ -6765,6 +6967,62 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     }
                     return;
                 }
+                // Shell-owned rows (shortcuts / launch history)
+                // act in place; from search they first land on
+                // Personalization so capture state is visible.
+                if row.id.starts_with("shell.") {
+                    if searching {
+                        shell.category = Category::Personalization;
+                        shell.settings_query.clear();
+                        shell.settings_scroll = 0;
+                        return;
+                    }
+                    if lay.button_rect(rr).contains(pt) {
+                        if let Some(action) = row
+                            .id
+                            .strip_prefix("shell.shortcut.")
+                            .and_then(ShellAction::from_id)
+                        {
+                            shell.shortcut_edit = Some(ShortcutEditSession::new(action));
+                            shell.status = format!(
+                                "Press a key combination for {} (Esc cancels, Delete unbinds)",
+                                action.label()
+                            );
+                        } else if row.id == "shell.reset_shortcuts" {
+                            shell.pending_confirm = Some(PendingConfirm {
+                                id: row.id.clone(),
+                                action: Action::Press,
+                                choice_value: None,
+                                confirmation: Confirmation {
+                                    title: "Reset keyboard shortcuts?".into(),
+                                    body: "Every shell shortcut returns to its default chord. Custom bindings are lost.".into(),
+                                    confirm_label: "Reset".into(),
+                                    danger: false,
+                                },
+                                reset_category: None,
+                                ext_row: None,
+                            });
+                        } else if row.id == "shell.clear_launch_history" {
+                            shell.pending_confirm = Some(PendingConfirm {
+                                id: row.id.clone(),
+                                action: Action::Press,
+                                choice_value: None,
+                                confirmation: Confirmation {
+                                    title: "Clear Recommended history?".into(),
+                                    body: format!(
+                                        "{} launch record(s) are removed; Start Recommended starts fresh. Installed apps are not changed.",
+                                        shell.launch_history.len()
+                                    ),
+                                    confirm_label: "Clear".into(),
+                                    danger: true,
+                                },
+                                reset_category: None,
+                                ext_row: None,
+                            });
+                        }
+                    }
+                    return;
+                }
                 // A search hit deep-links to its category and row.
                 if searching {
                     if let Some(hit) = settings_search_hits(shell)
@@ -7996,7 +8254,7 @@ fn main() {
                     shell.query.push_str(&s);
                     shell.selected = 0;
                     shell.page = 0;
-                } else if shell.view == View::Control {
+                } else if shell.view == View::Control && shell.shortcut_edit.is_none() {
                     shell.settings_query.push_str(&s);
                     shell.settings_scroll = 0;
                 } else if shell.view == View::Calculator {
@@ -8010,6 +8268,40 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => match key {
+                // Settings chord capture swallows the press:
+                // a rebound chord must not also trigger the
+                // action it currently owns while being edited.
+                key if shell.view == View::Control && shell.shortcut_edit.is_some() => {
+                    let mut edit = shell.shortcut_edit.take().unwrap();
+                    let action = edit.action;
+                    match apply_shortcut_capture(&mut edit, &mut shell.shortcuts, key, modifiers) {
+                        ShortcutCapture::Cancelled => {
+                            shell.status = "Shortcut change cancelled".into();
+                        }
+                        ShortcutCapture::Confirmed(chord) => {
+                            shell.persist_shortcuts(format!(
+                                "{} is now {}",
+                                action.label(),
+                                chord.display()
+                            ));
+                        }
+                        ShortcutCapture::Unbound => {
+                            shell.persist_shortcuts(format!("{} unbound", action.label()));
+                        }
+                        ShortcutCapture::Problem(problem) => {
+                            shell.status = problem;
+                            shell.shortcut_edit = Some(edit);
+                        }
+                        ShortcutCapture::Captured(chord) => {
+                            shell.status = format!(
+                                "{} for {} - Enter confirms, Esc cancels",
+                                chord.display(),
+                                action.label()
+                            );
+                            shell.shortcut_edit = Some(edit);
+                        }
+                    }
+                }
                 // Alt-Tab / Super-Tab switcher. The Alt arm
                 // resolves through the ShortcutRegistry, so a
                 // rebound/unbound alt-tab chord is honored;
@@ -8718,5 +9010,107 @@ mod layout_tests {
         let (col, row) = desktop_cell_at(Point::new(99999.0, 99999.0), 1280.0, 800.0, 56.0);
         assert!(col < desktop_cols(1280.0));
         assert!((row as usize) < desktop_rows(800.0, 56.0).max(1));
+    }
+
+    #[test]
+    fn leap7_shortcut_capture_surface() {
+        // Rows: every bindable action plus reset/clear, all
+        // shell-owned ids, capturing state reflected.
+        let mut shell = Shell::new(View::Control);
+        shell.category = Category::Personalization;
+        let rows = shell_settings_rows(&shell);
+        assert_eq!(rows.len(), ShellAction::all().len() + 3);
+        assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
+        assert!(rows
+            .iter()
+            .any(|r| r.id == "shell.shortcut.refresh-desktop"));
+        assert!(rows.iter().any(|r| r.id == "shell.clear_launch_history"));
+        shell.shortcut_edit = Some(ShortcutEditSession::new(ShellAction::RefreshDesktop));
+        let rows = shell_settings_rows(&shell);
+        let row = rows
+            .iter()
+            .find(|r| r.id == "shell.shortcut.refresh-desktop")
+            .unwrap();
+        assert!(row.desc.contains("Press a key combination"), "{}", row.desc);
+        // Search finds the shortcut rows too.
+        shell.settings_query = "keyboard shortcuts".into();
+        assert!(settings_search_hits(&shell)
+            .iter()
+            .any(|h| h.row.id.starts_with("shell.shortcut.")));
+
+        // Capture flow against a fresh registry: conflict and
+        // reserved chords refuse inline, valid chord confirms
+        // only on Enter, Escape cancels, Delete unbinds.
+        let none = platform::Modifiers::NONE;
+        let ctrl_alt = platform::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..platform::Modifiers::NONE
+        };
+        let mut reg = ShortcutRegistry::defaults();
+        let before = reg.chord_for(ShellAction::RefreshDesktop).cloned();
+        let mut edit = ShortcutEditSession::new(ShellAction::RefreshDesktop);
+        // Ctrl+Alt+Delete is reserved.
+        assert!(matches!(
+            apply_shortcut_capture(&mut edit, &mut reg, Key::Delete, ctrl_alt),
+            ShortcutCapture::Problem(_)
+        ));
+        assert_eq!(reg.chord_for(ShellAction::RefreshDesktop).cloned(), before);
+        // Enter with only a refused capture cannot confirm it.
+        assert!(matches!(
+            apply_shortcut_capture(&mut edit, &mut reg, Key::Enter, none),
+            ShortcutCapture::Problem(_)
+        ));
+        assert_eq!(reg.chord_for(ShellAction::RefreshDesktop).cloned(), before);
+        // A chord owned by another action conflicts.
+        let owner_chord = reg.chord_for(ShellAction::WorkspacePrev).cloned().unwrap();
+        let mut edit = ShortcutEditSession::new(ShellAction::RefreshDesktop);
+        assert!(matches!(
+            apply_shortcut_capture(
+                &mut edit,
+                &mut reg,
+                Key::Left,
+                platform::Modifiers {
+                    ctrl: owner_chord.ctrl,
+                    alt: owner_chord.alt,
+                    shift: owner_chord.shift,
+                    meta: owner_chord.super_key,
+                },
+            ),
+            ShortcutCapture::Problem(_)
+        ));
+        // Valid capture, then Enter confirms.
+        let mut edit = ShortcutEditSession::new(ShellAction::RefreshDesktop);
+        assert!(matches!(
+            apply_shortcut_capture(&mut edit, &mut reg, Key::Char('r'), ctrl_alt),
+            ShortcutCapture::Captured(_)
+        ));
+        assert_eq!(reg.chord_for(ShellAction::RefreshDesktop).cloned(), before);
+        assert!(matches!(
+            apply_shortcut_capture(&mut edit, &mut reg, Key::Enter, none),
+            ShortcutCapture::Confirmed(_)
+        ));
+        assert_eq!(
+            reg.chord_for(ShellAction::RefreshDesktop)
+                .map(|c| c.display()),
+            Some("Ctrl+Alt+R".into())
+        );
+        // Escape cancels without touching the registry.
+        let mut edit = ShortcutEditSession::new(ShellAction::RefreshDesktop);
+        assert!(matches!(
+            apply_shortcut_capture(&mut edit, &mut reg, Key::Escape, none),
+            ShortcutCapture::Cancelled
+        ));
+        // Plain Delete unbinds.
+        let mut edit = ShortcutEditSession::new(ShellAction::RefreshDesktop);
+        assert!(matches!(
+            apply_shortcut_capture(&mut edit, &mut reg, Key::Delete, none),
+            ShortcutCapture::Unbound
+        ));
+        assert!(reg.chord_for(ShellAction::RefreshDesktop).is_none());
+        // Key-name mapping covers the bindable set.
+        assert_eq!(chord_key_name(Key::F(5)).as_deref(), Some("f5"));
+        assert_eq!(chord_key_name(Key::Tab).as_deref(), Some("tab"));
+        assert_eq!(chord_key_name(Key::Unknown(7)), None);
     }
 }
