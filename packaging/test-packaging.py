@@ -23,6 +23,9 @@ where:
 - android/check-android.py passes, and fails on a fixture whose
   Protocol.kt frame kind drifts from crates/core/src/nearby.rs
   (static lockstep only -- Gradle/device build still owed);
+- every repo path referenced by a workflow file (run scripts,
+  path filters) exists / glob-matches, so a rename cannot
+  silently break a CI trigger or step;
 - Linux install.sh --suite=all into a temp CRABBY_PREFIX:
   every catalog binary + .desktop, shell surfaces and the
   headless agent tools NoDisplay,
@@ -52,8 +55,10 @@ real-hardware Windows smoke remain manual (installer-notes.md).
 
 Stdlib only. Exit 1 on the first failed assertion batch.
 """
+import glob as globmod
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -619,6 +624,45 @@ def test_workflow_wiring():
     check("CRABBY_BOOT_OK" in qemu and "crabby.smoke=1" in qemu,
           "qemu-boot-test.sh asserts the boot-smoke marker")
 
+# Leading boundary: install-layout paths such as
+# result/share/icons/hicolor/scalable/apps/crabbyfiles.svg are
+# build outputs, not repo paths.
+WORKFLOW_PATH_RE = re.compile(
+    r"(?<![\w/.-])(?:packaging|tools|android|crates|docs|assets|"
+    r"screenshots|apps|brand|examples|research)/[A-Za-z0-9_./*-]+")
+
+
+def workflow_path_problems(text):
+    """Repo paths a workflow references (run scripts, path filters)
+    that no longer exist. A rename would otherwise silently break
+    a CI trigger or step; globs must match at least one path."""
+    problems = []
+    for ref in sorted(set(WORKFLOW_PATH_RE.findall(text))):
+        ref = ref.rstrip(".,:")
+        if "*" in ref:
+            if not globmod.glob(str(ROOT / ref)):
+                problems.append(ref)
+        elif not (ROOT / ref).exists():
+            problems.append(ref)
+    return problems
+
+
+def test_workflow_paths():
+    workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    check(bool(workflows), "workflow files present")
+    for wf in workflows:
+        problems = workflow_path_problems(wf.read_text())
+        check(not problems,
+              f"{wf.name}: every referenced repo path exists"
+              + (f" (missing: {', '.join(problems)})" if problems else ""))
+    # The guard itself: a renamed script / dead glob is caught.
+    check(workflow_path_problems(
+        "run: python packaging/no-such-checker.py\n"
+        "paths: ['docs/NO_SUCH_*.md']") ==
+        ["docs/NO_SUCH_*.md", "packaging/no-such-checker.py"],
+        "workflow path pin catches missing path + dead glob")
+
+
 def main():
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
@@ -626,6 +670,7 @@ def main():
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
         test_workflow_wiring()
+        test_workflow_paths()
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
