@@ -23,6 +23,7 @@ pub mod agent;
 pub mod ewmh;
 pub mod ewmh_control;
 pub mod model;
+pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod probe;
 pub mod shortcuts;
@@ -43,6 +44,10 @@ pub use model::{
     SnapLayout, SnapZone, Window, WindowState, Wm, Workspace,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use persist::{
+    alt_tab_filter, deserialize_wm, load_wm, save_wm, serialize_wm, workspace_overview,
+    RestoreReport, WorkspaceCard,
+};
 pub use probe::{probe_host, SessionKind, SessionProbe};
 pub use shortcuts::{Chord, ShortcutRegistry, WmAction};
 
