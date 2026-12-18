@@ -22,7 +22,9 @@
 # crates/platform/src/shell.rs is here because
 # check-shell-integration.py pins the packaged Linux
 # shell-integration copies to its generated templates.
-# android/**, crates/core/src/nearby.rs and
+# crates/crabby-suite-ui/src/icons.rs is here because
+# assets/check-icons.py pins the suite SVG inventory to
+# SUITE_ICONS there. android/**, crates/core/src/nearby.rs and
 # crates/crabby-nearby-jni/** are here because
 # android/check-android.py pins the Android companion's
 # protocol/JNI/manifest to those Rust sources.
@@ -54,6 +56,7 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "crates/crabby-suite-ui/src/icons.rs"
   pull_request:
     paths:
       - "packaging/**"
@@ -77,6 +80,7 @@ on:
       - "android/**"
       - "crates/core/src/nearby.rs"
       - "crates/crabby-nearby-jni/**"
+      - "crates/crabby-suite-ui/src/icons.rs"
   workflow_dispatch:
     inputs:
       full_installer:
@@ -105,6 +109,8 @@ jobs:
         run: python3 packaging/aur/check-aur.py
       - name: Android companion lockstep (static, no SDK)
         run: python3 android/check-android.py
+      - name: Icon assets match size/inventory claims
+        run: python3 assets/check-icons.py
       - name: Distro profile validates against the catalog
         run: sh packaging/distro/validate-distro.sh
       - name: Functional install/uninstall tests (temp prefix)
