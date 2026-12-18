@@ -30,6 +30,9 @@
 
 use std::path::PathBuf;
 
+use crate::notification_digest::{
+    plan_notification_digest, validate_digest_policy, DigestClock, DigestPlan, DigestPolicy,
+};
 use crate::session_restore::{
     assess_session_health, plan_session_restore, RestoreEnvironment, SavedSession, SessionHealth,
     SessionRestorePlan, SessionRestorePolicy,
@@ -462,6 +465,14 @@ impl AgentApi {
             "Plan restoring the previous login session in paced waves (host executes; crash-loop apps quarantined)",
         ));
         v.last_mut().unwrap().name = "plan_session_restore";
+        v.push(read(
+            "Leap-14 notification digest plan over the center: due sections, held items with release time, critical/app-rule bypass, exclusion counts (plans only, marks nothing read, bodies never included)",
+        ));
+        v.last_mut().unwrap().name = "plan_notification_digest";
+        v.push(read(
+            "Validate a notification digest policy/clock (all problems at once, changes nothing)",
+        ));
+        v.last_mut().unwrap().name = "validate_digest_policy";
         v
     }
 
@@ -1253,6 +1264,37 @@ impl AgentApi {
         Ok(plan)
     }
 
+    // ----- notification digest (Leap-14) -----
+
+    /// Digest plan over the center's current items. Read-only:
+    /// composes/holds nothing in the store, marks nothing
+    /// read, arms no timer; the host presents a due digest
+    /// and arms one timer for `next_release_in_secs`. The
+    /// plan carries ids/apps/truncated titles only, never
+    /// bodies.
+    pub fn plan_notification_digest(
+        &self,
+        policy: &DigestPolicy,
+        clock: &DigestClock,
+    ) -> Result<DigestPlan, String> {
+        self.read_gate("notification digest")?;
+        Ok(plan_notification_digest(
+            self.notifications.items(),
+            policy,
+            clock,
+        ))
+    }
+
+    /// Validate a digest policy/clock pair. Read-only.
+    pub fn validate_digest_policy(
+        &self,
+        policy: &DigestPolicy,
+        clock: &DigestClock,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("notification digest")?;
+        Ok(validate_digest_policy(policy, clock))
+    }
+
     // ----- settings bundle migration (Leap-11) -----
 
     /// Export a v2 bundle. `pages` empty = all pages. Sensitive
@@ -1787,6 +1829,47 @@ mod tests {
             .audit()
             .iter()
             .any(|e| e.action == "plan_session_restore" && e.ok));
+    }
+
+    #[test]
+    fn notification_digest_verbs_are_read_gated_plans() {
+        use crate::notification_digest::DigestSchedule;
+        use crate::settings_notifications::{Weekday, WEEKDAYS_MASK};
+        let now = 1_700_000_000;
+        let mut api = demo(AgentPermissions::default());
+        api.notifications
+            .push("Mail", "Hello", "secret body", Urgency::Normal, now - 60);
+        api.notifications
+            .push("Bank", "Alert", "secret body", Urgency::Critical, now - 30);
+        let policy = DigestPolicy {
+            schedules: vec![DigestSchedule::new("morning", 8, 0, WEEKDAYS_MASK)],
+            ..DigestPolicy::default()
+        };
+        let clock = DigestClock {
+            now_unix: now,
+            weekday: Weekday::Monday,
+            minute_of_day: 8 * 60 + 5,
+        };
+        assert!(api
+            .validate_digest_policy(&policy, &clock)
+            .unwrap()
+            .is_empty());
+        let plan = api.plan_notification_digest(&policy, &clock).unwrap();
+        assert!(plan.due_now);
+        assert_eq!(plan.digest_item_count(), 1);
+        assert_eq!(plan.deliver_now.len(), 1, "critical bypasses");
+        assert!(!format!("{plan:?}").contains("secret body"));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_notification_digest" && a.allowed));
+        // No read permission: refused.
+        let denied = demo(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.plan_notification_digest(&policy, &clock).is_err());
+        assert!(denied.validate_digest_policy(&policy, &clock).is_err());
     }
 
     #[test]
