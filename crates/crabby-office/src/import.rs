@@ -2507,6 +2507,13 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "VAR.S",
                     "VAR.P",
                     "FORECAST.LINEAR",
+                    "SWITCH",
+                    "XOR",
+                    "CEILING.MATH",
+                    "FLOOR.MATH",
+                    "ISFORMULA",
+                    "FORMULATEXT",
+                    "CONCAT",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));

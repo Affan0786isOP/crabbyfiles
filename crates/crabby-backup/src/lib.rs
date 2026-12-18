@@ -238,11 +238,17 @@ pub use retention::{
     PruneAction, PruneDecision, PrunePlan, PrunePolicy, PruneProjection, SafetyGate, SnapshotMeta,
     MAX_POLICY_TEXT_BYTES, MAX_RETENTION_SNAPSHOTS,
 };
+pub mod shared_store;
 pub mod timeline;
 pub mod verify_plan;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
+};
+pub use shared_store::{
+    inventory_from_manifests, plan_shared_store, JobChunkInventory, JobSharing, SharedStorePlan,
+    SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS, MAX_SHARED_JOBS,
+    MAX_SHARED_LISTED,
 };
 pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
