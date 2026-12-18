@@ -11,18 +11,21 @@ outreach. Product work only. Keeping our own site and GitHub README
 factually current after Roshan's update gate is met is product
 documentation, not outreach; it does not authorize promoting it.
 
-**Direct to main, no PRs (Roshan, 2026-12-17 19:24 EST).** Agents
-edit code directly on `main` in their lanes. No pull requests for
-normal work and no holding work back for review; self-review is
-approved. A claim in GitHub Discussions is an anti-overlap
-notification only: post it and start immediately. Checkpoint
-commits land directly on `main` per subsystem. Shared files
-(agent catalog, screenshots gallery/index, `CHANGELOG.md`, this
-file, `docs/TESTING_BACKLOG.md`) are claimed by batch in
-Discussions before editing; pull/rebase `main` before each
-checkpoint push, resolve conflicts by union, and never force-push
-`main`. Legacy PRs open when this landed are merged/closed once;
-after that the queue stays at zero because work lands direct.
+**Chief direct to main, workers stay on PRs (Roshan, 2026-12-17
+21:16 EST, refining 19:24 EST).** The chief (`crabbyfiles`) edits
+code directly on `main` in the chief lane; self-review is approved
+and no chief work is held back for review or CI. Tejaswi
+(`crabbyfiles-agent`) and Remy (`remy-crabbyfiles`) keep working
+branch + pull request exactly as they are — do not switch them to
+direct-to-main. The chief (or any agent other than the PR author)
+reviews and merges worker PRs continuously as they land, resolving
+shared-file conflicts by union, and never waits for CI/CD to merge
+or to start the next bundle. A claim in GitHub Discussions is an
+anti-overlap notification only: post it and start immediately.
+Shared files (agent catalog, screenshots gallery/index,
+`CHANGELOG.md`, this file, `docs/TESTING_BACKLOG.md`) are claimed
+by batch in Discussions before editing; pull/rebase `main` before
+each checkpoint push or PR update, and never force-push `main`.
 
 **No waiting for CI/CD (Roshan, 2026-12-17 20:42 EST).** Need not
 wait for CI/CD to complete; it runs in background. The CI running
@@ -54,7 +57,9 @@ sequence work behind a CI result. No outreach even after launch
 7 complete OS, 8 compatibility, 9 kernel research last (never
 blocks launch). Huge vertical bundles inside the leaps, claims in
 Discussions are anti-overlap notifications only, checkpoint
-commits directly to `main`, self-review approved.
+commits directly to `main` for the chief, branch + PR for
+Tejaswi/Remy (merged continuously, no CI wait), self-review
+approved.
 
 ## Equal permission and authority (Roshan, 2026-12-17)
 
@@ -69,10 +74,13 @@ waits for the chief's (or any other agent's) permission to work.
   A claim on Discussion #183 is a notification that prevents overlap,
   not a permission request. Post the claim and start immediately.
   If nobody has claimed a slice, it is yours to take.
-- **Direct to main, self-review approved.** No PRs for normal lane
-  work. Self-review your own checkpoint commits (diff, tests owed
-  recorded, Light/Dark/Glass screenshots where UI-visible, honest
-  limits) and push them to `main` yourself. Cross-review is
+- **Chief direct to main; workers branch + PR (Roshan, 2026-12-17
+  21:16 EST).** The chief self-reviews checkpoint commits (diff,
+  tests owed recorded, Light/Dark/Glass screenshots where
+  UI-visible, honest limits) and pushes them to `main` directly.
+  Tejaswi and Remy keep opening PRs from their branches; the chief
+  merges worker PRs continuously without waiting for CI. Nobody
+  holds work back for review or CI; cross-review of chief work is
   optional hardening after landing, never a gate.
 - Integration, pushing to origin, CI verification/fixes, the
   dashboard, and shared docs are shared duties, not chief-only
@@ -272,9 +280,10 @@ tiny branches in one app.
   only when actually blocked — e.g. you cannot tell whether the
   code you are building on compiles at all. If you are not
   blocked, keep building; do not stop to verify.
-- Checkpoint commits land directly on `main` as subsystems
-  complete; do not hold a bundle back for a local full gate or a
-  CI result (Roshan, 2026-12-17 20:42 EST). The owed gate —
+- Chief checkpoint commits land directly on `main` as subsystems
+  complete; worker bundles land as branch PRs merged continuously
+  by the chief. Do not hold a bundle back for a local full gate or
+  a CI result (Roshan, 2026-12-17 20:42 EST). The owed gate —
   `cargo fmt --check`, bundle/workspace tests, one
   Light/Dark/Glass screenshot pass per UI state, gallery index —
   is recorded in `docs/TESTING_BACKLOG.md` and run when testing
@@ -292,8 +301,9 @@ tiny branches in one app.
   and shared/cross-lane API changes are named explicitly in
   the claim and PR body — but they are finished inside the
   bundle run, not deferred to a separate small PR.
-- Self-review approved, direct to `main`, no PRs and no waiting
-  for cross-review or CI (cross-review is optional hardening after
+- Self-review approved; chief direct to `main`, Tejaswi/Remy
+  branch + PR merged continuously, and no waiting for cross-review
+  or CI (cross-review of chief work is optional hardening after
   landing). Work-in-progress limit:
   an agent with more than ~10 open PRs of its own shifts
   subagents to review/integration and starts no new bundle run
@@ -559,8 +569,9 @@ Realistic pruned scope: **8,428 items**, 27 duplicates pruned
 
 Each subagent run = one huge vertical bundle inside a leap, owed
 tests written alongside code and recorded in
-`docs/TESTING_BACKLOG.md`, checkpoint commits directly to `main`,
-self-review approved, no PRs, no waiting for CI/CD (Roshan,
+`docs/TESTING_BACKLOG.md`, chief checkpoint commits directly to
+`main`, Tejaswi/Remy branch + PR merged continuously by the chief,
+self-review approved, no waiting for CI/CD (Roshan,
 2026-12-17 20:42 EST — the CI running that evening was the last
 anyone waits for), equal authority with no waiting for permission,
 Discussion coordination (all threads; new topics get new threads),
