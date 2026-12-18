@@ -8,18 +8,74 @@
 # and apply stay separate explicit steps, and apply is refused in
 # this prototype. Live-ISO users update by replacing the ISO and
 # keeping the persistence partition.
+#
+# --status parses the deb822 sources file stanza by stanza (not a
+# substring grep: a comment mentioning trixie-security must not
+# report the security suite as configured). Exit 0 only when all
+# three suites are present in deb stanzas with Signed-By set and
+# Debian URIs; exit 3 when the channel is incomplete/misconfigured.
 set -u
 SOURCES="${CRABBY_APT_SOURCES:-/etc/apt/sources.list.d/crabby-debian.sources}"
 case "${1:---status}" in
   --status)
-    if [ -r "$SOURCES" ] && grep -q 'trixie-security' "$SOURCES"; then
-      echo "debian base channel: configured (trixie, trixie-updates, trixie-security)"
+    if [ ! -r "$SOURCES" ]; then
+      echo "debian base channel: NOT configured ($SOURCES unreadable)"
+      echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
+      echo "updates are user-initiated; nothing was downloaded or applied"
+      exit 3
+    fi
+    # Emit one line per deb stanza: suites|signed|uris
+    STANZAS=$(awk '
+      function flush() {
+        if (types ~ /(^| )deb( |$)/) print suites "|" signed "|" uris
+        types=""; suites=""; signed=0; uris=""
+      }
+      /^#/ { next }
+      /^$/ { flush(); next }
+      /^Types:/ { types=$0; sub(/^Types:[ ]*/,"",types); next }
+      /^Suites:/ { suites=$0; sub(/^Suites:[ ]*/,"",suites); next }
+      /^URIs:/ { uris=$0; sub(/^URIs:[ ]*/,"",uris); next }
+      /^Signed-By:/ { if ($0 ~ /[^ ]/) signed=1; next }
+      END { flush() }
+    ' "$SOURCES")
+    MISSING=""
+    for suite in trixie trixie-updates trixie-security; do
+      FOUND=0
+      OLDIFS=$IFS; IFS='
+'
+      for line in $STANZAS; do
+        case " ${line%%|*} " in *" $suite "*) FOUND=1 ;; esac
+      done
+      IFS=$OLDIFS
+      [ "$FOUND" = 1 ] || MISSING="$MISSING $suite"
+    done
+    UNSIGNED=0; FOREIGN=""
+    OLDIFS=$IFS; IFS='
+'
+    for line in $STANZAS; do
+      REST=${line#*|}; SIGNED=${REST%%|*}; URIS=${REST#*|}
+      [ "$SIGNED" = 1 ] || UNSIGNED=1
+      for uri in $URIS; do
+        case "$uri" in
+          http://deb.debian.org/*|https://deb.debian.org/*|http://security.debian.org/*|https://security.debian.org/*) ;;
+          *) FOREIGN="$FOREIGN $uri" ;;
+        esac
+      done
+    done
+    IFS=$OLDIFS
+    STATUS=0
+    if [ -z "$MISSING" ] && [ "$UNSIGNED" = 0 ] && [ -z "$FOREIGN" ]; then
+      echo "debian base channel: configured (trixie, trixie-updates, trixie-security; Signed-By set; Debian URIs)"
     else
-      echo "debian base channel: NOT configured ($SOURCES missing trixie-security)"
+      STATUS=3
+      echo "debian base channel: INCOMPLETE"
+      [ -n "$MISSING" ] && echo "  missing suites:$MISSING"
+      [ "$UNSIGNED" = 1 ] && echo "  a deb stanza has no Signed-By (unsigned source refused by policy)"
+      [ -n "$FOREIGN" ] && echo "  non-Debian URIs present:$FOREIGN"
     fi
     echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
     echo "updates are user-initiated; nothing was downloaded or applied"
-    exit 0
+    exit $STATUS
     ;;
   --check)
     # Read-only package-list refresh is still a network action, so it

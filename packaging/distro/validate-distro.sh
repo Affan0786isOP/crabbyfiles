@@ -662,6 +662,22 @@ CRABBY_APT_SOURCES="$APT_SOURCES" sh "$UPDATE_CHECK" --status \
 if sh "$UPDATE_CHECK" --apply >/dev/null 2>&1; then
   err "crabby-update-check accepted --apply (must refuse in prototype)"
 fi
+# --status must parse deb822 stanzas, not substring-grep: a comment
+# mentioning trixie-security is not a configured security suite.
+UC_TMP=$(mktemp -d)
+printf '# trixie-security in a comment only\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nSigned-By: /x.gpg\n' > "$UC_TMP/comment.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/comment.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted comment-only trixie-security"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\n' > "$UC_TMP/unsigned.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/unsigned.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted unsigned stanza"
+fi
+printf 'Types: deb\nURIs: http://example.invalid/debian\nSuites: trixie trixie-updates trixie-security\nSigned-By: /x.gpg\n' > "$UC_TMP/foreign.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/foreign.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted non-Debian URI"
+fi
+rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
 # --- prose drift (current-state docs vs tree) ---
