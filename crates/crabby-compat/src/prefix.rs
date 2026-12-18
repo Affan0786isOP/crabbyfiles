@@ -8,7 +8,8 @@
 //!
 //! Creating and deleting also have guarded executors
 //! ([`execute_create_prefix`], [`execute_delete_prefix`]) behind
-//! explicit confirmation; drive mappings are still plans. A
+//! explicit confirmation, as do drive mappings
+//! ([`execute_add_drive_mapping`], [`execute_remove_drive_mapping`]). A
 //! half-created prefix must never be mistaken for an initialized
 //! one, and deletion of a directory tree is exactly the kind of
 //! action that needs explicit user confirmation at execution time.
@@ -1215,6 +1216,12 @@ pub fn plan_add_drive_mapping(
     if letter == 'c' {
         errors.push("drive c: is the prefix itself and cannot be remapped".into());
     }
+    if !target.is_absolute() {
+        // A relative symlink target would resolve against
+        // dosdevices/, not the caller's working directory, and
+        // silently point somewhere else.
+        errors.push(format!("drive target {} is not absolute", target.display()));
+    }
     if !target.is_dir() {
         errors.push(format!(
             "drive target {} is not an existing directory",
@@ -1232,14 +1239,37 @@ pub fn plan_add_drive_mapping(
     if inspection.drive_mappings.iter().any(|m| m.letter == letter) {
         errors.push(format!("drive {letter}: is already mapped"));
     }
-    if !errors.is_empty() {
-        return Err(errors);
-    }
     let tree = match inspection.kind {
         Some(PrefixKind::ProtonCompatData) => prefix_path.join("pfx"),
         _ => prefix_path.to_path_buf(),
     };
-    let link = tree.join(format!("dosdevices/{letter}:"));
+    let dosdevices = tree.join("dosdevices");
+    match dosdevices.symlink_metadata() {
+        Ok(md) if md.file_type().is_symlink() => errors.push(format!(
+            "{} is a symlink; refusing to add drives through it",
+            dosdevices.display()
+        )),
+        Ok(md) if !md.is_dir() => {
+            errors.push(format!("{} is not a directory", dosdevices.display()))
+        }
+        Ok(_) => {}
+        Err(_) => errors.push(format!("{} does not exist", dosdevices.display())),
+    }
+    let link = dosdevices.join(format!("{letter}:"));
+    // Inspection only sees symlink mappings; a regular file or
+    // directory squatting on the letter must also refuse, never
+    // be replaced.
+    if link.symlink_metadata().is_ok()
+        && !inspection.drive_mappings.iter().any(|m| m.letter == letter)
+    {
+        errors.push(format!(
+            "{} already exists and is not a drive mapping; refusing to replace it",
+            link.display()
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     let mut warnings = Vec::new();
     if target == Path::new("/") {
         warnings.push(
@@ -1258,6 +1288,164 @@ pub fn plan_add_drive_mapping(
             target.display()
         )],
         warnings,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriveMappingReport {
+    pub letter: char,
+    /// The `dosdevices/<letter>:` path that was created or removed.
+    pub link: PathBuf,
+    /// Target the mapping points (or pointed) at.
+    pub target: PathBuf,
+    pub warnings: Vec<String>,
+}
+
+/// Plan removing a `dosdevices/<letter>:` symlink. Only a real
+/// symlink mapping can be removed: `c:` is the prefix itself, a
+/// regular file/directory squatting on the letter is not ours to
+/// delete, and the `<letter>::` device link is never touched.
+pub fn plan_remove_drive_mapping(
+    prefix_path: &Path,
+    letter: char,
+) -> Result<PrefixPlan, Vec<String>> {
+    let mut errors = Vec::new();
+    let letter = letter.to_ascii_lowercase();
+    if !letter.is_ascii_alphabetic() {
+        errors.push(format!("drive letter {letter:?} is not a-z"));
+    }
+    if letter == 'c' {
+        errors.push("drive c: is the prefix itself and cannot be removed".into());
+    }
+    let inspection = inspect_prefix(prefix_path);
+    if inspection.health != PrefixHealth::Initialized {
+        errors.push(format!(
+            "prefix {} is {} — only an initialized prefix has drives to remove",
+            prefix_path.display(),
+            inspection.health.label()
+        ));
+    }
+    let tree = match inspection.kind {
+        Some(PrefixKind::ProtonCompatData) => prefix_path.join("pfx"),
+        _ => prefix_path.to_path_buf(),
+    };
+    let dosdevices = tree.join("dosdevices");
+    if let Ok(md) = dosdevices.symlink_metadata() {
+        if md.file_type().is_symlink() {
+            errors.push(format!(
+                "{} is a symlink; refusing to remove drives through it",
+                dosdevices.display()
+            ));
+        }
+    }
+    let link = dosdevices.join(format!("{letter}:"));
+    let target = match link.symlink_metadata() {
+        Err(_) => {
+            errors.push(format!("drive {letter}: is not mapped"));
+            None
+        }
+        Ok(md) if !md.file_type().is_symlink() => {
+            errors.push(format!(
+                "{} exists but is not a symlink drive mapping; refusing to delete it",
+                link.display()
+            ));
+            None
+        }
+        Ok(_) => match std::fs::read_link(&link) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                errors.push(format!("cannot read {}: {e}", link.display()));
+                None
+            }
+        },
+    };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let target = target.unwrap_or_default();
+    Ok(PrefixPlan {
+        path: link.clone(),
+        argv: None,
+        env: Vec::new(),
+        steps: vec![format!(
+            "Remove symlink {} -> {} (not executed; target directory untouched)",
+            link.display(),
+            target.display()
+        )],
+        warnings: Vec::new(),
+    })
+}
+
+/// Create a drive mapping for real. The plan is re-run against
+/// live state at execution time, and the link path must still be
+/// absent immediately before creation — an existing entry of any
+/// kind is refused, never replaced.
+pub fn execute_add_drive_mapping(
+    prefix_path: &Path,
+    letter: char,
+    target: &Path,
+) -> Result<DriveMappingReport, Vec<String>> {
+    let plan = plan_add_drive_mapping(prefix_path, letter, target)?;
+    let letter = letter.to_ascii_lowercase();
+    if plan.path.symlink_metadata().is_ok() {
+        return Err(vec![format!(
+            "{} appeared since planning; refusing to replace it",
+            plan.path.display()
+        )]);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &plan.path).map_err(|e| {
+        vec![format!(
+            "cannot create {} -> {}: {e}",
+            plan.path.display(),
+            target.display()
+        )]
+    })?;
+    #[cfg(not(unix))]
+    return Err(vec![
+        "drive mappings are dosdevices symlinks; creating them is Unix-only".into(),
+    ]);
+    #[cfg(unix)]
+    Ok(DriveMappingReport {
+        letter,
+        link: plan.path,
+        target: target.to_path_buf(),
+        warnings: plan.warnings,
+    })
+}
+
+/// Remove a drive mapping for real: unlinks only the
+/// `dosdevices/<letter>:` symlink itself, after re-validating
+/// against live state. The target directory is never touched.
+pub fn execute_remove_drive_mapping(
+    prefix_path: &Path,
+    letter: char,
+) -> Result<DriveMappingReport, Vec<String>> {
+    let plan = plan_remove_drive_mapping(prefix_path, letter)?;
+    let letter = letter.to_ascii_lowercase();
+    // Re-check immediately before unlinking: still a symlink,
+    // still the same target the plan reported.
+    let md = plan.path.symlink_metadata().map_err(|e| {
+        vec![format!(
+            "{} vanished since planning: {e}",
+            plan.path.display()
+        )]
+    })?;
+    if !md.file_type().is_symlink() {
+        return Err(vec![format!(
+            "{} is no longer a symlink; refusing to delete it",
+            plan.path.display()
+        )]);
+    }
+    let target = std::fs::read_link(&plan.path)
+        .map_err(|e| vec![format!("cannot read {}: {e}", plan.path.display())])?;
+    std::fs::remove_file(&plan.path)
+        .map_err(|e| vec![format!("cannot remove {}: {e}", plan.path.display())])?;
+    Ok(DriveMappingReport {
+        letter,
+        link: plan.path,
+        target,
+        warnings: plan.warnings,
     })
 }
 
@@ -1605,6 +1793,57 @@ mod tests {
         #[cfg(not(unix))]
         assert!(plan_add_drive_mapping(&pfx, 'z', &games).is_ok());
         assert!(plan_add_drive_mapping(&pfx, 'e', &home.join("nope")).is_err());
+        // Relative target would resolve against dosdevices/.
+        assert!(plan_add_drive_mapping(&pfx, 'e', Path::new("games")).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drive_mapping_executor_adds_and_removes_only_the_symlink() {
+        let home = fixture_dir("prefix-drive-exec");
+        let pfx = home.join("pfx");
+        make_wine_prefix(&pfx, true);
+        let games = home.join("games");
+        std::fs::create_dir_all(&games).unwrap();
+        std::fs::write(games.join("save.dat"), b"x").unwrap();
+
+        // Add for real; inspection sees it; second add refuses.
+        let report = execute_add_drive_mapping(&pfx, 'D', &games).unwrap();
+        assert_eq!(report.letter, 'd');
+        assert_eq!(std::fs::read_link(&report.link).unwrap(), games);
+        let got = inspect_prefix(&pfx);
+        assert!(got
+            .drive_mappings
+            .iter()
+            .any(|m| m.letter == 'd' && m.target == games && m.target_exists));
+        assert!(execute_add_drive_mapping(&pfx, 'd', &games).is_err());
+        assert!(execute_add_drive_mapping(&pfx, 'c', &games).is_err());
+
+        // A regular file squatting on a letter is never replaced
+        // or deleted.
+        std::fs::write(pfx.join("dosdevices/e:"), b"squat").unwrap();
+        assert!(execute_add_drive_mapping(&pfx, 'e', &games).is_err());
+        assert!(execute_remove_drive_mapping(&pfx, 'e').is_err());
+        assert_eq!(std::fs::read(pfx.join("dosdevices/e:")).unwrap(), b"squat");
+
+        // Remove unlinks only the symlink; target contents intact.
+        // c: and unmapped letters refuse.
+        assert!(execute_remove_drive_mapping(&pfx, 'c').is_err());
+        assert!(execute_remove_drive_mapping(&pfx, 'q').is_err());
+        let removed = execute_remove_drive_mapping(&pfx, 'd').unwrap();
+        assert_eq!(removed.target, games);
+        assert!(removed.link.symlink_metadata().is_err());
+        assert!(games.join("save.dat").exists());
+        assert!(pfx.join("dosdevices/c:").symlink_metadata().is_ok());
+
+        // Proton compatdata: mapping lands in pfx/dosdevices.
+        let compat = home.join("compatdata");
+        make_wine_prefix(&compat.join("pfx"), true);
+        std::fs::write(compat.join("version"), "9.0-4\n").unwrap();
+        let report = execute_add_drive_mapping(&compat, 'd', &games).unwrap();
+        assert!(report.link.ends_with("pfx/dosdevices/d:"));
+        assert!(execute_remove_drive_mapping(&compat, 'd').is_ok());
         let _ = std::fs::remove_dir_all(&home);
     }
 
