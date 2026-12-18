@@ -7,7 +7,8 @@ prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 image inspect <disk> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
-tools | run <program> [--execute] | vm-run [name] [--execute]`.
+tools | run <program> [--execute] | vm-run [name] [--execute] |
+guest-agent check <capture.bin>`.
 `run`/`vm-run` are dry-run by default; only `--execute` spawns.
 
 ## What is real
@@ -140,8 +141,16 @@ tools | run <program> [--execute] | vm-run [name] [--execute]`.
   (create/snapshot/clone) remain argv plans, not executed.
   Prefix deletion has no implementation at all in this crate
   (recursive delete needs confirmation at execution).
-- No disk-image creation, ISO download, Windows licensing, or
-  guest-agent communication. Snapshot reconciliation against a
+- No disk-image creation, ISO download, or Windows licensing.
+  The guest-agent *protocol* exists (`guest_agent.rs`:
+  length-prefixed capped framing, versioned hello/capability
+  handshake, window/clipboard/drag-drop/heartbeat messages, a
+  host-side session validator holding every message to the
+  negotiated caps and `ClipboardPolicy`, and a
+  `guest-agent check <capture.bin>` CLI) — but there is no
+  socket, no guest binary, and no live channel; a real
+  transport (virtio-serial / vdagent-style) and the guest-side
+  agent remain owed. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing

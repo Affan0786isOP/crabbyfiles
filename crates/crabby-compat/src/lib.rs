@@ -29,6 +29,7 @@
 pub mod association;
 pub mod detection;
 pub mod exec;
+pub mod guest_agent;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -52,6 +53,10 @@ pub use exec::{
     probe_tools, render_posix_command_line, render_windows_command_line, shell_escape_posix,
     sniff_bytes, sniff_file, windows_escape_arg, CommandPlan, ElfArch, ExecError, ExecMode,
     ExecOutcome, PlanKind, Route, RouteDecision, Sniffed, ToolAvailability, ToolKind, ToolProbe,
+};
+pub use guest_agent::{
+    decode_frame, decode_stream, encode_message, AgentMessage, AgentSession, ClipboardFormat,
+    SessionState,
 };
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
