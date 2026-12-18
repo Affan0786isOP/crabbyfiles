@@ -5,7 +5,7 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
 [--win32] | prefix plan-delete <dir> |
 prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
-image inspect <disk> |
+image inspect <disk> | media inspect <install.iso> |
 profile templates | vm-plan [name] | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 tools | run <program> [--execute] | vm-run [name] [--execute] |
@@ -163,8 +163,14 @@ qmp plan <command> [tag] [vmstate] | qmp check <transcript.txt>`.
   fixture trees only; no real user prefix has been deleted.
 - Disk-image creation is planning only (`image create`, dry-run:
   qcow2/raw, size bounds, no-overwrite/mislabelled-extension
-  refusals; nothing is created). No ISO download, Windows
-  licensing, or guest-agent communication. Snapshot reconciliation against a
+  refusals; nothing is created). No ISO download or Windows
+  licensing. A user-supplied ISO can be checked
+  read-only (`media inspect`): ISO9660 volume label, declared
+  vs actual size (truncation named), El Torito boot record,
+  bounded root listing with Windows install-media markers
+  (`setup.exe`/`sources`/`bootmgr`/`efi`). Nothing is
+  downloaded, mounted, or executed, and structural validity is
+  not an authenticity claim; UDF-only images are refused. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
