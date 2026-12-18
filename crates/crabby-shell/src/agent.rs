@@ -111,6 +111,27 @@ pub struct AppView {
     // arguments, and the agent launches by name only.
 }
 
+/// One standing app-permission grant, as agents may see it.
+/// Scope is a folder-area key, never a path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppPermissionView {
+    pub app_id: String,
+    pub kind: &'static str,
+    pub decision: &'static str,
+    pub scope: Option<&'static str>,
+}
+
+/// One recent permission-access entry (app, kind, outcome,
+/// time; area is a scope key, never a path or coordinate).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessView {
+    pub at_unix: i64,
+    pub app_id: String,
+    pub kind: &'static str,
+    pub outcome: &'static str,
+    pub area: Option<String>,
+}
+
 /// Single-use authorisation for the host to capture + save a
 /// screenshot into `dir`. The facade never captures itself.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +148,11 @@ pub struct AgentApi {
     pub clipboard: ClipboardHistory,
     pub calc: Calculator,
     pub apps: Vec<DesktopApp>,
+    /// Privacy & app-permission state the host shares with
+    /// Settings. Defaults to the private defaults; the host
+    /// replaces it with the loaded settings. Agent verbs over
+    /// it can only read or tighten, never grant.
+    pub privacy: crate::settings_privacy_security::PrivacySecuritySettings,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -144,6 +170,7 @@ impl AgentApi {
             clipboard,
             calc: Calculator::default(),
             apps,
+            privacy: crate::settings_privacy_security::PrivacySecuritySettings::default(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -240,6 +267,11 @@ impl AgentApi {
             control("Activate a notification action (host dispatches the id)"),
             control("Clear clipboard history"),
             control("Launch an app by name (host spawns the returned argv)"),
+            read("Privacy overview: global switches, default policies, grant counts"),
+            read("List standing app-permission grants (scope keys, no paths)"),
+            read("Recent permission access (app/kind/outcome/time; audited)"),
+            control("Revoke one app-permission grant (tightening only)"),
+            control("Set default policy for new apps to ask or deny (never allow)"),
         ];
         let names = [
             "list_notifications",
@@ -252,6 +284,11 @@ impl AgentApi {
             "activate_notification_action",
             "clear_clipboard",
             "launch_app",
+            "privacy_overview",
+            "list_app_permissions",
+            "recent_permission_access",
+            "revoke_app_permission",
+            "set_default_permission_policy",
         ];
         for (a, n) in v.iter_mut().zip(names) {
             a.name = n;
@@ -682,6 +719,161 @@ impl AgentApi {
         );
         Ok(ScreenshotGrant { dir })
     }
+
+    // ----- privacy & app permissions (Leap-9) -----
+    //
+    // Reads expose grant state and recent-access summaries
+    // (app ids, kinds, outcomes, times — never paths or
+    // content). Recent-access reads are audited: usage history
+    // is sensitive even without content. Control verbs can
+    // only tighten: revoke a grant, or set a default policy
+    // to ask/deny. There is deliberately no verb to grant an
+    // app permission or turn a global switch on — granting is
+    // a human action in Settings, never an agent action.
+
+    /// Per-kind permission overview (global switch, default
+    /// policy, grant counts, last access).
+    pub fn privacy_overview(
+        &self,
+        now: i64,
+    ) -> Result<Vec<crate::settings_privacy_security::KindOverview>, String> {
+        self.read_gate("privacy settings")?;
+        Ok(self.privacy.permission_overview(now))
+    }
+
+    /// Standing per-app grants. Scope is a folder-area key,
+    /// never a path.
+    pub fn list_app_permissions(&self) -> Result<Vec<AppPermissionView>, String> {
+        self.read_gate("app permissions")?;
+        Ok(self
+            .privacy
+            .app_grants()
+            .iter()
+            .map(|g| AppPermissionView {
+                app_id: g.app_id.clone(),
+                kind: g.kind.key(),
+                decision: g.decision.key(),
+                scope: g.scope.map(|s| s.key()),
+            })
+            .collect())
+    }
+
+    /// Recent permission-access entries, newest first, capped
+    /// at 100. Audited on every call.
+    pub fn recent_permission_access(
+        &mut self,
+        kind_key: Option<&str>,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<AccessView>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "recent_permission_access",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read recent permission access".into());
+        }
+        let kind = match kind_key {
+            Some(k) => Some(
+                crate::settings_privacy_security::PermissionKind::from_key(k)
+                    .ok_or_else(|| format!("unknown permission kind {k:?}"))?,
+            ),
+            None => None,
+        };
+        let views: Vec<AccessView> = self
+            .privacy
+            .recent_access(kind, None, limit.clamp(1, 100))
+            .iter()
+            .map(|e| AccessView {
+                at_unix: e.at_unix,
+                app_id: e.app_id.clone(),
+                kind: e.kind.key(),
+                outcome: e.outcome.key(),
+                area: e.area.clone(),
+            })
+            .collect();
+        self.log(
+            now,
+            "recent_permission_access",
+            format!("{} recent-access entries read", views.len()),
+            true,
+            "usage history was disclosed to the agent",
+        );
+        Ok(views)
+    }
+
+    /// Revoke one standing grant (tightening only). Control +
+    /// confirmation, audited either way.
+    pub fn revoke_app_permission(
+        &mut self,
+        app_id: &str,
+        kind_key: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("revoke_app_permission", confirmed, now)?;
+        let kind = crate::settings_privacy_security::PermissionKind::from_key(kind_key)
+            .ok_or_else(|| format!("unknown permission kind {kind_key:?}"))?;
+        let removed = self.privacy.revoke_app_permission(app_id, kind);
+        let temp_removed = self.privacy.revoke_temporary(app_id, kind);
+        self.log(
+            now,
+            "revoke_app_permission",
+            format!(
+                "{} {} grant {}",
+                app_id,
+                kind.key(),
+                if removed || temp_removed {
+                    "revoked"
+                } else {
+                    "not present"
+                }
+            ),
+            true,
+            "re-grant in Settings > Privacy & security to undo",
+        );
+        Ok(removed || temp_removed)
+    }
+
+    /// Set the default policy for new apps to `ask` or `deny`.
+    /// `allow` is refused by the model. Control +
+    /// confirmation, audited either way.
+    pub fn set_default_permission_policy(
+        &mut self,
+        kind_key: &str,
+        policy_key: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_default_permission_policy", confirmed, now)?;
+        let kind = crate::settings_privacy_security::PermissionKind::from_key(kind_key)
+            .ok_or_else(|| format!("unknown permission kind {kind_key:?}"))?;
+        match self.privacy.set_default_policy_key(kind, policy_key) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "set_default_permission_policy",
+                    format!("{} default policy set to {}", kind.key(), policy_key),
+                    true,
+                    "change it back in Settings > Privacy & security",
+                );
+                Ok(())
+            }
+            Err(issue) => {
+                self.log(
+                    now,
+                    "set_default_permission_policy",
+                    format!("refused: {}", issue.message),
+                    false,
+                    "no state changed",
+                );
+                Err(issue.message)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -806,6 +998,88 @@ mod tests {
             api.launch_app("Screenshot", true, 209).unwrap(),
             vec!["@screenshot"]
         );
+    }
+
+    #[test]
+    fn privacy_verbs_read_tighten_never_grant() {
+        use crate::settings_privacy_security::{Decision, PermissionKind};
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        api.privacy.set_global(PermissionKind::Camera, true);
+        api.privacy
+            .set_app_permission(
+                "org.example.App",
+                PermissionKind::Camera,
+                Decision::Allow,
+                None,
+            )
+            .unwrap();
+        api.privacy
+            .request_access("org.example.App", PermissionKind::Camera, None, 300);
+        let overview = api.privacy_overview(301).unwrap();
+        assert_eq!(overview.len(), 4);
+        assert!(overview[0].global_on);
+        assert_eq!(overview[0].allowed_apps, 1);
+        let grants = api.list_app_permissions().unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].decision, "allow");
+        let recent = api
+            .recent_permission_access(Some("camera"), 10, 302)
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].outcome, "allowed");
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "recent_permission_access" && e.ok));
+        assert!(api
+            .recent_permission_access(Some("bogus"), 10, 303)
+            .is_err());
+        // Revoke needs confirmation, then tightens.
+        assert!(api
+            .revoke_app_permission("org.example.App", "camera", false, 304)
+            .is_err());
+        assert!(api
+            .revoke_app_permission("org.example.App", "camera", true, 305)
+            .unwrap());
+        assert!(api.list_app_permissions().unwrap().is_empty());
+        // Default policy: deny ok, allow refused and audited.
+        api.set_default_permission_policy("camera", "deny", true, 306)
+            .unwrap();
+        assert!(api
+            .set_default_permission_policy("camera", "allow", true, 307)
+            .is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| { e.action == "set_default_permission_policy" && !e.ok }));
+        // Action catalogue advertises the verbs.
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "privacy_overview",
+            "list_app_permissions",
+            "recent_permission_access",
+            "revoke_app_permission",
+            "set_default_permission_policy",
+        ] {
+            assert!(names.contains(&name), "missing action {name}");
+        }
+    }
+
+    #[test]
+    fn privacy_reads_blocked_without_read_permission() {
+        let perms = AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        assert!(api.privacy_overview(1).is_err());
+        assert!(api.list_app_permissions().is_err());
+        assert!(api.recent_permission_access(None, 5, 2).is_err());
+        assert!(api.audit().iter().any(|e| !e.ok));
     }
 
     #[test]
