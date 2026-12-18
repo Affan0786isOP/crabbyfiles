@@ -128,6 +128,20 @@ class WingetGeneratorTests(unittest.TestCase):
         # Repo says 0.1.3, --version says 0.1.4: refuse.
         self.assertEqual(self.run_gen("--repo-root", str(repo)), 1)
 
+    def test_repeated_flags_refused_rc2(self):
+        # Repeated flags used to last-win silently (e.g. a second
+        # --version/--out generated a manifest for the wrong one).
+        for extra in (
+            ("--version", "0.1.4"),
+            ("--out", str(self.out)),
+            ("--sha256sums", "a", "--sha256sums", "b"),
+            ("--versio", "0.1.4"),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                self.run_gen(*extra)
+            self.assertEqual(ctx.exception.code, 2, extra)
+        self.assertFalse(self.out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
