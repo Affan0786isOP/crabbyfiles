@@ -306,7 +306,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   qcow2|raw] [--execute]`) is dry-run by default; `--execute`
   spawns the probed `qemu-img` through the same guarded executor
   (exact argv shape, size/format/extension re-validated at spawn,
-  destination absence re-checked, never overwrites). Evidence is
+  destination absence re-checked, never overwrites; create/clone
+  destinations under a symlinked parent component and dangling-
+  symlink destinations are refused in-plan and at spawn). Evidence is
   the fake-`qemu-img` fixture only; no real qemu-img run yet. No ISO download, Windows
   licensing, or guest-agent communication. A user-supplied ISO
   can be checked read-only (`media inspect`): ISO9660 volume
