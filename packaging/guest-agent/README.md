@@ -1,0 +1,75 @@
+# CrabbyFiles guest agent — guest-side install
+
+`crabby-guest-agent` runs **inside a Linux guest** and serves
+the seamless-VM guest-agent protocol (windows, clipboard,
+heartbeat) to the host over the virtio-serial port
+`org.crabbyfiles.guest-agent.0`. See
+`docs/COMPATIBILITY.md` for the protocol and the honest
+capability model: heartbeat is always real; windows and
+clipboard are offered only when their seam files are
+maintained, because this build has no display protocol of
+its own and never invents window or clipboard contents.
+
+## Pieces
+
+- `crabby-guest-agent` — the agent binary (second bin target
+  of `crates/crabby-compat`). Dry run unless `--execute`;
+  `--probe` reports the guest environment.
+- `crabby-guest-sync.sh` — the seam operator. It pipes real
+  enumerator output (`wmctrl -l`, `swaymsg -t get_tree`,
+  `hyprctl clients -j`) into the agent's bounded feed
+  producer, pipes clipboard-reader output (`xclip`,
+  `xsel`, `wl-paste`) into the clipboard bridge, and applies
+  host-originated seam changes with the matching writer.
+  Fixed argv only — no eval, and the bridge's printed apply
+  plan is validated but never executed as a shell string.
+  A private last-applied copy prevents host/guest echo
+  loops. Clipboard contents are never printed.
+- `systemd/crabby-guest-agent.service`,
+  `systemd/crabby-guest-sync.service` — **user** units
+  (never run these as root; the clipboard and window list
+  belong to the graphical session). Seam state lives in
+  `$XDG_RUNTIME_DIR/crabby-guest` at mode 0700, seam files
+  0600.
+
+## Install (inside the guest)
+
+```sh
+cargo build --release -p crabby-compat --bin crabby-guest-agent
+sudo install -m 0755 target/release/crabby-guest-agent /usr/local/bin/
+sudo install -D -m 0755 packaging/guest-agent/crabby-guest-sync.sh \
+    /usr/local/lib/crabbyfiles/crabby-guest-sync.sh
+mkdir -p ~/.config/systemd/user
+cp packaging/guest-agent/systemd/*.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now crabby-guest-agent.service crabby-guest-sync.service
+```
+
+The sync script auto-detects sway/Hyprland/wmctrl and
+wl-clipboard/xclip/xsel from the session environment.
+Override with a drop-in (`systemctl --user edit
+crabby-guest-sync.service`) passing explicit flags, e.g.
+`--feed sway --clipboard wl`, or `--feed none` /
+`--clipboard none` to disable a seam (the matching cap is
+then simply not offered).
+
+One-shot check without systemd:
+
+```sh
+crabby-guest-sync.sh --once            # dry run: prints the plan
+crabby-guest-sync.sh --once --execute  # one real sync cycle
+crabby-guest-agent --probe
+```
+
+## Honest limits
+
+- Evidence is fixture enumerator/clipboard bytes and fake
+  tools in `packaging/test-packaging.py`; no live QEMU
+  guest, real `wmctrl`/`swaymsg`/`hyprctl`, or real
+  clipboard tool run has been verified yet (owed in
+  `docs/TESTING_BACKLOG.md`).
+- Drag-and-drop offers are recorded by the daemon, never
+  materialized; there is no sync loop for them.
+- A native display-protocol enumerator/clipboard inside the
+  guest would replace these seams; until then the seams are
+  the honest surface.

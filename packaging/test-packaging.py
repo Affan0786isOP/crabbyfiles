@@ -1444,6 +1444,109 @@ def test_portable_zips(rows, tmp):
           "windows-smoke.ps1 guards temp root before fixture mkdir")
 
 
+def test_guest_agent(tmp):
+    """Guest seam sync loop: checker pin + fake-tool cycles.
+
+    Fixture evidence only -- no live guest or real clipboard
+    tool. The fake agent copies producer input to --out (the
+    Rust producers own parsing/caps); what is pinned here is
+    the script's byte movement, echo suppression, private
+    modes, and refusals."""
+    checker = ROOT / "packaging/guest-agent/check-guest-agent.py"
+    proc = run([sys.executable, str(checker)])
+    check(proc.returncode == 0,
+          f"check-guest-agent rc{proc.returncode} ({proc.stderr.strip()})")
+    fixture = tmp / "guest-fixture"
+    shutil.copytree(ROOT / "packaging/guest-agent",
+                    fixture / "packaging/guest-agent")
+    unit = fixture / "packaging/guest-agent/systemd/crabby-guest-sync.service"
+    unit.write_text(unit.read_text().replace("--loop", "--once"))
+    proc = run([sys.executable, str(checker), "--root", str(fixture)])
+    check(proc.returncode == 1 and "--loop" in proc.stderr,
+          "check-guest-agent catches a desynced sync unit")
+
+    bindir = tmp / "guest-bin"
+    bindir.mkdir()
+    fake_agent = bindir / "crabby-guest-agent"
+    fake_agent.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, shutil, sys\n"
+        "args = sys.argv[1:]\n"
+        "def val(flag):\n"
+        "    return args[args.index(flag) + 1] if flag in args else None\n"
+        "if '--apply' in args:\n"
+        "    seam = pathlib.Path(val('--seam'))\n"
+        "    sys.exit(0 if seam.is_file() and seam.stat().st_size else 1)\n"
+        "src, out = val('--input'), val('--out')\n"
+        "data = pathlib.Path(src).read_bytes() if src else sys.stdin.buffer.read()\n"
+        "pathlib.Path(out).write_bytes(data)\n")
+    fake_agent.chmod(0o755)
+    clip_state = tmp / "fake-clipboard"
+    clip_state.write_text("guest hello")
+    fake_xclip = bindir / "xclip"
+    fake_xclip.write_text(
+        "#!/bin/sh\n"
+        f"clip='{clip_state}'\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = -o ]; then cat \"$clip\"; exit 0; fi\n"
+        "  if [ \"$a\" = -i ]; then cat > \"$clip\"; exit 0; fi\n"
+        "done\n"
+        "exit 2\n")
+    fake_xclip.chmod(0o755)
+    fake_wmctrl = bindir / "wmctrl"
+    fake_wmctrl.write_text("#!/bin/sh\necho '0x1 0 host Title'\n")
+    fake_wmctrl.chmod(0o755)
+
+    script = ROOT / "packaging/guest-agent/crabby-guest-sync.sh"
+    state = tmp / "guest-state"
+    env = dict(os.environ)
+    env["CRABBY_GUEST_XCLIP_BIN"] = str(fake_xclip)
+    env["CRABBY_GUEST_WMCTRL_BIN"] = str(fake_wmctrl)
+    base = [str(script), "--once", "--state-dir", str(state),
+            "--feed", "wmctrl", "--clipboard", "xclip",
+            "--agent-bin", str(fake_agent)]
+    proc = run(base, env=env)
+    check(proc.returncode == 0 and not state.exists(),
+          "guest sync dry run creates no state")
+    proc = run([*base, "--execute"], env=env)
+    seam = state / "clipboard.seam"
+    check(proc.returncode == 0
+          and (state / "windows.feed").read_text().strip().endswith("Title")
+          and seam.read_text() == "guest hello",
+          f"guest sync once writes feed+seam rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
+    check(oct(state.stat().st_mode)[-3:] == "700"
+          and oct(seam.stat().st_mode)[-3:] == "600",
+          "guest sync state 0700, seam 0600")
+    # Host-originated seam: applied to the guest clipboard,
+    # and the next intake of those same bytes is echo, not a
+    # write-back.
+    seam.write_text("host hello")
+    proc = run([*base, "--execute"], env=env)
+    check(proc.returncode == 0 and clip_state.read_text() == "host hello"
+          and seam.read_text() == "host hello",
+          "guest sync applies host seam without echo")
+    clip_state.write_text("guest again")
+    proc = run([*base, "--execute"], env=env)
+    check(proc.returncode == 0 and seam.read_text() == "guest again",
+          "guest sync intakes new guest clipboard")
+    victim = tmp / "victim"
+    victim.mkdir()
+    link = tmp / "guest-link"
+    link.symlink_to(victim, target_is_directory=True)
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(link), "--feed", "none",
+                "--clipboard", "none",
+                "--agent-bin", str(fake_agent)], env=env)
+    check(proc.returncode == 1 and not any(victim.iterdir()),
+          "guest sync refuses symlinked state dir, victim intact")
+    for bad in (["--bogus"], ["--once", "--once"],
+                ["--interval-ms", "5"], ["--feed", "x11"]):
+        proc = run([str(script), *bad], env=env)
+        check(proc.returncode == 2,
+              f"guest sync {bad} refused rc2 (got {proc.returncode})")
+
+
 def test_release_dry_run():
     """Whole publish path, stub binaries: zip scripts -> exact
     draft-notes asset names -> SHA256SUMS generate/verify ->
@@ -2422,6 +2525,7 @@ def main():
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
         test_release_dry_run()
+        test_guest_agent(tmp)
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
         return 1
