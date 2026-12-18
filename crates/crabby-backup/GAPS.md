@@ -59,7 +59,17 @@ plan) and agent facade verbs `plan_repair` (read-only,
 bounded view, stores the plan) / `execute_repair` (control +
 confirmation, runs the stored plan once, bounded report);
 bus registration in crabby-agent is still chief-batch
-shared work.
+shared work. Leap-18: monthly schedule (`monthly <1-31>
+HH:MM`, clamped to month end, jobs file + editor + cycle
+button), in-process daemon loop (`--daemon-loop` with
+`--daemon-ticks` or `--daemon-stop-file`, jobs file
+reloaded every tick, malformed file runs nothing that
+tick, stop file honoured during sleeps), persisted
+per-job failure backoff (`daemon-state.txt`, 5m doubling
+to 6h + deterministic jitter, success clears, lock-held
+is not a failure, malformed state fails closed, manual
+runs ignore it), and agent facade `daemon_status`
+(read-only, bounded; bus registration still owed).
 
 Honest limits / not yet:
 
@@ -75,8 +85,11 @@ Honest limits / not yet:
   `execute_bundle_import` that re-plans and refuses a bundle
   swapped since planning), bus registration still owed.
 - **No installed scheduler/service.** A host (shell service,
-  cron, Task Scheduler) must call `--daemon-once` periodically.
-  Schedule times are UTC. No OS scheduler registration.
+  cron, Task Scheduler) must start `--daemon-once` ticks or
+  the `--daemon-loop` process; nothing registers with the
+  OS scheduler, installs a service, or handles signals
+  beyond the loop's stop file. Schedule times are UTC
+  (no local-time/DST schedules).
 - **Unsigned manifests.** Digest-chained (tamper-evident), not
   signed: a writer who rewrites every manifest defeats the
   chain. Snapshot folders are plain; encryption is the

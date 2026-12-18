@@ -862,11 +862,440 @@ impl CustomCriterion {
     }
 }
 
-/// One filter column: checkbox values *or* custom criteria
-/// (Leap-17). When `custom` is non-empty it decides and the
-/// checkbox fields are ignored, mirroring Excel where a
-/// column holds one filter form at a time.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Excel Top-10 filter (Leap-18): the largest/smallest
+/// `count` numeric values in the column, or the top/bottom
+/// `count` percent of the numeric values when `percent`.
+/// Ties at the threshold are all shown, as Excel does;
+/// text/blank/error cells never pass. `count` is 1..=500
+/// for items (Excel's bound) and 1..=100 for percent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopFilter {
+    pub count: u32,
+    pub percent: bool,
+    pub bottom: bool,
+}
+
+impl TopFilter {
+    pub fn new(count: u32, percent: bool, bottom: bool) -> Option<Self> {
+        let cap = if percent { 100 } else { 500 };
+        (1..=cap).contains(&count).then_some(Self {
+            count,
+            percent,
+            bottom,
+        })
+    }
+    /// How many of `numeric` values the filter selects
+    /// before tie expansion (percent rounds up, so top 10%
+    /// of 15 values selects 2).
+    pub fn select_count(&self, numeric: usize) -> usize {
+        if numeric == 0 {
+            return 0;
+        }
+        if self.percent {
+            ((numeric as u64 * self.count as u64).div_ceil(100) as usize).clamp(1, numeric)
+        } else {
+            (self.count as usize).min(numeric)
+        }
+    }
+    /// Threshold value from the column's numeric values:
+    /// a cell passes when it is >= threshold (top) or
+    /// <= threshold (bottom), which is what expands ties.
+    pub fn threshold(&self, values: &[f64]) -> Option<f64> {
+        let mut nums: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if nums.is_empty() {
+            return None;
+        }
+        nums.sort_by(|a, b| a.total_cmp(b));
+        let k = self.select_count(nums.len());
+        Some(if self.bottom {
+            nums[k - 1]
+        } else {
+            nums[nums.len() - k]
+        })
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "{}:{}{}",
+            if self.bottom { "bottom" } else { "top" },
+            self.count,
+            if self.percent { "%" } else { "" }
+        )
+    }
+}
+
+/// Excel colour filter (Leap-18): cells whose fill (or font
+/// ink, when `font`) is exactly `colour` (`None` = no fill /
+/// automatic ink, Excel's "No Fill" choice).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourFilter {
+    pub colour: Option<u32>,
+    pub font: bool,
+}
+
+impl ColourFilter {
+    pub fn matches(&self, format: CellFormat) -> bool {
+        let actual = if self.font { format.ink } else { format.fill };
+        actual.map(|c| c & 0xFF_FFFF) == self.colour.map(|c| c & 0xFF_FFFF)
+    }
+    pub fn label(&self) -> String {
+        let what = if self.font { "fontcolour" } else { "colour" };
+        match self.colour {
+            Some(c) => format!("{what}:{:06X}", c & 0xFF_FFFF),
+            None => format!("{what}:none"),
+        }
+    }
+}
+
+/// Excel dynamic filter kinds (Leap-18). Date kinds are
+/// evaluated against an explicit reference day (the model
+/// has no clock, so nothing here pretends to know "today"
+/// by itself: the UI/prompt supplies the reference date, an
+/// imported file supplies Excel's computed `val`/`maxVal`
+/// bounds). Above/below-average is computed live from the
+/// column. Quarter/month kinds match that quarter/month in
+/// any year, as Excel does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicFilterKind {
+    AboveAverage,
+    BelowAverage,
+    Today,
+    Yesterday,
+    Tomorrow,
+    ThisWeek,
+    LastWeek,
+    NextWeek,
+    ThisMonth,
+    LastMonth,
+    NextMonth,
+    ThisQuarter,
+    LastQuarter,
+    NextQuarter,
+    ThisYear,
+    LastYear,
+    NextYear,
+    YearToDate,
+    Quarter(u8),
+    Month(u8),
+}
+
+impl DynamicFilterKind {
+    /// XLSX `dynamicFilter type` spelling.
+    pub fn xlsx_type(self) -> String {
+        match self {
+            Self::AboveAverage => "aboveAverage".into(),
+            Self::BelowAverage => "belowAverage".into(),
+            Self::Today => "today".into(),
+            Self::Yesterday => "yesterday".into(),
+            Self::Tomorrow => "tomorrow".into(),
+            Self::ThisWeek => "thisWeek".into(),
+            Self::LastWeek => "lastWeek".into(),
+            Self::NextWeek => "nextWeek".into(),
+            Self::ThisMonth => "thisMonth".into(),
+            Self::LastMonth => "lastMonth".into(),
+            Self::NextMonth => "nextMonth".into(),
+            Self::ThisQuarter => "thisQuarter".into(),
+            Self::LastQuarter => "lastQuarter".into(),
+            Self::NextQuarter => "nextQuarter".into(),
+            Self::ThisYear => "thisYear".into(),
+            Self::LastYear => "lastYear".into(),
+            Self::NextYear => "nextYear".into(),
+            Self::YearToDate => "yearToDate".into(),
+            Self::Quarter(q) => format!("Q{q}"),
+            Self::Month(m) => format!("M{m}"),
+        }
+    }
+    pub fn from_xlsx_type(t: &str) -> Option<Self> {
+        Some(match t {
+            "aboveAverage" => Self::AboveAverage,
+            "belowAverage" => Self::BelowAverage,
+            "today" => Self::Today,
+            "yesterday" => Self::Yesterday,
+            "tomorrow" => Self::Tomorrow,
+            "thisWeek" => Self::ThisWeek,
+            "lastWeek" => Self::LastWeek,
+            "nextWeek" => Self::NextWeek,
+            "thisMonth" => Self::ThisMonth,
+            "lastMonth" => Self::LastMonth,
+            "nextMonth" => Self::NextMonth,
+            "thisQuarter" => Self::ThisQuarter,
+            "lastQuarter" => Self::LastQuarter,
+            "nextQuarter" => Self::NextQuarter,
+            "thisYear" => Self::ThisYear,
+            "lastYear" => Self::LastYear,
+            "nextYear" => Self::NextYear,
+            "yearToDate" => Self::YearToDate,
+            _ => {
+                if let Some(q) = t.strip_prefix('Q').and_then(|v| v.parse::<u8>().ok()) {
+                    if (1..=4).contains(&q) {
+                        return Some(Self::Quarter(q));
+                    }
+                }
+                if let Some(m) = t.strip_prefix('M').and_then(|v| v.parse::<u8>().ok()) {
+                    if (1..=12).contains(&m) {
+                        return Some(Self::Month(m));
+                    }
+                }
+                return None;
+            }
+        })
+    }
+    /// Prompt token, e.g. `this-month`, `q1`, `m12`.
+    pub fn token(self) -> String {
+        match self {
+            Self::Quarter(q) => format!("q{q}"),
+            Self::Month(m) => format!("m{m}"),
+            _ => {
+                // camelCase -> kebab-case
+                let mut out = String::new();
+                for c in self.xlsx_type().chars() {
+                    if c.is_ascii_uppercase() {
+                        out.push('-');
+                        out.push(c.to_ascii_lowercase());
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            }
+        }
+    }
+    pub fn from_token(t: &str) -> Option<Self> {
+        let t = t.trim().to_ascii_lowercase();
+        for kind in [
+            Self::AboveAverage,
+            Self::BelowAverage,
+            Self::Today,
+            Self::Yesterday,
+            Self::Tomorrow,
+            Self::ThisWeek,
+            Self::LastWeek,
+            Self::NextWeek,
+            Self::ThisMonth,
+            Self::LastMonth,
+            Self::NextMonth,
+            Self::ThisQuarter,
+            Self::LastQuarter,
+            Self::NextQuarter,
+            Self::ThisYear,
+            Self::LastYear,
+            Self::NextYear,
+            Self::YearToDate,
+        ] {
+            if kind.token() == t {
+                return Some(kind);
+            }
+        }
+        if let Some(q) = t.strip_prefix('q').and_then(|v| v.parse::<u8>().ok()) {
+            if (1..=4).contains(&q) {
+                return Some(Self::Quarter(q));
+            }
+        }
+        if let Some(m) = t.strip_prefix('m').and_then(|v| v.parse::<u8>().ok()) {
+            if (1..=12).contains(&m) {
+                return Some(Self::Month(m));
+            }
+        }
+        None
+    }
+    /// True when evaluation needs a reference day / bounds.
+    pub fn needs_reference(self) -> bool {
+        !matches!(
+            self,
+            Self::AboveAverage | Self::BelowAverage | Self::Quarter(_) | Self::Month(_)
+        )
+    }
+}
+
+/// One dynamic filter: kind plus the reference day it was
+/// anchored to (Excel serial) and/or the `val`/`maxVal`
+/// bounds an imported file carried. With a reference day
+/// the bounds are recomputed from it; without one the
+/// imported bounds are used verbatim and the label says so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicFilter {
+    pub kind: DynamicFilterKind,
+    pub reference_serial: Option<i64>,
+    pub val: Option<f64>,
+    pub max_val: Option<f64>,
+}
+
+impl DynamicFilter {
+    pub fn new(kind: DynamicFilterKind, reference_serial: Option<i64>) -> Option<Self> {
+        if kind.needs_reference() && reference_serial.is_none() {
+            return None;
+        }
+        if let Some(r) = reference_serial {
+            if !(1..=2_958_465).contains(&r) {
+                return None;
+            }
+        }
+        Some(Self {
+            kind,
+            reference_serial,
+            val: None,
+            max_val: None,
+        })
+    }
+    /// Inclusive [lo, hi] Excel-serial day bounds for date
+    /// kinds, from the reference day when present, else the
+    /// imported bounds. `None` for average/quarter/month
+    /// kinds (evaluated directly) or a reference-less date
+    /// kind with no imported bounds (matches nothing rather
+    /// than guessing today).
+    pub fn day_bounds(&self) -> Option<(i64, i64)> {
+        use DynamicFilterKind as K;
+        let Some(r) = self.reference_serial else {
+            return match (self.val, self.max_val) {
+                (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => {
+                    Some((lo.floor() as i64, hi.floor() as i64))
+                }
+                (Some(lo), None) if lo.is_finite() => Some((lo.floor() as i64, lo.floor() as i64)),
+                _ => None,
+            };
+        };
+        let (y, m, _d) = excel_serial_ymd(r);
+        let month_start = |yy: i64, mm: i64| -> i64 {
+            // Normalise month overflow, then serial of the 1st.
+            let total = yy * 12 + (mm - 1);
+            let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
+            excel_date_serial(ny, nm, 1).unwrap_or(1)
+        };
+        let quarter_start_month = ((m - 1) / 3) * 3 + 1;
+        Some(match self.kind {
+            K::Today => (r, r),
+            K::Yesterday => (r - 1, r - 1),
+            K::Tomorrow => (r + 1, r + 1),
+            K::ThisWeek | K::LastWeek | K::NextWeek => {
+                // Excel weeks run Sunday..Saturday. Serial 1
+                // (1900-01-01) was a Monday, so (r-1)%7 is
+                // Mon=0..Sun=6; Sunday start is r - ((that+1)%7).
+                let sun0 = ((r - 1).rem_euclid(7) + 1) % 7;
+                let start = r - sun0
+                    + match self.kind {
+                        K::LastWeek => -7,
+                        K::NextWeek => 7,
+                        _ => 0,
+                    };
+                (start, start + 6)
+            }
+            K::ThisMonth => (month_start(y, m as i64), month_start(y, m as i64 + 1) - 1),
+            K::LastMonth => (month_start(y, m as i64 - 1), month_start(y, m as i64) - 1),
+            K::NextMonth => (
+                month_start(y, m as i64 + 1),
+                month_start(y, m as i64 + 2) - 1,
+            ),
+            K::ThisQuarter => (
+                month_start(y, quarter_start_month as i64),
+                month_start(y, quarter_start_month as i64 + 3) - 1,
+            ),
+            K::LastQuarter => (
+                month_start(y, quarter_start_month as i64 - 3),
+                month_start(y, quarter_start_month as i64) - 1,
+            ),
+            K::NextQuarter => (
+                month_start(y, quarter_start_month as i64 + 3),
+                month_start(y, quarter_start_month as i64 + 6) - 1,
+            ),
+            K::ThisYear => (month_start(y, 1), month_start(y + 1, 1) - 1),
+            K::LastYear => (month_start(y - 1, 1), month_start(y, 1) - 1),
+            K::NextYear => (month_start(y + 1, 1), month_start(y + 2, 1) - 1),
+            K::YearToDate => (month_start(y, 1), r),
+            K::AboveAverage | K::BelowAverage | K::Quarter(_) | K::Month(_) => return None,
+        })
+    }
+    /// Does a cell pass? `column_numbers` is every numeric
+    /// value in the filter column (for the live average).
+    /// Date kinds accept numeric serials and ISO text dates
+    /// (`YYYY-MM-DD...`, how imported dates are stored).
+    pub fn matches(&self, value: &CellValue, column_numbers: &[f64]) -> bool {
+        use DynamicFilterKind as K;
+        match self.kind {
+            K::AboveAverage | K::BelowAverage => {
+                let CellValue::Number(n) = value else {
+                    return false;
+                };
+                let nums: Vec<f64> = column_numbers
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .collect();
+                if nums.is_empty() || !n.is_finite() {
+                    return false;
+                }
+                let avg = nums.iter().sum::<f64>() / nums.len() as f64;
+                if self.kind == K::AboveAverage {
+                    *n > avg
+                } else {
+                    *n < avg
+                }
+            }
+            K::Quarter(q) | K::Month(q) => {
+                let Some(serial) = cell_serial_day(value) else {
+                    return false;
+                };
+                let (_y, m, _d) = excel_serial_ymd(serial);
+                if matches!(self.kind, K::Quarter(_)) {
+                    (m - 1) / 3 + 1 == q as u32
+                } else {
+                    m == q as u32
+                }
+            }
+            _ => {
+                let (Some((lo, hi)), Some(serial)) = (self.day_bounds(), cell_serial_day(value))
+                else {
+                    return false;
+                };
+                (lo..=hi).contains(&serial)
+            }
+        }
+    }
+    pub fn label(&self) -> String {
+        match self.reference_serial {
+            Some(r) => {
+                let (y, m, d) = excel_serial_ymd(r);
+                format!("dynamic:{}@{y:04}-{m:02}-{d:02}", self.kind.token())
+            }
+            None if self.kind.needs_reference() => {
+                format!("dynamic:{}@imported-bounds", self.kind.token())
+            }
+            None => format!("dynamic:{}", self.kind.token()),
+        }
+    }
+}
+
+/// Excel serial day of a cell: numeric serials floor to the
+/// day; ISO text dates (`YYYY-MM-DD`, optional time suffix)
+/// parse to their serial. Anything else is not a date here.
+fn cell_serial_day(value: &CellValue) -> Option<i64> {
+    match value {
+        CellValue::Number(n) if n.is_finite() && *n >= 1.0 => Some(n.floor() as i64),
+        CellValue::Text(t) => {
+            let t = t.trim();
+            let bytes = t.as_bytes();
+            if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+                return None;
+            }
+            let y: i64 = t.get(0..4)?.parse().ok()?;
+            let m: i64 = t.get(5..7)?.parse().ok()?;
+            let d: i64 = t.get(8..10)?.parse().ok()?;
+            if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+                return None;
+            }
+            // Reject overflow-normalised dates (2026-02-31):
+            // the serial must round-trip to the same y/m/d.
+            let serial = excel_date_serial(y, m, d)?;
+            (excel_serial_ymd(serial) == (y, m as u32, d as u32)).then_some(serial)
+        }
+        _ => None,
+    }
+}
+
+/// One filter column: exactly one form at a time, mirroring
+/// Excel — checkbox values, custom criteria (Leap-17),
+/// top-10, colour, or dynamic (Leap-18). When a non-checkbox
+/// form is present it decides and the checkbox fields are
+/// ignored.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ColumnFilter {
     /// Allowed display values (case-insensitive exact match).
     pub allowed: Vec<String>,
@@ -876,6 +1305,9 @@ pub struct ColumnFilter {
     pub custom: Vec<CustomCriterion>,
     /// Join custom criteria with AND (true) or OR (false).
     pub custom_and: bool,
+    pub top: Option<TopFilter>,
+    pub colour: Option<ColourFilter>,
+    pub dynamic: Option<DynamicFilter>,
 }
 
 impl ColumnFilter {
@@ -885,6 +1317,9 @@ impl ColumnFilter {
             include_blanks,
             custom: Vec::new(),
             custom_and: true,
+            top: None,
+            colour: None,
+            dynamic: None,
         }
     }
     pub fn custom(criteria: Vec<CustomCriterion>, and: bool) -> Self {
@@ -896,7 +1331,33 @@ impl ColumnFilter {
             // omits `and`), so round-trips compare equal.
             custom_and: and || criteria.len() <= 1,
             custom: criteria,
+            top: None,
+            colour: None,
+            dynamic: None,
         }
+    }
+    pub fn top(top: TopFilter) -> Self {
+        Self {
+            top: Some(top),
+            ..Self::default()
+        }
+    }
+    pub fn colour(colour: ColourFilter) -> Self {
+        Self {
+            colour: Some(colour),
+            ..Self::default()
+        }
+    }
+    pub fn dynamic(dynamic: DynamicFilter) -> Self {
+        Self {
+            dynamic: Some(dynamic),
+            ..Self::default()
+        }
+    }
+    /// True for the Leap-18 forms, which need column context
+    /// (top/dynamic) or cell format (colour) to evaluate.
+    pub fn needs_context(&self) -> bool {
+        self.top.is_some() || self.colour.is_some() || self.dynamic.is_some()
     }
     pub fn is_custom(&self) -> bool {
         !self.custom.is_empty()
@@ -905,6 +1366,14 @@ impl ColumnFilter {
     /// formatted text (checkbox form), `value` the typed
     /// value (custom form, so numbers compare numerically).
     pub fn matches(&self, display: &str, value: &CellValue) -> bool {
+        if self.needs_context() {
+            // Top/colour/dynamic need the column/format; the
+            // sheet evaluates them in `row_hidden`. Refusing
+            // here (hide) would silently empty the grid if a
+            // caller used the context-free path, so pass and
+            // let the contextual path decide.
+            return true;
+        }
         if self.is_custom() {
             if self.custom_and {
                 self.custom.iter().all(|c| c.matches(value))
@@ -920,6 +1389,15 @@ impl ColumnFilter {
     /// Prompt spelling of the whole column criterion:
     /// `>10 and <20`, `contains:foo`, or `North,South,(blanks)`.
     pub fn label(&self) -> String {
+        if let Some(top) = &self.top {
+            return top.label();
+        }
+        if let Some(colour) = &self.colour {
+            return colour.label();
+        }
+        if let Some(dynamic) = &self.dynamic {
+            return dynamic.label();
+        }
         if self.is_custom() {
             let joiner = if self.custom_and { " and " } else { " or " };
             self.custom
@@ -945,6 +1423,56 @@ impl ColumnFilter {
         let text = text.trim();
         if text.is_empty() {
             return None;
+        }
+        // Leap-18 forms: top:10, bottom:10%, colour:FF0000,
+        // colour:none, fontcolour:0000FF, above-average,
+        // dynamic:today@2026-12-18, dynamic:q1.
+        {
+            let lower = text.to_ascii_lowercase();
+            for (prefix, bottom) in [("top:", false), ("bottom:", true)] {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    let (num, percent) = match rest.strip_suffix('%') {
+                        Some(n) => (n, true),
+                        None => (rest, false),
+                    };
+                    let count: u32 = num.trim().parse().ok()?;
+                    return TopFilter::new(count, percent, bottom).map(Self::top);
+                }
+            }
+            for (prefix, font) in [
+                ("fontcolour:", true),
+                ("fontcolor:", true),
+                ("colour:", false),
+                ("color:", false),
+            ] {
+                if let Some(rest) = lower.strip_prefix(prefix) {
+                    let rest = rest.trim().trim_start_matches('#');
+                    let colour = if rest == "none" {
+                        None
+                    } else {
+                        if rest.len() != 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        Some(u32::from_str_radix(rest, 16).ok()?)
+                    };
+                    return Some(Self::colour(ColourFilter { colour, font }));
+                }
+            }
+            if let Some(rest) = lower.strip_prefix("dynamic:") {
+                let (kind_text, reference) = match rest.split_once('@') {
+                    Some((k, date)) => {
+                        let serial = cell_serial_day(&CellValue::Text(date.trim().to_string()))?;
+                        (k, Some(serial))
+                    }
+                    None => (rest, None),
+                };
+                let kind = DynamicFilterKind::from_token(kind_text)?;
+                return DynamicFilter::new(kind, reference).map(Self::dynamic);
+            }
+            if matches!(lower.as_str(), "above-average" | "below-average") {
+                let kind = DynamicFilterKind::from_token(&lower)?;
+                return DynamicFilter::new(kind, None).map(Self::dynamic);
+            }
         }
         for (joiner, and) in [(" and ", true), (" or ", false)] {
             if let Some((a, b)) = text.split_once(joiner) {
@@ -996,11 +1524,10 @@ impl ColumnFilter {
 }
 
 /// AutoFilter over a header row plus data rows (Leap-16,
-/// custom criteria Leap-17). A row is hidden when any
-/// criterion column rejects it. The header row itself is
-/// never hidden. Top-10/dynamic/colour filters are not
-/// modelled and are reported on import, never faked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// custom criteria Leap-17, top-10/colour/dynamic
+/// Leap-18). A row is hidden when any criterion column
+/// rejects it. The header row itself is never hidden.
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutoFilter {
     pub lo: CellAddr,
     pub hi: CellAddr,
@@ -1252,6 +1779,66 @@ impl Sheet {
         self.dirty = true;
         true
     }
+    /// Set one column's top-10 filter (Leap-18), replacing
+    /// any other criterion on that column.
+    pub fn set_filter_top(&mut self, col: u32, top: TopFilter) -> bool {
+        self.set_filter_column(col, ColumnFilter::top(top))
+    }
+    /// Set one column's colour filter (Leap-18).
+    pub fn set_filter_colour(&mut self, col: u32, colour: ColourFilter) -> bool {
+        self.set_filter_column(col, ColumnFilter::colour(colour))
+    }
+    /// Set one column's dynamic filter (Leap-18).
+    pub fn set_filter_dynamic(&mut self, col: u32, dynamic: DynamicFilter) -> bool {
+        self.set_filter_column(col, ColumnFilter::dynamic(dynamic))
+    }
+    fn set_filter_column(&mut self, col: u32, column: ColumnFilter) -> bool {
+        let Some(f) = &mut self.filter else {
+            return false;
+        };
+        if col < f.lo.col || col > f.hi.col {
+            return false;
+        }
+        f.criteria.insert(col, column);
+        self.dirty = true;
+        true
+    }
+    /// Numeric values in one filter column's data rows.
+    fn filter_column_numbers(&self, col: u32) -> Vec<f64> {
+        let Some(f) = &self.filter else {
+            return Vec::new();
+        };
+        ((f.lo.row + 1)..=f.hi.row)
+            .filter_map(|row| match self.value(CellAddr::new(col, row)) {
+                CellValue::Number(n) if n.is_finite() => Some(n),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Distinct fill / font colours present in a filter
+    /// column's data rows (the colour-filter dropdown list),
+    /// sorted, with a no-colour-present flag.
+    pub fn filter_colours(&self, col: u32, font: bool) -> (Vec<u32>, bool) {
+        let Some(f) = &self.filter else {
+            return (Vec::new(), false);
+        };
+        let mut seen: Vec<u32> = Vec::new();
+        let mut none_present = false;
+        for row in (f.lo.row + 1)..=f.hi.row {
+            let format = self.format(CellAddr::new(col, row));
+            match if font { format.ink } else { format.fill } {
+                Some(c) => {
+                    let c = c & 0xFF_FFFF;
+                    if !seen.contains(&c) {
+                        seen.push(c);
+                    }
+                }
+                None => none_present = true,
+            }
+        }
+        seen.sort_unstable();
+        (seen, none_present)
+    }
     /// Distinct display values in a filter column's data rows,
     /// sorted case-insensitively, with a blank-present flag:
     /// the checkbox list a filter dropdown shows.
@@ -1279,19 +1866,94 @@ impl Sheet {
         if row <= f.lo.row || row > f.hi.row {
             return false;
         }
-        f.criteria.iter().any(|(col, column)| {
-            let addr = CellAddr::new(*col, row);
-            !column.matches(&self.display(addr), &self.value(addr))
-        })
+        f.criteria
+            .iter()
+            .any(|(col, column)| !self.filter_column_passes(*col, column, row, None))
+    }
+    /// One column's verdict for one row. `numbers` lets
+    /// bulk callers pass the column's numeric values once
+    /// instead of rescanning per row (top/dynamic forms).
+    fn filter_column_passes(
+        &self,
+        col: u32,
+        column: &ColumnFilter,
+        row: u32,
+        numbers: Option<&[f64]>,
+    ) -> bool {
+        let addr = CellAddr::new(col, row);
+        if let Some(top) = &column.top {
+            let owned;
+            let nums: &[f64] = match numbers {
+                Some(n) => n,
+                None => {
+                    owned = self.filter_column_numbers(col);
+                    // Leak-free borrow trick is impossible
+                    // here; recompute threshold from owned.
+                    return match (top.threshold(&owned), self.value(addr)) {
+                        (Some(t), CellValue::Number(n)) if n.is_finite() => {
+                            if top.bottom {
+                                n <= t
+                            } else {
+                                n >= t
+                            }
+                        }
+                        _ => false,
+                    };
+                }
+            };
+            return match (top.threshold(nums), self.value(addr)) {
+                (Some(t), CellValue::Number(n)) if n.is_finite() => {
+                    if top.bottom {
+                        n <= t
+                    } else {
+                        n >= t
+                    }
+                }
+                _ => false,
+            };
+        }
+        if let Some(colour) = &column.colour {
+            return colour.matches(self.format(addr));
+        }
+        if let Some(dynamic) = &column.dynamic {
+            let owned;
+            let nums: &[f64] = match numbers {
+                Some(n) => n,
+                None => {
+                    owned = self.filter_column_numbers(col);
+                    return dynamic.matches(&self.value(addr), &owned);
+                }
+            };
+            return dynamic.matches(&self.value(addr), nums);
+        }
+        column.matches(&self.display(addr), &self.value(addr))
+    }
+    /// Every hidden data row under the filter, computed in
+    /// one pass (column numbers gathered once per
+    /// top/dynamic column, so counts stay linear).
+    pub fn hidden_rows(&self) -> Vec<u32> {
+        let Some(f) = &self.filter else {
+            return Vec::new();
+        };
+        let numbers: std::collections::BTreeMap<u32, Vec<f64>> = f
+            .criteria
+            .iter()
+            .filter(|(_, c)| c.top.is_some() || c.dynamic.is_some())
+            .map(|(col, _)| (*col, self.filter_column_numbers(*col)))
+            .collect();
+        ((f.lo.row + 1)..=f.hi.row)
+            .filter(|row| {
+                f.criteria.iter().any(|(col, column)| {
+                    !self.filter_column_passes(*col, column, *row, numbers.get(col).map(|v| &v[..]))
+                })
+            })
+            .collect()
     }
     /// (visible, total) data rows under the filter.
     pub fn filter_counts(&self) -> (usize, usize) {
         let Some(f) = &self.filter else { return (0, 0) };
         let total = (f.hi.row - f.lo.row) as usize;
-        let visible = ((f.lo.row + 1)..=f.hi.row)
-            .filter(|r| !self.row_hidden(*r))
-            .count();
-        (visible, total)
+        (total - self.hidden_rows().len(), total)
     }
     /// The merged range covering `addr`, if any.
     pub fn merge_at(&self, addr: CellAddr) -> Option<(CellAddr, CellAddr)> {
@@ -3908,6 +4570,34 @@ impl Sheet {
                         out.push_str(&format!("filtercrit|{}|{}\n", c.op.token(), esc(&c.value)));
                     }
                 }
+                if let Some(top) = &column.top {
+                    out.push_str(&format!(
+                        "filtertop|{}|{}|{}\n",
+                        top.count, top.percent as u8, top.bottom as u8
+                    ));
+                }
+                if let Some(colour) = &column.colour {
+                    out.push_str(&format!(
+                        "filtercolour|{}|{}\n",
+                        colour
+                            .colour
+                            .map(|c| format!("{:06x}", c & 0xFF_FFFF))
+                            .unwrap_or_else(|| "none".into()),
+                        colour.font as u8
+                    ));
+                }
+                if let Some(dynamic) = &column.dynamic {
+                    out.push_str(&format!(
+                        "filterdynamic|{}|{}|{}|{}\n",
+                        dynamic.kind.token(),
+                        dynamic
+                            .reference_serial
+                            .map(|r| r.to_string())
+                            .unwrap_or_default(),
+                        dynamic.val.map(|v| v.to_string()).unwrap_or_default(),
+                        dynamic.max_val.map(|v| v.to_string()).unwrap_or_default()
+                    ));
+                }
             }
         }
         for named in self.names.values() {
@@ -4037,6 +4727,74 @@ impl Sheet {
                                 if column.custom.len() < 8 {
                                     column.custom.push(CustomCriterion::new(op, v.clone()));
                                 }
+                            }
+                        }
+                    }
+                }
+                Some("filtertop") => {
+                    if let Some(c) = pending_filter_col {
+                        let parsed = (|| {
+                            let count: u32 = f.get(1)?.parse().ok()?;
+                            TopFilter::new(
+                                count,
+                                f.get(2).map(|v| v == "1").unwrap_or(false),
+                                f.get(3).map(|v| v == "1").unwrap_or(false),
+                            )
+                        })();
+                        if let Some(top) = parsed {
+                            sheet.set_filter_top(c, top);
+                        }
+                    }
+                }
+                Some("filtercolour") => {
+                    if let Some(c) = pending_filter_col {
+                        let colour = match f.get(1).map(|v| v.as_str()) {
+                            Some("none") => Some(None),
+                            Some(hex) if hex.len() == 6 => {
+                                u32::from_str_radix(hex, 16).ok().map(Some)
+                            }
+                            _ => None,
+                        };
+                        if let Some(colour) = colour {
+                            sheet.set_filter_colour(
+                                c,
+                                ColourFilter {
+                                    colour,
+                                    font: f.get(2).map(|v| v == "1").unwrap_or(false),
+                                },
+                            );
+                        }
+                    }
+                }
+                Some("filterdynamic") => {
+                    if let Some(c) = pending_filter_col {
+                        if let Some(kind) = f.get(1).and_then(|t| DynamicFilterKind::from_token(t))
+                        {
+                            let reference = f
+                                .get(2)
+                                .filter(|v| !v.is_empty())
+                                .and_then(|v| v.parse::<i64>().ok());
+                            let val = f
+                                .get(3)
+                                .filter(|v| !v.is_empty())
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
+                            let max_val = f
+                                .get(4)
+                                .filter(|v| !v.is_empty())
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
+                            // Imported-bounds dynamics have no
+                            // reference; construct directly so
+                            // they survive the round-trip.
+                            let dynamic = DynamicFilter {
+                                kind,
+                                reference_serial: reference,
+                                val,
+                                max_val,
+                            };
+                            if !kind.needs_reference() || reference.is_some() || val.is_some() {
+                                sheet.set_filter_dynamic(c, dynamic);
                             }
                         }
                     }
@@ -6860,5 +7618,116 @@ mod tests {
             true
         ));
         assert!(!s.set_filter_custom(0, Vec::new(), true));
+    }
+
+    #[test]
+    fn top_colour_dynamic_filters_model_and_own_format() {
+        let mut s = Sheet::new("Data");
+        // B: 10,20,20,40,text ; C: ISO dates; A fills vary.
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("C1", "When"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("C2", "2026-12-18"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("C3", "2026-12-17"),
+            ("A4", "East"),
+            ("B4", "20"),
+            ("C4", "2026-11-30"),
+            ("A5", "West"),
+            ("B5", "40"),
+            ("C5", "2027-01-05"),
+            ("A6", "Central"),
+            ("B6", "many"),
+            ("C6", "not a date"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        let mut fmt = CellFormat::default();
+        fmt.fill = Some(0xFF0000);
+        s.set_format(CellAddr::parse("A2").unwrap(), fmt);
+        s.set_format(CellAddr::parse("A4").unwrap(), fmt);
+        fmt.fill = None;
+        fmt.ink = Some(0x0000FF);
+        s.set_format(CellAddr::parse("A3").unwrap(), fmt);
+        assert!(s.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("C6").unwrap(),
+            criteria: BTreeMap::new(),
+        }));
+        // Top 2 items: threshold 20, ties expand to 3 rows;
+        // text never passes.
+        assert!(s.set_filter_column_text(1, "top:2"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(s.row_hidden(1) && s.row_hidden(5));
+        assert_eq!(s.hidden_rows(), vec![1, 5]);
+        // Bottom 50% of 4 numbers selects 2 (10 and one 20;
+        // tie at 20 expands to 3).
+        assert!(s.set_filter_column_text(1, "bottom:50%"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(!s.row_hidden(1) && s.row_hidden(4));
+        // Bounds refused, prompt label round-trips.
+        assert!(ColumnFilter::parse("top:0").is_none());
+        assert!(ColumnFilter::parse("top:501").is_none());
+        assert!(ColumnFilter::parse("bottom:101%").is_none());
+        assert_eq!(ColumnFilter::parse("top:10%").unwrap().label(), "top:10%");
+        // Above average (avg 22.5): only 40. Below: 10,20,20.
+        assert!(s.set_filter_column_text(1, "above-average"));
+        assert_eq!(s.filter_counts(), (1, 5));
+        assert!(!s.row_hidden(4));
+        assert!(s.set_filter_column_text(1, "below-average"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(s.set_filter_column_text(1, ""));
+        // Colour: fill red rows 2 and 4 (1-based data rows
+        // North/East); font blue is South; no-fill is rest.
+        assert_eq!(s.filter_colours(0, false), (vec![0xFF0000], true));
+        assert!(s.set_filter_column_text(0, "colour:FF0000"));
+        assert_eq!(s.filter_counts(), (2, 5));
+        assert!(s.set_filter_column_text(0, "fontcolour:0000FF"));
+        assert_eq!(s.filter_counts(), (1, 5));
+        assert!(!s.row_hidden(2), "South font blue");
+        assert!(s.set_filter_column_text(0, "colour:none"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        assert!(ColumnFilter::parse("colour:XYZ").is_none());
+        assert!(s.set_filter_column_text(0, ""));
+        // Dynamic date kinds need an explicit reference.
+        assert!(ColumnFilter::parse("dynamic:today").is_none());
+        assert!(s.set_filter_column_text(2, "dynamic:today@2026-12-18"));
+        assert_eq!(s.filter_counts(), (1, 5));
+        assert!(!s.row_hidden(1));
+        assert!(s.set_filter_column_text(2, "dynamic:this-month@2026-12-18"));
+        assert_eq!(s.filter_counts(), (2, 5), "Dec 17+18");
+        assert!(s.set_filter_column_text(2, "dynamic:last-month@2026-12-18"));
+        assert_eq!(s.filter_counts(), (1, 5), "Nov 30");
+        assert!(s.set_filter_column_text(2, "dynamic:this-quarter@2026-12-18"));
+        assert_eq!(s.filter_counts(), (3, 5), "Q4: Nov+Dec");
+        assert!(s.set_filter_column_text(2, "dynamic:q1"));
+        assert_eq!(s.filter_counts(), (1, 5), "Jan 2027");
+        assert!(s.set_filter_column_text(2, "dynamic:m12"));
+        assert_eq!(s.filter_counts(), (2, 5));
+        assert!(s.set_filter_column_text(2, "dynamic:year-to-date@2026-12-18"));
+        assert_eq!(s.filter_counts(), (3, 5));
+        // Week bounds: 2026-12-18 is a Friday; Sun..Sat is
+        // Dec 13..19, so Dec 17+18 pass, Nov 30 does not.
+        assert!(s.set_filter_column_text(2, "dynamic:this-week@2026-12-18"));
+        assert_eq!(s.filter_counts(), (2, 5));
+        // Own-format round trip for all three forms at once.
+        assert!(s.set_filter_column_text(0, "colour:FF0000"));
+        assert!(s.set_filter_column_text(1, "top:2"));
+        assert!(s.set_filter_column_text(2, "dynamic:this-month@2026-12-18"));
+        let text = s.to_own_format();
+        assert!(text.contains("filtertop|2|0|0"), "{text}");
+        assert!(text.contains("filtercolour|ff0000|0"), "{text}");
+        assert!(text.contains("filterdynamic|this-month|"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(back.filter, s.filter);
+        assert_eq!(back.filter_counts(), s.filter_counts());
+        assert_eq!(
+            back.filter.as_ref().unwrap().criteria[&2].label(),
+            "dynamic:this-month@2026-12-18"
+        );
     }
 }

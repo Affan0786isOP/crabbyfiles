@@ -32,7 +32,7 @@ use std::collections::HashMap;
 
 use crabby_core::ZipWriter;
 
-use crate::sheet::{CellAddr, CellFormat, CellValue, NumFmt, Sheet};
+use crate::sheet::{CellAddr, CellFormat, CellValue, DynamicFilterKind, NumFmt, Sheet};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Table};
 
 const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
@@ -603,6 +603,9 @@ struct XlsxStyles {
     fonts: Vec<(bool, bool, Option<u32>)>,
     fills: Vec<Option<u32>>,
     xfs: Vec<(u32, usize, usize, bool)>, // numFmtId, fontId, fillId, align_right
+    /// Differential formats for colour filters (Leap-18):
+    /// (colour, is_font). `None` colour = no fill/automatic.
+    dxfs: Vec<(Option<u32>, bool)>,
 }
 
 impl XlsxStyles {
@@ -612,6 +615,18 @@ impl XlsxStyles {
             fonts: vec![(false, false, None)],
             fills: vec![None, None],
             xfs: vec![(0, 0, 0, false)],
+            dxfs: Vec::new(),
+        }
+    }
+
+    fn dxf_index(&mut self, colour: Option<u32>, font: bool) -> usize {
+        let entry = (colour.map(|c| c & 0xFF_FFFF), font);
+        match self.dxfs.iter().position(|d| *d == entry) {
+            Some(i) => i,
+            None => {
+                self.dxfs.push(entry);
+                self.dxfs.len() - 1
+            }
         }
     }
 
@@ -714,6 +729,30 @@ impl XlsxStyles {
         out.push_str(
             "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>",
         );
+        if !self.dxfs.is_empty() {
+            // Colour-filter differential formats (Leap-18).
+            // Excel stores the fill colour in bgColor here.
+            out.push_str(&format!("<dxfs count=\"{}\">", self.dxfs.len()));
+            for (colour, font) in &self.dxfs {
+                match (colour, font) {
+                    (Some(c), true) => out.push_str(&format!(
+                        "<dxf><font><color rgb=\"FF{:06X}\"/></font></dxf>",
+                        c & 0xFF_FFFF
+                    )),
+                    (Some(c), false) => out.push_str(&format!(
+                        "<dxf><fill><patternFill><bgColor rgb=\"FF{:06X}\"/></patternFill></fill></dxf>",
+                        c & 0xFF_FFFF
+                    )),
+                    (None, true) => {
+                        out.push_str("<dxf><font><color auto=\"1\"/></font></dxf>")
+                    }
+                    (None, false) => out.push_str(
+                        "<dxf><fill><patternFill patternType=\"none\"/></fill></dxf>",
+                    ),
+                }
+            }
+            out.push_str("</dxfs>");
+        }
         out.push_str("</styleSheet>");
         out
     }
@@ -962,6 +1001,63 @@ fn worksheet_xml(sheet: &Sheet, styles: &mut XlsxStyles, shared: &mut SharedStri
         // CT_Worksheet: autoFilter follows mergeCells.
         out.push_str(&format!("<autoFilter ref=\"{}\">", f.reference()));
         for (col, column) in &f.criteria {
+            if let Some(top) = &column.top {
+                out.push_str(&format!(
+                    "<filterColumn colId=\"{}\"><top10 top=\"{}\" percent=\"{}\" val=\"{}\"/></filterColumn>",
+                    col - f.lo.col,
+                    if top.bottom { 0 } else { 1 },
+                    top.percent as u8,
+                    top.count
+                ));
+                continue;
+            }
+            if let Some(colour) = &column.colour {
+                let dxf = styles.dxf_index(colour.colour, colour.font);
+                out.push_str(&format!(
+                    "<filterColumn colId=\"{}\"><colorFilter dxfId=\"{dxf}\" cellColor=\"{}\"/></filterColumn>",
+                    col - f.lo.col,
+                    if colour.font { 0 } else { 1 }
+                ));
+                continue;
+            }
+            if let Some(dynamic) = &column.dynamic {
+                // val/maxVal carry the computed bounds Excel
+                // expects: live average for above/below, the
+                // anchored day range for date kinds. Quarter/
+                // month kinds carry no bounds.
+                let (val, max_val) = match dynamic.kind {
+                    DynamicFilterKind::AboveAverage | DynamicFilterKind::BelowAverage => {
+                        let nums: Vec<f64> = ((f.lo.row + 1)..=f.hi.row)
+                            .filter_map(|r| match sheet.value(CellAddr::new(*col, r)) {
+                                CellValue::Number(n) if n.is_finite() => Some(n),
+                                _ => None,
+                            })
+                            .collect();
+                        if nums.is_empty() {
+                            (dynamic.val, dynamic.max_val)
+                        } else {
+                            (Some(nums.iter().sum::<f64>() / nums.len() as f64), None)
+                        }
+                    }
+                    _ => match dynamic.day_bounds() {
+                        Some((lo, hi)) => (Some(lo as f64), Some(hi as f64)),
+                        None => (dynamic.val, dynamic.max_val),
+                    },
+                };
+                out.push_str(&format!(
+                    "<filterColumn colId=\"{}\"><dynamicFilter type=\"{}\"",
+                    col - f.lo.col,
+                    dynamic.kind.xlsx_type()
+                ));
+                if let Some(v) = val {
+                    out.push_str(&format!(" val=\"{v}\""));
+                }
+                if let Some(v) = max_val {
+                    out.push_str(&format!(" maxVal=\"{v}\""));
+                }
+                out.push_str("/></filterColumn>");
+                continue;
+            }
             if column.is_custom() {
                 // Excel Custom AutoFilter (Leap-17): at most
                 // two criteria in the file format; the model
@@ -1806,6 +1902,30 @@ fn ods_content_xml(sheets: &[Sheet], names: &[String]) -> String {
                 db_ranges.push_str("<table:filter><table:filter-and>");
                 for (col, column) in &f.criteria {
                     let field = col - f.lo.col;
+                    if let Some(top) = &column.top {
+                        // ODF top/bottom values/percent
+                        // (Leap-18).
+                        let op = match (top.bottom, top.percent) {
+                            (false, false) => "top values",
+                            (true, false) => "bottom values",
+                            (false, true) => "top percent",
+                            (true, true) => "bottom percent",
+                        };
+                        db_ranges.push_str(&format!(
+                            "<table:filter-condition table:field-number=\"{field}\" \
+                             table:value=\"{}\" table:operator=\"{op}\"/>",
+                            top.count
+                        ));
+                        continue;
+                    }
+                    if column.colour.is_some() || column.dynamic.is_some() {
+                        // ODF database ranges have no colour
+                        // or dynamic condition; the column is
+                        // left unfiltered in .ods rather than
+                        // approximated (GAPS.md). The .xlsx
+                        // and own formats carry it exactly.
+                        continue;
+                    }
                     if column.is_custom() {
                         // Comparison/custom criteria (Leap-17):
                         // ODF operators =, !=, >, >=, <, <= and
@@ -6457,5 +6577,88 @@ mod tests {
         assert_eq!(back[0].filter, sheet.filter);
         assert_eq!(back[0].freeze, (0, 1));
         assert_eq!(back[0].filter_counts(), (1, 3));
+    }
+
+    #[test]
+    fn top_colour_dynamic_round_trip_xlsx_and_top_ods() {
+        use crate::import::import_ods_bytes;
+        use crate::sheet::{AutoFilter, CellFormat};
+        let mut sheet = Sheet::new("Data");
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("C1", "When"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("C2", "2026-12-18"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("C3", "2026-12-17"),
+            ("A4", "East"),
+            ("B4", "40"),
+            ("C4", "2026-11-30"),
+        ] {
+            sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        let mut fmt = CellFormat::default();
+        fmt.fill = Some(0xFF0000);
+        sheet.set_format(CellAddr::parse("A2").unwrap(), fmt);
+        sheet.set_format(CellAddr::parse("A3").unwrap(), fmt);
+        assert!(sheet.set_filter(AutoFilter {
+            lo: CellAddr::parse("A1").unwrap(),
+            hi: CellAddr::parse("C4").unwrap(),
+            criteria: std::collections::BTreeMap::new(),
+        }));
+        assert!(sheet.set_filter_column_text(0, "colour:FF0000"));
+        assert!(sheet.set_filter_column_text(1, "top:2"));
+        assert!(sheet.set_filter_column_text(2, "dynamic:this-month@2026-12-18"));
+        assert_eq!(
+            sheet.filter_counts(),
+            (1, 3),
+            "South passes all three; North/10 fails top:2; East Nov + no fill"
+        );
+
+        let bytes = export_xlsx(std::slice::from_ref(&sheet), 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(
+            xml.contains("<top10 top=\"1\" percent=\"0\" val=\"2\"/>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<colorFilter dxfId=\"0\" cellColor=\"1\"/>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<dynamicFilter type=\"thisMonth\""), "{xml}");
+        let styles = part(&bytes, "xl/styles.xml");
+        assert!(styles.contains("<dxfs count=\"1\">"), "{styles}");
+        assert!(styles.contains("<bgColor rgb=\"FFFF0000\"/>"), "{styles}");
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport xlsx leap18");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        // Dynamic comes back with Excel bounds instead of a
+        // reference day (documented); top/colour are exact.
+        let crit = &back[0].filter.as_ref().unwrap().criteria;
+        assert_eq!(crit[&0], sheet.filter.as_ref().unwrap().criteria[&0]);
+        assert_eq!(crit[&1], sheet.filter.as_ref().unwrap().criteria[&1]);
+        let dyn_back = crit[&2].dynamic.unwrap();
+        assert_eq!(dyn_back.kind, crate::sheet::DynamicFilterKind::ThisMonth);
+        assert!(dyn_back.reference_serial.is_none());
+        assert!(dyn_back.val.is_some() && dyn_back.max_val.is_some());
+        assert_eq!(back[0].filter_counts(), sheet.filter_counts());
+
+        // ODS carries top values; colour/dynamic have no ODF
+        // condition and are omitted, never approximated.
+        let bytes = export_ods(std::slice::from_ref(&sheet), 0);
+        let content = part(&bytes, "content.xml");
+        assert!(
+            content.contains("table:operator=\"top values\""),
+            "{content}"
+        );
+        assert!(content.contains("table:value=\"2\""), "{content}");
+        let (back, report) = import_ods_bytes(&bytes).expect("reimport ods top");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let crit = &back[0].filter.as_ref().unwrap().criteria;
+        assert_eq!(crit.len(), 1, "only the top column survives ODS");
+        assert_eq!(crit[&1], sheet.filter.as_ref().unwrap().criteria[&1]);
+        assert_eq!(back[0].filter_counts(), (2, 3), "top:2 of 10/20/40");
     }
 }

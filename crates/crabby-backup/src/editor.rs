@@ -176,8 +176,9 @@ pub fn parse_excludes_field(text: &str) -> Vec<String> {
 }
 
 /// Schedule as editable text: `manual`, `hourly`,
-/// `daily HH:MM`, `weekly <0-6 Sun..Sat> HH:MM` (UTC), the
-/// same grammar the jobs file uses.
+/// `daily HH:MM`, `weekly <0-6 Sun..Sat> HH:MM`,
+/// `monthly <1-31> HH:MM` (UTC), the same grammar the jobs
+/// file uses.
 pub fn schedule_text(schedule: Schedule) -> String {
     match schedule {
         Schedule::Manual => "manual".into(),
@@ -188,6 +189,9 @@ pub fn schedule_text(schedule: Schedule) -> String {
             hour,
             minute,
         } => format!("weekly {weekday} {hour:02}:{minute:02}"),
+        Schedule::Monthly { day, hour, minute } => {
+            format!("monthly {day} {hour:02}:{minute:02}")
+        }
     }
 }
 
@@ -223,9 +227,16 @@ pub fn parse_schedule_text(text: &str) -> Result<Schedule> {
                 minute,
             }
         }
+        ["monthly", d, t] => {
+            let day: u8 = d.parse().map_err(|_| {
+                crate::BackupError::Invalid(format!("bad monthly day {d:?} (want 1 .. 31)"))
+            })?;
+            let (hour, minute) = hm(t)?;
+            Schedule::Monthly { day, hour, minute }
+        }
         _ => {
             return invalid(format!(
-            "bad schedule {text:?} (want manual, hourly, daily HH:MM, or weekly <0-6> HH:MM, UTC)"
+            "bad schedule {text:?} (want manual, hourly, daily HH:MM, weekly <0-6> HH:MM, or monthly <1-31> HH:MM, UTC)"
         ))
         }
     };
@@ -244,7 +255,12 @@ pub fn cycle_schedule(schedule: Schedule) -> Schedule {
             hour,
             minute,
         },
-        Schedule::Weekly { .. } => Schedule::Manual,
+        Schedule::Weekly { hour, minute, .. } => Schedule::Monthly {
+            day: 1,
+            hour,
+            minute,
+        },
+        Schedule::Monthly { .. } => Schedule::Manual,
     }
 }
 

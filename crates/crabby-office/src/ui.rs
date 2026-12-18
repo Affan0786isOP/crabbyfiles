@@ -640,8 +640,11 @@ impl OfficeApp {
     /// with that column's current criterion. Values are
     /// comma-separated checkbox values (plus `(blanks)`), or
     /// a comparison/custom form: `>100`, `>=20 and <30`,
-    /// `contains:foo`, `begins:`, `ends:`, `notcontains:`.
-    /// Empty text clears the column criterion.
+    /// `contains:foo`, `begins:`, `ends:`, `notcontains:`,
+    /// or a Leap-18 form: `top:10`, `bottom:10%`,
+    /// `colour:FF0000`, `fontcolour:none`, `above-average`,
+    /// `dynamic:today@2026-12-18` (explicit reference date;
+    /// the model has no clock). Empty clears the column.
     pub fn begin_filter(&mut self) {
         if self.mode != AppMode::Sheets {
             self.status = "Filter is a Sheets action.".into();
@@ -685,7 +688,7 @@ impl OfficeApp {
         self.open_error = None;
         self.filter_prompt = Some((col, current));
         self.status = format!(
-            "Filter column {}: values like North,South,(blanks) or >100, contains:foo. Enter applies, Esc cancels.",
+            "Filter column {}: North,South,(blanks), >100, contains:foo, top:10, colour:FF0000, above-average, dynamic:today@2026-12-18. Enter applies, Esc cancels.",
             CellAddr::col_letters(col)
         );
     }
@@ -715,7 +718,7 @@ impl OfficeApp {
             };
         } else {
             self.status = format!(
-                "Filter criterion not understood: {buf:?}. Use values, >100, >=20 and <30, or contains:foo."
+                "Filter criterion not understood: {buf:?}. Use values, >100, contains:foo, top:10, colour:FF0000, above-average, or dynamic:today@2026-12-18."
             );
         }
     }
@@ -5326,7 +5329,7 @@ fn draw_open_overlay(
         );
         for (i, line) in text
             .wrap(
-                "Checkbox values (North,South,(blanks)) or a custom criterion: >100, >=20 and <30, contains:foo, begins:, ends:. Empty clears the column. Enter applies; Esc cancels.",
+                "Values (North,South,(blanks)), custom (>100, contains:foo), top:10, bottom:10%, colour:FF0000, above-average, dynamic:today@2026-12-18. Empty clears. Enter applies; Esc cancels.",
                 12.5,
                 inner_w,
                 3,
@@ -6416,10 +6419,21 @@ mod gui_wiring_tests {
             "hidden row leaves the viewport"
         );
         assert_eq!(visible_axis(0, 0, 3, |_| true).len(), 0);
+        // Leap-18 prompt forms through the same prompt:
+        // top:2 on Sales (20,30 visible), then the prompt
+        // prefills it and the card draws in every theme.
+        app.activate("act:filter");
+        app.sheet.selected = CellAddr::parse("B2").unwrap();
+        app.activate("act:filter");
+        app.type_text("top:2");
+        app.enter();
+        assert_eq!(app.sheet.filter_counts(), (2, 3));
+        assert!(app.status.contains("top:2"), "{}", app.status);
+        app.activate("act:filter");
+        assert_eq!(app.filter_prompt, Some((1, "top:2".to_string())));
         // Grid draws with freeze + filter in every theme
         // without panicking and registers the ribbon hits.
         app.sheet.set_freeze(1, 1);
-        app.activate("act:filter");
         let text = Text::load();
         for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
             app.kind = kind;

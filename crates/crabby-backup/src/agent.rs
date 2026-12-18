@@ -30,6 +30,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::coverage::{plan_coverage, CoveragePlan, CoveragePoint, CoveragePolicy, LocationClass};
+use crate::daemon::{load_daemon_state, DAEMON_GRACE_SECS};
 use crate::diffplan::{
     diff_snapshots_detailed, dry_run_restore, RestoreDryRun, SnapshotDiffDetail,
 };
@@ -150,6 +151,30 @@ pub struct HealthView {
     pub chain_sound: bool,
     pub chain_issues: usize,
     pub chain_warnings: usize,
+}
+
+/// Daemon/scheduling status for one job (Leap-18):
+/// schedule, due state, next run, and persisted failure
+/// backoff. Read-only; no paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonJobView {
+    pub job_id: String,
+    pub enabled: bool,
+    pub schedule_label: String,
+    pub due_state: String,
+    pub due_label: String,
+    pub missed_occurrences: u32,
+    pub next_run_unix: Option<u64>,
+    pub last_success_unix: Option<u64>,
+    pub consecutive_failures: u32,
+    pub last_failure_unix: Option<u64>,
+    pub next_retry_unix: Option<u64>,
+    /// True when the job is due but inside its backoff
+    /// window at the queried time.
+    pub backed_off: bool,
+    /// Malformed daemon state, when present (the daemon
+    /// fails that job closed until it is fixed/removed).
+    pub state_error: Option<String>,
 }
 
 /// Storage growth series plus quota forecast for one job
@@ -460,6 +485,50 @@ impl AgentApi {
         for id in &ids {
             out.push(self.health(id, now)?);
         }
+        Ok(out)
+    }
+
+    /// Daemon/scheduling status for every job (bounded):
+    /// due state, next run, failure backoff. Read-only;
+    /// audited. Bus registration is chief-batch shared work.
+    pub fn daemon_status(&mut self, now: i64) -> Result<Vec<DaemonJobView>, String> {
+        self.read_gate("daemon_status", now)?;
+        let now_u = now.max(0) as u64;
+        let mut out = Vec::new();
+        for job in self.jobs.iter().take(MAX_AGENT_LIST) {
+            let history = load_history(&job.job_dir());
+            let last_success = last_success_from_history(&history, &job.id);
+            let due = assess_job(job, last_success, now_u, DAEMON_GRACE_SECS);
+            let (state, state_error) = match load_daemon_state(job) {
+                Ok(state) => (state, None),
+                Err(e) => (Default::default(), Some(e.to_string())),
+            };
+            let backed_off = state.consecutive_failures > 0
+                && state.next_retry_unix.is_some_and(|until| now_u < until);
+            out.push(DaemonJobView {
+                job_id: job.id.clone(),
+                enabled: job.enabled,
+                schedule_label: job.schedule.label(),
+                due_state: format!("{:?}", due.state),
+                due_label: due.label(),
+                missed_occurrences: due.missed_occurrences,
+                next_run_unix: due.next_run_unix,
+                last_success_unix: last_success,
+                consecutive_failures: state.consecutive_failures,
+                last_failure_unix: state.last_failure_unix,
+                next_retry_unix: state.next_retry_unix,
+                backed_off,
+                state_error,
+            });
+        }
+        let backed = out.iter().filter(|v| v.backed_off).count();
+        self.log(
+            now,
+            "daemon_status",
+            format!("{} job(s), {backed} backed off", out.len()),
+            true,
+            "no state changed",
+        );
         Ok(out)
     }
 
@@ -1744,6 +1813,13 @@ impl AgentApi {
             mk(
                 "health_all",
                 "Health summary for every job (bounded)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "daemon_status",
+                "Schedule due state, next run and failure backoff for every job (bounded)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
