@@ -1467,6 +1467,27 @@ def test_release_dry_run():
           "package-zip.ps1 removes stage dir after Compress-Archive")
 
 
+def test_release_gate():
+    """Offline release gate: fixture unit tests plus a real
+    single-gate run, so the checklist's one-command gate cannot
+    rot. (Full gate runs test-packaging itself; never recurse.)"""
+    unit = ROOT / "tools/signing/test_release_gate.py"
+    proc = run([sys.executable, str(unit)], timeout=180)
+    check(proc.returncode == 0,
+          f"release-gate unit tests rc{proc.returncode} "
+          f"({proc.stderr.strip()[-400:]})")
+    script = ROOT / "tools/signing/release-gate.py"
+    proc = run([sys.executable, str(script), "--only", "release-facts"],
+               timeout=180)
+    check(proc.returncode == 0 and "PASS release-facts" in proc.stdout
+          and "MANUAL publish" in proc.stdout,
+          f"release gate single-gate run rc{proc.returncode} "
+          f"({proc.stdout.strip()[-400:]})")
+    proc = run([sys.executable, str(script), "--bogus"])
+    check(proc.returncode == 2,
+          f"release gate --bogus refused rc2 (got {proc.returncode})")
+
+
 def test_workflow_wiring():
     """Path filter + ISCC/QEMU CI wiring cannot silently rot."""
     import re
@@ -2422,6 +2443,7 @@ def main():
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)
         test_release_dry_run()
+        test_release_gate()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")
         return 1
