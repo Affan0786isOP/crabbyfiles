@@ -884,6 +884,23 @@ fn kind_from_str(s: &str) -> Option<Kind> {
 ///
 /// Unknown `key:value` tokens are an error, never silently treated as
 /// a name search — a typo must not produce a mysteriously empty list.
+/// Whether a filter-bar query should be parsed as a structured
+/// filter (see [`parse_filter_query`]) rather than a plain name
+/// substring search. True only when a token uses a known
+/// `key:value` key, so ordinary searches containing a colon
+/// (e.g. a file named `notes: draft`) and bare words like
+/// `files` keep their existing substring meaning.
+pub fn is_structured_filter_query(query: &str) -> bool {
+    query.split_whitespace().any(|token| {
+        token.split_once(':').is_some_and(|(key, _)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "ext" | "extension" | "kind" | "type" | "size" | "modified" | "hidden"
+            )
+        })
+    })
+}
+
 pub fn parse_filter_query(query: &str, today: i64) -> Result<EntryFilter, FilterParseError> {
     let mut f = EntryFilter::default();
     let err = |token: &str, reason: &'static str| FilterParseError {
@@ -1505,5 +1522,18 @@ mod tests {
         );
         let one = summarize_selection(entries[..1].iter());
         assert!(one.status_line().starts_with("1 item selected, "));
+    }
+
+    #[test]
+    fn structured_query_gate_keeps_plain_search_plain() {
+        assert!(is_structured_filter_query("ext:png"));
+        assert!(is_structured_filter_query("report size:>1mb"));
+        assert!(is_structured_filter_query("KIND:image modified:today"));
+        assert!(is_structured_filter_query("hidden:yes"));
+        assert!(!is_structured_filter_query("report"));
+        assert!(!is_structured_filter_query("files"));
+        assert!(!is_structured_filter_query("notes: draft"));
+        assert!(!is_structured_filter_query(""));
+        assert!(!is_structured_filter_query("12:30 meeting"));
     }
 }

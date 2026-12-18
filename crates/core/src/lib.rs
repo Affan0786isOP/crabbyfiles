@@ -117,16 +117,16 @@ pub use bzip2::{decode_bzip2, is_bzip2};
 pub use duplicates::{
     find_duplicates, find_duplicates_with, DuplicateGroup, DuplicateOptions, DuplicateReport,
 };
-pub use grouping::{
-    civil_from_days, date_bucket, days_from_civil, group_entries, local_day, name_bucket,
-    parse_date, parse_filter_query, parse_size, size_bucket, sort_entries_spec,
-    summarize_selection, weekday_mon0, wildcard_match, CollapsedGroups, EntryFilter,
-    EntryGroup, FilterParseError, FolderPlacement, GroupKey, SelectionSummary, SortLevel,
-    SortSpec,
-};
 pub use entry::{
     folder_size, format_size, home_dir, list_directory, places, sort_entries, usage_report, Entry,
     Kind, Listing, Place, SortKey, UsageReport,
+};
+pub use grouping::{
+    civil_from_days, date_bucket, days_from_civil, group_entries, is_structured_filter_query,
+    local_day, name_bucket, parse_date, parse_filter_query, parse_size, size_bucket,
+    sort_entries_spec, summarize_selection, weekday_mon0, wildcard_match, CollapsedGroups,
+    EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupKey, SelectionSummary,
+    SortLevel, SortSpec,
 };
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,

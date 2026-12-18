@@ -777,6 +777,10 @@ struct App {
     library: crabby_core::library::LibraryStore,
     library_path: PathBuf,
     tag_filter: Option<String>,
+    /// Structured-filter parse error for the status bar, set by
+    /// refilter() when the search box holds a malformed
+    /// ext:/kind:/size:/modified:/hidden: query.
+    filter_error: Option<String>,
     tag_dlg: Option<TagDlg>,
     git_badges: HashMap<PathBuf, GitBadge>,
     shelf: Vec<PathBuf>,
@@ -927,6 +931,7 @@ impl App {
             },
             library_path: settings::library_path(),
             tag_filter: None,
+            filter_error: None,
             tag_dlg: None,
             git_badges: HashMap::new(),
             shelf: Vec::new(),
@@ -1298,7 +1303,25 @@ impl App {
     }
 
     fn refilter(&mut self) {
-        let query = self.search.text().to_lowercase();
+        let raw_query = self.search.text().to_string();
+        let query = raw_query.to_lowercase();
+        // Structured filter (ext:/kind:/size:/modified:/hidden:)
+        // when the query uses a known key; plain substring search
+        // otherwise, unchanged. Relative modified: forms use the
+        // UTC day (the app has no local-offset source yet).
+        let structured = if crabby_core::is_structured_filter_query(&raw_query) {
+            let today = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_secs() / 86_400) as i64)
+                .unwrap_or(0);
+            Some(crabby_core::parse_filter_query(&raw_query, today))
+        } else {
+            None
+        };
+        self.filter_error = match &structured {
+            Some(Err(e)) => Some(format!("Filter: {} ({})", e.token, e.reason)),
+            _ => None,
+        };
         let show_hidden = self.show_hidden;
         let tagged: Option<HashSet<PathBuf>> = self
             .tag_filter
@@ -1313,8 +1336,20 @@ impl App {
             tab.entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| show_hidden || !e.is_hidden)
-                .filter(|(_, e)| query.is_empty() || name_matches(&e.name, &query))
+                .filter(|(_, e)| match &structured {
+                    // hidden:yes overrides the listing policy;
+                    // hidden:no and the default keep it.
+                    Some(Ok(f)) if f.include_hidden == Some(true) => true,
+                    _ => show_hidden || !e.is_hidden,
+                })
+                .filter(|(_, e)| match &structured {
+                    Some(Ok(f)) => f.matches(e, 0),
+                    // Malformed structured query: show nothing and
+                    // surface the error in the status bar rather
+                    // than silently filtering by a wrong guess.
+                    Some(Err(_)) => false,
+                    None => query.is_empty() || name_matches(&e.name, &query),
+                })
                 .filter(|(_, e)| match &tagged {
                     None => true,
                     Some(set) => set.contains(&e.path),
@@ -2557,7 +2592,9 @@ impl App {
             None
         };
         let shown = |n: usize| i18n::tn("status.shown", n);
-        let left = if let Some(s) = &self.archive.session {
+        let left = if let Some(err) = &self.filter_error {
+            err.clone()
+        } else if let Some(s) = &self.archive.session {
             if s.status.is_empty() {
                 format!(
                     "{}    {}",
@@ -2596,11 +2633,38 @@ impl App {
                 }
             )
         } else {
-            format!(
-                "{}    {}",
-                shown(tab.visible.len()),
-                i18n::tn("status.selected", sel_count)
-            )
+            // Multi-selection: count plus total file size (folders
+            // excluded, their sizes are not computed here). Scan
+            // stops once every selected entry has been found.
+            let mut found = 0usize;
+            let mut total_size = 0u64;
+            let mut file_count = 0usize;
+            for e in &tab.entries {
+                if found >= sel_count {
+                    break;
+                }
+                if tab.selected.contains(&e.path) {
+                    found += 1;
+                    if !e.is_dir {
+                        file_count += 1;
+                        total_size = total_size.saturating_add(e.size);
+                    }
+                }
+            }
+            if file_count > 0 {
+                format!(
+                    "{}    {} \u{00b7} {}",
+                    shown(tab.visible.len()),
+                    i18n::tn("status.selected", sel_count),
+                    i18n::fmt_size(total_size)
+                )
+            } else {
+                format!(
+                    "{}    {}",
+                    shown(tab.visible.len()),
+                    i18n::tn("status.selected", sel_count)
+                )
+            }
         };
         let left_fit = text.fit(&left, 12.5, w * 0.62);
         let left_x = if rtl {
