@@ -68,8 +68,8 @@ impl AppUsage {
     /// of presence, i.e. average cores busy while present,
     /// approximated from samples (interval varies 1/2/5s).
     pub fn cpu_share_pct(&self, total_cpu_secs: f64) -> f64 {
-        if total_cpu_secs > 0.0 {
-            self.cpu_secs / total_cpu_secs * 100.0
+        if total_cpu_secs.is_finite() && total_cpu_secs > 0.0 && self.cpu_secs.is_finite() {
+            (self.cpu_secs.max(0.0) / total_cpu_secs * 100.0).min(100.0)
         } else {
             0.0
         }
@@ -93,6 +93,11 @@ pub struct UsageHistory {
     pub gap_count: u64,
     pub gap_secs: f64,
     pub pruned_apps: u64,
+    /// Records this build does not recognise (a newer
+    /// version's), preserved verbatim on save so a downgrade
+    /// round-trip cannot silently delete them. Bounded on
+    /// parse; excess is a parse error, never a silent drop.
+    pub unknown_lines: Vec<String>,
     /// Transient per-pid I/O baselines; never persisted.
     io_baseline: HashMap<u32, (Option<u64>, Option<u64>)>,
 }
@@ -103,12 +108,18 @@ impl UsageHistory {
     }
 
     pub fn total_cpu_secs(&self) -> f64 {
-        self.apps.values().map(|a| a.cpu_secs).sum()
+        // Finite-only saturating sum: an injected/corrupt
+        // non-finite app value must not poison every label.
+        self.apps
+            .values()
+            .map(|a| a.cpu_secs)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .fold(0.0f64, |acc, v| (acc + v).min(1e15))
     }
 
     pub fn span_secs(&self) -> i64 {
         match (self.points.front(), self.points.back()) {
-            (Some(a), Some(b)) => (b.at_unix - a.at_unix).max(0),
+            (Some(a), Some(b)) => b.at_unix.saturating_sub(a.at_unix).max(0),
             _ => 0,
         }
     }
@@ -131,8 +142,8 @@ impl UsageHistory {
             return false;
         }
         if dt_secs > GAP_SECS {
-            self.gap_count += 1;
-            self.gap_secs += dt_secs - MAX_CREDIT_SECS.min(dt_secs);
+            self.gap_count = self.gap_count.saturating_add(1);
+            self.gap_secs = (self.gap_secs + dt_secs - MAX_CREDIT_SECS.min(dt_secs)).min(1e12);
         }
         let credit = dt_secs.min(MAX_CREDIT_SECS);
         // Aggregate this sample by name first.
@@ -144,22 +155,42 @@ impl UsageHistory {
             io_write: u64,
             io_partial: bool,
         }
-        let mut agg: HashMap<&str, Agg> = HashMap::new();
+        let mut agg: HashMap<String, Agg> = HashMap::new();
         let mut seen_pids = std::collections::HashSet::new();
-        for row in rows {
+        // The sampler caps rows; an injected unbounded slice
+        // must not make aggregation (or the stored name set)
+        // unbounded either.
+        for row in rows.iter().take(crate::bounded::MAX_PROCESSES) {
             let p = &row.proc;
             seen_pids.insert(p.pid);
-            let e = agg.entry(p.name.as_str()).or_insert(Agg {
-                cpu_pct: 0.0,
-                rss_kb: 0,
-                instances: 0,
-                io_read: 0,
-                io_write: 0,
-                io_partial: false,
-            });
-            e.cpu_pct += row.cpu_pct.max(0.0);
+            // Stored names are bounded like sampler names, so
+            // history can never serialise past its byte cap on
+            // one hostile name; grouping is by the bounded form.
+            let e = agg
+                .entry(crate::bounded::truncate_chars(
+                    &p.name,
+                    crate::bounded::MAX_NAME_CHARS,
+                ))
+                .or_insert(Agg {
+                    cpu_pct: 0.0,
+                    rss_kb: 0,
+                    instances: 0,
+                    io_read: 0,
+                    io_write: 0,
+                    io_partial: false,
+                });
+            // Non-finite/huge per-row CPU cannot credit
+            // infinite seconds: clamp to a per-core-scale cap
+            // far above any real core count.
+            e.cpu_pct = (e.cpu_pct
+                + if row.cpu_pct.is_finite() {
+                    row.cpu_pct.clamp(0.0, 100_000.0)
+                } else {
+                    0.0
+                })
+            .min(1_000_000.0);
             e.rss_kb = e.rss_kb.saturating_add(p.rss_kb);
-            e.instances += 1;
+            e.instances = e.instances.saturating_add(1);
             match (
                 self.io_baseline.get(&p.pid),
                 p.io_read_bytes,
@@ -184,18 +215,19 @@ impl UsageHistory {
         // pid starts fresh instead of delta-ing a stranger.
         self.io_baseline.retain(|pid, _| seen_pids.contains(pid));
         for (name, a) in agg {
-            let e = self
-                .apps
-                .entry(name.to_string())
-                .or_insert_with(|| AppUsage {
-                    name: name.to_string(),
-                    first_seen_unix: at_unix,
-                    last_seen_unix: at_unix,
-                    ..Default::default()
-                });
-            e.samples += 1;
-            e.cpu_secs += a.cpu_pct as f64 / 100.0 * credit;
-            e.peak_cpu_pct = e.peak_cpu_pct.max(a.cpu_pct);
+            let e = self.apps.entry(name.clone()).or_insert_with(|| AppUsage {
+                name: name.clone(),
+                first_seen_unix: at_unix,
+                last_seen_unix: at_unix,
+                ..Default::default()
+            });
+            e.samples = e.samples.saturating_add(1);
+            e.cpu_secs = (e.cpu_secs.max(0.0) + a.cpu_pct as f64 / 100.0 * credit).min(1e15);
+            e.peak_cpu_pct = if e.peak_cpu_pct.is_finite() {
+                e.peak_cpu_pct.max(a.cpu_pct)
+            } else {
+                a.cpu_pct
+            };
             e.peak_rss_kb = e.peak_rss_kb.max(a.rss_kb);
             e.last_rss_kb = a.rss_kb;
             e.peak_instances = e.peak_instances.max(a.instances);
@@ -210,15 +242,27 @@ impl UsageHistory {
         self.prune();
         self.points.push_back(SystemPoint {
             at_unix,
-            cpu_pct: if cpu_pct.is_finite() { cpu_pct } else { 0.0 },
-            mem_pct: if mem_pct.is_finite() { mem_pct } else { 0.0 },
-            load1: if load1.is_finite() { load1 } else { 0.0 },
-            processes: rows.len() as u32,
+            cpu_pct: if cpu_pct.is_finite() {
+                cpu_pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            },
+            mem_pct: if mem_pct.is_finite() {
+                mem_pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            },
+            load1: if load1.is_finite() {
+                load1.clamp(0.0, 100_000.0)
+            } else {
+                0.0
+            },
+            processes: rows.len().min(u32::MAX as usize) as u32,
         });
         while self.points.len() > MAX_HISTORY_POINTS {
             self.points.pop_front();
         }
-        self.total_samples += 1;
+        self.total_samples = self.total_samples.saturating_add(1);
         true
     }
 
@@ -237,7 +281,7 @@ impl UsageHistory {
             match victim {
                 Some(name) => {
                     self.apps.remove(&name);
-                    self.pruned_apps += 1;
+                    self.pruned_apps = self.pruned_apps.saturating_add(1);
                 }
                 None => break,
             }
@@ -247,7 +291,8 @@ impl UsageHistory {
     /// Top consumers by credited CPU seconds, optionally
     /// filtered by a case-insensitive name substring.
     pub fn top(&self, query: &str, limit: usize) -> Vec<AppUsage> {
-        let q = query.trim().to_lowercase();
+        let q = crate::bounded::truncate_chars(query.trim(), crate::bounded::MAX_NAME_CHARS)
+            .to_lowercase();
         let mut v: Vec<AppUsage> = self
             .apps
             .values()
@@ -321,79 +366,133 @@ impl UsageHistory {
                 p.at_unix, p.cpu_pct, p.mem_pct, p.load1, p.processes
             ));
         }
+        for line in &self.unknown_lines {
+            if !line.contains(['\n', '\r']) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
         out
     }
 
-    /// Strict-enough parse: unknown lines are ignored (a newer
-    /// version's records survive a downgrade read as absent,
-    /// not corrupt), malformed known lines are skipped, and a
-    /// missing/wrong header is an error so a foreign file is
-    /// never silently treated as empty history.
+    /// Strict parse (Leap-5): a known record that is
+    /// malformed — wrong field count, unparseable or
+    /// non-finite/out-of-range number, duplicate app/meta,
+    /// over the app/point/line caps — is an error, never a
+    /// silently skipped/zeroed record. Loading a partially
+    /// corrupt file as if it were whole and then saving over
+    /// it would destroy the very data the no-clobber rule
+    /// protects. Unknown records (a newer version's) are
+    /// preserved verbatim in `unknown_lines`, bounded; a
+    /// missing/wrong header or missing meta is an error so a
+    /// foreign/truncated file never loads as empty history.
     pub fn parse(text: &str) -> Result<UsageHistory, String> {
+        fn bad(what: &str) -> String {
+            format!("corrupt crabby-tm-history v1 file: {what}")
+        }
+        fn num<T: std::str::FromStr>(s: &str, what: &str) -> Result<T, String> {
+            s.parse().map_err(|_| bad(what))
+        }
+        fn finite(s: &str, hi: f64, what: &str) -> Result<f64, String> {
+            let v: f64 = num(s, what)?;
+            if v.is_finite() && (0.0..=hi).contains(&v) {
+                Ok(v)
+            } else {
+                Err(bad(what))
+            }
+        }
         let mut lines = text.lines();
         match lines.next() {
             Some(h) if h == "crabby-tm-history\t1" => {}
             _ => return Err("not a crabby-tm-history v1 file".into()),
         }
         let mut h = UsageHistory::default();
+        let mut saw_meta = false;
         // Bounded work even for a cap-sized hostile file:
         // real history is <=512 apps + <=3600 points + meta.
-        for line in lines.take(8_192) {
+        let mut count = 0usize;
+        for line in lines {
+            count += 1;
+            if count > 8_192 {
+                return Err(bad("too many records"));
+            }
+            if line.is_empty() {
+                return Err(bad("blank record"));
+            }
             let f: Vec<&str> = line.split('\t').collect();
             match f.first().copied() {
-                Some("meta") if f.len() == 5 => {
-                    h.total_samples = f[1].parse().unwrap_or(0);
-                    h.gap_count = f[2].parse().unwrap_or(0);
-                    h.gap_secs = f[3].parse::<f64>().unwrap_or(0.0).max(0.0);
-                    h.pruned_apps = f[4].parse().unwrap_or(0);
+                Some("meta") => {
+                    if saw_meta || f.len() != 5 {
+                        return Err(bad("duplicate or malformed meta record"));
+                    }
+                    saw_meta = true;
+                    h.total_samples = num(f[1], "meta total_samples")?;
+                    h.gap_count = num(f[2], "meta gap_count")?;
+                    h.gap_secs = finite(f[3], 1e12, "meta gap_secs")?;
+                    h.pruned_apps = num(f[4], "meta pruned_apps")?;
                 }
-                Some("app") if f.len() == 13 && h.apps.len() < MAX_HISTORY_APPS => {
+                Some("app") => {
+                    if f.len() != 13 {
+                        return Err(bad("malformed app record"));
+                    }
+                    if h.apps.len() >= MAX_HISTORY_APPS {
+                        return Err(bad("too many app records"));
+                    }
                     let name = unescape(f[1]);
                     if name.is_empty() || name.chars().count() > 256 {
-                        continue;
+                        return Err(bad("app name empty or over cap"));
                     }
-                    let parse_f = |s: &str| s.parse::<f64>().unwrap_or(0.0);
+                    if h.apps.contains_key(&name) {
+                        return Err(bad("duplicate app record"));
+                    }
+                    let io_partial = match f[10] {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(bad("app io_partial not 0/1")),
+                    };
                     h.apps.insert(
                         name.clone(),
                         AppUsage {
                             name,
-                            samples: f[2].parse().unwrap_or(0),
-                            cpu_secs: parse_f(f[3]).max(0.0),
-                            peak_cpu_pct: (parse_f(f[4]) as f32).max(0.0),
-                            peak_rss_kb: f[5].parse().unwrap_or(0),
-                            last_rss_kb: f[6].parse().unwrap_or(0),
-                            peak_instances: f[7].parse().unwrap_or(0),
-                            io_read_bytes: f[8].parse().unwrap_or(0),
-                            io_write_bytes: f[9].parse().unwrap_or(0),
-                            io_partial: f[10] == "1",
-                            first_seen_unix: f[11].parse().unwrap_or(0),
-                            last_seen_unix: f[12].parse().unwrap_or(0),
+                            samples: num(f[2], "app samples")?,
+                            cpu_secs: finite(f[3], 1e15, "app cpu_secs")?,
+                            peak_cpu_pct: finite(f[4], 1_000_000.0, "app peak_cpu_pct")? as f32,
+                            peak_rss_kb: num(f[5], "app peak_rss_kb")?,
+                            last_rss_kb: num(f[6], "app last_rss_kb")?,
+                            peak_instances: num(f[7], "app peak_instances")?,
+                            io_read_bytes: num(f[8], "app io_read_bytes")?,
+                            io_write_bytes: num(f[9], "app io_write_bytes")?,
+                            io_partial,
+                            first_seen_unix: num(f[11], "app first_seen_unix")?,
+                            last_seen_unix: num(f[12], "app last_seen_unix")?,
                         },
                     );
                 }
-                Some("point") if f.len() == 6 => {
-                    if h.points.len() >= MAX_HISTORY_POINTS {
-                        h.points.pop_front();
+                Some("point") => {
+                    if f.len() != 6 {
+                        return Err(bad("malformed point record"));
                     }
-                    // Non-finite/hostile magnitudes clamp to a
-                    // sane range instead of poisoning graphs.
-                    let finite = |v: f32, hi: f32| {
-                        if v.is_finite() {
-                            v.clamp(0.0, hi)
-                        } else {
-                            0.0
-                        }
-                    };
+                    if h.points.len() >= MAX_HISTORY_POINTS {
+                        return Err(bad("too many point records"));
+                    }
                     h.points.push_back(SystemPoint {
-                        at_unix: f[1].parse().unwrap_or(0),
-                        cpu_pct: finite(f[2].parse().unwrap_or(0.0), 100_000.0),
-                        mem_pct: finite(f[3].parse().unwrap_or(0.0), 100.0),
-                        load1: finite(f[4].parse().unwrap_or(0.0), 100_000.0),
-                        processes: f[5].parse().unwrap_or(0),
+                        at_unix: num(f[1], "point at_unix")?,
+                        cpu_pct: finite(f[2], 100.0, "point cpu_pct")? as f32,
+                        mem_pct: finite(f[3], 100.0, "point mem_pct")? as f32,
+                        load1: finite(f[4], 100_000.0, "point load1")? as f32,
+                        processes: num(f[5], "point processes")?,
                     });
                 }
-                _ => {}
+                _ => {
+                    if h.unknown_lines.len() >= 64 || line.chars().count() > 512 {
+                        return Err(bad("unknown records over preservation cap"));
+                    }
+                    h.unknown_lines.push(line.to_string());
+                }
             }
+        }
+        if !saw_meta {
+            return Err(bad("missing meta record (truncated file?)"));
         }
         Ok(h)
     }
@@ -468,10 +567,35 @@ pub fn save_history(path: &std::path::Path, history: &UsageHistory) -> Result<()
                 .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
         }
     }
-    crate::startup::write_atomic(path, &history.serialize())
+    let text = history.serialize();
+    // Never write a file our own loader would refuse (e.g. a
+    // manually constructed non-finite value): that would turn
+    // a good stored history into a corrupt one in one save.
+    if text.len() as u64 > MAX_HISTORY_BYTES {
+        return Err(format!(
+            "not saving history to {}: serialised form is over the {MAX_HISTORY_BYTES}-byte cap",
+            path.display()
+        ));
+    }
+    UsageHistory::parse(&text).map_err(|e| {
+        format!(
+            "not saving history to {}: in-memory history does not round-trip ({e})",
+            path.display()
+        )
+    })?;
+    crate::startup::write_atomic(path, &text)
 }
 
 fn csv_field(s: &str) -> String {
+    // Spreadsheet formula injection, same guard as the
+    // process/findings exports: an app named `=…` is text.
+    let guarded;
+    let s = if s.trim_start().starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        guarded = format!("'{s}");
+        &guarded
+    } else {
+        s
+    };
     if s.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -485,13 +609,25 @@ pub fn export_history_csv(history: &UsageHistory) -> String {
         "name,samples,cpu_secs,cpu_share_pct,peak_cpu_pct,peak_rss_kb,last_rss_kb,peak_instances,io_read_bytes,io_write_bytes,io_partial,first_seen_unix,last_seen_unix\n",
     );
     for a in history.top("", usize::MAX) {
+        // Non-finite values export as empty fields, never as
+        // the literal `inf`/`NaN` a spreadsheet would choke on.
+        let fin = |v: f64, places: usize| {
+            if v.is_finite() {
+                format!("{v:.places$}")
+            } else {
+                String::new()
+            }
+        };
         out.push_str(&format!(
-            "{},{},{:.4},{:.2},{:.2},{},{},{},{},{},{},{},{}\n",
-            csv_field(&a.name),
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            csv_field(&crate::bounded::truncate_chars(
+                &a.name,
+                crate::bounded::MAX_NAME_CHARS
+            )),
             a.samples,
-            a.cpu_secs,
-            a.cpu_share_pct(total),
-            a.peak_cpu_pct,
+            fin(a.cpu_secs, 4),
+            fin(a.cpu_share_pct(total), 2),
+            fin(a.peak_cpu_pct as f64, 2),
             a.peak_rss_kb,
             a.last_rss_kb,
             a.peak_instances,
@@ -656,6 +792,86 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "foreign");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn leap5_parse_refuses_corrupt_records_and_preserves_unknown() {
+        let good = sample_history().serialize();
+        // Unknown (newer-version) records survive a round-trip.
+        let with_unknown = format!("{good}future\tsome\tdata\n");
+        let back = UsageHistory::parse(&with_unknown).unwrap();
+        assert_eq!(back.unknown_lines, vec!["future\tsome\tdata".to_string()]);
+        assert_eq!(
+            UsageHistory::parse(&back.serialize())
+                .unwrap()
+                .unknown_lines,
+            back.unknown_lines
+        );
+        // Each corrupt known record is an error, not a skip/zero.
+        for corrupt in [
+            good.replacen("meta\t1800", "meta\tbanana", 1),
+            good.replacen("412.5000", "inf", 1),
+            good.replacen("412.5000", "-1", 1),
+            good.replacen("\t0\t1700000000", "\t2\t1700000000", 1),
+            format!("{good}app\tonly\ttwo\n"),
+            format!("{good}point\t1\tNaN\t1\t1\t1\n"),
+            format!("{good}point\t1\t101\t1\t1\t1\n"),
+            format!("{good}\n"),
+            "crabby-tm-history\t1\n".to_string(), // truncated: no meta
+            good.replacen("meta\t", "meta\t1\tmeta\t", 1),
+        ] {
+            assert!(
+                UsageHistory::parse(&corrupt).is_err(),
+                "must refuse: {corrupt:?}"
+            );
+        }
+        // Duplicate app record.
+        let app_line = good
+            .lines()
+            .find(|l| l.starts_with("app\t"))
+            .unwrap()
+            .to_string();
+        assert!(UsageHistory::parse(&format!("{good}{app_line}\n")).is_err());
+        // A corrupt file on disk is refused by load and save,
+        // byte-for-byte untouched.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-tm-hist-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("task-history.conf");
+        let corrupt = good.replacen("412.5000", "inf", 1);
+        std::fs::write(&path, &corrupt).unwrap();
+        assert!(load_history(&path).is_err());
+        assert!(save_history(&path, &sample_history()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+        // Saving a non-finite in-memory history over a good
+        // file is refused before anything is written.
+        save_history(&path, &UsageHistory::default()).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        save_history(&path, &sample_history()).unwrap();
+        let mut bad = sample_history();
+        bad.apps.values_mut().next().unwrap().cpu_secs = f64::INFINITY;
+        assert!(save_history(&path, &bad).is_err());
+        assert_eq!(load_history(&path).unwrap().apps.len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap5_ingest_bounds_hostile_rows_and_csv_guards_formula() {
+        let mut h = UsageHistory::default();
+        let rows = vec![
+            row(1, &"x".repeat(5000), f32::INFINITY, u64::MAX, None),
+            row(2, "=evil", f32::NAN, 10, None),
+        ];
+        assert!(h.ingest(&rows, f32::NAN, 500.0, f32::INFINITY, 100, 1.0));
+        assert!(h.apps.keys().all(|n| n.chars().count() <= 257));
+        assert!(h.total_cpu_secs().is_finite());
+        assert_eq!(h.points[0].cpu_pct, 0.0);
+        assert_eq!(h.points[0].mem_pct, 100.0);
+        assert_eq!(h.points[0].load1, 0.0);
+        let csv = export_history_csv(&h);
+        assert!(csv.contains("'=evil"), "{csv}");
+        assert!(!csv.contains("inf"), "{csv}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn leap4_load_history_refuses_fifo_without_blocking() {
@@ -672,6 +888,11 @@ mod tests {
         // save path must refuse to overwrite it too.
         assert!(load_history(&fifo).is_err());
         assert!(save_history(&fifo, &UsageHistory::default()).is_err());
+        // Dangling symlink: not "missing file" — load refuses
+        // rather than treating it as a first run.
+        let dangling = dir.join("dangling.conf");
+        std::os::unix::fs::symlink(dir.join("no-such-target"), &dangling).unwrap();
+        assert!(load_history(&dangling).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

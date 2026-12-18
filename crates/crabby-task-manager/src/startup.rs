@@ -287,10 +287,14 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 fn parse_list(value: &str) -> Vec<String> {
+    // Bounded during collection, not after: a hostile value
+    // of `a;a;a;…` must not materialise 100k items first.
     value
         .split(';')
         .map(|s| unescape(s.trim()))
         .filter(|s| !s.is_empty())
+        .take(64)
+        .map(|s| crate::bounded::truncate_chars(&s, crate::bounded::MAX_NAME_CHARS))
         .collect()
 }
 
@@ -1024,8 +1028,14 @@ pub fn parse_launch_agent(text: &str) -> Option<ParsedLaunchAgent> {
     let exec = match get("ProgramArguments").and_then(|v| v.as_array()) {
         Some(args) if !args.is_empty() => args
             .iter()
+            .take(crate::bounded::MAX_ARGS)
             .filter_map(|a| a.as_str())
-            .map(quote_arg)
+            .map(|a| {
+                quote_arg(&crate::bounded::truncate_chars(
+                    a,
+                    crate::bounded::MAX_ARG_CHARS,
+                ))
+            })
             .collect::<Vec<_>>()
             .join(" "),
         _ => get("Program")
@@ -1059,9 +1069,17 @@ pub fn parse_launch_agent(text: &str) -> Option<ParsedLaunchAgent> {
         triggers.push("when a volume mounts".into());
     }
     match get("LimitLoadToSessionType") {
-        Some(PlistValue::String(s)) => triggers.push(format!("session: {s}")),
+        Some(PlistValue::String(s)) => triggers.push(format!(
+            "session: {}",
+            crate::bounded::truncate_chars(s, crate::bounded::MAX_NAME_CHARS)
+        )),
         Some(PlistValue::Array(items)) => {
-            let names: Vec<&str> = items.iter().filter_map(|i| i.as_str()).collect();
+            let names: Vec<String> = items
+                .iter()
+                .take(16)
+                .filter_map(|i| i.as_str())
+                .map(|n| crate::bounded::truncate_chars(n, crate::bounded::MAX_NAME_CHARS))
+                .collect();
             if !names.is_empty() {
                 triggers.push(format!("sessions: {}", names.join(", ")));
             }
@@ -1073,12 +1091,20 @@ pub fn parse_launch_agent(text: &str) -> Option<ParsedLaunchAgent> {
     } else {
         triggers.join(" · ")
     };
+    // Same field bounds as the desktop parser: the plist is
+    // size-capped, but one field could still be most of it,
+    // and exec is a command line — redact before display,
+    // search or the agent surface. (The toggle rewrite
+    // re-reads the file itself, so this cannot corrupt it.)
     Some(ParsedLaunchAgent {
-        label,
-        exec,
+        label: crate::bounded::truncate_chars(&label, crate::bounded::MAX_NAME_CHARS),
+        exec: crate::bounded::truncate_chars(
+            &crate::bounded::redact_cmdline(&exec),
+            crate::bounded::MAX_CMDLINE_CHARS,
+        ),
         disabled: get("Disabled").and_then(|v| v.as_bool()).unwrap_or(false),
         run_at_load,
-        comment,
+        comment: crate::bounded::truncate_chars(&comment, crate::bounded::MAX_NAME_CHARS),
     })
 }
 
@@ -1288,6 +1314,7 @@ fn read_windows_startup_dir(
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| file_name.clone());
+            let name = crate::bounded::truncate_chars(&name, crate::bounded::MAX_NAME_CHARS);
             entries.push(StartupEntry {
                 // Scope + state + file name: the same file name
                 // can exist enabled and disabled, and in both
@@ -1311,7 +1338,10 @@ fn read_windows_startup_dir(
                 },
                 // The file itself, as written. A .lnk's binary
                 // target is never parsed or guessed at.
-                exec: path.display().to_string(),
+                exec: crate::bounded::truncate_chars(
+                    &path.display().to_string(),
+                    crate::bounded::MAX_CMDLINE_CHARS,
+                ),
                 icon: String::new(),
                 path,
                 source,
@@ -1517,25 +1547,85 @@ pub fn set_plist_disabled(text: &str, disabled: bool) -> Result<String, String> 
     if parse_launch_agent(text).is_none() {
         return Err("not a parseable LaunchAgent plist; refusing to edit it".into());
     }
+    // The parsed view is authoritative for the value type: a
+    // `Disabled` key spelled with entities/CDATA still counts,
+    // and a non-boolean value is refused even if the byte
+    // scanner below would not recognise the key spelling.
+    if let Some(dict) = parse_plist_dict(text) {
+        if let Some(v) = plist_get(&dict, "Disabled") {
+            if v.as_bool().is_none() {
+                return Err("the Disabled key does not hold a boolean; refusing to edit it".into());
+            }
+        }
+    }
     let want = if disabled { "<true/>" } else { "<false/>" };
     // Locate top-level <key>Disabled</key> occurrences: dict
     // depth 1 (inside the root dict, not a nested one).
+    // Comments, CDATA, processing instructions and the DOCTYPE
+    // are skipped as units — a `<dict>` or `</dict>` spelled
+    // inside one is text, not structure, and must not move the
+    // depth or become the insertion point. Tags may carry
+    // attributes (`<dict …>`), as the parser allows.
     let mut occurrences: Vec<(usize, usize)> = Vec::new(); // (key start, value end)
     let mut depth = 0i32;
+    let mut root_close: Option<usize> = None;
     let mut pos = 0usize;
     while pos < text.len() {
         let Some(rel) = text[pos..].find('<') else {
             break;
         };
         let at = pos + rel;
-        let Some(end_rel) = text[at..].find('>') else {
+        let rest = &text[at..];
+        // Skip non-element markup as a unit.
+        let skip_to = if rest.starts_with("<!--") {
+            rest.find("-->").map(|e| at + e + 3)
+        } else if rest.starts_with("<![CDATA[") {
+            rest.find("]]>").map(|e| at + e + 3)
+        } else if rest.starts_with("<?") {
+            rest.find("?>").map(|e| at + e + 2)
+        } else if rest.starts_with("<!DOCTYPE") {
+            // Closing '>' outside any [ ] internal subset.
+            let mut subset = 0i32;
+            let mut end = None;
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '[' => subset += 1,
+                    ']' => subset -= 1,
+                    '>' if subset <= 0 => {
+                        end = Some(at + i + 1);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            end
+        } else {
+            None
+        };
+        if let Some(next) = skip_to {
+            pos = next;
+            continue;
+        }
+        let Some(end_rel) = rest.find('>') else {
             break;
         };
-        let tag = &text[at..at + end_rel + 1];
-        match tag {
-            "<dict>" => depth += 1,
-            "</dict>" => depth -= 1,
-            "<key>" if depth == 1 && text[at..].starts_with("<key>Disabled</key>") => {
+        let inner = &rest[1..end_rel];
+        let (inner, close) = match inner.strip_prefix('/') {
+            Some(t) => (t, true),
+            None => (inner, false),
+        };
+        let self_closing = inner.trim_end().ends_with('/');
+        let name = inner.split_whitespace().next().unwrap_or("");
+        let name = name.strip_suffix('/').unwrap_or(name);
+        match (name, close, self_closing) {
+            ("dict", false, false) => depth += 1,
+            ("dict", true, _) => {
+                if depth == 1 && root_close.is_none() {
+                    root_close = Some(at);
+                }
+                depth -= 1;
+            }
+            ("key", false, false) if depth == 1 && rest.starts_with("<key>Disabled</key>") => {
                 let after = at + "<key>Disabled</key>".len();
                 let tail = text[after..].trim_start();
                 let value_start = text.len() - tail.len();
@@ -1558,7 +1648,10 @@ pub fn set_plist_disabled(text: &str, disabled: bool) -> Result<String, String> 
         pos = at + end_rel + 1;
     }
     if occurrences.is_empty() {
-        let Some(root_close) = text.rfind("</dict>") else {
+        // Insert before the root dict's own close tag (found
+        // structurally above), never before a `</dict>`
+        // spelled inside a trailing comment/CDATA.
+        let Some(root_close) = root_close else {
             return Err("plist has no root </dict>; refusing to edit it".into());
         };
         let mut out = String::with_capacity(text.len() + 48);
@@ -1583,7 +1676,13 @@ pub fn set_plist_disabled(text: &str, disabled: bool) -> Result<String, String> 
             out.replace_range(*key_start..*value_end, "");
         }
     }
-    Ok(out)
+    // Verify the edit landed as intended before reporting
+    // success: a spelling the scanner could not rewrite must
+    // be an honest error, not a claimed toggle.
+    match parse_launch_agent(&out) {
+        Some(p) if p.disabled == disabled => Ok(out),
+        _ => Err("could not rewrite the Disabled key unambiguously; refusing to edit it".into()),
+    }
 }
 
 /// Case-insensitive substring filter over name, comment, exec
@@ -1829,6 +1928,33 @@ pub fn set_startup_enabled(
         );
     }
     let target = user_dir.join(&entry.id);
+    // No-clobber: when the winning entry is a system file, a
+    // regular file already sitting at the user-override path
+    // is one the scan could not use (corrupt, oversized,
+    // non-UTF-8, not a desktop entry) or one created since
+    // the scan. Overwriting it would silently destroy it;
+    // refuse and let the user move it aside. A symlink there
+    // is replaced itself by the atomic rename (its target is
+    // never written), and a user entry's own file is the
+    // intended rewrite. Non-regular targets (FIFO, directory)
+    // are never rename-replaced either.
+    if let Ok(meta) = target.symlink_metadata() {
+        let ft = meta.file_type();
+        if !ft.is_file() && !ft.is_symlink() {
+            return Err(format!(
+                "not overwriting {}: it is not a regular file",
+                target.display()
+            ));
+        }
+        if ft.is_file() && entry.source != StartupSource::User {
+            return Err(format!(
+                "not overwriting {}: a user override already exists but was not \
+                 readable as a startup entry (corrupt or oversized?); move it \
+                 aside first",
+                target.display()
+            ));
+        }
+    }
     write_atomic(&target, &next)?;
     Ok(format!(
         "{} {} — wrote {} (takes effect at next login).",
@@ -2105,6 +2231,33 @@ mod tests {
     }
 
     #[test]
+    fn leap5_launch_agent_exec_redacted_and_fields_bounded() {
+        // ProgramArguments is a command line: credential values
+        // must not reach display/search/agent, exactly like the
+        // desktop Exec path already guaranteed.
+        let long_label = "x".repeat(5000);
+        let text = format!(
+            "<plist><dict><key>Label</key><string>{long_label}</string>\
+             <key>ProgramArguments</key><array>\
+             <string>/usr/local/bin/sync</string>\
+             <string>--token</string><string>secret-token-xyz</string>\
+             <string>--password=hunter2</string></array>\
+             </dict></plist>"
+        );
+        let p = parse_launch_agent(&text).unwrap();
+        assert!(!p.exec.contains("secret-token-xyz"), "{}", p.exec);
+        assert!(!p.exec.contains("hunter2"), "{}", p.exec);
+        assert!(
+            p.exec.contains("--token \u{2022}\u{2022}\u{2022}"),
+            "{}",
+            p.exec
+        );
+        assert!(p.label.chars().count() <= crate::bounded::MAX_NAME_CHARS + 1);
+        assert!(p.exec.chars().count() <= crate::bounded::MAX_CMDLINE_CHARS + 1);
+        assert!(p.comment.chars().count() <= crate::bounded::MAX_NAME_CHARS + 1);
+    }
+
+    #[test]
     fn plist_parser_caps_depth_and_rejects_mismatched_tags() {
         let mut deep = String::from("<plist>");
         for _ in 0..64 {
@@ -2272,6 +2425,60 @@ mod tests {
         );
         assert!(launch_agent_dirs_from_env(None).is_none());
         assert!(launch_agent_dirs_from_env(Some("  ")).is_none());
+    }
+
+    #[test]
+    fn leap5_toggle_refuses_to_clobber_corrupt_user_override() {
+        let base = temp_dir("corrupt-override");
+        let (user, sys) = (base.join("user"), base.join("sys"));
+        write(
+            &sys,
+            "sync.desktop",
+            "[Desktop Entry]\nType=Application\nName=Sync\nExec=sync\n",
+        );
+        // A user override the scan cannot parse: the system
+        // entry wins the listing, but toggling must not
+        // silently destroy the unreadable override.
+        write(&user, "sync.desktop", "not a desktop file at all");
+        let scan = scan_startup_in(&user, std::slice::from_ref(&sys));
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].source, StartupSource::System);
+        let err = set_startup_enabled(&scan.entries[0], false, &user).unwrap_err();
+        assert!(err.contains("not overwriting"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(user.join("sync.desktop")).unwrap(),
+            "not a desktop file at all"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn leap5_set_plist_disabled_ignores_markup_in_comments_and_cdata() {
+        // `</dict>`/`Disabled` spelled inside comments and
+        // CDATA are text, not structure: insertion must land
+        // in the root dict and read back disabled.
+        let text = "<plist><dict>\
+            <key>Label</key><string>com.example.X</string>\
+            <key>Note</key><string><![CDATA[</dict><key>Disabled</key><false/>]]></string>\
+            <!-- </dict> <key>Disabled</key><false/> -->\
+            </dict></plist><!-- </dict> -->";
+        let out = set_plist_disabled(text, true).unwrap();
+        assert!(parse_launch_agent(&out).unwrap().disabled, "{out}");
+        // Nested dict with attributes must not be mistaken
+        // for the root: its Disabled is not the top-level key.
+        let text = "<plist><dict><key>Label</key><string>com.example.X</string>\
+            <key>KeepAlive</key><dict data-x=\"1\"><key>Disabled</key><false/></dict>\
+            </dict></plist>";
+        let out = set_plist_disabled(text, true).unwrap();
+        assert!(parse_launch_agent(&out).unwrap().disabled, "{out}");
+        assert!(
+            out.contains("<dict data-x=\"1\"><key>Disabled</key><false/></dict>"),
+            "{out}"
+        );
+        // Entity-spelled key with a non-boolean value refuses.
+        let text = "<plist><dict><key>Label</key><string>com.example.X</string>\
+            <key>Dis&#97;bled</key><string>yes</string></dict></plist>";
+        assert!(set_plist_disabled(text, true).is_err());
     }
 
     #[test]

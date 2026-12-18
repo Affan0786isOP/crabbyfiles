@@ -19,7 +19,13 @@
 //! safeguarded root finding. Leap-5 adds applied
 //! numerics: QR/Cholesky/symmetric-eigen factorisations,
 //! polynomial real-root isolation, interpolation,
-//! optimisation, and FFT convolution.
+//! optimisation, and FFT convolution. Leap-6 adds applied
+//! depth (`applied`): special functions (digamma/trigamma,
+//! incomplete beta/gamma, Lambert W, Bessel, zeta, dilog),
+//! more distributions, nonparametric and time-series
+//! statistics, bond/dated-cash-flow finance, civil date-time
+//! and day-count conventions, geometry/geodesy, checksums and
+//! programmer helpers, and closure-based solvers.
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -27,6 +33,7 @@
 
 pub mod agent;
 pub mod analysis;
+pub mod applied;
 pub mod calc;
 pub mod convert;
 pub mod engine;
@@ -47,9 +54,11 @@ pub use analysis::{
 };
 pub use calc::{Calculator, HistoryEntry, Key};
 pub use convert::{
-    best_unit, convert_all, convert_named, feet_inches_to_metres, format_int,
-    metres_to_feet_inches, parse_int, parse_quantity, Base, BitOp, Category, Unit, WordSize,
-    CATEGORIES,
+    amplitude_ratio_to_db, best_unit, convert_all, convert_compound, convert_named,
+    db_to_amplitude_ratio, db_to_power_ratio, dbm_to_watts, feet_inches_to_metres, format_int,
+    hydrogen_to_ph, metres_to_feet_inches, parse_compound_unit, parse_int, parse_quantity,
+    ph_to_hydrogen, power_ratio_to_db, watts_to_dbm, Base, BitOp, Category, Dimension, Unit,
+    WordSize, CATEGORIES,
 };
 pub use engine::{
     evaluate, evaluate_with_x, format_number, gamma, is_multi_arg_function, prime_factorization,
@@ -79,6 +88,36 @@ pub use persist::{
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use strings::Lang;
+
+pub use applied::{
+    abundance, adaptive_simpson, add_business_days_with_holidays, aliquot_sum, autocorrelation,
+    bessel_i0, bessel_i1, bessel_j0, bessel_j1, beta_cdf, beta_function, beta_pdf, bit_reverse,
+    bit_rotate, bond_analytics, bond_yield, cagr, cartesian_to_polar, cauchy_cdf, cauchy_pdf,
+    cauchy_quantile, chi_square_pdf, chi_square_quantile, chinese_remainder, circle_sector,
+    circle_segment_area, collatz, cone_metrics, crc16_ccitt, crc32, cubic_roots, cylinder_metrics,
+    day_count_fraction, degrees_to_dms, deming_regression, depreciation_declining_balance,
+    depreciation_straight_line, depreciation_sum_of_years, destination_point, digamma, dilog,
+    discounted_payback_period, discrete_log, dms_to_degrees, durbin_watson, egyptian_fraction,
+    exponential_smoothing, f_pdf, fixed_point, fixed_point_decode, fixed_point_encode, from_roman,
+    gamma_cdf, gamma_pdf, gauss_legendre_integral, gray_decode, gray_encode, gumbel_cdf,
+    gumbel_pdf, gumbel_quantile, harmonic_number, haversine_km, holt_forecast, ieee754_fields,
+    initial_bearing_deg, isbn10_valid, isbn13_valid, kendall_tau_b, ks_statistic_normal, lambert_w,
+    lambert_w_branch, laplace_cdf, laplace_pdf, laplace_quantile, linear_recurrence_nth,
+    logistic_cdf, logistic_pdf, logistic_quantile, luhn_check_digit, luhn_valid, mann_whitney_u,
+    markov_steady_state, mode_frequency, mode_values, mortgage_payoff_months, moving_average,
+    newton_system_2d, number_to_words, pareto_cdf, pareto_pdf, pareto_quantile, parse_iso_date,
+    parse_iso_datetime, payback_period, polar_to_cartesian, polygon_area, polygon_centroid,
+    polygon_perimeter, power_iteration, primes_up_to, progressive_tax, rayleigh_cdf, rayleigh_pdf,
+    rayleigh_quantile, refinance_breakeven_months, regularized_gamma_p, regularized_gamma_q,
+    regularized_incomplete_beta, richardson_derivative, ridder_root, rk4_ode, roll_business_day,
+    romberg_integral, runs_test, savings_goal_monthly, secant_root, sphere_metrics, student_t_pdf,
+    theil_sen, to_roman, triangle_angles_sss, triangle_area_sss, triangle_solve_sas,
+    triangular_cdf, triangular_pdf, triangular_quantile, trigamma, vec3_angle, vec3_cross,
+    vec3_dot, vec3_norm, vec3_normalize, vec3_projection, wilcoxon_signed_rank, xirr, xnpv,
+    zeckendorf, zeta, Abundance, BondAnalytics, DateTime, DayCount, DepreciationRow, FloatClass,
+    MannWhitney, RollConvention, Wilcoxon, MAX_APPLIED_VALUES, MAX_CASH_FLOWS,
+    MAX_DISCRETE_LOG_MODULUS, MAX_PAIRWISE_VALUES, MAX_SIEVE_N, MAX_SOLVER_ITERATIONS,
+};
 
 /// Wall-clock Unix seconds for audit entries.
 pub fn now_unix() -> i64 {

@@ -152,6 +152,63 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   capped read; corrupt/oversized/foreign files are still
   refused and never overwritten, saves stay atomic `0600`.
 
+## Leap-5 release readiness
+
+- **Corrupt state never loads as empty/partial.** History
+  parsing is strict: a malformed known record (unparseable,
+  non-finite or out-of-range numbers, duplicates, over-cap
+  counts, missing meta, blank records) is refused and the
+  file is left byte-for-byte untouched; unknown
+  newer-version records are preserved verbatim across a
+  save. A save whose in-memory form would not round-trip
+  (or exceeds the byte cap) is refused before writing.
+  Prefs lines this build cannot honour — invalid known
+  values (`tree_mode=banana`), comments, malformed lines —
+  are preserved verbatim instead of silently resetting.
+  Toggling a system startup app refuses to overwrite an
+  existing user override the scan could not parse.
+- **Redaction follow-through.** Beyond `--token=`/Bearer/
+  `x-api-key`/URL userinfo+query: semicolon connection
+  strings (`Server=x;Password=y`), `MYSQL_PWD`/`--passphrase`,
+  curl `--user`/`-u user:pass`, whole Cookie headers,
+  JSON-ish `{"password":"…"}`, quoted Bearer, Digest
+  `response=`, and OAuth fragment parameters
+  (`#access_token=…`) are masked; redaction output itself
+  is bounded. LaunchAgent `ProgramArguments` and the macOS
+  executable path now get the same redaction/bounds the
+  desktop `Exec=` path already had. Still a heuristic: a
+  positional secret, an ambiguous glued short flag
+  (`-phunter2`), or a percent-encoded key name can still
+  show — the agent grant/audit gating remains primary.
+- **Hostile arithmetic saturates.** Subtree/rollup/group
+  totals, thread counts, ring-buffer means and history
+  credit clamp/saturate instead of overflow-panicking or
+  wrapping; non-finite CPU/load/pressure values never
+  poison thresholds, labels or exports (history CSV also
+  gained the spreadsheet formula guard). Injected
+  snapshots/history/startup/resource state is capped at
+  the agent boundary like sampler state, and every agent
+  cmdline read is audited (`process_detail` withholds
+  cmdline; `read_cmdline` is the audited path).
+- **Honest failure surfaces.** Export writes are fsynced,
+  a failed export removes its partial file, and a
+  multi-file export reports partial success with the files
+  already written; clearing history over an unwritable
+  stored file says so instead of claiming success;
+  duplicate CLI options and two outputs to one path are
+  refused up front. The plist `Disabled` rewrite is
+  structural (comments/CDATA/attributes cannot fake the
+  root dict) and verifies its own result before reporting
+  a toggle.
+
+Known limits unchanged: no pidfd (check-then-signal window
+narrowed, not eliminated), Windows/macOS start-time not
+mapped, registry Run keys/LaunchDaemons/Login Items not
+read, `.lnk` targets unresolved, binary plists counted as
+skipped. A state file swapped between the no-clobber check
+and the atomic rename can still be replaced (rename is
+atomic; there is no compare-and-swap for files).
+
 ## Run
 
 ```sh

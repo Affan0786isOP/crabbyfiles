@@ -7,19 +7,29 @@ heartbeat) to the host over the virtio-serial port
 `docs/COMPATIBILITY.md` for the protocol and the honest
 capability model: heartbeat is always real; windows and
 clipboard are offered only when their seam files are
-maintained. On X11 guests the agent enumerates windows
-natively (EWMH over the display socket); clipboard contents
-are never invented.
+maintained. On X11 guests the agent enumerates windows and
+reads/serves the clipboard natively (EWMH and the selection
+protocol over the display socket), and on wlroots Wayland
+guests enumerates windows (foreign-toplevel) and
+reads/serves the clipboard (data-control) natively over
+the compositor socket; clipboard contents are never
+invented.
 
 ## Pieces
 
 - `crabby-guest-agent` — the agent binary (second bin target
   of `crates/crabby-compat`). Dry run unless `--execute`;
   `--probe` reports the guest environment.
-- `crabby-guest-sync.sh` — the seam operator. On X11 it runs
-  the agent's native EWMH enumerator (`feed --from x11`, real
-  focus, no `wmctrl` needed); on Sway/Hyprland it pipes real
-  enumerator output (`swaymsg -t get_tree`,
+- `crabby-guest-sync.sh` — the seam operator. On X11 and
+  wlroots Wayland it runs the agent's native enumerators
+  (`feed --from x11` / `--from wayland`, real focus, no
+  `wmctrl`/`swaymsg` needed); it also runs the native
+  clipboard client (`clipboard --from x11` / `--from
+  wayland` intake; host seam changes are served by a
+  background agent process owning the selection, replaced
+  whenever the seam changes); on
+  Sway/Hyprland it pipes real enumerator output
+  (`swaymsg -t get_tree`,
   `hyprctl clients -j`) into the agent's bounded feed
   producer, pipes clipboard-reader output (`xclip`,
   `xsel`, `wl-paste`) into the clipboard bridge, and applies
@@ -48,8 +58,10 @@ systemctl --user daemon-reload
 systemctl --user enable --now crabby-guest-agent.service crabby-guest-sync.service
 ```
 
-The sync script auto-detects sway/Hyprland/x11 and
-wl-clipboard/xclip/xsel from the session environment.
+The sync script auto-detects sway/Hyprland/wayland/x11 and
+native-wayland/native-x11/xclip/xsel from the session
+environment (`--clipboard wl` forces the piped
+wl-paste/wl-copy path).
 Override with a drop-in (`systemctl --user edit
 crabby-guest-sync.service`) passing explicit flags, e.g.
 `--feed sway --clipboard wl`, or `--feed none` /
@@ -73,7 +85,11 @@ crabby-guest-agent --probe
   `docs/TESTING_BACKLOG.md`).
 - Drag-and-drop offers are recorded by the daemon, never
   materialized; there is no sync loop for them.
-- The native enumerator covers X11/EWMH guests; a native
-  Wayland enumerator and native clipboard would replace the
-  remaining seams. No live guest X session has been verified
-  yet — evidence is a fixture X server in the unit tests.
+- The native enumerators cover X11/EWMH and wlroots
+  Wayland (foreign-toplevel) guests and the native
+  clipboard covers X11 and wlroots Wayland
+  (data-control) guests; compositors without those
+  globals (GNOME/KDE) get an honest error naming the
+  gap. No live guest display session has been verified
+  yet — evidence is fixture X/Wayland servers in the
+  unit tests.

@@ -202,8 +202,9 @@ pub struct Rollup {
 fn rollup_by(rows: &[ProcRow], key: impl Fn(&ProcRow) -> &str) -> Vec<Rollup> {
     let mut map: HashMap<String, Rollup> = HashMap::new();
     for r in rows {
-        let e = map.entry(key(r).to_string()).or_insert_with(|| Rollup {
-            key: key(r).to_string(),
+        let bounded_key = crate::bounded::truncate_chars(key(r), crate::bounded::MAX_NAME_CHARS);
+        let e = map.entry(bounded_key.clone()).or_insert_with(|| Rollup {
+            key: bounded_key,
             count: 0,
             cpu_pct: 0.0,
             rss_kb: 0,
@@ -212,7 +213,7 @@ fn rollup_by(rows: &[ProcRow], key: impl Fn(&ProcRow) -> &str) -> Vec<Rollup> {
         });
         e.count += 1;
         if r.cpu_pct.is_finite() {
-            e.cpu_pct += r.cpu_pct.max(0.0);
+            e.cpu_pct = (e.cpu_pct + r.cpu_pct.clamp(0.0, 100_000.0)).min(1_000_000.0);
         }
         e.rss_kb = e.rss_kb.saturating_add(r.proc.rss_kb);
         e.threads = e.threads.saturating_add(r.proc.threads as u64);
@@ -309,21 +310,27 @@ pub fn subtree_summary(rows: &[ProcRow], pid: u32, pid_cap: usize) -> Option<Sub
     descendant_pids.truncate(pid_cap);
     Some(SubtreeSummary {
         pid,
-        name: root.proc.name.clone(),
+        name: crate::bounded::truncate_chars(&root.proc.name, crate::bounded::MAX_NAME_CHARS),
         descendant_count,
-        cpu_pct: members
+        // Saturating throughout: hostile counters near
+        // u64::MAX must saturate, never overflow-panic (debug)
+        // or wrap to a small believable total (release).
+        cpu_pct: members.iter().fold(0.0f32, |acc, m| {
+            if m.cpu_pct.is_finite() {
+                (acc + m.cpu_pct.clamp(0.0, 100_000.0)).min(1_000_000.0)
+            } else {
+                acc
+            }
+        }),
+        rss_kb: members
             .iter()
-            .map(|m| {
-                if m.cpu_pct.is_finite() {
-                    m.cpu_pct.max(0.0)
-                } else {
-                    0.0
-                }
-            })
-            .sum(),
-        rss_kb: members.iter().map(|m| m.proc.rss_kb).sum(),
-        threads: members.iter().map(|m| m.proc.threads as u64).sum(),
-        swap_kb: members.iter().map(|m| m.proc.swap_kb).sum(),
+            .fold(0u64, |acc, m| acc.saturating_add(m.proc.rss_kb)),
+        threads: members
+            .iter()
+            .fold(0u64, |acc, m| acc.saturating_add(m.proc.threads as u64)),
+        swap_kb: members
+            .iter()
+            .fold(0u64, |acc, m| acc.saturating_add(m.proc.swap_kb)),
         io_read_bytes: io_read,
         io_write_bytes: io_write,
         descendant_pids,
@@ -348,7 +355,10 @@ pub fn ancestor_chain(rows: &[ProcRow], pid: u32, cap: usize) -> Vec<(u32, Strin
         let Some(parent) = by_pid.get(&ppid) else {
             break;
         };
-        out.push((ppid, parent.proc.name.clone()));
+        out.push((
+            ppid,
+            crate::bounded::truncate_chars(&parent.proc.name, crate::bounded::MAX_NAME_CHARS),
+        ));
         cur = ppid;
     }
     out
@@ -418,7 +428,10 @@ pub fn evaluate_health(
             severity: Severity::Warning,
             code: "sampler_unavailable",
             message: match &snap.sampler_error {
-                Some(e) => format!("cannot assess health: sampler failed ({e})"),
+                Some(e) => format!(
+                    "cannot assess health: sampler failed ({})",
+                    crate::bounded::truncate_chars(e, 512)
+                ),
                 None => "cannot assess health: snapshot has no processes".into(),
             },
             pid: None,
@@ -518,7 +531,7 @@ pub fn evaluate_health(
         ("I/O", snap.pressure.io_some_avg10),
     ] {
         if let Some(v) = value {
-            if v >= 25.0 {
+            if v.is_finite() && v >= 25.0 {
                 add!(
                     if v >= 50.0 {
                         Severity::Critical
@@ -547,10 +560,15 @@ pub fn evaluate_health(
                 code: "process_cpu_high",
                 message: format!(
                     "{} (pid {}) at {:.0}% CPU (per-core scale)",
-                    r.proc.name, r.proc.pid, r.cpu_pct
+                    crate::bounded::truncate_chars(&r.proc.name, crate::bounded::MAX_NAME_CHARS),
+                    r.proc.pid,
+                    r.cpu_pct.min(1_000_000.0)
                 ),
                 pid: Some(r.proc.pid),
-                name: Some(r.proc.name.clone()),
+                name: Some(crate::bounded::truncate_chars(
+                    &r.proc.name,
+                    crate::bounded::MAX_NAME_CHARS,
+                )),
             })
             .collect(),
         "process_cpu_high",
@@ -578,7 +596,10 @@ pub fn evaluate_health(
                         r.proc.rss_kb as f64 / snap.mem.total_kb as f64 * 100.0
                     ),
                     pid: Some(r.proc.pid),
-                    name: Some(r.proc.name.clone()),
+                    name: Some(crate::bounded::truncate_chars(
+                        &r.proc.name,
+                        crate::bounded::MAX_NAME_CHARS,
+                    )),
                 })
                 .collect(),
             "process_memory_high",
@@ -595,17 +616,33 @@ pub fn evaluate_health(
             .map(|r| {
                 let parent = by_pid
                     .get(&r.proc.ppid)
-                    .map(|p| format!("{} (pid {})", p.proc.name, p.proc.pid))
+                    .map(|p| {
+                        format!(
+                            "{} (pid {})",
+                            crate::bounded::truncate_chars(
+                                &p.proc.name,
+                                crate::bounded::MAX_NAME_CHARS
+                            ),
+                            p.proc.pid
+                        )
+                    })
                     .unwrap_or_else(|| format!("pid {} (not in snapshot)", r.proc.ppid));
                 Finding {
                     severity: Severity::Warning,
                     code: "zombie",
                     message: format!(
                         "{} (pid {}) is a zombie; parent {parent} has not reaped it",
-                        r.proc.name, r.proc.pid
+                        crate::bounded::truncate_chars(
+                            &r.proc.name,
+                            crate::bounded::MAX_NAME_CHARS
+                        ),
+                        r.proc.pid
                     ),
                     pid: Some(r.proc.pid),
-                    name: Some(r.proc.name.clone()),
+                    name: Some(crate::bounded::truncate_chars(
+                        &r.proc.name,
+                        crate::bounded::MAX_NAME_CHARS,
+                    )),
                 }
             })
             .collect(),
@@ -684,8 +721,11 @@ pub fn export_findings_csv(report: &HealthReport) -> String {
             f.severity.label(),
             f.code,
             f.pid.map(|p| p.to_string()).unwrap_or_default(),
-            field(f.name.as_deref().unwrap_or("")),
-            field(&f.message),
+            field(&crate::bounded::truncate_chars(
+                f.name.as_deref().unwrap_or(""),
+                crate::bounded::MAX_NAME_CHARS,
+            )),
+            field(&crate::bounded::truncate_chars(&f.message, 512)),
         ));
     }
     out
@@ -854,6 +894,24 @@ mod tests {
         assert!(stricter.cpu_pct < 90.0);
         let looser = stricter.stepped(false);
         assert!((looser.cpu_pct - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn leap5_subtree_and_rollup_saturate_hostile_counters() {
+        let mut a = row(10, 1, "a", 'S', f32::INFINITY, u64::MAX);
+        a.proc.threads = u32::MAX;
+        a.proc.swap_kb = u64::MAX;
+        let mut b = row(11, 10, "a", 'S', 1e30, u64::MAX);
+        b.proc.threads = u32::MAX;
+        b.proc.swap_kb = u64::MAX;
+        let rows = vec![a, b];
+        let sub = subtree_summary(&rows, 10, 10).unwrap();
+        assert_eq!(sub.rss_kb, u64::MAX);
+        assert_eq!(sub.swap_kb, u64::MAX);
+        assert!(sub.cpu_pct.is_finite());
+        let roll = rollup_by_name(&rows);
+        assert_eq!(roll[0].rss_kb, u64::MAX);
+        assert!(roll[0].cpu_pct.is_finite());
     }
 
     #[test]

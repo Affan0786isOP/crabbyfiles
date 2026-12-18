@@ -224,6 +224,17 @@ fn libc_o_nonblock() -> i32 {
 /// `~/.Xauthority`.
 #[cfg(unix)]
 pub fn enumerate_x11_windows(spec: &str) -> Result<Vec<GuestWindow>, String> {
+    let (mut conn, root) = connect_x11(spec)?;
+    conn.enumerate(root)
+}
+
+/// Connect to the display named by `spec` (a `DISPLAY`
+/// value), reading auth from `$XAUTHORITY` or
+/// `~/.Xauthority`. Shared with the native clipboard client
+/// (`crate::x11_clipboard`) so both speak to the display
+/// with identical local-only/auth rules.
+#[cfg(unix)]
+pub(crate) fn connect_x11(spec: &str) -> Result<(XConn, u32), String> {
     let display = parse_display(spec)?;
     let auth_path = std::env::var_os("XAUTHORITY")
         .map(PathBuf::from)
@@ -237,7 +248,7 @@ pub fn enumerate_x11_windows(spec: &str) -> Result<Vec<GuestWindow>, String> {
         Some(path) => read_xauthority_cookie(path, display.number, hostname.as_deref())?,
         None => None,
     };
-    enumerate_x11_windows_at(
+    connect_x11_at(
         &display.socket,
         display.screen,
         cookie.as_deref(),
@@ -260,6 +271,20 @@ pub fn enumerate_x11_windows_at(
     cookie: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Vec<GuestWindow>, String> {
+    let (mut conn, root) = connect_x11_at(socket, screen, cookie, timeout)?;
+    conn.enumerate(root)
+}
+
+/// Connect to an already-located X socket and complete the
+/// setup handshake; returns the connection and the root
+/// window of `screen`.
+#[cfg(unix)]
+pub(crate) fn connect_x11_at(
+    socket: &Path,
+    screen: usize,
+    cookie: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(XConn, u32), String> {
     let stream = UnixStream::connect(socket)
         .map_err(|e| format!("cannot connect to X display {}: {e}", socket.display()))?;
     stream
@@ -268,15 +293,51 @@ pub fn enumerate_x11_windows_at(
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|e| format!("cannot set X write timeout: {e}"))?;
-    let mut conn = XConn { stream, seq: 0 };
+    let mut conn = XConn {
+        stream,
+        seq: 0,
+        rid_base: 0,
+        rid_mask: 0,
+        rid_next: 0,
+    };
     let root = conn.handshake(cookie, screen)?;
-    conn.enumerate(root)
+    Ok((conn, root))
 }
 
 #[cfg(unix)]
-struct XConn {
+pub(crate) struct XConn {
     stream: UnixStream,
     seq: u32,
+    rid_base: u32,
+    rid_mask: u32,
+    rid_next: u32,
+}
+
+/// One server message that is not a reply: the events the
+/// selection protocol runs on, plus anything else by code.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum XEvent {
+    SelectionClear {
+        selection: u32,
+    },
+    SelectionRequest {
+        requestor: u32,
+        selection: u32,
+        target: u32,
+        property: u32,
+    },
+    SelectionNotify {
+        selection: u32,
+        target: u32,
+        property: u32,
+    },
+    PropertyNotify {
+        window: u32,
+        atom: u32,
+        state: u8,
+    },
+    Other(u8),
 }
 
 #[cfg(unix)]
@@ -322,7 +383,12 @@ impl XConn {
         let mut extra = vec![0u8; extra_len];
         self.read_exact(&mut extra)?;
         match head[0] {
-            1 => parse_setup_roots(&extra, screen),
+            1 => {
+                let (root, rid_base, rid_mask) = parse_setup(&extra, screen)?;
+                self.rid_base = rid_base;
+                self.rid_mask = rid_mask;
+                Ok(root)
+            }
             0 => {
                 let reason_len = head[1] as usize;
                 let reason = String::from_utf8_lossy(&extra[..reason_len.min(extra.len())]);
@@ -336,7 +402,7 @@ impl XConn {
     /// Send a request and return its 32-byte reply plus any
     /// additional data. Events interleaved before the reply
     /// are skipped (bounded); error replies are errors.
-    fn request(&mut self, req: &[u8]) -> Result<(u8, Vec<u8>), String> {
+    pub(crate) fn request(&mut self, req: &[u8]) -> Result<(u8, Vec<u8>), String> {
         self.seq = self.seq.wrapping_add(1);
         let want_seq = (self.seq & 0xffff) as u16;
         self.write_all(req)?;
@@ -385,10 +451,21 @@ impl XConn {
         Err("X display sent over 1024 events without a reply".into())
     }
 
-    fn intern_atom(&mut self, name: &str) -> Result<u32, String> {
+    pub(crate) fn intern_atom(&mut self, name: &str) -> Result<u32, String> {
+        self.intern_atom_mode(name, true)
+    }
+
+    /// InternAtom; `only_if_exists` false creates the atom
+    /// (the selection client needs its property/target atoms
+    /// to exist even on a fresh server).
+    pub(crate) fn intern_atom_mode(
+        &mut self,
+        name: &str,
+        only_if_exists: bool,
+    ) -> Result<u32, String> {
         let mut req = Vec::with_capacity(8 + pad4(name.len()));
         req.push(OP_INTERN_ATOM);
-        req.push(1); // only-if-exists: never create atoms
+        req.push(u8::from(only_if_exists));
         req.extend_from_slice(&(((8 + pad4(name.len())) / 4) as u16).to_le_bytes());
         req.extend_from_slice(&(name.len() as u16).to_le_bytes());
         req.extend_from_slice(&[0, 0]);
@@ -401,20 +478,38 @@ impl XConn {
     /// GetProperty bounded to `max_bytes` of value. Returns
     /// (format, type, value bytes); a missing property is
     /// format 0 with an empty value.
-    fn get_property(
+    pub(crate) fn get_property(
         &mut self,
         window: u32,
         property: u32,
         max_bytes: u32,
     ) -> Result<(u8, u32, Vec<u8>), String> {
+        let (format, ty, _bytes_after, value) =
+            self.get_property_full(window, property, max_bytes, 0, false)?;
+        Ok((format, ty, value))
+    }
+
+    /// GetProperty with the delete flag and the reply's
+    /// bytes-after count (how much value remains beyond the
+    /// bound). The selection client needs both: delete to
+    /// drive INCR transfers, bytes-after to refuse an
+    /// over-cap value instead of truncating it.
+    pub(crate) fn get_property_full(
+        &mut self,
+        window: u32,
+        property: u32,
+        max_bytes: u32,
+        offset_bytes: u32,
+        delete: bool,
+    ) -> Result<(u8, u32, u32, Vec<u8>), String> {
         let mut req = Vec::with_capacity(24);
         req.push(OP_GET_PROPERTY);
-        req.push(0); // delete = false
+        req.push(u8::from(delete));
         req.extend_from_slice(&6u16.to_le_bytes());
         req.extend_from_slice(&window.to_le_bytes());
         req.extend_from_slice(&property.to_le_bytes());
         req.extend_from_slice(&0u32.to_le_bytes()); // AnyPropertyType
-        req.extend_from_slice(&0u32.to_le_bytes()); // long-offset
+        req.extend_from_slice(&(offset_bytes / 4).to_le_bytes()); // long-offset
         req.extend_from_slice(&(max_bytes.div_ceil(4)).to_le_bytes());
         let (format, body) = self.request(&req)?;
         let ty = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
@@ -432,7 +527,97 @@ impl XConn {
         if body.len() < 32 + byte_len {
             return Err("X property reply is truncated".into());
         }
-        Ok((format, ty, body[32..32 + byte_len].to_vec()))
+        let bytes_after = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
+        Ok((format, ty, bytes_after, body[32..32 + byte_len].to_vec()))
+    }
+
+    /// Allocate a resource id from the setup reply's
+    /// base/mask (our own window for selection requests).
+    pub(crate) fn alloc_id(&mut self) -> Result<u32, String> {
+        if self.rid_mask == 0 {
+            return Err("X display gave no resource id mask".into());
+        }
+        let id = self.rid_base | (self.rid_next & self.rid_mask);
+        self.rid_next = self.rid_next.wrapping_add(1);
+        if self.rid_next & !self.rid_mask != 0 && self.rid_next > self.rid_mask {
+            return Err("X resource id space exhausted".into());
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn set_read_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+        self.stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| format!("cannot set X read timeout: {e}"))
+    }
+
+    /// Send a request that has no reply (selection requests,
+    /// property writes, owner changes). Errors still surface
+    /// as error messages on the next read.
+    pub(crate) fn send(&mut self, req: &[u8]) -> Result<(), String> {
+        self.seq = self.seq.wrapping_add(1);
+        self.write_all(req)
+    }
+
+    /// Read one event. A read timeout is reported as
+    /// `Ok(None)` so bounded serve/wait loops can end on
+    /// their own deadline; replies and errors here are
+    /// protocol violations for the selection client (it
+    /// never has a reply outstanding while waiting).
+    pub(crate) fn read_event(&mut self) -> Result<Option<XEvent>, String> {
+        let mut head = [0u8; 32];
+        match self.stream.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(format!("X read failed: {e}")),
+        }
+        let u32at =
+            |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        match head[0] & 0x7f {
+            0 => Err(format!(
+                "X error {} on request opcode {}",
+                head[1], head[10]
+            )),
+            1 => Err("X display sent an unexpected reply".into()),
+            28 => Ok(Some(XEvent::PropertyNotify {
+                window: u32at(4),
+                atom: u32at(8),
+                state: head[16],
+            })),
+            29 => Ok(Some(XEvent::SelectionClear {
+                selection: u32at(12),
+            })),
+            30 => Ok(Some(XEvent::SelectionRequest {
+                // Layout: time, owner, requestor, selection,
+                // target, property.
+                requestor: u32at(12),
+                selection: u32at(16),
+                target: u32at(20),
+                property: u32at(24),
+            })),
+            31 => Ok(Some(XEvent::SelectionNotify {
+                selection: u32at(12),
+                target: u32at(16),
+                property: u32at(20),
+            })),
+            35 => {
+                let extra_len = u32at(4) as usize * 4;
+                if extra_len > MAX_SETUP_BYTES {
+                    return Err("X event is implausibly large".into());
+                }
+                let mut skip = vec![0u8; extra_len];
+                self.read_exact(&mut skip)?;
+                Ok(Some(XEvent::Other(35)))
+            }
+            other => Ok(Some(XEvent::Other(other))),
+        }
     }
 
     fn atom_list(&mut self, window: u32, property: u32) -> Result<Vec<u32>, String> {
@@ -565,7 +750,7 @@ fn pad4(len: usize) -> usize {
 
 /// Root window of `screen` from the setup reply body (the
 /// bytes after the 8-byte head).
-fn parse_setup_roots(extra: &[u8], screen: usize) -> Result<u32, String> {
+fn parse_setup(extra: &[u8], screen: usize) -> Result<(u32, u32, u32), String> {
     // Setup fixed part is 32 bytes: release, rid base/mask,
     // motion buffer, vendor len, max request len, roots,
     // formats, byte orders, scanline, keycodes, pad.
@@ -588,12 +773,15 @@ fn parse_setup_roots(extra: &[u8], screen: usize) -> Result<u32, String> {
     if extra.len() < root_at + 4 {
         return Err("X setup reply is truncated".into());
     }
-    Ok(u32::from_le_bytes([
+    let root = u32::from_le_bytes([
         extra[root_at],
         extra[root_at + 1],
         extra[root_at + 2],
         extra[root_at + 3],
-    ]))
+    ]);
+    let rid_base = u32::from_le_bytes([extra[4], extra[5], extra[6], extra[7]]);
+    let rid_mask = u32::from_le_bytes([extra[8], extra[9], extra[10], extra[11]]);
+    Ok((root, rid_base, rid_mask))
 }
 
 #[cfg(all(test, unix))]
@@ -679,6 +867,8 @@ mod tests {
             // vendor + 1 format + 1 root (40 bytes).
             let vendor = b"FakeX";
             let mut extra = vec![0u8; 32];
+            extra[4..8].copy_from_slice(&0x400000u32.to_le_bytes()); // rid base
+            extra[8..12].copy_from_slice(&0x1fffffu32.to_le_bytes()); // rid mask
             extra[16..18].copy_from_slice(&(vendor.len() as u16).to_le_bytes());
             extra[20] = 1; // roots
             extra[21] = 1; // formats

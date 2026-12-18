@@ -37,6 +37,16 @@
 //! timeline, and stopwatch pace plans — read-gated through
 //! the agent facade where they apply.
 //!
+//! Leap-6 adds calendar and speech depth: Easter computus
+//! (Western and Orthodox) with movable feasts, fiscal and
+//! 4-4-5 retail calendars, an RFC 5545 RRULE subset with
+//! EXDATE exclusions, interval algebra with slot finding,
+//! clock drift/skew estimation, twilight bands, solar
+//! position and depression-angle times, spoken-time
+//! phrasing with an accessibility announcement queue, and
+//! countdown/anniversary milestones — read-gated through
+//! the agent facade where they apply.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -46,6 +56,7 @@
 pub mod agent;
 pub mod analytics;
 pub mod dst;
+pub mod leap6;
 pub mod model;
 pub mod persist;
 pub mod planner;
@@ -69,6 +80,21 @@ pub use dst::{
     minutes_until_transition, next_business_overlap, next_transition, next_transitions,
     offset_difference_label, offset_difference_min, resolve_local, rule_for_city,
     transitions_between, ConversionRow, DstRule, LocalResolution,
+};
+pub use leap6::{
+    countdown_announcements, countdown_progress, covered_secs, days_until_month_day, earliest_slot,
+    elapsed_milestones, estimate_drift, expand_rrule, format_rrule, interval_gaps, light_band,
+    longest_gap, median_offset_ms, merge_intervals, movable_feast, movable_feasts,
+    next_anniversary, next_leap_day, next_rrule_occurrence, next_western_easter,
+    nth_weekday_of_year, number_words, orthodox_easter, parse_rrule, retail_445_period,
+    retail_445_position, retail_445_weeks, retail_445_year_start, sanitize_announcement,
+    shadow_factor_time_at, solar_position_at, spoken_duration_secs, spoken_relative_secs,
+    spoken_time, subtract_intervals, sun_depression_times, sun_depression_times_at, twilight_bands,
+    twilight_bands_at, western_easter, Announcement, AnnouncementPriority, AnnouncementQueue,
+    ByDay, DriftEstimate, DriftSample, FiscalCalendar, FiscalPosition, FiscalYearLabel, LightBand,
+    Milestone, MovableFeast, Retail445Position, Rrule, RruleFreq, SolarPosition, TimeInterval,
+    Twilight, TwilightBands, MAX_ANNOUNCEMENTS, MAX_ANNOUNCEMENT_CHARS, MAX_DRIFT_SAMPLES,
+    MAX_INTERVALS, MAX_MILESTONES, MAX_RRULE_CHARS, MAX_RRULE_EXDATES, MAX_RRULE_OCCURRENCES,
 };
 pub use model::{
     alarm_collisions, alarm_ics, alarms_ics, day_part, fold_search_text, missed_alarms,
