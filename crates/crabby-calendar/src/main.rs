@@ -676,6 +676,9 @@ fn recurrence_choice_of(event: &Event) -> RecurrenceChoice {
         return RecurrenceChoice::Custom;
     }
     match rule.freq {
+        // The form has no sub-daily choice; preserve the rule
+        // exactly as Custom instead of rewriting it on save.
+        Frequency::Secondly | Frequency::Minutely | Frequency::Hourly => RecurrenceChoice::Custom,
         Frequency::Daily => RecurrenceChoice::Daily,
         Frequency::Weekly => RecurrenceChoice::Weekly,
         Frequency::Monthly => RecurrenceChoice::Monthly,

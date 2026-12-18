@@ -401,6 +401,9 @@ pub enum EventStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Frequency {
+    Secondly,
+    Minutely,
+    Hourly,
     Daily,
     Weekly,
     Monthly,
@@ -410,6 +413,9 @@ pub enum Frequency {
 impl Frequency {
     pub fn ics_name(self) -> &'static str {
         match self {
+            Frequency::Secondly => "SECONDLY",
+            Frequency::Minutely => "MINUTELY",
+            Frequency::Hourly => "HOURLY",
             Frequency::Daily => "DAILY",
             Frequency::Weekly => "WEEKLY",
             Frequency::Monthly => "MONTHLY",
@@ -418,12 +424,35 @@ impl Frequency {
     }
     pub fn from_ics_name(s: &str) -> Option<Frequency> {
         Some(match s.to_ascii_uppercase().as_str() {
+            "SECONDLY" => Frequency::Secondly,
+            "MINUTELY" => Frequency::Minutely,
+            "HOURLY" => Frequency::Hourly,
             "DAILY" => Frequency::Daily,
             "WEEKLY" => Frequency::Weekly,
             "MONTHLY" => Frequency::Monthly,
             "YEARLY" => Frequency::Yearly,
             _ => return None,
         })
+    }
+    /// Sub-daily frequencies (Leap-5): the period is a step of
+    /// seconds/minutes/hours from DTSTART, and the BYxxx parts
+    /// expand or limit per the RFC 5545 section 3.3.10 table
+    /// (e.g. BYMINUTE expands a HOURLY rule but limits a
+    /// MINUTELY one).
+    pub fn is_sub_daily(self) -> bool {
+        matches!(
+            self,
+            Frequency::Secondly | Frequency::Minutely | Frequency::Hourly
+        )
+    }
+    /// Period length in seconds for sub-daily frequencies.
+    pub fn sub_daily_step_seconds(self) -> Option<i64> {
+        match self {
+            Frequency::Secondly => Some(1),
+            Frequency::Minutely => Some(60),
+            Frequency::Hourly => Some(3_600),
+            _ => None,
+        }
     }
 }
 
@@ -515,9 +544,13 @@ pub struct RecurrenceRule {
     /// only alongside another BYxxx part.
     pub by_set_pos: Vec<i16>,
     /// RFC 5545 `BYHOUR` / `BYMINUTE` / `BYSECOND`: times of day
-    /// each candidate date expands to (all our frequencies are
-    /// coarser than an hour, so these always expand, never
-    /// limit). An empty list keeps DTSTART's component, so
+    /// each candidate date expands to for DAILY-and-coarser
+    /// frequencies. For sub-daily frequencies the RFC table
+    /// applies instead: a part finer than the frequency expands
+    /// (BYMINUTE/BYSECOND under HOURLY, BYSECOND under
+    /// MINUTELY), a part at or coarser than the frequency limits
+    /// (BYHOUR under HOURLY, everything under SECONDLY). An
+    /// empty list keeps DTSTART's component, so
     /// `BYHOUR=9,17` on a 09:30 start occurs at 09:30 and 17:30.
     /// Ranges 0..=23 / 0..=59 / 0..=59; the RFC's leap-second
     /// `BYSECOND=60` is rejected rather than approximated, as
@@ -566,6 +599,9 @@ impl RecurrenceRule {
     /// `Every week on Mon, Wed`, `Every 2 months on day 15`, ...
     pub fn describe(&self) -> String {
         let unit = match self.freq {
+            Frequency::Secondly => "second",
+            Frequency::Minutely => "minute",
+            Frequency::Hourly => "hour",
             Frequency::Daily => "day",
             Frequency::Weekly => "week",
             Frequency::Monthly => "month",
@@ -935,6 +971,18 @@ impl Event {
             {
                 problems.push("recurrence BYDAY ordinals must be in -53..=-1 or 1..=53".into());
             }
+            // RFC 5545 section 3.3.10: an ordinal BYDAY (2TU) is
+            // only meaningful for MONTHLY/YEARLY; under a
+            // sub-daily frequency it would silently mean
+            // something else, so flag it rather than guess.
+            if r.freq.is_sub_daily() && r.by_weekday.iter().any(|w| w.ordinal.is_some()) {
+                problems.push(
+                    "recurrence BYDAY must not carry an ordinal with a sub-daily FREQ".into(),
+                );
+            }
+            if self.all_day && r.freq.is_sub_daily() {
+                problems.push("all-day event must not recur sub-daily".into());
+            }
             // Per-period candidate explosion (BYHOUR x BYMINUTE x
             // BYSECOND x candidate dates): expansion is capped at
             // MAX_OCCURRENCES_PER_EVENT_QUERY starts, so flag rules
@@ -1056,6 +1104,182 @@ impl Event {
             return out;
         }
 
+        // Sub-daily frequencies (Leap-5): the period is a step
+        // of INTERVAL seconds/minutes/hours from DTSTART, not a
+        // calendar date, so they generate here instead of in the
+        // date-period loop below. BYxxx expand/limit follows the
+        // RFC 5545 section 3.3.10 table: BYMINUTE/BYSECOND
+        // expand HOURLY, BYSECOND expands MINUTELY, and every
+        // other BYxxx part (BYMONTH, BYMONTHDAY, BYDAY, BYHOUR,
+        // plus BYMINUTE under MINUTELY/SECONDLY and BYSECOND
+        // under SECONDLY) limits. BYSETPOS selects within one
+        // period's candidate set. Wall-clock arithmetic, like
+        // the rest of expansion: an hourly series across a DST
+        // transition keeps wall times (each occurrence still
+        // converts under its own offset via
+        // `occurrence_start_utc`).
+        if rule.freq.is_sub_daily() {
+            let step =
+                rule.freq.sub_daily_step_seconds().unwrap_or(1) * i64::from(rule.interval.max(1));
+            let pick = |values: &[u8], fallback: u32| -> Vec<u32> {
+                if values.is_empty() {
+                    vec![fallback]
+                } else {
+                    let mut v: Vec<u32> = values.iter().map(|&n| u32::from(n)).collect();
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                }
+            };
+            let minutes = pick(&rule.by_minute, self.start.time.minute);
+            let seconds = pick(&rule.by_second, self.start.time.second);
+            // Same period bound as the date loop: 250k periods
+            // of a SECONDLY rule is ~2.9 days of candidates,
+            // and the occurrence cap stops output long before.
+            const MAX_SUB_DAILY_PERIODS: i64 = 250_000;
+            let mut period: i64 = 0;
+            'sub_daily: loop {
+                if period > MAX_SUB_DAILY_PERIODS {
+                    break;
+                }
+                let anchor = self.start.add_seconds(period * step);
+                // Earliest candidate this period can name; once
+                // it passes both horizons nothing later can
+                // qualify (periods are chronological).
+                let floor = match rule.freq {
+                    Frequency::Hourly => DateTime::new(
+                        anchor.date,
+                        crate::datetime::TimeOfDay {
+                            hour: anchor.time.hour,
+                            minute: 0,
+                            second: 0,
+                        },
+                    ),
+                    Frequency::Minutely => DateTime::new(
+                        anchor.date,
+                        crate::datetime::TimeOfDay {
+                            second: 0,
+                            ..anchor.time
+                        },
+                    ),
+                    _ => anchor,
+                };
+                if period > 0 && floor > hard_stop && rule.until.is_none_or(|until| floor > until) {
+                    break;
+                }
+                let mut candidates: Vec<DateTime> = Vec::new();
+                match rule.freq {
+                    Frequency::Hourly => {
+                        for &minute in &minutes {
+                            for &second in &seconds {
+                                if let Some(t) = crate::datetime::TimeOfDay::new(
+                                    anchor.time.hour,
+                                    minute,
+                                    second,
+                                ) {
+                                    candidates.push(DateTime::new(anchor.date, t));
+                                }
+                            }
+                        }
+                    }
+                    Frequency::Minutely => {
+                        for &second in &seconds {
+                            if let Some(t) = crate::datetime::TimeOfDay::new(
+                                anchor.time.hour,
+                                anchor.time.minute,
+                                second,
+                            ) {
+                                candidates.push(DateTime::new(anchor.date, t));
+                            }
+                        }
+                    }
+                    _ => candidates.push(anchor),
+                }
+                candidates.retain(|dt| {
+                    if !rule.by_month.is_empty() && !rule.by_month.contains(&(dt.date.month as u8))
+                    {
+                        return false;
+                    }
+                    if !rule.by_month_day.is_empty() {
+                        let dim = days_in_month(dt.date.year, dt.date.month) as i32;
+                        let ok = rule.by_month_day.iter().any(|&md| {
+                            let d = if md > 0 {
+                                i32::from(md)
+                            } else {
+                                dim + i32::from(md) + 1
+                            };
+                            d == dt.date.day as i32
+                        });
+                        if !ok {
+                            return false;
+                        }
+                    }
+                    if !rule.by_weekday.is_empty()
+                        && !rule
+                            .by_weekday
+                            .iter()
+                            .any(|w| w.weekday == dt.date.weekday())
+                    {
+                        return false;
+                    }
+                    if !rule.by_hour.is_empty() && !rule.by_hour.contains(&(dt.time.hour as u8)) {
+                        return false;
+                    }
+                    if rule.freq != Frequency::Hourly
+                        && !rule.by_minute.is_empty()
+                        && !rule.by_minute.contains(&(dt.time.minute as u8))
+                    {
+                        return false;
+                    }
+                    if rule.freq == Frequency::Secondly
+                        && !rule.by_second.is_empty()
+                        && !rule.by_second.contains(&(dt.time.second as u8))
+                    {
+                        return false;
+                    }
+                    true
+                });
+                candidates.sort();
+                candidates.dedup();
+                if !rule.by_set_pos.is_empty() {
+                    let n = candidates.len() as i64;
+                    let mut keep: BTreeSet<usize> = BTreeSet::new();
+                    for &pos in &rule.by_set_pos {
+                        let idx = if pos > 0 {
+                            i64::from(pos) - 1
+                        } else {
+                            n + i64::from(pos)
+                        };
+                        if (0..n).contains(&idx) {
+                            keep.insert(idx as usize);
+                        }
+                    }
+                    candidates = keep.into_iter().map(|i| candidates[i]).collect();
+                }
+                for dt in candidates {
+                    if dt == self.start {
+                        continue; // already pushed (and counted)
+                    }
+                    if !push(dt, &mut out, &mut seen, &mut generated) {
+                        break 'sub_daily;
+                    }
+                    if let Some(count) = rule.count {
+                        if generated >= count {
+                            break 'sub_daily;
+                        }
+                    }
+                }
+                period += 1;
+                if let Some(count) = rule.count {
+                    if generated >= count {
+                        break;
+                    }
+                }
+            }
+            out.sort();
+            return out;
+        }
+
         // Candidate dates per period, in chronological order. The cap
         // keeps a pathological rule (daily, no COUNT/UNTIL, queried a
         // century out) bounded; 250k daily steps is ~680 years.
@@ -1098,6 +1322,8 @@ impl Event {
                 break;
             }
             let dates: Vec<Date> = match rule.freq {
+                // Sub-daily frequencies returned above.
+                Frequency::Secondly | Frequency::Minutely | Frequency::Hourly => Vec::new(),
                 Frequency::Daily => {
                     vec![self.start.date.add_days(period * interval)]
                 }
@@ -1282,6 +1508,16 @@ impl Event {
         }
         out.sort();
         out
+    }
+
+    /// Generated series starts up to `hard_stop` (COUNT/UNTIL
+    /// honoured, EXDATE/RDATE NOT applied), chronological,
+    /// capped at [`MAX_OCCURRENCES_PER_EVENT_QUERY`]. This is
+    /// the raw recurrence set other surfaces (recurring tasks)
+    /// build on; display code should use
+    /// [`Event::occurrences_between`].
+    pub fn generated_starts_until(&self, hard_stop: DateTime) -> Vec<DateTime> {
+        self.series_starts(hard_stop)
     }
 
     /// Occurrences overlapping `[range_start, range_end)`, with
@@ -1663,6 +1899,9 @@ fn month_candidate_dates(rule: &RecurrenceRule, dtstart: Date, year: i32, month:
 fn date_matches_filters(rule: &RecurrenceRule, date: Date, _dtstart: Date) -> bool {
     match rule.freq {
         Frequency::Monthly | Frequency::Yearly => true,
+        // Sub-daily candidate generation applies its own
+        // date/time limits (see `series_starts`).
+        Frequency::Secondly | Frequency::Minutely | Frequency::Hourly => true,
         Frequency::Daily | Frequency::Weekly => {
             if !rule.by_month.is_empty() && !rule.by_month.contains(&(date.month as u8)) {
                 return false;
@@ -3500,5 +3739,142 @@ mod tests {
         assert!(problems.contains("BYMONTH"), "{problems}");
         assert!(problems.contains("BYMONTHDAY"), "{problems}");
         assert!(problems.contains("reminder lead"), "{problems}");
+    }
+
+    #[test]
+    fn sub_daily_hourly_interval_count_and_byminute_expand() {
+        // Every 2 hours, 4 occurrences, crossing midnight.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Checks",
+            dt(2026, 12, 1, 22, 30),
+            dt(2026, 12, 1, 22, 45),
+        );
+        let mut r = RecurrenceRule::every(Frequency::Hourly, 2);
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 1, 0, 0), dt(2026, 12, 3, 0, 0)),
+            vec![
+                "2026-12-01 22:30",
+                "2026-12-02 00:30",
+                "2026-12-02 02:30",
+                "2026-12-02 04:30"
+            ]
+        );
+        // BYMINUTE expands a HOURLY rule: :00 and :30 each hour.
+        // DTSTART 09:30 is first; the 09:00 candidate precedes
+        // it and is not part of the set.
+        let mut e2 = Event::new(
+            "2",
+            "c",
+            "Half hours",
+            dt(2026, 12, 1, 9, 30),
+            dt(2026, 12, 1, 9, 40),
+        );
+        let mut r2 = RecurrenceRule::new(Frequency::Hourly);
+        r2.by_minute = vec![0, 30];
+        r2.count = Some(5);
+        e2.recurrence = Some(r2);
+        assert_eq!(
+            starts(&e2, dt(2026, 12, 1, 0, 0), dt(2026, 12, 2, 0, 0)),
+            vec![
+                "2026-12-01 09:30",
+                "2026-12-01 10:00",
+                "2026-12-01 10:30",
+                "2026-12-01 11:00",
+                "2026-12-01 11:30"
+            ]
+        );
+        assert_eq!(
+            RecurrenceRule::every(Frequency::Hourly, 2).describe(),
+            "Every 2 hours"
+        );
+    }
+
+    #[test]
+    fn sub_daily_limits_bysetpos_and_until() {
+        // HOURLY limited by BYHOUR to working hours, weekdays.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Standup ping",
+            dt(2026, 12, 7, 9, 0), // Monday
+            dt(2026, 12, 7, 9, 5),
+        );
+        let mut r = RecurrenceRule::new(Frequency::Hourly);
+        r.by_hour = vec![9, 17];
+        r.by_weekday = vec![
+            WeekdayRule::every(Weekday::Mon),
+            WeekdayRule::every(Weekday::Tue),
+        ];
+        r.count = Some(4);
+        e.recurrence = Some(r);
+        assert_eq!(
+            starts(&e, dt(2026, 12, 7, 0, 0), dt(2026, 12, 14, 0, 0)),
+            vec![
+                "2026-12-07 09:00",
+                "2026-12-07 17:00",
+                "2026-12-08 09:00",
+                "2026-12-08 17:00"
+            ]
+        );
+        // MINUTELY with BYSECOND expansion + BYSETPOS picks the
+        // last candidate of each minute period.
+        let mut e2 = Event::new(
+            "2",
+            "c",
+            "Sampler",
+            dt(2026, 12, 1, 9, 0),
+            dt(2026, 12, 1, 9, 0),
+        );
+        let mut r2 = RecurrenceRule::every(Frequency::Minutely, 15);
+        r2.by_second = vec![0, 30];
+        r2.by_set_pos = vec![-1];
+        r2.until = Some(dt(2026, 12, 1, 10, 0));
+        e2.recurrence = Some(r2);
+        let got: Vec<String> = e2
+            .generated_starts_until(dt(2026, 12, 1, 12, 0))
+            .iter()
+            .map(|s| s.iso())
+            .collect();
+        // DTSTART always counts; BYSETPOS=-1 then picks the
+        // :30-second candidate of each 15-minute period.
+        assert_eq!(got.len(), 5, "{got:?}");
+        assert_eq!(got[0], "2026-12-01 09:00");
+        assert!(got[1].contains("09:00"), "{got:?}");
+        assert!(got[2].contains("09:15"), "{got:?}");
+        assert!(got[4].contains("09:45"), "{got:?}");
+        // SECONDLY with BYSECOND limit: only :00 and :30 of
+        // each minute, from a :00 start.
+        let mut e3 = Event::new(
+            "3",
+            "c",
+            "Ticks",
+            dt(2026, 12, 1, 9, 0),
+            dt(2026, 12, 1, 9, 0),
+        );
+        let mut r3 = RecurrenceRule::new(Frequency::Secondly);
+        r3.by_second = vec![0, 30];
+        r3.count = Some(4);
+        e3.recurrence = Some(r3);
+        let got3 = e3.generated_starts_until(dt(2026, 12, 1, 10, 0));
+        assert_eq!(got3.len(), 4);
+        assert_eq!(got3[1].time.second, 30);
+        assert_eq!(got3[2].time.minute, 1);
+        assert_eq!(got3[3].time.second, 30);
+        // Ordinal BYDAY under a sub-daily FREQ is flagged.
+        let mut bad = e3.clone();
+        let mut rb = RecurrenceRule::new(Frequency::Hourly);
+        rb.by_weekday = vec![WeekdayRule::nth(2, Weekday::Tue)];
+        bad.recurrence = Some(rb);
+        assert!(
+            bad.validate()
+                .iter()
+                .any(|p| p.contains("ordinal with a sub-daily")),
+            "{:?}",
+            bad.validate()
+        );
     }
 }
