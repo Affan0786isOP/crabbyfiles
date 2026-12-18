@@ -29,6 +29,28 @@ app, the testing still owed before the app can be called done.
   as honest remaining limits in the PR body.
 
 
+## Chief 22:11 EST cycle owed (2026-12-17 night)
+
+- [x] crabby-agent catalog recount: stale pins (bus 422, ttev
+  414 x3, host 435 x3, p1 total 152) measured 439 before
+  wiring; `browser.retry_download` (Browser Leap-3) and Clock
+  Leap-2 reads `upcoming_alarms`/`city_transitions`/
+  `focus_plan` wired with dispatch tests; catalog now 443
+  (p1 total 153), every pin at measured truth, none weakened.
+  Evidence: `cargo test -p crabby-agent` 136 passed / 0 failed
+  across 15 test binaries (2026-12-17 chief recount).
+- [ ] Viewer Leap-2 review fixes (Tejaswi lane, per Remy
+  review on PR #281): XMP panic, ICO, and CRLF handling.
+- [ ] crabby-shell: full `cargo test -p crabby-shell` suite
+  at end gate (settings_registry/settings subsets only so
+  far).
+- [ ] crabby-shell: `settings_registry::core_value` overlay
+  for conditionally-writable ext rows (carried from 21:41
+  cycle below).
+- [ ] Browser: streaming ranged fetch for resumed downloads
+  (Leap-3 records the resume plan/validators; the fetch
+  layer still owes the actual ranged streaming).
+
 ## Chief 21:41 EST cycle owed (2026-12-17 night)
 
 - [x] crabby-shell: `settings_registry::dispatch_targets_are_real_writable_core_rows`

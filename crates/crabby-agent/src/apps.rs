@@ -1192,6 +1192,30 @@ impl SemanticApp for ClockApp {
             ),
             desc(
                 "clock",
+                "upcoming_alarms",
+                "Merged upcoming alarm occurrences, soonest first (count capped at 64)",
+                false,
+                false,
+                schema(&[("count", "integer", false)]),
+            ),
+            desc(
+                "clock",
+                "city_transitions",
+                "A city's next DST transitions (instant and direction, count capped at 24)",
+                false,
+                false,
+                schema(&[("name", "string", true), ("count", "integer", false)]),
+            ),
+            desc(
+                "clock",
+                "focus_plan",
+                "Back-to-back focus phase plan from now (earliest-finish projection)",
+                false,
+                false,
+                schema(&[("count", "integer", false)]),
+            ),
+            desc(
+                "clock",
                 "add_alarm",
                 "Create an alarm (label, hour, minute, days[7] Sun..Sat)",
                 true,
@@ -1294,6 +1318,75 @@ impl SemanticApp for ClockApp {
                     ]),
                     None => Json::obj(vec![("id", Json::Null), ("at_unix", Json::Null)]),
                 }))
+            }
+            "upcoming_alarms" => {
+                let count = opt_u64(args, "count").unwrap_or(16) as usize;
+                let occurrences = self
+                    .api
+                    .upcoming_alarms(now, count)
+                    .map_err(classify)?
+                    .into_iter()
+                    .map(|(id, at)| {
+                        Json::obj(vec![
+                            ("id", Json::Num(id as f64)),
+                            ("at_unix", Json::Num(at as f64)),
+                        ])
+                    })
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "occurrences",
+                    Json::Arr(occurrences),
+                )])))
+            }
+            "city_transitions" => {
+                let name = arg_str(args, "name")?;
+                let count = opt_u64(args, "count").unwrap_or(4) as usize;
+                match self
+                    .api
+                    .city_transitions(name, now, count)
+                    .map_err(classify)?
+                {
+                    Some(transitions) => Ok(CallOutcome::read(Json::obj(vec![
+                        ("name", Json::s(name)),
+                        (
+                            "transitions",
+                            Json::Arr(
+                                transitions
+                                    .into_iter()
+                                    .map(|(at, dst_after)| {
+                                        Json::obj(vec![
+                                            ("at_unix", Json::Num(at as f64)),
+                                            ("dst_after", Json::Bool(dst_after)),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ]))),
+                    None => Err(BusError::InvalidInput {
+                        reason: format!("unknown city {name:?}"),
+                    }),
+                }
+            }
+            "focus_plan" => {
+                let count = opt_u64(args, "count").unwrap_or(8) as usize;
+                let plan = self
+                    .api
+                    .focus_plan(now, count)
+                    .map_err(classify)?
+                    .into_iter()
+                    .map(|entry| {
+                        Json::obj(vec![
+                            ("phase", Json::s(entry.phase.label())),
+                            ("starts_at_ms", Json::Num(entry.starts_at_ms as f64)),
+                            ("ends_at_ms", Json::Num(entry.ends_at_ms as f64)),
+                        ])
+                    })
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "plan",
+                    Json::Arr(plan),
+                )])))
             }
             "add_alarm" => {
                 let mut days = [false; 7];

@@ -506,6 +506,7 @@ impl SemanticApp for BrowserApp {
                 ),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
                 verb("cancel_download", true, &[("id", "integer", true)]),
+                verb("retry_download", true, &[("id", "integer", true)]),
                 destructive("remove_history_entry", &[("url", "string", true)]),
                 destructive(
                     "clear_data",
@@ -839,6 +840,17 @@ impl SemanticApp for BrowserApp {
                 ok_mutated(
                     Json::obj(vec![]),
                     "a cancelled download cannot be resumed by agents",
+                )
+            }
+            "retry_download" => {
+                let id = arg_u64(args, "id")?;
+                let plan = self
+                    .api
+                    .retry_download(id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64)), ("plan", Json::s(plan))]),
+                    "cancel the download to undo the queued retry",
                 )
             }
             "remove_history_entry" => {
