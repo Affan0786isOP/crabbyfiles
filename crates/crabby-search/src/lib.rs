@@ -22,6 +22,12 @@
 //! exists (`overlay`) but OS registration is the shell's
 //! platform job, and the
 //! agent API is a library facade, not a network endpoint.
+//! Instant answers (`instant`: units/percent/calendar/bases)
+//! are offline-deterministic; currency needs a live rate and
+//! is refused rather than answered from a baked-in value.
+//! Session rules (`session`: generations/stale rejection,
+//! debounce, selection-by-id, announcements) are shared by
+//! the overlay and the shell search box.
 
 pub mod agent;
 pub mod calc;
@@ -30,10 +36,12 @@ pub mod federation;
 pub mod file_search;
 pub mod index_maintenance;
 pub mod installed_apps;
+pub mod instant;
 pub mod model;
 pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
+pub mod session;
 pub mod smart_folder;
 
 pub use agent::{
@@ -64,6 +72,10 @@ pub use installed_apps::{
     default_app_dirs, exec_program_name, parse_desktop_entry, parse_info_plist,
     scan_installed_apps, InstalledApp, InstalledAppsProvider, InstalledAppsReport,
 };
+pub use instant::{
+    format_value, instant_answer, instant_outcome, InstantAnswer, InstantKind, InstantOutcome,
+    MAX_INSTANT_CHARS,
+};
 pub use model::{
     fuzzy_score, human_size, parse_query, relative_time, score_item, tokenize_query, Category,
     Engine, History, ItemAction, ParsedQuery, Preview, Provider, QueryToken, ScoredItem,
@@ -78,6 +90,11 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
     demo_providers, live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
     live_providers_with_clipboard, ClipboardProvider, FilesProvider,
+};
+pub use session::{
+    announce_results, announce_selection, debounce_for, delete_word_after, delete_word_before,
+    highlight_spans, word_caret, Debounce, HighlightSpan, NavKey as SessionNavKey, SearchSession,
+    DEFAULT_PAGE_SIZE, MAX_SESSION_QUERY_CHARS, MAX_SESSION_RESULTS,
 };
 pub use smart_folder::{
     evaluate_smart_folder, preset_smart_folders, smart_folder_from_text, smart_folder_to_text,

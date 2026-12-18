@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::calc;
+use crate::instant;
 use crate::model::{
     human_size, relative_time, Category, ItemAction, Preview, Provider, SearchItem, SourceStatus,
 };
@@ -492,10 +493,10 @@ impl Provider for CalculatorProvider {
         SourceStatus::Live
     }
     fn note(&self) -> String {
-        "Real evaluator; Enter copies the result".into()
+        "Real evaluator + offline instant answers; Enter copies the result".into()
     }
     fn items(&self, query: &str) -> Vec<SearchItem> {
-        if !calc::looks_like_math(query) {
+        if !calc::looks_like_math(query) && instant::instant_answer(query).is_none() {
             return Vec::new();
         }
         calculator_item(query).into_iter().collect()
@@ -503,6 +504,40 @@ impl Provider for CalculatorProvider {
 }
 
 pub fn calculator_item(query: &str) -> Option<SearchItem> {
+    // Instant answers first: `15% of 240` and `5 km to mi` are
+    // not arithmetic expressions, and `240 + 15%` means the
+    // percent reading in a search box. Currency is refused by
+    // `instant` (needs a live rate), never answered stale.
+    if let Some(ans) = instant::instant_answer(query) {
+        let expr = query.trim().trim_start_matches('=').trim().to_string();
+        let mut it = item(
+            format!("calculator:{expr}"),
+            &format!("{} = {}", ans.question, ans.answer),
+            format!("{} \u{b7} Enter copies the answer", ans.kind.label()),
+            Category::Calculator,
+            &["convert", "equals", "instant"],
+            "Calculator",
+            SourceStatus::Live,
+            ItemAction::CopyText(ans.copy_text.clone()),
+            preview(
+                &ans.answer,
+                &[
+                    ans.note.as_str(),
+                    "Enter copies the answer to the clipboard.",
+                ],
+                &[
+                    ("Category", "Calculator".into()),
+                    ("Kind", ans.kind.label().into()),
+                    ("Source", "Live (offline)".into()),
+                ],
+            ),
+        );
+        // The generic fuzzy scorer cannot judge `km to mi`
+        // against the normalised title; rank it as the exact
+        // answer it is, like indexed-file operator hits.
+        it.rank_hint = Some(2_500);
+        return Some(it);
+    }
     let value = calc::evaluate(query)?;
     let result = calc::format_result(value);
     let expr = query.trim().trim_start_matches('=').trim().to_string();
@@ -517,7 +552,7 @@ pub fn calculator_item(query: &str) -> Option<SearchItem> {
         ItemAction::CopyText(result.clone()),
         preview(
             &result,
-            &[&format!("{expr} = {result}"), "Enter copies the result to the clipboard. Open Crabby Calculator for units, history and scientific mode."],
+            &[&format!("{expr} = {result}"), "Enter copies the result to the clipboard. Open Crabby Calculator for history and scientific mode."],
             &[("Category", "Calculator".into()), ("Source", "Live".into())],
         ),
     ))
@@ -1750,5 +1785,24 @@ mod tests {
             .iter()
             .any(|e| e.path.ends_with("deep.txt")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instant_answers_surface_through_calculator_provider() {
+        let provider = CalculatorProvider;
+        let items = provider.items("5 km to miles");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "5 km to mi = 3.106856 mi");
+        assert_eq!(items[0].action, ItemAction::CopyText("3.106856".into()));
+        assert_eq!(items[0].rank_hint, Some(2_500));
+        // Agent execute path rebuilds from the id.
+        let rebuilt = calculator_item_from_id(&items[0].id).unwrap();
+        assert_eq!(rebuilt.title, items[0].title);
+        // Currency is never answered from a baked-in rate, and
+        // plain text stays plain search.
+        assert!(provider.items("100 usd to eur").is_empty());
+        assert!(provider.items("terminal").is_empty());
+        // Arithmetic still works beside instant answers.
+        assert_eq!(provider.items("2+2")[0].title, "2+2 = 4");
     }
 }
