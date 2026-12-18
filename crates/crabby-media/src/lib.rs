@@ -27,8 +27,10 @@
 //!   playback synthesis yet, and says so; [`opus`] is packet
 //!   framing, [`silk`] parses the SILK/Hybrid LP layer
 //!   through the first frame's reconstructed LSFs, decoded
-//!   excitation, and cross-frame LSF interpolation state
-//!   (no LPC/LTP synthesis, no PCM),
+//!   excitation, cross-frame LSF interpolation state, and
+//!   LSF-to-LPC conversion + LPC synthesis filter
+//!   (unvoiced/inactive first-frame composition only; no
+//!   LTP synthesis, no PCM),
 //!   and [`celt`] decodes CELT range-coded
 //!   header/energies/allocation plus PVQ/IMDCT synthesis
 //!   producing real PCM (design: `docs/OPUS_CELT_DESIGN.md`),
@@ -44,7 +46,7 @@
 //!   element parsing, pulse data, mid/side stereo, PNS,
 //!   intensity stereo and TNS ([`aac_spectral`] + normative
 //!   [`aac_tables`], ffmpeg AAC-LC fixtures matching
-//!   reference PCM), and AAC-LC mono/stereo ADTS streams
+//!   reference PCM), and AAC-LC ADTS streams up to 8 channels
 //!   and MP4/M4A AAC tracks play ([`mp4::index_aac_frames`]
 //!   + [`mp4::Mp4AacDecoder`], ffmpeg M4A fixtures matching
 //!   reference PCM); other AAC profiles/layouts
@@ -236,9 +238,10 @@ pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, 
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
 pub use silk::{
-    interpolate_lsf_q15, parse_silk_frame, reconstruct_excitation_q23, reconstruct_lsf_q15,
-    silk_config, silk_lsf_halves, SilkConfig, SilkExcitation, SilkFirstFrame, SilkFrame,
-    SilkLsfHalves, SilkLsfState, SilkSignalType,
+    interpolate_lsf_q15, lpc_synthesize, lsf_to_lpc_q12, parse_silk_frame,
+    reconstruct_excitation_q23, reconstruct_lsf_q15, silk_config, silk_lsf_halves,
+    synthesize_first_frame_lpc, SilkConfig, SilkExcitation, SilkFirstFrame, SilkFrame,
+    SilkLpcCoefficients, SilkLsfHalves, SilkLsfState, SilkSignalType,
 };
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,

@@ -105,6 +105,91 @@ const KEYS: &[(&str, &str, &str, &str, &str)] = &[
     ("demo", "DEMO DATA", "DÉMO", "DEMO", "DEMO"),
     ("light", "Light", "Clair", "Hell", "Claro"),
     ("dark", "Dark", "Sombre", "Dunkel", "Oscuro"),
+    ("glass", "Glass", "Verre", "Glas", "Cristal"),
+    ("play", "Play", "Lire", "Abspielen", "Reproducir"),
+    (
+        "play_next",
+        "Play next",
+        "Lire ensuite",
+        "Als nächstes",
+        "Reproducir siguiente",
+    ),
+    ("remove", "Remove", "Retirer", "Entfernen", "Quitar"),
+    (
+        "new_playlist",
+        "New playlist",
+        "Nouvelle liste",
+        "Neue Liste",
+        "Nueva lista",
+    ),
+    (
+        "next_playlist",
+        "Next playlist",
+        "Liste suivante",
+        "Nächste Liste",
+        "Lista siguiente",
+    ),
+    (
+        "add_to_playlist",
+        "Add to playlist",
+        "Ajouter à la liste",
+        "Zur Liste",
+        "Añadir a lista",
+    ),
+    ("title", "Title", "Titre", "Titel", "Título"),
+    ("artist", "Artist", "Artiste", "Künstler", "Artista"),
+    ("album", "Album", "Album", "Album", "Álbum"),
+    ("time", "Time", "Durée", "Dauer", "Duración"),
+    (
+        "nothing_here",
+        "Nothing here yet.",
+        "Rien ici pour l'instant.",
+        "Noch nichts hier.",
+        "Nada por aquí todavía.",
+    ),
+    (
+        "empty_playlists_hint",
+        "Add tracks with Add to playlist from any view.",
+        "Ajoutez des morceaux depuis n'importe quelle vue.",
+        "Fügen Sie Titel aus jeder Ansicht hinzu.",
+        "Añade pistas desde cualquier vista.",
+    ),
+    (
+        "empty_add_folder",
+        "Add a folder: crabby-media ~/Music",
+        "Ajoutez un dossier : crabby-media ~/Music",
+        "Ordner hinzufügen: crabby-media ~/Music",
+        "Añade una carpeta: crabby-media ~/Music",
+    ),
+    (
+        "empty_no_matches",
+        "No matches - Esc clears the search.",
+        "Aucun résultat - Échap efface la recherche.",
+        "Keine Treffer - Esc löscht die Suche.",
+        "Sin resultados - Esc borra la búsqueda.",
+    ),
+    (
+        "up_next",
+        "Up next",
+        "À suivre",
+        "Als nächstes",
+        "A continuación",
+    ),
+    ("shuffle", "SHUFFLE", "ALÉATOIRE", "ZUFALL", "ALEATORIO"),
+    (
+        "subtitles",
+        "Subtitles",
+        "Sous-titres",
+        "Untertitel",
+        "Subtítulos",
+    ),
+    (
+        "no_subtitles",
+        "No subtitle tracks found",
+        "Aucune piste de sous-titres",
+        "Keine Untertitelspuren gefunden",
+        "No se encontraron subtítulos",
+    ),
 ];
 #[cfg(test)]
 mod tests {
@@ -118,5 +203,47 @@ mod tests {
         assert_eq!(Locale::parse("de"), Locale::De);
         assert_eq!(Locale::parse("xx"), Locale::En);
         assert_eq!(Locale::Fr.tr("library"), "Bibliothèque");
+        // Every key the GUI asks for resolves (never "?").
+        for key in [
+            "browse",
+            "library",
+            "songs",
+            "videos",
+            "albums",
+            "artists",
+            "playlists",
+            "recent",
+            "smart",
+            "search",
+            "search_short",
+            "search_focus",
+            "queue_empty",
+            "demo",
+            "light",
+            "dark",
+            "glass",
+            "play",
+            "play_next",
+            "remove",
+            "new_playlist",
+            "next_playlist",
+            "add_to_playlist",
+            "title",
+            "artist",
+            "album",
+            "time",
+            "nothing_here",
+            "empty_playlists_hint",
+            "empty_add_folder",
+            "empty_no_matches",
+            "up_next",
+            "shuffle",
+            "subtitles",
+            "no_subtitles",
+        ] {
+            for locale in [Locale::En, Locale::Fr, Locale::De, Locale::Es] {
+                assert_ne!(locale.tr(key), "?", "{key}");
+            }
+        }
     }
 }

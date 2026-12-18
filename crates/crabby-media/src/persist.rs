@@ -13,7 +13,11 @@
 //! destination symlink is never followed and a crash leaves
 //! the previous file intact. Loading is capped (4 MiB, entry
 //! caps below) so a planted/corrupt state file cannot exhaust
-//! memory or stall restore. If the saved state was unreadable
+//! memory or stall restore. Capture/serialize apply the same
+//! entry caps plus the 4 MiB byte cap (first entries win, in
+//! queue/recent/playlist order), so a huge library can never
+//! write a state file that the next load would refuse. If the
+//! saved state was unreadable
 //! at startup, saves are refused ([`save_after_load`]) so the
 //! original file is never clobbered by a fresh empty session.
 //! Nothing here touches the network; the file is local-only.
@@ -84,24 +88,34 @@ pub fn capture(
         muted: player.muted,
         shuffle: player.shuffle,
         repeat: player.repeat,
-        playlists: playlists
-            .iter()
-            .map(|pl| {
-                (
-                    pl.name.clone(),
-                    pl.track_ids.iter().filter_map(|id| path_of(*id)).collect(),
-                )
-            })
-            .collect(),
+        playlists: {
+            let mut total = 0usize;
+            playlists
+                .iter()
+                .take(MAX_PLAYLISTS)
+                .map(|pl| {
+                    let paths: Vec<PathBuf> = pl
+                        .track_ids
+                        .iter()
+                        .filter_map(|id| path_of(*id))
+                        .take(MAX_PLAYLIST_TRACKS_TOTAL.saturating_sub(total))
+                        .collect();
+                    total += paths.len();
+                    (pl.name.clone(), paths)
+                })
+                .collect()
+        },
         recent: recent
             .entries()
             .iter()
             .filter_map(|(id, ts, count)| path_of(*id).map(|p| (p, *ts, *count)))
+            .take(MAX_RECENT_ENTRIES)
             .collect(),
         queue: player
             .queue_in_play_order()
             .iter()
             .filter_map(|id| path_of(*id))
+            .take(MAX_QUEUE_ENTRIES)
             .collect(),
         current: player.current_id().and_then(path_of),
         position_secs: player.position_secs,
@@ -224,46 +238,80 @@ fn path_str(path: &Path) -> String {
 }
 
 pub fn serialize(state: &MediaState) -> String {
+    // Serialize-side caps mirror deserialize + load: entry caps
+    // (first entries win) and the MAX_STATE_BYTES byte cap, so
+    // the written file always loads again. Lines are appended
+    // in queue/recent/playlist order; a line that would cross
+    // the byte cap (and everything after it in that section's
+    // remaining budget) is dropped rather than truncated
+    // mid-line, which would corrupt a path/name.
+    let cap = MAX_STATE_BYTES as usize;
     let mut out = String::new();
-    out.push_str(STATE_HEADER);
-    out.push('\n');
+    let push = |out: &mut String, line: String| -> bool {
+        if out.len() + line.len() > cap {
+            return false;
+        }
+        out.push_str(&line);
+        true
+    };
+    push(&mut out, format!("{STATE_HEADER}\n"));
     let volume = if state.volume.is_finite() {
         state.volume.clamp(0.0, 1.0)
     } else {
         DEFAULT_VOLUME
     };
-    out.push_str(&format!("volume\t{volume:.4}\n"));
-    out.push_str(&format!("muted\t{}\n", u8::from(state.muted)));
-    out.push_str(&format!("shuffle\t{}\n", u8::from(state.shuffle)));
-    out.push_str(&format!(
-        "repeat\t{}\n",
-        match state.repeat {
-            RepeatMode::Off => "off",
-            RepeatMode::All => "all",
-            RepeatMode::One => "one",
-        }
-    ));
+    push(&mut out, format!("volume\t{volume:.4}\n"));
+    push(&mut out, format!("muted\t{}\n", u8::from(state.muted)));
+    push(&mut out, format!("shuffle\t{}\n", u8::from(state.shuffle)));
+    push(
+        &mut out,
+        format!(
+            "repeat\t{}\n",
+            match state.repeat {
+                RepeatMode::Off => "off",
+                RepeatMode::All => "all",
+                RepeatMode::One => "one",
+            }
+        ),
+    );
     let position = if state.position_secs.is_finite() {
         state.position_secs.max(0.0)
     } else {
         0.0
     };
-    out.push_str(&format!("position\t{position:.3}\n"));
+    push(&mut out, format!("position\t{position:.3}\n"));
     if let Some(current) = &state.current {
-        out.push_str(&format!("current\t{}\n", path_str(current)));
+        push(&mut out, format!("current\t{}\n", path_str(current)));
     }
-    for path in &state.queue {
-        out.push_str(&format!("queue\t{}\n", path_str(path)));
-    }
-    for (path, ts, count) in &state.recent {
-        out.push_str(&format!("recent\t{ts}\t{count}\t{}\n", path_str(path)));
-    }
-    for (name, paths) in &state.playlists {
-        out.push_str(&format!("playlist\t{}\n", esc(name)));
-        for path in paths {
-            out.push_str(&format!("track\t{}\n", path_str(path)));
+    for path in state.queue.iter().take(MAX_QUEUE_ENTRIES) {
+        if !push(&mut out, format!("queue\t{}\n", path_str(path))) {
+            break;
         }
     }
+    for (path, ts, count) in state.recent.iter().take(MAX_RECENT_ENTRIES) {
+        if !push(
+            &mut out,
+            format!("recent\t{ts}\t{count}\t{}\n", path_str(path)),
+        ) {
+            break;
+        }
+    }
+    let mut playlist_tracks_total = 0usize;
+    'playlists: for (name, paths) in state.playlists.iter().take(MAX_PLAYLISTS) {
+        if !push(&mut out, format!("playlist\t{}\n", esc(name))) {
+            break;
+        }
+        for path in paths {
+            if playlist_tracks_total >= MAX_PLAYLIST_TRACKS_TOTAL {
+                break 'playlists;
+            }
+            if !push(&mut out, format!("track\t{}\n", path_str(path))) {
+                break 'playlists;
+            }
+            playlist_tracks_total += 1;
+        }
+    }
+    debug_assert!(out.len() <= cap);
     out
 }
 
@@ -695,5 +743,66 @@ mod tests {
         save(&state, &path).unwrap();
         assert_eq!(load(&path).unwrap(), state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialize_never_exceeds_load_caps() {
+        // Entry caps: more entries than deserialize accepts.
+        let mut state = MediaState {
+            queue: (0..MAX_QUEUE_ENTRIES + 50)
+                .map(|i| PathBuf::from(format!("/music/q{i}.flac")))
+                .collect(),
+            recent: (0..MAX_RECENT_ENTRIES + 50)
+                .map(|i| (PathBuf::from(format!("/music/r{i}.flac")), i as u64, 1))
+                .collect(),
+            playlists: (0..MAX_PLAYLISTS + 10)
+                .map(|i| (format!("pl{i}"), vec![PathBuf::from("/music/a.flac")]))
+                .collect(),
+            ..MediaState::default()
+        };
+        let text = serialize(&state);
+        assert!(text.len() as u64 <= MAX_STATE_BYTES);
+        let back = deserialize(&text).unwrap();
+        assert_eq!(back.queue.len(), MAX_QUEUE_ENTRIES);
+        assert_eq!(back.recent.len(), MAX_RECENT_ENTRIES);
+        assert_eq!(back.playlists.len(), MAX_PLAYLISTS);
+        // Byte cap: individually huge paths/names must drop
+        // whole lines, never truncate mid-line or exceed the
+        // load cap, and scalars must survive.
+        let huge = "x".repeat(1024 * 1024);
+        state.queue = (0..16)
+            .map(|i| PathBuf::from(format!("/music/{huge}{i}.flac")))
+            .collect();
+        state.recent.clear();
+        state.playlists = vec![(huge.clone(), vec![PathBuf::from("/music/a.flac")])];
+        state.current = Some(PathBuf::from(format!("/music/{huge}.flac")));
+        let text = serialize(&state);
+        assert!(text.len() as u64 <= MAX_STATE_BYTES, "{}", text.len());
+        let back = deserialize(&text).unwrap();
+        assert!(back.queue.len() < 16);
+        assert!(back
+            .queue
+            .iter()
+            .all(|p| p.to_string_lossy().ends_with(".flac")));
+        // Playlist-track total cap across playlists.
+        state.queue.clear();
+        state.current = None;
+        state.playlists = vec![
+            (
+                "a".into(),
+                (0..60_000)
+                    .map(|i| PathBuf::from(format!("/m/{i}.flac")))
+                    .collect(),
+            ),
+            (
+                "b".into(),
+                (0..60_000)
+                    .map(|i| PathBuf::from(format!("/m/{i}.flac")))
+                    .collect(),
+            ),
+        ];
+        let back = deserialize(&serialize(&state)).unwrap();
+        let total: usize = back.playlists.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(total, MAX_PLAYLIST_TRACKS_TOTAL);
     }
 }

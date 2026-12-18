@@ -22,7 +22,7 @@
 //! section/grouping data, element parsing, pulse data,
 //! mid/side stereo, PNS, intensity stereo and TNS feed this
 //! filterbank from [`crate::aac_spectral`], and
-//! [`crate::aac::AacDecoder`] streams AAC-LC mono/stereo
+//! [`crate::aac::AacDecoder`] streams AAC-LC up to 8 channels
 //! ADTS to PCM (other profiles/layouts stay indexed-only).
 //! The 960/120-sample AAC-LD frame length is not
 //! supported here (1024/128 only). The IMDCT is a direct

@@ -4,7 +4,7 @@
 //! interleaved f32 PCM; Ogg Opus is parsed/indexed (duration +
 //! tags + seek map) but not synthesized yet — that limit is
 //! reported, never faked. Raw ADTS AAC opens via
-//! [`crate::aac`]: AAC-LC mono/stereo synthesizes PCM,
+//! [`crate::aac`]: AAC-LC (up to 8 channels) synthesizes PCM,
 //! other profiles/layouts stay indexed with the gap named.
 //! Audio-only ALAC (M4A) opens as
 //! [`crate::alac::AlacDecoder`] over the sample-table
@@ -222,7 +222,7 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         }
         // Audio-only ALAC and AAC open as real decoders
         // (exact frame index/seek plus PCM synthesis for
-        // ALAC, AAC-LC mono/stereo and explicit HE-AAC SBR;
+        // ALAC, AAC-LC up to 8 channels and explicit HE-AAC SBR;
         // HE-AAC v2 (PS)/multichannel/other AAC profiles
         // open indexed-only with the gap
         // named, like ADTS). A corrupt sample table keeps

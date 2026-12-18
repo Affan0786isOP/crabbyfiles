@@ -35,11 +35,11 @@
 //! count, seek cues) without touching frame payloads, and
 //! [`index_aac_frames`] does the same for an `mp4a` AAC
 //! track (resolving the `esds` AudioSpecificConfig).
-//! [`Mp4AacDecoder`] synthesizes PCM for AAC-LC mono/stereo
-//! MP4/M4A through the same raw-data-block path as ADTS
-//! playback ([`crate::aac_spectral`] + [`crate::aac_synth`]);
-//! HE-AAC (SBR/PS), multichannel and Main/SSR/LTP tracks
-//! stay indexed-only with the gap named.
+//! [`Mp4AacDecoder`] synthesizes PCM for AAC-LC MP4/M4A
+//! up to 8 channels through the same raw-data-block path
+//! as ADTS playback ([`crate::aac_spectral`] +
+//! [`crate::aac_synth`]); multichannel HE-AAC and
+//! Main/SSR/LTP tracks stay indexed-only with the gap named.
 //!
 //! What is not: no enclosed video codec is decoded here
 //! (H.264/HEVC stay honest stubs named by the probe);
@@ -2976,7 +2976,7 @@ pub struct AacCue {
 /// AudioSpecificConfig plus exact coded-sample accounting
 /// and a frame-accurate seek map. Built by
 /// [`index_aac_frames`]; [`Mp4AacDecoder`] synthesizes PCM
-/// from it for the AAC-LC mono/stereo subset.
+/// from it for the AAC-LC subset (up to 8 channels).
 #[derive(Clone, Debug)]
 pub struct AacFrameIndex {
     config: crate::aac::AudioSpecificConfig,
@@ -3339,7 +3339,7 @@ pub fn index_aac_frames(data: &[u8]) -> Result<AacFrameIndex> {
 }
 
 /// MP4/M4A AAC as a [`crate::decoder::Decoder`], over
-/// [`index_aac_frames`]. AAC-LC mono/stereo tracks
+/// [`index_aac_frames`]. AAC-LC tracks up to 8 channels
 /// synthesize interleaved f32 PCM access unit by access
 /// unit through the same raw-data-block path as ADTS
 /// playback (Huffman spectral decoding, M/S + PNS +
@@ -3352,11 +3352,15 @@ pub fn index_aac_frames(data: &[u8]) -> Result<AacFrameIndex> {
 /// or missing SBR payloads concealed exactly as in
 /// [`crate::aac::AacDecoder`] and the failure recorded
 /// in [`Mp4AacDecoder::sbr_error`]. Explicit HE-AAC v2
-/// (object type 29, Parametric Stereo) is detected and
-/// named unsupported: PS stereo reconstruction is not
-/// wired to the bitstream yet, so no second channel is
-/// faked. Multichannel, program-config-defined and
-/// Main/SSR/LTP/ER tracks stay indexed-only: duration and
+/// (object type 29, Parametric Stereo over a mono LC core
+/// at half the extension rate) reconstructs stereo with
+/// [`crate::aac_ps::PsSynthesizer`] over the SBR QMF
+/// slots, exactly as implicit ADTS HE-AAC v2; malformed
+/// or missing PS elements are concealed with the previous
+/// parameters (dual-mono before the first valid element)
+/// and recorded in `sbr_error`. Layouts over 8 channels,
+/// multichannel HE-AAC,
+/// and Main/SSR/LTP/ER tracks stay indexed-only: duration and
 /// seek are real and `read_frames` names the missing
 /// stage instead of emitting silence. Coded samples are
 /// reported as-is; edit-list/gapless priming trimming is
@@ -3377,6 +3381,8 @@ pub struct Mp4AacDecoder {
     sbr_generators: Vec<crate::aac_sbr::SbrHfGenerator>,
     last_sbr: Option<crate::aac_sbr::SbrDecoded>,
     sbr_error: Option<String>,
+    ps_synthesizer: crate::aac_ps::PsSynthesizer,
+    last_ps: Option<crate::aac_ps::PsDecoded>,
 }
 
 impl Mp4AacDecoder {
@@ -3403,13 +3409,14 @@ impl Mp4AacDecoder {
                 .collect(),
             last_sbr: None,
             sbr_error: None,
+            ps_synthesizer: crate::aac_ps::PsSynthesizer::new(),
+            last_ps: None,
         })
     }
     /// True for explicit HE-AAC (SBR wrapper over an LC
     /// core at exactly half the extension rate): output
     /// is 2048 samples per access unit at the extension
-    /// rate. HE-AAC v2 (PS) is not SBR-routed; see
-    /// `synthesis_gap`.
+    /// rate. HE-AAC v2 (PS) routes via [`Self::is_ps`].
     pub fn is_sbr(&self) -> bool {
         let c = self.index.config();
         c.audio_object_type == 5
@@ -3417,12 +3424,23 @@ impl Mp4AacDecoder {
             && c.extension_sampling_frequency == Some(c.sampling_frequency.saturating_mul(2))
             && matches!(self.index.resolved_channels(), Some(1) | Some(2))
     }
+    /// True for explicit HE-AAC v2 (PS wrapper over a mono
+    /// LC core at exactly half the extension rate): output
+    /// is stereo, 2048 samples per access unit at the
+    /// extension rate.
+    pub fn is_ps(&self) -> bool {
+        let c = self.index.config();
+        c.audio_object_type == 29
+            && c.core_audio_object_type == Some(2)
+            && c.extension_sampling_frequency == Some(c.sampling_frequency.saturating_mul(2))
+            && self.index.resolved_channels() == Some(1)
+    }
     /// Most recent concealed SBR failure, when one occurred.
     pub fn sbr_error(&self) -> Option<&str> {
         self.sbr_error.as_deref()
     }
     fn rate_factor(&self) -> u64 {
-        if self.is_sbr() {
+        if self.is_sbr() || self.is_ps() {
             2
         } else {
             1
@@ -3445,14 +3463,19 @@ impl Mp4AacDecoder {
     /// Why this track does not synthesize, when it doesn't.
     fn synthesis_gap(&self) -> Option<String> {
         let config = self.index.config();
-        if config.audio_object_type == 29 {
-            return Some(
+        if config.audio_object_type == 29 && !self.is_ps() {
+            return Some(format!(
                 "MP4/M4A HE-AAC v2 Parametric Stereo playback is not \
-                 implemented yet (access units are indexed for \
-                 duration/seek; explicit SBR is wired, PS stereo \
-                 reconstruction is not, so no second channel is faked)"
-                    .into(),
-            );
+                 implemented for this configuration (access units are \
+                 indexed for duration/seek; PS synthesis needs a mono \
+                 LC core and an extension rate exactly twice the {} Hz \
+                 core rate, got core type {:?}, channels {:?}, \
+                 extension rate {:?})",
+                config.sampling_frequency,
+                config.core_audio_object_type,
+                config.channels,
+                config.extension_sampling_frequency
+            ));
         }
         if config.audio_object_type == 5 && !self.is_sbr() {
             return Some(format!(
@@ -3468,7 +3491,7 @@ impl Mp4AacDecoder {
                 config.extension_sampling_frequency
             ));
         }
-        if config.audio_object_type != 2 && !self.is_sbr() {
+        if config.audio_object_type != 2 && !self.is_sbr() && !self.is_ps() {
             return Some(format!(
                 "MP4/M4A {} playback is not implemented yet (access units are \
                  indexed for duration/seek; AAC-LC and explicit HE-AAC \
@@ -3477,12 +3500,12 @@ impl Mp4AacDecoder {
             ));
         }
         match self.index.resolved_channels() {
-            Some(1) | Some(2) => {}
+            Some(1..=8) => {}
             Some(ch) => {
                 return Some(format!(
                     "MP4/M4A AAC-LC {ch}-channel playback is not implemented \
                      yet (access units are indexed for duration/seek; \
-                     mono/stereo synthesis is wired, multichannel is not)"
+                     synthesis is wired up to 8 channels)"
                 ));
             }
             None => {
@@ -3568,22 +3591,108 @@ impl Mp4AacDecoder {
                 .ok_or_else(|| DecodeError::Invalid("AAC filterbank rejected spectrum".into()))?;
             frame_pcm.push(pcm);
         }
-        let mut interleaved: Vec<f32> = Vec::with_capacity(2048 * channels);
-        if self.is_sbr() {
-            if block.sbr.iter().any(|d| d.extension_id == Some(2)) {
+        let mut interleaved: Vec<f32> = Vec::with_capacity(2048 * channels.max(2));
+        if self.is_sbr() || self.is_ps() {
+            if self.is_sbr() && block.sbr.iter().any(|d| d.extension_id == Some(2)) {
+                // PS data inside an explicit-SBR (AOT 5)
+                // stream: the reported format is the core
+                // layout, so stereo reconstruction cannot be
+                // switched on mid-stream honestly.
                 return Err(DecodeError::Unsupported(
-                    "MP4/M4A HE-AAC v2 Parametric Stereo playback is not \
-                     implemented yet (explicit SBR is wired, PS stereo \
-                     reconstruction is not)"
+                    "MP4/M4A Parametric Stereo data inside an explicit \
+                     HE-AAC (AOT 5) stream is not implemented yet \
+                     (explicit HE-AAC v2 AOT 29 is wired)"
                         .into(),
                 ));
             }
             if let Some(err) = &block.sbr_error {
                 self.sbr_error = Some(err.clone());
             }
+            for d in &block.sbr {
+                if let Some(err) = &d.ps_error {
+                    self.sbr_error = Some(err.clone());
+                }
+                if let Some(ps) = &d.ps {
+                    self.last_ps = Some(ps.clone());
+                }
+            }
             let decoded = block.sbr.last().cloned().or_else(|| self.last_sbr.clone());
             if let Some(d) = block.sbr.last() {
                 self.last_sbr = Some(d.clone());
+            }
+            if self.is_ps() {
+                // HE-AAC v2: stereo from the mono SBR slots,
+                // mirroring implicit ADTS PS concealment.
+                let upsample = |core: &[f32; 1024]| {
+                    let mut up = Vec::with_capacity(2048);
+                    for i in 0..1024 {
+                        up.push(core[i]);
+                        let next = if i + 1 < 1024 { core[i + 1] } else { core[i] };
+                        up.push(0.5 * (core[i] + next));
+                    }
+                    up
+                };
+                let generated = decoded.as_ref().and_then(|d| {
+                    if d.channels.len() != 1 {
+                        self.sbr_error = Some(format!(
+                            "MP4 AAC SBR payload has {} channels, PS core has 1",
+                            d.channels.len()
+                        ));
+                        return None;
+                    }
+                    match self.sbr_generators[0].process_frame(&frame_pcm[0], d, 0) {
+                        Ok(frame) => Some(frame),
+                        Err(e) => {
+                            self.sbr_error = Some(e.to_string());
+                            None
+                        }
+                    }
+                });
+                let (left, right) = match generated {
+                    Some(frame) => {
+                        let ps = decoded
+                            .as_ref()
+                            .and_then(|d| d.ps.clone())
+                            .or_else(|| self.last_ps.clone());
+                        match ps {
+                            Some(ps) => {
+                                match self.ps_synthesizer.process_frame(&frame.slots, &ps) {
+                                    Ok(stereo) => (stereo.left, stereo.right),
+                                    Err(e) => {
+                                        self.sbr_error = Some(e.to_string());
+                                        match self.ps_synthesizer.process_dual_mono(&frame.slots) {
+                                            Ok(stereo) => (stereo.left, stereo.right),
+                                            Err(_) => (frame.pcm.clone(), frame.pcm),
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                if self.sbr_error.is_none() {
+                                    self.sbr_error = Some(
+                                        "MP4 AAC PS element missing; dual-mono concealment".into(),
+                                    );
+                                }
+                                match self.ps_synthesizer.process_dual_mono(&frame.slots) {
+                                    Ok(stereo) => (stereo.left, stereo.right),
+                                    Err(_) => (frame.pcm.clone(), frame.pcm),
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let up = upsample(&frame_pcm[0]);
+                        (up.clone(), up)
+                    }
+                };
+                for i in 0..2048 {
+                    interleaved.push(left[i]);
+                    interleaved.push(right[i]);
+                }
+                self.pending = interleaved;
+                self.pending_pos = 0;
+                self.next_frame += 1;
+                return Ok(true);
             }
             let mut out_pcm: Vec<Vec<f32>> = Vec::with_capacity(channels);
             for c in 0..channels {
@@ -3643,10 +3752,15 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
         self.index.config().codec_label()
     }
     fn format(&self) -> crate::decoder::AudioFormat {
-        self.index.format()
+        let mut format = self.index.format();
+        if self.is_ps() {
+            // Mono core, stereo reconstruction.
+            format.channels = 2;
+        }
+        format
     }
     fn total_frames(&self) -> Option<u64> {
-        // Output-rate samples: explicit SBR doubles the
+        // Output-rate samples: explicit SBR/PS doubles the
         // coded core count, matching format()'s rate.
         Some(self.index.total_samples() * self.rate_factor())
     }
@@ -3672,6 +3786,8 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
             *gen = crate::aac_sbr::SbrHfGenerator::new();
         }
         self.last_sbr = None;
+        self.last_ps = None;
+        self.ps_synthesizer = crate::aac_ps::PsSynthesizer::new();
         self.tools_state.reset();
         self.pending.clear();
         self.pending_pos = 0;
@@ -3696,6 +3812,8 @@ impl crate::decoder::Decoder for Mp4AacDecoder {
                     *gen = crate::aac_sbr::SbrHfGenerator::new();
                 }
                 self.last_sbr = None;
+                self.last_ps = None;
+                self.ps_synthesizer = crate::aac_ps::PsSynthesizer::new();
                 self.tools_state.reset();
                 self.next_frame = cue.frame_index;
             }
@@ -7668,20 +7786,35 @@ mod tests {
         dec.seek_frame(u64::MAX).unwrap();
         assert_eq!(dec.position_frames(), 6 * 2048);
 
-        // Explicit HE-AAC v2 (AOT 29): PS named, not faked.
-        let data = m4a_aac_payloads(&[0xEB, 0x8A, 0x08, 0x00], 22_050, &frames);
+        // Explicit HE-AAC v2 (AOT 29): mono core + PS
+        // reconstructs stereo at the extension rate.
+        // Synthetic access units only (no HE-AAC v2 encoder
+        // fixture); routing, format, totals and finite
+        // stereo PCM are what is proven.
+        let ps_aot29_frames: Vec<Vec<u8>> = (0..6)
+            .map(|i| Mp4HeWriter::access_unit(i == 0, true))
+            .collect();
+        let data = m4a_aac_payloads(&[0xEB, 0x8A, 0x08, 0x00], 22_050, &ps_aot29_frames);
         let mut dec = Mp4AacDecoder::new(data).unwrap();
         assert!(!dec.is_sbr());
+        assert!(dec.is_ps());
         assert_eq!(dec.codec_name(), "HE-AAC v2");
-        assert!(!dec.decodable());
-        let reason = dec.unsupported_reason().unwrap();
-        assert!(reason.contains("Parametric Stereo"), "{reason}");
-        let mut out = Vec::new();
-        assert!(matches!(
-            dec.read_frames(&mut out, 16),
-            Err(crate::decoder::DecodeError::Unsupported(_))
-        ));
-        assert!(out.is_empty());
+        assert!(dec.decodable(), "{:?}", dec.unsupported_reason());
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.format().channels, 2);
+        assert_eq!(dec.total_frames(), Some(6 * 2048));
+        let mut pcm = Vec::new();
+        while dec.read_frames(&mut pcm, 1000).unwrap() > 0 {}
+        assert_eq!(pcm.len(), 6 * 2048 * 2);
+        assert!(pcm.iter().all(|s| s.is_finite()));
+        let rms =
+            (pcm.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / pcm.len() as f64).sqrt();
+        assert!(rms > 0.01, "explicit PS stereo RMS {rms}");
+        dec.seek_frame(3 * 2048 + 17).unwrap();
+        assert_eq!(dec.position_frames(), 3 * 2048);
+        let mut tail = Vec::new();
+        assert_eq!(dec.read_frames(&mut tail, 2048).unwrap(), 2048);
+        assert_eq!(tail.len(), 2048 * 2);
 
         // PS extension data inside an explicit-SBR stream
         // is likewise named at decode time.
@@ -7721,15 +7854,22 @@ mod tests {
     }
 
     #[test]
-    fn mp4_aac_non_lc_and_multichannel_stay_indexed_only() {
+    fn mp4_aac_non_lc_stays_indexed_only_multichannel_decodes() {
         use crate::decoder::Decoder as _;
-        // (ASC, codec label, reason fragment): AAC Main
-        // (AOT 1), AAC-LC 5.1 (config 6). Explicit HE-AAC
-        // routes now; see mp4_explicit_sbr_routes_and_ps_is_named.
-        for (asc, label, fragment) in [
-            (&[0x0A, 0x10][..], "AAC Main", "AAC Main"),
-            (&[0x12, 0x30][..], "AAC LC", "6-channel"),
-        ] {
+        // AAC Main (AOT 1) stays indexed-only. AAC-LC 5.1
+        // (config 6) synthesizes now (real fixture proof in
+        // ffmpeg_m4a_5_1_fixture_decodes_all_channels); the
+        // filler payloads here must fail honestly, not fake
+        // PCM. Explicit HE-AAC routes too; see
+        // mp4_explicit_sbr_routes_and_ps_is_named.
+        let mut dec = Mp4AacDecoder::new(m4a_aac_file(0x40, &[0x12, 0x30])).unwrap();
+        assert_eq!(dec.codec_name(), "AAC LC");
+        assert_eq!(dec.format().channels, 6);
+        assert!(dec.decodable(), "{:?}", dec.unsupported_reason());
+        let mut out = Vec::new();
+        assert!(dec.read_frames(&mut out, 16).is_err());
+        assert!(out.is_empty(), "no fake PCM from filler");
+        for (asc, label, fragment) in [(&[0x0A, 0x10][..], "AAC Main", "AAC Main")] {
             let mut dec = Mp4AacDecoder::new(m4a_aac_file(0x40, asc)).unwrap();
             assert_eq!(dec.codec_name(), label);
             assert_eq!(dec.total_frames(), Some(3072), "{label} index is real");
@@ -7911,6 +8051,62 @@ mod tests {
             assert_eq!(dec.position_frames(), frames as u64 * 1024, "{name}");
             let mut buf = Vec::new();
             assert_eq!(dec.read_frames(&mut buf, 16).unwrap(), 0, "{name} EOF");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_m4a_5_1_fixture_decodes_all_channels() {
+        use crate::decoder::Decoder as _;
+        // Same 5.1 tones as the ADTS fixture (see aac.rs),
+        // remuxed: ffmpeg -i aac-lc-5_1-ffmpeg.aac -c copy
+        // aac-lc-5_1-ffmpeg.m4a. Element order C/FL/FR/BL/
+        // BR/LFE; reference RMS from ffmpeg's own decode
+        // with -ignore_editlist 1, remapped to element order.
+        let data = include_bytes!("../tests/fixtures/aac-lc-5_1-ffmpeg.m4a");
+        let mut dec = Mp4AacDecoder::new(data.to_vec()).unwrap();
+        assert!(dec.decodable(), "{:?}", dec.unsupported_reason());
+        assert_eq!(dec.format().channels, 6);
+        assert_eq!(dec.format().sample_rate, 44_100);
+        assert_eq!(dec.total_frames(), Some(45 * 1024));
+        let mut pcm: Vec<f32> = Vec::new();
+        loop {
+            let mut buf = Vec::new();
+            let got = dec.read_frames(&mut buf, 4096).unwrap();
+            if got == 0 {
+                break;
+            }
+            pcm.extend_from_slice(&buf);
+        }
+        assert_eq!(pcm.len(), 45 * 1024 * 6);
+        let expect_rms = [
+            0.346111f64,
+            0.372039,
+            0.373734,
+            0.359204,
+            0.380953,
+            0.345822,
+        ];
+        let expect_hz = [440.0f64, 220.0, 330.0, 550.0, 660.0, 55.0];
+        for c in 0..6 {
+            let ch: Vec<f32> = pcm.iter().skip(c).step_by(6).copied().collect();
+            let rms =
+                (ch.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / ch.len() as f64).sqrt();
+            assert!(
+                (rms - expect_rms[c]).abs() < 0.01,
+                "ch{c} rms {rms} vs {}",
+                expect_rms[c]
+            );
+            let (lo, hi) = (4096, ch.len() - 4096);
+            let crossings = ch[lo..hi]
+                .windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count();
+            let freq = crossings as f64 / 2.0 / ((hi - lo) as f64 / 44_100.0);
+            assert!(
+                (freq - expect_hz[c]).abs() < expect_hz[c] * 0.08,
+                "ch{c} tone {freq} Hz vs {}",
+                expect_hz[c]
+            );
         }
     }
 
