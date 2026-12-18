@@ -6310,6 +6310,17 @@ fn build_app(args: &Args) -> Result<App, String> {
     };
 
     if let Some(path) = &args.ics {
+        // Bounded import read: refuse an oversized file before
+        // reading it into memory (parse_ics enforces the same cap).
+        let size = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read {path}: {e}"))?
+            .len();
+        if size > crabby_calendar::ics::MAX_ICS_BYTES as u64 {
+            return Err(format!(
+                "{path}: ICS file is {size} bytes, over the {}-byte import limit",
+                crabby_calendar::ics::MAX_ICS_BYTES
+            ));
+        }
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         let imp = parse_ics(&text, "imported", "Imported", "#2563EB")
             .map_err(|e| format!("{path}: {e}"))?;
@@ -6636,12 +6647,41 @@ fn print_once(app: &App) {
     }
 }
 
+/// Write `contents` to `path` atomically: a unique temp file in
+/// the same directory, fsynced, then renamed over the target, so
+/// a crash or full disk mid-export never truncates the previous
+/// export. The temp file is removed on failure.
+fn write_file_atomic(path: &str, contents: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let target = std::path::Path::new(path);
+    let dir = target
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "export".into());
+    let tmp = dir.join(format!(".{name}.crabby-tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, target)
+    })();
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {path}: {e}"));
+    }
+    Ok(())
+}
+
 fn export_ics(app: &App, path: &str) -> Result<(), String> {
     let stamp = now_utc();
     if app.store.calendars.len() == 1 {
         let cal = &app.store.calendars[0];
-        std::fs::write(path, write_ics(cal, &app.store.events, stamp))
-            .map_err(|e| format!("cannot write {path}: {e}"))?;
+        write_file_atomic(path, &write_ics(cal, &app.store.events, stamp))?;
         println!("exported {} to {path}", cal.name);
         return Ok(());
     }
@@ -6651,8 +6691,7 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
     };
     for cal in &app.store.calendars {
         let file = format!("{stem}-{}{ext}", cal.id);
-        std::fs::write(&file, write_ics(cal, &app.store.events, stamp))
-            .map_err(|e| format!("cannot write {file}: {e}"))?;
+        write_file_atomic(&file, &write_ics(cal, &app.store.events, stamp))?;
         println!("exported {} to {file}", cal.name);
     }
     Ok(())

@@ -107,6 +107,27 @@ pub const MAX_REMINDER_REPEATS: u32 = 1_000;
 /// repeat (the initial firing still happens) above this.
 pub const MAX_REMINDER_REPEAT_INTERVAL_SECONDS: i64 = 10 * 366 * 86_400;
 
+/// Hard cap on occurrence starts one event expansion materialises.
+/// A rule like `FREQ=DAILY;BYHOUR=0..23;BYMINUTE=0..59;BYSECOND=0..59`
+/// otherwise expands to 86,400 starts per day (31M in a year query)
+/// from a few dozen input bytes. Expansion stops at this many
+/// starts, chronologically first; callers needing later starts
+/// query a later window. This is a documented bound, not a silent
+/// correctness claim: `validate` flags rules whose per-period
+/// candidate count alone exceeds it.
+pub const MAX_OCCURRENCES_PER_EVENT_QUERY: usize = 50_000;
+/// Cap on occurrences one store-wide query materialises.
+pub const MAX_OCCURRENCES_PER_STORE_QUERY: usize = 250_000;
+/// Cap on reminder firings one `reminders_between` call returns.
+pub const MAX_REMINDER_FIRINGS_PER_QUERY: usize = 100_000;
+/// Cap on conflict pairs one `conflicts_between` call returns.
+pub const MAX_CONFLICT_PAIRS_PER_QUERY: usize = 10_000;
+/// Largest relative reminder lead (minutes before start, or after
+/// it when negative) considered sane: one leap year. Beyond this
+/// `validate` flags the reminder; expansion widening is clamped
+/// to it so a hostile trigger cannot widen a query by millennia.
+pub const MAX_REMINDER_LEAD_MINUTES: i64 = 366 * 24 * 60;
+
 /// Repeated firings of one VALARM (RFC 5545 `REPEAT` + `DURATION`,
 /// §3.8.6.2/§3.8.6.3): after the initial trigger, the alarm fires
 /// again `count` more times, each `interval_seconds` after the
@@ -887,6 +908,46 @@ impl Event {
             if r.by_second.iter().any(|&sec| sec > 59) {
                 problems.push("recurrence BYSECOND seconds must be in 0..=59".into());
             }
+            if r.interval > 10_000 {
+                problems.push("recurrence interval must be <= 10000".into());
+            }
+            if r.count.is_some_and(|c| c > 1_000_000) {
+                problems.push("recurrence count must be <= 1000000".into());
+            }
+            if r.count.is_some() && r.until.is_some() {
+                problems.push("recurrence must not carry both COUNT and UNTIL (RFC 5545)".into());
+            }
+            if r.until.is_some_and(|u| u < self.start) {
+                problems.push("recurrence UNTIL is before DTSTART".into());
+            }
+            if r.by_month.iter().any(|&m| !(1..=12).contains(&m)) {
+                problems.push("recurrence BYMONTH months must be in 1..=12".into());
+            }
+            if r.by_month_day
+                .iter()
+                .any(|&d| d == 0 || !(-31..=31).contains(&d))
+            {
+                problems.push("recurrence BYMONTHDAY days must be in -31..=-1 or 1..=31".into());
+            }
+            if r.by_weekday
+                .iter()
+                .any(|w| w.ordinal.is_some_and(|o| o == 0 || o.abs() > 53))
+            {
+                problems.push("recurrence BYDAY ordinals must be in -53..=-1 or 1..=53".into());
+            }
+            // Per-period candidate explosion (BYHOUR x BYMINUTE x
+            // BYSECOND x candidate dates): expansion is capped at
+            // MAX_OCCURRENCES_PER_EVENT_QUERY starts, so flag rules
+            // that will hit the cap inside a single period.
+            let times_per_day = [r.by_hour.len(), r.by_minute.len(), r.by_second.len()]
+                .iter()
+                .map(|&n| n.max(1))
+                .product::<usize>();
+            if times_per_day > MAX_OCCURRENCES_PER_EVENT_QUERY {
+                problems.push(format!(
+                    "recurrence expands to {times_per_day} times of day per date; expansion is capped at {MAX_OCCURRENCES_PER_EVENT_QUERY} starts per query"
+                ));
+            }
             if !r.by_set_pos.is_empty()
                 && r.by_weekday.is_empty()
                 && r.by_month_day.is_empty()
@@ -902,7 +963,26 @@ impl Event {
                 );
             }
         }
+        if self.reminders.len() > 256 {
+            problems.push("event has more than 256 reminders".into());
+        }
+        if self.attendees.len() > 5_000 {
+            problems.push("event has more than 5000 attendees".into());
+        }
+        if self.categories.len() > 256 {
+            problems.push("event has more than 256 categories".into());
+        }
+        if self.exdates.len() > 10_000 || self.rdates.len() > 10_000 {
+            problems.push("event has more than 10000 EXDATE/RDATE values".into());
+        }
         for reminder in &self.reminders {
+            if let Some(minutes) = reminder.minutes_before() {
+                if minutes.abs() > MAX_REMINDER_LEAD_MINUTES {
+                    problems.push(format!(
+                        "reminder lead of {minutes} minutes exceeds the {MAX_REMINDER_LEAD_MINUTES}-minute bound"
+                    ));
+                }
+            }
             if let Some(r) = reminder.repeat {
                 if r.count > MAX_REMINDER_REPEATS {
                     problems.push(format!(
@@ -969,7 +1049,7 @@ impl Event {
                 }
             }
             out.push(dt);
-            dt <= hard_stop
+            dt <= hard_stop && out.len() < MAX_OCCURRENCES_PER_EVENT_QUERY
         };
 
         if !push(self.start, &mut out, &mut seen, &mut generated) {
@@ -1138,21 +1218,48 @@ impl Event {
             // day), before COUNT/UNTIL accounting: unselected
             // candidates are not occurrences and do not consume
             // COUNT.
-            let period_starts: Vec<DateTime> = {
-                let mut filtered: Vec<Date> = dates
-                    .into_iter()
-                    .filter(|d| date_matches_filters(rule, *d, self.start.date))
-                    .collect();
-                filtered.sort();
-                filtered.dedup();
-                let mut starts: Vec<DateTime> = filtered
-                    .iter()
-                    .flat_map(|d| times.iter().map(move |t| DateTime::new(*d, *t)))
-                    .collect();
-                starts.sort();
-                starts.dedup();
-                apply_by_set_pos(starts, &rule.by_set_pos)
+            // Candidate starts for this period in chronological
+            // order, generated without materialising the full
+            // dates x times cross product first: a hostile rule
+            // (every hour/minute/second of every day of a year)
+            // names tens of millions of candidates, and BYSETPOS
+            // only needs the selected indices, which map back to
+            // (date, time) by division. Without BYSETPOS we walk
+            // candidates in order and stop at the expansion cap.
+            let mut filtered: Vec<Date> = dates
+                .into_iter()
+                .filter(|d| date_matches_filters(rule, *d, self.start.date))
+                .collect();
+            filtered.sort();
+            filtered.dedup();
+            let total_candidates = filtered.len().saturating_mul(times.len());
+            let selected: Vec<usize> = if rule.by_set_pos.is_empty() {
+                // Walk at most enough candidates to fill the cap
+                // (plus DTSTART, already counted); push() stops
+                // earlier at COUNT/UNTIL/hard_stop.
+                let budget = MAX_OCCURRENCES_PER_EVENT_QUERY
+                    .saturating_sub(out.len())
+                    .saturating_add(1);
+                (0..total_candidates.min(budget)).collect()
+            } else {
+                let n = total_candidates as i64;
+                let mut keep: BTreeSet<usize> = BTreeSet::new();
+                for &pos in &rule.by_set_pos {
+                    let idx = if pos > 0 {
+                        i64::from(pos) - 1
+                    } else {
+                        n + i64::from(pos)
+                    };
+                    if (0..n).contains(&idx) {
+                        keep.insert(idx as usize);
+                    }
+                }
+                keep.into_iter().collect()
             };
+            let period_starts: Vec<DateTime> = selected
+                .into_iter()
+                .map(|idx| DateTime::new(filtered[idx / times.len()], times[idx % times.len()]))
+                .collect();
             for dt in period_starts {
                 if dt == self.start {
                     continue; // already pushed (and counted) above
@@ -1188,14 +1295,21 @@ impl Event {
             return Vec::new();
         }
         let dur = self.duration_seconds();
+        let exdates: BTreeSet<DateTime> = self.exdates.iter().copied().collect();
         let mut starts: BTreeSet<DateTime> = self
             .series_starts(range_end)
             .into_iter()
-            .filter(|s| !self.exdates.contains(s))
+            .filter(|s| !exdates.contains(s))
             .collect();
         for r in &self.rdates {
-            if !self.exdates.contains(r) {
+            // Only RDATEs that can overlap the range; a hostile
+            // RDATE list must not materialise occurrences (or
+            // clones of title/location) for every entry.
+            if *r < range_end && r.add_seconds(dur) > range_start && !exdates.contains(r) {
                 starts.insert(*r);
+                if starts.len() >= MAX_OCCURRENCES_PER_EVENT_QUERY {
+                    break;
+                }
             }
         }
         starts
@@ -1259,6 +1373,7 @@ impl Event {
 /// set select nothing (a short month simply has no 31st weekday);
 /// duplicate positions select a date once. An empty position list
 /// is the identity.
+#[cfg(test)]
 fn apply_by_set_pos<T: Copy>(dates: Vec<T>, positions: &[i16]) -> Vec<T> {
     if positions.is_empty() {
         return dates;
@@ -1795,6 +1910,7 @@ impl CalendarStore {
             .flat_map(|e| e.occurrences_between(range_start, range_end))
             .collect();
         sort_occurrences(&mut out);
+        out.truncate(MAX_OCCURRENCES_PER_STORE_QUERY);
         out
     }
 
@@ -1807,7 +1923,7 @@ impl CalendarStore {
         if q.is_empty() {
             return Vec::new();
         }
-        let mut hits: Vec<&Event> = self
+        let hits: Vec<&Event> = self
             .events
             .iter()
             .filter(|e| {
@@ -1823,14 +1939,22 @@ impl CalendarStore {
                         .unwrap_or(false)
             })
             .collect();
-        hits.sort_by(|a, b| {
-            let ka = a.next_occurrence(from).map(|o| o.start);
-            let kb = b.next_occurrence(from).map(|o| o.start);
-            (ka.is_none(), ka)
-                .cmp(&(kb.is_none(), kb))
-                .then_with(|| a.title.cmp(&b.title))
+        // Decorate-sort: next_occurrence expands recurrence, so
+        // computing it inside the comparator would redo that work
+        // O(n log n) times on a large store.
+        let mut keyed: Vec<(bool, Option<DateTime>, &Event)> = hits
+            .into_iter()
+            .map(|e| {
+                let next = e.next_occurrence(from).map(|o| o.start);
+                (next.is_none(), next, e)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then_with(|| a.2.title.cmp(&b.2.title))
         });
-        hits
+        keyed.into_iter().map(|(_, _, e)| e).collect()
     }
 
     /// Reminders whose trigger falls in `[from, to)`, sorted by
@@ -1866,7 +1990,7 @@ impl CalendarStore {
             .filter_map(|r| r.minutes_before())
             .max()
             .unwrap_or(0)
-            .max(0);
+            .clamp(0, MAX_REMINDER_LEAD_MINUTES);
         let occ_end = to.add_minutes(max_lead.saturating_add(1));
         // Earliest occurrence that could produce a firing at or
         // after `from`: occurrence = firing + lead - k*interval,
@@ -1957,6 +2081,7 @@ impl CalendarStore {
                 .then_with(|| a.occurrence_start.cmp(&b.occurrence_start))
                 .then_with(|| a.repeat_index.cmp(&b.repeat_index))
         });
+        out.truncate(MAX_REMINDER_FIRINGS_PER_QUERY);
         out
     }
 
@@ -1980,6 +2105,9 @@ impl CalendarStore {
                 }
                 if occs[i].event_id != occs[j].event_id && occs[i].overlaps(&occs[j]) {
                     pairs.push((occs[i].clone(), occs[j].clone()));
+                    if pairs.len() >= MAX_CONFLICT_PAIRS_PER_QUERY {
+                        return pairs;
+                    }
                 }
             }
         }
@@ -3325,5 +3453,52 @@ mod tests {
             WeekdayRule::every(Weekday::Wed),
         ];
         assert_eq!(r.describe(), "Every 2 weeks on Mon, Wed");
+    }
+
+    #[test]
+    fn dense_bysecond_rule_expansion_is_capped() {
+        // BYHOUR x BYMINUTE x BYSECOND naming every second of a
+        // day must not materialise 86,400 starts per day.
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Dense",
+            dt(2026, 12, 1, 0, 0),
+            dt(2026, 12, 1, 0, 1),
+        );
+        let mut r = RecurrenceRule::every(Frequency::Daily, 1);
+        r.by_hour = (0..24).collect();
+        r.by_minute = (0..60).collect();
+        r.by_second = (0..60).collect();
+        e.recurrence = Some(r);
+        let occ = e.occurrences_between(dt(2026, 12, 1, 0, 0), dt(2027, 12, 1, 0, 0));
+        assert_eq!(occ.len(), MAX_OCCURRENCES_PER_EVENT_QUERY);
+        assert!(e
+            .validate()
+            .iter()
+            .any(|p| p.contains("times of day per date")));
+    }
+
+    #[test]
+    fn validate_flags_rrule_and_reminder_bounds() {
+        let mut e = Event::new(
+            "1",
+            "c",
+            "Bounds",
+            dt(2026, 12, 1, 9, 0),
+            dt(2026, 12, 1, 10, 0),
+        );
+        let mut r = RecurrenceRule::every(Frequency::Monthly, 1);
+        r.count = Some(3);
+        r.until = Some(dt(2027, 1, 1, 0, 0));
+        r.by_month = vec![13];
+        r.by_month_day = vec![0, 32];
+        e.recurrence = Some(r);
+        e.reminders = vec![Reminder::display(MAX_REMINDER_LEAD_MINUTES + 1)];
+        let problems = e.validate().join("; ");
+        assert!(problems.contains("both COUNT and UNTIL"), "{problems}");
+        assert!(problems.contains("BYMONTH"), "{problems}");
+        assert!(problems.contains("BYMONTHDAY"), "{problems}");
+        assert!(problems.contains("reminder lead"), "{problems}");
     }
 }

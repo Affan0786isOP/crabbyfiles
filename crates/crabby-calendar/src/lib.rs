@@ -60,12 +60,13 @@ pub use exceptions::{
 pub use i18n::LocaleNames;
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
-    IcsError, IcsImport, MergeReport,
+    IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,
 };
 pub use model::{
     format_interval_seconds, Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence,
     RecurrenceRule, Reminder, ReminderAction, ReminderDue, ReminderRepeat, ReminderTrigger,
-    WeekdayRule, MAX_REMINDER_REPEATS, MAX_REMINDER_REPEAT_INTERVAL_SECONDS,
+    WeekdayRule, MAX_OCCURRENCES_PER_EVENT_QUERY, MAX_REMINDER_LEAD_MINUTES, MAX_REMINDER_REPEATS,
+    MAX_REMINDER_REPEAT_INTERVAL_SECONDS,
 };
 pub use persist::{
     app_data_dir, default_store_path, deserialize_store, deserialize_store_with_meta, load_store,

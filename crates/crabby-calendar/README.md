@@ -62,18 +62,39 @@ sets the first day of week (also a sidebar toggle, persisted).
   rules — week 1 is the first WKST-aligned week with at least
   four days in the year, `-1` is the last week, week 53 occurs
   only in 53-week years — BYSETPOS selection within each period,
-  EXDATE/RDATE), search, reminder scheduling, conflict detection.
-  BYHOUR/BYMINUTE/BYSECOND and sub-daily frequencies are not
-  modelled: import warns and keeps the event without recurrence.
+  BYHOUR/BYMINUTE/BYSECOND times of day, EXDATE/RDATE), search,
+  reminder scheduling, conflict detection. Sub-daily frequencies
+  (HOURLY and finer) are not modelled: import warns and keeps
+  the event without recurrence. Expansion is bounded (Leap-2):
+  at most 50,000 occurrence starts per event per query (a rule
+  naming every second of every day reports its chronologically
+  first starts, and `validate` flags it), 250,000 per store
+  query, 100,000 reminder firings, 10,000 conflict pairs;
+  relative reminder leads are bounded to one leap year.
 - `views` — month (6x7 grid, chip overflow), week/day timelines
   with overlap columns, agenda grouping.
-- `ics` — RFC 5545 import/export basics: unfolding, escaping,
-  DATE/floating/UTC/TZID times, VTIMEZONE definitions (import
-  resolves custom TZIDs; export re-emits definitions for
-  definition-carrying zones), DURATION, RRULE, EXDATE/RDATE,
+- `ics` — RFC 5545 import/export: unfolding (BOM and bare-CR
+  documents tolerated, orphan continuations rejected), escaping,
+  quoted parameter values with RFC 6868 caret encoding, strict
+  DATE/DATE-TIME/DURATION values, DATE/floating/UTC/TZID times,
+  VTIMEZONE definitions (import resolves custom TZIDs; export
+  re-emits definitions for definition-carrying zones), RRULE
+  (duplicate parts, out-of-range BY values, and COUNT+UNTIL
+  together are rejected; BY lists dedupe), EXDATE/RDATE,
   VALARM relative/absolute triggers with REPEAT/DURATION,
-  75-octet folding. Unsupported RRULE parts (BYHOUR, ...) import
-  the event without recurrence plus a warning instead of failing.
+  75-octet folding. Component nesting is validated (mismatched
+  END, VEVENT outside VCALENDAR, unclosed components, and
+  content after END:VCALENDAR are errors; VALARM inside a
+  skipped VTODO is skipped with it). Import is bounded: 32 MiB
+  document, 100,000 events, 4 MiB unfolded line, 10,000
+  properties and 256 alarms per event, warnings truncated with
+  an explicit note. Export sanitises URI/CN/TZID values so a
+  stored field cannot inject ICS lines, and the CLI export
+  writes atomically (temp file, fsync, rename). Unsupported
+  RRULE parts import the event without recurrence plus a
+  warning instead of failing. Merge import plans before it
+  applies and resolves duplicate ids inside one import by
+  highest SEQUENCE.
 - `agent` — semantic facade: occurrence/summary reads, audited
   details reads, create/update/delete behind permissions +
   confirmation.
@@ -152,7 +173,9 @@ their own `can_read_details` grant (default off; withheld from
 summaries/search and audited when read, including ICS export).
 Deleting an event series always requires explicit confirmation
 (there is no trash; the audit entry records enough to recreate
-it). Create never overwrites an existing series; there is no ICS
+it). The audit log is a 1,000-entry ring (stated in `health`
+limits, not a complete history); search queries and agent
+create/update title/location/description fields are capped. Create never overwrites an existing series; there is no ICS
 import or invitation verb. Library facade only, not a network
 service or MCP endpoint, until a suite agent bus with caller
 authentication exists.
