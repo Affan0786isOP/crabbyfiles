@@ -16,11 +16,13 @@ use std::path::Path;
 use crate::access::{self, ContrastAudit};
 use crate::analyze::{self, PaperSize, PrintFit, PrintPlan};
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
+use crate::cmyk::{self, InkCoverage};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
 };
+use crate::segment::{self, ComponentMap, Connectivity};
 use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
 
 /// Audit trail bound: refusal spam must not grow memory
@@ -423,6 +425,51 @@ impl AgentApi {
         .ok_or_else(|| "canvas size cannot be print-planned".into())
     }
 
+    /// Otsu threshold + effectiveness for the canvas
+    /// (read-only; Leap-8 segmentation).
+    pub fn otsu_threshold(&self) -> Result<(u8, f32), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        segment::otsu_threshold(&self.canvas)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
+    /// Connected-component map of the foreground at
+    /// `threshold` (read-only; stats capped inside
+    /// `segment`, count exact).
+    pub fn components(
+        &self,
+        threshold: u8,
+        dark_foreground: bool,
+        eight_connected: bool,
+    ) -> Result<ComponentMap, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        let connectivity = if eight_connected {
+            Connectivity::Eight
+        } else {
+            Connectivity::Four
+        };
+        segment::connected_components(&self.canvas, threshold, dark_foreground, connectivity)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
+    /// CMYK ink coverage at `gcr` (0..=1) with a total-ink
+    /// limit (read-only; Leap-8 print colour).
+    pub fn ink_coverage(&self, gcr: f32, max_total_ink: f32) -> Result<InkCoverage, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        cmyk::separate(&self.canvas, gcr, max_total_ink)
+            .map(|sep| sep.coverage)
+            .ok_or_else(|| "canvas dimensions do not match its pixel buffer".into())
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -529,6 +576,27 @@ impl AgentApi {
             ActionInfo {
                 name: "print_plan",
                 description: "Print layout/DPI plan for the canvas (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "otsu_threshold",
+                description: "Otsu binarisation threshold and effectiveness (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "components",
+                description: "Connected-component regions and stats at a threshold (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "ink_coverage",
+                description: "CMYK ink coverage with GCR and total-ink limit (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -1954,5 +2022,37 @@ mod tests {
         assert!(denied.perceptual_hash().is_err());
         assert!(denied.contrast_audit(&[0, 0xffff_ffff]).is_err());
         assert!(denied.print_plan("a4", false, 10.0, "fit").is_err());
+    }
+
+    #[test]
+    fn leap8_read_verbs_are_gated() {
+        let mut canvas = Canvas::new(20, 10, 0xff1e_1e1e);
+        for y in 0..10usize {
+            for x in 10..20usize {
+                canvas.pixels[y * 20 + x] = 0xffdc_dcdc;
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let (t, eta) = api.otsu_threshold().unwrap();
+        assert!(t >= 30 && t < 220 && eta > 0.9);
+        let map = api.components(128, false, false).unwrap();
+        assert_eq!(map.count, 1);
+        assert_eq!(map.components[0].area, 100);
+        let ink = api.ink_coverage(1.0, 3.0).unwrap();
+        assert!(ink.max_total <= 3.0 && ink.mean_total > 0.0);
+        for name in ["otsu_threshold", "components", "ink_coverage"] {
+            assert!(api.actions().iter().any(|a| a.name == name && a.allowed));
+        }
+        let denied = AgentApi::new(
+            Canvas::new(8, 8, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.otsu_threshold().is_err());
+        assert!(denied.components(128, false, false).is_err());
+        assert!(denied.ink_coverage(1.0, 3.0).is_err());
     }
 }
