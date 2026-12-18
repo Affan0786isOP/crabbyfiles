@@ -53,6 +53,10 @@
 #     not that a built ISO actually persists.
 #   packaging/distro/qemu-persistence-test.sh --make-image <path>
 #     Build only the labelled persistence image at <path>.
+#     The target must not already exist (image construction
+#     truncates+formats; refusing to overwrite is deliberate,
+#     same as the LUKS image), and symlinked/system/spelled
+#     paths are refused.
 # Env: QEMU_TIMEOUT_SECS (default 420, per boot),
 #      QEMU_MEMORY_MB (2048), PERSIST_IMAGE_MB (512),
 #      PERSIST_TOKEN ([A-Za-z0-9-], default generated),
@@ -87,8 +91,66 @@ check_int_env PERSIST_IMAGE_MB "$IMAGE_MB" 64 65536
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 
+# Refuse a path with any symlinked component: harness outputs
+# (images, plans) must land where the spelled path says, never
+# through a link planted in a work dir. The final component is
+# checked too; callers that allow overwriting a regular file
+# check it separately before calling this on the parent.
+refuse_symlink_components() { # path
+  _rest="$1"; _acc=""
+  case "$_rest" in
+    /*) _acc="/"; _rest="${_rest#/}" ;;
+  esac
+  while [ -n "$_rest" ]; do
+    case "$_rest" in
+      */*) _comp="${_rest%%/*}"; _rest="${_rest#*/}" ;;
+      *) _comp="$_rest"; _rest="" ;;
+    esac
+    case "$_comp" in ''|.) continue ;; esac
+    if [ "$_acc" = "/" ]; then _acc="/$_comp"
+    elif [ -n "$_acc" ]; then _acc="$_acc/$_comp"
+    else _acc="$_comp"; fi
+    [ ! -L "$_acc" ] \
+      || die "refusing symlinked path component: $_acc (in $1)"
+  done
+}
+
+# Image destinations are truncated and formatted, so they get
+# the make_luks_image treatment: never an existing file (a
+# typoed --make-image path or a planted persistence.img must
+# not destroy data), never a symlink or a symlinked parent,
+# never a system path, never a spelled-around path.
+check_image_dest() { # dest
+  case "$1" in
+    /dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
+      die "refusing system path for persistence image: $1" ;;
+    *//*|..|../*|*/..|*/../*)
+      die "refusing spelled path for persistence image: $1" ;;
+  esac
+  [ ! -e "$1" ] && [ ! -L "$1" ] \
+    || die "persistence image target already exists (refusing to overwrite): $1"
+  refuse_symlink_components "$1"
+}
+
+# A caller-supplied dry-run work dir receives the image (and
+# the LUKS plan); refuse system/spelled paths and symlinked
+# components before mkdir creates anything through a link.
+check_work_dir() { # work-dir
+  case "$1" in
+    /dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
+      die "refusing system path for dry-run work dir: $1" ;;
+    *//*|..|../*|*/..|*/../*)
+      die "refusing spelled path for dry-run work dir: $1" ;;
+  esac
+  refuse_symlink_components "$1"
+  if [ -e "$1" ] && [ ! -d "$1" ]; then
+    die "dry-run work dir is not a directory: $1"
+  fi
+}
+
 make_image() { # dest
   dest="$1"
+  check_image_dest "$dest"
   [ -f "$FIXTURE_CONF" ] || die "fixture conf missing: $FIXTURE_CONF"
   command -v mke2fs >/dev/null \
     || die "mke2fs not installed (apt install e2fsprogs)"
@@ -129,12 +191,8 @@ verify_image() { # image: label + conf read back, when tools exist
 
 make_luks_image() { # dest passphrase: LUKS2 container, ext4 inside
   dest="$1"; pass="$2"
+  check_image_dest "$dest"
   [ -f "$FIXTURE_CONF" ] || die "fixture conf missing: $FIXTURE_CONF"
-  [ ! -e "$dest" ] && [ ! -L "$dest" ] \
-    || die "LUKS image target already exists: $dest"
-  case "$dest" in
-    /dev/*|/proc/*|/sys/*) die "refusing system path for LUKS image: $dest" ;;
-  esac
   python3 "$DISTRO/check-persistence.py" "$FIXTURE_CONF" >/dev/null \
     || die "fixture persistence.conf rejected by check-persistence.py"
   stage=$(mktemp -d)
@@ -179,14 +237,14 @@ case "${1:-}" in
     # --luks <iso> (guest-console passphrase entry included);
     # its green run against a built ISO is still owed.
     WORK="${2:-$(mktemp -d)}"
+    [ "$#" = 2 ] && check_work_dir "$WORK"
     mkdir -p "$WORK"
-    case "$WORK" in
-      /dev/*|/proc/*|/sys/*) die "refusing system path for LUKS dry-run: $WORK" ;;
-    esac
     make_image "$WORK/persistence.img"
     [ -f "$WORK/persistence.img" ] && [ ! -L "$WORK/persistence.img" ] \
       || die "LUKS dry-run target is not a regular file"
     TOKEN="${PERSIST_TOKEN:-dry-run-token}"
+    [ ! -L "$WORK/luks-plan.txt" ] \
+      || die "refusing symlinked LUKS plan path: $WORK/luks-plan.txt"
     {
       echo "target=$WORK/persistence.img (regular file only, never a device)"
       echo "label=persistence"
@@ -212,6 +270,7 @@ case "${1:-}" in
   --dry-run)
     [ "$#" -le 2 ] || usage_die "qemu-persistence-test.sh --dry-run [work-dir]"
     WORK="${2:-$(mktemp -d)}"
+    [ "$#" = 2 ] && check_work_dir "$WORK"
     mkdir -p "$WORK"
     make_image "$WORK/persistence.img"
     TOKEN="${PERSIST_TOKEN:-dry-run-token}"
