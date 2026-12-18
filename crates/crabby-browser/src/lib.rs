@@ -50,8 +50,9 @@
 //! WEBFONTS.md), SVG images decode in the render crate's
 //! subset, no transforms, flex/grid/float/positioning are
 //! subsets (see `engine` docs), synchronous fetch. Service
-//! workers are designed but not wired (`service_worker`,
-//! SERVICE_WORKER.md).
+//! workers register/run/intercept in secure contexts with
+//! Cache Storage (`service_worker`, SERVICE_WORKER.md); no
+//! push/sync/preload/postMessage yet.
 //! [`restore`] adds multi-window session snapshots, crash
 //! detection and selective restore planning above the
 //! single-window session model. [`memory_saver`] adds the
@@ -148,18 +149,19 @@ pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
     fetch_binary_from, fetch_download, fetch_from, fetch_request, fetch_subresource,
-    fetch_subresource_from, host_address_space, image_url_for, is_blocked_link, layout_document,
-    layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
-    open_net_state, parse_css, parse_html, parse_media_query_list, parse_tracks, pick_srcset,
-    propagate_root_overflow, redirect_refusal, resolve_url, scrollbar_offset_for_thumb,
-    scrollbar_thumb, set_block_third_party_cookies, set_document_cookie, status_text_for,
-    validate_download_url, AddressSpace, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear,
-    ClipRect, Combinator, Containment, ControlHit, ControlKind, CornerRadii, CssColor, Display,
-    Document, Element, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState,
-    HttpRequest, Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node, Offset,
-    Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow, RoundedClip,
-    ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule,
-    StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
+    fetch_subresource_from, fetch_worker_script, host_address_space, image_url_for,
+    is_blocked_link, layout_document, layout_document_viewport,
+    layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
+    parse_html, parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
+    redirect_refusal, resolve_url, scrollbar_offset_for_thumb, scrollbar_thumb,
+    set_block_third_party_cookies, set_document_cookie, status_text_for, validate_download_url,
+    AddressSpace, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear, ClipRect, Combinator,
+    Containment, ControlHit, ControlKind, CornerRadii, CssColor, Display, Document, Element,
+    FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
+    InterceptedResponse, Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node,
+    Offset, Overflow, Paint, Position, PseudoClass, RadiusValue, RedirectMode, RootOverflow,
+    RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit, Selector, SimpleSelector,
+    StyleRule, StyleSheet, TrackSize, ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES,
     MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
 pub use forms::{
@@ -235,6 +237,9 @@ pub use restore::{
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_STALE_HEARTBEAT_SECS, MAX_FORM_FIELDS,
     MAX_FORM_NAME_CHARS, MAX_FORM_VALUE_CHARS, MAX_SNAPSHOTS, MAX_SNAPSHOT_TABS, MAX_WINDOWS,
     RESTORE_FILE,
+};
+pub use service_worker::{
+    clear_service_workers, clear_service_workers_for_origin, open_service_workers, sw_counts,
 };
 pub use session::{
     host_key, sanitize_group_name, GroupColor, LoadState, NavEntry, Session, SiteZoom, StripItem,

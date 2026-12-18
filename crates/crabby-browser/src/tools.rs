@@ -481,6 +481,10 @@ pub struct DataStores {
     pub cache_bytes: u64,
     pub storage_origins: usize,
     pub storage_entries: usize,
+    /// Service worker registrations + Cache Storage entries
+    /// (Leap-17; cleared with the service-workers selection).
+    pub service_worker_registrations: usize,
+    pub cache_storage_entries: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,6 +494,10 @@ pub struct ClearSelection {
     pub cookies: bool,
     pub cache: bool,
     pub storage: bool,
+    /// Service worker registrations + Cache Storage. A
+    /// cleared site must not keep a worker (spec storage
+    /// partitioning), so this defaults on with storage.
+    pub service_workers: bool,
 }
 
 impl Default for ClearSelection {
@@ -500,6 +508,7 @@ impl Default for ClearSelection {
             cookies: true,
             cache: true,
             storage: true,
+            service_workers: true,
         }
     }
 }
@@ -511,6 +520,8 @@ pub struct ClearReport {
     pub cookies_removed: usize,
     pub cache_bytes_removed: u64,
     pub storage_entries_removed: usize,
+    pub service_workers_removed: usize,
+    pub cache_storage_entries_removed: usize,
 }
 
 pub fn apply_clear(
@@ -538,6 +549,12 @@ pub fn apply_clear(
         report.storage_entries_removed = stores.storage_entries;
         stores.storage_origins = 0;
         stores.storage_entries = 0;
+    }
+    if selection.service_workers {
+        report.service_workers_removed = stores.service_worker_registrations;
+        report.cache_storage_entries_removed = stores.cache_storage_entries;
+        stores.service_worker_registrations = 0;
+        stores.cache_storage_entries = 0;
     }
     report
 }
@@ -749,6 +766,8 @@ mod tests {
             cache_bytes: 1024,
             storage_origins: 2,
             storage_entries: 7,
+            service_worker_registrations: 3,
+            cache_storage_entries: 11,
         };
         let report = apply_clear(ClearSelection::default(), &mut h, &mut d, &mut stores);
         assert_eq!(report.history_removed, 1);
@@ -756,6 +775,8 @@ mod tests {
         assert_eq!(report.cookies_removed, 42);
         assert_eq!(report.cache_bytes_removed, 1024);
         assert_eq!(report.storage_entries_removed, 7);
+        assert_eq!(report.service_workers_removed, 3);
+        assert_eq!(report.cache_storage_entries_removed, 11);
         assert_eq!(d.len(), 1);
         assert_eq!(stores, DataStores::default());
     }
