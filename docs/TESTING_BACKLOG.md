@@ -1415,8 +1415,18 @@ app, the testing still owed before the app can be called done.
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
-      snapshot revert; native display-protocol enumerator
-      replacing the feed/clipboard seams
+      snapshot revert; native Wayland enumerator + native
+      clipboard replacing the remaining seams (X11 enumerator
+      landed, see below)
+- [x] Native X11/EWMH enumerator (`x11_enum.rs` +
+      `crabby-guest-agent feed --from x11 [--display DISPLAY]`,
+      2026-12-18, glint): pure-std wire protocol over the
+      display socket, Xauthority cookie auth, real focus from
+      `_NET_ACTIVE_WINDOW`, hidden/desktop/dock skipped,
+      bounded timed reads, TCP displays refused; fixture X
+      server tests (auth offered, title fallback, focus,
+      skips, missing client list honest error); compat 227
+      lib tests. No live guest X session verified
 - [x] Windows-feed producer (`window_feed.rs` +
       `crabby-guest-agent feed --from wmctrl|sway|hyprland`,
       2026-12-18, glint): fixture enumerator output for all

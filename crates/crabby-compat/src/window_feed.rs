@@ -95,13 +95,13 @@ pub fn produce_windows(source: FeedSource, text: &str) -> Result<Vec<GuestWindow
         FeedSource::Sway => parse_sway(text)?,
         FeedSource::Hyprland => parse_hyprland(text)?,
     };
-    validate(windows)
+    validate_windows(windows)
 }
 
 /// Format windows as feed text. Validates first, so the
 /// output always round-trips through `parse_windows_feed`.
 pub fn format_windows_feed(windows: &[GuestWindow]) -> Result<String, String> {
-    let windows = validate(windows.to_vec())?;
+    let windows = validate_windows(windows.to_vec())?;
     let mut out = String::new();
     for w in &windows {
         out.push_str(&w.id.to_string());
@@ -115,7 +115,7 @@ pub fn format_windows_feed(windows: &[GuestWindow]) -> Result<String, String> {
     Ok(out)
 }
 
-fn validate(windows: Vec<GuestWindow>) -> Result<Vec<GuestWindow>, String> {
+pub(crate) fn validate_windows(windows: Vec<GuestWindow>) -> Result<Vec<GuestWindow>, String> {
     if windows.len() > MAX_WINDOWS {
         return Err(format!(
             "enumerator lists {} windows, over the {MAX_WINDOWS} cap",
@@ -154,7 +154,7 @@ fn validate(windows: Vec<GuestWindow>) -> Result<Vec<GuestWindow>, String> {
 /// newline) become spaces, runs collapse, ends trim, and the
 /// result truncates on a char boundary to the protocol cap.
 /// `None` when nothing printable remains.
-fn sanitize_title(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_title(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut last_space = true; // also trims the left edge
     for c in raw.chars() {
