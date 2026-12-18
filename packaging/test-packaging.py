@@ -189,6 +189,20 @@ def test_linux(rows, tmp):
           "linux: manifest records every installed id")
     check((prefix / "share/icons/hicolor/scalable/apps/"
            "crabbyfiles.svg").is_file(), "linux: icon installed")
+    icons = prefix / "share/icons/hicolor/scalable/apps"
+    for binary in ("crabby-terminal", "crabby-devmgr",
+                   "crabby-diskmgr", "crabby-eventviewer",
+                   "crabby-wm", "crabby-shell"):
+        check((icons / f"{binary}.svg").is_file(),
+              f"linux: per-app icon installed for {binary}")
+        check(f"Icon={binary}" in
+              (prefix / "share/applications" /
+               f"{binary}.desktop").read_text(),
+              f"linux: {binary} desktop uses its per-app icon")
+    check("Icon=crabbyfiles" in
+          (prefix / "share/applications" /
+           "crabby-agent-host.desktop").read_text(),
+          "linux: app without suite icon falls back to shared icon")
     check((prefix / "share/nautilus/scripts/"
            "Open in CrabbyFiles").is_file(),
           "linux: context menu installed")
@@ -202,6 +216,9 @@ def test_linux(rows, tmp):
           (prefix / "bin/crabbyfiles").exists() and
           (prefix / "bin/crabby-shell").exists(),
           "linux: selective uninstall removes only the selection")
+    check(not (icons / "crabby-terminal.svg").exists() and
+          (icons / "crabby-devmgr.svg").is_file(),
+          "linux: selective uninstall removes only its icons")
 
     # Full uninstall removes the rest, leaves user files alone.
     keep = prefix / "share/crabbyfiles/user-settings.txt"
