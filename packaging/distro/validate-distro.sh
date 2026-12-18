@@ -582,6 +582,33 @@ printf 'wrong-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
 if grep -q 'fixture-pass' "$HARNESS_TMP/driver-ok.log"; then
   err "serial driver leaked passphrase into log"
 fi
+# Echoing guest: console echo of the typed passphrase must be
+# redacted from the log, not recorded verbatim.
+cat > "$HARNESS_TMP/echo-guest.sh" <<'ECHO'
+#!/bin/sh
+printf 'Please unlock disk sda1: '
+read -r pass
+printf '%s\nCRABBY_PERSIST_CHECK_OK\n' "$pass"
+ECHO
+printf 'fixture-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
+    --log "$HARNESS_TMP/driver-echo.log" --timeout 30 \
+    --expect CRABBY_PERSIST_CHECK_OK --passphrase-fd 3 \
+    -- /bin/sh "$HARNESS_TMP/echo-guest.sh" 3<&0 >/dev/null \
+  || err "serial driver echoing-guest fixture failed"
+if grep -q 'fixture-pass' "$HARNESS_TMP/driver-echo.log"; then
+  err "serial driver leaked echoed passphrase into log"
+fi
+grep -q '\[redacted\]' "$HARNESS_TMP/driver-echo.log" \
+  || err "serial driver echo redaction missing from log"
+# Argument validation: fd 0/1/2, non-positive timeout/prompts.
+for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
+           "--timeout inf" "--max-prompts 0"; do
+  # shellcheck disable=SC2086
+  python3 "$DISTRO/qemu-serial-driver.py" \
+      --log "$HARNESS_TMP/driver-bad.log" --expect X $bad \
+      -- true >/dev/null 2>&1
+  [ "$?" = "2" ] || err "serial driver bad args not rc2: $bad"
+done
 rm -rf "$HARNESS_TMP"
 echo "persistence harness: dry-run image ok, --luks refuses without ISO, serial driver fixture ok"
 
