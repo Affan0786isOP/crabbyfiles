@@ -299,8 +299,12 @@ pub const DENSITY_PRESETS: [&str; 5] = ["compact", "default", "spacious", "large
 
 /// Clamp+snap a slider percent to its supported range/step.
 pub fn slider_clamp(v: i64, lo: u16, hi: u16, step: u16) -> u16 {
+    // Total: a zero step or inverted bounds from a future caller
+    // must clamp, never divide by zero or panic in `clamp`.
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let step = step.max(1) as i64;
     let v = v.clamp(lo as i64, hi as i64);
-    let snapped = ((v - lo as i64 + step as i64 / 2) / step as i64) * step as i64 + lo as i64;
+    let snapped = ((v - lo as i64 + step / 2) / step) * step + lo as i64;
     snapped.clamp(lo as i64, hi as i64) as u16
 }
 pub const POWER_PLANS: [&str; 3] = ["power-saver", "balanced", "performance"];
@@ -378,6 +382,10 @@ pub fn timezone_ids() -> Vec<&'static str> {
 pub fn valid_desktop_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
+        // First char alphanumeric: a leading `-` is option-shaped
+        // if a caller ever passes the id as argv, a leading `.`
+        // is a hidden-file/path shape. Neither is a desktop id.
+        && id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && !id.contains("..")
         && id
             .chars()
@@ -407,7 +415,7 @@ fn pick_pair(value: Option<&str>, allowed: &[(&str, &str)], fallback: &str) -> S
 }
 fn pick_int(value: Option<i64>, allowed: &[u16], fallback: u16) -> u16 {
     match value {
-        Some(v) if v >= 0 && allowed.contains(&(v as u16)) => v as u16,
+        Some(v) if (0..=u16::MAX as i64).contains(&v) && allowed.contains(&(v as u16)) => v as u16,
         _ => fallback,
     }
 }
@@ -422,7 +430,19 @@ fn clean_free(value: Option<&str>) -> String {
         .map(|v| {
             v.trim()
                 .chars()
-                .filter(|c| !c.is_control())
+                // `is_control` misses Unicode format chars: bidi
+                // overrides/isolates and zero-width marks can make
+                // a stored printer/app name render as a different
+                // name than the one that will be acted on.
+                .filter(|c| {
+                    !c.is_control()
+                        && !matches!(c,
+                            '\u{200b}'..='\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2060}'..='\u{2064}'
+                            | '\u{2066}'..='\u{2069}'
+                            | '\u{feff}')
+                })
                 .take(128)
                 .collect::<String>()
         })
@@ -3437,7 +3457,13 @@ fn toggle_label(id: &str) -> &'static str {
 pub fn is_sensitive(id: &str) -> bool {
     if matches!(
         id,
-        "accounts.auto_login" | "privacy.location" | "privacy.microphone" | "privacy.camera"
+        "accounts.auto_login"
+            | "privacy.location"
+            | "privacy.microphone"
+            | "privacy.camera"
+            | "privacy.agent_access"
+            | "privacy.nearby_discoverable"
+            | "privacy.activity_history"
     ) {
         return true;
     }
@@ -3468,7 +3494,22 @@ pub fn is_sensitive(id: &str) -> bool {
 /// remembering to add it here.
 pub fn is_secret_id(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
-    ["password", "secret", "token", "credential", "api_key", "private_key"]
+    [
+        "password",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+        "api_key",
+        "apikey",
+        "private_key",
+        "bearer",
+        "cookie",
+        "session_key",
+        "totp",
+        "otp_code",
+        "psk",
+    ]
         .iter()
         .any(|needle| id.contains(needle))
         // Boolean policy rows about passwords are not secrets.
@@ -4293,7 +4334,12 @@ pub fn category_setting_ids(cat: Category) -> &'static [&'static str] {
             "display.resolution",
             "display.orientation",
         ],
-        Category::Sound => &["sound.volume", "sound.muted", "sound.system_sounds"],
+        Category::Sound => &[
+            "sound.volume",
+            "sound.muted",
+            "sound.system_sounds",
+            "notifications.dnd",
+        ],
         Category::Network => &["network.wifi", "network.airplane", "network.metered"],
         Category::Power => &[
             "power.plan",
@@ -4381,6 +4427,7 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "sound.volume" => s.volume_pct = d.volume_pct,
         "sound.muted" => s.muted = d.muted,
         "sound.system_sounds" => s.system_sounds = d.system_sounds,
+        "notifications.dnd" => s.do_not_disturb = d.do_not_disturb,
         "network.wifi" => s.wifi = d.wifi,
         "network.airplane" => s.airplane_mode = d.airplane_mode,
         "network.metered" => s.metered_connection = d.metered_connection,
@@ -6076,7 +6123,7 @@ mod tests {
         assert!(!reset_setting(&mut s, "storage.empty_trash"));
         assert!(!reset_setting(&mut s, "nope"));
         let n = reset_category(&mut s, Category::Sound);
-        assert_eq!(n, 3);
+        assert_eq!(n, 4); // volume, muted, system sounds, DND
         assert_eq!(s.volume_pct, 60);
         assert_eq!(s.power_plan, "performance", "other categories untouched");
         reset_all(&mut s);
@@ -6480,5 +6527,56 @@ mod tests {
         assert!(!valid_desktop_id(""));
         let bad = Config::parse("[default_apps]\nbrowser = \"a/b\"\n").unwrap();
         assert_eq!(Settings::from_config(&bad).default_browser, "");
+    }
+
+    #[test]
+    fn leap2_validation_bounds_and_reset_coverage() {
+        // slider_clamp is total: zero step / inverted bounds.
+        assert_eq!(slider_clamp(50, 0, 100, 0), 50);
+        assert_eq!(slider_clamp(50, 100, 0, 5), 50);
+        assert_eq!(slider_clamp(i64::MIN, 75, 200, 5), 75);
+        assert_eq!(slider_clamp(i64::MAX, 75, 200, 5), 200);
+        // pick_int must not wrap a huge hostile value into range:
+        // 65546 as u16 == 10, a valid screen-off choice.
+        let cfg = Config::parse("[power]\nscreen_off_min = 65546\n").unwrap();
+        assert_eq!(
+            Settings::from_config(&cfg).screen_off_min,
+            Settings::default().screen_off_min
+        );
+        // Option/hidden-shaped desktop ids never store.
+        assert!(!valid_desktop_id("-rf"));
+        assert!(!valid_desktop_id(".hidden"));
+        assert!(valid_desktop_id("org.example.App"));
+        // Bidi override in a stored printer name is stripped, so
+        // the rendered name is the name acted on.
+        let cfg = Config::parse("[printers]\ndefault = \"hp\u{202e}evil\"\n").unwrap();
+        assert_eq!(Settings::from_config(&cfg).default_printer, "hpevil");
+        // DND is a stored preference: per-setting and category
+        // reset must reach it (it was missing from both).
+        let mut s = Settings::default();
+        s.do_not_disturb = true;
+        assert!(reset_setting(&mut s, "notifications.dnd"));
+        assert!(!s.do_not_disturb);
+        s.do_not_disturb = true;
+        assert!(category_setting_ids(Category::Sound).contains(&"notifications.dnd"));
+        reset_category(&mut s, Category::Sound);
+        assert!(!s.do_not_disturb);
+        // Every category id resets, and ids are unique across
+        // categories (no preference owned by two categories).
+        let mut seen = std::collections::BTreeSet::new();
+        for cat in Category::ALL {
+            for id in category_setting_ids(cat) {
+                assert!(seen.insert(*id), "duplicate reset id {id}");
+                let mut s = Settings::default();
+                assert!(reset_setting(&mut s, id), "{id} not resettable");
+            }
+        }
+        // Sensitive/secret classification covers agent access and
+        // passphrase-shaped ids; boolean policy rows stay visible.
+        assert!(is_sensitive("privacy.agent_access"));
+        assert!(is_sensitive("privacy.nearby_discoverable"));
+        assert!(is_secret_id("wifi.passphrase"));
+        assert!(is_secret_id("ext.vpn.psk"));
+        assert!(!is_secret_id("accounts.require_password_on_wake"));
     }
 }
