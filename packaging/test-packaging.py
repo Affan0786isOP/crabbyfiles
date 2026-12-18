@@ -9,6 +9,8 @@ where:
 - check-suite-catalog.py passes, and fails on a mutated fixture
   (catalog row removed, stale exe added to the .iss) so the
   drift guard itself is tested, not just trusted;
+- assets/check-icons.py passes, and fails on a fixture with a
+  wrong-size ladder PNG and a missing suite SVG;
 - packaging/distro/validate-distro.sh passes;
 - packaging/aur/check-aur.py passes, and fails on a desynced
   .SRCINFO fixture (static PKGBUILD check only -- makepkg/namcap
@@ -243,6 +245,29 @@ def test_checker(rows, tmp):
     proc = android_on_fixture()
     check(proc.returncode == 1 and "FRAME_ACK" in proc.stdout,
           "android lockstep check fails on drifted FRAME_ACK")
+    proc = run([sys.executable, "assets/check-icons.py"])
+    check(proc.returncode == 0,
+          f"icon asset check passes ({proc.stdout.strip()})")
+    icons_fixture = tmp / "icons-fixture"
+    shutil.copytree(ROOT / "assets", icons_fixture / "assets")
+    (icons_fixture / "crates/crabby-suite-ui/src").mkdir(parents=True)
+    shutil.copy(ROOT / "crates/crabby-suite-ui/src/icons.rs",
+                icons_fixture / "crates/crabby-suite-ui/src/icons.rs")
+    def icons_on_fixture():
+        return run([sys.executable,
+                    str(ROOT / "assets/check-icons.py"),
+                    "--root", str(icons_fixture)])
+    check(icons_on_fixture().returncode == 0,
+          "icon asset check passes on unmutated fixture")
+    # Wrong-size re-export + a dropped suite SVG must both fail.
+    shutil.copy(icons_fixture / "assets/icons/crabbyfiles-16.png",
+                icons_fixture / "assets/icons/crabbyfiles-256.png")
+    (icons_fixture / "assets/icons/suite/crabby-files.svg").unlink()
+    proc = icons_on_fixture()
+    check(proc.returncode == 1
+          and "crabbyfiles-256.png" in proc.stdout
+          and "crabby-files.svg" in proc.stdout,
+          "icon asset check fails on wrong-size PNG + missing suite SVG")
     proc = run([sys.executable, "brand/check-brand.py"])
     check(proc.returncode == 0,
           f"brand asset check passes ({proc.stdout.strip()})")
