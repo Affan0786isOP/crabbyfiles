@@ -95,9 +95,9 @@ pub use looking_glass::{
 };
 pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
-    execute_delete_prefix, inspect_prefix, plan_create_prefix, plan_delete_prefix, ManagedPrefix,
-    PrefixArch, PrefixDeleteReport, PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan,
-    PrefixRegistry,
+    execute_create_prefix, execute_delete_prefix, inspect_prefix, plan_create_prefix,
+    plan_delete_prefix, ManagedPrefix, PrefixArch, PrefixCreateReport, PrefixDeleteReport,
+    PrefixHealth, PrefixInspection, PrefixKind, PrefixPlan, PrefixRegistry,
 };
 pub use probe::{
     apply_probed_version, parse_version_output, plan_version_probe, read_proton_version_file,
