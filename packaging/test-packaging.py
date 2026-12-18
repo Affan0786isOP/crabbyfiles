@@ -824,7 +824,10 @@ def test_workflow_wiring():
                 "crates/ui/src/plugin.rs",
                 "crates/ui/src/plugin_wasm.rs",
                 # check-brand.py pins brand size/inventory claims.
-                "brand/**"]
+                "brand/**",
+                # check-release-facts.py pins every relative
+                # link/anchor in root public docs + docs/*.md.
+                "docs/**", "CHANGELOG.md", "CONTRIBUTORS.md"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and

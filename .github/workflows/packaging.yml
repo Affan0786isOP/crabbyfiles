@@ -80,6 +80,9 @@ on:
       - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "CONTRIBUTORS.md"
   pull_request:
     paths:
       - ".gitattributes"
@@ -119,6 +122,9 @@ on:
       - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
+      - "docs/**"
+      - "CHANGELOG.md"
+      - "CONTRIBUTORS.md"
   workflow_dispatch:
     inputs:
       full_installer:
