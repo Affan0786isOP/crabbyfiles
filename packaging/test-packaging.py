@@ -776,6 +776,30 @@ def test_macos(rows, tmp):
         check(proc.returncode == 2,
               f"macos: {label} refused rc2")
 
+    # Output-dir guard: the bundle rm -rf must never land
+    # through a symlink or in a system dir. A symlinked --out
+    # previously deleted the existing CrabbyFiles.app inside
+    # the link target (rc0); //etc/... was accepted outright.
+    victim = tmp / "mac-victim"
+    (victim / "CrabbyFiles.app").mkdir(parents=True)
+    (victim / "CrabbyFiles.app/keep.txt").write_text("keep\n")
+    out_link = tmp / "mac-out-link"
+    out_link.symlink_to(victim, target_is_directory=True)
+    out_file = tmp / "mac-out-file"
+    out_file.write_text("not a dir\n")
+    for out_arg, label in (
+            (str(out_link), "symlinked --out"),
+            ("//etc/crabby-probe-out", "doubled-slash system --out"),
+            ("/usr/local/crabby-probe-out", "system --out"),
+            (f"{tmp}/../mac-apps", "dot-component --out"),
+            (str(out_file), "existing-file --out")):
+        proc = run(["sh", "packaging/macos/make-app.sh",
+                    str(bins / "crabbyfiles"), f"--out={out_arg}"])
+        check(proc.returncode == 2,
+              f"macos: {label} refused rc2 ({proc.stderr})")
+    check((victim / "CrabbyFiles.app/keep.txt").read_text() == "keep\n",
+          "macos: symlinked --out victim bundle intact")
+
 
 
 def test_portable_zips(rows, tmp):
@@ -858,6 +882,24 @@ def test_portable_zips(rows, tmp):
         proc = run(["sh", mac, *args])
         check(proc.returncode == rc if rc else proc.returncode != 0,
               f"macos zip: {label} refused")
+
+    # A planted dist/ symlink must not redirect the stage
+    # rm -rf into its target (previously deleted the
+    # same-named stage dir inside the victim, rc0).
+    zip_victim = tmp / "zip-victim"
+    (zip_victim / "crabbyfiles-macos-arm64").mkdir(parents=True)
+    (zip_victim / "crabbyfiles-macos-arm64/keep.txt").write_text("keep\n")
+    shutil.rmtree(fix / "dist")
+    (fix / "dist").symlink_to(zip_victim, target_is_directory=True)
+    proc = run(["sh", mac, str(bins / "crabbyfiles"), "arm64"])
+    check(proc.returncode == 2,
+          f"macos zip: symlinked dist refused rc2 ({proc.stderr})")
+    check((zip_victim / "crabbyfiles-macos-arm64/keep.txt")
+          .read_text() == "keep\n",
+          "macos zip: symlinked dist victim stage intact")
+    check(not (zip_victim / "crabbyfiles-macos-arm64.zip").exists(),
+          "macos zip: no zip written through symlinked dist")
+    (fix / "dist").unlink()
 
     # Windows zip (cross script, SKIP_BUILD): exe + DLL side by
     # side under the versioned stage dir, docs staged, version

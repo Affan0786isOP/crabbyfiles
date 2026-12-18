@@ -23,7 +23,7 @@
 # drag the bundles they want to /Applications.
 set -eu
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 BIN="" ARCH="" SUITE_ARG=""
 # Strict args: a repeated suite/apps selection, an empty
 # --apps= value, or --help mixed with other args must refuse
@@ -57,6 +57,67 @@ else
     NAME="crabbyfiles-macos-$ARCH"
 fi
 DIST="$ROOT/dist"
+
+# The stage dir under dist/ is rm -rf-deleted and rewritten:
+# a planted dist/ symlink in a checkout would delete the
+# same-named stage dir inside its target. Same output-dir
+# guard as make-app.sh: no system directories, no
+# doubled-slash/dot spellings, no symlinked components (the
+# macOS /tmp, /var, /etc links to private/* excepted, with
+# the resolved path re-checked).
+check_system_out() { # $1 = absolute output dir
+    case "$1" in
+        /|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|\
+        /home|/lib|/lib/*|/lib64|/lib64/*|/opt|/opt/*|/private|\
+        /private/etc|/private/etc/*|/private/root|/private/root/*|\
+        /private/tmp|/private/var|/proc|/proc/*|/root|/root/*|\
+        /sbin|/sbin/*|/sys|/sys/*|/tmp|/usr|/usr/*|/Users|/var|\
+        /System|/System/*|/Library|/Library/*)
+            echo "error: refusing system directory as output dir: $1" >&2
+            exit 2 ;;
+    esac
+}
+guard_out_dir() { # $1 = output dir; sets GUARDED_OUT
+    _out=$1
+    case "$_out" in
+        ''|-*|*//*|.|..|./*|../*|*/.|*/..|*/./*|*/../*)
+            echo "error: refusing unsafe output dir: '$_out'" >&2; exit 2 ;;
+    esac
+    [ "$_out" = / ] || _out=${_out%/}
+    case "$_out" in
+        /*) ;;
+        *) _out="$(pwd -P)/$_out" ;;
+    esac
+    check_system_out "$_out"
+    _p=""; _rest=${_out#/}
+    while [ -n "$_rest" ]; do
+        case "$_rest" in
+            */*) _comp=${_rest%%/*}; _rest=${_rest#*/} ;;
+            *) _comp=$_rest; _rest="" ;;
+        esac
+        [ -n "$_comp" ] || continue
+        _p="$_p/$_comp"
+        if [ -L "$_p" ]; then
+            case "$_p:$(readlink "$_p")" in
+                /tmp:private/tmp|/var:private/var|/etc:private/etc) ;;
+                *) echo "error: refusing symlinked output dir component: $_p" >&2
+                   exit 2 ;;
+            esac
+        fi
+    done
+    _exist=$_out
+    while [ ! -d "$_exist" ]; do _exist=$(dirname "$_exist"); done
+    _resolved=$(cd "$_exist" 2>/dev/null && pwd -P) || {
+        echo "error: cannot resolve output dir: $_out" >&2; exit 2; }
+    check_system_out "$_resolved${_out#"$_exist"}"
+    if [ -e "$_out" ] && [ ! -d "$_out" ]; then
+        echo "error: output dir exists and is not a directory: $_out" >&2
+        exit 2
+    fi
+    GUARDED_OUT=$_out
+}
+guard_out_dir "$DIST"
+DIST=$GUARDED_OUT
 STAGE="$DIST/$NAME"
 
 command -v zip >/dev/null 2>&1 || { echo "zip not found in PATH" >&2; exit 1; }
