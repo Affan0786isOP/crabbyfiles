@@ -241,6 +241,36 @@ a network service or MCP endpoint.
   (1,000 entries, details truncated), and full-text search
   audits query length only, never query text.
 
+## Hardening (Leap-5 release readiness)
+
+- No-clobber store open: a fresh store is created only when
+  nothing is at `--store`; a corrupt/truncated/unreadable file,
+  a directory, or a dangling symlink there is refused and left
+  byte-identical for repair (never replaced by an empty store).
+  A note record without its body record is corruption, not an
+  empty note.
+- Save validation mirrors every loader rule (attachment record
+  validity, reminder range, unique ids, referential integrity,
+  `next-id` ahead), so no mutation path — GUI, import, sync
+  apply, agent — can persist a store that bricks on relaunch.
+- Import: front-matter timestamps are exact-width RFC 3339
+  with real calendar days and a capped epoch (hostile values
+  are dropped, never overflow); folder import preflights the
+  store caps (notes/notebooks/attachments/serialized bytes)
+  before inserting anything or copying attachment files.
+- Sync: the state sidecar must carry its device record (a
+  truncated sidecar is corrupt, not a fresh device);
+  `save_state` refuses to write a sidecar the loader would
+  reject (e.g. an overlong `CRABBY_NOTES_DEVICE`); a sync round
+  preflights device-id validity and known-id/manifest caps
+  before mutating or publishing; blobs require each singleton
+  record exactly once with strict 0/1 flags; conflict-copy
+  titles truncate to the store title cap. Atomic writes fsync
+  the parent directory.
+- Editor undo/redo snapshots are byte-budgeted (8 MiB per
+  buffer), not just count-capped, so editing a near-cap note
+  cannot pin ~100 whole-buffer copies.
+
 ## Not yet (honest stubs)
 
 - Reminders do not fire while the app is closed (no daemon /
@@ -254,6 +284,10 @@ a network service or MCP endpoint.
   `move_note` verb (the panel says so when truncated).
 - Sort order and panel state are session state, not persisted
   preferences.
+- Folder sync refuses libraries past the sync-state cap
+  (100,000 notes) or manifest cap (200,000 records incl.
+  tombstones) rather than writing unloadable state; the store
+  itself holds up to 200,000 notes.
 
 ## Tests
 

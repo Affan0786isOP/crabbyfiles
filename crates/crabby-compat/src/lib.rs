@@ -27,6 +27,7 @@
 //!   the machine.
 
 pub mod association;
+pub mod clipboard_bridge;
 pub mod daemon;
 pub mod detection;
 pub mod exec;
@@ -53,6 +54,7 @@ pub mod virtio_serial;
 pub mod vm;
 pub mod vmimage;
 pub mod vmstore;
+pub mod window_feed;
 
 pub use association::{
     association_status, decide_open, install_association, parse_lnk_target, uninstall_association,

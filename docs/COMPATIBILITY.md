@@ -152,8 +152,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   a swtpm Unix socket — Windows 11's stated UEFI/Secure
   Boot/TPM requirements, with a warning when a Windows spec
   plans none of them. Paths are validated absolute/argv-safe;
-  `vm-run --execute` refuses TPM specs until a guarded swtpm
-  supervisor lands and refuses firmware specs whose code/vars
+  `vm-run --execute` spawns the guarded swtpm supervisor for
+  TPM specs (see below; without `--tpm-state-dir` it still
+  refuses) and refuses firmware specs whose code/vars
   files do not both exist. Plan-level only: no QEMU, OVMF, or
   swtpm on this VM, no guest boot verified. Clipboard policy (direction + 1 MiB cap),
   per-guest-window lifecycle, and snapshot/rollback gating on a
@@ -401,11 +402,15 @@ refuse to launch, and `assoc decide` stays decision-only.
   empty titles, and clipboard seam bytes are announced only
   as validated text or validated PNG — binary/invalid
   payloads are skipped and counted, and a file list is never
-  inferred from seam bytes. Protocol gap: there is no
-  unfocus/focus-clear message, so clearing focus while a
-  window stays open announces nothing and the host keeps the
-  last focused window until another window is focused or
-  the focused window closes.
+  inferred from seam bytes. Focus clearing is a first-class
+  message (`WindowFocusCleared`, kind 11): the daemon diff
+  announces it when focus clears while the window stays open
+  (closing the focused window clears host-side focus by
+  itself), the host session validator tracks the focused
+  window and holds the message to the WINDOWS cap
+  (idempotent when nothing is focused), the client outbound
+  check mirrors it, and `guest-agent client --focus-clear`
+  scripts it.
   Honest capability model: heartbeat is always real; windows
   and clipboard caps are offered only with their operator
   seams configured (`--windows-feed` file an external
@@ -413,7 +418,44 @@ refuse to launch, and `assoc decide` stays decision-only.
   bridge syncs) because this pure-std build has no display
   protocol — the agent never invents windows or clipboard
   contents, drag-and-drop is not offered, and inbound
-  drag-drop offers are recorded, never materialized. What
+  drag-drop offers are recorded, never materialized. The feed
+  file itself now has an in-tree producer
+  (`window_feed.rs`, CLI `crabby-guest-agent feed --from
+  wmctrl|sway|hyprland [--input FILE] [--out FILE]
+  [--execute]`): strict parsers for `wmctrl -l` (no focus
+  field exists, so none is invented), `swaymsg -t get_tree`
+  (scratchpad skipped), and `hyprctl clients -j`
+  (hidden/unmapped skipped, 64-bit addresses fold to the
+  protocol id, collisions refuse), titles sanitized and
+  truncated to the protocol cap, bounded input (4 MiB,
+  fifo/symlink-safe file read), dry-run print by default and
+  an atomic 0600 write with symlinked parent/target refusal
+  on `--execute`. The agent never spawns the enumerator; an
+  operator or guest service pipes its output in. Evidence is
+  fixture enumerator text round-tripping through the daemon
+  feed parser. The clipboard seam likewise now has an
+  in-tree bridge (`clipboard_bridge.rs`, CLI
+  `crabby-guest-agent clipboard --from xclip|xsel|wl
+  [--input FILE] [--out FILE] [--execute]` and
+  `clipboard --apply xclip|xsel|wl --seam FILE`): intake
+  bytes piped from a real clipboard reader (`xclip
+  -selection clipboard -o`, `xsel --clipboard --output`,
+  `wl-paste --no-newline`) are validated against exactly
+  what the daemon will announce (non-empty, 1 MiB seam cap,
+  validated text or PNG; binary/control/truncated-PNG
+  intake refuses here instead of being skipped and counted
+  by the daemon) and written atomically at 0600 with
+  symlinked parent/target refusal; dry-run reports byte
+  count and format only, never contents. The apply side
+  prints the exact format-aware writer command for the
+  seam's current bytes (`xclip -selection clipboard -i`,
+  `-t image/png` for PNG; `wl-copy [--type image/png]`;
+  `xsel` is text-only, so a PNG apply-plan for it refuses)
+  with the seam path shell-quoted, and runs nothing. The
+  agent never spawns a clipboard tool in either direction.
+  Evidence is fixture intake bytes and apply-plan strings;
+  no real `xclip`/`xsel`/`wl-clipboard` run has been
+  verified. What
   remains owed: a native display-protocol enumerator/clipboard
   inside the guest (replacing the seams) and live verification
   — no live guest channel has been verified; evidence is the

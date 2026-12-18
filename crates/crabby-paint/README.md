@@ -19,8 +19,12 @@ recent colours, adjustments (invert/grayscale/sepia/blur/
 sharpen/brightness/contrast/saturation), flip/rotate,
 studio tools in the library/agent API (symmetry painting,
 arrow/Bézier shapes, clone stamp, smudge, trim/border,
-grid/guide snap, export-preset sizing; no GUI toolbar tools
-for these yet), bounded undo/redo, zoom, a Brush dynamics panel (presets plus
+grid/guide snap, export-preset sizing) and pro tools in the
+library/agent API (perspective warp/lens distortion, path
+simplify/smooth/text-on-path layout, ordered + extra
+error-diffusion dithering, animation frames/onion skin,
+seamless tiling, diffusion inpainting, measurement/rulers/
+guides; no GUI toolbar tools for these yet), bounded undo/redo, zoom, a Brush dynamics panel (presets plus
 opacity/velocity-thinning/taper/stabilizer/spacing sliders,
 fill tolerance and gradient angle, wired into the live stroke
 path), layered `.crabbypaint` project save/reopen, and flattened

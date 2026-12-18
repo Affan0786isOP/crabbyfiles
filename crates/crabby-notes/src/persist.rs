@@ -675,12 +675,15 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     .get(&id)
                     .ok_or_else(|| at(format!("revision-tag for unknown revision {id}")))?;
                 let revision = &mut store.revisions[idx];
-                if revision.tags.len() >= MAX_TAGS_PER_RECORD {
-                    return Err(at(format!(
-                        "more than {MAX_TAGS_PER_RECORD} tags on revision {id}"
-                    )));
+                if !revision.tags.contains(&tag) {
+                    if revision.tags.len() >= MAX_TAGS_PER_RECORD {
+                        return Err(at(format!(
+                            "more than {MAX_TAGS_PER_RECORD} tags on revision {id}"
+                        )));
+                    }
+                    revision.tags.push(tag);
+                    revision.tags.sort();
                 }
-                revision.tags.push(tag);
             }
             "revision-attachment" if fields.len() == 8 => {
                 attachment_total += 1;
@@ -774,6 +777,15 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
     if !have_next_id {
         return Err(fmt_err("missing next-id record"));
     }
+    // The serializer writes exactly one body record per note; a
+    // note without one is a truncated/corrupt file, not an empty
+    // note. Loading it as empty would let the next autosave make
+    // the loss permanent and invisible.
+    for note in &store.notes {
+        if !seen_body.contains(&note.id) {
+            return Err(fmt_err(format!("missing body record for note {}", note.id)));
+        }
+    }
     // Referential integrity + next_id must stay ahead of every id.
     let notebook_ids: HashSet<Id> = store.notebooks.iter().map(|n| n.id).collect();
     for note in &store.notes {
@@ -814,22 +826,72 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
 }
 
 /// Refuse to write a store the loader would reject: in-memory
-/// mutation paths (GUI typing, model callers) have no field
-/// caps of their own, and persisting an oversized title/body/
-/// tag would brick the store file on next launch. The existing
-/// file is left untouched when this refuses.
-fn validate_store_caps(store: &Store) -> Result<()> {
+/// mutation paths (GUI typing, import, sync apply, model
+/// callers) have no field caps of their own, and persisting a
+/// record the loader rejects would brick the store file on next
+/// launch. This mirrors every structural rule in
+/// [`deserialize_store`] — field caps, attachment record
+/// validity, reminder range, globally unique ids (revision
+/// attachment ids may repeat across revisions, never within
+/// one), referential integrity, and `next_id` ahead of every
+/// id. The existing file is left untouched when this refuses.
+fn validate_store_for_save(store: &Store) -> Result<()> {
     if store.notebooks.len() > MAX_NOTEBOOKS
         || store.notes.len() > MAX_NOTES
         || store.revisions.len() > MAX_REVISIONS
     {
         return Err(fmt_err("store record count over cap; refusing to save"));
     }
+    if store.next_id == 0 || store.next_id > u64::MAX - 1_000_000 {
+        return Err(fmt_err("next-id out of range; refusing to save"));
+    }
+    let mut seen_ids: HashSet<Id> = HashSet::new();
+    let mut claim = |id: Id| -> Result<()> {
+        if id == 0 || id > u64::MAX - 1_000_000 || !seen_ids.insert(id) {
+            return Err(fmt_err(format!(
+                "duplicate or out-of-range id {id}; refusing to save"
+            )));
+        }
+        Ok(())
+    };
+    let check_attachment = |att: &Attachment| -> Result<()> {
+        if att.size_bytes > MAX_ATTACHMENT_SIZE_BYTES
+            || !valid_mime(&att.mime)
+            || att
+                .sha256_hex
+                .as_deref()
+                .is_some_and(|h| !valid_sha256_hex(h))
+            || !valid_file_name(&att.file_name)
+            || !valid_recorded_rel_path(&att.relative_path)
+        {
+            return Err(fmt_err(
+                "invalid attachment record; refusing to save a store the loader would reject",
+            ));
+        }
+        Ok(())
+    };
+    let mut attachments = 0usize;
     for nb in &store.notebooks {
+        claim(nb.id)?;
         check_len("notebook name", &nb.name, MAX_SHORT_FIELD_BYTES)?;
     }
-    let mut attachments = 0usize;
+    let notebook_ids: HashSet<Id> = store.notebooks.iter().map(|n| n.id).collect();
     for note in &store.notes {
+        claim(note.id)?;
+        if note
+            .notebook_id
+            .is_some_and(|nb| !notebook_ids.contains(&nb))
+        {
+            return Err(fmt_err(format!(
+                "note {} references missing notebook; refusing to save",
+                note.id
+            )));
+        }
+        if note.reminder.is_some_and(|r| !valid_reminder_at(r.at)) {
+            return Err(fmt_err(
+                "reminder out of range; refusing to save a store the loader would reject",
+            ));
+        }
         check_len("note title", &note.title, MAX_SHORT_FIELD_BYTES)?;
         check_len("note body", &note.body, MAX_BODY_BYTES)?;
         if note.tags.len() > MAX_TAGS_PER_RECORD
@@ -843,8 +905,29 @@ fn validate_store_caps(store: &Store) -> Result<()> {
             check_len("tag", tag, MAX_SHORT_FIELD_BYTES)?;
         }
         attachments += note.attachments.len();
+        for att in &note.attachments {
+            claim(att.id)?;
+            check_attachment(att)?;
+        }
     }
+    let note_ids: HashSet<Id> = store.notes.iter().map(|n| n.id).collect();
     for revision in &store.revisions {
+        claim(revision.id)?;
+        if !note_ids.contains(&revision.note_id) {
+            return Err(fmt_err(format!(
+                "revision {} references missing note; refusing to save",
+                revision.id
+            )));
+        }
+        if revision
+            .notebook_id
+            .is_some_and(|nb| !notebook_ids.contains(&nb))
+        {
+            return Err(fmt_err(format!(
+                "revision {} references missing notebook; refusing to save",
+                revision.id
+            )));
+        }
         check_len("revision title", &revision.title, MAX_SHORT_FIELD_BYTES)?;
         check_len("revision body", &revision.body, MAX_BODY_BYTES)?;
         if let Some(label) = &revision.label {
@@ -861,9 +944,25 @@ fn validate_store_caps(store: &Store) -> Result<()> {
             check_len("tag", tag, MAX_SHORT_FIELD_BYTES)?;
         }
         attachments += revision.attachments.len();
+        let mut revision_att_ids: HashSet<Id> = HashSet::new();
+        for att in &revision.attachments {
+            if att.id == 0 || att.id > u64::MAX - 1_000_000 || !revision_att_ids.insert(att.id) {
+                return Err(fmt_err(
+                    "duplicate or out-of-range revision attachment id; refusing to save",
+                ));
+            }
+            check_attachment(att)?;
+        }
     }
     if attachments > MAX_ATTACHMENTS_TOTAL {
         return Err(fmt_err("attachment count over cap; refusing to save"));
+    }
+    if let Some(max_id) = seen_ids.iter().max() {
+        if store.next_id <= *max_id {
+            return Err(fmt_err(
+                "next-id is not ahead of existing ids; refusing to save",
+            ));
+        }
     }
     Ok(())
 }
@@ -888,7 +987,7 @@ pub fn save_store(store: &Store, path: &Path) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "store".into());
-    validate_store_caps(store)?;
+    validate_store_for_save(store)?;
     let bytes = serialize_store(store);
     if bytes.len() as u64 > MAX_STORE_BYTES {
         return Err(fmt_err(format!(
@@ -939,6 +1038,28 @@ pub fn load_store(path: &Path) -> Result<Store> {
     let bytes = read_file_capped(path, MAX_STORE_BYTES, "store file")?;
     let text = String::from_utf8(bytes).map_err(|_| fmt_err("store file is not valid UTF-8"))?;
     deserialize_store(&text)
+}
+
+/// Open the store at `path`, creating an empty one only when
+/// nothing is there. Anything already present — a corrupt or
+/// truncated file, a directory, a dangling symlink, an
+/// unreadable file — is an error and is left byte-for-byte
+/// untouched: treating "cannot stat/load" as "absent" and
+/// writing a fresh empty store over it would destroy the very
+/// data the user needs to repair. (`Path::exists` returns
+/// false on permission errors and dangling symlinks, so it
+/// must not gate creation.) Returns the store and whether it
+/// was newly created.
+pub fn load_or_create_store(path: &Path) -> Result<(Store, bool)> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let store = Store::new();
+            save_store(&store, path)?;
+            Ok((store, true))
+        }
+        Err(e) => Err(StoreError::Io(e)),
+        Ok(_) => Ok((load_store(path)?, false)),
+    }
 }
 
 // ----- markdown import / export -----
@@ -1209,35 +1330,58 @@ fn parse_attachment_line(value: &str) -> Option<ImportedAttachment> {
     })
 }
 
+/// Sane imported-timestamp ceiling: 9999-12-31T23:59:59Z, the
+/// last instant the exporter's RFC 3339 form can name. A
+/// front-matter epoch past it is bogus/hostile, not a date.
+const MAX_IMPORTED_AT: i64 = 253_402_300_799;
+
 /// Parse an RFC 3339 UTC timestamp (`2023-11-14T22:13:20Z`,
 /// optional fractional seconds) to Unix seconds. Only the `Z`
-/// form our own exporter writes; anything else is `None`.
+/// form our own exporter writes, with a real calendar day and
+/// in-range clock fields; anything else is `None`. Field
+/// widths are exact so a hostile year cannot overflow the
+/// civil-date arithmetic.
 fn parse_rfc3339_utc(s: &str) -> Option<i64> {
     let s = yaml_unquote(s);
     let (date, time) = s.split_once('T')?;
     let time = time.strip_suffix('Z')?;
     let time = time.split('.').next()?;
+    let digits = |part: &str, width: usize| -> Option<i64> {
+        (part.len() == width && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())?
+    };
     let mut d = date.split('-');
-    let (year, month, day): (i64, i64, i64) = (
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
-        d.next()?.parse().ok()?,
+    let (year, month, day) = (
+        digits(d.next()?, 4)?,
+        digits(d.next()?, 2)?,
+        digits(d.next()?, 2)?,
     );
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if d.next().is_some() || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day) {
         return None;
     }
     let mut t = time.split(':');
-    let (hh, mm, ss): (i64, i64, i64) = (
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
-        t.next()?.parse().ok()?,
+    let (hh, mm, ss) = (
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
     );
     if t.next().is_some() || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
     // Days since the epoch (Howard Hinnant's civil algorithm).
     let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = (month + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
@@ -1248,7 +1392,9 @@ fn parse_rfc3339_utc(s: &str) -> Option<i64> {
 
 /// A front-matter timestamp: epoch seconds, sane range only.
 fn parse_epoch(s: &str) -> Option<i64> {
-    s.parse::<i64>().ok().filter(|v| *v >= 0)
+    s.parse::<i64>()
+        .ok()
+        .filter(|v| (0..=MAX_IMPORTED_AT).contains(v))
 }
 
 pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote {
@@ -1847,6 +1993,88 @@ fn import_fallback_title(path: &Path) -> String {
 /// Import every `.md` / `.markdown` file directly inside `dir`
 /// (sorted by file name for determinism). Returns imported ids.
 /// Bounded and symlink-refusing: see [`collect_import_files`].
+/// Refuse a whole-folder import up front when applying it
+/// would push the store past a loader cap (notes, notebooks,
+/// attachments, serialized bytes). Without this the import
+/// mutated the store (and copied attachment files) and only
+/// the subsequent save refused, leaving an unsavable in-memory
+/// library. Nothing is inserted or copied when this errors.
+fn check_import_fits(store: &Store, parsed: &[ImportedNote]) -> Result<()> {
+    if store.notes.len() + parsed.len() > MAX_NOTES {
+        return Err(fmt_err(format!(
+            "import of {} notes would exceed the {MAX_NOTES}-note store cap; nothing imported",
+            parsed.len()
+        )));
+    }
+    let mut new_notebooks: HashSet<String> = HashSet::new();
+    for imported in parsed {
+        if let Some(name) = &imported.notebook_name {
+            if !store
+                .notebooks
+                .iter()
+                .any(|n| n.name.eq_ignore_ascii_case(name))
+            {
+                new_notebooks.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    if store.notebooks.len() + new_notebooks.len() > MAX_NOTEBOOKS {
+        return Err(fmt_err(format!(
+            "import would exceed the {MAX_NOTEBOOKS}-notebook store cap; nothing imported"
+        )));
+    }
+    let existing_attachments: usize = store
+        .notes
+        .iter()
+        .map(|n| n.attachments.len())
+        .sum::<usize>()
+        + store
+            .revisions
+            .iter()
+            .map(|r| r.attachments.len())
+            .sum::<usize>();
+    let imported_attachments: usize = parsed
+        .iter()
+        .flat_map(|n| &n.attachments)
+        .filter(|att| {
+            valid_recorded_rel_path(&att.relative_path)
+                && att.size_bytes <= MAX_ATTACHMENT_SIZE_BYTES
+                && valid_mime(&att.mime)
+        })
+        .count();
+    if existing_attachments + imported_attachments > MAX_ATTACHMENTS_TOTAL {
+        return Err(fmt_err(format!(
+            "import would exceed the {MAX_ATTACHMENTS_TOTAL}-attachment store cap; nothing imported"
+        )));
+    }
+    // Serialized-size estimate with exact escape expansion for
+    // bodies/titles/tags plus generous per-record overhead.
+    fn escaped_len(s: &str) -> usize {
+        s.len()
+            + s.bytes()
+                .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
+                .count()
+    }
+    let mut projected = serialize_store(store).len() as u64;
+    for imported in parsed {
+        projected += 512
+            + escaped_len(&imported.title) as u64
+            + escaped_len(&imported.body) as u64
+            + imported
+                .tags
+                .iter()
+                .map(|t| escaped_len(t) as u64 + 16)
+                .sum::<u64>()
+            + (imported.attachments.len() as u64) * 512;
+        if projected > MAX_STORE_BYTES {
+            return Err(fmt_err(format!(
+                "import would exceed the {MAX_STORE_BYTES}-byte store cap; nothing imported"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn import_markdown_dir(store: &mut Store, dir: &Path, now: i64) -> Result<Vec<Id>> {
     let files = collect_import_files(dir)?;
     // Read everything before inserting anything, so a read/cap
@@ -1856,6 +2084,7 @@ pub fn import_markdown_dir(store: &mut Store, dir: &Path, now: i64) -> Result<Ve
         let text = read_import_markdown(path)?;
         parsed.push(parse_imported_markdown(&text, &import_fallback_title(path)));
     }
+    check_import_fits(store, &parsed)?;
     let mut ids = Vec::new();
     for imported in parsed {
         ids.push(import_into(store, imported, now));
@@ -1984,6 +2213,7 @@ pub fn import_markdown_dir_with_attachments(
         let text = read_import_markdown(path)?;
         parsed.push(parse_imported_markdown(&text, &import_fallback_title(path)));
     }
+    check_import_fits(store, &parsed)?;
     let mut report = ImportReport::default();
     let mut done: HashSet<PathBuf> = HashSet::new();
     let mut attachment_count = 0usize;
@@ -2863,5 +3093,149 @@ mod tests {
         assert!(deserialize_store(&unknown).is_err());
         let range = text.replace("1800000000", "99999999999");
         assert!(deserialize_store(&range).is_err());
+    }
+
+    #[test]
+    fn load_or_create_never_clobbers_existing_path() {
+        let root = std::env::temp_dir().join(format!("crabby-notes-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.txt");
+        // Absent: created empty, then loaded as-is.
+        let (store, created) = load_or_create_store(&path).unwrap();
+        assert!(created && store.notes.is_empty());
+        let (again, created) = load_or_create_store(&path).unwrap();
+        assert!(!created && again.notes.is_empty());
+        // Corrupt/truncated/empty: refused, bytes untouched.
+        for junk in [
+            b"".as_slice(),
+            b"crabby-notes-store\tv2\nnext-id\t2\nnote\t1".as_slice(),
+            b"not a store\n".as_slice(),
+        ] {
+            std::fs::write(&path, junk).unwrap();
+            assert!(load_or_create_store(&path).is_err(), "{junk:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), junk, "no clobber");
+        }
+        // A directory at the store path is refused, not replaced.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_or_create_store(&path).is_err());
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_or_create_preserves_dangling_symlink() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-open-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.txt");
+        std::os::unix::fs::symlink(root.join("missing-target"), &path).unwrap();
+        assert!(load_or_create_store(&path).is_err());
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling link preserved, not replaced by an empty store"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_body_record_is_corruption_not_empty_note() {
+        let text = format!(
+            "{HEADER}\nnext-id\t3\nnote\t1\t-\t0\t0\t0\t1\t1\t\tT\nnote\t2\t-\t0\t0\t0\t1\t1\t\tU\nbody\t2\tx\n"
+        );
+        assert!(deserialize_store(&text).is_err());
+    }
+
+    #[test]
+    fn save_refuses_structurally_unloadable_store_untouched() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-save-struct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.txt");
+        let good = demo_store(1_700_000_000);
+        save_store(&good, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Each mutation is one the loader would reject; save
+        // must refuse and leave the good file byte-identical.
+        let mut bad_mime = good.clone();
+        bad_mime.notes[0].attachments.push(Attachment {
+            id: 900_001,
+            file_name: "a.png".into(),
+            mime: "not a mime".into(),
+            size_bytes: 1,
+            sha256_hex: Some("zz".into()),
+            relative_path: "../escape.png".into(),
+        });
+        bad_mime.next_id = 900_002;
+        let mut dup_id = good.clone();
+        dup_id.notes[1].id = dup_id.notes[0].id;
+        let mut dangling = good.clone();
+        dangling.notes[0].notebook_id = Some(424_242);
+        let mut bad_reminder = good.clone();
+        bad_reminder.notes[0].reminder = Some(Reminder {
+            at: i64::MAX,
+            done: false,
+        });
+        let mut stale_next = good.clone();
+        stale_next.next_id = 1;
+        for bad in [bad_mime, dup_id, dangling, bad_reminder, stale_next] {
+            assert!(save_store(&bad, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            // And the in-memory form really is unloadable.
+            assert!(deserialize_store(&serialize_store(&bad)).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hostile_front_matter_timestamps_are_dropped_not_overflow() {
+        for md in [
+            "---\ncreated: \"999999999999999999-01-01T00:00:00Z\"\n---\n\nx\n",
+            "---\ncreated: \"2023-02-31T00:00:00Z\"\n---\n\nx\n",
+            "---\ncreated: \"2023-01-01T-5:00:00Z\"\n---\n\nx\n",
+            "---\ncreated_at: 9223372036854775807\n---\n\nx\n",
+            "---\nreminder: \"999999999999999999-01-01T00:00:00Z\"\n---\n\nx\n",
+        ] {
+            let imported = parse_imported_markdown(md, "fallback");
+            assert_eq!(imported.created_at, None, "{md}");
+            assert_eq!(imported.reminder, None, "{md}");
+        }
+        // Sane exporter form still parses exactly.
+        let ok = parse_imported_markdown(
+            "---\ncreated: \"2023-11-14T22:13:20Z\"\n---\n\nx\n",
+            "fallback",
+        );
+        assert_eq!(ok.created_at, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn import_preflight_refuses_over_cap_without_mutating() {
+        // A store already at the note cap (synthetic records,
+        // no bodies needed for the preflight count check).
+        let mut store = Store::new();
+        let template = {
+            let mut s = Store::new();
+            let id = s.create_note("t", "b", None, 1);
+            s.note(id).unwrap().clone()
+        };
+        store.notes = (0..MAX_NOTES)
+            .map(|i| {
+                let mut n = template.clone();
+                n.id = i as u64 + 1;
+                n
+            })
+            .collect();
+        store.next_id = MAX_NOTES as u64 + 1;
+        let parsed = vec![parse_imported_markdown("# One more\n", "one")];
+        assert!(check_import_fits(&store, &parsed).is_err());
+        assert_eq!(store.notes.len(), MAX_NOTES);
     }
 }

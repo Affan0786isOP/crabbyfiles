@@ -964,10 +964,28 @@ app, the testing still owed before the app can be called done.
 - [ ] Persistence: green three-boot QEMU run against a built
       ISO, then LUKS variant (wrong-passphrase refusal;
       `--luks` currently refuses), then real USB proof
-- [ ] Privileged helper implementation (gate 1): polkit
-      policy, IPC, helper-side re-probing/validation, audit
-      log, security review; `execute_real` stays refused
-      until gates 1/3/5 pass
+- [x] Privileged helper validation/IPC/audit/polkit (gate 1):
+      strict sealed-manifest parser, job allowlist, helper-side
+      re-probing/identity/refusals, one-request socket IPC,
+      audit log, auth_admin policy staged in live image;
+      installer 112 tests, validate-distro OK
+- [x] Helper SO_PEERCRED peer checks + secret-fd plumbing
+      (2026-12-18, glint): exact-match allow-uid/PKEXEC_UID
+      policy before request read, peer in audit log, LUKS
+      secret only on inherited fd (redacted, bounded,
+      secret-missing/secret-unexpected refusals); installer
+      114 tests + 3 helper e2e, offline
+- [x] Helper sandbox execution backend: validated jobs run
+      against a file-backed image + target root only (real GPT
+      bytes with CRCs, config generation, locked account,
+      LUKS honestly refused); installer 116 tests
+- [x] Helper GUI polkit invocation client (2026-12-18,
+      glint): preflight before prompt, pkexec argv plan,
+      private socket dir, secret pipe fd, strict event
+      parse; installer 122 tests + 3 client e2e vs real
+      helper binary, offline (no real polkit daemon run)
+- [ ] Helper real execution backend + security review;
+      `execute_real` stays refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
       dual-boot alongside shrink vs real Windows partition,
       Secure Boot story, driver/firmware verdicts on real
@@ -1369,6 +1387,7 @@ app, the testing still owed before the app can be called done.
       fed by a real enumerator/bridge), reconnect across VM
       snapshot revert; native display-protocol enumerator
       replacing the feed/clipboard seams
+
 ## Chief Leap-14 bundles + integration catalog wiring (2026-12-18, catalog 645 -> 663)
 - [ ] Explorer Leap-14 transfer planner: transfer dialog
       Light/Dark/Glass screenshots (conflict rows,
@@ -1445,3 +1464,26 @@ app, the testing still owed before the app can be called done.
       suite::packaged_desktop_files_match_registry
       (shell run: 617 tests, this 1 failure); fix the
       packaging registry drift and re-run
+- [x] Windows-feed producer (`window_feed.rs` +
+      `crabby-guest-agent feed --from wmctrl|sway|hyprland`,
+      2026-12-18, glint): fixture enumerator output for all
+      three sources round-trips through `parse_windows_feed`;
+      malformed/duplicate/multiple-focus/fold-collision inputs
+      refuse; atomic 0600 write + symlink refusals tested;
+      compat 214 lib tests
+- [ ] Feed producer against real `wmctrl`/`swaymsg`/`hyprctl`
+      output inside a guest (fixture text only so far);
+      service-unit loop that re-runs the producer on change
+- [x] Clipboard-seam bridge (`clipboard_bridge.rs` +
+      `crabby-guest-agent clipboard --from/--apply
+      xclip|xsel|wl`, 2026-12-18, glint): intake validation
+      matches daemon announce rules (empty/oversize/binary/
+      control/truncated-PNG refuse, at-cap text passes);
+      atomic 0600 seam write + symlinked parent/target
+      refusal with victim intact; format-aware apply-plan
+      (PNG target for xclip/wl, xsel+PNG refuses, shell
+      quoting); bounded regular-only intake read
+- [ ] Clipboard bridge against real `xclip`/`xsel`/
+      `wl-clipboard` inside a guest (fixture bytes only so
+      far); service-unit loop syncing both directions
+      without echo loops

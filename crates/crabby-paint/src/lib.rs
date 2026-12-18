@@ -21,7 +21,12 @@
 //! jittered stamp sampling, in `imaging`),
 //! studio tools (symmetry painting, arrow/Bézier shapes,
 //! clone stamp, smudge, trim/border, grid/guide snap and
-//! export-preset sizing, in `studio`), bounded undo history,
+//! export-preset sizing, in `studio`), pro tools (perspective
+//! warp/lens distortion, path simplification/smoothing/
+//! text-on-path layout, ordered + extra error-diffusion
+//! dithering, animation frames/onion skin, seamless tiling,
+//! diffusion inpainting, measurement/rulers/guides, in
+//! `pro_tools`), bounded undo history,
 //! PNG/BMP export,
 //! engine-decoder image import, and a semantic agent API
 //! with permissions and audit.
@@ -59,7 +64,7 @@
 //! ignores under-half-alpha pixels, an adjustment layer's blend
 //! mode is ignored, PNG
 //! export uses the shared suite-ui encoder (filtered,
-//! compressed), studio tools are library/agent-API only (no
+//! compressed), studio/pro tools are library/agent-API only (no
 //! GUI toolbar tools yet; clone is fixed-offset per stamp and
 //! smudge carries one colour), and the agent API is a library
 //! facade, not a network endpoint.
@@ -71,6 +76,7 @@ pub mod font_picker;
 pub mod imaging;
 pub mod paint_ops;
 pub mod palette;
+pub mod pro_tools;
 pub mod project;
 pub mod selection_mask;
 pub mod strings;
@@ -106,6 +112,18 @@ pub use palette::{
     parse_hex_color, rgb_to_hsl, sanitize_palette_name, Palette, MAX_GPL_BYTES, MAX_PALETTE_COLORS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use pro_tools::{
+    catmull_rom_points, convert_length, dither_grayscale, dither_preview, frame_diff, inpaint,
+    inpaint_color, inpaint_transparent, is_seamless, layout_text_on_path, lens_distort,
+    make_seamless, measure_points, offset_wrap, path_length, path_stats, perspective_rectify,
+    perspective_warp_to_quad, point_at_distance, point_in_polygon, polygon_centroid,
+    polygon_perimeter, polygon_signed_area, quantize_dithered, resample_path, ruler_ticks,
+    sanitize_dpi, seam_score, simplify_path, smooth_path, tile_preview, AnimFrame, Animation,
+    DitherMethod, DitherPreview, FrameDiff, GlyphPlacement, GuideSet, Homography, LoopMode,
+    MeasureUnit, Measurement, PathStats, RulerTick, SeamScore, MAX_ANIM_FRAMES, MAX_FRAME_MS,
+    MAX_GUIDE_SET, MAX_INPAINT_WORK, MAX_PATH_GLYPHS, MAX_PATH_OUTPUT, MAX_PATH_POINTS,
+    MAX_PRO_PIXELS, MAX_RULER_TICKS, MIN_FRAME_MS,
+};
 pub use project::{
     decode_project, encode_project, is_project, save_project_file, try_encode_project,
     PROJECT_EXTENSION,

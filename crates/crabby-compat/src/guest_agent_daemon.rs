@@ -238,14 +238,9 @@ pub fn parse_windows_feed(text: &str) -> Result<Vec<GuestWindow>, String> {
 /// Window lifecycle messages turning `old` into `new`: closes
 /// first (gone or retitled — the protocol has no retitle, so
 /// a title change is close+open), then opens, then focus.
-///
-/// Protocol gap: there is no unfocus/focus-clear message
-/// (`WindowFocused` must name a known window; id 0 is not a
-/// valid window). Clearing focus while the window stays open
-/// therefore announces nothing, and the host keeps the last
-/// focused window until another window is focused or the
-/// focused window closes. Pinned by test; see
-/// `docs/COMPATIBILITY.md`.
+/// Focus clearing while the window stays open announces
+/// `WindowFocusCleared`; closing the focused window needs no
+/// extra message (the host clears focus on close).
 pub fn diff_windows(old: &[GuestWindow], new: &[GuestWindow]) -> Vec<AgentMessage> {
     let old_by_id: BTreeMap<u32, &GuestWindow> = old.iter().map(|w| (w.id, w)).collect();
     let new_by_id: BTreeMap<u32, &GuestWindow> = new.iter().map(|w| (w.id, w)).collect();
@@ -272,9 +267,21 @@ pub fn diff_windows(old: &[GuestWindow], new: &[GuestWindow]) -> Vec<AgentMessag
     }
     let old_focus = old.iter().find(|w| w.focused).map(|w| w.id);
     let new_focus = new.iter().find(|w| w.focused).map(|w| w.id);
-    if let Some(id) = new_focus {
-        if old_focus != Some(id) {
-            msgs.push(AgentMessage::WindowFocused { id });
+    match new_focus {
+        Some(id) => {
+            if old_focus != Some(id) {
+                msgs.push(AgentMessage::WindowFocused { id });
+            }
+        }
+        None => {
+            // Focus cleared. Announce it only when the previously
+            // focused window is still open; if it closed, the
+            // close already cleared host-side focus.
+            if let Some(id) = old_focus {
+                if new_by_id.contains_key(&id) {
+                    msgs.push(AgentMessage::WindowFocusCleared);
+                }
+            }
         }
     }
     msgs
@@ -412,7 +419,7 @@ fn seam_unchanged(last: Option<SeamStamp>, current: Option<SeamStamp>, now: Syst
 /// is an error (skipped and counted by the caller), never
 /// announced as text. A file list is never inferred from
 /// seam bytes — it is indistinguishable from text.
-fn classify_clipboard_payload(data: &[u8]) -> Result<ClipboardFormat, String> {
+pub(crate) fn classify_clipboard_payload(data: &[u8]) -> Result<ClipboardFormat, String> {
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if data.starts_with(PNG_SIGNATURE) {
         check_clipboard_payload(ClipboardFormat::Png, data)?;
@@ -966,11 +973,10 @@ mod tests {
     }
 
     #[test]
-    fn focus_clear_is_a_protocol_gap_pinned() {
-        // No unfocus message exists: clearing focus while the
-        // window stays open announces nothing (host keeps the
-        // last focused window), and closing the focused
-        // window announces only the close.
+    fn focus_clear_announced_while_window_stays_open() {
+        // Clearing focus while the window stays open announces
+        // WindowFocusCleared; closing the focused window
+        // announces only the close (host clears focus on close).
         let focused = vec![GuestWindow {
             id: 1,
             title: "A".into(),
@@ -981,7 +987,12 @@ mod tests {
             title: "A".into(),
             focused: false,
         }];
-        assert!(diff_windows(&focused, &unfocused).is_empty());
+        assert_eq!(
+            diff_windows(&focused, &unfocused),
+            vec![AgentMessage::WindowFocusCleared]
+        );
+        // No focus before or after: nothing to announce.
+        assert!(diff_windows(&unfocused, &unfocused).is_empty());
         assert_eq!(
             diff_windows(&focused, &[]),
             vec![AgentMessage::WindowClosed { id: 1 }]
