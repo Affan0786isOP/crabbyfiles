@@ -146,10 +146,12 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
 
-Workspace: **50 crates, ~528k lines of Rust, 2,878 tests
-green** (measured on `main` 2026-12-16; latest published release
-is still v0.1.3, v0.2.0 in packaging prep), 772 screenshots in
-`screenshots/`, agent registry at 319 actions. The vision these
+Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
+**1,994 screenshots** in `screenshots/`, agent registry at
+**645 typed actions** (re-measured on `main` 2026-12-18,
+`packaging/check-release-facts.py` green; latest published
+release is still v0.1.3, v0.2.0 in development). Earlier
+2026-12-16 measure: ~528k lines of Rust, 2,878 tests green. The vision these
 counts serve is itemized as 296 components / 53,280 planning
 sub-tasks — a scope denominator, not a completion claim.
 Windows runs on real hardware; macOS runs in CI on Apple
