@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Gate 1 (docs/DISTRO_HELPER.md): the destructive installer
+     step always re-authenticates an admin, with no remembered
+     approval and no unconditional grant: live-session
+     autologin must not silently imply install rights. The
+     authorisation is bound to one manifest digest + one target
+     device + one helper invocation by the helper's own
+     validation; this policy only gates who may invoke it. -->
+<policyconfig>
+  <action id="org.crabbyfiles.installer.execute">
+    <description>Install Crabby Linux to disk</description>
+    <message>Authentication is required to install Crabby Linux to the selected disk</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/crabby-installer-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
+  </action>
+</policyconfig>

@@ -355,9 +355,10 @@ pub fn verify_rendered(text: &str) -> bool {
 
 // ---------- preflight refusal gate ----------
 
-/// Facts only a real privileged helper could establish. The
-/// prototype has no helper, so the defaults are all "not
-/// established" and every gate refuses.
+/// Facts only the privileged helper could establish. The GUI
+/// alone establishes none of them, so the defaults are all
+/// "not established" and every gate refuses until the helper
+/// (`helper.rs`, gate 1) validates the sealed plan itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreflightFacts {
     /// Device string the user typed to confirm destruction.
@@ -445,7 +446,7 @@ pub fn evaluate_preflight(manifest: &InstallManifest, facts: &PreflightFacts) ->
     if !facts.helper_available {
         push(
             "helper-missing",
-            "no privileged helper exists yet (docs/DISTRO_INSTALLER.md gate 1)".into(),
+            "privileged helper not invoked/authorised for this plan (docs/DISTRO_HELPER.md)".into(),
         );
     }
     if !facts.qemu_gate_passed {

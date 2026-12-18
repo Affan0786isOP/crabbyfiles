@@ -964,10 +964,15 @@ app, the testing still owed before the app can be called done.
 - [ ] Persistence: green three-boot QEMU run against a built
       ISO, then LUKS variant (wrong-passphrase refusal;
       `--luks` currently refuses), then real USB proof
-- [ ] Privileged helper implementation (gate 1): polkit
-      policy, IPC, helper-side re-probing/validation, audit
-      log, security review; `execute_real` stays refused
-      until gates 1/3/5 pass
+- [x] Privileged helper validation/IPC/audit/polkit (gate 1):
+      strict sealed-manifest parser, job allowlist, helper-side
+      re-probing/identity/refusals, one-request socket IPC,
+      audit log, auth_admin policy staged in live image;
+      installer 112 tests, validate-distro OK
+- [ ] Helper execution backend + GUI polkit invocation +
+      secret-fd plumbing + SO_PEERCRED peer checks + security
+      review; `execute_real` stays refused until gates 3/5
+      pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
       dual-boot alongside shrink vs real Windows partition,
       Secure Boot story, driver/firmware verdicts on real

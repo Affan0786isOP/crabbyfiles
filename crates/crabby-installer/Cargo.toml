@@ -9,6 +9,10 @@ description = "Crabby Installer: Calamares-style distro installer prototype, liv
 name = "crabby-installer"
 path = "src/main.rs"
 
+[[bin]]
+name = "crabby-installer-helper"
+path = "src/bin/crabby-installer-helper.rs"
+
 [dependencies]
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }
