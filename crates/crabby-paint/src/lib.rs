@@ -15,6 +15,10 @@
 //! palette interchange/extraction/quantizing (GIMP `.gpl`,
 //! hex/HSL, median-cut, Floyd-Steinberg dither), and conic/
 //! diamond/repeating/reflecting/dithered gradients,
+//! imaging depth (resampling kernels, extra blend modes,
+//! fill metrics/wand diagnostics, image statistics,
+//! Lab/ΔE2000 colour science, pressure curves and
+//! jittered stamp sampling, in `imaging`),
 //! studio tools (symmetry painting, arrow/Bézier shapes,
 //! clone stamp, smudge, trim/border, grid/guide snap and
 //! export-preset sizing, in `studio`), bounded undo history,
@@ -64,6 +68,7 @@ pub mod agent;
 pub mod canvas;
 pub mod document;
 pub mod font_picker;
+pub mod imaging;
 pub mod paint_ops;
 pub mod palette;
 pub mod project;
@@ -83,6 +88,15 @@ pub use document::{
     SelectionHandle, TextObject,
 };
 pub use font_picker::{FontCatalog, FontFamily, FontPicker, ResolvedFont};
+pub use imaging::{
+    analyze_palette, argb_to_lab, blend_extra_pixel, color_matches, contrast_ratio, delta_e_2000,
+    delta_e_76, draw_jittered_stroke, extra_blend_rgb, flood_fill_with, histogram_percentile,
+    image_stats, is_consistent_canvas, nearest_palette_color, relative_luminance, sample_stroke,
+    scaled_with, wand_report, DominantColor, ExtraBlendMode, FillMetric, ImageStats, Lab,
+    PaletteReport, PressureCurve, ResampleKernel, StampSample, WandReport, MAX_DOMINANT_COLORS,
+    MAX_PALETTE_ANALYSIS, MAX_RESAMPLE_PIXELS, MAX_STAMP_SAMPLES, MAX_STROKE_INPUT_POINTS,
+    MAX_TRACKED_COLORS,
+};
 pub use paint_ops::{
     gradient_color, gradient_fill, gradient_fill_ex, stroke_dynamic, BrushDynamics, GradientKind,
     GradientRepeat, Stabilizer, StrokePoint, MAX_STROKE_STAMPS,

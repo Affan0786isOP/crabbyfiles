@@ -578,6 +578,16 @@ impl Canvas {
     /// never the neighbouring pixel, so a slow gradient cannot
     /// leak the fill across the whole image.
     pub fn flood_fill(&mut self, x: i32, y: i32, color: u32, tolerance: u8) -> usize {
+        // A hand-built canvas whose buffer disagrees with
+        // its dimensions would index out of bounds below.
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_CANVAS_DIM
+            || self.height > MAX_CANVAS_DIM
+            || self.pixels.len() as u64 != self.width as u64 * self.height as u64
+        {
+            return 0;
+        }
         let Some(seed) = self.get(x, y) else {
             return 0;
         };
@@ -752,6 +762,16 @@ impl Canvas {
     /// map back into source space, so halving averages each
     /// 2x2 block and doubling stays smooth without ringing.
     pub fn scaled(&self, width: u32, height: u32) -> Canvas {
+        // Zero/inconsistent source dimensions used to
+        // underflow `height - 1` below (panic in debug).
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_CANVAS_DIM
+            || self.height > MAX_CANVAS_DIM
+            || self.pixels.len() as u64 != self.width as u64 * self.height as u64
+        {
+            return Canvas::new(1, 1, 0);
+        }
         let (dw, dh) = (
             width.clamp(1, MAX_CANVAS_DIM),
             height.clamp(1, MAX_CANVAS_DIM),
@@ -2116,7 +2136,10 @@ impl History {
         }
     }
     fn bytes(stack: &[Canvas]) -> usize {
-        stack.iter().map(|c| c.pixels.len() * 4).sum()
+        stack
+            .iter()
+            .map(|c| c.pixels.len().saturating_mul(4))
+            .fold(0usize, usize::saturating_add)
     }
     fn trim(&mut self) {
         while Self::bytes(&self.undo) > self.cap_bytes && self.undo.len() > 1 {
@@ -2163,7 +2186,18 @@ impl History {
 /// 32-bit BMP (BITMAPINFOHEADER, bottom-up BGRA). Uncompressed.
 pub fn encode_bmp(canvas: &Canvas) -> Vec<u8> {
     let (w, h) = (canvas.width, canvas.height);
-    let pixel_bytes = (w * h * 4) as usize;
+    // Hostile hand-built canvas: `w * h * 4` overflowed u32
+    // and the pixel indexing panicked. Refuse with an
+    // empty encoding rather than a corrupt file.
+    if w == 0
+        || h == 0
+        || w > MAX_CANVAS_DIM
+        || h > MAX_CANVAS_DIM
+        || canvas.pixels.len() as u64 != w as u64 * h as u64
+    {
+        return Vec::new();
+    }
+    let pixel_bytes = (w as usize) * (h as usize) * 4;
     let file_size = 54 + pixel_bytes;
     let mut out = Vec::with_capacity(file_size);
     out.extend_from_slice(b"BM");
