@@ -65,14 +65,95 @@ impl Dialog {
         message: impl Into<String>,
         buttons: Vec<DialogButton>,
     ) -> Self {
-        let focused = buttons.iter().position(|b| b.is_default).unwrap_or(0);
+        // Normalise hostile/degenerate button sets: bounded
+        // count, unique ids (first wins), at most one default
+        // and one cancel (first wins), bounded label/title/
+        // message text. A dialog with no buttons gets a single
+        // OK so it can always be dismissed by keyboard.
+        const MAX_BUTTONS: usize = 8;
+        let bound = |s: String, max: usize| -> String {
+            s.chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(max)
+                .collect()
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut buttons: Vec<DialogButton> = buttons
+            .into_iter()
+            .filter(|b| !b.id.is_empty() && seen.insert(b.id))
+            .take(MAX_BUTTONS)
+            .collect();
+        if buttons.is_empty() {
+            buttons.push(DialogButton::new("ok", "OK").default().cancel());
+        }
+        let mut have_default = false;
+        let mut have_cancel = false;
+        for b in &mut buttons {
+            b.label = bound(std::mem::take(&mut b.label), 128);
+            if b.label.trim().is_empty() {
+                b.label = b.id.to_string();
+            }
+            if b.is_default {
+                if have_default {
+                    b.is_default = false;
+                } else {
+                    have_default = true;
+                }
+            }
+            if b.is_cancel {
+                if have_cancel {
+                    b.is_cancel = false;
+                } else {
+                    have_cancel = true;
+                }
+            }
+        }
+        // Safe default focus: never land Enter on a destructive
+        // button unless the caller explicitly marked it default.
+        let focused = buttons
+            .iter()
+            .position(|b| b.is_default)
+            .or_else(|| buttons.iter().position(|b| !b.destructive))
+            .unwrap_or(0);
         Self {
             id,
-            title: title.into(),
-            message: message.into(),
+            title: bound(title.into(), 256),
+            message: bound(message.into(), 4096),
             buttons,
             focused,
         }
+    }
+
+    pub fn default_button(&self) -> Option<&DialogButton> {
+        self.buttons.iter().find(|b| b.is_default)
+    }
+    pub fn cancel_button(&self) -> Option<&DialogButton> {
+        self.buttons.iter().find(|b| b.is_cancel)
+    }
+    /// True when Enter would trigger a destructive action: the
+    /// host should render the focused button in danger styling
+    /// and screen readers should announce the risk.
+    pub fn focused_is_destructive(&self) -> bool {
+        self.focused_button().is_some_and(|b| b.destructive)
+    }
+    pub fn focus_button(&mut self, id: &str) -> bool {
+        match self.buttons.iter().position(|b| b.id == id) {
+            Some(i) => {
+                self.focused = i;
+                true
+            }
+            None => false,
+        }
+    }
+    /// One-line screen-reader summary: "Title. Message. Buttons: A, B."
+    pub fn accessible_summary(&self) -> String {
+        let labels: Vec<&str> = self.buttons.iter().map(|b| b.label.as_str()).collect();
+        format!(
+            "{}. {}. Buttons: {}.",
+            self.title.trim_end_matches('.'),
+            self.message.trim_end_matches('.'),
+            labels.join(", ")
+        )
     }
     pub fn focused_button(&self) -> Option<&DialogButton> {
         self.buttons.get(self.focused)
@@ -131,7 +212,29 @@ impl DialogStack {
         Self::default()
     }
     pub fn push(&mut self, d: Dialog) {
+        // Bounded modal depth: a runaway error cascade must not
+        // bury the user under hundreds of dialogs. The oldest
+        // (bottom) dialog is dropped past the cap; the newest,
+        // most relevant one always shows.
+        const MAX_DIALOG_DEPTH: usize = 16;
         self.stack.push(d);
+        if self.stack.len() > MAX_DIALOG_DEPTH {
+            self.stack.remove(0);
+        }
+    }
+    /// Dismiss the top dialog as if its cancel button (or the
+    /// first button) was chosen. Returns (dialog, button).
+    pub fn dismiss_top(&mut self) -> Option<(&'static str, &'static str)> {
+        let top = self.stack.last()?;
+        let btn = top
+            .cancel_button()
+            .or_else(|| top.buttons.first())
+            .map(|b| b.id)?;
+        let d = self.stack.pop().unwrap();
+        Some((d.id, btn))
+    }
+    pub fn clear(&mut self) {
+        self.stack.clear();
     }
     pub fn top(&self) -> Option<&Dialog> {
         self.stack.last()
@@ -219,5 +322,83 @@ mod tests {
         assert_eq!(s.click_button(1), Some(("delete", "delete")));
         assert!(!s.is_modal());
         assert_eq!(s.handle_key(DialogKey::Enter), None);
+    }
+    #[test]
+    fn degenerate_dialogs_are_normalized() {
+        // No buttons: gets a dismissible OK.
+        let mut d = Dialog::new("info", "Hi", "msg", vec![]);
+        assert_eq!(d.buttons.len(), 1);
+        assert_eq!(d.handle_key(DialogKey::Enter), DialogOutcome::Chosen("ok"));
+        assert_eq!(d.handle_key(DialogKey::Escape), DialogOutcome::Chosen("ok"));
+        // Duplicate ids / multiple defaults+cancels: first wins.
+        let d = Dialog::new(
+            "x",
+            "T",
+            "M",
+            vec![
+                DialogButton::new("a", "A").default().cancel(),
+                DialogButton::new("a", "A2").default(),
+                DialogButton::new("b", "B").default().cancel(),
+            ],
+        );
+        assert_eq!(d.buttons.len(), 2);
+        assert_eq!(d.default_button().unwrap().id, "a");
+        assert_eq!(d.cancel_button().unwrap().id, "a");
+        // Destructive is never the implicit focus.
+        let d = Dialog::new(
+            "del",
+            "Delete?",
+            "sure",
+            vec![
+                DialogButton::new("delete", "Delete").destructive(),
+                DialogButton::new("keep", "Keep").cancel(),
+            ],
+        );
+        assert_eq!(d.focused_button().unwrap().id, "keep");
+        assert!(!d.focused_is_destructive());
+        // Explicit destructive default is honoured but flagged.
+        let mut d = Dialog::new(
+            "del",
+            "Delete?",
+            "sure",
+            vec![
+                DialogButton::new("cancel", "Cancel").cancel(),
+                DialogButton::new("delete", "Delete")
+                    .default()
+                    .destructive(),
+            ],
+        );
+        assert!(d.focused_is_destructive());
+        assert!(d.focus_button("cancel"));
+        assert!(!d.focus_button("nope"));
+        assert!(d.accessible_summary().contains("Buttons: Cancel, Delete."));
+        // Oversized text is bounded.
+        let d = Dialog::new(
+            "big",
+            "t".repeat(5000),
+            "m".repeat(5000),
+            vec![DialogButton::new("ok", "l".repeat(5000))],
+        );
+        assert!(d.title.chars().count() <= 256);
+        assert!(d.message.chars().count() <= 4096);
+        assert!(d.buttons[0].label.chars().count() <= 128);
+    }
+
+    #[test]
+    fn dialog_stack_is_bounded_and_dismissible() {
+        let mut s = DialogStack::new();
+        for _ in 0..100 {
+            s.push(Dialog::new(
+                "d",
+                "T",
+                "M",
+                vec![DialogButton::new("ok", "OK")],
+            ));
+        }
+        assert_eq!(s.depth(), 16);
+        assert_eq!(s.dismiss_top(), Some(("d", "ok")));
+        s.clear();
+        assert!(!s.is_modal());
+        assert_eq!(s.dismiss_top(), None);
     }
 }

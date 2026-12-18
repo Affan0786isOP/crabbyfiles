@@ -24,6 +24,13 @@ impl Locale {
     pub const ALL: [Locale; 4] = [Locale::En, Locale::Es, Locale::Fr, Locale::De];
 
     pub fn from_tag(tag: &str) -> Locale {
+        if tag.len() > 64 {
+            return Locale::En;
+        }
+        // POSIX/C locale means untranslated English.
+        if matches!(tag.trim(), "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
+            return Locale::En;
+        }
         let primary = tag
             .split(['-', '_', '.', '@'])
             .next()
@@ -38,7 +45,7 @@ impl Locale {
     }
 
     pub fn from_env() -> Locale {
-        for var in ["CRABBY_LOCALE", "LC_ALL", "LANG"] {
+        for var in ["CRABBY_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(var) {
                 if !value.trim().is_empty() {
                     return Locale::from_tag(&value);

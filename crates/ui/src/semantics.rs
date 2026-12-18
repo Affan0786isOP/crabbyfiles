@@ -237,37 +237,69 @@ impl SemanticNode {
     }
 
     pub fn find_by_action_id(&self, action_id: &str) -> Option<&SemanticNode> {
-        if self.action_id.as_deref() == Some(action_id) {
-            return Some(self);
+        // Iterative: tree shape is app/plugin-influenced and a
+        // deep tree must not overflow the bridge thread.
+        let mut stack: Vec<(&SemanticNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if node.action_id.as_deref() == Some(action_id) {
+                return Some(node);
+            }
+            if depth < 256 {
+                stack.extend(node.children.iter().rev().map(|c| (c, depth + 1)));
+            }
         }
-        self.children
-            .iter()
-            .find_map(|c| c.find_by_action_id(action_id))
+        None
+    }
+
+    /// (node_count, max_depth), iterative and bounded.
+    pub fn shape(&self) -> (usize, usize) {
+        let mut count = 0usize;
+        let mut max_depth = 0usize;
+        let mut stack: Vec<(&SemanticNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            count += 1;
+            max_depth = max_depth.max(depth);
+            if depth < 512 {
+                stack.extend(node.children.iter().map(|c| (c, depth + 1)));
+            }
+        }
+        (count, max_depth)
     }
 
     /// Text alternative of this subtree: own name plus visible
     /// descendant label text, space-joined (accname "name from
     /// contents" for buttons/links/headings).
     fn text_alternative(&self) -> String {
-        fn collect(node: &SemanticNode, out: &mut String) {
-            if node.hidden {
-                return;
+        // Iterative, depth- and length-bounded: a name-from-
+        // contents computation must not recurse or concatenate
+        // an unbounded subtree into one announcement.
+        const MAX_NAME_CHARS: usize = 1024;
+        let mut out = String::new();
+        let mut stack: Vec<(&SemanticNode, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if node.hidden || out.chars().count() >= MAX_NAME_CHARS {
+                continue;
             }
             if !node.name.trim().is_empty() {
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                out.push_str(node.name.trim());
+                // Cap the push itself: one huge name must not be
+                // copied whole only to be truncated afterwards.
+                let room = MAX_NAME_CHARS.saturating_sub(out.chars().count());
+                out.extend(node.name.trim().chars().take(room));
             }
-            for child in &node.children {
-                if matches!(child.role, Role::Label | Role::Image) {
-                    collect(child, out);
-                }
+            if depth < 64 {
+                stack.extend(
+                    node.children
+                        .iter()
+                        .rev()
+                        .filter(|c| matches!(c.role, Role::Label | Role::Image))
+                        .map(|c| (c, depth + 1)),
+                );
             }
         }
-        let mut out = String::new();
-        collect(self, &mut out);
-        out
+        out.chars().take(MAX_NAME_CHARS).collect()
     }
 
     /// Convert to the bridge-facing snapshot node, assigning
@@ -278,10 +310,18 @@ impl SemanticNode {
     /// the description is appended after an em-dash-free
     /// separator. Hidden subtrees are pruned.
     pub fn to_a11y_node(&self, next_id: &mut u64) -> Option<A11yNode> {
-        if self.hidden {
+        // Depth AND total-node budget (breadth is bounded too,
+        // matching A11yNode::sanitized).
+        let mut budget = 50_000usize;
+        self.to_a11y_at(next_id, 0, &mut budget)
+    }
+
+    fn to_a11y_at(&self, next_id: &mut u64, depth: usize, budget: &mut usize) -> Option<A11yNode> {
+        if self.hidden || depth > 128 || *budget == 0 {
             return None;
         }
-        *next_id += 1;
+        *budget -= 1;
+        *next_id = next_id.saturating_add(1);
         let id = *next_id;
         let mut node = A11yNode::new(id, self.role, self.name.clone(), self.bounds)
             .state(self.state)
@@ -350,7 +390,7 @@ impl SemanticNode {
         node.children = self
             .children
             .iter()
-            .filter_map(|c| c.to_a11y_node(next_id))
+            .filter_map(|c| c.to_a11y_at(next_id, depth + 1, budget))
             .collect();
         Some(node)
     }
@@ -358,6 +398,12 @@ impl SemanticNode {
     /// Lift an existing bridge snapshot into the rich model
     /// (fields the snapshot lacks take defaults).
     pub fn from_a11y_node(node: &A11yNode) -> SemanticNode {
+        let mut budget = 50_000usize;
+        Self::from_a11y_at(node, 0, &mut budget)
+    }
+
+    fn from_a11y_at(node: &A11yNode, depth: usize, budget: &mut usize) -> SemanticNode {
+        *budget = budget.saturating_sub(1);
         let mut out = SemanticNode::new(node.role, node.name.clone(), node.bounds)
             .state(node.state)
             .live(node.live);
@@ -365,11 +411,18 @@ impl SemanticNode {
         out.action_id = node.action_id.clone();
         out.range = node.range;
         out.text_selection = node.text_selection;
-        out.children = node
-            .children
-            .iter()
-            .map(SemanticNode::from_a11y_node)
-            .collect();
+        if depth < 128 {
+            // Check the budget before each child (a take() count
+            // snapshotted up front would let nested breadth
+            // multiply past the cap).
+            for c in &node.children {
+                if *budget == 0 {
+                    break;
+                }
+                out.children
+                    .push(SemanticNode::from_a11y_at(c, depth + 1, budget));
+            }
+        }
         out
     }
 }
@@ -438,16 +491,16 @@ pub fn accessible_description(root: &SemanticNode, node: &SemanticNode) -> Strin
 /// pruned. This is the order a screen reader's browse mode walks.
 pub fn reading_order(root: &SemanticNode) -> Vec<&SemanticNode> {
     let mut out = Vec::new();
-    fn walk<'a>(node: &'a SemanticNode, out: &mut Vec<&'a SemanticNode>) {
+    let mut stack: Vec<(&SemanticNode, usize)> = vec![(root, 0)];
+    while let Some((node, depth)) = stack.pop() {
         if node.hidden {
-            return;
+            continue;
         }
         out.push(node);
-        for child in &node.children {
-            walk(child, out);
+        if depth < 256 {
+            stack.extend(node.children.iter().rev().map(|c| (c, depth + 1)));
         }
     }
-    walk(root, &mut out);
     out
 }
 
@@ -529,15 +582,17 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
     // Index every action_id in the whole tree (including hidden)
     // for relation resolution and duplicate detection.
     let mut ids: HashMap<&str, usize> = HashMap::new();
-    fn index<'a>(node: &'a SemanticNode, ids: &mut HashMap<&'a str, usize>) {
-        if let Some(id) = &node.action_id {
-            *ids.entry(id.as_str()).or_default() += 1;
-        }
-        for child in &node.children {
-            index(child, ids);
+    {
+        let mut stack: Vec<(&SemanticNode, usize)> = vec![(root, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if let Some(id) = &node.action_id {
+                *ids.entry(id.as_str()).or_default() += 1;
+            }
+            if depth < 256 {
+                stack.extend(node.children.iter().map(|c| (c, depth + 1)));
+            }
         }
     }
-    index(root, &mut ids);
 
     struct Ctx<'a> {
         root: &'a SemanticNode,
@@ -552,7 +607,18 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
         ctx: &mut Ctx,
         issues: &mut Vec<SemanticIssue>,
     ) {
-        if node.hidden {
+        walk_at(node, parent, path, ctx, issues, 0);
+    }
+
+    fn walk_at(
+        node: &SemanticNode,
+        parent: Option<&SemanticNode>,
+        path: &str,
+        ctx: &mut Ctx,
+        issues: &mut Vec<SemanticIssue>,
+        depth: usize,
+    ) {
+        if node.hidden || depth > 256 || issues.len() > 10_000 {
             return;
         }
         let here = if path.is_empty() {
@@ -827,8 +893,41 @@ pub fn audit_tree(root: &SemanticNode) -> Vec<SemanticIssue> {
             );
         }
 
+        // Bounds sanity + minimum target size (WCAG 2.5.8: 24px).
+        let b = node.bounds;
+        if !(b.x().is_finite()
+            && b.y().is_finite()
+            && b.width().is_finite()
+            && b.height().is_finite())
+        {
+            push(
+                Severity::Error,
+                "bounds-not-finite",
+                "bounds contain NaN/inf; magnifiers and hit-testing cannot place this node".into(),
+            );
+        } else if node.is_interactive() && !b.is_empty() && (b.width() < 24.0 || b.height() < 24.0)
+        {
+            push(
+                Severity::Warning,
+                "target-too-small",
+                format!(
+                    "interactive target is {:.0}x{:.0}px, below the 24px WCAG minimum",
+                    b.width(),
+                    b.height()
+                ),
+            );
+        }
+        if node.busy && node.is_interactive() && !node.state.disabled {
+            push(
+                Severity::Warning,
+                "busy-interactive-enabled",
+                "busy control is still enabled; disable it or AT users can activate mid-update"
+                    .into(),
+            );
+        }
+
         for child in &node.children {
-            walk(child, Some(node), &here, ctx, issues);
+            walk_at(child, Some(node), &here, ctx, issues, depth + 1);
         }
     }
 
@@ -932,7 +1031,11 @@ impl AnnouncementQueue {
             politeness,
             at_ms,
         });
-        while self.pending.len() > self.max_pending {
+        // max_pending is a pub field: 0 means "keep 1" rather
+        // than silently swallowing every announcement, and a
+        // huge value is capped so the queue stays bounded.
+        let cap = self.max_pending.clamp(1, 1024);
+        while self.pending.len() > cap {
             // Drop the oldest polite first; assertive is precious.
             let idx = self
                 .pending
@@ -1241,5 +1344,37 @@ mod tests {
         ]);
         let slider = tree.find_by_action_id("vol").unwrap();
         assert_eq!(accessible_name(&tree, slider), "Volume");
+    }
+    #[test]
+    fn audit_catches_bounds_target_and_busy_rules() {
+        let tree = SemanticNode::new(Role::Window, "W", Rect::new(0.0, 0.0, 800.0, 600.0))
+            .children(vec![
+                SemanticNode::new(Role::Button, "Tiny", Rect::new(0.0, 0.0, 16.0, 16.0)),
+                SemanticNode::new(Role::Button, "Nan", Rect::new(f32::NAN, 0.0, 100.0, 32.0)),
+                SemanticNode::new(Role::Button, "Busy", rect(0.0, 80.0)).busy(true),
+            ]);
+        let codes: Vec<&str> = audit_tree(&tree).iter().map(|i| i.code).collect();
+        for want in [
+            "target-too-small",
+            "bounds-not-finite",
+            "busy-interactive-enabled",
+        ] {
+            assert!(codes.contains(&want), "missing {want} in {codes:?}");
+        }
+    }
+
+    #[test]
+    fn deep_semantics_tree_traversals_are_bounded() {
+        let mut node = SemanticNode::new(Role::Button, "leaf", rect(0.0, 0.0)).action_id("leaf");
+        for _ in 0..400 {
+            node = SemanticNode::new(Role::Group, "g", Rect::ZERO).child(node);
+        }
+        assert!(node.shape().1 <= 512);
+        assert!(!reading_order(&node).is_empty());
+        let mut next = u64::MAX - 1;
+        let a11y = node.to_a11y_node(&mut next).unwrap();
+        assert!(a11y.shape().1 <= 128);
+        let _ = audit_tree(&node);
+        std::mem::forget(node);
     }
 }

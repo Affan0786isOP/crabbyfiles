@@ -20,17 +20,62 @@ fn main() {
         std::process::exit(2);
     }
     let host = &args[1];
-    let port: u16 = args[2].parse().expect("port must be a number");
+    // Host goes into an HTTP header: reject anything that could
+    // inject headers or is not a plain DNS name.
+    if host.is_empty()
+        || host.len() > 253
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        eprintln!("invalid host");
+        std::process::exit(2);
+    }
+    let port: u16 = match args[2].parse() {
+        Ok(p) if p != 0 => p,
+        _ => {
+            eprintln!("port must be 1..=65535");
+            std::process::exit(2);
+        }
+    };
     let roots = if let Some(path) = args.get(3) {
-        let pem = std::fs::read(path).expect("read CA bundle");
+        let pem = match std::fs::read(path) {
+            Ok(pem) if pem.len() <= 4 * 1024 * 1024 => pem,
+            Ok(_) => {
+                eprintln!("CA bundle oversized");
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("read CA bundle: {e}");
+                std::process::exit(2);
+            }
+        };
         let (roots, added, skipped) = roots_from_pem_bundle(&pem);
         eprintln!("roots from {path}: {added} added, {skipped} skipped");
         roots
     } else {
-        system_roots().expect("system roots")
+        match system_roots() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("system roots: {e}");
+                std::process::exit(1);
+            }
+        }
     };
-    let config = client_config(roots, &[b"http/1.1"]).expect("client config");
-    let mut stream = connect(host, port, config).expect("TLS connect");
+    let config = match client_config(roots, &[b"http/1.1"]) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("client config: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut stream = match connect(host, port, config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("TLS connect: {e}");
+            std::process::exit(1);
+        }
+    };
     println!(
         "connected: version={:?} suite={:?} alpn={:?}",
         stream.protocol_version(),
@@ -42,7 +87,10 @@ fn main() {
     let request = format!(
         "GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: crabbyfiles-rustls-prototype-probe\r\n\r\n"
     );
-    stream.write_all(request.as_bytes()).expect("write");
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        eprintln!("write: {e}");
+        std::process::exit(1);
+    }
     let mut response = Vec::new();
     let mut buf = [0u8; 4096];
     loop {

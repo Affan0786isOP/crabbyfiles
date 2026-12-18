@@ -885,13 +885,16 @@ impl WindowState {
 /// Read an IMM composition string (UTF-16) for `index` (GCS_*).
 unsafe fn imm_composition_string(himc: Himc, index: DWORD) -> Option<String> {
     let bytes = ImmGetCompositionStringW(himc, index, ptr::null_mut(), 0);
-    if bytes <= 0 {
+    if bytes <= 0 || bytes as usize > crate::ime::MAX_COMMIT_BYTES * 2 {
         return None;
     }
     let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
     let written =
         ImmGetCompositionStringW(himc, index, buf.as_mut_ptr() as *mut c_void, bytes as DWORD);
     if written <= 0 {
+        return None;
+    }
+    if written as usize > bytes as usize {
         return None;
     }
     buf.truncate((written as usize) / 2);
@@ -901,12 +904,12 @@ unsafe fn imm_composition_string(himc: Himc, index: DWORD) -> Option<String> {
 /// Read the current candidate list, if any.
 unsafe fn imm_candidates(himc: Himc) -> Option<crate::Candidates> {
     let bytes = ImmGetCandidateListW(himc, 0, ptr::null_mut(), 0);
-    if bytes == 0 {
+    if bytes == 0 || bytes as usize > 4 * 1024 * 1024 {
         return None;
     }
     let mut buf = vec![0u8; bytes as usize];
     let written = ImmGetCandidateListW(himc, 0, buf.as_mut_ptr() as *mut c_void, bytes);
-    if written == 0 {
+    if written == 0 || written > bytes {
         return None;
     }
     buf.truncate(written as usize);
@@ -1002,10 +1005,13 @@ unsafe extern "system" fn wnd_proc(
                 if (w, h) != (state.width, state.height) {
                     state.width = w;
                     state.height = h;
-                    state.queue.push_back(Event::Resize {
-                        width: w,
-                        height: h,
-                    });
+                    crate::push_bounded(
+                        &mut state.queue,
+                        Event::Resize {
+                            width: w,
+                            height: h,
+                        },
+                    );
                 }
             }
             0
@@ -1020,9 +1026,10 @@ unsafe extern "system" fn wnd_proc(
                 let scale = ScaleFactor::from_dpi(dpi as f32);
                 if (scale.get() - state.scale.get()).abs() > 0.001 {
                     state.scale = scale;
-                    state
-                        .queue
-                        .push_back(Event::ScaleChanged { scale: scale.get() });
+                    crate::push_bounded(
+                        &mut state.queue,
+                        Event::ScaleChanged { scale: scale.get() },
+                    );
                 }
             }
             if l_param != 0 {
@@ -1032,8 +1039,8 @@ unsafe extern "system" fn wnd_proc(
                     ptr::null_mut(),
                     suggested.left,
                     suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    suggested.right.saturating_sub(suggested.left),
+                    suggested.bottom.saturating_sub(suggested.top),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -1065,7 +1072,7 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => TRUE as LRESULT, // we paint every pixel; avoid flicker
         WM_CLOSE => {
             // Don't destroy: the app decides (unsaved work, confirm dialogs).
-            state.queue.push_back(Event::Close);
+            crate::push_bounded(&mut state.queue, Event::Close);
             0
         }
         WM_DESTROY => 0,
@@ -1074,7 +1081,7 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, w_param, l_param)
         }
         WM_SETFOCUS => {
-            state.queue.push_back(Event::Focus(true));
+            crate::push_bounded(&mut state.queue, Event::Focus(true));
             0
         }
         WM_KILLFOCUS => {
@@ -1084,7 +1091,7 @@ unsafe extern "system" fn wnd_proc(
             state.ctrl_down = false;
             state.shift_down = false;
             state.alt_down = false;
-            state.queue.push_back(Event::Focus(false));
+            crate::push_bounded(&mut state.queue, Event::Focus(false));
             0
         }
         WM_SETCURSOR => {
@@ -1097,11 +1104,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x, y) = state.logical(lo_word(l_param), hi_word(l_param));
-            state.queue.push_back(Event::MouseMove {
-                x,
-                y,
-                modifiers: modifiers_from_mouse_wparam(state, w_param),
-            });
+            let modifiers = modifiers_from_mouse_wparam(state, w_param);
+            crate::push_bounded(&mut state.queue, Event::MouseMove { x, y, modifiers });
             0
         }
         // Every mouse-button message, decoded by the pure
@@ -1122,21 +1126,24 @@ unsafe extern "system" fn wnd_proc(
             }
             let (x, y) = state.logical(lo_word(l_param), hi_word(l_param));
             let modifiers = modifiers_from_mouse_wparam(state, w_param);
-            state.queue.push_back(if pressed {
-                Event::MouseDown {
-                    x,
-                    y,
-                    button,
-                    modifiers,
-                }
-            } else {
-                Event::MouseUp {
-                    x,
-                    y,
-                    button,
-                    modifiers,
-                }
-            });
+            crate::push_bounded(
+                &mut state.queue,
+                if pressed {
+                    Event::MouseDown {
+                        x,
+                        y,
+                        button,
+                        modifiers,
+                    }
+                } else {
+                    Event::MouseUp {
+                        x,
+                        y,
+                        button,
+                        modifiers,
+                    }
+                },
+            );
             TRUE as LRESULT // required for XBUTTON messages
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -1155,13 +1162,17 @@ unsafe extern "system" fn wnd_proc(
                 (lines, 0.0)
             };
             let (x, y) = state.logical(pt.x, pt.y);
-            state.queue.push_back(Event::Wheel {
-                x,
-                y,
-                delta_x,
-                delta_y,
-                modifiers: modifiers_from_mouse_wparam(state, w_param & 0xFFFF),
-            });
+            let modifiers = modifiers_from_mouse_wparam(state, w_param & 0xFFFF);
+            crate::push_bounded(
+                &mut state.queue,
+                Event::Wheel {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                    modifiers,
+                },
+            );
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
@@ -1190,11 +1201,15 @@ unsafe extern "system" fn wnd_proc(
             }
             // Let Alt+F4 etc. reach DefWindowProc so WM_CLOSE still fires,
             // but report the key first.
-            state.queue.push_back(Event::Key {
-                key: key_from_vk(w_param),
-                pressed,
-                modifiers: modifiers(state),
-            });
+            let modifiers = modifiers(state);
+            crate::push_bounded(
+                &mut state.queue,
+                Event::Key {
+                    key: key_from_vk(w_param),
+                    pressed,
+                    modifiers,
+                },
+            );
             if msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP {
                 DefWindowProcW(hwnd, msg, w_param, l_param)
             } else {
@@ -1222,11 +1237,14 @@ unsafe extern "system" fn wnd_proc(
                 if !key_down(VK_CONTROL) && !state.ctrl_down {
                     let mut mods = modifiers(state);
                     mods.ctrl = true;
-                    state.queue.push_back(Event::Key {
-                        key: Key::Char((b'a' + (w_param as u8 - 1)) as char),
-                        pressed: true,
-                        modifiers: mods,
-                    });
+                    crate::push_bounded(
+                        &mut state.queue,
+                        Event::Key {
+                            key: Key::Char((b'a' + (w_param as u8 - 1)) as char),
+                            pressed: true,
+                            modifiers: mods,
+                        },
+                    );
                 }
                 return 0;
             }
@@ -1245,9 +1263,9 @@ unsafe extern "system" fn wnd_proc(
                     if state.composing {
                         // Dead-key composition committed.
                         state.composing = false;
-                        state.queue.push_back(Event::Preedit(None));
+                        crate::push_bounded(&mut state.queue, Event::Preedit(None));
                     }
-                    state.queue.push_back(Event::Text(c.to_string()));
+                    crate::push_bounded(&mut state.queue, Event::Text(c.to_string()));
                 }
             }
             0
@@ -1258,10 +1276,13 @@ unsafe extern "system" fn wnd_proc(
             if let Some(c) = char::from_u32(w_param as u32) {
                 if let Some(dead) = DeadKey::from_dead_char(c) {
                     state.composing = true;
-                    state.queue.push_back(Event::Preedit(Some(Composition::new(
-                        dead.accent().to_string(),
-                        dead.accent().len_utf8(),
-                    ))));
+                    crate::push_bounded(
+                        &mut state.queue,
+                        Event::Preedit(Some(Composition::new(
+                            dead.accent().to_string(),
+                            dead.accent().len_utf8(),
+                        ))),
+                    );
                 }
             }
             0
@@ -1280,8 +1301,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_IME_ENDCOMPOSITION => {
             state.composing = false;
-            state.queue.push_back(Event::Preedit(None));
-            state.queue.push_back(Event::Candidates(None));
+            crate::push_bounded(&mut state.queue, Event::Preedit(None));
+            crate::push_bounded(&mut state.queue, Event::Candidates(None));
             0
         }
         WM_IME_COMPOSITION => {
@@ -1290,8 +1311,8 @@ unsafe extern "system" fn wnd_proc(
                 if l_param & GCS_RESULTSTR != 0 {
                     if let Some(text) = imm_composition_string(himc, GCS_RESULTSTR as DWORD) {
                         if !text.is_empty() {
-                            state.queue.push_back(Event::Preedit(None));
-                            state.queue.push_back(Event::Text(text));
+                            crate::push_bounded(&mut state.queue, Event::Preedit(None));
+                            crate::push_bounded(&mut state.queue, Event::Text(text));
                         }
                     }
                 }
@@ -1299,7 +1320,7 @@ unsafe extern "system" fn wnd_proc(
                     let comp =
                         imm_composition_string(himc, GCS_COMPSTR as DWORD).unwrap_or_default();
                     if comp.is_empty() {
-                        state.queue.push_back(Event::Preedit(None));
+                        crate::push_bounded(&mut state.queue, Event::Preedit(None));
                     } else {
                         // Cursor position is in UTF-16 code units.
                         let cursor_units = if l_param & GCS_CURSORPOS != 0 {
@@ -1326,7 +1347,9 @@ unsafe extern "system" fn wnd_proc(
                                 ptr::null_mut(),
                                 0,
                             );
-                            if attr_bytes > 0 {
+                            if attr_bytes > 0
+                                && attr_bytes as usize <= crate::ime::MAX_COMPOSITION_BYTES
+                            {
                                 let mut attrs = vec![0u8; attr_bytes as usize];
                                 let written = ImmGetCompositionStringW(
                                     himc,
@@ -1334,13 +1357,13 @@ unsafe extern "system" fn wnd_proc(
                                     attrs.as_mut_ptr() as *mut c_void,
                                     attr_bytes as DWORD,
                                 );
-                                if written > 0 {
+                                if written > 0 && written <= attr_bytes {
                                     attrs.truncate(written as usize);
                                     composition.selection = imm_target_clause(&comp, &attrs);
                                 }
                             }
                         }
-                        state.queue.push_back(Event::Preedit(Some(composition)));
+                        crate::push_bounded(&mut state.queue, Event::Preedit(Some(composition)));
                     }
                 }
                 ImmReleaseContext(hwnd, himc);
@@ -1354,7 +1377,7 @@ unsafe extern "system" fn wnd_proc(
             // WM_IME_COMPOSITION handling.
             if let Some(c) = char::from_u32(w_param as u32) {
                 if !c.is_control() {
-                    state.queue.push_back(Event::Text(c.to_string()));
+                    crate::push_bounded(&mut state.queue, Event::Text(c.to_string()));
                 }
             }
             0
@@ -1365,30 +1388,31 @@ unsafe extern "system" fn wnd_proc(
                 if !himc.is_null() {
                     imm_position(hwnd, state);
                     if let Some(candidates) = imm_candidates(himc) {
-                        state.queue.push_back(Event::Candidates(Some(candidates)));
+                        crate::push_bounded(&mut state.queue, Event::Candidates(Some(candidates)));
                     }
                     ImmReleaseContext(hwnd, himc);
                 }
                 0
             }
             IMN_CLOSECANDIDATE => {
-                state.queue.push_back(Event::Candidates(None));
+                crate::push_bounded(&mut state.queue, Event::Candidates(None));
                 0
             }
             _ => DefWindowProcW(hwnd, msg, w_param, l_param),
         },
         WM_DROPFILES => {
             let drop = w_param as HDROP;
-            let count = DragQueryFileW(drop, 0xFFFF_FFFF, ptr::null_mut(), 0);
+            let count = DragQueryFileW(drop, 0xFFFF_FFFF, ptr::null_mut(), 0)
+                .min(crate::dnd::MAX_DROP_PATHS as UINT);
             let mut paths = Vec::new();
             for i in 0..count {
                 let len = DragQueryFileW(drop, i, ptr::null_mut(), 0);
-                if len == 0 {
+                if len == 0 || len as usize > 32768 {
                     continue;
                 }
                 let mut buf = vec![0u16; len as usize + 1];
                 let copied = DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as UINT);
-                if copied > 0 {
+                if copied > 0 && (copied as usize) <= len as usize {
                     buf.truncate(copied as usize);
                     paths.push(std::path::PathBuf::from(String::from_utf16_lossy(&buf)));
                 }
@@ -1398,7 +1422,7 @@ unsafe extern "system" fn wnd_proc(
             DragFinish(drop);
             if !paths.is_empty() {
                 let (x, y) = state.logical(pt.x, pt.y);
-                state.queue.push_back(Event::DropFiles { paths, x, y });
+                crate::push_bounded(&mut state.queue, Event::DropFiles { paths, x, y });
             }
             0
         }
@@ -1589,7 +1613,7 @@ impl Window for WinWindow {
                 let mut msg = Msg::default();
                 while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != FALSE {
                     if msg.message == WM_QUIT {
-                        self.state().queue.push_back(Event::Close);
+                        crate::push_bounded(&mut self.state().queue, Event::Close);
                         continue;
                     }
                     TranslateMessage(&msg);
@@ -1610,16 +1634,14 @@ impl Window for WinWindow {
         height: u32,
         region: (u32, u32, u32, u32),
     ) {
-        if width == 0 || height == 0 || framebuffer.len() < (width as usize) * (height as usize) {
+        let Some(pixels) = crate::framebuffer_pixels(width, height, framebuffer.len()) else {
             return;
-        }
+        };
         let (client_w, client_h) = {
             let state = self.state();
             // Retained frame stays complete for WM_PAINT repaints.
             state.frame.clear();
-            state
-                .frame
-                .extend_from_slice(&framebuffer[..(width as usize) * (height as usize)]);
+            state.frame.extend_from_slice(&framebuffer[..pixels]);
             state.frame_width = width;
             state.frame_height = height;
             (state.phys_width, state.phys_height)
@@ -1638,7 +1660,7 @@ impl Window for WinWindow {
     }
 
     fn set_title(&mut self, title: &str) {
-        let title = wide(title);
+        let title = wide(&crate::sanitize_window_title(title));
         unsafe {
             SetWindowTextW(self.hwnd, title.as_ptr());
         }
@@ -1688,8 +1710,8 @@ impl Window for WinWindow {
                             ImmReleaseContext(hwnd, himc);
                         }
                         state.composing = false;
-                        state.queue.push_back(Event::Preedit(None));
-                        state.queue.push_back(Event::Candidates(None));
+                        crate::push_bounded(&mut state.queue, Event::Preedit(None));
+                        crate::push_bounded(&mut state.queue, Event::Candidates(None));
                     }
                 }
             }
@@ -1702,6 +1724,9 @@ impl Window for WinWindow {
     }
 
     fn set_clipboard_text(&mut self, text: String) {
+        if text.len() > crate::clipboard::MAX_CLIPBOARD_BYTES {
+            return;
+        }
         let units = wide(&text);
         unsafe {
             if OpenClipboard(self.hwnd) == FALSE {
@@ -1744,7 +1769,8 @@ impl Window for WinWindow {
                     if src.is_null() {
                         None
                     } else {
-                        let max_units = GlobalSize(mem) / std::mem::size_of::<u16>();
+                        let max_units = (GlobalSize(mem) / std::mem::size_of::<u16>())
+                            .min(crate::clipboard::MAX_CLIPBOARD_BYTES / 2);
                         let mut len = 0usize;
                         while len < max_units && *src.add(len) != 0 {
                             len += 1;
@@ -1760,7 +1786,7 @@ impl Window for WinWindow {
             }
         };
         if let Some(text) = text {
-            self.state().queue.push_back(Event::PasteText(text));
+            crate::push_bounded(&mut self.state().queue, Event::PasteText(text));
         }
     }
 
@@ -1777,41 +1803,62 @@ impl Window for WinWindow {
                 } else {
                     let size = GlobalSize(mem);
                     let src = GlobalLock(mem) as *const u8;
-                    if src.is_null() || size < 40 {
+                    if src.is_null() || size < 40 || size > crate::clipboard::MAX_CLIPBOARD_BYTES {
                         None
                     } else {
                         let dib = std::slice::from_raw_parts(src, size).to_vec();
                         GlobalUnlock(mem);
                         let header_size = u32::from_le_bytes(dib[0..4].try_into().unwrap());
+                        let dib_width = i32::from_le_bytes(dib[4..8].try_into().unwrap());
+                        let dib_height = i32::from_le_bytes(dib[8..12].try_into().unwrap());
                         let bit_count = u16::from_le_bytes(dib[14..16].try_into().unwrap());
+                        let colors_used = u32::from_le_bytes(dib[32..36].try_into().unwrap());
                         let colors = if bit_count <= 8 {
-                            let used = u32::from_le_bytes(dib[32..36].try_into().unwrap());
-                            if used == 0 {
+                            if colors_used == 0 {
                                 1u32 << bit_count
                             } else {
-                                used
+                                colors_used
                             }
                         } else {
                             0
                         };
-                        let offset = 14 + header_size + colors * 4;
-                        let mut bmp = Vec::with_capacity(14 + dib.len());
-                        bmp.extend_from_slice(b"BM");
-                        bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
-                        bmp.extend_from_slice(&[0, 0, 0, 0]);
-                        bmp.extend_from_slice(&offset.to_le_bytes());
-                        bmp.extend_from_slice(&dib);
-                        Some(bmp)
+                        let offset = 14u32
+                            .checked_add(header_size)
+                            .and_then(|v| v.checked_add(colors.checked_mul(4)?));
+                        let valid = header_size >= 40
+                            && (header_size as usize) <= dib.len()
+                            && dib_width > 0
+                            && dib_width <= 16384
+                            && dib_height != 0
+                            && dib_height.unsigned_abs() <= 16384
+                            && matches!(bit_count, 1 | 4 | 8 | 16 | 24 | 32)
+                            && colors <= 256
+                            && offset.is_some_and(|o| (o as usize) <= 14 + dib.len());
+                        if !valid {
+                            None
+                        } else {
+                            let offset = offset.unwrap();
+                            let mut bmp = Vec::with_capacity(14 + dib.len());
+                            bmp.extend_from_slice(b"BM");
+                            bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
+                            bmp.extend_from_slice(&[0, 0, 0, 0]);
+                            bmp.extend_from_slice(&offset.to_le_bytes());
+                            bmp.extend_from_slice(&dib);
+                            Some(bmp)
+                        }
                     }
                 };
                 CloseClipboard();
                 out
             }
         };
-        self.state().queue.push_back(Event::PasteImage {
-            mime: "image/bmp".into(),
-            bytes: bytes.unwrap_or_default(),
-        });
+        crate::push_bounded(
+            &mut self.state().queue,
+            Event::PasteImage {
+                mime: "image/bmp".into(),
+                bytes: bytes.unwrap_or_default(),
+            },
+        );
     }
 
     fn file_drag_support(&self) -> crate::dnd::DragOutSupport {
@@ -1880,9 +1927,12 @@ impl Window for WinWindow {
             // Modal like X11: completion is already known, queue
             // it before returning Started. A DoDragDrop error
             // (not drop/cancel) counts as not accepted.
-            self.state().queue.push_back(Event::DragFinished {
-                accepted: windows_drag::drop_accepted(hr, effect),
-            });
+            crate::push_bounded(
+                &mut self.state().queue,
+                Event::DragFinished {
+                    accepted: windows_drag::drop_accepted(hr, effect),
+                },
+            );
             DragStartOutcome::Started {
                 protocol: crate::dnd::DragProtocol::OleDoDragDrop,
             }

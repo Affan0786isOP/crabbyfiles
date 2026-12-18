@@ -4,7 +4,8 @@
 #
 # The agent binary itself never spawns a display tool: it
 # serves operator-maintained seam files. This script is that
-# operator, packaged: it pipes real enumerator output
+# operator, packaged: it runs the agent's native X11/EWMH
+# enumerator or pipes real enumerator output
 # (wmctrl/swaymsg/hyprctl) into `crabby-guest-agent feed`,
 # pipes real clipboard-reader output (xclip/xsel/wl-paste)
 # into `crabby-guest-agent clipboard --from`, and applies
@@ -30,7 +31,7 @@ umask 077
 usage() {
     cat <<'EOF'
 usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
-                            [--feed wmctrl|sway|hyprland|none]
+                            [--feed x11|wmctrl|sway|hyprland|none]
                             [--clipboard xclip|xsel|wl|none]
                             [--interval-ms N] [--agent-bin PATH]
                             [--execute]
@@ -41,7 +42,9 @@ usage: crabby-guest-sync.sh [--once | --loop] [--state-dir DIR]
                    else /tmp/crabby-guest-$USER); created 0700,
                    symlinked state dirs are refused
   --feed SRC       enumerator (default: auto-detect sway/hyprland/
-                   wmctrl from the session environment)
+                   x11 from the session environment; x11 is the
+                   agent's native EWMH enumerator, no wmctrl
+                   needed, and reports real focus)
   --clipboard TOOL clipboard tool (default: wl on Wayland,
                    else xclip, else xsel)
   --interval-ms N  loop interval, 100..60000 (default 1000)
@@ -104,8 +107,8 @@ case $interval_ms in
 esac
 [ "$interval_ms" -ge 100 ] && [ "$interval_ms" -le 60000 ] \
     || usage_die "--interval-ms needs an integer 100..60000"
-case $feed_src in ''|wmctrl|sway|hyprland|none) ;; *)
-    usage_die "--feed needs wmctrl, sway, hyprland, or none" ;; esac
+case $feed_src in ''|x11|wmctrl|sway|hyprland|none) ;; *)
+    usage_die "--feed needs x11, wmctrl, sway, hyprland, or none" ;; esac
 case $clip_tool in ''|xclip|xsel|wl|none) ;; *)
     usage_die "--clipboard needs xclip, xsel, wl, or none" ;; esac
 
@@ -115,7 +118,7 @@ case $clip_tool in ''|xclip|xsel|wl|none) ;; *)
 if [ -z "$feed_src" ]; then
     if [ -n "${SWAYSOCK:-}" ]; then feed_src=sway
     elif [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then feed_src=hyprland
-    elif [ -n "${DISPLAY:-}" ]; then feed_src=wmctrl
+    elif [ -n "${DISPLAY:-}" ]; then feed_src=x11
     else feed_src=none; fi
 fi
 if [ -z "$clip_tool" ]; then
@@ -207,6 +210,20 @@ wl_copy_bin=$(tool_bin "${CRABBY_GUEST_WL_COPY_BIN:-}" wl-copy)
 
 sync_feed() {
     [ "$feed_src" = none ] && return 0
+    if [ "$feed_src" = x11 ]; then
+        # Native enumeration: the agent reads the display
+        # itself; no enumerator output to pipe.
+        "$agent_bin" feed --from x11 --out "$feed_file" --execute \
+            >/dev/null 2>"$state_dir/.feed.err"
+        rc=$?
+        if [ $rc -ne 0 ]; then
+            log "feed sync failed (rc=$rc), keeping last feed: $(head -c 200 "$state_dir/.feed.err" 2>/dev/null)"
+            rm -f "$state_dir/.feed.err"
+            return 1
+        fi
+        rm -f "$state_dir/.feed.err"
+        return 0
+    fi
     case $feed_src in
         wmctrl)   "$wmctrl_bin" -l ;;
         sway)     "$swaymsg_bin" -t get_tree ;;

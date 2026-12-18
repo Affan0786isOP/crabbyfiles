@@ -14,8 +14,36 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn new(width: u32, height: u32, pixels: Vec<u32>) -> Image {
-        debug_assert_eq!(pixels.len(), (width * height) as usize);
+    /// Construct, normalising storage to exactly `width*height`
+    /// (truncating extras, zero-padding short buffers, and
+    /// collapsing over-cap geometry to empty). Fields are public,
+    /// so every reader below also guards against a hand-built
+    /// inconsistent image instead of panicking.
+    pub fn new(width: u32, height: u32, mut pixels: Vec<u32>) -> Image {
+        let count = u64::from(width) * u64::from(height);
+        if count == 0 || count > MAX_PIXELS {
+            return Image {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+        pixels.truncate(count as usize);
+        if pixels.len() < count as usize {
+            // try_reserve first: padding a short buffer to the
+            // 100M cap must degrade to empty, not abort on OOM.
+            if pixels
+                .try_reserve_exact(count as usize - pixels.len())
+                .is_err()
+            {
+                return Image {
+                    width: 0,
+                    height: 0,
+                    pixels: Vec::new(),
+                };
+            }
+            pixels.resize(count as usize, 0);
+        }
         Image {
             width,
             height,
@@ -23,16 +51,118 @@ impl Image {
         }
     }
 
+    /// Storage for a transform output, or None when geometry is
+    /// over cap (hand-built inconsistent image with huge pub-field
+    /// geometry and tiny storage must not loop/allocate by it).
+    fn transform_storage(&self) -> Option<Vec<u32>> {
+        let count = u64::from(self.width) * u64::from(self.height);
+        if self.is_empty() || count > MAX_PIXELS {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(count as usize).ok()?;
+        Some(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0 || self.pixels.is_empty()
+    }
+
+    /// True when storage exactly matches geometry and is in cap.
+    pub fn is_consistent(&self) -> bool {
+        u64::from(self.width) * u64::from(self.height) == self.pixels.len() as u64
+            && (self.pixels.len() as u64) <= MAX_PIXELS
+    }
+
+    /// Pixel at (x, y); out-of-bounds / inconsistent storage
+    /// reads as transparent instead of panicking.
     pub fn pixel(&self, x: u32, y: u32) -> u32 {
-        self.pixels[(y * self.width + x) as usize]
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        let i = u64::from(y) * u64::from(self.width) + u64::from(x);
+        self.pixels.get(i as usize).copied().unwrap_or(0)
+    }
+
+    /// Crop to a rect, clipped to the image. Empty when the
+    /// rect does not intersect.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Image {
+        if self.is_empty() || width == 0 || height == 0 || x >= self.width || y >= self.height {
+            return Image::new(0, 0, Vec::new());
+        }
+        let w = width.min(self.width - x);
+        let h = height.min(self.height - y);
+        if u64::from(w) * u64::from(h) > MAX_PIXELS {
+            return Image::new(0, 0, Vec::new());
+        }
+        let mut out = Vec::new();
+        if out
+            .try_reserve_exact((u64::from(w) * u64::from(h)) as usize)
+            .is_err()
+        {
+            return Image::new(0, 0, Vec::new());
+        }
+        for row in 0..h {
+            for col in 0..w {
+                out.push(self.pixel(x + col, y + row));
+            }
+        }
+        Image::new(w, h, out)
+    }
+
+    pub fn flip_horizontal(&self) -> Image {
+        let Some(mut out) = self.transform_storage() else {
+            return Image::new(0, 0, Vec::new());
+        };
+        for y in 0..self.height {
+            for x in (0..self.width).rev() {
+                out.push(self.pixel(x, y));
+            }
+        }
+        Image::new(self.width, self.height, out)
+    }
+
+    pub fn flip_vertical(&self) -> Image {
+        let Some(mut out) = self.transform_storage() else {
+            return Image::new(0, 0, Vec::new());
+        };
+        for y in (0..self.height).rev() {
+            for x in 0..self.width {
+                out.push(self.pixel(x, y));
+            }
+        }
+        Image::new(self.width, self.height, out)
+    }
+
+    /// Rotate 90 degrees clockwise (EXIF-orientation preview fix).
+    pub fn rotate90_cw(&self) -> Image {
+        let Some(mut out) = self.transform_storage() else {
+            return Image::new(0, 0, Vec::new());
+        };
+        for x in 0..self.width {
+            for y in (0..self.height).rev() {
+                out.push(self.pixel(x, y));
+            }
+        }
+        Image::new(self.height, self.width, out)
     }
 
     /// Bilinear scale to exactly `width` x `height`.
     pub fn scale_bilinear(&self, width: u32, height: u32) -> Image {
-        if width == 0 || height == 0 || self.width == 0 || self.height == 0 {
+        if width == 0
+            || height == 0
+            || self.is_empty()
+            || u64::from(width) * u64::from(height) > MAX_PIXELS
+        {
             return Image::new(0, 0, Vec::new());
         }
-        let mut out = Vec::with_capacity((width * height) as usize);
+        let mut out = Vec::new();
+        if out
+            .try_reserve_exact((u64::from(width) * u64::from(height)) as usize)
+            .is_err()
+        {
+            return Image::new(0, 0, Vec::new());
+        }
         let x_ratio = self.width as f32 / width as f32;
         let y_ratio = self.height as f32 / height as f32;
         for dy in 0..height {
@@ -69,8 +199,17 @@ impl Image {
     /// Scale down (never up) to fit within `max_width` x `max_height`,
     /// preserving aspect ratio. This is the thumbnail operation.
     pub fn thumbnail(&self, max_width: u32, max_height: u32) -> Image {
+        if max_width == 0 || max_height == 0 || self.is_empty() {
+            return Image::new(0, 0, Vec::new());
+        }
         if self.width <= max_width && self.height <= max_height {
-            return self.clone();
+            // Normalise hand-built inconsistent storage instead of
+            // propagating it; over-cap geometry collapses to empty.
+            return if self.is_consistent() {
+                self.clone()
+            } else {
+                Image::new(self.width, self.height, self.pixels.clone())
+            };
         }
         let scale =
             (max_width as f32 / self.width as f32).min(max_height as f32 / self.height as f32);
@@ -1170,5 +1309,103 @@ mod tests {
         assert!(decode_png(&[137, 80, 78, 71, 13, 10, 26, 10, 0, 0]).is_err());
         assert!(decode_bmp(b"BMshort").is_err());
         assert!(decode_ppm(b"P6 2 2 255\n\x01\x02").is_err());
+    }
+    #[test]
+    fn inconsistent_and_hostile_images_never_panic() {
+        // Short storage pads, long storage truncates, over-cap collapses.
+        let img = Image::new(2, 2, vec![0xff112233]);
+        assert!(img.is_consistent());
+        assert_eq!(img.pixel(0, 0), 0xff112233);
+        assert_eq!(img.pixel(1, 1), 0);
+        assert_eq!(img.pixel(u32::MAX, u32::MAX), 0);
+        assert_eq!(Image::new(1, 1, vec![1, 2, 3]).pixels, vec![1]);
+        assert!(Image::new(u32::MAX, u32::MAX, vec![]).is_empty());
+        // Hand-built inconsistent image (pub fields) reads safely.
+        let bad = Image {
+            width: 100,
+            height: 100,
+            pixels: vec![7],
+        };
+        assert!(!bad.is_consistent());
+        assert_eq!(bad.pixel(50, 50), 0);
+        assert!(bad.scale_bilinear(u32::MAX, u32::MAX).is_empty());
+        assert!(bad.thumbnail(0, 10).is_empty());
+        assert!(bad.crop(200, 0, 10, 10).is_empty());
+        // Huge pub-field geometry + tiny storage: transforms must
+        // collapse, not iterate by the claimed geometry.
+        let huge = Image {
+            width: u32::MAX,
+            height: u32::MAX,
+            pixels: vec![7],
+        };
+        assert!(huge.flip_horizontal().is_empty());
+        assert!(huge.flip_vertical().is_empty());
+        assert!(huge.rotate90_cw().is_empty());
+        assert!(huge.crop(0, 0, u32::MAX, u32::MAX).is_empty());
+        assert!(huge.thumbnail(u32::MAX, u32::MAX).is_empty());
+        assert!(bad.thumbnail(200, 200).is_consistent());
+    }
+
+    #[test]
+    fn crop_flip_rotate_are_exact() {
+        // 2x3: rows [1,2] [3,4] [5,6]
+        let img = Image::new(2, 3, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(img.crop(1, 1, 9, 9).pixels, vec![4, 6]);
+        assert_eq!(img.flip_horizontal().pixels, vec![2, 1, 4, 3, 6, 5]);
+        assert_eq!(img.flip_vertical().pixels, vec![5, 6, 3, 4, 1, 2]);
+        let r = img.rotate90_cw();
+        assert_eq!((r.width, r.height), (3, 2));
+        assert_eq!(r.pixels, vec![5, 3, 1, 6, 4, 2]);
+        assert_eq!(
+            r.rotate90_cw().rotate90_cw().rotate90_cw().pixels,
+            img.pixels
+        );
+    }
+
+    #[test]
+    fn decoder_mutation_and_truncation_never_panic() {
+        // Deterministic hostile-input sweep over every format the
+        // dispatcher sniffs: truncations at every length plus
+        // seeded byte mutations. Any Ok must be consistent+capped.
+        let seeds: Vec<Vec<u8>> = vec![
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x00\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec(),
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9".to_vec(),
+            b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+            b"BM\x3a\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x18\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x00\x00\x00".to_vec(),
+            b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00".to_vec(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\" fill=\"red\"/></svg>".to_vec(),
+            b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF".to_vec(),
+        ];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for seed in &seeds {
+            for cut in 0..=seed.len() {
+                if let Ok(img) = decode_image(&seed[..cut]) {
+                    assert!(img.is_consistent(), "truncated seed {cut}");
+                }
+            }
+            for _ in 0..300 {
+                let mut mutated = seed.clone();
+                for _ in 0..4 {
+                    let i = (next() as usize) % mutated.len();
+                    mutated[i] = next() as u8;
+                }
+                if let Ok(img) = decode_image(&mutated) {
+                    assert!(img.is_consistent());
+                    assert!((img.pixels.len() as u64) <= MAX_PIXELS);
+                }
+            }
+        }
+        // Pure garbage of assorted lengths.
+        for len in [0usize, 1, 3, 17, 256, 4096] {
+            let garbage: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let _ = decode_image(&garbage);
+        }
     }
 }

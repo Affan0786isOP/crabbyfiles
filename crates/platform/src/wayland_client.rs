@@ -162,12 +162,31 @@ fn set_nonblocking(fd: RawFd) {
 /// Write `bytes` to `fd` on a helper thread (selection/drag send events
 /// must not block the UI loop on a slow reader), then close it.
 fn write_fd_async(fd: RawFd, bytes: Vec<u8>) {
-    std::thread::spawn(move || {
+    // Bounded writer threads + payload: a peer repeatedly asking
+    // for our selection must not spawn unbounded threads, each
+    // holding a full copy of the payload.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    if bytes.len() > crate::clipboard::MAX_CLIPBOARD_BYTES {
+        unsafe { close(fd) };
+        return;
+    }
+    if ACTIVE.fetch_add(1, Ordering::Relaxed) >= 16 {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        unsafe { close(fd) };
+        return;
+    }
+    let spawned = std::thread::Builder::new().spawn(move || {
         use std::io::Write;
         use std::os::unix::io::FromRawFd;
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         let _ = file.write_all(&bytes);
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
     });
+    if spawned.is_err() {
+        ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        unsafe { close(fd) };
+    }
 }
 
 fn cmsg_align(len: usize) -> usize {
@@ -296,14 +315,30 @@ pub fn socket_path_from(
     runtime_dir: Option<&str>,
 ) -> Result<PathBuf, PlatformError> {
     let display = display.filter(|d| !d.is_empty()).unwrap_or("wayland-0");
+    if display.len() > 4096 || display.contains('\0') {
+        return Err(PlatformError::NoDisplay(
+            "WAYLAND_DISPLAY is implausible".into(),
+        ));
+    }
     let path = PathBuf::from(display);
     if path.is_absolute() {
         return Ok(path);
     }
+    // A relative display name must stay inside the runtime dir:
+    // `../../etc/...` is not a compositor socket name.
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(PlatformError::NoDisplay(
+            "WAYLAND_DISPLAY must not contain ..".into(),
+        ));
+    }
     match runtime_dir.filter(|d| !d.is_empty()) {
-        Some(dir) => Ok(PathBuf::from(dir).join(path)),
-        None => Err(PlatformError::NoDisplay(
-            "XDG_RUNTIME_DIR is not set and WAYLAND_DISPLAY is not absolute".into(),
+        Some(dir) if PathBuf::from(dir).is_absolute() => Ok(PathBuf::from(dir).join(path)),
+        _ => Err(PlatformError::NoDisplay(
+            "XDG_RUNTIME_DIR is not set (or not absolute) and WAYLAND_DISPLAY is not absolute"
+                .into(),
         )),
     }
 }
@@ -1487,10 +1522,8 @@ impl WaylandWindow {
         if width == 0 || height == 0 {
             return Err("framebuffer size is 0".into());
         }
-        let pixels = (width as usize)
-            .checked_mul(height as usize)
-            .filter(|n| framebuffer.len() >= *n)
-            .ok_or("framebuffer shorter than width*height")?;
+        let pixels = crate::framebuffer_pixels(width, height, framebuffer.len())
+            .ok_or("framebuffer size implausible or shorter than width*height")?;
         if self.closed {
             return Err("wayland connection is closed".into());
         }
@@ -1765,11 +1798,10 @@ impl WaylandWindow {
     /// surface we no longer own is dropped, never misrouted.
     fn push_routed(&mut self, route: InputRoute, event: Event) {
         match route {
-            InputRoute::Toplevel => self.queue.push_back(event),
-            InputRoute::Layer(layer_surface) => self.layer_queue.push_back(LayerSurfaceEvent {
-                layer_surface,
-                event,
-            }),
+            InputRoute::Toplevel => {
+                crate::push_bounded(&mut self.queue, event);
+            }
+            InputRoute::Layer(layer_surface) => self.queue_layer(layer_surface, event),
             InputRoute::Unknown => {}
         }
     }
@@ -1850,12 +1882,27 @@ impl WaylandWindow {
         loop {
             for msg in self.read_messages(Duration::from_millis(100))? {
                 match decode_handshake_event(msg, self.registry, callback) {
-                    HandshakeEvent::Global(g) => globals.push(g),
+                    HandshakeEvent::Global(g) => {
+                        if globals.len() >= 1024
+                            || g.interface.len() > 128
+                            || g.interface.chars().any(|c| c.is_control())
+                        {
+                            return Err(PlatformError::NoDisplay(
+                                "compositor advertised implausible globals".into(),
+                            ));
+                        }
+                        globals.push(g)
+                    }
                     HandshakeEvent::CallbackDone { .. } => return Ok(globals),
                     HandshakeEvent::DisplayError { message, .. } => {
+                        let message: String = message
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect();
                         return Err(PlatformError::NoDisplay(format!(
                             "compositor protocol error: {message}"
-                        )))
+                        )));
                     }
                     HandshakeEvent::DeleteId(id) => self.ids.release(id),
                     HandshakeEvent::GlobalRemove(_) => {}
@@ -1876,6 +1923,11 @@ impl WaylandWindow {
     }
 
     fn send(&mut self, msg: &Message) -> Result<(), PlatformError> {
+        if !msg.is_wire_valid() {
+            return Err(PlatformError::NoDisplay(
+                "refusing to send unrepresentable wayland message".into(),
+            ));
+        }
         send_with_fd(&self.stream, &msg.to_bytes(), None)
             .map_err(|e| PlatformError::NoDisplay(format!("wayland write failed: {e}")))
     }
@@ -1890,7 +1942,7 @@ impl WaylandWindow {
         self.closed = true;
         if !self.close_queued {
             self.close_queued = true;
-            self.queue.push_back(Event::Close);
+            crate::push_bounded(&mut self.queue, Event::Close);
         }
     }
 
@@ -1907,7 +1959,16 @@ impl WaylandWindow {
                     }
                     Ok((n, fds)) => {
                         self.inbuf.extend_from_slice(&buf[..n]);
-                        self.fds.extend(fds);
+                        // Bound buffered fds: close excess instead of
+                        // leaking descriptors a hostile compositor
+                        // floods us with.
+                        for fd in fds {
+                            if self.fds.len() < 64 {
+                                self.fds.push_back(fd);
+                            } else {
+                                unsafe { close(fd) };
+                            }
+                        }
                         if n < buf.len() {
                             break;
                         }
@@ -1922,8 +1983,29 @@ impl WaylandWindow {
                 }
             }
         }
+        // A malformed header (bad size / null sender) can never
+        // become valid by waiting for more bytes: close instead
+        // of buffering forever. Likewise cap the reassembly
+        // buffer at a few max-size messages.
+        if self.inbuf.len() >= crate::wayland::HEADER_LEN
+            && crate::wayland::header_size(&self.inbuf).is_none()
+        {
+            self.mark_closed();
+            return Err(PlatformError::NoDisplay(
+                "malformed wayland message header from compositor".into(),
+            ));
+        }
+        if self.inbuf.len() > 256 * 1024 {
+            self.mark_closed();
+            return Err(PlatformError::NoDisplay(
+                "wayland reassembly buffer overflow".into(),
+            ));
+        }
         let mut out = Vec::new();
-        while let Some((msg, consumed)) = decode_message(&self.inbuf) {
+        while out.len() < 4096 {
+            let Some((msg, consumed)) = decode_message(&self.inbuf) else {
+                break;
+            };
             self.inbuf.drain(..consumed);
             out.push(msg);
         }
@@ -1971,6 +2053,21 @@ impl WaylandWindow {
     }
 
     fn queue_layer(&mut self, layer_surface: u32, event: Event) {
+        if self.layer_queue.len() >= crate::MAX_QUEUED_EVENTS {
+            // Drop oldest expendable (motion/resize/scale) first.
+            if let Some(pos) = self.layer_queue.iter().position(|e| {
+                matches!(
+                    e.event,
+                    Event::MouseMove { .. } | Event::Resize { .. } | Event::ScaleChanged { .. }
+                )
+            }) {
+                self.layer_queue.remove(pos);
+            } else if !matches!(event, Event::Close) {
+                return;
+            } else {
+                self.layer_queue.pop_front();
+            }
+        }
         self.layer_queue.push_back(LayerSurfaceEvent {
             layer_surface,
             event,
@@ -2197,10 +2294,13 @@ impl WaylandWindow {
                         if (w, h) != (self.width, self.height) {
                             self.width = w;
                             self.height = h;
-                            self.queue.push_back(Event::Resize {
-                                width: w,
-                                height: h,
-                            });
+                            crate::push_bounded(
+                                &mut self.queue,
+                                Event::Resize {
+                                    width: w,
+                                    height: h,
+                                },
+                            );
                         }
                     }
                     self.configured = true;
@@ -2280,12 +2380,14 @@ impl WaylandWindow {
         };
         if (scale.get() - self.scale.get()).abs() > 0.001 {
             self.scale = scale;
-            self.queue
-                .push_back(Event::ScaleChanged { scale: scale.get() });
-            self.queue.push_back(Event::Resize {
-                width: self.width,
-                height: self.height,
-            });
+            crate::push_bounded(&mut self.queue, Event::ScaleChanged { scale: scale.get() });
+            crate::push_bounded(
+                &mut self.queue,
+                Event::Resize {
+                    width: self.width,
+                    height: self.height,
+                },
+            );
         }
     }
 
@@ -2303,7 +2405,7 @@ impl WaylandWindow {
                 let _surface = r.object();
                 let update = self.ti_state.leave();
                 if update.preedit.is_some() {
-                    self.queue.push_back(Event::Preedit(None));
+                    crate::push_bounded(&mut self.queue, Event::Preedit(None));
                 }
             }
             op::TEXT_INPUT_EVENT_PREEDIT_STRING => {
@@ -2325,16 +2427,19 @@ impl WaylandWindow {
                 let serial = r.uint().unwrap_or(0);
                 if let Some(update) = self.ti_state.done(serial) {
                     if update.delete_before > 0 || update.delete_after > 0 {
-                        self.queue.push_back(Event::DeleteSurrounding {
-                            before: update.delete_before,
-                            after: update.delete_after,
-                        });
+                        crate::push_bounded(
+                            &mut self.queue,
+                            Event::DeleteSurrounding {
+                                before: update.delete_before,
+                                after: update.delete_after,
+                            },
+                        );
                     }
                     if let Some(commit) = update.commit {
-                        self.queue.push_back(Event::Text(commit));
+                        crate::push_bounded(&mut self.queue, Event::Text(commit));
                     }
                     if let Some(preedit) = update.preedit {
-                        self.queue.push_back(Event::Preedit(preedit));
+                        crate::push_bounded(&mut self.queue, Event::Preedit(preedit));
                     }
                 }
             }
@@ -2722,6 +2827,9 @@ impl WaylandWindow {
         pos: (i32, i32),
         finish_offer: Option<u32>,
     ) -> bool {
+        if self.pending_reads.len() >= 16 {
+            return false;
+        }
         let primary = self
             .offers
             .get(&offer_id)
@@ -2773,10 +2881,22 @@ impl WaylandWindow {
                 )
             };
             if n > 0 {
-                self.pending_reads[i]
-                    .buf
-                    .extend_from_slice(&chunk[..n as usize]);
-                i += 1;
+                let cap = match self.pending_reads[i].kind {
+                    ReadKind::Drop => dnd::MAX_URI_LIST_BYTES,
+                    ReadKind::Text | ReadKind::Image => crate::clipboard::MAX_CLIPBOARD_BYTES,
+                };
+                if self.pending_reads[i].buf.len() + n as usize > cap {
+                    // Oversize selection/drop: fail it (empty
+                    // delivery) instead of buffering without bound
+                    // from a peer that never closes the pipe.
+                    self.pending_reads[i].buf = Vec::new();
+                    completed.push(self.pending_reads.remove(i));
+                } else {
+                    self.pending_reads[i]
+                        .buf
+                        .extend_from_slice(&chunk[..n as usize]);
+                    i += 1;
+                }
             } else if n == 0 {
                 completed.push(self.pending_reads.remove(i));
             } else {
@@ -2794,23 +2914,30 @@ impl WaylandWindow {
             unsafe { close(read.fd) };
             match read.kind {
                 ReadKind::Text => {
-                    self.queue.push_back(Event::PasteText(
-                        String::from_utf8_lossy(&read.buf).into_owned(),
-                    ));
+                    crate::push_bounded(
+                        &mut self.queue,
+                        Event::PasteText(String::from_utf8_lossy(&read.buf).into_owned()),
+                    );
                 }
                 ReadKind::Image => {
-                    self.queue.push_back(Event::PasteImage {
-                        mime: "image/png".into(),
-                        bytes: read.buf,
-                    });
+                    crate::push_bounded(
+                        &mut self.queue,
+                        Event::PasteImage {
+                            mime: "image/png".into(),
+                            bytes: read.buf,
+                        },
+                    );
                 }
                 ReadKind::Drop => {
                     let paths = dnd::parse_uri_list(&String::from_utf8_lossy(&read.buf));
-                    self.queue.push_back(Event::DropFiles {
-                        paths,
-                        x: read.pos.0,
-                        y: read.pos.1,
-                    });
+                    crate::push_bounded(
+                        &mut self.queue,
+                        Event::DropFiles {
+                            paths,
+                            x: read.pos.0,
+                            y: read.pos.1,
+                        },
+                    );
                 }
             }
             if let Some(offer_id) = read.finish_offer {
@@ -2830,13 +2957,15 @@ impl WaylandWindow {
         match opcode {
             op::DATA_DEVICE_EVENT_DATA_OFFER => {
                 if let Some(id) = r.new_id() {
-                    self.offers.insert(
-                        id,
-                        OfferState {
-                            kind: OfferKind::Selection,
-                            mimes: Vec::new(),
-                        },
-                    );
+                    if self.offers.len() < 64 {
+                        self.offers.insert(
+                            id,
+                            OfferState {
+                                kind: OfferKind::Selection,
+                                mimes: Vec::new(),
+                            },
+                        );
+                    }
                 }
             }
             op::DATA_DEVICE_EVENT_ENTER => {
@@ -2876,20 +3005,20 @@ impl WaylandWindow {
                         ));
                     }
                 }
-                self.queue.push_back(Event::DragOver { x, y });
+                crate::push_bounded(&mut self.queue, Event::DragOver { x, y });
             }
             op::DATA_DEVICE_EVENT_MOTION => {
                 let _time = r.uint();
                 let x = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
                 let y = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
                 self.drag_pos = (x, y);
-                self.queue.push_back(Event::DragOver { x, y });
+                crate::push_bounded(&mut self.queue, Event::DragOver { x, y });
             }
             op::DATA_DEVICE_EVENT_LEAVE => {
                 if let Some(id) = self.drag_offer.take() {
                     self.destroy_offer(id);
                 }
-                self.queue.push_back(Event::DragLeave);
+                crate::push_bounded(&mut self.queue, Event::DragLeave);
             }
             op::DATA_DEVICE_EVENT_DROP => {
                 let pos = self.drag_pos;
@@ -2902,20 +3031,26 @@ impl WaylandWindow {
                             .unwrap_or(false) =>
                     {
                         if !self.receive_offer(id, "text/uri-list", ReadKind::Drop, pos, Some(id)) {
-                            self.queue.push_back(Event::DropFiles {
-                                paths: Vec::new(),
-                                x: pos.0,
-                                y: pos.1,
-                            });
+                            crate::push_bounded(
+                                &mut self.queue,
+                                Event::DropFiles {
+                                    paths: Vec::new(),
+                                    x: pos.0,
+                                    y: pos.1,
+                                },
+                            );
                             self.destroy_offer(id);
                         }
                     }
                     Some(id) => {
-                        self.queue.push_back(Event::DropFiles {
-                            paths: Vec::new(),
-                            x: pos.0,
-                            y: pos.1,
-                        });
+                        crate::push_bounded(
+                            &mut self.queue,
+                            Event::DropFiles {
+                                paths: Vec::new(),
+                                x: pos.0,
+                                y: pos.1,
+                            },
+                        );
                         self.destroy_offer(id);
                     }
                     None => {}
@@ -2943,13 +3078,15 @@ impl WaylandWindow {
         match opcode {
             op::PRIMARY_DEVICE_EVENT_DATA_OFFER => {
                 if let Some(id) = r.new_id() {
-                    self.offers.insert(
-                        id,
-                        OfferState {
-                            kind: OfferKind::Primary,
-                            mimes: Vec::new(),
-                        },
-                    );
+                    if self.offers.len() < 64 {
+                        self.offers.insert(
+                            id,
+                            OfferState {
+                                kind: OfferKind::Primary,
+                                mimes: Vec::new(),
+                            },
+                        );
+                    }
                 }
             }
             op::PRIMARY_DEVICE_EVENT_SELECTION => {
@@ -2973,7 +3110,12 @@ impl WaylandWindow {
         if opcode == op::DATA_OFFER_EVENT_OFFER {
             if let Some(Some(mime)) = r.string() {
                 if let Some(offer) = self.offers.get_mut(&id) {
-                    offer.mimes.push(mime);
+                    if offer.mimes.len() < 64
+                        && mime.len() <= dnd::MAX_MIME_BYTES
+                        && !mime.chars().any(|c| c.is_control())
+                    {
+                        offer.mimes.push(mime);
+                    }
                 }
             }
         }
@@ -3028,7 +3170,7 @@ impl WaylandWindow {
                     .take()
                     .and_then(|mut state| state.on_cancelled())
                     .unwrap_or(false);
-                self.queue.push_back(Event::DragFinished { accepted });
+                crate::push_bounded(&mut self.queue, Event::DragFinished { accepted });
             } else if is_primary {
                 if let Some(source) = self.primary_source.take() {
                     self.destroy_source(source);
@@ -3045,7 +3187,7 @@ impl WaylandWindow {
                 .take()
                 .and_then(|mut state| state.on_finished())
                 .unwrap_or(true);
-            self.queue.push_back(Event::DragFinished { accepted });
+            crate::push_bounded(&mut self.queue, Event::DragFinished { accepted });
         } else if is_drag && opcode == op::DATA_SOURCE_EVENT_TARGET {
             let mime = r.string().flatten();
             if let Some(state) = &mut self.drag_state {
@@ -3075,10 +3217,12 @@ impl WaylandWindow {
         match mime {
             Some((id, mime)) => {
                 if !self.receive_offer(id, mime, ReadKind::Text, (0, 0), None) {
-                    self.queue.push_back(Event::PasteText(String::new()));
+                    crate::push_bounded(&mut self.queue, Event::PasteText(String::new()));
                 }
             }
-            None => self.queue.push_back(Event::PasteText(String::new())),
+            None => {
+                crate::push_bounded(&mut self.queue, Event::PasteText(String::new()));
+            }
         }
     }
 
@@ -3224,6 +3368,9 @@ impl WaylandWindow {
 
 /// mmap an fd read-only and decode as UTF-8 (keymap text).
 fn read_fd_text(fd: RawFd, size: usize) -> Option<String> {
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return None; // keymaps are tens of KiB; refuse absurd mappings
+    }
     let ptr = unsafe { mmap(ptr::null_mut(), size, PROT_READ, MAP_PRIVATE, fd, 0) };
     if ptr.is_null() || ptr as isize == -1 {
         return None;
@@ -3481,7 +3628,7 @@ impl Window for WaylandWindow {
                     self.text_input_commit();
                     if self.compose.is_composing() {
                         self.compose.cancel();
-                        self.queue.push_back(Event::Preedit(None));
+                        crate::push_bounded(&mut self.queue, Event::Preedit(None));
                     }
                 }
             }
@@ -3525,16 +3672,24 @@ impl Window for WaylandWindow {
         match offer {
             Some(id) => {
                 if !self.receive_offer(id, "image/png", ReadKind::Image, (0, 0), None) {
-                    self.queue.push_back(Event::PasteImage {
-                        mime: "image/png".into(),
-                        bytes: Vec::new(),
-                    });
+                    crate::push_bounded(
+                        &mut self.queue,
+                        Event::PasteImage {
+                            mime: "image/png".into(),
+                            bytes: Vec::new(),
+                        },
+                    );
                 }
             }
-            None => self.queue.push_back(Event::PasteImage {
-                mime: "image/png".into(),
-                bytes: Vec::new(),
-            }),
+            None => {
+                crate::push_bounded(
+                    &mut self.queue,
+                    Event::PasteImage {
+                        mime: "image/png".into(),
+                        bytes: Vec::new(),
+                    },
+                );
+            }
         }
     }
 
@@ -3669,8 +3824,7 @@ impl Window for WaylandWindow {
         if let Some(old) = self.drag_source.replace(source) {
             // A superseded drag still owes the app its verdict.
             self.destroy_source(old);
-            self.queue
-                .push_back(Event::DragFinished { accepted: false });
+            crate::push_bounded(&mut self.queue, Event::DragFinished { accepted: false });
         }
         self.drag_state = Some(dnd::WaylandDragSource::new());
         dnd::DragStartOutcome::Started {

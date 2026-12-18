@@ -550,7 +550,7 @@ unsafe extern "C" fn xim_preedit_done(
 ) {
     let shared = &mut *(client_data as *mut ImeShared);
     shared.composition = Composition::default();
-    shared.queue.push_back(Event::Preedit(None));
+    crate::push_bounded(&mut shared.queue, Event::Preedit(None));
 }
 
 unsafe extern "C" fn xim_preedit_draw(
@@ -567,18 +567,21 @@ unsafe extern "C" fn xim_preedit_draw(
         String::new()
     } else {
         let text = &*draw.text;
-        if text.encoding_is_wchar != 0 {
+        // Length is IM-supplied: cap it and never dereference a
+        // null string (the wchar branch previously did).
+        let len = (text.length as usize).min(crate::ime::MAX_COMPOSITION_BYTES);
+        if text.string.is_null() || len == 0 {
+            String::new()
+        } else if text.encoding_is_wchar != 0 {
             // wchar_t is 32-bit on Linux; convert code points.
-            let wide = std::slice::from_raw_parts(text.string as *const u32, text.length as usize);
+            let wide = std::slice::from_raw_parts(text.string as *const u32, len);
             wide.iter()
                 .filter_map(|&cp| char::from_u32(cp))
                 .collect::<String>()
-        } else if text.string.is_null() {
-            String::new()
         } else {
             // Multi-byte in the locale encoding; UTF-8 locales (the
             // norm) decode exactly, others lossily.
-            let bytes = std::slice::from_raw_parts(text.string as *const u8, text.length as usize);
+            let bytes = std::slice::from_raw_parts(text.string as *const u8, len);
             String::from_utf8_lossy(bytes).into_owned()
         }
     };
@@ -590,7 +593,7 @@ unsafe extern "C" fn xim_preedit_draw(
     } else {
         Event::Preedit(Some(shared.composition.clone()))
     };
-    shared.queue.push_back(event);
+    crate::push_bounded(&mut shared.queue, event);
 }
 
 unsafe extern "C" fn xim_preedit_caret(
@@ -781,7 +784,10 @@ fn read_resource_manager(display: *mut Display, root: XID) -> Option<String> {
             &mut bytes_after,
             &mut prop,
         );
-        if rc != 0 || prop.is_null() {
+        if rc != 0 || prop.is_null() || actual_format != 8 || nitems > 256 * 1024 {
+            if !prop.is_null() {
+                XFree(prop as *mut c_void);
+            }
             return None;
         }
         let bytes = std::slice::from_raw_parts(prop, nitems as usize).to_vec();
@@ -941,8 +947,11 @@ impl X11Window {
             let failed = XGetIMValues(im, query.as_ptr(), &mut styles, ptr::null::<c_char>());
             let mut supported: Vec<c_ulong> = Vec::new();
             if failed.is_null() && !styles.is_null() {
-                let count = (*styles).count_styles as usize;
-                supported = std::slice::from_raw_parts((*styles).supported_styles, count).to_vec();
+                let count = ((*styles).count_styles as usize).min(1024);
+                if !(*styles).supported_styles.is_null() && count > 0 {
+                    supported =
+                        std::slice::from_raw_parts((*styles).supported_styles, count).to_vec();
+                }
                 XFree(styles as *mut c_void);
             }
             let pick = |preedit: c_ulong| {
@@ -1034,13 +1043,15 @@ impl X11Window {
     /// Drain events queued by XIM callbacks into the main queue.
     fn drain_ime_queue(&mut self) {
         while let Some(event) = self.ime_shared.queue.pop_front() {
-            self.queue.push_back(event);
+            crate::push_bounded(&mut self.queue, event);
         }
     }
 
     fn atom(&self, name: &str) -> Atom {
-        let c = CString::new(name).unwrap();
-        unsafe { XInternAtom(self.display, c.as_ptr(), 0) }
+        match CString::new(name) {
+            Ok(c) => unsafe { XInternAtom(self.display, c.as_ptr(), 0) },
+            Err(_) => 0,
+        }
     }
 
     fn init_atoms(&mut self) {
@@ -1207,6 +1218,14 @@ impl X11Window {
                         1 << 22 // PropertyChangeMask
                     };
                     XSelectInput(self.display, req.requestor, mask);
+                    // Bound concurrent INCR sends (each holds a full
+                    // copy of the payload); a requestor flooding
+                    // SelectionRequests must not pin unbounded memory.
+                    self.incr_sends
+                        .retain(|s| !(s.requestor == req.requestor && s.property == property));
+                    if self.incr_sends.len() >= 16 {
+                        self.incr_sends.remove(0);
+                    }
                     self.incr_sends.push(IncrSend {
                         requestor: req.requestor,
                         property,
@@ -1311,9 +1330,29 @@ impl X11Window {
             let unit = match actual_format {
                 32 => std::mem::size_of::<c_long>(),
                 16 => 2,
-                _ => 1,
+                8 => 1,
+                _ => {
+                    if !prop.is_null() {
+                        XFree(prop as *mut c_void);
+                    }
+                    return None;
+                }
             };
-            let len = nitems as usize * unit;
+            // bytes_after > 0 means we truncated the property:
+            // delivering a prefix as the whole paste/drop is worse
+            // than delivering nothing. Checked length, capped.
+            let Some(len) = (nitems as usize).checked_mul(unit) else {
+                if !prop.is_null() {
+                    XFree(prop as *mut c_void);
+                }
+                return None;
+            };
+            if bytes_after > 0 || len > crate::clipboard::MAX_CLIPBOARD_BYTES {
+                if !prop.is_null() {
+                    XFree(prop as *mut c_void);
+                }
+                return None;
+            }
             let data = if prop.is_null() || len == 0 {
                 Vec::new()
             } else {
@@ -1364,9 +1403,29 @@ impl X11Window {
             let unit = match actual_format {
                 32 => std::mem::size_of::<c_long>(),
                 16 => 2,
-                _ => 1,
+                8 => 1,
+                _ => {
+                    if !prop.is_null() {
+                        XFree(prop as *mut c_void);
+                    }
+                    return None;
+                }
             };
-            let len = nitems as usize * unit;
+            // bytes_after > 0 means we truncated the property:
+            // delivering a prefix as the whole paste/drop is worse
+            // than delivering nothing. Checked length, capped.
+            let Some(len) = (nitems as usize).checked_mul(unit) else {
+                if !prop.is_null() {
+                    XFree(prop as *mut c_void);
+                }
+                return None;
+            };
+            if bytes_after > 0 || len > crate::clipboard::MAX_CLIPBOARD_BYTES {
+                if !prop.is_null() {
+                    XFree(prop as *mut c_void);
+                }
+                return None;
+            }
             let data = if prop.is_null() || len == 0 {
                 Vec::new()
             } else {
@@ -1411,22 +1470,26 @@ impl X11Window {
     fn deliver_selection(&mut self, kind: PendingKind, bytes: Vec<u8>) {
         match kind {
             PendingKind::Text => {
-                self.queue.push_back(Event::PasteText(
-                    String::from_utf8_lossy(&bytes).into_owned(),
-                ));
+                crate::push_bounded(
+                    &mut self.queue,
+                    Event::PasteText(String::from_utf8_lossy(&bytes).into_owned()),
+                );
             }
             PendingKind::Image => {
-                self.queue.push_back(Event::PasteImage {
-                    mime: "image/png".into(),
-                    bytes,
-                });
+                crate::push_bounded(
+                    &mut self.queue,
+                    Event::PasteImage {
+                        mime: "image/png".into(),
+                        bytes,
+                    },
+                );
             }
             PendingKind::Drop => {
                 let text = String::from_utf8_lossy(&bytes);
                 let paths = dnd::parse_uri_list(&text);
                 let (x, y) = self.xdnd_drop_pos;
                 let success = !paths.is_empty();
-                self.queue.push_back(Event::DropFiles { paths, x, y });
+                crate::push_bounded(&mut self.queue, Event::DropFiles { paths, x, y });
                 if self.xdnd_source != 0 {
                     self.send_client(
                         self.xdnd_source,
@@ -1474,11 +1537,30 @@ impl X11Window {
         }
         let property = sel.property;
         match self.read_property(property) {
-            Some((ty, _bytes)) if ty == self.atoms.incr => {
+            Some((ty, bytes)) if ty == self.atoms.incr => {
                 // INCR announced; deleting the property (read_property
                 // already did) tells the owner to start sending chunks.
-                self.pending[index].incr = Some(IncrReceiver::new());
-                self.pending[index].property = property;
+                // The property holds the announced total (format-32);
+                // enforce it so over/under-delivery fails honestly.
+                let total = if bytes.len() >= std::mem::size_of::<c_long>() {
+                    let mut raw = [0u8; 8];
+                    raw[..std::mem::size_of::<c_long>()]
+                        .copy_from_slice(&bytes[..std::mem::size_of::<c_long>()]);
+                    Some(c_long::from_ne_bytes(raw))
+                } else {
+                    None
+                };
+                match total {
+                    Some(total) if total >= 0 => {
+                        self.pending[index].incr =
+                            Some(IncrReceiver::with_expected_total(total as usize));
+                        self.pending[index].property = property;
+                    }
+                    _ => {
+                        let pending = self.pending.remove(index);
+                        self.deliver_selection(pending.kind, Vec::new());
+                    }
+                }
             }
             Some((_ty, bytes)) => {
                 let pending = self.pending.remove(index);
@@ -1546,12 +1628,14 @@ impl X11Window {
             XResizeWindow(self.display, self.window, pw, ph);
             XFlush(self.display);
         }
-        self.queue
-            .push_back(Event::ScaleChanged { scale: scale.get() });
-        self.queue.push_back(Event::Resize {
-            width: self.width,
-            height: self.height,
-        });
+        crate::push_bounded(&mut self.queue, Event::ScaleChanged { scale: scale.get() });
+        crate::push_bounded(
+            &mut self.queue,
+            Event::Resize {
+                width: self.width,
+                height: self.height,
+            },
+        );
     }
 
     fn root_to_window(&self, root_x: i32, root_y: i32) -> (i32, i32) {
@@ -1674,22 +1758,28 @@ impl X11Window {
                         if let Some(dead) = DeadKey::from_x11_keysym(keysym as u64) {
                             match self.compose.dead_key(dead) {
                                 ComposeOutcome::Pending(comp) => {
-                                    self.queue.push_back(Event::Preedit(Some(comp)));
+                                    crate::push_bounded(
+                                        &mut self.queue,
+                                        Event::Preedit(Some(comp)),
+                                    );
                                 }
                                 ComposeOutcome::Commit(s) => {
-                                    self.queue.push_back(Event::Preedit(None));
-                                    self.queue.push_back(Event::Text(s));
+                                    crate::push_bounded(&mut self.queue, Event::Preedit(None));
+                                    crate::push_bounded(&mut self.queue, Event::Text(s));
                                 }
                                 ComposeOutcome::Pass(_) => {}
                             }
                             return;
                         }
                     }
-                    self.queue.push_back(Event::Key {
-                        key: key_from_keysym(keysym),
-                        pressed,
-                        modifiers,
-                    });
+                    crate::push_bounded(
+                        &mut self.queue,
+                        Event::Key {
+                            key: key_from_keysym(keysym),
+                            pressed,
+                            modifiers,
+                        },
+                    );
                     if let Some(s) = text {
                         // A pending dead key + this text: locale
                         // compose already combined them when it
@@ -1698,13 +1788,15 @@ impl X11Window {
                         if self.compose.is_composing() && s.chars().count() == 1 {
                             match self.compose.character(s.chars().next().unwrap()) {
                                 ComposeOutcome::Commit(composed) => {
-                                    self.queue.push_back(Event::Preedit(None));
-                                    self.queue.push_back(Event::Text(composed));
+                                    crate::push_bounded(&mut self.queue, Event::Preedit(None));
+                                    crate::push_bounded(&mut self.queue, Event::Text(composed));
                                 }
-                                _ => self.queue.push_back(Event::Text(s)),
+                                _ => {
+                                    crate::push_bounded(&mut self.queue, Event::Text(s));
+                                }
                             }
                         } else {
-                            self.queue.push_back(Event::Text(s));
+                            crate::push_bounded(&mut self.queue, Event::Text(s));
                         }
                     } else if pressed && self.compose.is_composing() {
                         // Non-text key (Escape, arrows…) cancels a
@@ -1714,7 +1806,7 @@ impl X11Window {
                             Key::Escape | Key::Enter | Key::Tab | Key::Backspace
                         ) {
                             self.compose.cancel();
-                            self.queue.push_back(Event::Preedit(None));
+                            crate::push_bounded(&mut self.queue, Event::Preedit(None));
                         }
                     }
                 }
@@ -1731,13 +1823,16 @@ impl X11Window {
                                     _ => (1.0, 0.0),
                                 };
                                 let (x, y) = self.scale.point_to_logical_i32(b.x, b.y);
-                                self.queue.push_back(Event::Wheel {
-                                    x,
-                                    y,
-                                    delta_x: dx,
-                                    delta_y: dy,
-                                    modifiers,
-                                });
+                                crate::push_bounded(
+                                    &mut self.queue,
+                                    Event::Wheel {
+                                        x,
+                                        y,
+                                        delta_x: dx,
+                                        delta_y: dy,
+                                        modifiers,
+                                    },
+                                );
                             }
                         }
                         _ => {
@@ -1763,18 +1858,21 @@ impl X11Window {
                                     modifiers,
                                 }
                             };
-                            self.queue.push_back(e);
+                            crate::push_bounded(&mut self.queue, e);
                         }
                     }
                 }
                 MOTION_NOTIFY => {
                     let m = ev.motion;
                     let (x, y) = self.scale.point_to_logical_i32(m.x, m.y);
-                    self.queue.push_back(Event::MouseMove {
-                        x,
-                        y,
-                        modifiers: modifiers_from_state(m.state),
-                    });
+                    crate::push_bounded(
+                        &mut self.queue,
+                        Event::MouseMove {
+                            x,
+                            y,
+                            modifiers: modifiers_from_state(m.state),
+                        },
+                    );
                 }
                 CONFIGURE_NOTIFY => {
                     let c = ev.configure;
@@ -1785,23 +1883,29 @@ impl X11Window {
                     if (w, h) != (self.width, self.height) {
                         self.width = w;
                         self.height = h;
-                        self.queue.push_back(Event::Resize {
-                            width: w,
-                            height: h,
-                        });
+                        crate::push_bounded(
+                            &mut self.queue,
+                            Event::Resize {
+                                width: w,
+                                height: h,
+                            },
+                        );
                     }
                 }
                 EXPOSE => {
-                    self.queue.push_back(Event::Resize {
-                        width: self.width,
-                        height: self.height,
-                    });
+                    crate::push_bounded(
+                        &mut self.queue,
+                        Event::Resize {
+                            width: self.width,
+                            height: self.height,
+                        },
+                    );
                 }
                 FOCUS_IN => {
                     if !self.xic.is_null() && self.text_input_rect.is_some() {
                         XSetICFocus(self.xic);
                     }
-                    self.queue.push_back(Event::Focus(true));
+                    crate::push_bounded(&mut self.queue, Event::Focus(true));
                 }
                 FOCUS_OUT => {
                     if !self.xic.is_null() {
@@ -1814,16 +1918,16 @@ impl X11Window {
                                 .into_owned();
                             XFree(reset as *mut c_void);
                             if !text.is_empty() {
-                                self.queue.push_back(Event::Text(text));
+                                crate::push_bounded(&mut self.queue, Event::Text(text));
                             }
                         }
                         self.drain_ime_queue();
                     }
                     if self.compose.is_composing() {
                         self.compose.cancel();
-                        self.queue.push_back(Event::Preedit(None));
+                        crate::push_bounded(&mut self.queue, Event::Preedit(None));
                     }
-                    self.queue.push_back(Event::Focus(false));
+                    crate::push_bounded(&mut self.queue, Event::Focus(false));
                 }
                 SELECTION_CLEAR => {
                     let selection = ev.selection_clear.selection;
@@ -1850,7 +1954,7 @@ impl X11Window {
                     }
                 }
                 LEAVE_NOTIFY => {
-                    self.queue.push_back(Event::PointerLeave);
+                    crate::push_bounded(&mut self.queue, Event::PointerLeave);
                 }
                 CLIENT_MESSAGE => {
                     let msg = ev.client;
@@ -1893,10 +1997,10 @@ impl X11Window {
                                 .map(|v| v as c_long),
                             );
                         }
-                        self.queue.push_back(Event::DragOver { x, y });
+                        crate::push_bounded(&mut self.queue, Event::DragOver { x, y });
                     } else if msg.message_type == self.atoms.xdnd_leave {
                         self.xdnd_source = 0;
-                        self.queue.push_back(Event::DragLeave);
+                        crate::push_bounded(&mut self.queue, Event::DragLeave);
                     } else if msg.message_type == self.atoms.xdnd_drop {
                         if self.xdnd_accept {
                             self.convert_selection(
@@ -1914,7 +2018,7 @@ impl X11Window {
                             self.xdnd_source = 0;
                         }
                     } else if msg.data[0] as Atom == self.wm_delete {
-                        self.queue.push_back(Event::Close);
+                        crate::push_bounded(&mut self.queue, Event::Close);
                     }
                 }
                 _ => {}
@@ -2009,7 +2113,7 @@ impl X11Window {
                 reason: "pointer button already released",
             };
         }
-        self.drag_paths = paths.to_vec();
+        self.drag_paths = paths.iter().take(dnd::MAX_DROP_PATHS).cloned().collect();
         let type_atoms = [
             self.atoms.uri_list,
             self.atoms.text_plain_utf8,
@@ -2297,9 +2401,12 @@ impl X11Window {
             XFlush(self.display);
         }
         self.drag_paths.clear();
-        self.queue.push_back(Event::DragFinished {
-            accepted: finished.unwrap_or(false),
-        });
+        crate::push_bounded(
+            &mut self.queue,
+            Event::DragFinished {
+                accepted: finished.unwrap_or(false),
+            },
+        );
         dnd::DragStartOutcome::Started {
             protocol: dnd::DragProtocol::Xdnd,
         }
@@ -2397,7 +2504,9 @@ impl Window for X11Window {
         height: u32,
         region: (u32, u32, u32, u32),
     ) {
-        if width == 0 || height == 0 || framebuffer.len() < (width * height) as usize {
+        if crate::framebuffer_pixels(width, height, framebuffer.len()).is_none()
+            || width.checked_mul(4).is_none_or(|s| s > i32::MAX as u32)
+        {
             return;
         }
         // Clamp the damage region to the frame.
@@ -2414,7 +2523,7 @@ impl Window for X11Window {
                     (*self.image).data = ptr::null_mut(); // buffer owned by us
                     XDestroyImage(self.image);
                 }
-                self.buffer = vec![0; (width * height) as usize];
+                self.buffer = vec![0; (width as usize) * (height as usize)];
                 self.image = XCreateImage(
                     self.display,
                     XDefaultVisual(self.display, self.screen),
@@ -2436,7 +2545,7 @@ impl Window for X11Window {
             // Copy only the damaged rows into the XImage buffer;
             // XPutImage then sends just that sub-rectangle.
             for row in ry..ry + rh {
-                let src = (row * width + rx) as usize;
+                let src = (row as usize) * (width as usize) + rx as usize;
                 self.buffer[src..src + rw as usize]
                     .copy_from_slice(&framebuffer[src..src + rw as usize]);
             }
@@ -2463,7 +2572,7 @@ impl Window for X11Window {
         // bytes as Latin-1, so "zelenin \u{2014} CrabbyFiles"
         // showed as mojibake on Arch (issue #1). Set both, with a
         // transliterated Latin-1 fallback for old WMs.
-        let clean: String = title.chars().filter(|c| *c != '\0').collect();
+        let clean = crate::sanitize_window_title(title);
         let latin1 = latin1_title(&clean);
         unsafe {
             for (property, ty, bytes) in [

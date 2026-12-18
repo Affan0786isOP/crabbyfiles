@@ -53,9 +53,38 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
             Some("If SSH is unused, disable the SSH server; if used, prefer key-only sign-in.".into()),
         );
     };
+    // An Include processed before these keys wins (first value
+    // wins in sshd), and included files are not read here: any
+    // Include in the global section makes the effective config
+    // unverified rather than Protected.
+    let has_include = text
+        .lines()
+        .take_while(|l| {
+            !l.trim()
+                .split(['=', ' ', '\t'])
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("match"))
+        })
+        .any(|l| {
+            l.trim()
+                .split(['=', ' ', '\t'])
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case("include"))
+        });
+    if has_include {
+        return Check::new(
+            "ssh-server", cat, "SSH server", Status::Unknown,
+            "The SSH server config includes other files (Include directive) whose settings take precedence and were not evaluated here, so remote sign-in settings are not verified.",
+            evidence.to_string(),
+            Some("Review the included sshd_config.d files, ideally key-only sign-in with PermitRootLogin prohibit-password.".into()),
+        );
+    }
     let root = sshd_value(text, "PermitRootLogin");
     let password = sshd_value(text, "PasswordAuthentication");
     let empty_pw = sshd_value(text, "PermitEmptyPasswords");
+    let kbd = sshd_value(text, "KbdInteractiveAuthentication")
+        .or_else(|| sshd_value(text, "ChallengeResponseAuthentication"));
+    let pubkey = sshd_value(text, "PubkeyAuthentication");
     let root_bad = matches!(root, Some(v) if v.eq_ignore_ascii_case("yes"));
     let empty_bad = matches!(empty_pw, Some(v) if v.eq_ignore_ascii_case("yes"));
     if root_bad || empty_bad {
@@ -69,6 +98,28 @@ pub fn check_from_sshd_config(text: Option<&str>, evidence: &str) -> Check {
             format!("The SSH server config says {what}. Anyone who can reach this device can try to sign in as an administrator."),
             evidence.to_string(),
             Some("Set PermitRootLogin to prohibit-password (or no) and PermitEmptyPasswords to no, then restart sshd.".into()),
+        );
+    }
+    // Keyboard-interactive via PAM is password sign-in by
+    // another name even when PasswordAuthentication is off.
+    if matches!(kbd, Some(v) if v.eq_ignore_ascii_case("yes"))
+        && matches!(password, Some(v) if v.eq_ignore_ascii_case("no"))
+    {
+        return Check::new(
+            "ssh-server", cat, "SSH server", Status::Attention,
+            "SSH password sign-in is off but keyboard-interactive (PAM) sign-in is on, so the account password is still reachable from the network.",
+            evidence.to_string(),
+            Some("Set KbdInteractiveAuthentication no for key-only sign-in.".into()),
+        );
+    }
+    if matches!(pubkey, Some(v) if v.eq_ignore_ascii_case("no"))
+        && matches!(password, Some(v) if v.eq_ignore_ascii_case("no"))
+    {
+        return Check::new(
+            "ssh-server", cat, "SSH server", Status::Attention,
+            "SSH has both password and public-key sign-in disabled in this config; remote sign-in may be impossible or depend on another mechanism not evaluated here.",
+            evidence.to_string(),
+            Some("Enable PubkeyAuthentication for key-based sign-in.".into()),
         );
     }
     match password {
@@ -108,10 +159,10 @@ pub fn check_from_ssh_key_perms(dir_mode: Option<u32>, private_keys: &[(String, 
         );
     };
     let loose_dir = dir_mode & 0o077 != 0;
-    let loose_keys: Vec<&str> = private_keys
+    let loose_keys: Vec<String> = private_keys
         .iter()
         .filter(|(_, mode)| mode & 0o077 != 0)
-        .map(|(name, _)| name.as_str())
+        .map(|(name, _)| crate::sanitize_display(name, 64))
         .collect();
     if loose_dir || !loose_keys.is_empty() {
         let mut parts = Vec::new();
@@ -149,19 +200,32 @@ fn probe_ssh_keys() -> Check {
         return check_from_ssh_key_perms(None, &[]);
     };
     let dir = PathBuf::from(home).join(".ssh");
+    // A symlinked ~/.ssh is judged by its target's mode only if
+    // the target is a real directory; metadata() follows links.
     let Ok(meta) = std::fs::metadata(&dir) else {
         return check_from_ssh_key_perms(None, &[]);
     };
+    if !meta.is_dir() {
+        return check_from_ssh_key_perms(None, &[]);
+    }
     let mut keys = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".pub")
-                || matches!(
-                    name.as_str(),
-                    "config" | "known_hosts" | "known_hosts.old" | "authorized_keys"
-                )
+            if name.ends_with(".pub") || matches!(name.as_str(), "known_hosts" | "known_hosts.old")
             {
+                continue;
+            }
+            // authorized_keys/config are not key material, but
+            // group/other WRITE access to them is login-equivalent
+            // (add a key / ProxyCommand), so they are judged by
+            // the same loose-permission rule.
+            if matches!(name.as_str(), "config" | "authorized_keys") {
+                if let Ok(m) = e.metadata() {
+                    if m.is_file() && m.permissions().mode() & 0o022 != 0 {
+                        keys.push((name, m.permissions().mode() | 0o077));
+                    }
+                }
                 continue;
             }
             if let Ok(m) = e.metadata() {
@@ -183,18 +247,51 @@ fn probe_ssh_keys() -> Check {
 /// unprivileged and is reported as not verified by the caller.
 pub fn check_from_sudoers(text: &str, evidence: &str) -> Check {
     let cat = Category::Account;
+    // Join line continuations first: a grant split across lines
+    // is still a grant.
+    let mut logical: Vec<String> = Vec::new();
+    for line in text.lines().take(100_000) {
+        if let Some(prev) = logical.last_mut() {
+            if prev.ends_with('\\') {
+                prev.pop();
+                prev.push_str(line.trim());
+                continue;
+            }
+        }
+        logical.push(line.to_string());
+    }
     let mut grants = Vec::new();
-    for line in text.lines() {
+    let mut has_include = false;
+    for line in &logical {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("Defaults") {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("@include") || line.starts_with("#include") {
+            has_include = true;
+            continue;
+        }
+        // Defaults lines cannot grant NOPASSWD by themselves, but
+        // a tag after a user spec can; only skip pure Defaults.
+        if line.starts_with("Defaults") && !line.contains('=') {
             continue;
         }
         if line.contains("NOPASSWD:") || line.contains("NOPASSWD :") {
+            // A later PASSWD tag on the same spec re-requires a
+            // password for what follows; NOPASSWD scoped to one
+            // command is still a finding, just described as such.
             let who = line.split_whitespace().next().unwrap_or("?");
-            grants.push(who.to_string());
+            grants.push(crate::sanitize_display(who, 64));
         }
     }
-    if grants.is_empty() {
+    if grants.is_empty() && has_include {
+        Check::new(
+            "sudo-nopasswd", cat, "Passwordless sudo", Status::Unknown,
+            "The readable sudoers text includes other files whose grants were not evaluated, so passwordless sudo is not verified.",
+            evidence.to_string(),
+            Some("Review included sudoers files with sudo visudo.".into()),
+        )
+    } else if grants.is_empty() {
         Check::new(
             "sudo-nopasswd", cat, "Passwordless sudo", Status::Protected,
             "No passwordless sudo (NOPASSWD) grants were found in the readable sudoers text. Included files under sudoers.d were checked only when readable.",
@@ -218,13 +315,18 @@ pub fn check_from_sudoers(text: &str, evidence: &str) -> Check {
 fn probe_sudo() -> Check {
     let mut texts = Vec::new();
     let mut read_any = false;
-    if let Ok(t) = std::fs::read_to_string("/etc/sudoers") {
+    if let Some(t) = crate::read_probe_text(Path::new("/etc/sudoers")) {
         read_any = true;
         texts.push(t);
     }
     if let Ok(entries) = std::fs::read_dir("/etc/sudoers.d") {
-        for e in entries.flatten() {
-            if let Ok(t) = std::fs::read_to_string(e.path()) {
+        for e in entries.flatten().take(256) {
+            // sudo ignores names containing '.' or ending '~'.
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.contains('.') || name.ends_with('~') {
+                continue;
+            }
+            if let Some(t) = crate::read_probe_text(&e.path()) {
                 read_any = true;
                 texts.push(t);
             }
@@ -249,22 +351,42 @@ fn probe_sudo() -> Check {
 pub fn check_from_path_entries(entries: &[(String, Option<u32>)]) -> Check {
     let cat = Category::AppPermissions;
     let mut bad = Vec::new();
-    for (entry, mode) in entries {
+    let mut unknown = Vec::new();
+    if entries.is_empty() {
+        unknown.push("PATH is empty".to_string());
+    }
+    for (entry, mode) in entries.iter().take(256) {
+        let shown = crate::sanitize_display(entry, 128);
         if entry.is_empty() || entry == "." {
-            bad.push(format!("{entry:?} (current directory)"));
+            bad.push(format!("{shown:?} (current directory)"));
         } else if !entry.starts_with('/') {
-            bad.push(format!("{entry} (relative path)"));
+            bad.push(format!("{shown} (relative path)"));
         } else if let Some(mode) = mode {
-            if mode & 0o002 != 0 {
-                bad.push(format!("{entry} (world-writable, mode {:o})", mode & 0o777));
+            if mode & 0o022 != 0 {
+                bad.push(format!(
+                    "{shown} (group/world-writable, mode {:o})",
+                    mode & 0o777
+                ));
             }
+        } else {
+            unknown.push(format!("{shown} (does not exist)"));
         }
     }
-    if bad.is_empty() {
+    if bad.is_empty() && !unknown.is_empty() {
+        Check::new(
+            "path-writable", cat, "Command search path", Status::Attention,
+            format!(
+                "Some PATH entries could not be verified: {}. A directory created there later would be searched for commands.",
+                unknown.join(", ")
+            ),
+            "PATH entries + directory permission bits".to_string(),
+            Some("Remove nonexistent PATH entries.".into()),
+        )
+    } else if bad.is_empty() {
         Check::new(
             "path-writable", cat, "Command search path", Status::Protected,
             format!(
-                "All {} PATH entries are absolute and none is world-writable, so other local users cannot plant commands ahead of system ones.",
+                "All {} PATH entries are absolute and none is group/world-writable, so other local users cannot plant commands ahead of system ones.",
                 entries.len()
             ),
             "PATH entries + directory permission bits".to_string(), None,
@@ -301,7 +423,7 @@ fn probe_path() -> Check {
 /// these concepts (sshd_config, sudoers, unix modes) are not
 /// claimed there.
 pub fn extra_checks_linux() -> Vec<Check> {
-    let sshd = std::fs::read_to_string("/etc/ssh/sshd_config").ok();
+    let sshd = crate::read_probe_text(Path::new("/etc/ssh/sshd_config"));
     vec![
         check_from_sshd_config(sshd.as_deref(), "/etc/ssh/sshd_config (global section)"),
         #[cfg(unix)]
@@ -320,26 +442,43 @@ pub fn extra_checks_linux() -> Vec<Check> {
 /// `~/Library/Application Support` (macOS). `None` when no home
 /// can be determined — the app then runs session-only and says so.
 pub fn state_dir() -> Option<PathBuf> {
+    // Only clean absolute paths: a relative state dir would put
+    // security state wherever the process happened to start.
+    fn clean(p: PathBuf) -> Option<PathBuf> {
+        (p.is_absolute() && !p.components().any(|c| c == std::path::Component::ParentDir))
+            .then_some(p)
+    }
     if let Some(dir) = std::env::var_os("CRABBY_SECURITY_HOME") {
-        return Some(PathBuf::from(dir));
+        if !dir.is_empty() {
+            return clean(PathBuf::from(dir));
+        }
     }
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("crabby-security"))
+        std::env::var_os("APPDATA")
+            .filter(|d| !d.is_empty())
+            .and_then(|d| clean(PathBuf::from(d).join("crabby-security")))
     }
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Library/Application Support/crabby-security"))
+            .filter(|h| !h.is_empty())
+            .and_then(|h| {
+                clean(PathBuf::from(h).join("Library/Application Support/crabby-security"))
+            })
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
             if !xdg.is_empty() {
-                return Some(PathBuf::from(xdg).join("crabby-security"));
+                if let Some(p) = clean(PathBuf::from(xdg).join("crabby-security")) {
+                    return Some(p);
+                }
             }
         }
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/crabby-security"))
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .and_then(|h| clean(PathBuf::from(h).join(".local/share/crabby-security")))
     }
 }
 
@@ -392,6 +531,7 @@ fn read_state_text(dir: &Path, name: &str, cap: u64) -> Result<Option<String>, S
 /// the original. Refuse instead (the app then runs
 /// session-only and overwrites nothing).
 fn validate_privacy_text(state: &PersistedState, text: &str) -> Result<(), String> {
+    let mut seen: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -400,6 +540,12 @@ fn validate_privacy_text(state: &PersistedState, text: &str) -> Result<(), Strin
         let (id, v) = line.split_once('=').ok_or_else(|| {
             format!("corrupt privacy line {line:?}; refusing to load or overwrite privacy.txt")
         })?;
+        if seen.iter().any(|s| s == id.trim()) {
+            return Err(
+                "duplicate privacy toggle in privacy.txt; refusing to load or overwrite it".into(),
+            );
+        }
+        seen.push(id.trim().to_string());
         let toggle = state.privacy.get(id.trim()).ok_or_else(|| {
             format!(
                 "unknown privacy toggle {id:?} in privacy.txt; refusing to load or overwrite it"
@@ -431,6 +577,15 @@ impl PersistedState {
     /// locked-toggle flips) is an error, never a silent reset:
     /// the caller runs session-only and overwrites nothing.
     pub fn load(dir: &Path) -> Result<Self, String> {
+        if std::fs::symlink_metadata(dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "state directory {} is not a real directory; refusing to load security state from it",
+                dir.display()
+            ));
+        }
         let mut state = Self::default();
         if let Some(text) = read_state_text(dir, "privacy.txt", MAX_PRIVACY_BYTES)? {
             validate_privacy_text(&state, &text)?;
@@ -451,12 +606,43 @@ impl PersistedState {
             state.audit = AuditLog::parse(&text)
                 .map_err(|e| format!("audit log in {} failed verification: {e}", dir.display()))?;
         }
+        // Head anchor: the hash chain alone cannot detect tail
+        // truncation (deleting the newest entries). The anchor
+        // records (count, last hash) at save time; a mismatch is
+        // tamper/corruption. Absent anchor = legacy state, still
+        // loaded (chain-verified) and anchored on next save.
+        // This detects truncation by anything that does not also
+        // rewrite the anchor; it is not a MAC and is not claimed
+        // as one.
+        if let Some(head) = read_state_text(dir, "audit-head.txt", 4096)? {
+            let mut parts = head.split_whitespace();
+            let count: usize = parts
+                .next()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| "corrupt audit-head.txt; refusing to load".to_string())?;
+            let hash = parts.next().unwrap_or("");
+            if parts.next().is_some() {
+                return Err("corrupt audit-head.txt; refusing to load".into());
+            }
+            let actual_hash = state
+                .audit
+                .entries()
+                .last()
+                .map(|e| e.hash.as_str())
+                .unwrap_or("genesis");
+            if count != state.audit.entries().len() || hash != actual_hash {
+                return Err(
+                    "audit log does not match its head anchor (truncated or tampered); refusing to load or overwrite it"
+                        .into(),
+                );
+            }
+        }
         Ok(state)
     }
 
-    /// Save all four state files. Every file is first staged to
+    /// Save all state files. Every file is first staged to
     /// a unique `create_new` `0600` temp (written + fsynced);
-    /// only when all four staged successfully are they renamed
+    /// only when all staged successfully are they renamed
     /// over the live files, then the directory is fsynced. A
     /// staging failure therefore changes nothing on disk. The
     /// rename phase itself is still sequential — a failure
@@ -466,6 +652,15 @@ impl PersistedState {
     /// a torn set. There is no multi-file transaction here and
     /// none is claimed.
     pub fn save(&self, dir: &Path) -> Result<(), String> {
+        if std::fs::symlink_metadata(dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "state directory {} is a symlink; refusing to write security state through it",
+                dir.display()
+            ));
+        }
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         #[cfg(unix)]
@@ -480,11 +675,25 @@ impl PersistedState {
                 let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
         }
-        let files: [(PathBuf, String); 4] = [
+        // Refuse to persist a broken chain over good evidence.
+        self.audit
+            .verify()
+            .map_err(|e| format!("refusing to save unverified audit log: {e}"))?;
+        let head = format!(
+            "{} {}\n",
+            self.audit.entries().len(),
+            self.audit
+                .entries()
+                .last()
+                .map(|e| e.hash.as_str())
+                .unwrap_or("genesis")
+        );
+        let files: [(PathBuf, String); 5] = [
             (dir.join("privacy.txt"), self.privacy.serialize()),
             (dir.join("agent-policy.txt"), self.policy.serialize()),
             (dir.join("quarantine.txt"), self.quarantine.serialize()),
             (dir.join("audit.txt"), self.audit.serialize()),
+            (dir.join("audit-head.txt"), head),
         ];
         let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (path, text) in &files {
@@ -754,6 +963,71 @@ mod tests {
             std::fs::read_to_string(&elsewhere).unwrap(),
             "agent-api=1\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+
+    #[test]
+    fn sshd_include_not_protected() {
+        let text = "Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication no\nPermitRootLogin no\n";
+        assert_eq!(
+            check_from_sshd_config(Some(text), "ev").status,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn sshd_kbd_interactive_is_password_path() {
+        let text =
+            "PasswordAuthentication no\nKbdInteractiveAuthentication yes\nPermitRootLogin no\n";
+        assert_eq!(
+            check_from_sshd_config(Some(text), "ev").status,
+            Status::Attention
+        );
+    }
+
+    #[test]
+    fn sudoers_continuation_and_include() {
+        let text = "alice ALL=(ALL) \\\n    NOPASSWD: ALL\n";
+        assert_eq!(check_from_sudoers(text, "ev").status, Status::Attention);
+        assert_eq!(
+            check_from_sudoers("@includedir /etc/sudoers.d\n", "ev").status,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn path_group_writable_and_missing() {
+        let entries = vec![("/usr/bin".to_string(), Some(0o40775))];
+        assert_eq!(check_from_path_entries(&entries).status, Status::AtRisk);
+        let entries = vec![("/nope/bin".to_string(), None)];
+        assert_eq!(check_from_path_entries(&entries).status, Status::Attention);
+        assert_eq!(check_from_path_entries(&[]).status, Status::Attention);
+    }
+
+    #[test]
+    fn audit_head_anchor_detects_truncation() {
+        let dir = std::env::temp_dir().join(format!("crabby-depth-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = PersistedState::default();
+        state
+            .audit
+            .append("a", "act", "t", &crate::Decision::Allow, "ok");
+        state
+            .audit
+            .append("a", "act", "t", &crate::Decision::Allow, "ok2");
+        state.save(&dir).unwrap();
+        assert!(PersistedState::load(&dir).is_ok());
+        // Truncate newest audit entry; anchor must catch it.
+        let audit_path = dir.join("audit.txt");
+        let text = std::fs::read_to_string(&audit_path).unwrap();
+        let kept: Vec<&str> = text.lines().take(2).collect();
+        std::fs::write(&audit_path, kept.join("\n") + "\n").unwrap();
+        assert!(PersistedState::load(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -10,8 +10,17 @@ pub const OFFERED_TARGETS: [&str; 4] = [
     "STRING",
 ];
 
+/// Hard cap on clipboard payloads we own or accept. A selection
+/// owner is another process: without a cap a hostile/buggy owner
+/// can stream INCR chunks (or offer a giant property) until we
+/// OOM. 64 MiB covers text and ordinary images.
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+/// Cap on TARGETS entries scanned (a real owner offers a handful).
+pub const MAX_OFFERED_TARGETS: usize = 1024;
+
 /// Pick the best target to request from another owner, given what it offers.
 pub fn best_target<'a>(offered: &[&'a str]) -> Option<&'a str> {
+    let offered = &offered[..offered.len().min(MAX_OFFERED_TARGETS)];
     for want in [
         "UTF8_STRING",
         "text/plain;charset=utf-8",
@@ -41,8 +50,19 @@ impl OwnedClipboard {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn set(&mut self, text: String) {
+    /// Own `text`; oversize text is refused (and previous content
+    /// cleared, so we never serve stale text the caller believes
+    /// it replaced). Returns whether it was accepted.
+    pub fn try_set(&mut self, text: String) -> bool {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            self.text = None;
+            return false;
+        }
         self.text = Some(text);
+        true
+    }
+    pub fn set(&mut self, text: String) {
+        let _ = self.try_set(text);
     }
     pub fn clear(&mut self) {
         self.text = None;
@@ -123,27 +143,75 @@ impl IncrSender {
 pub struct IncrReceiver {
     data: Vec<u8>,
     done: bool,
+    failed: bool,
+    /// Total announced by the owner in the INCR property, when the
+    /// backend read it. Chunks beyond it are a protocol violation.
+    expected: Option<usize>,
 }
 
 impl IncrReceiver {
     pub fn new() -> Self {
         Self::default()
     }
-    /// Append one chunk. Returns true when the transfer is complete
-    /// (the chunk was the zero-length terminator).
-    pub fn push(&mut self, chunk: &[u8]) -> bool {
-        if chunk.is_empty() {
-            self.done = true;
-        } else if !self.done {
-            self.data.extend_from_slice(chunk);
+    /// Receiver that also enforces the owner's announced total:
+    /// an announced total over the cap fails immediately, and
+    /// delivering more (or finishing with less) fails the transfer
+    /// instead of delivering truncated/overlong data as complete.
+    pub fn with_expected_total(expected: usize) -> Self {
+        Self {
+            failed: expected > MAX_CLIPBOARD_BYTES,
+            expected: Some(expected),
+            ..Self::default()
         }
-        self.done
+    }
+    /// Append one chunk. Returns true when the transfer is
+    /// complete (terminator seen) *or* has failed; check
+    /// [`Self::is_failed`] to tell them apart. Oversize data is
+    /// dropped as it arrives so memory stays capped.
+    pub fn push(&mut self, chunk: &[u8]) -> bool {
+        if self.done || self.failed {
+            return true;
+        }
+        if chunk.is_empty() {
+            if self.expected.is_some_and(|e| e != self.data.len()) {
+                self.failed = true;
+                self.data = Vec::new();
+            } else {
+                self.done = true;
+            }
+            return true;
+        }
+        let over_cap = self.data.len().saturating_add(chunk.len()) > MAX_CLIPBOARD_BYTES;
+        let over_expected = self
+            .expected
+            .is_some_and(|e| self.data.len().saturating_add(chunk.len()) > e);
+        if over_cap || over_expected {
+            self.failed = true;
+            self.data = Vec::new();
+            return true;
+        }
+        self.data.extend_from_slice(chunk);
+        false
     }
     pub fn is_done(&self) -> bool {
         self.done
     }
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+    /// Received bytes; empty when the transfer failed.
     pub fn into_data(self) -> Vec<u8> {
-        self.data
+        if self.failed {
+            Vec::new()
+        } else {
+            self.data
+        }
     }
 }
 
@@ -194,5 +262,47 @@ mod tests {
             assert_eq!(chunks, size.div_ceil(INCR_CHUNK) + 1);
             assert!(sender.next_chunk().is_none());
         }
+    }
+
+    #[test]
+    fn incr_receiver_caps_and_expected_total() {
+        let mut r = IncrReceiver::with_expected_total(5);
+        assert!(!r.push(b"ab"));
+        assert!(r.push(b"cdef")); // over announced total -> fail
+        assert!(r.is_failed() && !r.is_done());
+        assert!(r.into_data().is_empty());
+        let mut r = IncrReceiver::with_expected_total(5);
+        assert!(!r.push(b"ab"));
+        assert!(r.push(b"")); // terminator early -> fail, not truncated paste
+        assert!(r.is_failed());
+        let mut r = IncrReceiver::with_expected_total(MAX_CLIPBOARD_BYTES + 1);
+        assert!(r.is_failed());
+        assert!(r.push(b"x"));
+        // Unannounced stream is still capped (simulate with a
+        // chunk that would cross the cap without allocating it:
+        // expected-total path above covers the arithmetic; here a
+        // small receiver accepts then terminates normally).
+        let mut r = IncrReceiver::new();
+        assert!(!r.push(b"hello"));
+        assert!(r.push(b""));
+        assert!(r.is_done() && !r.is_failed());
+        assert_eq!(r.into_data(), b"hello");
+        // Chunks after terminator are ignored.
+        let mut r = IncrReceiver::new();
+        assert!(r.push(b""));
+        assert!(r.push(b"late"));
+        assert!(r.into_data().is_empty());
+    }
+
+    #[test]
+    fn owned_oversize_refused_and_targets_capped() {
+        let mut c = OwnedClipboard::new();
+        assert!(c.try_set("ok".into()));
+        assert!(!c.try_set("x".repeat(MAX_CLIPBOARD_BYTES + 1)));
+        assert!(!c.owns());
+        let many: Vec<&str> = std::iter::repeat_n("image/png", MAX_OFFERED_TARGETS + 10)
+            .chain(["UTF8_STRING"])
+            .collect();
+        assert_eq!(best_target(&many), None); // beyond scan cap
     }
 }

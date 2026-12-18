@@ -224,6 +224,30 @@ impl ProcessIoCounters {
         }
     }
 
+    /// Counter delta since `earlier`, saturating per field: a
+    /// counter reset/wrap reads as 0 for that field, never as a
+    /// huge wrapped rate.
+    pub fn delta_since(self, earlier: Self) -> Self {
+        Self {
+            read_operations: self.read_operations.saturating_sub(earlier.read_operations),
+            write_operations: self
+                .write_operations
+                .saturating_sub(earlier.write_operations),
+            other_operations: self
+                .other_operations
+                .saturating_sub(earlier.other_operations),
+            read_transfer_bytes: self
+                .read_transfer_bytes
+                .saturating_sub(earlier.read_transfer_bytes),
+            write_transfer_bytes: self
+                .write_transfer_bytes
+                .saturating_sub(earlier.write_transfer_bytes),
+            other_transfer_bytes: self
+                .other_transfer_bytes
+                .saturating_sub(earlier.other_transfer_bytes),
+        }
+    }
+
     pub fn to_raw(self) -> [u64; 6] {
         [
             self.read_operations,
@@ -247,6 +271,21 @@ fn refuse_pid_zero(pid: u32, op: ProcessControlOp) -> Result<(), String> {
     }
 }
 
+/// Defense in depth for state-changing ops: pid 1 (init/System)
+/// and our own process are refused here too, not only by the
+/// caller's kill guard — suspending either can hang the session,
+/// and a caller bug must not be able to do it through this layer.
+fn refuse_dangerous_pid(pid: u32, op: ProcessControlOp) -> Result<(), String> {
+    refuse_pid_zero(pid, op)?;
+    if pid == 1 {
+        return Err(format!("refusing to {} pid 1 (system process)", op.label()));
+    }
+    if pid == std::process::id() {
+        return Err(format!("refusing to {} our own process", op.label()));
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn unsupported(op: ProcessControlOp) -> String {
     format!(
@@ -261,7 +300,7 @@ fn unsupported(op: ProcessControlOp) -> String {
 /// other processes wait on can stall them, so callers confirm
 /// first.
 pub fn suspend_process(pid: u32) -> Result<(), String> {
-    refuse_pid_zero(pid, ProcessControlOp::Suspend)?;
+    refuse_dangerous_pid(pid, ProcessControlOp::Suspend)?;
     #[cfg(windows)]
     {
         win::suspend_resume(pid, true)
@@ -275,7 +314,7 @@ pub fn suspend_process(pid: u32) -> Result<(), String> {
 /// Resume a process suspended with [`suspend_process`]
 /// (`NtResumeProcess`).
 pub fn resume_process(pid: u32) -> Result<(), String> {
-    refuse_pid_zero(pid, ProcessControlOp::Resume)?;
+    refuse_dangerous_pid(pid, ProcessControlOp::Resume)?;
     #[cfg(windows)]
     {
         win::suspend_resume(pid, false)
@@ -311,7 +350,7 @@ pub fn priority_class(pid: u32) -> Option<PriorityClass> {
 /// the read-back itself is refused, the requested class is
 /// returned (the set call itself reported success).
 pub fn set_priority_class(pid: u32, class: PriorityClass) -> Result<PriorityClass, String> {
-    refuse_pid_zero(pid, ProcessControlOp::SetPriority)?;
+    refuse_dangerous_pid(pid, ProcessControlOp::SetPriority)?;
     #[cfg(windows)]
     {
         win::set_priority_class(pid, class)
@@ -659,5 +698,18 @@ mod tests {
         assert!(priority_class(me).is_some());
         let io = process_io_counters(me).expect("own I/O counters");
         assert!(io.read_operations + io.write_operations > 0);
+    }
+
+    #[test]
+    fn dangerous_pids_refused_for_state_changes() {
+        assert!(suspend_process(0).is_err());
+        assert!(suspend_process(1).is_err());
+        assert!(suspend_process(std::process::id()).is_err());
+        assert!(resume_process(1).is_err());
+        assert!(set_priority_class(1, PriorityClass::Idle).is_err());
+        assert!(set_priority_class(std::process::id(), PriorityClass::Idle).is_err());
+        let a = ProcessIoCounters::from_raw([10, 5, 0, 100, 50, 0]);
+        let b = ProcessIoCounters::from_raw([3, 9, 0, 40, 80, 0]);
+        assert_eq!(b.delta_since(a).to_raw(), [0, 4, 0, 0, 30, 0]);
     }
 }

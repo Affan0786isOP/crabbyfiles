@@ -183,7 +183,7 @@ refuse to launch, and `assoc decide` stays decision-only.
   read-only drift report against re-inspection, and adopting the
   observed state after external drift is an explicit step, never
   silent). Create/delete/drive-mapping
-  are plans with hard refusals (shallow paths, foreign
+  start as plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`), and drive mappings also have a
   guarded executor (`prefix drive list|add|remove <prefix-dir>
   [letter] [abs-target] [--execute]`, dry-run unless
@@ -210,7 +210,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   marker-less init is reported partial, not rounded up. Proton
   compatdata creation makes the directory only and reports it
   uninitialized. Evidence is a fake-`wine` fixture; no real
-  Wine prefix has been created on this VM.
+  Wine prefix has been created on this VM. Deletion also has a
+  guarded executor (`prefix delete <dir> [--confirm NAME]
+  [--registry FILE]`): without `--confirm` it prints the plan
+  and deletes nothing; `NAME` must be the directory's own name,
+  the plan is re-run against live state at delete time
+  (foreign/missing/shallow/symlinked-root-or-parent refuse), and
+  the tree is removed bottom-up without ever following symlinks
+  (interior links are unlinked, so `dosdevices/z: -> /` cannot
+  drag host files in), reporting files/dirs/symlinks/bytes
+  removed. With `--registry`, the matching entry (exact or
+  canonical path) is resolved before deletion and removed only
+  after the tree is gone; a corrupt registry refuses up front
+  so the rewrite cannot silently drop its corrupt lines, and a
+  refused delete leaves the registry untouched. Evidence is
+  fixture prefixes only; no real user prefix has been deleted.
 - **Per-app profiles** (`profile.rs`): runtime choice, managed
   prefix, DXVK/VKD3D/esync/fsync, DLL overrides
   (`WINEDLLOVERRIDES`), extra env, args, Windows version, and a
@@ -433,10 +447,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   written atomically at 0600 with symlinked parent/target
   refusal; the consumer prints recorded inbox names and
   creates nothing. The feed
-  file itself now has an in-tree producer
-  (`window_feed.rs`, CLI `crabby-guest-agent feed --from
-  wmctrl|sway|hyprland [--input FILE] [--out FILE]
-  [--execute]`): strict parsers for `wmctrl -l` (no focus
+  file itself now has in-tree producers
+  (`window_feed.rs` + `x11_enum.rs`, CLI
+  `crabby-guest-agent feed --from
+  wmctrl|sway|hyprland|x11 [--input FILE] [--display DISPLAY]
+  [--out FILE] [--execute]`): a native X11/EWMH enumerator
+  speaking the wire protocol over the display socket (pure
+  std, no spawn, no libX11; local displays only, TCP refused
+  by name; `MIT-MAGIC-COOKIE-1` from `$XAUTHORITY`, never
+  printed; `_NET_CLIENT_LIST` + `_NET_ACTIVE_WINDOW` for real
+  focus, `_NET_WM_NAME`/`WM_NAME` titles, hidden and
+  desktop/dock windows skipped, bounded timed reads; no
+  EWMH client list is an error naming the gap, not an empty
+  desktop; evidence is a fixture X server in the unit tests,
+  no live guest X session verified) and strict parsers for
+  piped `wmctrl -l` (no focus
   field exists, so none is invented), `swaymsg -t get_tree`
   (scratchpad skipped), and `hyprctl clients -j`
   (hidden/unmapped skipped, 64-bit addresses fold to the
@@ -481,8 +506,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`graphical-session.target`, never root). Evidence is
   fake-tool fixture cycles in `test-packaging.py`; a live
   guest run stays owed. What
-  remains owed: a native display-protocol enumerator/clipboard
-  inside the guest (replacing the seams) and live verification
+  remains owed: a native Wayland enumerator and native
+  clipboard inside the guest (the X11 enumerator above
+  replaces the piped seam on X11 guests), and live verification
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a
