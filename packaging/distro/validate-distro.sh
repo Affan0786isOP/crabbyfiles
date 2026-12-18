@@ -352,6 +352,26 @@ HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TM
 RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
 [ "$RUNS" = "2" ] || err "first-boot failure+retry ran $RUNS times, want 2"
 echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry honored"
+# Shipped live scripts refuse extra/unknown args (rc2), never ignore them.
+PS="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
+RS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
+for bad in "--plan extra" "--check a b" "--yes"; do
+  # shellcheck disable=SC2086
+  rc=0; sh "$PS" $bad >/dev/null 2>&1 || rc=$?
+  [ "$rc" = "2" ] || err "crabby-persistence-setup $bad rc=$rc, want 2"
+done
+for bad in "--json extra" "--status --json" "--restore"; do
+  # shellcheck disable=SC2086
+  rc=0; CRABBY_RECOVERY_BIN= sh "$RS" $bad >/dev/null 2>&1 || rc=$?
+  [ "$rc" = "2" ] || err "crabby-recovery-status $bad rc=$rc, want 2"
+done
+rc=0; HOME="$STAGE_TMP/home" sh "$FB" extra >/dev/null 2>&1 || rc=$?
+[ "$rc" = "2" ] || err "crabby-first-boot extra rc=$rc, want 2"
+rc=0; HOME="$STAGE_TMP/home" CRABBY_FIRST_BOOT=maybe sh "$FB" >/dev/null 2>&1 || rc=$?
+[ "$rc" = "2" ] || err "CRABBY_FIRST_BOOT=maybe rc=$rc, want 2"
+rc=0; env -u HOME -u XDG_CONFIG_HOME sh "$FB" >/dev/null 2>&1 || rc=$?
+[ "$rc" = "0" ] || err "crabby-first-boot without HOME/XDG rc=$rc, want 0 (quiet skip)"
+echo "live scripts: strict args rc2 (persistence-setup, recovery-status, first-boot)"
 # Branding hook: hostname/banners alongside os-release + autologin.
 for needle in '/etc/hostname' '/etc/issue.net' '/etc/motd'; do
   grep -q "$needle" "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
