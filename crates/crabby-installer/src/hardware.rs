@@ -369,8 +369,10 @@ pub fn probe_hardware() -> HardwareReport {
             for e in rd.flatten() {
                 let address = e.file_name().to_string_lossy().into_owned();
                 let base = format!("/sys/bus/pci/devices/{address}");
-                let read =
-                    |p: &str| std::fs::read_to_string(format!("{base}/{p}")).unwrap_or_default();
+                let read = |p: &str| {
+                    crate::read_kernel_text(std::path::Path::new(&format!("{base}/{p}")), 64 * 1024)
+                        .unwrap_or_default()
+                };
                 let (Some(vendor), Some(device), Some(class)) = (
                     parse_sysfs_hex(&read("vendor")),
                     parse_sysfs_hex(&read("device")),
@@ -406,9 +408,12 @@ pub fn probe_hardware() -> HardwareReport {
             secure_boot_enabled: sb_path
                 .and_then(|p| std::fs::File::open(p).ok())
                 .and_then(read_efivar_bool),
-            tpm_major: std::fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major")
-                .ok()
-                .and_then(|t| parse_tpm_major(&t)),
+            tpm_major: crate::read_kernel_text(
+                std::path::Path::new("/sys/class/tpm/tpm0/tpm_version_major"),
+                64 * 1024,
+            )
+            .ok()
+            .and_then(|t| parse_tpm_major(&t)),
         };
         let devices = inventory(&facts);
         let blocking = devices
