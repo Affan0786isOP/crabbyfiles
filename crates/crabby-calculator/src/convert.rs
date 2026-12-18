@@ -330,6 +330,59 @@ pub const CATEGORIES: &[Category] = &[
             u("Picofarad", "pF", 0.000_000_000_001),
         ],
     },
+    // Appended after the original categories so existing
+    // category indices (UI defaults) keep their meaning.
+    Category {
+        name: "Flow rate",
+        units: &[
+            u("Cubic metre / second", "m³/s", 1.0),
+            u("Litre / second", "l/s", 0.001),
+            u("Litre / minute", "l/min", 0.001 / 60.0),
+            u("Cubic metre / hour", "m³/h", 1.0 / 3600.0),
+            u("US gallon / minute", "gal/min", 0.003_785_411_784 / 60.0),
+            u("Cubic foot / second", "ft³/s", 0.028_316_846_592),
+            u("Cubic foot / minute", "ft³/min", 0.028_316_846_592 / 60.0),
+        ],
+    },
+    Category {
+        name: "Illuminance",
+        units: &[
+            u("Lux", "lx", 1.0),
+            u("Kilolux", "klx", 1000.0),
+            u("Millilux", "mlx", 0.001),
+            // 1 foot-candle = 1 lm/ft² = 10.7639... lx exactly
+            // through the exact foot.
+            u("Foot-candle", "fc", 1.0 / (0.3048 * 0.3048)),
+            u("Phot", "ph", 10_000.0),
+        ],
+    },
+    Category {
+        name: "Luminous flux",
+        units: &[
+            u("Lumen", "lm", 1.0),
+            u("Kilolumen", "klm", 1000.0),
+            u("Millilumen", "mlm", 0.001),
+        ],
+    },
+    Category {
+        name: "Dynamic viscosity",
+        units: &[
+            u("Pascal-second", "Pa·s", 1.0),
+            u("Millipascal-second", "mPa·s", 0.001),
+            u("Poise", "P", 0.1),
+            u("Centipoise", "cP", 0.001),
+        ],
+    },
+    Category {
+        name: "Kinematic viscosity",
+        units: &[
+            u("Square metre / second", "m²/s", 1.0),
+            u("Square millimetre / second", "mm²/s", 0.000_001),
+            // No plain Stokes: its symbol St would collide
+            // with the stone (st) in typed quantities.
+            u("Centistokes", "cSt", 0.000_001),
+        ],
+    },
 ];
 
 pub fn category(name: &str) -> Option<&'static Category> {
@@ -597,6 +650,16 @@ const UNIT_ALIASES: &[(&str, &str, &str)] = &[
     ("′", "Angle", "arcmin"),
     ("″", "Angle", "arcsec"),
     ("imperial mpg", "Fuel economy", "mpg imp"),
+    ("gpm", "Flow rate", "gal/min"),
+    ("lpm", "Flow rate", "l/min"),
+    ("liters per minute", "Flow rate", "l/min"),
+    ("litres per minute", "Flow rate", "l/min"),
+    ("gallons per minute", "Flow rate", "gal/min"),
+    ("foot candles", "Illuminance", "fc"),
+    ("footcandle", "Illuminance", "fc"),
+    ("footcandles", "Illuminance", "fc"),
+    ("lumens", "Luminous flux", "lm"),
+    ("pascal seconds", "Dynamic viscosity", "Pa·s"),
 ];
 
 /// Find a unit inside one category by symbol, name, plural, or
@@ -1702,6 +1765,79 @@ mod tests {
                 parse_int(bad, Base::Hex, WordSize::Bits32).is_err(),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn leap2_categories_flow_light_viscosity() {
+        // Flow rate: 60 l/min is 1 l/s is 0.001 m3/s.
+        close(
+            convert_named("Flow rate", 60.0, "l/min", "l/s").unwrap(),
+            1.0,
+        );
+        close(
+            convert_named("Flow rate", 1.0, "m³/s", "l/s").unwrap(),
+            1000.0,
+        );
+        close(
+            convert_named("Flow rate", 1.0, "gal/min", "l/min").unwrap(),
+            3.785411784,
+        );
+        close(
+            convert_named("Flow rate", 1.0, "ft³/s", "ft³/min").unwrap(),
+            60.0,
+        );
+        // Illuminance / luminous flux.
+        close(
+            convert_named("Illuminance", 1.0, "fc", "lx").unwrap(),
+            10.763910416709722,
+        );
+        close(
+            convert_named("Illuminance", 1.0, "ph", "klx").unwrap(),
+            10.0,
+        );
+        close(
+            convert_named("Luminous flux", 2.5, "klm", "lm").unwrap(),
+            2500.0,
+        );
+        // Viscosity: water is ~1 cP = 1 mPa.s and ~1 cSt.
+        close(
+            convert_named("Dynamic viscosity", 1.0, "cP", "mPa·s").unwrap(),
+            1.0,
+        );
+        close(
+            convert_named("Dynamic viscosity", 1.0, "P", "Pa·s").unwrap(),
+            0.1,
+        );
+        close(
+            convert_named("Kinematic viscosity", 1.0, "m²/s", "cSt").unwrap(),
+            1_000_000.0,
+        );
+        close(
+            convert_named("Kinematic viscosity", 1.0, "cSt", "mm²/s").unwrap(),
+            1.0,
+        );
+        // Typed quantities reach the new categories, and the
+        // pre-existing readings they might shadow still win:
+        // bare C/F stay temperature, t stays tonne.
+        let (v, cat, _) = parse_quantity("10 gpm").unwrap();
+        assert_eq!((v, cat.name), (10.0, "Flow rate"));
+        let (_, cat, _) = parse_quantity("500 lx").unwrap();
+        assert_eq!(cat.name, "Illuminance");
+        let (_, cat, _) = parse_quantity("72 C").unwrap();
+        assert_eq!(cat.name, "Temperature");
+        let (_, cat, _) = parse_quantity("5 t").unwrap();
+        assert_eq!(cat.name, "Mass");
+        // Every category still converts within itself sanely.
+        for cat in CATEGORIES {
+            for (i, unit) in cat.units.iter().enumerate() {
+                assert!(
+                    unit.to_base > 0.0 && unit.to_base.is_finite(),
+                    "{}",
+                    unit.name
+                );
+                assert!(convert(cat, 1.0, i, i).is_some(), "{}", unit.name);
+            }
         }
     }
 }

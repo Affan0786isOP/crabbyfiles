@@ -13,7 +13,11 @@
 //! Multi-argument functions: `min`/`max`/`gcd`/`lcm`/`hypot`/
 //! `sum`/`mean`/`avg`/`product`/`median` (variadic),
 //! `ncr`/`npr`/`atan2`/`logb`/`nthroot`/`pow` (exactly two) and
-//! `clamp` (exactly three). Single-argument functions include
+//! `clamp` (exactly three), `powmod` (exactly three) and
+//! `modinv` (exactly two). Single-argument functions include
+//! number theory (`isprime`/`nextprime`/`prevprime`, exact for
+//! integer arguments in the exactly-representable f64 range)
+//! and
 //! reciprocal trig/hyperbolic (`sec`/`csc`/`cot`, `sech`/`csch`/
 //! `coth`) and their inverses, `log10`, `exp2`, `expm1`, `log1p`,
 //! and angle conversion `deg` (radians to degrees) / `rad`
@@ -538,6 +542,8 @@ pub fn is_multi_arg_function(name: &str) -> bool {
             | "clamp"
             | "mod"
             | "rem"
+            | "powmod"
+            | "modinv"
     )
 }
 
@@ -590,6 +596,9 @@ pub fn is_function(name: &str) -> bool {
                 | "erfc"
                 | "sinc"
                 | "lgamma"
+                | "isprime"
+                | "nextprime"
+                | "prevprime"
         )
 }
 
@@ -755,6 +764,7 @@ fn apply_function(name: &str, x: f64, mode: AngleMode) -> Result<f64, CalcError>
             }
         }
         "lgamma" => return lgamma(x),
+        "isprime" | "nextprime" | "prevprime" => return prime_function(name, x),
         "deg" => x * 180.0 / std::f64::consts::PI,
         "rad" => x * std::f64::consts::PI / 180.0,
         _ => return Err(CalcError::UnknownName(name.to_string())),
@@ -1008,6 +1018,19 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
                 a % b
             }
         }
+        "powmod" => match args {
+            [base, exp, modulus] => return powmod(*base, *exp, *modulus),
+            _ => {
+                return Err(CalcError::WrongArity(format!(
+                    "powmod takes exactly 3 arguments, got {}",
+                    args.len()
+                )))
+            }
+        },
+        "modinv" => {
+            let (a, modulus) = two(name)?;
+            return modinv(a, modulus);
+        }
         _ => return Err(CalcError::UnknownName(name.to_string())),
     };
     if v.is_nan() {
@@ -1019,6 +1042,169 @@ fn apply_multi_function(name: &str, args: &[f64], mode: AngleMode) -> Result<f64
     } else {
         Ok(v)
     }
+}
+
+/// Largest integer magnitude f64 represents exactly; number
+/// theory below refuses anything past it rather than answering
+/// about a rounded neighbour of the typed value.
+const MAX_EXACT_INT: i64 = 9_007_199_254_740_992;
+
+/// Deterministic Miller-Rabin for the exact-integer range:
+/// testing the first twelve prime bases is proven correct far
+/// past 2^53 (to ~3.18e23), so this is exact, not probable.
+/// Products of two residues fit u128 with room to spare.
+fn is_prime_u64(n: u64) -> bool {
+    const BASES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
+    if n < 2 {
+        return false;
+    }
+    for p in BASES {
+        if n == p {
+            return true;
+        }
+        if n % p == 0 {
+            return false;
+        }
+    }
+    // n - 1 = d * 2^r with d odd.
+    let (mut d, mut r) = (n - 1, 0u32);
+    while d % 2 == 0 {
+        d /= 2;
+        r += 1;
+    }
+    let mulmod = |a: u64, b: u64| ((a as u128 * b as u128) % n as u128) as u64;
+    'bases: for a in BASES {
+        let mut x = 1u64;
+        let (mut base, mut e) = (a % n, d);
+        while e > 0 {
+            if e & 1 == 1 {
+                x = mulmod(x, base);
+            }
+            base = mulmod(base, base);
+            e >>= 1;
+        }
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        for _ in 1..r {
+            x = mulmod(x, x);
+            if x == n - 1 {
+                continue 'bases;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// `isprime(n)` is 1/0; `nextprime(n)`/`prevprime(n)` are the
+/// nearest prime strictly above/below `n`. Arguments must be
+/// exact integers; a search that would leave the exact range
+/// (or run absurdly long — prime gaps here are under a few
+/// hundred) is Overflow, never a rounded answer.
+fn prime_function(name: &str, x: f64) -> Result<f64, CalcError> {
+    let n = int_arg(name, x)?;
+    match name {
+        "isprime" => Ok(if n >= 2 && is_prime_u64(n as u64) {
+            1.0
+        } else {
+            0.0
+        }),
+        "nextprime" => {
+            let mut cand = n.saturating_add(1).max(2);
+            if cand > 2 && cand % 2 == 0 {
+                cand += 1;
+            }
+            for _ in 0..1_000_000 {
+                if cand > MAX_EXACT_INT {
+                    return Err(CalcError::Overflow);
+                }
+                if is_prime_u64(cand as u64) {
+                    return Ok(cand as f64);
+                }
+                cand += if cand == 2 { 1 } else { 2 };
+            }
+            Err(CalcError::Overflow)
+        }
+        _ => {
+            // prevprime
+            if n <= 2 {
+                return Err(CalcError::Domain(
+                    "prevprime needs a value above 2 (no prime below it)".into(),
+                ));
+            }
+            let mut cand = n - 1;
+            if cand > 2 && cand % 2 == 0 {
+                cand -= 1;
+            }
+            loop {
+                if is_prime_u64(cand as u64) {
+                    return Ok(cand as f64);
+                }
+                cand -= if cand == 3 { 1 } else { 2 };
+            }
+        }
+    }
+}
+
+/// `powmod(base, exp, modulus)`: exact modular exponentiation
+/// by squaring (the naive `base^exp mod modulus` overflows f64
+/// long before the result does). Exponent must be a
+/// non-negative exact integer, modulus positive; a negative
+/// base is reduced into range first.
+fn powmod(base: f64, exp: f64, modulus: f64) -> Result<f64, CalcError> {
+    let base = int_arg("powmod", base)?;
+    let exp = int_arg("powmod", exp)?;
+    let modulus = int_arg("powmod", modulus)?;
+    if exp < 0 {
+        return Err(CalcError::Domain(
+            "powmod needs a non-negative exponent".into(),
+        ));
+    }
+    if modulus <= 0 {
+        return Err(CalcError::Domain("powmod needs a positive modulus".into()));
+    }
+    let m = modulus as u128;
+    let mut result: u128 = 1 % m;
+    let mut b = base.rem_euclid(modulus) as u128;
+    let mut e = exp as u64;
+    while e > 0 {
+        if e & 1 == 1 {
+            result = result * b % m;
+        }
+        b = b * b % m;
+        e >>= 1;
+    }
+    Ok(result as f64)
+}
+
+/// `modinv(a, modulus)`: the inverse of `a` modulo `modulus`
+/// in `[0, modulus)`, by the extended Euclidean algorithm in
+/// i128 so no intermediate rounds. No inverse exists when
+/// gcd(a, modulus) != 1 — that is a domain error, not a guess.
+/// Modulus 1 makes every residue 0, so the inverse is 0.
+fn modinv(a: f64, modulus: f64) -> Result<f64, CalcError> {
+    let a = int_arg("modinv", a)?;
+    let modulus = int_arg("modinv", modulus)?;
+    if modulus <= 0 {
+        return Err(CalcError::Domain("modinv needs a positive modulus".into()));
+    }
+    if modulus == 1 {
+        return Ok(0.0);
+    }
+    let (mut old_r, mut r) = (a.rem_euclid(modulus) as i128, modulus as i128);
+    let (mut old_s, mut s) = (1i128, 0i128);
+    while r != 0 {
+        let q = old_r / r;
+        (old_r, r) = (r, old_r - q * r);
+        (old_s, s) = (s, old_s - q * s);
+    }
+    if old_r != 1 {
+        return Err(CalcError::Domain(format!(
+            "{a} has no inverse modulo {modulus} (not coprime)"
+        )));
+    }
+    Ok(old_s.rem_euclid(modulus as i128) as f64)
 }
 
 /// Error function, Abramowitz-Stegun 7.1.26
@@ -1695,5 +1881,50 @@ mod tests {
         }
         assert_eq!(prettify("1.5e-5"), "1.5e-5");
         assert_eq!(prettify("min(2,-3)"), "min(2,-3)");
+    }
+
+    #[test]
+    fn number_theory_functions() {
+        let ev = |s: &str| evaluate(s, AngleMode::Deg).unwrap();
+        assert_eq!(ev("isprime(2)"), 1.0);
+        assert_eq!(ev("isprime(1)"), 0.0);
+        assert_eq!(ev("isprime(0)"), 0.0);
+        assert_eq!(ev("isprime(-7)"), 0.0);
+        assert_eq!(ev("isprime(561)"), 0.0); // Carmichael number
+        assert_eq!(ev("isprime(41041)"), 0.0); // Carmichael number
+        assert_eq!(ev("isprime(999999937)"), 1.0);
+        // Largest prime below 2^53 is 9007199254740881.
+        assert_eq!(ev("isprime(9007199254740881)"), 1.0);
+        assert_eq!(ev("isprime(9007199254740991)"), 0.0);
+        assert_eq!(ev("nextprime(100)"), 101.0);
+        assert_eq!(ev("nextprime(101)"), 103.0); // strictly above
+        assert_eq!(ev("nextprime(-5)"), 2.0);
+        assert_eq!(ev("nextprime(2)"), 3.0);
+        assert_eq!(ev("prevprime(100)"), 97.0);
+        assert_eq!(ev("prevprime(101)"), 97.0); // strictly below
+        assert_eq!(ev("prevprime(3)"), 2.0);
+        assert!(evaluate("prevprime(2)", AngleMode::Deg).is_err());
+        assert!(evaluate("isprime(2.5)", AngleMode::Deg).is_err());
+        assert!(evaluate("isprime(9007199254740994)", AngleMode::Deg).is_err());
+        // powmod: Fermat little theorem and negative base.
+        assert_eq!(ev("powmod(2, 10, 1000)"), 24.0);
+        assert_eq!(ev("powmod(123456, 1000002, 1000003)"), 1.0);
+        assert_eq!(ev("powmod(-3, 3, 7)"), 1.0); // -27 mod 7
+        assert_eq!(ev("powmod(5, 0, 7)"), 1.0);
+        assert_eq!(ev("powmod(5, 3, 1)"), 0.0);
+        assert!(evaluate("powmod(2, -1, 7)", AngleMode::Deg).is_err());
+        assert!(evaluate("powmod(2, 3, 0)", AngleMode::Deg).is_err());
+        assert!(evaluate("powmod(2, 3)", AngleMode::Deg).is_err());
+        // modinv round-trips and refuses non-coprime pairs.
+        assert_eq!(ev("modinv(3, 7)"), 5.0);
+        assert_eq!(ev("modinv(-3, 7)"), 2.0);
+        assert_eq!(
+            ev("modinv(1234567, 1000000007) * 1234567 mod 1000000007"),
+            1.0
+        );
+        assert_eq!(ev("modinv(5, 1)"), 0.0);
+        assert!(evaluate("modinv(6, 9)", AngleMode::Deg).is_err());
+        assert!(evaluate("modinv(3, -7)", AngleMode::Deg).is_err());
+        assert!(is_function("isprime") && is_multi_arg_function("powmod"));
     }
 }
