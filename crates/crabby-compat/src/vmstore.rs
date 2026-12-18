@@ -152,6 +152,13 @@ impl VmRegistry {
                 flag(vm.want_kvm),
                 esc(&vm.disk_path.to_string_lossy()),
             ));
+            if let Some(socket) = &vm.spice_socket {
+                out.push_str(&format!(
+                    "spice-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
             // Named line, not a 10th vm field: #396's qmp socket
             // claimed that position too, and a positional union
             // would make field 10 ambiguous (Remy, #399). Named
@@ -225,6 +232,11 @@ impl VmRegistry {
                     }
                     _ => skipped += 1,
                 },
+                Some("spice-socket") => {
+                    if !parse_spice_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("guest-agent-socket") => {
                     if !parse_guest_agent_socket_line(&fields, &mut registry) {
                         skipped += 1;
@@ -298,6 +310,7 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         shared_clipboard: flag_at(1)?,
         drag_and_drop: flag_at(2)?,
         network,
+        spice_socket: None,
         want_kvm: flag_at(3)?,
         firmware: None,
         tpm_socket: None,
@@ -305,6 +318,21 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         guest_agent_socket: None,
         qmp_socket: None,
     })
+}
+
+fn parse_spice_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    if vm.spice_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.spice_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
 }
 
 fn parse_guest_agent_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
@@ -508,6 +536,7 @@ mod tests {
         linux.network = NetworkMode::HostOnly;
         linux.shared_clipboard = false;
         linux.shared_folders[0].backend = SharedFolderBackend::Virtiofs;
+        linux.spice_socket = Some(PathBuf::from("/run/user/1000/crabby/spice.sock"));
         registry.add(spec("windows-apps")).unwrap();
         registry.add(linux).unwrap();
         assert!(registry.add(spec("windows-apps")).is_err());
@@ -531,6 +560,24 @@ mod tests {
         assert_eq!(lin.network, NetworkMode::HostOnly);
         assert!(!lin.shared_clipboard);
         assert_eq!(lin.shared_folders[0].backend, SharedFolderBackend::Virtiofs);
+        assert_eq!(
+            lin.spice_socket,
+            Some(PathBuf::from("/run/user/1000/crabby/spice.sock"))
+        );
+        assert_eq!(win.spice_socket, None);
+        // Ghost/duplicate/hostile spice-socket lines are skipped;
+        // a relative socket makes the assembled spec invalid.
+        let text = format!(
+            "{}\nspice-socket\tghost\t/tmp/x.sock\n\
+             spice-socket\tlinux-dev\t/tmp/y.sock\n",
+            registry.to_text().trim_end()
+        );
+        let (loaded2, skipped2) = VmRegistry::parse(&text);
+        assert_eq!(skipped2, 2);
+        assert_eq!(
+            loaded2.get("linux-dev").unwrap().spice_socket,
+            Some(PathBuf::from("/run/user/1000/crabby/spice.sock"))
+        );
 
         let mut registry = loaded;
         assert!(registry.remove("windows-apps").is_ok());
