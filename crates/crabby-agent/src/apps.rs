@@ -1035,6 +1035,14 @@ impl SemanticApp for ClockApp {
         vec![
             desc(
                 "clock",
+                "health",
+                "Counts-only health summary (no labels or location)",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "clock",
                 "list_alarms",
                 "List alarms with schedule and enabled state",
                 false,
@@ -1104,6 +1112,22 @@ impl SemanticApp for ClockApp {
         now: i64,
     ) -> Result<CallOutcome, BusError> {
         match action {
+            "health" => {
+                let h = self.api.health().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("alarms", Json::Num(h.alarms as f64)),
+                    ("enabled_alarms", Json::Num(h.enabled_alarms as f64)),
+                    ("timers", Json::Num(h.timers as f64)),
+                    ("running_timers", Json::Num(h.running_timers as f64)),
+                    ("alarm_cap", Json::Num(h.alarm_cap as f64)),
+                    ("timer_cap", Json::Num(h.timer_cap as f64)),
+                    ("can_read", Json::Bool(h.can_read)),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                ])))
+            }
             "list_alarms" => {
                 let alarms: Vec<Json> = self
                     .api
@@ -1162,8 +1186,16 @@ impl SemanticApp for ClockApp {
                     .api
                     .add_alarm(
                         arg_str(args, "label")?,
-                        arg_u64(args, "hour")? as u32,
-                        arg_u64(args, "minute")? as u32,
+                        u32::try_from(arg_u64(args, "hour")?).map_err(|_| {
+                            BusError::InvalidInput {
+                                reason: "hour out of range".into(),
+                            }
+                        })?,
+                        u32::try_from(arg_u64(args, "minute")?).map_err(|_| {
+                            BusError::InvalidInput {
+                                reason: "minute out of range".into(),
+                            }
+                        })?,
                         days,
                         confirmed,
                         now,
@@ -1236,7 +1268,11 @@ impl SemanticApp for ClockApp {
                     .api
                     .add_timer(
                         arg_str(args, "label")?,
-                        arg_u64(args, "duration_ms")? as i64,
+                        i64::try_from(arg_u64(args, "duration_ms")?).map_err(|_| {
+                            BusError::InvalidInput {
+                                reason: "duration_ms out of range".into(),
+                            }
+                        })?,
                         confirmed,
                         now,
                     )
@@ -1313,8 +1349,10 @@ impl SemanticApp for ClockApp {
                     .api
                     .add_alarm(
                         snap.get("label").and_then(Json::as_str).unwrap_or("Alarm"),
-                        snap.get("hour").and_then(Json::as_u64).unwrap_or(0) as u32,
-                        snap.get("minute").and_then(Json::as_u64).unwrap_or(0) as u32,
+                        u32::try_from(snap.get("hour").and_then(Json::as_u64).unwrap_or(0))
+                            .unwrap_or(u32::MAX),
+                        u32::try_from(snap.get("minute").and_then(Json::as_u64).unwrap_or(0))
+                            .unwrap_or(u32::MAX),
                         days,
                         true,
                         now,
