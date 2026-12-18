@@ -350,7 +350,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   only (`spice.rs`, CLI `spice plan`): loopback-TCP (ticket
   required) or unix-socket server fragment, QXL/virtio-gpu
   display, and the vdagent virtserialport channel are validated
-  and emitted as data — nothing spawns QEMU or opens a socket,
+  and emitted as data (`spice plan --ticket-file FILE` reads
+  the ticket from a capped regular file so it never rides in
+  argv; `--ticket PW` still works but warns) — nothing spawns
+  QEMU or opens a socket,
   and no real SPICE session is verified. Non-loopback binds are
   refused by construction.
 - virtiofs shared folders have a guarded daemon supervisor
