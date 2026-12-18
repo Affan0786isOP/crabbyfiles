@@ -1134,14 +1134,25 @@ mod tests {
 
     #[test]
     fn store_selection_default_off_and_flag() {
+        // Roots must be absolute on the host platform: a Unix
+        // "/home/u" is not absolute on Windows (no drive/prefix),
+        // so default_store_path rightly refuses it there.
+        #[cfg(windows)]
+        let (config_root, home_root) = (r"C:\Users\u\.config", r"C:\Users\u");
+        #[cfg(not(windows))]
+        let (config_root, home_root) = ("/home/u/.config", "/home/u");
         let env = |name: &str| match name {
-            "XDG_CONFIG_HOME" => Some("/home/u/.config".to_string()),
-            "HOME" => Some("/home/u".to_string()),
+            "XDG_CONFIG_HOME" => Some(config_root.to_string()),
+            "HOME" => Some(home_root.to_string()),
             _ => None,
         };
         assert_eq!(
             resolve_store(None, None, env),
-            Some(PathBuf::from("/home/u/.config/crabby-calculator/store.txt"))
+            Some(
+                PathBuf::from(config_root)
+                    .join("crabby-calculator")
+                    .join("store.txt")
+            )
         );
         assert_eq!(resolve_store(None, Some("off".into()), env), None);
         assert_eq!(
