@@ -55,7 +55,7 @@ real-LAN proof are still owed. Counts measured on `main` 2026-12-17.
 | <img src="assets/icons/suite/crabby-browser.svg" width="28" alt=""> | **Crabby Browser** | A tabbed browser on Crabby's own pure-Rust engine — no webview, no Chromium, reader fallback built in. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/browser](https://crabbyfiles.com/apps/browser) |
 | <img src="assets/icons/suite/crabby-mail.svg" width="28" alt=""> | **Crabby Mail** | A local-first, three-pane mail client — IMAP/SMTP over TLS with an offline outbox, in pure Rust. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/mail](https://crabbyfiles.com/apps/mail) |
 | <img src="assets/icons/suite/crabby-pdf.svg" width="28" alt=""> | **Crabby PDF** | A lightweight PDF reader with editor-lite tools, rendered by Crabby's own engine — no C, no frameworks. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/pdf](https://crabbyfiles.com/apps/pdf) |
-| <img src="assets/icons/suite/crabby-archive.svg" width="28" alt=""> | **Crabby Archive** | Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/archive](https://crabbyfiles.com/apps/archive) |
+| <img src="assets/icons/suite/crabby-archive.svg" width="28" alt=""> | **Crabby Archive** | Open ZIP, TAR, 7z, RAR, ISO, .deb and more; create ZIP, TAR, TAR.GZ, TAR.XZ and 7z from one small pure-Rust archive manager. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/archive](https://crabbyfiles.com/apps/archive) |
 | <img src="assets/icons/suite/crabby-terminal.svg" width="28" alt=""> | **Crabby Terminal** | A tabbed terminal for PowerShell and bash on Crabby's own UI engine — small, fast, no webview. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/terminal](https://crabbyfiles.com/apps/terminal) |
 | <img src="assets/icons/suite/crabby-paint.svg" width="28" alt=""> | **Crabby Paint** | Lightweight raster drawing — brush, shapes, fill and layers on Crabby's own engine, in pure Rust. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/paint](https://crabbyfiles.com/apps/paint) |
 | <img src="assets/icons/suite/crabby-notes.svg" width="28" alt=""> | **Crabby Notes** | Notebooks, tags and markdown notes that stay local — small, fast, no account, no telemetry. | Flagship | Merged in suite · Standalone pending | [crabbyfiles.com/apps/notes](https://crabbyfiles.com/apps/notes) |
@@ -144,7 +144,7 @@ Status: Merged in suite; standalone download and signing pending. · [Full page]
 
 ### <img src="assets/icons/suite/crabby-archive.svg" width="24" alt=""> Crabby Archive
 
-Open and create ZIP, TAR, 7z and more from one small pure-Rust archive manager.
+Open ZIP, TAR, 7z, RAR, ISO, .deb and more; create ZIP, TAR, TAR.GZ, TAR.XZ and 7z from one small pure-Rust archive manager.
 
 ![Crabby Archive](screenshots/apps/archive/archive-light.png)
 

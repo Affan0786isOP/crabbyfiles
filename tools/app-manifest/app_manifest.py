@@ -375,12 +375,15 @@ def generated_files(m):
 
 
 def check_generated(manifests):
-    """Committed generated JSON must match the generator byte for byte."""
+    """Committed generated JSON must match the generator byte for byte.
+
+    Every manifest must have its generated pair committed: a missing
+    directory is drift too (media shipped without one while the other
+    18 apps had theirs, and the old skip hid it).
+    """
     errors = []
     for slug, (_, m) in manifests.items():
         out = APPS_DIR / slug / "generated"
-        if not out.is_dir():
-            continue
         for filename, expected in generated_files(m).items():
             committed = out / filename
             if not committed.is_file():
@@ -389,6 +392,62 @@ def check_generated(manifests):
             elif committed.read_text() != expected:
                 errors.append(f"apps/{slug}/generated/{filename}: drifted from "
                               f"apps/{slug}/app.toml; regenerate, never hand-edit")
+    return errors
+
+
+TIER_LABELS = {1: "Flagship", 2: "Utility", 3: "Companion"}
+STATUS_LABELS = {
+    "not-yet-standalone-released": "Merged in suite · Standalone pending",
+    "released-prerelease-unsigned": "Released pre-release (unsigned)",
+    "released-signed": "Released (signed)",
+}
+README_ROW_RE = re.compile(
+    r'^\| <img src="(?P<icon>[^"]+)"[^>]*> \| \*\*(?P<name>[^*]+)\*\* '
+    r'\| (?P<pitch>[^|]+) \| (?P<tier>[^|]+) \| (?P<status>[^|]+) '
+    r'\| \[crabbyfiles\.com/apps/(?P<slug>[a-z-]+)\]'
+    r'\(https://crabbyfiles\.com/apps/(?P=slug)\) \|$')
+
+
+def check_readme_table(manifests, readme_text=None):
+    """README app table must agree with the manifests it summarizes.
+
+    The table is the public face of the 19 standalone apps; name,
+    pitch, tier, release status, icon, and page slug are all manifest
+    fields, so a manifest edit that skips the README (archive pitch,
+    2026-12-18) is drift, not a copy choice.
+    """
+    if readme_text is None:
+        try:
+            readme_text = (ROOT / "README.md").read_text()
+        except OSError as exc:
+            return [f"README.md: cannot read: {exc}"]
+    rows = {}
+    errors = []
+    for line in readme_text.splitlines():
+        match = README_ROW_RE.match(line.strip())
+        if match:
+            slug = match.group("slug")
+            if slug in rows:
+                errors.append(f"README.md: duplicate app-table row for {slug}")
+            rows[slug] = {k: v.strip() for k, v in match.groupdict().items()}
+    for slug in sorted(set(manifests) - set(rows)):
+        errors.append(f"README.md: no app-table row for apps/{slug}")
+    for slug in sorted(set(rows) - set(manifests)):
+        errors.append(f"README.md: app-table row {slug} has no manifest")
+    for slug in sorted(set(rows) & set(manifests)):
+        row, m = rows[slug], manifests[slug][1]
+        expected = {
+            "name": m["app"]["name"],
+            "pitch": m["app"]["pitch"],
+            "tier": TIER_LABELS.get(m["app"]["tier"]),
+            "status": STATUS_LABELS.get(m["platforms"]["status"]),
+            "icon": m["app"]["icon_master"],
+        }
+        for field, want in expected.items():
+            if row[field] != want:
+                errors.append(
+                    f"README.md: {slug} {field} is {row[field]!r}, "
+                    f"manifest says {want!r}")
     return errors
 
 
@@ -405,6 +464,7 @@ def main(argv):
     if cmd == "check":
         if not errors:
             errors += check_generated(manifests)
+            errors += check_readme_table(manifests)
         for e in errors:
             print(f"ERROR {e}")
         tiers = {t: sum(1 for _, m in manifests.values()
