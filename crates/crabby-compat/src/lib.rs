@@ -83,6 +83,7 @@ pub use vm::{
     VmState,
 };
 pub use vmimage::{
-    inspect_image, parse_qcow2_header, parse_qemu_snapshot_list, validate_backing_chain,
-    ImageFormat, ImageInspection, Snapshot, SnapshotKind, VmImage, VmImageRegistry,
+    inspect_image, parse_qcow2_header, parse_qemu_snapshot_list, reconcile_internal_snapshots,
+    validate_backing_chain, ImageFormat, ImageInspection, ParsedSnapshot, Snapshot, SnapshotKind,
+    SnapshotReconcileReport, VmImage, VmImageRegistry,
 };

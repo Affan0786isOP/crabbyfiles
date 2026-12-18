@@ -80,6 +80,8 @@ on:
       - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
+      - ".github/scripts/**"
+      - "crates/app/src/settings.rs"
   pull_request:
     paths:
       - ".gitattributes"
@@ -119,6 +121,8 @@ on:
       - ".github/workflows/ci.yml"
       - "docs/DEPENDENCY_AUDIT.md"
       - ".gitignore"
+      - ".github/scripts/**"
+      - "crates/app/src/settings.rs"
   workflow_dispatch:
     inputs:
       full_installer:

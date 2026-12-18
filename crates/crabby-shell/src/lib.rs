@@ -12,6 +12,7 @@ pub mod layer_taskbar;
 pub mod lock_screen_policy;
 pub mod notification_center_model;
 pub mod quick;
+pub mod quick_settings_model;
 pub mod services;
 pub mod settings;
 pub mod settings_accessibility;
