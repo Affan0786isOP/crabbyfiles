@@ -152,6 +152,14 @@ impl PhotoQuery {
     }
 }
 
+/// Sidecar structural caps, shared by writer and loader so a
+/// save can never persist what the next load would reject.
+pub const MAX_ALBUM_MEMBERS: usize = 5_000;
+pub const MAX_LIBRARY_ALBUMS: usize = 1_024;
+pub const MAX_PHOTO_TAGS: usize = 64;
+const MAX_SIDECAR_LINES: usize = 20_000;
+const MAX_SIDECAR_FIELD_BYTES: usize = 4_096;
+
 #[derive(Clone, Debug, Default)]
 pub struct PhotoLibrary {
     photos: Vec<PhotoEntry>,
@@ -241,7 +249,9 @@ impl PhotoLibrary {
         }
         match self.get_mut(id) {
             Some(p) => {
-                if p.tags.len() >= 64 || p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                if p.tags.len() >= MAX_PHOTO_TAGS
+                    || p.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                {
                     return false;
                 }
                 p.tags.push(tag.to_string());
@@ -280,6 +290,7 @@ impl PhotoLibrary {
             s.replace('\\', "\\\\")
                 .replace('\t', "\\t")
                 .replace('\n', "\\n")
+                .replace('\r', "\\r")
         }
         let mut out = String::from("crabby-library 1\n");
         for p in &self.photos {
@@ -311,44 +322,33 @@ impl PhotoLibrary {
         out
     }
 
-    /// Apply a sidecar written by [`PhotoLibrary::to_sidecar`].
-    /// Tolerant by design: unknown paths, malformed lines and a
-    /// wrong version header are skipped, never fatal — a stale
-    /// sidecar must not block opening the photos. Returns how
-    /// many photo records matched a known path.
+    /// Apply a sidecar written by [`PhotoLibrary::to_sidecar`],
+    /// tolerantly: any structural problem leaves the library
+    /// untouched and returns 0. Prefer
+    /// [`PhotoLibrary::apply_sidecar_checked`] where the caller
+    /// must distinguish "no curation" from "corrupt sidecar
+    /// that must not be overwritten".
     pub fn apply_sidecar(&mut self, text: &str) -> usize {
-        fn unesc(s: &str) -> String {
-            let mut out = String::with_capacity(s.len());
-            let mut chars = s.chars();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('t') => out.push('\t'),
-                        Some('n') => out.push('\n'),
-                        Some(other) => out.push(other),
-                        None => out.push('\\'),
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            out
-        }
-        let mut lines = text.lines();
-        match lines.next() {
-            Some("crabby-library 1") => {}
-            _ => return 0,
-        }
-        // Caps: a planted sidecar (read is already bounded to
-        // 4 MiB) must not force unbounded per-line allocation.
-        const MAX_SIDECAR_LINES: usize = 20_000;
-        const MAX_FIELDS: usize = 256;
-        const MAX_TAGS: usize = 64;
-        const MAX_ALBUM_MEMBERS: usize = 5_000;
-        const MAX_FIELD_BYTES: usize = 4096;
-        // Index paths once: a linear find per record/member is
-        // quadratic (20k lines x gallery size) on a planted
-        // sidecar. Album membership likewise via a seen-set.
+        self.apply_sidecar_checked(text).unwrap_or(0)
+    }
+
+    /// Structural validation of sidecar text, mirroring exactly
+    /// what [`PhotoLibrary::to_sidecar`] can write (Leap-5):
+    /// exact header, known records only, field/member/tag/album
+    /// caps, favorite 0/1, rating 0..=5, valid escapes, no
+    /// duplicate photo/album/tag/member records. Stale paths
+    /// (photos since deleted) are *not* an error — they are
+    /// skipped on apply — but a truncated field, an over-cap
+    /// album or a future record type is, because applying a
+    /// prefix and then saving would silently destroy the rest.
+    pub fn validate_sidecar_text(text: &str) -> Result<(), String> {
+        parse_sidecar(text).map(|_| ())
+    }
+
+    /// Validate, then apply all-or-nothing. Returns how many
+    /// photo records matched a known path.
+    pub fn apply_sidecar_checked(&mut self, text: &str) -> Result<usize, String> {
+        let records = parse_sidecar(text)?;
         let by_path: std::collections::HashMap<PathBuf, usize> = self
             .photos
             .iter()
@@ -356,55 +356,27 @@ impl PhotoLibrary {
             .map(|(i, p)| (p.path.clone(), i))
             .collect();
         let mut applied = 0;
-        for line in lines.take(MAX_SIDECAR_LINES) {
-            if line.len() > MAX_FIELD_BYTES * 4 {
-                continue;
-            }
-            let fields: Vec<String> = line
-                .split('\t')
-                .take(MAX_FIELDS)
-                .map(|f| {
-                    let mut end = f.len().min(MAX_FIELD_BYTES);
-                    while end > 0 && !f.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    unesc(&f[..end])
-                })
-                .collect();
-            match fields.first().map(String::as_str) {
-                Some("photo") if fields.len() >= 4 => {
-                    let path = PathBuf::from(&fields[1]);
+        for record in records {
+            match record {
+                SidecarRecord::Photo {
+                    path,
+                    favorite,
+                    rating,
+                    tags,
+                } => {
                     if let Some(&idx) = by_path.get(&path) {
                         let photo = &mut self.photos[idx];
-                        photo.favorite = fields[2] == "1";
-                        photo.rating = fields[3].parse::<u8>().unwrap_or(0).min(5);
-                        photo.tags = fields[4..]
-                            .iter()
-                            .filter(|t| !t.trim().is_empty())
-                            .take(MAX_TAGS)
-                            .cloned()
-                            .collect();
+                        photo.favorite = favorite;
+                        photo.rating = rating;
+                        photo.tags = tags;
                         applied += 1;
                     }
                 }
-                Some("album") if fields.len() >= 2 => {
-                    let name = fields[1].trim().to_string();
-                    if name.is_empty() {
-                        continue;
-                    }
+                SidecarRecord::Album { name, members } => {
                     self.create_album(&name);
-                    // Resolve members through the index and add
-                    // directly (add_to_album rescans albums and
-                    // members per call: quadratic on a planted
-                    // sidecar with many album lines).
-                    let member_ids: Vec<u64> = fields[2..]
+                    let member_ids: Vec<u64> = members
                         .iter()
-                        .take(MAX_ALBUM_MEMBERS)
-                        .filter_map(|member| {
-                            by_path
-                                .get(&PathBuf::from(member))
-                                .map(|&idx| self.photos[idx].id)
-                        })
+                        .filter_map(|member| by_path.get(member).map(|&idx| self.photos[idx].id))
                         .collect();
                     if let Some(album) = self
                         .user_albums
@@ -423,10 +395,9 @@ impl PhotoLibrary {
                         }
                     }
                 }
-                _ => {}
             }
         }
-        applied
+        Ok(applied)
     }
 
     pub fn search<'a>(&'a self, query: &PhotoQuery) -> Vec<&'a PhotoEntry> {
@@ -549,7 +520,7 @@ impl PhotoLibrary {
         let name = name.trim();
         if name.is_empty()
             || name.chars().count() > 128
-            || self.user_albums.len() >= 1024
+            || self.user_albums.len() >= MAX_LIBRARY_ALBUMS
             || self
                 .user_albums
                 .iter()
@@ -575,7 +546,11 @@ impl PhotoLibrary {
             .find(|a| a.name.eq_ignore_ascii_case(album_name))
         {
             Some(album) => {
-                if album.photo_ids.contains(&photo_id) {
+                // Member cap matches the sidecar loader, so
+                // curation can never serialize into a sidecar
+                // the next load would truncate/reject.
+                if album.photo_ids.contains(&photo_id) || album.photo_ids.len() >= MAX_ALBUM_MEMBERS
+                {
                     return false;
                 }
                 album.photo_ids.push(photo_id);
@@ -632,6 +607,138 @@ impl PhotoLibrary {
             self.photos.iter().filter(|p| p.favorite).count(),
         )
     }
+}
+
+enum SidecarRecord {
+    Photo {
+        path: PathBuf,
+        favorite: bool,
+        rating: u8,
+        tags: Vec<String>,
+    },
+    Album {
+        name: String,
+        members: Vec<PathBuf>,
+    },
+}
+
+/// Parse + structurally validate a library sidecar. See
+/// [`PhotoLibrary::validate_sidecar_text`] for the contract.
+/// Allocation is bounded by the caller's bounded read (4 MiB)
+/// plus the caps enforced here.
+fn parse_sidecar(text: &str) -> Result<Vec<SidecarRecord>, String> {
+    fn unesc(s: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('\\') => out.push('\\'),
+                    _ => return Err("library sidecar: invalid escape".into()),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+    let mut lines = text.lines();
+    match lines.next() {
+        Some("crabby-library 1") => {}
+        _ => return Err("library sidecar: bad header/version".into()),
+    }
+    let mut records = Vec::new();
+    let mut seen_photos: std::collections::HashSet<PathBuf> = Default::default();
+    let mut seen_albums: std::collections::HashSet<String> = Default::default();
+    for (lineno, line) in lines.enumerate() {
+        if lineno >= MAX_SIDECAR_LINES {
+            return Err("library sidecar: too many records".into());
+        }
+        if line.is_empty() {
+            return Err("library sidecar: empty record".into());
+        }
+        // Field count is bounded by the record checks below;
+        // splitting first is O(line) within the bounded read.
+        // (The old take(256) silently truncated albums with
+        // more than 254 members, then the next save clobbered
+        // the full membership.)
+        let raw_fields: Vec<&str> = line.split('\t').collect();
+        if raw_fields.iter().any(|f| f.len() > MAX_SIDECAR_FIELD_BYTES) {
+            return Err("library sidecar: field too long".into());
+        }
+        let fields: Vec<String> = raw_fields
+            .iter()
+            .map(|f| unesc(f))
+            .collect::<Result<_, _>>()?;
+        match fields.first().map(String::as_str) {
+            Some("photo") => {
+                if fields.len() < 4 || fields.len() > 4 + MAX_PHOTO_TAGS {
+                    return Err("library sidecar: bad photo record".into());
+                }
+                let path = PathBuf::from(&fields[1]);
+                if fields[1].is_empty() || !seen_photos.insert(path.clone()) {
+                    return Err("library sidecar: duplicate/empty photo path".into());
+                }
+                let favorite = match fields[2].as_str() {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err("library sidecar: bad favorite flag".into()),
+                };
+                let rating: u8 = fields[3]
+                    .parse()
+                    .ok()
+                    .filter(|r| *r <= 5)
+                    .ok_or("library sidecar: bad rating")?;
+                let mut seen_tags: std::collections::HashSet<String> = Default::default();
+                for tag in &fields[4..] {
+                    if tag.trim() != tag.as_str()
+                        || tag.is_empty()
+                        || tag.chars().count() > 128
+                        || !seen_tags.insert(tag.to_ascii_lowercase())
+                    {
+                        return Err("library sidecar: bad tag".into());
+                    }
+                }
+                records.push(SidecarRecord::Photo {
+                    path,
+                    favorite,
+                    rating,
+                    tags: fields[4..].to_vec(),
+                });
+            }
+            Some("album") => {
+                if fields.len() < 2 || fields.len() > 2 + MAX_ALBUM_MEMBERS {
+                    return Err("library sidecar: bad album record".into());
+                }
+                let name = &fields[1];
+                if name.trim() != name.as_str()
+                    || name.is_empty()
+                    || name.chars().count() > 128
+                    || !seen_albums.insert(name.to_ascii_lowercase())
+                {
+                    return Err("library sidecar: bad/duplicate album name".into());
+                }
+                if seen_albums.len() > MAX_LIBRARY_ALBUMS {
+                    return Err("library sidecar: too many albums".into());
+                }
+                let mut seen_members: std::collections::HashSet<&String> = Default::default();
+                for member in &fields[2..] {
+                    if member.is_empty() || !seen_members.insert(member) {
+                        return Err("library sidecar: bad/duplicate album member".into());
+                    }
+                }
+                records.push(SidecarRecord::Album {
+                    name: name.clone(),
+                    members: fields[2..].iter().map(PathBuf::from).collect(),
+                });
+            }
+            _ => return Err("library sidecar: unknown record".into()),
+        }
+    }
+    Ok(records)
 }
 
 /// (year, month 1..=12) in UTC from Unix seconds, via the
@@ -778,8 +885,14 @@ mod tests {
             e.size_bytes = p.size_bytes;
             fresh.insert(e);
         }
-        let stale = format!("{text}photo\t/gone/nope.jpg\t1\t5\tghost\nbogus line\n");
+        let stale = format!("{text}photo\t/gone/nope.jpg\t1\t5\tghost\n");
         assert_eq!(fresh.apply_sidecar(&stale), 2);
+        // Structurally invalid sidecars reject whole and leave
+        // the library untouched (no partial apply + clobber).
+        let bogus = format!("{text}bogus line\n");
+        assert!(fresh.apply_sidecar_checked(&bogus).is_err());
+        assert_eq!(fresh.apply_sidecar(&bogus), 0);
+        assert!(fresh.photos()[0].favorite, "prior state intact");
         assert!(fresh.photos()[0].favorite);
         assert_eq!(fresh.photos()[0].rating, 5);
         assert_eq!(fresh.photos()[0].tags, vec!["coast", "sunset"]);
@@ -791,6 +904,43 @@ mod tests {
         assert_eq!(keepers.photo_ids.len(), 1);
         // Wrong version is a no-op, not a panic.
         assert_eq!(fresh.apply_sidecar("crabby-library 99\n"), 0);
+        assert!(fresh.apply_sidecar_checked("crabby-library 99\n").is_err());
+        // Each structural violation rejects: bad flag/rating,
+        // duplicate record, invalid escape, unknown record,
+        // over-long field, duplicate tag (case-insensitive).
+        for bad in [
+            "crabby-library 1\nphoto\t/a.jpg\tyes\t5\n",
+            "crabby-library 1\nphoto\t/a.jpg\t1\t9\n",
+            "crabby-library 1\nphoto\t/a.jpg\t1\t5\nphoto\t/a.jpg\t0\t0\n",
+            "crabby-library 1\nphoto\t/a\\q.jpg\t1\t5\n",
+            "crabby-library 1\nfuture\t/a.jpg\n",
+            "crabby-library 1\nphoto\t/a.jpg\t1\t5\tCoast\tcoast\n",
+            "crabby-library 1\nalbum\tKeepers\nalbum\tkeepers\n",
+            "crabby-library 1\n\n",
+        ] {
+            assert!(PhotoLibrary::validate_sidecar_text(bad).is_err(), "{bad:?}");
+        }
+        let long_field = format!("crabby-library 1\nphoto\t/{}\t1\t5\n", "x".repeat(5000));
+        assert!(PhotoLibrary::validate_sidecar_text(&long_field).is_err());
+        // An album with >254 members round-trips whole (the old
+        // 256-field take truncated it silently).
+        let mut big = PhotoLibrary::new();
+        let mut ids = Vec::new();
+        for i in 0..300 {
+            ids.push(big.insert(PhotoEntry::new(PathBuf::from(format!("/pics/{i}.jpg")), 0)));
+        }
+        assert!(big.create_album("Many"));
+        for id in ids {
+            assert!(big.add_to_album("Many", id));
+        }
+        let text = big.to_sidecar();
+        assert!(PhotoLibrary::validate_sidecar_text(&text).is_ok());
+        let mut back = PhotoLibrary::new();
+        for p in big.photos() {
+            back.insert(PhotoEntry::new(p.path.clone(), 0));
+        }
+        back.apply_sidecar_checked(&text).unwrap();
+        assert_eq!(back.user_albums()[0].photo_ids.len(), 300);
         // remove_tag is case-insensitive.
         let id = fresh.photos()[0].id;
         assert!(fresh.remove_tag(id, "SUNSET"));

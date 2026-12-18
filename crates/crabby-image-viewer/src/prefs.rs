@@ -35,6 +35,13 @@ pub struct ViewerPrefs {
     pub batch_scope: BatchScope,
     /// Contact-sheet columns (2..=8).
     pub contact_cols: u32,
+    /// Unknown `key=value` lines from the loaded file, preserved
+    /// verbatim on save so an older build never destroys a
+    /// newer build's settings (forward compatibility without
+    /// clobbering). Bounded by the 64 KiB load cap; if the
+    /// preserved lines plus known keys exceed the save cap,
+    /// the atomic write refuses and the original stays intact.
+    pub preserved: Vec<String>,
 }
 
 impl Default for ViewerPrefs {
@@ -49,6 +56,7 @@ impl Default for ViewerPrefs {
             info_open: false,
             batch_scope: BatchScope::All,
             contact_cols: 4,
+            preserved: Vec::new(),
         }
     }
 }
@@ -146,6 +154,10 @@ impl ViewerPrefs {
             p.batch_scope.name(),
             p.contact_cols,
         ));
+        for line in &p.preserved {
+            out.push_str(line);
+            out.push('\n');
+        }
         out
     }
 
@@ -200,7 +212,7 @@ impl ViewerPrefs {
                         p.contact_cols = n;
                     }
                 }
-                _ => {}
+                _ => p.preserved.push(line.to_string()),
             }
         }
         p.clamped()
@@ -229,10 +241,7 @@ pub fn default_prefs_path() -> Option<PathBuf> {
             return Some(PathBuf::from(p));
         }
     }
-    // An empty HOME must not yield a relative prefs path in
-    // whatever directory the app was launched from.
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".config/crabby/image-viewer-prefs.txt"))
+    crate::safeio::home_config_path("image-viewer-prefs.txt")
 }
 
 #[cfg(test)]
@@ -251,6 +260,7 @@ mod tests {
             info_open: true,
             batch_scope: BatchScope::Keepers,
             contact_cols: 6,
+            preserved: Vec::new(),
         };
         assert_eq!(ViewerPrefs::from_text(&p.to_text()), p);
         let hostile = ViewerPrefs::from_text(
@@ -262,6 +272,13 @@ mod tests {
         assert_eq!(hostile.export_max_dim, 65_536);
         assert_eq!(hostile.resample, Resample::Bicubic);
         assert_eq!(ViewerPrefs::from_text(""), ViewerPrefs::default());
+        // Unknown (future) keys survive a load/save round trip.
+        let future = ViewerPrefs::from_text("sort=name\nfuture_key=zap\nother=1\n");
+        assert_eq!(future.sort, PhotoSort::Name);
+        let saved = future.to_text();
+        assert!(saved.contains("future_key=zap\n"), "{saved}");
+        assert!(saved.contains("other=1\n"), "{saved}");
+        assert_eq!(ViewerPrefs::from_text(&saved).preserved.len(), 2);
     }
 
     #[test]

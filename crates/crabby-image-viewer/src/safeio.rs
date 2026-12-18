@@ -135,6 +135,20 @@ pub fn read_text_bounded_nofollow(path: &Path, cap: u64, what: &str) -> io::Resu
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// `~/.config/crabby/<file>` for the viewer's own state files.
+/// An empty (or unset) HOME yields `None`: a relative path would
+/// scatter prefs/recents/settings into whatever directory the
+/// app happened to be launched from (Leap-2 review; prefs had
+/// the guard, recents/slideshow did not).
+pub fn home_config_path(file: &str) -> Option<PathBuf> {
+    home_config_path_from(std::env::var_os("HOME"), file)
+}
+
+fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option<PathBuf> {
+    let home = home.filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".config/crabby").join(file))
+}
+
 /// Atomic private write: refuse a symlink at `path` (planted
 /// in an untrusted photo folder), refuse to clobber an
 /// existing file larger than `max_existing` (oversized/corrupt
@@ -166,7 +180,19 @@ pub fn write_atomic_private(
                 ),
             ));
         }
-        if meta.is_file() && meta.len() > max_existing {
+        if !meta.is_file() {
+            // A directory/FIFO/device at the target is not ours
+            // to replace: rename would silently destroy the
+            // directory entry (a planted FIFO sidecar included).
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{what}: refusing to replace non-regular file {}",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.len() > max_existing {
             return Err(too_large(
                 &format!("{what}: existing file not clobbered; it"),
                 max_existing,
@@ -263,6 +289,19 @@ mod tests {
     }
 
     #[test]
+    fn home_config_path_rejects_empty_home() {
+        assert_eq!(home_config_path_from(None, "x.txt"), None);
+        assert_eq!(
+            home_config_path_from(Some(std::ffi::OsString::new()), "x.txt"),
+            None
+        );
+        assert_eq!(
+            home_config_path_from(Some("/home/u".into()), "x.txt"),
+            Some(PathBuf::from("/home/u/.config/crabby/x.txt"))
+        );
+    }
+
+    #[test]
     fn bounded_read_refuses_oversized() {
         let dir = temp_dir("read");
         let p = dir.join("big.bin");
@@ -315,6 +354,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn atomic_write_refuses_directory_target() {
+        let dir = temp_dir("dirtarget");
+        let target = dir.join("prefs.txt");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(write_prefs_atomic(&target, "a=1\n").is_err());
+        assert!(target.is_dir(), "directory entry preserved");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn save_refuses_unloadable_contents() {
         let dir = temp_dir("unloadable");
