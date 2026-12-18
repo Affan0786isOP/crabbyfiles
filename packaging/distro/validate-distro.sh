@@ -906,6 +906,41 @@ if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
 else
   err "LUKS --luks-dry-run failed: $(cat "$INSTALL_TMP/luks.log")"
 fi
+# Image destinations are truncated+formatted, so existing,
+# symlinked, and symlinked-parent targets must refuse with the
+# victim intact (make_image mirrors make_luks_image); the LUKS
+# plan must not be written through a symlink either.
+mkdir -p "$INSTALL_TMP/victim" "$INSTALL_TMP/linkwork" \
+  "$INSTALL_TMP/planwork"
+printf 'keep\n' > "$INSTALL_TMP/victim/keep.txt"
+ln -s ../victim/keep.txt "$INSTALL_TMP/linkwork/persistence.img"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --dry-run "$INSTALL_TMP/linkwork" >/dev/null 2>&1; then
+  err "persistence harness dry-run followed symlinked persistence.img"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "persistence harness dry-run overwrote symlink target"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --make-image "$INSTALL_TMP/victim/keep.txt" >/dev/null 2>&1; then
+  err "persistence harness --make-image overwrote an existing file"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "persistence harness --make-image destroyed existing file"
+ln -s victim "$INSTALL_TMP/linkdir"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --make-image "$INSTALL_TMP/linkdir/new.img" >/dev/null 2>&1; then
+  err "persistence harness --make-image followed symlinked parent"
+fi
+[ ! -e "$INSTALL_TMP/victim/new.img" ] \
+  || err "persistence harness --make-image wrote through symlinked parent"
+printf 'plan-keep\n' > "$INSTALL_TMP/victim/plan.txt"
+ln -s ../victim/plan.txt "$INSTALL_TMP/planwork/luks-plan.txt"
+if PERSIST_IMAGE_MB=64 sh "$DISTRO/qemu-persistence-test.sh" \
+    --luks-dry-run "$INSTALL_TMP/planwork" >/dev/null 2>&1; then
+  err "LUKS dry-run wrote plan through a symlink"
+fi
+[ "$(cat "$INSTALL_TMP/victim/plan.txt")" = "plan-keep" ] \
+  || err "LUKS dry-run overwrote plan symlink target"
 rm -rf "$INSTALL_TMP"
 echo "install harness: plan fixtures ok, dry-run disk ok, missing ISO refused; LUKS dry-run plan ok"
 # --- guest install probe (fixture installed root, no poweroff) ---
