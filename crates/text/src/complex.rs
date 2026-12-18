@@ -137,8 +137,9 @@ pub fn joining_type(c: char) -> JoiningType {
 /// True for characters in Arabic-script blocks (for script detection).
 pub fn is_arabic(c: char) -> bool {
     matches!(c as u32,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF
-        | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF)
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x0870..=0x089F | 0x08A0..=0x08FF
+        | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF | 0x10E60..=0x10E7F
+        | 0x1EC70..=0x1ECBF | 0x1ED00..=0x1ED4F | 0x1EE00..=0x1EEFF)
 }
 
 /// Positional form of an Arabic letter in context.
@@ -167,44 +168,41 @@ impl ArabicForm {
 /// default glyph).
 pub fn arabic_forms(chars: &[char]) -> Vec<Option<ArabicForm>> {
     let types: Vec<JoiningType> = chars.iter().map(|&c| joining_type(c)).collect();
-    // Does the character at i join to its predecessor (in logical order)?
-    // Arabic is RTL: "preceding" in the string is visually to the right,
-    // which is the side initial/medial forms connect from.
-    let joins_prev = |i: usize| -> bool {
-        if !matches!(types[i], JoiningType::Dual | JoiningType::Right) {
-            return false;
+    // Precompute, in O(n), the nearest non-transparent neighbour on
+    // each side (the naive scan is O(n^2) on long mark runs).
+    let n = types.len();
+    let mut prev_solid: Vec<Option<usize>> = vec![None; n];
+    let mut last: Option<usize> = None;
+    for i in 0..n {
+        prev_solid[i] = last;
+        if types[i] != JoiningType::Transparent {
+            last = Some(i);
         }
-        let mut j = i;
-        while j > 0 {
-            j -= 1;
-            match types[j] {
-                JoiningType::Transparent => continue,
-                JoiningType::Dual | JoiningType::JoinCausing => return true,
-                _ => return false,
-            }
+    }
+    let mut next_solid: Vec<Option<usize>> = vec![None; n];
+    let mut last: Option<usize> = None;
+    for i in (0..n).rev() {
+        next_solid[i] = last;
+        if types[i] != JoiningType::Transparent {
+            last = Some(i);
         }
-        false
-    };
-    let joins_next = |i: usize| -> bool {
-        if types[i] != JoiningType::Dual {
-            return false;
-        }
-        let mut j = i + 1;
-        while j < chars.len() {
-            match types[j] {
-                JoiningType::Transparent => j += 1,
-                JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing => return true,
-                _ => return false,
-            }
-        }
-        false
-    };
-    (0..chars.len())
+    }
+    (0..n)
         .map(|i| {
             if !is_arabic(chars[i]) || !matches!(types[i], JoiningType::Dual | JoiningType::Right) {
                 return None;
             }
-            Some(match (joins_prev(i), joins_next(i)) {
+            let joins_prev = prev_solid[i].map_or(false, |j| {
+                matches!(types[j], JoiningType::Dual | JoiningType::JoinCausing)
+            });
+            let joins_next = types[i] == JoiningType::Dual
+                && next_solid[i].map_or(false, |j| {
+                    matches!(
+                        types[j],
+                        JoiningType::Dual | JoiningType::Right | JoiningType::JoinCausing
+                    )
+                });
+            Some(match (joins_prev, joins_next) {
                 (true, true) => ArabicForm::Medial,
                 (true, false) => ArabicForm::Final,
                 (false, true) => ArabicForm::Initial,
@@ -239,11 +237,18 @@ fn is_pre_base_matra(c: char) -> bool {
         | 0x0ABF         // Gujarati િ
         | 0x0B3F         // Oriya ି
         | 0x0BBF         // Tamil ி
-        | 0x0C3F         // Telugu ి (also 0C46 e-matra is pre-base in Telugu)
-        | 0x0C46 | 0x0C47 | 0x0C48
+        | 0x0C3F         // Telugu ి
         | 0x0CBF         // Kannada ಿ
-        | 0x0D3F
-    ) // Malayalam ി
+        | 0x0D3F         // Malayalam ി
+        | 0x09C7 | 0x09C8 // Bengali e/ai-matra (pre-base)
+        | 0x0B47 | 0x0B48 // Oriya e/ai
+        | 0x0A47 | 0x0A48 // Gurmukhi e/ai
+        | 0x0AC7 | 0x0AC8 // Gujarati e/ai
+        | 0x0BC6 | 0x0BC7 | 0x0BC8 // Tamil e/ee/ai
+        | 0x0CC6 | 0x0CC7 | 0x0CC8 // Kannada e/ee/ai
+        | 0x0D46 | 0x0D47 | 0x0D48 // Malayalam e/ee/ai
+        | 0x0C46 | 0x0C47 | 0x0C48 // Telugu e/ee/ai
+    )
 }
 
 fn is_ra(c: char) -> bool {
@@ -290,10 +295,37 @@ pub fn indic_reorder(chars: &[(char, usize)]) -> Vec<(char, usize)> {
         let cluster_start = i;
         if i < chars.len() && is_indic_consonant(chars[i].0) {
             i += 1;
-            // Conjuncts: virama + consonant (but not a trailing reph).
-            while i + 1 < chars.len() && is_virama(chars[i].0) && is_indic_consonant(chars[i + 1].0)
+            // Nukta binds to its consonant before any virama.
+            while i < chars.len()
+                && matches!(
+                    chars[i].0 as u32,
+                    0x093C | 0x09BC | 0x0A3C | 0x0ABC | 0x0B3C | 0x0CBC
+                )
             {
-                i += 2;
+                i += 1;
+            }
+            // Conjuncts: virama (+ ZWJ/ZWNJ) + consonant.
+            loop {
+                let mut j = i;
+                if j < chars.len() && is_virama(chars[j].0) {
+                    j += 1;
+                    if j < chars.len() && matches!(chars[j].0, '\u{200D}' | '\u{200C}') {
+                        j += 1;
+                    }
+                    if j < chars.len() && is_indic_consonant(chars[j].0) {
+                        i = j + 1;
+                        while i < chars.len()
+                            && matches!(
+                                chars[i].0 as u32,
+                                0x093C | 0x09BC | 0x0A3C | 0x0ABC | 0x0B3C | 0x0CBC
+                            )
+                        {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+                break;
             }
         }
         // Trailing marks (vowel signs, anusvara, nukta, …).
@@ -400,5 +432,35 @@ mod tests {
         let out = indic_reorder(&pair("\u{0915}\u{093F}"));
         assert_eq!(out[0].1, 1);
         assert_eq!(out[1].1, 0);
+    }
+    #[test]
+    fn arabic_long_mark_run_and_indic_depth() {
+        // Long transparent run between letters still joins.
+        let mut chars = vec!['\u{0628}'];
+        chars.extend(std::iter::repeat('\u{064E}').take(5000));
+        chars.push('\u{0628}');
+        let forms = arabic_forms(&chars);
+        assert_eq!(forms[0], Some(ArabicForm::Initial));
+        assert_eq!(*forms.last().unwrap(), Some(ArabicForm::Final));
+        let pair = |s: &str| -> Vec<(char, usize)> {
+            s.chars().enumerate().map(|(i, c)| (c, i)).collect()
+        };
+        let chars_of = |v: &[(char, usize)]| -> String { v.iter().map(|c| c.0).collect() };
+        // Bengali e-matra pre-base.
+        assert_eq!(
+            chars_of(&indic_reorder(&pair("\u{0995}\u{09C7}"))),
+            "\u{09C7}\u{0995}"
+        );
+        // Virama+ZWJ conjunct with i-matra: matra before whole cluster.
+        let s = "\u{0915}\u{094D}\u{200D}\u{0937}\u{093F}";
+        assert_eq!(
+            chars_of(&indic_reorder(&pair(s))),
+            "\u{093F}\u{0915}\u{094D}\u{200D}\u{0937}"
+        );
+        // Reorder is a permutation (indices preserved exactly).
+        let input = pair("\u{0930}\u{094D}\u{0915}\u{093F}abc\u{0915}\u{094D}\u{0937}");
+        let mut idx: Vec<usize> = indic_reorder(&input).iter().map(|c| c.1).collect();
+        idx.sort_unstable();
+        assert_eq!(idx, (0..input.len()).collect::<Vec<_>>());
     }
 }

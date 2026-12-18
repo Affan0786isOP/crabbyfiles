@@ -120,25 +120,68 @@ impl ScaleFactor {
     /// Logical window size → framebuffer size in device pixels.
     /// Always at least 1×1.
     pub fn physical_size(self, logical_w: u32, logical_h: u32) -> (u32, u32) {
-        (
-            ((logical_w as f32 * self.0).round() as u32).max(1),
-            ((logical_h as f32 * self.0).round() as u32).max(1),
-        )
+        // f64 math: f32 cannot represent large u32 sizes exactly.
+        let conv = |v: u32| ((v as f64 * self.0 as f64).round() as u32).max(1);
+        (conv(logical_w), conv(logical_h))
     }
 
     /// Device window size (what the OS reports under per-monitor DPI
     /// awareness / X11) → logical size the app lays out in.
     pub fn logical_size(self, device_w: u32, device_h: u32) -> (u32, u32) {
-        (
-            ((device_w as f32 / self.0).round() as u32).max(1),
-            ((device_h as f32 / self.0).round() as u32).max(1),
-        )
+        let conv = |v: u32| ((v as f64 / self.0 as f64).round() as u32).max(1);
+        (conv(device_w), conv(device_h))
+    }
+
+    /// Inverse of [`ScaleFactor::rect_to_device`] (edges snapped).
+    pub fn rect_to_logical(self, r: Rect) -> Rect {
+        let x0 = (r.left() / self.0).round();
+        let y0 = (r.top() / self.0).round();
+        let x1 = (r.right() / self.0).round();
+        let y1 = (r.bottom() / self.0).round();
+        Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+    pub fn point_to_logical(self, p: Point) -> Point {
+        Point::new(p.x / self.0, p.y / self.0)
+    }
+    /// Snap a logical length to the nearest whole device pixel,
+    /// expressed back in logical units (hairline borders).
+    pub fn snap_length(self, logical: f32) -> f32 {
+        if !logical.is_finite() || logical == 0.0 {
+            return 0.0;
+        }
+        // Keep the sign; a nonzero length snaps to at least one
+        // device pixel in magnitude.
+        let snapped = (logical * self.0).round();
+        let snapped = if snapped == 0.0 {
+            logical.signum()
+        } else {
+            snapped
+        };
+        snapped / self.0
+    }
+    pub fn to_percent(self) -> f32 {
+        self.0 * 100.0
+    }
+    pub fn to_dpi(self) -> f32 {
+        self.0 * 96.0
+    }
+    /// Wayland fractional-scale numerator (120ths), rounded.
+    pub fn to_fractional_120(self) -> u32 {
+        (self.0 * 120.0).round() as u32
+    }
+    /// Ratio for rescaling between two displays (drag across monitors).
+    pub fn ratio_to(self, other: ScaleFactor) -> f32 {
+        other.0 / self.0
     }
 
     /// Font size in logical points → rasterization size in device
     /// pixels. This is what makes text crisp instead of upscaled.
     pub fn font_px(self, logical_size: f32) -> f32 {
-        logical_size * self.0
+        if logical_size.is_finite() && logical_size > 0.0 {
+            logical_size * self.0
+        } else {
+            0.0
+        }
     }
 }
 
@@ -150,18 +193,27 @@ pub fn parse_scale_override(s: &str) -> Option<ScaleFactor> {
     if s.is_empty() {
         return None;
     }
+    if let Some(dpi) = s.to_ascii_lowercase().strip_suffix("dpi") {
+        return dpi
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| *v > 0.0 && v.is_finite())
+            .map(ScaleFactor::from_dpi);
+    }
+    let s = s.strip_suffix(['x', 'X']).map(str::trim).unwrap_or(s);
     if let Some(pct) = s.strip_suffix('%') {
         return pct
             .trim()
             .parse::<f32>()
             .ok()
-            .filter(|v| *v > 0.0)
+            .filter(|v| *v > 0.0 && v.is_finite())
             .map(ScaleFactor::from_percent);
     }
     if let Some((num, den)) = s.split_once('/') {
         let num: f32 = num.trim().parse().ok()?;
         let den: f32 = den.trim().parse().ok()?;
-        if den == 0.0 || num <= 0.0 {
+        if den <= 0.0 || num <= 0.0 || !num.is_finite() || !den.is_finite() {
             return None;
         }
         return Some(ScaleFactor::new(num / den));
@@ -278,5 +330,34 @@ mod tests {
         assert!(parse_scale_override("banana").is_none());
         assert!(parse_scale_override("-1").is_none());
         assert!(parse_scale_override("1/0").is_none());
+    }
+    #[test]
+    fn hostile_overrides_rejected() {
+        for bad in [
+            "inf%", "NaN%", "1e999%", "inf/inf", "3/-2", "-3/2", "0%", "0/1", "nan", "inf", "1.5y",
+            "%", "/2", "2/",
+        ] {
+            assert!(parse_scale_override(bad).is_none(), "{bad}");
+        }
+        assert_eq!(parse_scale_override("1.5x").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override("144dpi").unwrap().get(), 1.5);
+        assert_eq!(parse_scale_override("144 DPI").unwrap().get(), 1.5);
+    }
+
+    #[test]
+    fn inverse_and_snap() {
+        let s = ScaleFactor::new(1.5);
+        assert_eq!(
+            s.rect_to_logical(s.rect_to_device(Rect::new(0.0, 0.0, 10.0, 20.0))),
+            Rect::new(0.0, 0.0, 10.0, 20.0)
+        );
+        assert_eq!(s.to_fractional_120(), 180);
+        assert_eq!(ScaleFactor::from_fractional_120(s.to_fractional_120()), s);
+        assert_eq!(s.to_percent(), 150.0);
+        assert_eq!(s.to_dpi(), 144.0);
+        assert_eq!(s.ratio_to(ScaleFactor::new(3.0)), 2.0);
+        assert!((s.snap_length(1.0) - 2.0 / 1.5).abs() < 0.001);
+        assert_eq!(s.font_px(f32::NAN), 0.0);
+        assert_eq!(s.physical_size(u32::MAX, 1).0, u32::MAX);
     }
 }

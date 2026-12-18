@@ -90,6 +90,11 @@ pub const IID_IENUM_FORMATETC: Guid = Guid::new(
 /// honestly, instead of allocating unbounded memory in a modal
 /// drag loop.
 pub const MAX_FILE_CONTENTS_BYTES: u64 = 256 * 1024 * 1024;
+/// Caps on drag payloads in both directions (a drop source/target
+/// is another process).
+pub const MAX_DRAG_ENTRIES: usize = 4096;
+pub const MAX_HDROP_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_HDROP_PATH_UNITS: usize = 32768;
 
 /// Registered-format ids, obtained with `RegisterClipboardFormatW`
 /// on Windows (injected so the model is testable off Windows).
@@ -113,6 +118,13 @@ impl OleFormatIds {
     ];
     pub fn from_registered(ids: [u16; 5]) -> Option<Self> {
         if ids.contains(&0) {
+            return None;
+        }
+        // Duplicate ids would make formats indistinguishable in
+        // classify(); CF_HDROP (15) collision likewise.
+        let mut sorted = ids;
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) || ids.contains(&CF_HDROP) {
             return None;
         }
         Some(Self {
@@ -193,14 +205,31 @@ pub const DROPFILES_HEADER_BYTES: usize = 20;
 /// double-NUL-terminated UTF-16 list. Paths are wide units
 /// without a trailing NUL, so non-UTF-8 Windows paths survive.
 pub fn encode_cf_hdrop(paths_wide: &[Vec<u16>]) -> Vec<u8> {
-    let units: usize = paths_wide.iter().map(|p| p.len() + 1).sum::<usize>() + 1;
+    // Checked sizing + entry cap: the previous sum/multiply could
+    // overflow (panic/wrap) on a huge selection, and an embedded
+    // NUL silently truncated a path at the receiver. Entries that
+    // cannot round-trip (empty, NUL-bearing, oversize) are skipped.
+    let usable: Vec<&[u16]> = paths_wide
+        .iter()
+        .take(MAX_DRAG_ENTRIES)
+        .map(|p| p.as_slice())
+        .filter(|p| !p.is_empty() && p.len() <= MAX_HDROP_PATH_UNITS && !p.contains(&0))
+        .collect();
+    let units: usize = usable
+        .iter()
+        .try_fold(1usize, |acc, p| acc.checked_add(p.len() + 1))
+        .unwrap_or(usize::MAX / 4)
+        .min(MAX_HDROP_BYTES / 2);
     let mut out = Vec::with_capacity(DROPFILES_HEADER_BYTES + units * 2);
     out.extend_from_slice(&(DROPFILES_HEADER_BYTES as u32).to_le_bytes());
     out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
     out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
     out.extend_from_slice(&0i32.to_le_bytes()); // fNC = FALSE (client area)
     out.extend_from_slice(&1i32.to_le_bytes()); // fWide = TRUE
-    for path in paths_wide {
+    for path in usable {
+        if out.len() + (path.len() + 1) * 2 > MAX_HDROP_BYTES {
+            break;
+        }
         for unit in path {
             out.extend_from_slice(&unit.to_le_bytes());
         }
@@ -214,11 +243,19 @@ pub fn encode_cf_hdrop(paths_wide: &[Vec<u16>]) -> Vec<u8> {
 /// `None` on a truncated header/list; used to validate our own
 /// encoding and available to any future OLE drop-target work.
 pub fn decode_cf_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
-    if bytes.len() < DROPFILES_HEADER_BYTES {
+    if bytes.len() < DROPFILES_HEADER_BYTES || bytes.len() > MAX_HDROP_BYTES {
         return None;
     }
     let offset = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    // pFiles must point past the header, inside the payload, and
+    // (for wide lists) at an even boundary.
+    if offset < DROPFILES_HEADER_BYTES || offset >= bytes.len() {
+        return None;
+    }
     let wide = i32::from_le_bytes(bytes[16..20].try_into().ok()?) != 0;
+    if wide && offset % 2 != 0 {
+        return None;
+    }
     let list = bytes.get(offset..)?;
     let mut paths = Vec::new();
     if wide {
@@ -232,7 +269,11 @@ pub fn decode_cf_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
         for (i, &unit) in units.iter().enumerate() {
             if unit == 0 {
                 if i == start {
-                    return Some(paths); // empty string ends the list
+                    // Only zero padding may follow the terminator.
+                    return units[i..].iter().all(|u| *u == 0).then_some(paths);
+                }
+                if i - start > MAX_HDROP_PATH_UNITS || paths.len() >= MAX_DRAG_ENTRIES {
+                    return None;
                 }
                 paths.push(String::from_utf16_lossy(&units[start..i]).to_string());
                 start = i + 1;
@@ -244,7 +285,10 @@ pub fn decode_cf_hdrop(bytes: &[u8]) -> Option<Vec<String>> {
         for (i, &byte) in list.iter().enumerate() {
             if byte == 0 {
                 if i == start {
-                    return Some(paths);
+                    return list[i..].iter().all(|b| *b == 0).then_some(paths);
+                }
+                if i - start > MAX_HDROP_PATH_UNITS || paths.len() >= MAX_DRAG_ENTRIES {
+                    return None;
                 }
                 paths.push(String::from_utf8_lossy(&list[start..i]).into_owned());
                 start = i + 1;
@@ -280,7 +324,38 @@ const MAX_PATH_UNITS: usize = 260;
 /// Encode a `FileGroupDescriptorW` payload: `UINT cItems` then
 /// that many `FILEDESCRIPTORW` records. Names longer than
 /// `MAX_PATH - 1` units are truncated to fit `cFileName`.
+/// Sanitize a virtual-file name for `cFileName`: strip directory
+/// separators / drive colons / controls / NUL and neutralize
+/// `.`/`..`, so a target extracting the virtual file cannot be
+/// tricked into writing outside the drop folder (path traversal
+/// via a crafted descriptor name).
+pub fn sanitize_descriptor_name(name_wide: &[u16]) -> Vec<u16> {
+    let mut out: Vec<u16> = name_wide
+        .iter()
+        .copied()
+        .filter(|u| !matches!(u, 0 | 0x2f | 0x5c | 0x3a) && *u >= 0x20 && *u != 0x7f)
+        .take(MAX_PATH_UNITS - 1)
+        .collect();
+    // Do not split a surrogate pair at the truncation boundary.
+    if out.last().is_some_and(|u| (0xd800..0xdc00).contains(u)) {
+        out.pop();
+    }
+    // Windows strips trailing dots/spaces, so ".. " or "..."
+    // would become a parent/empty name at extraction time.
+    while out
+        .last()
+        .is_some_and(|u| *u == b'.' as u16 || *u == b' ' as u16)
+    {
+        out.pop();
+    }
+    if out.is_empty() {
+        return vec![b'_' as u16];
+    }
+    out
+}
+
 pub fn encode_file_group_descriptor_w(entries: &[FileDescriptorW]) -> Vec<u8> {
+    let entries = &entries[..entries.len().min(MAX_DRAG_ENTRIES)];
     let mut out = Vec::with_capacity(4 + entries.len() * FILEDESCRIPTORW_BYTES);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for entry in entries {
@@ -303,8 +378,8 @@ pub fn encode_file_group_descriptor_w(entries: &[FileDescriptorW]) -> Vec<u8> {
         let size = entry.size.unwrap_or(0);
         out.extend_from_slice(&((size >> 32) as u32).to_le_bytes()); // nFileSizeHigh
         out.extend_from_slice(&(size as u32).to_le_bytes()); // nFileSizeLow
-        let name = &entry.name_wide[..entry.name_wide.len().min(MAX_PATH_UNITS - 1)];
-        for unit in name {
+        let name = sanitize_descriptor_name(&entry.name_wide);
+        for unit in &name {
             out.extend_from_slice(&unit.to_le_bytes());
         }
         out.resize(start + FILEDESCRIPTORW_BYTES, 0);
@@ -316,8 +391,15 @@ pub fn encode_file_group_descriptor_w(entries: &[FileDescriptorW]) -> Vec<u8> {
 /// saturating at 0 for pre-1601 times.
 pub fn filetime_from_unix(secs: i64, nanos: u32) -> u64 {
     const EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
-    let ticks =
-        (secs.saturating_add(EPOCH_OFFSET_SECS) as i128) * 10_000_000 + i128::from(nanos / 100);
+    // Normalize out-of-range nanos instead of overflowing into
+    // the next second silently at the clamp boundary.
+    let extra_secs = (nanos / 1_000_000_000) as i64;
+    let nanos = nanos % 1_000_000_000;
+    let ticks = (secs
+        .saturating_add(EPOCH_OFFSET_SECS)
+        .saturating_add(extra_secs) as i128)
+        * 10_000_000
+        + i128::from(nanos / 100);
     ticks.clamp(0, i128::from(u64::MAX)) as u64
 }
 
@@ -407,7 +489,12 @@ impl OleDragEntry {
     }
     fn contents(&self) -> Result<Vec<u8>, HResult> {
         match self {
-            OleDragEntry::VirtualFile { contents, .. } => Ok(contents.clone()),
+            OleDragEntry::VirtualFile { contents, .. } => {
+                if contents.len() as u64 > MAX_FILE_CONTENTS_BYTES {
+                    return Err(E_OUTOFMEMORY);
+                }
+                Ok(contents.clone())
+            }
             OleDragEntry::RealFile {
                 path_wide,
                 descriptor,
@@ -422,6 +509,13 @@ impl OleDragEntry {
                 use std::io::Read;
                 let file =
                     std::fs::File::open(path_from_wide(path_wide)).map_err(|_| DV_E_FORMATETC)?;
+                // The path may have been swapped since stat: only
+                // serve a regular file (never a FIFO/device, which
+                // could block the modal drag loop or stream forever).
+                match file.metadata() {
+                    Ok(meta) if meta.is_file() => {}
+                    _ => return Err(DV_E_FORMATETC),
+                }
                 let mut bytes = Vec::new();
                 file.take(MAX_FILE_CONTENTS_BYTES + 1)
                     .read_to_end(&mut bytes)
@@ -453,6 +547,7 @@ impl OleDragData {
     pub fn from_paths(paths: &[PathBuf], format_ids: OleFormatIds) -> Self {
         let entries = paths
             .iter()
+            .take(MAX_DRAG_ENTRIES)
             .map(|path| {
                 let units = path_wide(path);
                 let meta = std::fs::metadata(path).ok();
@@ -585,7 +680,10 @@ impl OleDragData {
                 Ok(encode_file_group_descriptor_w(&descriptors))
             }
             OleFormat::FileContents(index) => self.entries[index].contents(),
-            OleFormat::PreferredDropEffect => Ok(self.preferred_effect.to_le_bytes().to_vec()),
+            OleFormat::PreferredDropEffect => Ok((self.preferred_effect
+                & (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK))
+                .to_le_bytes()
+                .to_vec()),
         }
     }
 }
@@ -1701,5 +1799,41 @@ mod tests {
         assert!(OleFormatIds::from_registered([1, 2, 3, 4, 0]).is_none());
         assert!(OleFormatIds::from_registered([1, 2, 3, 4, 5]).is_some());
         assert_eq!(OleFormatIds::NAMES.len(), 5);
+    }
+
+    #[test]
+    fn hostile_hdrop_and_descriptor_names() {
+        // Offset into header / odd offset / trailing junk rejected.
+        let good = encode_cf_hdrop(&[wide_of("C:\\tmp\\a.txt")]);
+        assert_eq!(decode_cf_hdrop(&good).unwrap().len(), 1);
+        let mut bad = good.clone();
+        bad[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert!(decode_cf_hdrop(&bad).is_none());
+        let mut bad = good.clone();
+        bad.push(0xff);
+        bad.push(0xff);
+        assert!(decode_cf_hdrop(&bad).is_none());
+        for len in 0..good.len() {
+            let _ = decode_cf_hdrop(&good[..len]);
+        }
+        // Embedded NUL / empty entries are skipped on encode.
+        let encoded =
+            encode_cf_hdrop(&[vec![b'a' as u16, 0, b'b' as u16], vec![], wide_of("C:\\ok")]);
+        assert_eq!(
+            decode_cf_hdrop(&encoded).unwrap(),
+            vec!["C:\\ok".to_string()]
+        );
+        // Descriptor names cannot traverse.
+        assert_eq!(sanitize_descriptor_name(&wide_of("..")), vec![b'_' as u16]);
+        assert_eq!(sanitize_descriptor_name(&wide_of(".. ")), vec![b'_' as u16]);
+        assert_eq!(sanitize_descriptor_name(&wide_of("...")), vec![b'_' as u16]);
+        assert_eq!(
+            String::from_utf16_lossy(&sanitize_descriptor_name(&wide_of("../../etc/passwd"))),
+            "....etcpasswd"
+        );
+        assert_eq!(sanitize_descriptor_name(&[]), vec![b'_' as u16]);
+        // Duplicate format ids refused.
+        assert!(OleFormatIds::from_registered([1, 1, 2, 3, 4]).is_none());
+        assert!(OleFormatIds::from_registered([CF_HDROP, 2, 3, 4, 5]).is_none());
     }
 }

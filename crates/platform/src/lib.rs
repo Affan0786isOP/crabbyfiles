@@ -238,11 +238,124 @@ impl CursorShape {
     }
 }
 
+/// Largest logical window dimension any backend will attempt.
+/// Compositor/WM-reported sizes beyond this are treated as hostile
+/// or corrupt rather than allocation instructions.
+pub const MAX_WINDOW_DIMENSION: u32 = 16_384;
+/// Largest framebuffer (device pixels) a backend will allocate/copy.
+pub const MAX_FRAMEBUFFER_PIXELS: usize = 100_000_000;
+/// Largest window title retained (chars); titles are display text,
+/// never a data channel.
+pub const MAX_WINDOW_TITLE_CHARS: usize = 512;
+/// Bounded event-queue depth shared by backends. A hostile peer
+/// (or a stuck key-repeat / motion flood) must not grow memory
+/// without bound while the UI is busy; oldest motion-like events
+/// are expendable, terminal events are not (see `push_bounded`).
+pub const MAX_QUEUED_EVENTS: usize = 4096;
+
+/// Checked framebuffer pixel count: `Some(w*h)` only when the
+/// dimensions are plausible and the caller's buffer actually
+/// holds that many pixels. Every backend `present` gates on this
+/// so `width * height` can never overflow or over-read.
+pub fn framebuffer_pixels(width: u32, height: u32, available: usize) -> Option<usize> {
+    if width == 0
+        || height == 0
+        || width > MAX_WINDOW_DIMENSION * 2
+        || height > MAX_WINDOW_DIMENSION * 2
+    {
+        return None;
+    }
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if pixels > MAX_FRAMEBUFFER_PIXELS || available < pixels {
+        return None;
+    }
+    Some(pixels)
+}
+
+/// A scale factor is only believable in a generous physical range;
+/// NaN/inf/zero/huge values from a compositor or env var are
+/// rejected instead of poisoning every size computation.
+pub fn valid_scale_factor(scale: f32) -> Option<f32> {
+    (scale.is_finite() && (0.25..=8.0).contains(&scale)).then_some(scale)
+}
+
+/// Strip control characters (incl. NUL, which truncates C strings
+/// in every native backend) and cap title length.
+pub fn sanitize_window_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_WINDOW_TITLE_CHARS)
+        .collect()
+}
+
+/// Push onto a bounded event queue. When full, the oldest
+/// expendable event (motion/wheel/drag-over/resize/scale) is
+/// dropped to make room; if none is expendable the incoming
+/// event is dropped unless it is terminal (`Close`), which
+/// always lands. Returns whether `event` was queued.
+pub fn push_bounded(queue: &mut std::collections::VecDeque<Event>, event: Event) -> bool {
+    if queue.len() < MAX_QUEUED_EVENTS {
+        queue.push_back(event);
+        return true;
+    }
+    let expendable = |e: &Event| {
+        matches!(
+            e,
+            Event::MouseMove { .. }
+                | Event::Wheel { .. }
+                | Event::DragOver { .. }
+                | Event::Resize { .. }
+                | Event::ScaleChanged { .. }
+        )
+    };
+    if let Some(pos) = queue.iter().position(expendable) {
+        queue.remove(pos);
+        queue.push_back(event);
+        return true;
+    }
+    if matches!(event, Event::Close) {
+        queue.pop_front();
+        queue.push_back(event);
+        return true;
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 pub struct WindowConfig {
     pub title: String,
     pub width: u32,
     pub height: u32,
+}
+
+impl WindowConfig {
+    /// Reject configs no backend can honour (zero/absurd sizes)
+    /// instead of letting each backend clamp differently or
+    /// overflow. Title content is sanitized, not rejected.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err("window size must be non-zero".into());
+        }
+        if self.width > MAX_WINDOW_DIMENSION || self.height > MAX_WINDOW_DIMENSION {
+            return Err(format!(
+                "window size {}x{} exceeds {MAX_WINDOW_DIMENSION} per axis",
+                self.width, self.height
+            ));
+        }
+        if (self.width as usize) * (self.height as usize) > MAX_FRAMEBUFFER_PIXELS {
+            return Err("window area is implausibly large".into());
+        }
+        Ok(())
+    }
+    /// Copy with a sanitized title, for backends to store.
+    pub fn sanitized(&self) -> WindowConfig {
+        WindowConfig {
+            title: sanitize_window_title(&self.title),
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 impl Default for WindowConfig {
@@ -469,16 +582,27 @@ pub fn enable_dpi_awareness() {
 }
 
 pub fn create_window(config: &WindowConfig) -> Result<Box<dyn Window>, PlatformError> {
+    config
+        .validate()
+        .map_err(|m| PlatformError::NoDisplay(format!("invalid window configuration: {m}")))?;
+    let config = &config.sanitized();
     #[cfg(target_os = "linux")]
     {
         // X11 stays the default (XWayland covers Wayland desktops); the
         // native Wayland client is opt-in while it matures.
-        match std::env::var("CRABBY_BACKEND").ok().as_deref() {
-            None | Some("") | Some("x11") => Ok(Box::new(x11::X11Window::new(config)?)),
-            Some("wayland") => Ok(Box::new(wayland_client::WaylandWindow::new(config)?)),
-            Some(other) => Err(PlatformError::NoDisplay(format!(
-                "unknown CRABBY_BACKEND {other:?} (expected \"x11\" or \"wayland\")"
-            ))),
+        // Case/whitespace-tolerant; the raw value is never echoed
+        // back (env values can carry anything, incl. secrets a
+        // user pasted into the wrong variable).
+        let backend = std::env::var("CRABBY_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match backend.as_str() {
+            "" | "x11" => Ok(Box::new(x11::X11Window::new(config)?)),
+            "wayland" => Ok(Box::new(wayland_client::WaylandWindow::new(config)?)),
+            _ => Err(PlatformError::NoDisplay(
+                "unknown CRABBY_BACKEND (expected \"x11\" or \"wayland\")".into(),
+            )),
         }
     }
     #[cfg(windows)]
@@ -514,5 +638,77 @@ mod tests {
     fn default_config() {
         let c = WindowConfig::default();
         assert_eq!((c.width, c.height), (1180, 760));
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn config_validation_and_title_sanitize() {
+        for (w, h) in [
+            (0, 10),
+            (10, 0),
+            (MAX_WINDOW_DIMENSION + 1, 10),
+            (16384, 16384),
+        ] {
+            let c = WindowConfig {
+                title: "x".into(),
+                width: w,
+                height: h,
+            };
+            assert!(c.validate().is_err(), "{w}x{h}");
+        }
+        let c = WindowConfig {
+            title: format!("a\0b\nc{}", "x".repeat(2000)),
+            width: 10,
+            height: 10,
+        };
+        let s = c.sanitized();
+        assert!(!s.title.contains(['\0', '\n']));
+        assert_eq!(s.title.chars().count(), MAX_WINDOW_TITLE_CHARS);
+    }
+
+    #[test]
+    fn framebuffer_and_scale_bounds() {
+        assert_eq!(framebuffer_pixels(4, 3, 12), Some(12));
+        assert_eq!(framebuffer_pixels(4, 3, 11), None);
+        assert_eq!(framebuffer_pixels(u32::MAX, u32::MAX, usize::MAX), None);
+        assert_eq!(framebuffer_pixels(0, 3, 12), None);
+        assert_eq!(framebuffer_pixels(20000, 20000, usize::MAX), None);
+        assert_eq!(valid_scale_factor(1.5), Some(1.5));
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY, 100.0] {
+            assert_eq!(valid_scale_factor(bad), None);
+        }
+    }
+
+    #[test]
+    fn bounded_queue_drops_expendable_not_terminal() {
+        let mut q = std::collections::VecDeque::new();
+        for _ in 0..MAX_QUEUED_EVENTS {
+            assert!(push_bounded(
+                &mut q,
+                Event::MouseMove {
+                    x: 0,
+                    y: 0,
+                    modifiers: Modifiers::NONE
+                }
+            ));
+        }
+        assert!(push_bounded(&mut q, Event::Close));
+        assert_eq!(q.len(), MAX_QUEUED_EVENTS);
+        assert!(matches!(q.back(), Some(Event::Close)));
+        // Queue of only non-expendable events: incoming motion is
+        // dropped, Close still lands.
+        let mut q = std::collections::VecDeque::new();
+        for _ in 0..MAX_QUEUED_EVENTS {
+            push_bounded(&mut q, Event::Focus(true));
+        }
+        assert!(!push_bounded(
+            &mut q,
+            Event::MouseMove {
+                x: 1,
+                y: 1,
+                modifiers: Modifiers::NONE
+            }
+        ));
+        assert!(push_bounded(&mut q, Event::Close));
     }
 }

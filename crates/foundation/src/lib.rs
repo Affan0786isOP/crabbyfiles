@@ -21,10 +21,11 @@ pub mod tls_client;
 pub mod verify;
 
 pub use color::Color;
-pub use config::{Config, ConfigError, Value as ConfigValue};
+pub use config::{Config, ConfigError, Value as ConfigValue, MAX_DEPTH as CONFIG_MAX_DEPTH};
 pub use display::{env_scale_override, parse_scale_override, ScaleFactor};
 pub use geometry::{Point, Rect, Size};
 pub use i18n::{
-    format_date, format_date_long, format_integer, format_number, is_rtl_language,
-    month_name_short, plural_category, Date, Direction, Locale, MessageCatalog, PluralCategory,
+    format_compact, format_date, format_date_long, format_integer, format_number, format_percent,
+    has_date_names, has_weekday_names, is_rtl_language, month_name_short, plural_category,
+    weekday_name_short, Date, Direction, Locale, MessageCatalog, PluralCategory,
 };

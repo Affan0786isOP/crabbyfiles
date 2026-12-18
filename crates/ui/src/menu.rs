@@ -88,11 +88,18 @@ pub struct MenuItem {
     pub danger: bool,
 }
 
+fn clean_menu_text(s: String, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
 impl MenuItem {
     pub fn new(id: &'static str, label: impl Into<String>) -> Self {
         Self {
             id,
-            label: label.into(),
+            label: clean_menu_text(label.into(), 256),
             shortcut: None,
             enabled: true,
             checked: false,
@@ -103,7 +110,7 @@ impl MenuItem {
     pub fn shortcut(mut self, s: impl Into<String>) -> Self {
         // An empty shortcut string means "none" so callers can pass
         // table-driven values without branching.
-        let s = s.into();
+        let s = clean_menu_text(s.into(), 64);
         self.shortcut = if s.is_empty() { None } else { Some(s) };
         self
     }
@@ -135,7 +142,7 @@ pub enum MenuEntry {
 
 impl MenuEntry {
     pub fn header(label: impl Into<String>) -> Self {
-        MenuEntry::Header(label.into())
+        MenuEntry::Header(clean_menu_text(label.into(), 128))
     }
     fn height(&self) -> f32 {
         match self {
@@ -236,10 +243,18 @@ pub struct ContextMenu {
     /// Content-space scroll offset; always aligned to an entry top
     /// so rows are never half-drawn.
     scroll: f32,
+    /// Type-ahead buffer + last keystroke (host logical ms).
+    type_ahead: String,
+    type_ahead_at_ms: u64,
 }
 
 impl ContextMenu {
     pub fn new(entries: Vec<MenuEntry>) -> Self {
+        // Bounded menu: entries come from app/plugin tables; an
+        // unbounded menu is a layout/paint DoS.
+        const MAX_MENU_ENTRIES: usize = 512;
+        let mut entries = entries;
+        entries.truncate(MAX_MENU_ENTRIES);
         let entries = normalize(entries);
         let highlighted = entries
             .iter()
@@ -256,7 +271,74 @@ impl ContextMenu {
             width: MENU_MIN_WIDTH,
             max_height: f32::INFINITY,
             scroll: 0.0,
+            type_ahead: String::new(),
+            type_ahead_at_ms: 0,
         }
+    }
+
+    pub fn highlighted_item(&self) -> Option<&MenuItem> {
+        match self.entries.get(self.highlighted?) {
+            Some(MenuEntry::Item(item)) => Some(item),
+            _ => None,
+        }
+    }
+
+    /// Highlight by stable id (AT / automation path). False when
+    /// missing or disabled.
+    pub fn highlight_id(&mut self, id: &str) -> bool {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| matches!(e, MenuEntry::Item(i) if i.id == id && i.enabled));
+        match pos {
+            Some(i) => {
+                self.set_highlight(Some(i));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Type-ahead (keyboard): printable characters accumulate
+    /// for 800 ms and jump to the next enabled item whose label
+    /// starts with the buffer (wrapping). Repeating one letter
+    /// cycles through items starting with it, matching native
+    /// menus. Returns true when an item matched (the highlight
+    /// may already be on it while the buffer keeps refining).
+    pub fn handle_char(&mut self, ch: char, now_ms: u64) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        if now_ms.saturating_sub(self.type_ahead_at_ms) > 800 {
+            self.type_ahead.clear();
+        }
+        self.type_ahead_at_ms = now_ms;
+        // Same-letter cycling: "ccc" means next c-item, not a
+        // literal "ccc" prefix search.
+        let repeated = !self.type_ahead.is_empty()
+            && self.type_ahead.chars().all(|c| c.eq_ignore_ascii_case(&ch));
+        if repeated {
+            self.type_ahead.clear();
+        }
+        if self.type_ahead.chars().count() < 32 {
+            self.type_ahead.push(ch);
+        }
+        let needle = self.type_ahead.to_lowercase();
+        let n = self.entries.len();
+        if n == 0 {
+            return false;
+        }
+        let start = self.highlighted.map(|h| h + 1).unwrap_or(0);
+        for step in 0..n {
+            let i = (start + step) % n;
+            if let MenuEntry::Item(item) = &self.entries[i] {
+                if item.enabled && item.label.to_lowercase().starts_with(&needle) {
+                    self.set_highlight(Some(i));
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn entries(&self) -> &[MenuEntry] {
@@ -305,24 +387,66 @@ impl ContextMenu {
     /// Size the menu to its content and clamp it inside `viewport`.
     /// Content taller than the viewport scrolls instead of clipping.
     pub fn open_at(&mut self, at: Point, viewport: Rect, text: &dyn TextDraw, font_size: f32) {
+        // Sanitise host inputs: a NaN measure/viewport/font must
+        // not poison menu geometry for the whole session.
+        let font_size = if font_size.is_finite() {
+            font_size.clamp(8.0, 64.0)
+        } else {
+            14.0
+        };
+        let viewport = Rect::new(
+            if viewport.x().is_finite() {
+                viewport.x()
+            } else {
+                0.0
+            },
+            if viewport.y().is_finite() {
+                viewport.y()
+            } else {
+                0.0
+            },
+            if viewport.width().is_finite() {
+                viewport.width().clamp(0.0, 100_000.0)
+            } else {
+                800.0
+            },
+            if viewport.height().is_finite() {
+                viewport.height().clamp(0.0, 100_000.0)
+            } else {
+                600.0
+            },
+        );
+        let at = Point::new(
+            if at.x.is_finite() { at.x } else { viewport.x() },
+            if at.y.is_finite() { at.y } else { viewport.y() },
+        );
+        let measure = |s: &str, size: f32| {
+            let m = text.measure(s, size);
+            if m.is_finite() {
+                m.clamp(0.0, 100_000.0)
+            } else {
+                0.0
+            }
+        };
         let mut w = MENU_MIN_WIDTH;
         for e in &self.entries {
             match e {
                 MenuEntry::Item(i) => {
-                    let mut need = LABEL_X + 16.0 + text.measure(&i.label, font_size);
+                    let mut need = LABEL_X + 16.0 + measure(&i.label, font_size);
                     if let Some(s) = &i.shortcut {
-                        need += 28.0 + text.measure(s, font_size);
+                        need += 28.0 + measure(s, font_size);
                     }
                     w = w.max(need);
                 }
                 MenuEntry::Header(label) => {
-                    w = w.max(LABEL_X + 16.0 + text.measure(label, font_size - 2.5));
+                    w = w.max(LABEL_X + 16.0 + measure(label, font_size - 2.5));
                 }
                 MenuEntry::Separator => {}
             }
         }
         self.width = w.min((viewport.width() - 16.0).max(160.0));
         self.max_height = (viewport.height() - 16.0).max(ITEM_HEIGHT * 3.0);
+        self.type_ahead.clear();
         let h = self.height();
         let x =
             at.x.min(viewport.right() - self.width - 8.0)
@@ -411,7 +535,7 @@ impl ContextMenu {
     /// scroll offset changed. `delta_y > 0` scrolls down (matching
     /// the app's wheel convention).
     pub fn mouse_wheel(&mut self, delta_y: f32) -> bool {
-        if !self.scrollable() || delta_y == 0.0 {
+        if !self.scrollable() || !delta_y.is_finite() || delta_y == 0.0 {
             return false;
         }
         let step = ITEM_HEIGHT * delta_y.signum();
@@ -474,7 +598,10 @@ impl ContextMenu {
     }
 
     fn page_step(&mut self, dir: isize) {
-        let rows = ((self.height() / ITEM_HEIGHT).floor() as isize).max(1);
+        // Cap by entry count: before open_at, height() is
+        // infinite and the uncapped loop effectively hung.
+        let rows = ((self.height() / ITEM_HEIGHT).floor() as isize)
+            .clamp(1, self.entries.len().max(1) as isize);
         for _ in 0..rows {
             self.step(dir);
         }
@@ -1282,5 +1409,65 @@ mod tests {
             }
         }
         assert!(painted > 20, "icon column painted {painted} px");
+    }
+    #[test]
+    fn type_ahead_jumps_cycles_and_expires() {
+        let item = |id: &'static str, label: &str| MenuEntry::Item(MenuItem::new(id, label));
+        let mut m = ContextMenu::new(vec![
+            item("copy", "Copy"),
+            item("cut", "Cut"),
+            item("paste", "Paste"),
+            item("rename", "Rename"),
+        ]);
+        assert!(m.handle_char('p', 0));
+        assert_eq!(m.highlighted_item().unwrap().id, "paste");
+        // Buffer accumulates within the window: "re" -> Rename.
+        let mut m2 = ContextMenu::new(vec![
+            item("copy", "Copy"),
+            item("refresh", "Refresh"),
+            item("rename", "Rename"),
+        ]);
+        assert!(m2.handle_char('r', 0));
+        assert_eq!(m2.highlighted_item().unwrap().id, "refresh");
+        assert!(m2.handle_char('e', 100));
+        assert!(m2.handle_char('n', 200));
+        assert_eq!(m2.highlighted_item().unwrap().id, "rename");
+        // Same-letter cycling.
+        let mut m3 = ContextMenu::new(vec![
+            item("copy", "Copy"),
+            item("cut", "Cut"),
+            item("paste", "Paste"),
+        ]);
+        m3.handle_char('c', 0);
+        let first = m3.highlighted_item().unwrap().id;
+        m3.handle_char('c', 100);
+        let second = m3.highlighted_item().unwrap().id;
+        assert_ne!(first, second);
+        // Expired buffer restarts.
+        assert!(m3.handle_char('p', 5_000));
+        assert_eq!(m3.highlighted_item().unwrap().id, "paste");
+        // Disabled items are skipped; highlight_id honours that.
+        let mut m4 = ContextMenu::new(vec![
+            MenuEntry::Item(MenuItem::new("open", "Open").disabled()),
+            item("options", "Options"),
+        ]);
+        let _ = m4.handle_char('o', 0);
+        assert_eq!(m4.highlighted_item().unwrap().id, "options");
+        assert!(!m4.highlight_id("open"));
+        assert!(m4.highlight_id("options"));
+    }
+
+    #[test]
+    fn page_keys_before_open_do_not_hang_and_entries_are_capped() {
+        let mut m = ContextMenu::new(
+            (0..1000)
+                .map(|_| MenuEntry::Item(MenuItem::new("x", "Item")))
+                .collect(),
+        );
+        assert!(m.entries().len() <= 512);
+        // height() is infinite before open_at: this used to loop ~forever.
+        assert_eq!(m.handle_key(MenuKey::PageDown), MenuOutcome::None);
+        assert_eq!(m.handle_key(MenuKey::PageUp), MenuOutcome::None);
+        assert_eq!(m.mouse_wheel(f32::NAN), false);
     }
 }

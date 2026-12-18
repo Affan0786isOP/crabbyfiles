@@ -56,6 +56,7 @@ pub mod vm;
 pub mod vmimage;
 pub mod vmstore;
 pub mod window_feed;
+pub mod x11_enum;
 
 pub use association::{
     association_status, decide_open, install_association, parse_lnk_target, uninstall_association,

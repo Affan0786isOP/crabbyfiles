@@ -53,6 +53,13 @@
 //!   CRABBY_SETTINGS_QUERY=<text>  (seed Settings search)
 //!   CRABBY_SETTINGS_SCROLL=<n>    (seed Settings scroll offset)
 //!   CRABBY_SETTINGS_LINK=settings://<category>/<row-id> (deep-link)
+//!   CRABBY_SEARCH_QUERY=<text>  (seed Search overlay query;
+//!                     view=search opens apps/settings/actions/
+//!                     recents search, taskbar Search toggles it)
+//!   CRABBY_QUICK_EDIT=1  CRABBY_QUICK_TILES=all|default
+//!                     (Quick Settings edit mode / tile seed for QA;
+//!                     the persisted layout file is not rewritten
+//!                     until the user actually edits)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
 //!   CRABBY_SHELL_LAYER_TASKBAR=1  (opt-in, default off: drive the
 //!                     taskbar as a zwlr_layer_shell_v1 surface;
@@ -83,7 +90,14 @@ use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, S
 use crabby_shell::layer_taskbar::{
     crop_taskbar_strip, requested as layer_taskbar_requested, TaskbarAction, TaskbarLayer,
 };
-use crabby_shell::quick;
+use crabby_shell::quick_settings_model::{
+    self as quick_model, Availability, FooterAction, PanelContext, SliderKey, SliderKind, TileKind,
+    TileLayout,
+};
+use crabby_shell::search_overlay_model::{
+    self as search_model, Intent as SearchIntent, ResultGroup as SearchGroup, SearchCorpus,
+    SearchFilter, SearchHistory, SearchOverlay,
+};
 use crabby_shell::services::{ServiceCommand, ServiceEvent};
 use crabby_shell::settings::{
     self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
@@ -185,6 +199,7 @@ impl os::ChromeText for Text {
 enum View {
     Desktop,
     Launcher,
+    Search,
     Tasks,
     Control,
     Utilities,
@@ -219,6 +234,19 @@ struct CtxMenu {
     items: Vec<MenuItem>,
     rect: Rect,
     target: CtxTarget,
+}
+
+/// Keyboard focus inside Quick Settings. Tab cycles every
+/// control; arrows move spatially; Enter/Space activates;
+/// sliders take Left/Right/Home/End/PageUp/PageDown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickFocus {
+    Edit,
+    Reset,
+    Tile(usize),
+    Add(usize),
+    Slider(usize),
+    Footer(usize),
 }
 
 struct DesktopDrag {
@@ -305,6 +333,23 @@ struct Shell {
     /// Taskbar overflow flyout (pins that do not fit).
     taskbar_overflow_open: bool,
     taskbar_overflow_sel: usize,
+    /// Persisted Quick Settings tile layout (edit mode writes
+    /// `quick-settings-tiles.txt` atomically via the model).
+    quick_layout: TileLayout,
+    quick_edit: bool,
+    quick_focus: QuickFocus,
+    /// In-progress slider drag: preview only, committed once on
+    /// mouse-up so a drag does not spawn a backend per pixel.
+    quick_slider_drag: Option<SliderKind>,
+    quick_slider_preview: Option<(SliderKind, u8)>,
+    /// Search overlay state machine (search_overlay_model) plus
+    /// the corpus built on open: installed apps, core+registry
+    /// Settings rows, shell actions/panels, launch recents and
+    /// desktop entries. History persists atomically.
+    search: SearchOverlay,
+    search_corpus: SearchCorpus,
+    /// First visible flattened Search row (scroll offset).
+    search_scroll: usize,
     cal_year: i64,
     cal_month: u32,
     cal_day: u32,
@@ -333,6 +378,7 @@ const SHELL_TOOLS: &[(&str, &str)] = &[
     ("Screenshot", "@screenshot"),
     ("Agent approvals", "@approvals"),
     ("All Apps", "@launcher"),
+    ("Search", "@search"),
 ];
 
 impl Shell {
@@ -451,6 +497,27 @@ impl Shell {
             desktop_drag: None,
             taskbar_overflow_open: std::env::var("CRABBY_SHELL_OVERFLOW").as_deref() == Ok("1"),
             taskbar_overflow_sel: 0,
+            quick_layout: {
+                let mut layout = TileLayout::load_from(&quick_model::tile_layout_path(&data_dir()));
+                // QA seed only; not persisted until a real edit.
+                if std::env::var("CRABBY_QUICK_TILES").as_deref() == Ok("all") {
+                    for kind in TileKind::ALL {
+                        let _ = layout.show(kind);
+                    }
+                } else if std::env::var("CRABBY_QUICK_TILES").as_deref() == Ok("default") {
+                    layout.reset();
+                }
+                layout
+            },
+            quick_edit: std::env::var("CRABBY_QUICK_EDIT").as_deref() == Ok("1"),
+            quick_focus: QuickFocus::Tile(0),
+            quick_slider_drag: None,
+            quick_slider_preview: None,
+            search: SearchOverlay::new(SearchHistory::load(&search_model::history_path(
+                &data_dir(),
+            ))),
+            search_corpus: SearchCorpus::default(),
+            search_scroll: 0,
             cal_year: 2026,
             cal_month: 1,
             cal_day: 1,
@@ -494,6 +561,10 @@ impl Shell {
         // row id) opens that category scrolled to the row.
         if let Ok(link) = std::env::var("CRABBY_SETTINGS_LINK") {
             s.open_settings_link(&link);
+        }
+        if s.view == View::Search {
+            let q = std::env::var("CRABBY_SEARCH_QUERY").unwrap_or_default();
+            s.open_search(&q);
         }
         // Screenshot QA: seed the confirmation dialog for one row.
         if let Ok(id) = std::env::var("CRABBY_SETTINGS_CONFIRM") {
@@ -570,6 +641,340 @@ impl Shell {
         let _ = self
             .desktop_layout
             .save_to(&desktop_layout_path(&data_dir()));
+    }
+
+    fn quick_context(&self) -> PanelContext {
+        PanelContext::from_snapshot(&self.snapshot)
+    }
+    fn persist_quick_layout(&mut self, done: String) {
+        self.status = match self
+            .quick_layout
+            .save_to(&quick_model::tile_layout_path(&data_dir()))
+        {
+            Ok(()) => done,
+            Err(e) => format!("Could not save Quick Settings layout: {e}"),
+        };
+        // Focus must never point past the edited tile list.
+        let n = self.quick_layout.visible().len();
+        if let QuickFocus::Tile(i) = self.quick_focus {
+            if i >= n {
+                self.quick_focus = QuickFocus::Tile(n.saturating_sub(1));
+            }
+        }
+        if let QuickFocus::Add(i) = self.quick_focus {
+            let adds = self.quick_layout.addable().len();
+            if adds == 0 {
+                self.quick_focus = QuickFocus::Tile(0);
+            } else if i >= adds {
+                self.quick_focus = QuickFocus::Add(adds - 1);
+            }
+        }
+    }
+    /// Toggle one Quick tile through the real Settings path:
+    /// unavailable tiles refuse with the model reason and change
+    /// nothing; the rest go through `settings_action`, so
+    /// confirmation-gated writes still confirm, backends still
+    /// run, and the honest applied-vs-stored status is shown.
+    fn quick_toggle(&mut self, kind: TileKind) {
+        let view = quick_model::tile_view(kind, &self.settings, &self.quick_context());
+        if let Availability::Unavailable(reason) = view.availability {
+            self.status = reason;
+            return;
+        }
+        self.settings_action(kind.apply_id(), Action::Toggle, None);
+    }
+    fn quick_open_tile_settings(&mut self, kind: TileKind) {
+        if self.open_settings_link(&kind.deep_link()) {
+            self.view = View::Control;
+        } else {
+            self.category = kind.category();
+            self.settings_query.clear();
+            self.settings_scroll = 0;
+            self.view = View::Control;
+            self.status = format!("{} settings", kind.label());
+        }
+    }
+    /// Commit an absolute slider value (track click/drag,
+    /// keyboard, wheel, steppers all land here): model clamp
+    /// (brightness floor), real backend suffix, persisted.
+    fn apply_quick_slider(&mut self, kind: SliderKind, pct: u8) {
+        let pct = kind.clamp_pct(pct as i32);
+        let effect = quick_model::apply_slider(kind, &mut self.settings, pct);
+        let mut status = format!("{} {}%", kind.label(), kind.pct(&self.settings));
+        if let Some(effect) = effect {
+            status.push_str(&self.volume_brightness_suffix(effect));
+        }
+        if let Err(e) = self.settings.save() {
+            status = format!("Could not save settings: {e}");
+        }
+        self.status = status;
+    }
+    /// Backend suffix for volume/brightness effects, shared by
+    /// the Settings rows and the Quick sliders so the two
+    /// surfaces can never report different applied/stored truth.
+    fn volume_brightness_suffix(&mut self, effect: Effect) -> String {
+        match effect {
+            Effect::Volume => platform_backend_suffix("sound.volume", |platform, caps| {
+                crabby_shell::settings_backends_platform::plan_volume_for(
+                    platform,
+                    caps,
+                    self.settings.volume_pct,
+                    self.settings.muted,
+                )
+            }),
+            Effect::Brightness => {
+                let platform = crabby_shell::settings_display::Platform::current();
+                let suffix = if platform == crabby_shell::settings_display::Platform::Linux {
+                    crabby_shell::settings_backends::apply_brightness(
+                        std::path::Path::new("/sys/class/backlight"),
+                        self.settings.brightness_pct,
+                    )
+                    .suffix()
+                } else {
+                    platform_backend_suffix("display.brightness", |platform, caps| {
+                        crabby_shell::settings_backends_platform::plan_brightness_for(
+                            platform,
+                            caps,
+                            self.settings.brightness_pct,
+                        )
+                    })
+                };
+                self.snapshot = settings::snapshot();
+                suffix
+            }
+            _ => String::new(),
+        }
+    }
+    fn quick_footer(&mut self, action: FooterAction) {
+        match action {
+            FooterAction::OpenSettings => {
+                self.view = View::Control;
+            }
+            // No reviewed session-lock / shutdown backend exists
+            // in the shell host yet; both stay honest instead of
+            // pretending the session locked or powered off.
+            FooterAction::Lock => {
+                let (name, exec, notice) = suite::lock_preview_action();
+                self.launch(name, exec);
+                self.status = notice.into();
+                self.notify("Lock screen preview", notice, Urgency::Normal);
+            }
+            FooterAction::Power => {
+                self.category = Category::Power;
+                self.settings_query.clear();
+                self.settings_scroll = 0;
+                self.view = View::Control;
+                self.status = "Power settings (shutdown is not run from Quick Settings)".into();
+            }
+        }
+    }
+    // ---------- Search overlay (search_overlay_model host) ----------
+    /// Build the corpus fresh on open so apps/settings/recents
+    /// are current; ids are host-resolved (suite id, installed
+    /// exec from our own discovery, desktop path), never taken
+    /// from a crafted store file.
+    fn build_search_corpus(&self) -> SearchCorpus {
+        let installed_apps = self
+            .apps
+            .iter()
+            .filter(|a| a.source == suite::AppSource::Installed)
+            .map(|a| search_model::InstalledApp {
+                id: a.exec.clone(),
+                name: a.name.clone(),
+                keywords: format!("{} {}", a.keywords, a.description),
+            })
+            .collect();
+        let mut settings_rows: Vec<(Category, settings::Row)> = Vec::new();
+        for cat in Category::ALL {
+            let core = settings::rows(cat, &self.settings, &self.snapshot);
+            let core_ids: Vec<String> = core.iter().map(|r| r.id.clone()).collect();
+            settings_rows.extend(core.into_iter().map(|r| (cat, r)));
+            settings_rows.extend(
+                settings_registry::category_rows_with_snapshot(cat, &self.snapshot)
+                    .into_iter()
+                    .filter(|r| !core_ids.contains(&r.id))
+                    .map(|r| (cat, r)),
+            );
+        }
+        let mut recents: Vec<search_model::RecentItem> = self
+            .launch_history
+            .records()
+            .iter()
+            .filter_map(|rec| {
+                let app = self.apps.iter().find(|a| a.exec == rec.exec)?;
+                Some(search_model::RecentItem {
+                    id: rec.exec.clone(),
+                    title: app.name.clone(),
+                    subtitle: format!("Recently used · {} opens", rec.count),
+                    opens: rec.count,
+                    last_opened_unix: rec.last_unix,
+                })
+            })
+            .collect();
+        recents.extend(
+            self.desktop_entries
+                .iter()
+                .map(|e| search_model::RecentItem {
+                    id: format!("path:{}", e.path.display()),
+                    title: e.name.clone(),
+                    subtitle: format!("Desktop · {}", e.detail_label()),
+                    opens: 1,
+                    last_opened_unix: e.modified,
+                }),
+        );
+        SearchCorpus {
+            installed_apps,
+            settings_rows,
+            recents,
+            include_suite_apps: true,
+            include_actions: true,
+        }
+    }
+    fn open_search(&mut self, query: &str) {
+        self.search_corpus = self.build_search_corpus();
+        self.search.open();
+        if !query.is_empty() {
+            self.search.set_query(query);
+        }
+        self.search_scroll = 0;
+        self.panels.open(Panel::Search);
+        self.view = View::Search;
+        self.status = "Search apps, settings, actions and recents".into();
+    }
+    fn close_search(&mut self) {
+        self.search.close();
+        self.search_scroll = 0;
+        self.view = View::Desktop;
+    }
+    fn persist_search_history(&mut self) {
+        if let Err(e) = self
+            .search
+            .history
+            .save(&search_model::history_path(&data_dir()))
+        {
+            self.status = format!("Could not save search history: {e}");
+        }
+    }
+    fn search_groups(&self) -> Vec<SearchGroup> {
+        if self.search.query().trim().is_empty() {
+            self.search.home(&self.search_corpus, unix_now())
+        } else {
+            self.search.groups(&self.search_corpus, unix_now())
+        }
+    }
+    /// Activate the selected row through the model (records
+    /// history, closes), persist history, dispatch the intent.
+    fn activate_search(&mut self) {
+        let corpus = self.search_corpus.clone();
+        match self.search.activate(&corpus, unix_now()) {
+            Some(intent) => {
+                self.persist_search_history();
+                self.dispatch_search_intent(intent);
+            }
+            None => {
+                self.status = if self.search.query().trim().is_empty() {
+                    "Type to search apps, settings, actions and recents".into()
+                } else {
+                    format!("No results for \"{}\"", self.search.query())
+                };
+            }
+        }
+    }
+    fn dispatch_search_intent(&mut self, intent: SearchIntent) {
+        match intent {
+            SearchIntent::LaunchApp { id } | SearchIntent::OpenRecent { id } => {
+                if let Some(path) = id.strip_prefix("path:") {
+                    let path = std::path::PathBuf::from(path);
+                    // Only paths still on the desktop resolve; a
+                    // stale recent refuses instead of opening an
+                    // arbitrary path.
+                    if self.desktop_entries.iter().any(|e| e.path == path) {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Desktop item".into());
+                        open_path(self, &path, &name);
+                        self.view = View::Desktop;
+                    } else {
+                        self.status = "That desktop item is no longer there".into();
+                        self.view = View::Desktop;
+                    }
+                } else if let Some(app) = suite_app_by_id(&id) {
+                    let (name, exec) = (app.name.to_string(), app.exec.to_string());
+                    self.launch(&name, &exec);
+                } else if let Some(app) = self.apps.iter().find(|a| a.exec == id).cloned() {
+                    self.launch_app(&app);
+                } else {
+                    self.status = format!("\"{id}\" is no longer installed");
+                    self.view = View::Desktop;
+                }
+            }
+            SearchIntent::OpenSetting { link } => {
+                if self.open_settings_link(&link) {
+                    self.view = View::Control;
+                } else {
+                    self.view = View::Control;
+                    self.status = format!("Settings page for {link} is unavailable");
+                }
+            }
+            SearchIntent::RunShellAction { action } => match action {
+                ShellAction::ToggleStart => self.view = View::Launcher,
+                ShellAction::AltTab | ShellAction::AltTabReverse => {
+                    self.alt_tab = self
+                        .workspaces
+                        .begin_alt_tab(action == ShellAction::AltTabReverse);
+                    if self.alt_tab.is_none() {
+                        self.status = "No windows yet. Launch an app first.".into();
+                    }
+                    self.view = View::Desktop;
+                }
+                ShellAction::WorkspacePrev => {
+                    self.workspaces.switch_relative(-1);
+                    self.status = format!("Workspace {}", self.workspaces.current() + 1);
+                    self.view = View::Desktop;
+                }
+                ShellAction::WorkspaceNext => {
+                    self.workspaces.switch_relative(1);
+                    self.status = format!("Workspace {}", self.workspaces.current() + 1);
+                    self.view = View::Desktop;
+                }
+                ShellAction::Workspace(n) => {
+                    self.workspaces
+                        .switch_workspace((n.saturating_sub(1)) as usize);
+                    self.status = format!("Workspace {}", self.workspaces.current() + 1);
+                    self.view = View::Desktop;
+                }
+                ShellAction::RefreshDesktop => {
+                    self.refresh_desktop();
+                    self.refresh_sys();
+                    self.status = "Desktop refreshed".into();
+                    self.view = View::Desktop;
+                }
+            },
+            SearchIntent::OpenPanel { panel } => match panel {
+                Panel::Start => self.view = View::Launcher,
+                Panel::Search => self.open_search(""),
+                Panel::QuickSettings => self.view = View::Quick,
+                Panel::Notifications => self.launch("Notifications", "@notifications"),
+                Panel::Calendar => self.view = View::Calendar,
+                Panel::Widgets => self.launch("Widgets", "crabby-widgets"),
+                // Task View is the Tasks surface in this shell.
+                Panel::TaskView => {
+                    self.view = View::Tasks;
+                    self.refresh_procs();
+                }
+                Panel::ApprovalInbox => self.launch("Agent approvals", "@approvals"),
+                Panel::AltTab | Panel::ContextMenu | Panel::ConfirmDialog => {
+                    self.status = "That panel opens from its own shortcut".into();
+                    self.view = View::Desktop;
+                }
+            },
+            SearchIntent::RunQuery { query } => {
+                // Re-open with the past query; activation closed
+                // the overlay, so rebuild corpus + state.
+                self.open_search(&query);
+            }
+        }
     }
     fn refresh_sys(&mut self) {
         let info = sys_info();
@@ -785,6 +1190,7 @@ impl Shell {
             }
             "@control" => self.view = View::Control,
             "@launcher" => self.view = View::Launcher,
+            "@search" => self.open_search(""),
             "@notifications" => {
                 self.view = View::Notifications;
                 self.notifications.mark_all_read();
@@ -1199,42 +1605,9 @@ impl Shell {
                 status = applied_status;
                 match effect {
                     Effect::Theme => self.theme = theme_for(&self.settings.theme),
-                    Effect::Volume => {
-                        status.push_str(&platform_backend_suffix(
-                            "sound.volume",
-                            |platform, caps| {
-                                crabby_shell::settings_backends_platform::plan_volume_for(
-                                    platform,
-                                    caps,
-                                    self.settings.volume_pct,
-                                    self.settings.muted,
-                                )
-                            },
-                        ));
-                    }
-                    Effect::Brightness => {
-                        let platform = crabby_shell::settings_display::Platform::current();
-                        if platform == crabby_shell::settings_display::Platform::Linux {
-                            status.push_str(
-                                &crabby_shell::settings_backends::apply_brightness(
-                                    std::path::Path::new("/sys/class/backlight"),
-                                    self.settings.brightness_pct,
-                                )
-                                .suffix(),
-                            );
-                        } else {
-                            status.push_str(&platform_backend_suffix(
-                                "display.brightness",
-                                |platform, caps| {
-                                    crabby_shell::settings_backends_platform::plan_brightness_for(
-                                        platform,
-                                        caps,
-                                        self.settings.brightness_pct,
-                                    )
-                                },
-                            ));
-                        }
-                        self.snapshot = settings::snapshot();
+                    Effect::Volume | Effect::Brightness => {
+                        let suffix = self.volume_brightness_suffix(effect);
+                        status.push_str(&suffix);
                     }
                     Effect::PowerPlan => {
                         if settings::apply_power_plan(&self.settings.power_plan) {
@@ -2241,6 +2614,8 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     if shell.view == View::Launcher {
         draw_start_menu(shell, text, &mut p, w, h);
+    } else if shell.view == View::Search {
+        draw_search(shell, text, &mut p, w, h);
     } else if shell.view != View::Desktop {
         // Snap hint while the pointer hugs the top edge.
         if shell.hover.y < 6.0 && shell.hover.x > 0.0 {
@@ -3270,6 +3645,7 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
 fn panel_title(view: View) -> &'static str {
     match view {
         View::Launcher => "Apps",
+        View::Search => "Search",
         View::Tasks => "Task Manager",
         View::Control => "Settings",
         View::Utilities => "Crabby Suite",
@@ -3595,14 +3971,458 @@ fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
 }
-fn quick_tile_rect(body: Rect, i: usize) -> Rect {
-    let cw = body.width() / 3.0;
-    Rect::new(
-        body.x() + (i % 3) as f32 * cw + 5.0,
-        body.y() + (i / 3) as f32 * 104.0,
-        cw - 10.0,
-        94.0,
+
+// ---------- Quick Settings layout (shared by draw + click) ----------
+struct QuickSliderRects {
+    row: Rect,
+    minus: Rect,
+    track: Rect,
+    plus: Rect,
+}
+struct QuickLayout {
+    header: Rect,
+    edit_btn: Rect,
+    reset_btn: Option<Rect>,
+    tiles: Vec<Rect>,
+    cols: usize,
+    add_label_y: Option<f32>,
+    adds: Vec<Rect>,
+    health: Option<Rect>,
+    sliders: Vec<QuickSliderRects>,
+    footer: Vec<Rect>,
+    hint_y: f32,
+}
+
+/// Bottom-anchored sliders/footer/hint, header on top, tiles in
+/// the remaining space: sections can never overlap each other
+/// at any panel size, and tile height shrinks (never below a
+/// tappable floor) as more tiles are shown.
+fn quick_layout(
+    body: Rect,
+    tile_count: usize,
+    add_count: usize,
+    edit: bool,
+    health_count: usize,
+) -> QuickLayout {
+    let header = Rect::new(body.x(), body.y(), body.width(), 36.0);
+    let edit_btn = Rect::new(body.right() - 92.0, body.y(), 92.0, 36.0);
+    let reset_btn = edit.then(|| Rect::new(edit_btn.x() - 100.0, body.y(), 92.0, 36.0));
+    let hint_y = body.bottom() - 6.0;
+    let footer_y = hint_y - 58.0;
+    let footer: Vec<Rect> = (0..3)
+        .map(|i| {
+            let fw = (body.width() - 16.0) / 3.0;
+            Rect::new(body.x() + i as f32 * (fw + 8.0), footer_y, fw, 40.0)
+        })
+        .collect();
+    let sliders: Vec<QuickSliderRects> = (0..2)
+        .map(|i| {
+            let y = footer_y - 12.0 - (2 - i) as f32 * 52.0;
+            let minus = Rect::new(body.x() + 150.0, y + 4.0, 44.0, 40.0);
+            let plus = Rect::new(body.right() - 44.0, y + 4.0, 44.0, 40.0);
+            let track = Rect::new(
+                minus.right() + 18.0,
+                y + 20.0,
+                (plus.x() - minus.right() - 36.0).max(40.0),
+                8.0,
+            );
+            QuickSliderRects {
+                row: Rect::new(body.x(), y, body.width(), 48.0),
+                minus,
+                track,
+                plus,
+            }
+        })
+        .collect();
+    let sliders_top = sliders.first().map(|s| s.row.y()).unwrap_or(footer_y);
+    // Health strip only when it fits without squeezing tiles.
+    let health = if !edit && health_count > 0 && body.height() >= 470.0 {
+        Some(Rect::new(body.x(), sliders_top - 46.0, body.width(), 38.0))
+    } else {
+        None
+    };
+    let mut mid_bottom = health.map(|r| r.y() - 10.0).unwrap_or(sliders_top - 10.0);
+    // Edit-mode "add" chips sit directly above the sliders.
+    let (add_label_y, adds) = if edit && add_count > 0 {
+        // More columns when many chips, so the add section can
+        // never squeeze the tile grid into the chips at small
+        // panel sizes.
+        let add_cols = if add_count > 6 { 4 } else { 3 };
+        let add_rows = add_count.div_ceil(add_cols);
+        let chips_h = add_rows as f32 * 44.0;
+        let label_y = mid_bottom - chips_h - 8.0;
+        let cw = (body.width() - 16.0) / add_cols as f32;
+        let adds = (0..add_count)
+            .map(|i| {
+                Rect::new(
+                    body.x() + (i % add_cols) as f32 * (cw + 8.0),
+                    label_y + 8.0 + (i / add_cols) as f32 * 44.0,
+                    cw,
+                    36.0,
+                )
+            })
+            .collect();
+        mid_bottom = label_y - 24.0;
+        (Some(label_y), adds)
+    } else {
+        (None, Vec::new())
+    };
+    let cols = quick_model::grid_shape(tile_count.max(1), body.width().max(0.0) as u32)
+        .0
+        .min(if tile_count > 6 { 4 } else { 3 })
+        .max(1);
+    let rows = tile_count.max(1).div_ceil(cols);
+    let tiles_top = header.bottom() + 10.0;
+    // Tiles shrink to the space actually left; forcing a
+    // minimum height here pushed them over the add chips /
+    // sliders at small sizes in edit mode.
+    let avail = (mid_bottom - tiles_top).max(0.0);
+    let fit_h = ((avail - (rows.saturating_sub(1)) as f32 * 10.0) / rows as f32).max(8.0);
+    let tile_h = (avail / rows as f32 - 10.0).clamp(8.0, 96.0).min(fit_h);
+    let cw = body.width() / cols as f32;
+    let tiles = (0..tile_count)
+        .map(|i| {
+            Rect::new(
+                body.x() + (i % cols) as f32 * cw + 5.0,
+                tiles_top + (i / cols) as f32 * (tile_h + 10.0),
+                cw - 10.0,
+                tile_h,
+            )
+        })
+        .collect();
+    QuickLayout {
+        header,
+        edit_btn,
+        reset_btn,
+        tiles,
+        cols,
+        add_label_y,
+        adds,
+        health,
+        sliders,
+        footer,
+        hint_y,
+    }
+}
+
+fn quick_focusables(tile_count: usize, add_count: usize, edit: bool) -> Vec<QuickFocus> {
+    let mut out = vec![QuickFocus::Edit];
+    if edit {
+        out.push(QuickFocus::Reset);
+    }
+    out.extend((0..tile_count).map(QuickFocus::Tile));
+    if edit {
+        out.extend((0..add_count).map(QuickFocus::Add));
+    }
+    out.extend((0..2).map(QuickFocus::Slider));
+    out.extend((0..3).map(QuickFocus::Footer));
+    out
+}
+
+fn quick_tab_focus(
+    focus: QuickFocus,
+    tile_count: usize,
+    add_count: usize,
+    edit: bool,
+    reverse: bool,
+) -> QuickFocus {
+    let all = quick_focusables(tile_count, add_count, edit);
+    let pos = all.iter().position(|f| *f == focus).unwrap_or(0);
+    let next = if reverse {
+        (pos + all.len() - 1) % all.len()
+    } else {
+        (pos + 1) % all.len()
+    };
+    all[next]
+}
+
+/// Spatial arrow movement between Quick controls. Slider
+/// Left/Right is value adjustment, handled by the caller.
+fn quick_arrow_focus(
+    focus: QuickFocus,
+    dx: i32,
+    dy: i32,
+    tile_count: usize,
+    cols: usize,
+    add_count: usize,
+    edit: bool,
+) -> QuickFocus {
+    let last_tile = QuickFocus::Tile(tile_count.saturating_sub(1));
+    match focus {
+        QuickFocus::Edit => {
+            if dx > 0 && edit {
+                QuickFocus::Reset
+            } else if dy > 0 {
+                QuickFocus::Tile(0)
+            } else {
+                focus
+            }
+        }
+        QuickFocus::Reset => {
+            if dx < 0 {
+                QuickFocus::Edit
+            } else if dy > 0 {
+                QuickFocus::Tile(0)
+            } else {
+                focus
+            }
+        }
+        QuickFocus::Tile(i) => {
+            if dx != 0 {
+                let n = (i as i32 + dx).clamp(0, tile_count.saturating_sub(1) as i32);
+                QuickFocus::Tile(n as usize)
+            } else if dy < 0 {
+                if i >= cols {
+                    QuickFocus::Tile(i - cols)
+                } else {
+                    QuickFocus::Edit
+                }
+            } else if i + cols < tile_count {
+                QuickFocus::Tile(i + cols)
+            } else if edit && add_count > 0 {
+                QuickFocus::Add(0)
+            } else {
+                QuickFocus::Slider(0)
+            }
+        }
+        QuickFocus::Add(i) => {
+            if dx != 0 {
+                let n = (i as i32 + dx).clamp(0, add_count.saturating_sub(1) as i32);
+                QuickFocus::Add(n as usize)
+            } else if dy < 0 {
+                last_tile
+            } else {
+                QuickFocus::Slider(0)
+            }
+        }
+        QuickFocus::Slider(i) => {
+            if dy < 0 {
+                if i > 0 {
+                    QuickFocus::Slider(i - 1)
+                } else if edit && add_count > 0 {
+                    QuickFocus::Add(0)
+                } else {
+                    last_tile
+                }
+            } else if dy > 0 {
+                if i + 1 < 2 {
+                    QuickFocus::Slider(i + 1)
+                } else {
+                    QuickFocus::Footer(0)
+                }
+            } else {
+                focus
+            }
+        }
+        QuickFocus::Footer(i) => {
+            if dx != 0 {
+                QuickFocus::Footer((i as i32 + dx).clamp(0, 2) as usize)
+            } else if dy < 0 {
+                QuickFocus::Slider(1)
+            } else {
+                focus
+            }
+        }
+    }
+}
+
+/// Full keyboard operation of Quick Settings. Returns true when
+/// the key was consumed; plain keys only, so global chords
+/// (workspace switching etc.) keep working.
+fn handle_quick_key(shell: &mut Shell, key: Key, modifiers: platform::Modifiers) -> bool {
+    if shell.pending_confirm.is_some() {
+        return match key {
+            Key::Enter => {
+                shell.confirm_pending();
+                true
+            }
+            Key::Escape => {
+                shell.pending_confirm = None;
+                shell.status = "Cancelled".into();
+                true
+            }
+            _ => false,
+        };
+    }
+    // Ctrl+Left/Right reorders the focused tile in edit mode.
+    if modifiers.ctrl && !modifiers.alt && !modifiers.meta && shell.quick_edit {
+        if let (QuickFocus::Tile(i), Key::Left | Key::Right) = (shell.quick_focus, key) {
+            let visible: Vec<TileKind> = shell.quick_layout.visible().to_vec();
+            let Some(kind) = visible.get(i).copied() else {
+                return true;
+            };
+            let to = if key == Key::Left {
+                i.saturating_sub(1)
+            } else {
+                (i + 1).min(visible.len() - 1)
+            };
+            if to != i {
+                match shell.quick_layout.move_tile(kind, to) {
+                    Ok(()) => {
+                        shell.quick_focus = QuickFocus::Tile(to);
+                        shell.persist_quick_layout(format!("Moved {}", kind.label()));
+                    }
+                    Err(e) => shell.status = e,
+                }
+            }
+            return true;
+        }
+    }
+    if modifiers.ctrl || modifiers.alt || modifiers.meta {
+        return false;
+    }
+    let tile_count = shell.quick_layout.visible().len();
+    let add_count = shell.quick_layout.addable().len();
+    let edit = shell.quick_edit;
+    let cols = quick_layout(
+        Rect::new(0.0, 0.0, 900.0, 600.0),
+        tile_count,
+        add_count,
+        edit,
+        0,
     )
+    .cols;
+    match key {
+        Key::Escape => {
+            if shell.quick_slider_drag.take().is_some() {
+                shell.quick_slider_preview = None;
+                shell.status = "Slider change cancelled".into();
+            } else if edit {
+                shell.quick_edit = false;
+                shell.quick_focus = QuickFocus::Tile(0);
+                shell.status = "Quick Settings layout saved".into();
+            } else {
+                shell.view = View::Desktop;
+            }
+            true
+        }
+        Key::Tab => {
+            shell.quick_focus = quick_tab_focus(
+                shell.quick_focus,
+                tile_count,
+                add_count,
+                edit,
+                modifiers.shift,
+            );
+            true
+        }
+        Key::Left | Key::Right | Key::Up | Key::Down => {
+            if let QuickFocus::Slider(i) = shell.quick_focus {
+                if matches!(key, Key::Left | Key::Right) {
+                    let kind = SliderKind::ALL[i.min(1)];
+                    let cur = kind.pct(&shell.settings);
+                    let next = quick_model::slider_adjust(
+                        kind,
+                        cur,
+                        if key == Key::Left {
+                            SliderKey::Left
+                        } else {
+                            SliderKey::Right
+                        },
+                    );
+                    shell.apply_quick_slider(kind, next);
+                    return true;
+                }
+            }
+            let (dx, dy) = match key {
+                Key::Left => (-1, 0),
+                Key::Right => (1, 0),
+                Key::Up => (0, -1),
+                _ => (0, 1),
+            };
+            shell.quick_focus =
+                quick_arrow_focus(shell.quick_focus, dx, dy, tile_count, cols, add_count, edit);
+            true
+        }
+        Key::Home | Key::End | Key::PageUp | Key::PageDown => {
+            if let QuickFocus::Slider(i) = shell.quick_focus {
+                let kind = SliderKind::ALL[i.min(1)];
+                let cur = kind.pct(&shell.settings);
+                let sk = match key {
+                    Key::Home => SliderKey::Home,
+                    Key::End => SliderKey::End,
+                    Key::PageUp => SliderKey::PageUp,
+                    _ => SliderKey::PageDown,
+                };
+                let next = quick_model::slider_adjust(kind, cur, sk);
+                shell.apply_quick_slider(kind, next);
+                true
+            } else {
+                false
+            }
+        }
+        Key::Enter | Key::Space => {
+            match shell.quick_focus {
+                QuickFocus::Edit => {
+                    shell.quick_edit = !shell.quick_edit;
+                    shell.status = if shell.quick_edit {
+                        "Edit tiles: Enter adds, Delete removes, Ctrl+Left/Right moves".into()
+                    } else {
+                        "Quick Settings layout saved".into()
+                    };
+                }
+                QuickFocus::Reset => {
+                    shell.quick_layout.reset();
+                    shell.quick_focus = QuickFocus::Tile(0);
+                    shell.persist_quick_layout("Quick Settings tiles reset".into());
+                }
+                QuickFocus::Tile(i) => {
+                    if let Some(kind) = shell.quick_layout.visible().get(i).copied() {
+                        if edit {
+                            shell.status = format!(
+                                "{}: Delete removes, Ctrl+Left/Right moves, O opens settings",
+                                kind.label()
+                            );
+                        } else {
+                            shell.quick_toggle(kind);
+                        }
+                    }
+                }
+                QuickFocus::Add(i) => {
+                    if let Some(kind) = shell.quick_layout.addable().get(i).copied() {
+                        match shell.quick_layout.show(kind) {
+                            Ok(()) => shell.persist_quick_layout(format!("Added {}", kind.label())),
+                            Err(e) => shell.status = e,
+                        }
+                    }
+                }
+                QuickFocus::Slider(_) => {}
+                QuickFocus::Footer(i) => {
+                    shell.quick_footer(FooterAction::ALL[i.min(2)]);
+                }
+            }
+            true
+        }
+        Key::Delete | Key::Backspace if edit => {
+            if let QuickFocus::Tile(i) = shell.quick_focus {
+                if let Some(kind) = shell.quick_layout.visible().get(i).copied() {
+                    match shell.quick_layout.hide(kind) {
+                        Ok(()) => shell.persist_quick_layout(format!("Removed {}", kind.label())),
+                        Err(e) => shell.status = e,
+                    }
+                }
+            }
+            true
+        }
+        Key::Char('e' | 'E') => {
+            shell.quick_edit = !shell.quick_edit;
+            shell.status = if shell.quick_edit {
+                "Edit tiles: Enter adds, Delete removes, Ctrl+Left/Right moves".into()
+            } else {
+                "Quick Settings layout saved".into()
+            };
+            true
+        }
+        Key::Char('o' | 'O') => {
+            if let QuickFocus::Tile(i) = shell.quick_focus {
+                if let Some(kind) = shell.quick_layout.visible().get(i).copied() {
+                    shell.quick_open_tile_settings(kind);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Notification center layout, shared by draw + click: cards
@@ -3659,11 +4479,6 @@ fn clip_row_rect(body: Rect, i: usize) -> Rect {
     )
 }
 
-/// Quick Settings lock-preview button (below the steppers).
-fn lock_btn_rect(body: Rect) -> Rect {
-    Rect::new(body.x() + 4.0, body.y() + 344.0, 260.0, 38.0)
-}
-
 /// Recommended apps for Start's right pane: recently launched
 /// first, then everyday suite picks, de-duplicated.
 fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
@@ -3713,6 +4528,393 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
     }
     out.truncate(6);
     out
+}
+
+// ---------- Search overlay layout (shared by draw + click) ----------
+fn search_panel_rect(w: f32, h: f32, bh: f32) -> Rect {
+    let pw = (w - 32.0).clamp(320.0, 760.0);
+    let ph = (h - bh - 32.0).clamp(320.0, 640.0);
+    Rect::new((w - pw) / 2.0, h - bh - ph - 12.0, pw, ph)
+}
+fn search_tab_rects(panel: Rect) -> Vec<Rect> {
+    let n = SearchFilter::TABS.len() as f32;
+    let tw = ((panel.width() - 48.0 - (n - 1.0) * 8.0) / n).max(48.0);
+    (0..SearchFilter::TABS.len())
+        .map(|i| {
+            Rect::new(
+                panel.x() + 24.0 + i as f32 * (tw + 8.0),
+                panel.y() + 84.0,
+                tw,
+                36.0,
+            )
+        })
+        .collect()
+}
+/// Flattened visible rows + group headers for a scroll offset
+/// (in flattened rows). Sections are stacked top-down inside
+/// the panel and clipped at the footer, so headers/rows/footer
+/// can never overlap at any panel size.
+fn search_layout(
+    panel: Rect,
+    groups: &[SearchGroup],
+    scroll: usize,
+) -> (Vec<(usize, Rect)>, Vec<(String, usize, Rect)>) {
+    let mut rows = Vec::new();
+    let mut headers = Vec::new();
+    let mut y = panel.y() + 132.0;
+    let bottom = panel.bottom() - 44.0;
+    let mut flat = 0usize;
+    for group in groups {
+        let mut header_done = false;
+        for _ in &group.results {
+            if flat >= scroll {
+                if !header_done {
+                    if y + 26.0 > bottom {
+                        return (rows, headers);
+                    }
+                    headers.push((
+                        group.kind.label().to_string(),
+                        group.total,
+                        Rect::new(panel.x() + 24.0, y, panel.width() - 48.0, 24.0),
+                    ));
+                    y += 28.0;
+                    header_done = true;
+                }
+                if y + 52.0 > bottom {
+                    return (rows, headers);
+                }
+                rows.push((
+                    flat,
+                    Rect::new(panel.x() + 16.0, y, panel.width() - 32.0, 50.0),
+                ));
+                y += 54.0;
+            }
+            flat += 1;
+        }
+    }
+    (rows, headers)
+}
+/// Conservative visible-row capacity (headers eat space too),
+/// used to keep the keyboard selection on screen.
+fn search_visible_capacity(panel: Rect) -> usize {
+    (((panel.height() - 132.0 - 44.0) / 54.0).floor() as i32).clamp(1, 24) as usize
+}
+fn search_ensure_visible(shell: &mut Shell, w: f32, h: f32) {
+    let panel = search_panel_rect(w, h, bar_h(shell));
+    let cap = search_visible_capacity(panel).saturating_sub(1).max(1);
+    let sel = shell.search.selected();
+    if sel < shell.search_scroll {
+        shell.search_scroll = sel;
+    } else if sel >= shell.search_scroll + cap {
+        shell.search_scroll = sel + 1 - cap;
+    }
+}
+
+fn draw_search(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let tok = os_tokens(shell);
+    let bh = bar_h(shell);
+    let panel = search_panel_rect(w, h, bh);
+    p.shadow(
+        panel,
+        os::RADIUS_XL,
+        Point::new(0.0, 10.0),
+        36.0,
+        Color::BLACK.with_alpha(110),
+    );
+    os::draw_acrylic(p, panel, os::RADIUS_XL, &tok, true);
+    // Query field.
+    let field = Rect::new(
+        panel.x() + 24.0,
+        panel.y() + 20.0,
+        panel.width() - 48.0,
+        52.0,
+    );
+    p.rounded_rect(
+        field,
+        14.0,
+        if tok.kind == ThemeKind::Glass {
+            Color::WHITE.with_alpha(36)
+        } else {
+            tok.surface2.with_alpha(245)
+        },
+    );
+    p.border(field, 14.0, 1.4, tok.accent.with_alpha(180));
+    os::draw_tray_glyph(
+        p,
+        TrayGlyph::Search,
+        Point::new(field.x() + 24.0, field.center().y),
+        11.0,
+        tok.muted,
+    );
+    let query = shell.search.query();
+    let shown = if query.is_empty() {
+        "Search apps, settings, actions and recents"
+    } else {
+        query
+    };
+    text.draw(
+        p,
+        &text.fit(shown, 17.0, field.width() - 110.0),
+        field.x() + 46.0,
+        field.center().y + 6.0,
+        17.0,
+        if query.is_empty() {
+            tok.faint
+        } else {
+            tok.text
+        },
+    );
+    if !query.is_empty() {
+        text.draw(
+            p,
+            "Esc",
+            field.right() - 40.0,
+            field.center().y + 5.0,
+            12.0,
+            tok.faint,
+        );
+    }
+    // Filter tabs with honest pre-cap counts.
+    let groups = shell.search_groups();
+    let counts = search_model::tab_counts(&groups);
+    for (i, tab) in SearchFilter::TABS.iter().enumerate() {
+        let r = search_tab_rects(panel)[i];
+        let on = shell.search.filter() == *tab;
+        p.rounded_rect(
+            r,
+            18.0,
+            if on {
+                tok.accent
+            } else if r.contains(shell.hover) {
+                tok.hover
+            } else if tok.kind == ThemeKind::Glass {
+                Color::WHITE.with_alpha(30)
+            } else {
+                tok.surface2.with_alpha(110)
+            },
+        );
+        if !on {
+            p.border(r, 18.0, 1.0, tok.stroke);
+        }
+        let n = counts.get(i).map(|(_, n)| *n).unwrap_or(0);
+        let label = if query.trim().is_empty() {
+            tab.label().to_string()
+        } else {
+            format!("{} ({n})", tab.label())
+        };
+        let label = text.fit(&label, 13.0, r.width() - 10.0);
+        text.draw(
+            p,
+            &label,
+            r.center().x - text.width(&label, 13.0) / 2.0,
+            r.center().y + 4.5,
+            13.0,
+            if on { Color::WHITE } else { tok.muted },
+        );
+    }
+    let flat: Vec<&search_model::SearchResult> =
+        groups.iter().flat_map(|g| g.results.iter()).collect();
+    if flat.is_empty() {
+        let msg = if query.trim().is_empty() {
+            "Start typing to search. Recent searches and recently used apps appear here."
+        } else {
+            "No results. Try fewer words, or check the spelling."
+        };
+        text.draw(
+            p,
+            &text.fit(msg, 15.0, panel.width() - 64.0),
+            panel.x() + 32.0,
+            panel.y() + 176.0,
+            15.0,
+            tok.muted,
+        );
+        let suggestions = shell.search.history.suggestions(query, 4);
+        for (i, sug) in suggestions.iter().enumerate() {
+            text.draw(
+                p,
+                &text.fit(&format!("Did you mean: {sug}"), 13.5, panel.width() - 64.0),
+                panel.x() + 32.0,
+                panel.y() + 208.0 + i as f32 * 26.0,
+                13.5,
+                tok.faint,
+            );
+        }
+    }
+    let (rows, headers) = search_layout(panel, &groups, shell.search_scroll);
+    for (label, total, r) in &headers {
+        text.draw(p, label, r.x() + 8.0, r.y() + 17.0, 13.0, tok.muted);
+        let count = format!("{total}");
+        text.draw(
+            p,
+            &count,
+            r.right() - 8.0 - text.width(&count, 12.0),
+            r.y() + 17.0,
+            12.0,
+            tok.faint,
+        );
+    }
+    for (flat_i, r) in &rows {
+        let Some(result) = flat.get(*flat_i) else {
+            continue;
+        };
+        let sel = *flat_i == shell.search.selected();
+        if sel {
+            p.rounded_rect(*r, 12.0, tok.selected);
+            p.border(*r, 12.0, 1.4, tok.accent.with_alpha(190));
+        } else if r.contains(shell.hover) {
+            p.rounded_rect(*r, 12.0, tok.hover);
+        }
+        // Kind chip.
+        let chip = Rect::new(r.x() + 12.0, r.center().y - 13.0, 76.0, 26.0);
+        p.rounded_rect(
+            chip,
+            13.0,
+            if tok.kind == ThemeKind::Glass {
+                Color::WHITE.with_alpha(34)
+            } else {
+                tok.surface2.with_alpha(150)
+            },
+        );
+        let kind = result.kind.label();
+        text.draw(
+            p,
+            kind,
+            chip.center().x - text.width(kind, 11.5) / 2.0,
+            chip.center().y + 4.0,
+            11.5,
+            tok.muted,
+        );
+        let tx = r.x() + 102.0;
+        let title = text.fit(&result.title, 15.0, r.right() - tx - 16.0);
+        // Emphasise matched ranges (char indices from the model)
+        // when they survive fitting; plain title otherwise.
+        let title_chars: Vec<char> = title.chars().collect();
+        let mut x = tx;
+        let mut i = 0usize;
+        while i < title_chars.len() {
+            let bold = result.highlights.iter().any(|(a, b)| i >= *a && i < *b);
+            let mut j = i + 1;
+            while j < title_chars.len()
+                && result.highlights.iter().any(|(a, b)| j >= *a && j < *b) == bold
+            {
+                j += 1;
+            }
+            let seg: String = title_chars[i..j].iter().collect();
+            if bold {
+                text.draw_bold(p, &seg, x, r.y() + 22.0, 15.0, tok.text);
+            } else {
+                text.draw(p, &seg, x, r.y() + 22.0, 15.0, tok.text);
+            }
+            x += text.width(&seg, 15.0);
+            i = j;
+        }
+        text.draw(
+            p,
+            &text.fit(&result.subtitle, 12.0, r.right() - tx - 16.0),
+            tx,
+            r.y() + 41.0,
+            12.0,
+            tok.faint,
+        );
+    }
+    // Footer hints.
+    p.line(
+        Point::new(panel.x() + 20.0, panel.bottom() - 40.0),
+        Point::new(panel.right() - 20.0, panel.bottom() - 40.0),
+        1.0,
+        tok.stroke,
+    );
+    let total: usize = groups.iter().map(|g| g.total).sum();
+    let hint = if query.trim().is_empty() {
+        "Enter open · Tab filter · Delete removes a recent search · Esc close".to_string()
+    } else {
+        format!("{total} results · Enter open · Tab filter · Esc close")
+    };
+    text.draw(
+        p,
+        &text.fit(&hint, 12.0, panel.width() - 48.0),
+        panel.x() + 24.0,
+        panel.bottom() - 16.0,
+        12.0,
+        tok.faint,
+    );
+}
+
+/// Full keyboard operation of Search. Plain keys only (plus
+/// Ctrl+U clear); global chords keep working.
+fn handle_search_key(
+    shell: &mut Shell,
+    key: Key,
+    modifiers: platform::Modifiers,
+    w: f32,
+    h: f32,
+) -> bool {
+    if modifiers.alt || modifiers.meta {
+        return false;
+    }
+    let corpus = shell.search_corpus.clone();
+    let now = unix_now();
+    match key {
+        Key::Escape => shell.close_search(),
+        Key::Enter => shell.activate_search(),
+        Key::Down => {
+            shell.search.move_selection(&corpus, now, 1);
+            search_ensure_visible(shell, w, h);
+        }
+        Key::Up => {
+            shell.search.move_selection(&corpus, now, -1);
+            search_ensure_visible(shell, w, h);
+        }
+        Key::PageDown => {
+            let cap = search_visible_capacity(search_panel_rect(w, h, bar_h(shell))) as isize;
+            shell.search.move_selection(&corpus, now, cap);
+            search_ensure_visible(shell, w, h);
+        }
+        Key::PageUp => {
+            let cap = search_visible_capacity(search_panel_rect(w, h, bar_h(shell))) as isize;
+            shell.search.move_selection(&corpus, now, -cap);
+            search_ensure_visible(shell, w, h);
+        }
+        Key::Home => {
+            shell.search.select(&corpus, now, 0);
+            shell.search_scroll = 0;
+        }
+        Key::End => {
+            let count = shell.search.visible_count(&corpus, now);
+            shell.search.select(&corpus, now, count.saturating_sub(1));
+            search_ensure_visible(shell, w, h);
+        }
+        Key::Tab if !modifiers.ctrl => {
+            shell.search.cycle_filter(!modifiers.shift);
+            shell.search_scroll = 0;
+        }
+        Key::Backspace if !modifiers.ctrl => {
+            let mut q = shell.search.query().to_string();
+            q.pop();
+            shell.search.set_query(&q);
+            shell.search_scroll = 0;
+        }
+        Key::Char('u' | 'U') if modifiers.ctrl => {
+            shell.search.set_query("");
+            shell.search_scroll = 0;
+        }
+        Key::Delete if !modifiers.ctrl && shell.search.query().trim().is_empty() => {
+            // Remove the selected recent-search row from history.
+            if let Some(result) = shell.search.selected_result(&corpus, now) {
+                if let SearchIntent::RunQuery { query } = result.intent {
+                    if shell.search.history.remove(&query) {
+                        shell.persist_search_history();
+                        shell.status = format!("Removed \"{query}\" from search history");
+                    }
+                }
+            }
+            let count = shell.search.visible_count(&corpus, now);
+            let sel = shell.search.selected().min(count.saturating_sub(1));
+            shell.search.select(&corpus, now, sel);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Start menu: acrylic two-pane launcher anchored above the
@@ -4031,6 +5233,7 @@ fn panel_subtitle(view: View) -> &'static str {
         View::Calendar => "Month, today and notifications",
         View::Approvals => "Agent actions waiting for your decision",
         View::Launcher => "Start",
+        View::Search => "Apps, settings, actions and recents",
         View::Desktop => "",
     }
 }
@@ -4955,135 +6158,336 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
         }
         View::Quick => {
-            let interfaces_up = shell
-                .snapshot
-                .interfaces
-                .iter()
-                .filter(|(_, st)| st == "up")
-                .count();
-            for (i, tile) in quick::tiles(&shell.settings, interfaces_up)
-                .iter()
-                .enumerate()
-            {
-                let cell = quick_tile_rect(body, i);
+            let ctx = shell.quick_context();
+            let panel = quick_model::build_panel(&shell.settings, &ctx, &shell.quick_layout);
+            let health = quick_model::settings_health(&shell.settings, &ctx);
+            let addable = shell.quick_layout.addable();
+            let lay = quick_layout(
+                body,
+                panel.tiles.len(),
+                addable.len(),
+                shell.quick_edit,
+                health.len(),
+            );
+            // Header: battery truth + active modes + edit toggle.
+            text.draw_bold(
+                p,
+                &panel.header,
+                lay.header.x() + 4.0,
+                lay.header.center().y + 6.0,
+                16.0,
+                pal.text,
+            );
+            if !panel.active_modes.is_empty() {
+                let modes = panel.active_modes.join(" · ");
+                let mx = lay.header.x() + 4.0 + text.width(&panel.header, 16.0) + 18.0;
+                let max_w = (lay.edit_btn.x() - mx - 12.0).max(0.0);
+                if max_w > 60.0 {
+                    text.draw(
+                        p,
+                        &text.fit(&modes, 13.0, max_w),
+                        mx,
+                        lay.header.center().y + 5.0,
+                        13.0,
+                        pal.muted,
+                    );
+                }
+            }
+            let draw_btn = |p: &mut Painter, r: Rect, label: &str, focused: bool| {
+                p.rounded_rect(
+                    r,
+                    9.0,
+                    if r.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
+                );
+                p.border(
+                    r,
+                    9.0,
+                    if focused { 2.0 } else { 1.0 },
+                    if focused { accent(shell) } else { pal.border },
+                );
+                text.draw(
+                    p,
+                    label,
+                    r.center().x - text.width(label, 13.5) / 2.0,
+                    r.center().y + 5.0,
+                    13.5,
+                    pal.text,
+                );
+            };
+            if let Some(r) = lay.reset_btn {
+                draw_btn(p, r, "Reset", shell.quick_focus == QuickFocus::Reset);
+            }
+            draw_btn(
+                p,
+                lay.edit_btn,
+                if shell.quick_edit { "Done" } else { "Edit" },
+                shell.quick_focus == QuickFocus::Edit,
+            );
+            // Tiles from the persisted layout.
+            for (i, tile) in panel.tiles.iter().enumerate() {
+                let cell = lay.tiles[i];
+                let unavailable = matches!(tile.availability, Availability::Unavailable(_));
                 p.rounded_rect(
                     cell,
                     14.0,
-                    if tile.on {
+                    if tile.on && !unavailable {
                         accent(shell)
-                    } else if cell.contains(shell.hover) {
-                        fg_a(shell, 44)
+                    } else if cell.contains(shell.hover) && !unavailable {
+                        pal.card_hover
                     } else {
-                        fg_a(shell, 20)
+                        pal.card
                     },
                 );
-                let fg_tile = if tile.on { Color::WHITE } else { fg };
+                if shell.quick_focus == QuickFocus::Tile(i) {
+                    p.border(
+                        cell,
+                        14.0,
+                        2.0,
+                        if tile.on && !unavailable {
+                            Color::WHITE
+                        } else {
+                            accent(shell)
+                        },
+                    );
+                } else {
+                    p.border(cell, 14.0, 1.0, pal.border);
+                }
+                let fg_tile = if tile.on && !unavailable {
+                    Color::WHITE
+                } else if unavailable {
+                    pal.faint
+                } else {
+                    pal.text
+                };
+                let fg_detail = if tile.on && !unavailable {
+                    Color::WHITE.with_alpha(220)
+                } else {
+                    pal.muted
+                };
+                let label = text.fit(tile.label, 15.5, cell.width() - 44.0);
                 text.draw(
                     p,
-                    tile.label,
+                    &label,
                     cell.x() + 16.0,
-                    cell.y() + 34.0,
-                    16.0,
+                    (cell.y() + 30.0).min(cell.bottom() - 24.0),
+                    15.5,
                     fg_tile,
                 );
+                if cell.height() >= 72.0 {
+                    let detail = text.fit(&tile.detail, 12.5, cell.width() - 32.0);
+                    text.draw(
+                        p,
+                        &detail,
+                        cell.x() + 16.0,
+                        cell.y() + 52.0,
+                        12.5,
+                        fg_detail,
+                    );
+                }
+                let state = if unavailable {
+                    "Unavailable"
+                } else if tile.on {
+                    "On"
+                } else {
+                    "Off"
+                };
                 text.draw(
                     p,
-                    &text.fit(&tile.detail, 13.0, cell.width() - 32.0),
+                    state,
                     cell.x() + 16.0,
-                    cell.y() + 58.0,
-                    13.0,
-                    if tile.on {
-                        Color::WHITE.with_alpha(215)
+                    cell.bottom() - 14.0,
+                    12.0,
+                    fg_detail,
+                );
+                if shell.quick_edit {
+                    // Remove badge + move affordances (mouse and
+                    // keyboard do the same edits).
+                    let badge = Rect::new(cell.right() - 34.0, cell.y() + 8.0, 26.0, 26.0);
+                    p.rounded_rect(badge, 13.0, pal.card_hover);
+                    p.border(badge, 13.0, 1.0, pal.border);
+                    text.draw(
+                        p,
+                        "x",
+                        badge.center().x - text.width("x", 13.0) / 2.0,
+                        badge.center().y + 4.5,
+                        13.0,
+                        pal.text,
+                    );
+                    for (glyph, gx) in [("<", cell.right() - 62.0), (">", cell.right() - 34.0)] {
+                        text.draw(p, glyph, gx + 8.0, cell.bottom() - 14.0, 13.0, pal.muted);
+                    }
+                }
+            }
+            // Edit-mode add chips.
+            if let Some(label_y) = lay.add_label_y {
+                text.draw(p, "Add tiles", body.x() + 4.0, label_y, 13.5, pal.muted);
+            }
+            for (i, kind) in addable.iter().enumerate() {
+                if let Some(r) = lay.adds.get(i) {
+                    let label = format!("+ {}", kind.label());
+                    let label = text.fit(&label, 13.0, r.width() - 20.0);
+                    p.rounded_rect(
+                        *r,
+                        10.0,
+                        if r.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    p.border(
+                        *r,
+                        10.0,
+                        if shell.quick_focus == QuickFocus::Add(i) {
+                            2.0
+                        } else {
+                            1.0
+                        },
+                        if shell.quick_focus == QuickFocus::Add(i) {
+                            accent(shell)
+                        } else {
+                            pal.border
+                        },
+                    );
+                    text.draw(p, &label, r.x() + 12.0, r.center().y + 4.5, 13.0, pal.text);
+                }
+            }
+            // Settings consistency findings: one strip, opens the
+            // fixing page. Never rewrites anything by itself.
+            if let (Some(r), Some(first)) = (lay.health, health.first()) {
+                p.rounded_rect(
+                    r,
+                    10.0,
+                    if r.contains(shell.hover) {
+                        pal.card_hover
                     } else {
-                        fg_a(shell, 175)
+                        pal.card
                     },
+                );
+                p.border(r, 10.0, 1.0, pal.border);
+                p.fill_rect(
+                    Rect::new(r.x(), r.y() + 8.0, 3.0, r.height() - 16.0),
+                    accent(shell),
+                );
+                let more = if health.len() > 1 {
+                    format!(" (+{} more)", health.len() - 1)
+                } else {
+                    String::new()
+                };
+                let msg = format!("Settings check: {}{more}", first.message);
+                text.draw(
+                    p,
+                    &text.fit(&msg, 12.5, r.width() - 110.0),
+                    r.x() + 14.0,
+                    r.center().y + 4.5,
+                    12.5,
+                    pal.text,
                 );
                 text.draw(
                     p,
-                    if tile.on { "On" } else { "Off" },
-                    cell.x() + 16.0,
-                    cell.y() + 80.0,
-                    12.0,
-                    if tile.on {
-                        Color::WHITE.with_alpha(215)
-                    } else {
-                        fg_a(shell, 150)
-                    },
+                    "Open",
+                    r.right() - 52.0,
+                    r.center().y + 4.5,
+                    12.5,
+                    accent(shell),
                 );
             }
-            // Volume + brightness steppers.
-            for (row_i, (label, pct)) in [
-                ("Volume", shell.settings.volume_pct),
-                ("Brightness", shell.settings.brightness_pct),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let y = body.y() + 232.0 + row_i as f32 * 64.0;
-                text.draw(p, label, body.x() + 4.0, y + 24.0, 15.0, fg);
-                let minus = Rect::new(body.x() + 150.0, y, 44.0, 40.0);
-                let plus = Rect::new(body.right() - 48.0, y, 44.0, 40.0);
-                for (btn, glyph) in [(minus, "-"), (plus, "+")] {
-                    p.rounded_rect(btn, 9.0, fg_a(shell, 34));
+            // Volume + brightness sliders (track click/drag,
+            // steppers, wheel, keyboard).
+            for (i, slider) in panel.sliders.iter().enumerate() {
+                let sr = &lay.sliders[i];
+                let pct = match shell.quick_slider_preview {
+                    Some((k, v)) if k == slider.kind => v,
+                    _ => slider.pct,
+                };
+                text.draw(
+                    p,
+                    slider.label,
+                    body.x() + 4.0,
+                    sr.row.center().y + 5.0,
+                    15.0,
+                    pal.text,
+                );
+                let detail = if pct != slider.pct {
+                    format!("{pct}%")
+                } else {
+                    slider.detail.clone()
+                };
+                text.draw(
+                    p,
+                    &detail,
+                    body.x() + 4.0,
+                    sr.row.center().y + 22.0,
+                    11.5,
+                    pal.muted,
+                );
+                for (btn, glyph) in [(sr.minus, "-"), (sr.plus, "+")] {
+                    p.rounded_rect(
+                        btn,
+                        9.0,
+                        if btn.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    p.border(btn, 9.0, 1.0, pal.border);
                     text.draw(
                         p,
                         glyph,
                         btn.center().x - text.width(glyph, 18.0) / 2.0,
                         btn.center().y + 6.0,
                         18.0,
-                        fg,
+                        pal.text,
                     );
                 }
-                let bar = Rect::new(
-                    minus.right() + 16.0,
-                    y + 16.0,
-                    plus.x() - minus.right() - 32.0,
-                    8.0,
-                );
-                p.rounded_rect(bar, 4.0, fg_a(shell, 36));
+                p.rounded_rect(sr.track, 4.0, pal.border);
+                let frac = slider.kind.fraction_from_pct(pct);
                 p.rounded_rect(
-                    Rect::new(bar.x(), bar.y(), bar.width() * (*pct as f32 / 100.0), 8.0),
+                    Rect::new(sr.track.x(), sr.track.y(), sr.track.width() * frac, 8.0),
                     4.0,
                     accent(shell),
                 );
-                let pct_label = format!("{pct}%");
-                text.draw(
+                let thumb_x = sr.track.x() + sr.track.width() * frac;
+                p.circle(Point::new(thumb_x, sr.track.center().y), 9.0, accent(shell));
+                p.circle(Point::new(thumb_x, sr.track.center().y), 4.0, Color::WHITE);
+                if shell.quick_focus == QuickFocus::Slider(i) {
+                    p.border(sr.row, 10.0, 2.0, accent(shell));
+                }
+            }
+            // Footer: settings / lock preview / power settings.
+            for (i, action) in panel.footer.iter().enumerate() {
+                let label = match action {
+                    FooterAction::OpenSettings => "All settings",
+                    FooterAction::Lock => "Lock (preview)",
+                    FooterAction::Power => "Power settings",
+                };
+                draw_btn(
                     p,
-                    &pct_label,
-                    bar.center().x - text.width(&pct_label, 13.0) / 2.0,
-                    y + 12.0,
-                    13.0,
-                    fg_a(shell, 200),
+                    lay.footer[i],
+                    label,
+                    shell.quick_focus == QuickFocus::Footer(i),
                 );
             }
-            // Lock action: preview only until a reviewed session-
-            // lock backend exists; never claims the session locked.
-            let lb = lock_btn_rect(body);
-            p.rounded_rect(
-                lb,
-                10.0,
-                if lb.contains(shell.hover) {
-                    fg_a(shell, 44)
-                } else {
-                    fg_a(shell, 20)
-                },
-            );
-            p.border(lb, 10.0, 1.0, fg_a(shell, 70));
+            let hint = if !shell.status.is_empty() {
+                shell.status.clone()
+            } else if shell.quick_edit {
+                "Edit: click + to add, x to remove, < > or Ctrl+Left/Right to move, Esc when done"
+                    .into()
+            } else {
+                "Tab/arrows + Enter - right-click or O opens tile settings - E edits tiles".into()
+            };
             text.draw(
                 p,
-                "Lock screen (preview)",
-                lb.x() + 16.0,
-                lb.center().y + 5.0,
-                14.5,
-                fg,
-            );
-            text.draw(
-                p,
-                "Tiles apply via nmcli/rfkill/wpctl/backlight when available; otherwise the preference is stored and labelled.",
+                &text.fit(&hint, 12.5, body.width() - 8.0),
                 body.x() + 4.0,
-                body.y() + 404.0,
+                lay.hint_y,
                 12.5,
-                fg_a(shell, 165),
+                pal.muted,
             );
         }
         View::Calendar => {
@@ -5368,6 +6772,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 );
             }
         }
+        View::Search => draw_search(shell, text, p, w, h),
         View::Desktop => {}
     }
 }
@@ -6381,7 +7786,8 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
             let dir = desktop::desktop_dir();
             open_path(shell, &dir, "Desktop");
         }
-        "launcher" | "search" => shell.view = View::Launcher,
+        "launcher" => shell.view = View::Launcher,
+        "search" => shell.open_search(""),
         "tasks" => {
             shell.view = View::Tasks;
             shell.refresh_procs();
@@ -6513,6 +7919,28 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         } else {
             shell.open_context_menu(CtxTarget::Start, x, y - 8.0, w, h);
         }
+        return;
+    }
+    if shell.view == View::Quick {
+        let r = panel_rect_for(shell, w, h, bh);
+        let body = panel_body_rect(r);
+        let ctx = shell.quick_context();
+        let panel = quick_model::build_panel(&shell.settings, &ctx, &shell.quick_layout);
+        let lay = quick_layout(
+            body,
+            panel.tiles.len(),
+            shell.quick_layout.addable().len(),
+            shell.quick_edit,
+            0,
+        );
+        for (i, tile) in panel.tiles.iter().enumerate() {
+            if lay.tiles[i].contains(pt) {
+                shell.quick_focus = QuickFocus::Tile(i);
+                shell.quick_open_tile_settings(tile.kind);
+                return;
+            }
+        }
+        shell.context_menu = None;
         return;
     }
     if shell.view != View::Desktop {
@@ -6657,7 +8085,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if search_rect(h, bh).contains(pt) {
-        shell.view = View::Launcher;
+        if shell.view == View::Search {
+            shell.close_search();
+        } else {
+            shell.open_search("");
+        }
         return;
     }
     if show_desktop_rect(w, h, bh).contains(pt) {
@@ -6790,6 +8222,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             shell.view = View::Desktop;
             return;
         }
+        let body0 = launcher_body(menu);
+        let search_field = Rect::new(body0.x(), body0.y(), body0.width(), 44.0);
+        if search_field.contains(pt) {
+            let q = shell.query.clone();
+            shell.open_search(&q);
+            return;
+        }
         let (user_r, settings_r, power_r) = start_footer_rects(menu);
         if settings_r.contains(pt) || user_r.contains(pt) {
             shell.view = View::Control;
@@ -6844,6 +8283,31 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 shell.selected = shell.page.min(pages - 1) * per_page + i;
                 let app = app.clone();
                 shell.launch_app(&app);
+                return;
+            }
+        }
+        return;
+    }
+    if shell.view == View::Search {
+        let panel = search_panel_rect(w, h, bh);
+        if !panel.contains(pt) {
+            shell.close_search();
+            return;
+        }
+        for (i, tab) in SearchFilter::TABS.iter().enumerate() {
+            if search_tab_rects(panel)[i].contains(pt) {
+                shell.search.set_filter(*tab);
+                shell.search_scroll = 0;
+                return;
+            }
+        }
+        let groups = shell.search_groups();
+        let (rows, _) = search_layout(panel, &groups, shell.search_scroll);
+        for (flat_i, r) in rows {
+            if r.contains(pt) {
+                let corpus = shell.search_corpus.clone();
+                shell.search.select(&corpus, unix_now(), flat_i);
+                shell.activate_search();
                 return;
             }
         }
@@ -7199,38 +8663,142 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Quick => {
-            let interfaces_up = shell
-                .snapshot
-                .interfaces
-                .iter()
-                .filter(|(_, st)| st == "up")
-                .count();
-            for (i, tile) in quick::tiles(&shell.settings, interfaces_up)
-                .iter()
-                .enumerate()
-            {
-                if quick_tile_rect(body, i).contains(pt) {
-                    shell.settings_action(tile.apply_id, Action::Toggle, None);
-                    return;
-                }
-            }
-            if lock_btn_rect(body).contains(pt) {
-                let (name, exec, notice) = suite::lock_preview_action();
-                shell.launch(name, exec);
-                shell.status = notice.into();
-                shell.notify("Lock screen preview", notice, Urgency::Normal);
+            let ctx = shell.quick_context();
+            let panel = quick_model::build_panel(&shell.settings, &ctx, &shell.quick_layout);
+            let health = quick_model::settings_health(&shell.settings, &ctx);
+            let addable = shell.quick_layout.addable();
+            let lay = quick_layout(
+                body,
+                panel.tiles.len(),
+                addable.len(),
+                shell.quick_edit,
+                health.len(),
+            );
+            if lay.edit_btn.contains(pt) {
+                shell.quick_focus = QuickFocus::Edit;
+                shell.quick_edit = !shell.quick_edit;
+                shell.status = if shell.quick_edit {
+                    "Edit tiles: click + to add, x to remove, < > to move".into()
+                } else {
+                    "Quick Settings layout saved".into()
+                };
                 return;
             }
-            for (row_i, id) in ["sound.volume", "display.brightness"].iter().enumerate() {
-                let y = body.y() + 232.0 + row_i as f32 * 64.0;
-                let minus = Rect::new(body.x() + 150.0, y, 44.0, 40.0);
-                let plus = Rect::new(body.right() - 48.0, y, 44.0, 40.0);
-                if minus.contains(pt) {
-                    shell.settings_action(id, Action::Step(-1), None);
+            if let Some(r) = lay.reset_btn {
+                if r.contains(pt) {
+                    shell.quick_layout.reset();
+                    shell.quick_focus = QuickFocus::Tile(0);
+                    shell.persist_quick_layout("Quick Settings tiles reset".into());
                     return;
                 }
-                if plus.contains(pt) {
-                    shell.settings_action(id, Action::Step(1), None);
+            }
+            for (i, tile) in panel.tiles.iter().enumerate() {
+                let cell = lay.tiles[i];
+                if cell.contains(pt) {
+                    shell.quick_focus = QuickFocus::Tile(i);
+                    if shell.quick_edit {
+                        let badge = Rect::new(cell.right() - 34.0, cell.y() + 8.0, 26.0, 26.0);
+                        let move_left =
+                            Rect::new(cell.right() - 62.0, cell.bottom() - 34.0, 28.0, 34.0);
+                        let move_right =
+                            Rect::new(cell.right() - 34.0, cell.bottom() - 34.0, 34.0, 34.0);
+                        if badge.contains(pt) {
+                            match shell.quick_layout.hide(tile.kind) {
+                                Ok(()) => shell
+                                    .persist_quick_layout(format!("Removed {}", tile.kind.label())),
+                                Err(e) => shell.status = e,
+                            }
+                        } else if move_left.contains(pt) || move_right.contains(pt) {
+                            let to = if move_left.contains(pt) {
+                                i.saturating_sub(1)
+                            } else {
+                                (i + 1).min(panel.tiles.len() - 1)
+                            };
+                            if to != i {
+                                match shell.quick_layout.move_tile(tile.kind, to) {
+                                    Ok(()) => {
+                                        shell.quick_focus = QuickFocus::Tile(to);
+                                        shell.persist_quick_layout(format!(
+                                            "Moved {}",
+                                            tile.kind.label()
+                                        ));
+                                    }
+                                    Err(e) => shell.status = e,
+                                }
+                            }
+                        } else {
+                            shell.status = format!(
+                                "{}: x removes, < > moves, right-click opens settings",
+                                tile.kind.label()
+                            );
+                        }
+                    } else {
+                        shell.quick_toggle(tile.kind);
+                    }
+                    return;
+                }
+            }
+            for (i, kind) in addable.iter().enumerate() {
+                if lay.adds.get(i).is_some_and(|r| r.contains(pt)) {
+                    shell.quick_focus = QuickFocus::Add(i);
+                    match shell.quick_layout.show(*kind) {
+                        Ok(()) => shell.persist_quick_layout(format!("Added {}", kind.label())),
+                        Err(e) => shell.status = e,
+                    }
+                    return;
+                }
+            }
+            if let (Some(r), Some(first)) = (lay.health, health.first()) {
+                if r.contains(pt) {
+                    let link = first.deep_link.clone();
+                    if shell.open_settings_link(&link) {
+                        shell.view = View::Control;
+                    }
+                    return;
+                }
+            }
+            for (i, slider) in panel.sliders.iter().enumerate() {
+                let sr = &lay.sliders[i];
+                if sr.minus.contains(pt) || sr.plus.contains(pt) {
+                    shell.quick_focus = QuickFocus::Slider(i);
+                    let next = quick_model::slider_adjust(
+                        slider.kind,
+                        slider.pct,
+                        if sr.minus.contains(pt) {
+                            SliderKey::Left
+                        } else {
+                            SliderKey::Right
+                        },
+                    );
+                    shell.apply_quick_slider(slider.kind, next);
+                    return;
+                }
+                // Track: press starts a drag; the value previews
+                // and commits once on mouse-up.
+                let track_hit = Rect::new(
+                    sr.track.x() - 6.0,
+                    sr.row.y(),
+                    sr.track.width() + 12.0,
+                    sr.row.height(),
+                );
+                if track_hit.contains(pt) {
+                    shell.quick_focus = QuickFocus::Slider(i);
+                    let frac = if sr.track.width() > 0.0 {
+                        (pt.x - sr.track.x()) / sr.track.width()
+                    } else {
+                        0.0
+                    };
+                    let pct = slider.kind.pct_from_fraction(frac);
+                    shell.quick_slider_drag = Some(slider.kind);
+                    shell.quick_slider_preview = Some((slider.kind, pct));
+                    shell.status = format!("{} {}%", slider.kind.label(), pct);
+                    return;
+                }
+            }
+            for (i, action) in panel.footer.iter().enumerate() {
+                if lay.footer[i].contains(pt) {
+                    shell.quick_focus = QuickFocus::Footer(i);
+                    shell.quick_footer(*action);
                     return;
                 }
             }
@@ -7318,7 +8886,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 }
             }
         }
-        View::Desktop => {}
+        // Search clicks are handled by the overlay branch above.
+        View::Search | View::Desktop => {}
     }
 }
 
@@ -7905,6 +9474,7 @@ fn print_help() {
 fn view_from_name(name: &str) -> Option<View> {
     Some(match name {
         "launcher" | "apps" => View::Launcher,
+        "search" => View::Search,
         "tasks" => View::Tasks,
         "control" | "settings" => View::Control,
         "utilities" | "suite" => View::Utilities,
@@ -8159,6 +9729,29 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 shell.hover = Point::new(x as f32, y as f32);
+                if let Some(kind) = shell.quick_slider_drag {
+                    if shell.view == View::Quick {
+                        let r = panel_rect_for(&shell, w as f32, h as f32, bar_h(&shell));
+                        let body = panel_body_rect(r);
+                        let lay = quick_layout(
+                            body,
+                            shell.quick_layout.visible().len(),
+                            shell.quick_layout.addable().len(),
+                            shell.quick_edit,
+                            0,
+                        );
+                        let i = SliderKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
+                        let track = lay.sliders[i].track;
+                        let frac = if track.width() > 0.0 {
+                            (shell.hover.x - track.x()) / track.width()
+                        } else {
+                            0.0
+                        };
+                        let pct = kind.pct_from_fraction(frac);
+                        shell.quick_slider_preview = Some((kind, pct));
+                        shell.status = format!("{} {}%", kind.label(), pct);
+                    }
+                }
                 if let Some(drag) = &mut shell.desktop_drag {
                     drag.cur = shell.hover;
                     if (drag.cur.x - drag.start.x).abs() + (drag.cur.y - drag.start.y).abs() > 8.0 {
@@ -8169,6 +9762,63 @@ fn main() {
             Some(Event::Wheel { delta_y, .. }) if shell.view == View::Control => {
                 let lines = delta_y.round() as i32;
                 shell.settings_scroll = (shell.settings_scroll as i32 + lines).max(0) as usize;
+            }
+            Some(Event::Wheel { delta_y, .. }) if shell.view == View::Search && delta_y != 0.0 => {
+                let corpus = shell.search_corpus.clone();
+                shell.search.move_selection(
+                    &corpus,
+                    unix_now(),
+                    if delta_y > 0.0 { 1 } else { -1 },
+                );
+                search_ensure_visible(&mut shell, w as f32, h as f32);
+            }
+            Some(Event::Wheel { x, y, delta_y, .. })
+                if shell.view == View::Quick && shell.pending_confirm.is_none() =>
+            {
+                // Wheel over a slider row adjusts it (down =
+                // quieter/dimmer); elsewhere it moves focus.
+                let pt = Point::new(x as f32, y as f32);
+                let r = panel_rect_for(&shell, w as f32, h as f32, bar_h(&shell));
+                let body = panel_body_rect(r);
+                let lay = quick_layout(
+                    body,
+                    shell.quick_layout.visible().len(),
+                    shell.quick_layout.addable().len(),
+                    shell.quick_edit,
+                    0,
+                );
+                let mut handled = false;
+                for (i, sr) in lay.sliders.iter().enumerate() {
+                    if sr.row.contains(pt) && delta_y != 0.0 {
+                        let kind = SliderKind::ALL[i];
+                        shell.quick_focus = QuickFocus::Slider(i);
+                        let next = quick_model::slider_adjust(
+                            kind,
+                            kind.pct(&shell.settings),
+                            if delta_y > 0.0 {
+                                SliderKey::Left
+                            } else {
+                                SliderKey::Right
+                            },
+                        );
+                        shell.apply_quick_slider(kind, next);
+                        handled = true;
+                        break;
+                    }
+                }
+                if !handled && delta_y != 0.0 {
+                    let tile_count = shell.quick_layout.visible().len();
+                    let add_count = shell.quick_layout.addable().len();
+                    shell.quick_focus = quick_arrow_focus(
+                        shell.quick_focus,
+                        0,
+                        if delta_y > 0.0 { 1 } else { -1 },
+                        tile_count,
+                        lay.cols,
+                        add_count,
+                        shell.quick_edit,
+                    );
+                }
             }
             Some(Event::MouseDown {
                 x,
@@ -8204,6 +9854,13 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
+                if let Some(kind) = shell.quick_slider_drag.take() {
+                    if let Some((k, pct)) = shell.quick_slider_preview.take() {
+                        if k == kind {
+                            shell.apply_quick_slider(kind, pct);
+                        }
+                    }
+                }
                 if let Some(drag) = shell.desktop_drag.take() {
                     if drag.active && shell.view == View::Desktop {
                         let pt = Point::new(x as f32, y as f32);
@@ -8250,7 +9907,12 @@ fn main() {
                 }
             }
             Some(Event::Text(s)) => {
-                if shell.view == View::Launcher {
+                if shell.view == View::Search {
+                    let mut q = shell.search.query().to_string();
+                    q.push_str(&s);
+                    shell.search.set_query(&q);
+                    shell.search_scroll = 0;
+                } else if shell.view == View::Launcher {
                     shell.query.push_str(&s);
                     shell.selected = 0;
                     shell.page = 0;
@@ -8475,6 +10137,16 @@ fn main() {
                 Key::Escape if shell.taskbar_overflow_open => {
                     shell.taskbar_overflow_open = false;
                 }
+                key if shell.pending_confirm.is_some()
+                    && matches!(key, Key::Enter | Key::Escape) =>
+                {
+                    handle_quick_key(&mut shell, key, modifiers);
+                }
+                key if shell.view == View::Search
+                    && shell.pending_confirm.is_none()
+                    && handle_search_key(&mut shell, key, modifiers, w as f32, h as f32) => {}
+                key if shell.view == View::Quick
+                    && handle_quick_key(&mut shell, key, modifiers) => {}
                 Key::Left | Key::Right | Key::Up | Key::Down
                     if shell.view == View::Desktop && shell.context_menu.is_none() =>
                 {
@@ -9112,5 +10784,288 @@ mod layout_tests {
         assert_eq!(chord_key_name(Key::F(5)).as_deref(), Some("f5"));
         assert_eq!(chord_key_name(Key::Tab).as_deref(), Some("tab"));
         assert_eq!(chord_key_name(Key::Unknown(7)), None);
+    }
+    #[test]
+    fn quick_layout_sections_never_overlap() {
+        for (bw, bh) in [(900.0, 580.0), (700.0, 470.0), (500.0, 430.0)] {
+            for tiles in [1usize, 6, 12] {
+                for edit in [false, true] {
+                    let adds = if edit { 12 - tiles } else { 0 };
+                    let body = Rect::new(24.0, 64.0, bw, bh);
+                    let lay = quick_layout(body, tiles, adds, edit, 2);
+                    assert_eq!(lay.tiles.len(), tiles);
+                    assert_eq!(lay.adds.len(), adds);
+                    assert_eq!(lay.sliders.len(), 2);
+                    assert_eq!(lay.footer.len(), 3);
+                    let tiles_bottom = lay.tiles.iter().map(|r| r.bottom()).fold(0.0f32, f32::max);
+                    assert!(
+                        tiles_bottom <= lay.sliders[0].row.y() + 0.1,
+                        "tiles overlap sliders {bw}x{bh} tiles={tiles} edit={edit}"
+                    );
+                    if let Some(first_add) = lay.adds.first() {
+                        assert!(tiles_bottom <= first_add.y() + 0.1);
+                        assert!(lay.adds.last().unwrap().bottom() <= lay.sliders[0].row.y() + 0.1);
+                    }
+                    if let Some(health) = lay.health {
+                        assert!(tiles_bottom <= health.y() + 0.1);
+                        assert!(health.bottom() <= lay.sliders[0].row.y() + 0.1);
+                    }
+                    assert!(lay.sliders[1].row.bottom() <= lay.footer[0].y() + 0.1);
+                    assert!(lay.footer[0].bottom() <= body.bottom() + 0.1);
+                    for r in lay.tiles.iter().chain(&lay.footer) {
+                        assert!(r.x() >= body.x() - 0.1 && r.right() <= body.right() + 0.1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_focus_tab_and_arrows_cover_every_control() {
+        // Tab cycles edit -> tiles -> sliders -> footer -> edit.
+        let mut f = QuickFocus::Edit;
+        let mut seen = vec![f];
+        for _ in 0..12 {
+            f = quick_tab_focus(f, 6, 0, false, false);
+            seen.push(f);
+        }
+        assert_eq!(seen.first(), seen.last());
+        assert!(seen.contains(&QuickFocus::Tile(5)));
+        assert!(seen.contains(&QuickFocus::Slider(1)));
+        assert!(seen.contains(&QuickFocus::Footer(2)));
+        // Shift+Tab reverses.
+        assert_eq!(
+            quick_tab_focus(QuickFocus::Edit, 6, 0, false, true),
+            QuickFocus::Footer(2)
+        );
+        // Edit mode inserts Reset + Add chips into the cycle.
+        let all = quick_focusables(6, 3, true);
+        assert!(all.contains(&QuickFocus::Reset));
+        assert!(all.contains(&QuickFocus::Add(2)));
+        // Arrows: grid movement and group transitions.
+        assert_eq!(
+            quick_arrow_focus(QuickFocus::Tile(0), 0, 1, 6, 3, 0, false),
+            QuickFocus::Tile(3)
+        );
+        assert_eq!(
+            quick_arrow_focus(QuickFocus::Tile(4), 0, 1, 6, 3, 0, false),
+            QuickFocus::Slider(0)
+        );
+        assert_eq!(
+            quick_arrow_focus(QuickFocus::Tile(1), 0, -1, 6, 3, 0, false),
+            QuickFocus::Edit
+        );
+        assert_eq!(
+            quick_arrow_focus(QuickFocus::Slider(1), 0, 1, 6, 3, 0, false),
+            QuickFocus::Footer(0)
+        );
+        assert_eq!(
+            quick_arrow_focus(QuickFocus::Footer(2), 1, 0, 6, 3, 0, false),
+            QuickFocus::Footer(2)
+        );
+    }
+
+    #[test]
+    fn quick_keyboard_refuses_unavailable_and_opens_settings() {
+        let mut shell = Shell::new(View::Quick);
+        shell.quick_layout = TileLayout::default();
+        shell.quick_edit = false;
+        // Probed-absent Bluetooth: Enter refuses, changes nothing.
+        shell.snapshot.platform = "Linux";
+        shell.snapshot.bluetooth_adapters.clear();
+        shell.settings.bluetooth_enabled = false;
+        shell.quick_focus = QuickFocus::Tile(1); // Bluetooth
+        assert!(handle_quick_key(
+            &mut shell,
+            Key::Enter,
+            platform::Modifiers::NONE
+        ));
+        assert!(!shell.settings.bluetooth_enabled);
+        assert!(
+            shell.status.contains("No Bluetooth hardware"),
+            "{}",
+            shell.status
+        );
+        // O opens the focused tile's Settings page (deep link).
+        shell.quick_focus = QuickFocus::Tile(0); // Wi-Fi
+        assert!(handle_quick_key(
+            &mut shell,
+            Key::Char('o'),
+            platform::Modifiers::NONE
+        ));
+        assert_eq!(shell.view, View::Control);
+        assert_eq!(shell.category, Category::Network);
+        // Escape leaves edit mode before leaving the panel.
+        shell.view = View::Quick;
+        shell.quick_edit = true;
+        assert!(handle_quick_key(
+            &mut shell,
+            Key::Escape,
+            platform::Modifiers::NONE
+        ));
+        assert!(!shell.quick_edit);
+        assert_eq!(shell.view, View::Quick);
+        // Global chords are not consumed.
+        let ctrl_alt = platform::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..platform::Modifiers::NONE
+        };
+        assert!(!handle_quick_key(&mut shell, Key::Left, ctrl_alt));
+    }
+    #[test]
+    fn search_layout_rows_never_overlap_footer() {
+        let mut shell = Shell::new(View::Search);
+        shell.open_search("settings");
+        let groups = shell.search_groups();
+        assert!(!groups.is_empty(), "settings query must match");
+        for (w, h) in [(1280.0, 800.0), (800.0, 600.0), (480.0, 520.0)] {
+            let panel = search_panel_rect(w, h, 56.0);
+            for scroll in [0usize, 3, 9] {
+                let (rows, headers) = search_layout(panel, &groups, scroll);
+                for (_, r) in &rows {
+                    assert!(r.bottom() <= panel.bottom() - 40.0 + 0.1, "{w}x{h}");
+                    assert!(r.x() >= panel.x() && r.right() <= panel.right());
+                }
+                for (_, _, r) in &headers {
+                    assert!(r.bottom() <= panel.bottom() - 40.0 + 0.1);
+                }
+                // Rows are strictly stacked, never overlapping.
+                for pair in rows.windows(2) {
+                    assert!(pair[0].1.bottom() <= pair[1].1.y() + 0.1);
+                    assert_eq!(pair[1].0, pair[0].0 + 1);
+                }
+            }
+            let tabs = search_tab_rects(panel);
+            assert_eq!(tabs.len(), SearchFilter::TABS.len());
+            for pair in tabs.windows(2) {
+                assert!(pair[0].right() <= pair[1].x() + 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn search_keyboard_and_intent_dispatch() {
+        let mut shell = Shell::new(View::Desktop);
+        shell.open_search("brightness");
+        assert_eq!(shell.view, View::Search);
+        assert!(shell.search.visible_count(&shell.search_corpus, unix_now()) > 0);
+        // Tab cycles filter, Shift+Tab reverses; arrows move.
+        assert!(handle_search_key(
+            &mut shell,
+            Key::Tab,
+            platform::Modifiers::NONE,
+            1280.0,
+            800.0
+        ));
+        assert_eq!(
+            shell.search.filter(),
+            SearchFilter::Only(search_model::ResultKind::App)
+        );
+        let shift = platform::Modifiers {
+            shift: true,
+            ..platform::Modifiers::NONE
+        };
+        assert!(handle_search_key(
+            &mut shell,
+            Key::Tab,
+            shift,
+            1280.0,
+            800.0
+        ));
+        assert_eq!(shell.search.filter(), SearchFilter::All);
+        assert!(handle_search_key(
+            &mut shell,
+            Key::Down,
+            platform::Modifiers::NONE,
+            1280.0,
+            800.0
+        ));
+        assert_eq!(shell.search.selected(), 1);
+        // Global chords are not consumed.
+        let alt = platform::Modifiers {
+            alt: true,
+            ..platform::Modifiers::NONE
+        };
+        assert!(!handle_search_key(
+            &mut shell,
+            Key::Down,
+            alt,
+            1280.0,
+            800.0
+        ));
+        // Escape closes to Desktop.
+        assert!(handle_search_key(
+            &mut shell,
+            Key::Escape,
+            platform::Modifiers::NONE,
+            1280.0,
+            800.0
+        ));
+        assert_eq!(shell.view, View::Desktop);
+        // Settings intent lands on the deep-linked page.
+        shell.dispatch_search_intent(SearchIntent::OpenSetting {
+            link: "settings://display/display.brightness".into(),
+        });
+        assert_eq!(shell.view, View::Control);
+        assert_eq!(shell.category, Category::Display);
+        // Panel + workspace + unknown-app intents are honest.
+        shell.dispatch_search_intent(SearchIntent::OpenPanel {
+            panel: Panel::QuickSettings,
+        });
+        assert_eq!(shell.view, View::Quick);
+        shell.dispatch_search_intent(SearchIntent::LaunchApp {
+            id: "definitely-not-installed-xyz".into(),
+        });
+        assert_eq!(shell.view, View::Desktop);
+        assert!(
+            shell.status.contains("no longer installed"),
+            "{}",
+            shell.status
+        );
+        shell.dispatch_search_intent(SearchIntent::OpenRecent {
+            id: "path:/definitely/not/on/desktop".into(),
+        });
+        assert!(shell.status.contains("no longer there"), "{}", shell.status);
+        // RunQuery reopens Search with the past query.
+        shell.dispatch_search_intent(SearchIntent::RunQuery {
+            query: "volume".into(),
+        });
+        assert_eq!(shell.view, View::Search);
+        assert_eq!(shell.search.query(), "volume");
+        // No-result Enter refuses with a status, stays open.
+        shell.open_search("zzzzqqqq-nothing");
+        shell.activate_search();
+        assert_eq!(shell.view, View::Search);
+        assert!(shell.status.contains("No results"), "{}", shell.status);
+    }
+
+    #[test]
+    fn search_corpus_covers_apps_settings_actions_recents() {
+        let mut shell = Shell::new(View::Desktop);
+        shell.launch_history.record("crabby-terminal", unix_now());
+        let corpus = shell.build_search_corpus();
+        assert!(corpus.include_suite_apps && corpus.include_actions);
+        assert!(!corpus.settings_rows.is_empty());
+        // Core + registry rows, no duplicate (category, id).
+        let mut seen = std::collections::HashSet::new();
+        for (cat, row) in &corpus.settings_rows {
+            assert!(
+                seen.insert((format!("{cat:?}"), row.id.clone())),
+                "{}",
+                row.id
+            );
+        }
+        assert!(corpus
+            .recents
+            .iter()
+            .any(|r| r.id == "crabby-terminal" && r.opens >= 1));
+        // Every suite app is findable by name through the model.
+        shell.open_search("terminal");
+        let groups = shell.search_groups();
+        assert!(groups.iter().any(|g| g
+            .results
+            .iter()
+            .any(|r| r.kind == search_model::ResultKind::App)));
     }
 }

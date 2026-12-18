@@ -224,7 +224,7 @@ impl LayerSurfaceConfig {
             anchor: Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
             width: 0,
             height,
-            exclusive_zone: height as i32,
+            exclusive_zone: i32::try_from(height).unwrap_or(i32::MAX),
             margin: Margin::default(),
             keyboard: KeyboardInteractivity::None,
         }
@@ -314,6 +314,22 @@ impl LayerSurfaceConfig {
             || self.namespace.chars().any(|c| c.is_control())
         {
             return Err("namespace must be 1..=128 non-control characters".into());
+        }
+        if self.anchor.0 & !0xF != 0 {
+            return Err("anchor has unknown bits set".into());
+        }
+        for (name, v) in [
+            ("top", self.margin.top),
+            ("right", self.margin.right),
+            ("bottom", self.margin.bottom),
+            ("left", self.margin.left),
+        ] {
+            if !(-16384..=16384).contains(&v) {
+                return Err(format!("margin {name}={v} is implausible"));
+            }
+        }
+        if self.exclusive_zone > 16384 || self.exclusive_zone < -1 {
+            return Err("exclusive_zone is implausible".into());
         }
         if self.width == 0 && !self.anchor.horizontal_stretch() {
             return Err("width 0 requires left+right anchors (protocol error otherwise)".into());
@@ -445,19 +461,30 @@ pub enum LayerEvent {
 /// Decode one event addressed to `surface_id`; `None` for other
 /// objects/opcodes or truncated payloads (never panics).
 pub fn decode_event(msg: &Message, surface_id: u32) -> Option<LayerEvent> {
-    if msg.object_id != surface_id {
+    if msg.object_id != surface_id || surface_id == 0 {
         return None;
     }
     match msg.opcode {
         SURFACE_EVENT_CONFIGURE => {
             let mut r = ArgReader::new(&msg.payload);
-            Some(LayerEvent::Configure {
+            let event = LayerEvent::Configure {
                 serial: r.uint()?,
                 width: r.uint()?,
                 height: r.uint()?,
-            })
+            };
+            if !r.is_empty() {
+                return None; // trailing bytes: not this event
+            }
+            // A compositor assigning an absurd size is corrupt;
+            // 0 is legal (client chooses) and passes through.
+            if let LayerEvent::Configure { width, height, .. } = event {
+                if width > 16384 || height > 16384 {
+                    return None;
+                }
+            }
+            Some(event)
         }
-        SURFACE_EVENT_CLOSED => Some(LayerEvent::Closed),
+        SURFACE_EVENT_CLOSED if msg.payload.is_empty() => Some(LayerEvent::Closed),
         _ => None,
     }
 }
@@ -518,8 +545,12 @@ impl LayerLifecycle {
     }
 
     pub fn mark_acked(&mut self, serial: u32) {
-        self.acked_serial = Some(serial);
+        // Only the pending serial can be acked; acking an arbitrary
+        // (stale/forged) serial must not clear the real obligation
+        // or poison the acked marker for a future configure that
+        // happens to reuse the number.
         if self.pending_serial == Some(serial) {
+            self.acked_serial = Some(serial);
             self.pending_serial = None;
         }
     }
@@ -583,7 +614,12 @@ pub struct PresentationPlan {
 /// `foundation::ScaleFactor::physical_size` uses for toplevels,
 /// so layer and toplevel frames agree at a given scale.
 pub fn expected_device_size(logical: (u32, u32), scale_120: u32) -> (u32, u32) {
-    let axis = |v: u32| -> u32 { (((v as u64 * scale_120 as u64) + 60) / 120).max(1) as u32 };
+    // Saturating + capped: a hostile scale numerator previously
+    // truncated through `as u32` into a small, wrong size.
+    let axis = |v: u32| -> u32 {
+        let scaled = ((v as u64).saturating_mul(scale_120 as u64) + 60) / 120;
+        scaled.clamp(1, 32768) as u32
+    };
     (axis(logical.0), axis(logical.1))
 }
 
@@ -626,8 +662,10 @@ pub fn plan_presentation(
     if logical.0 > 16384 || logical.1 > 16384 || device.0 > 32768 || device.1 > 32768 {
         return Err("layer surface size is implausible".into());
     }
-    if let Some(0) = scale_120 {
-        return Err("scale numerator 0 is invalid".into());
+    if let Some(scale) = scale_120 {
+        if !(30..=960).contains(&scale) {
+            return Err(format!("scale numerator {scale}/120 is implausible"));
+        }
     }
     let damage_buffer = compositor_version >= 4;
     if has_viewporter {
@@ -668,7 +706,10 @@ pub fn plan_presentation(
             fx as i32
         }
     };
-    let expected = (logical.0 * factor as u32, logical.1 * factor as u32);
+    let expected = (
+        logical.0.checked_mul(factor as u32).unwrap_or(u32::MAX),
+        logical.1.checked_mul(factor as u32).unwrap_or(u32::MAX),
+    );
     if device != expected {
         return Err(format!(
             "framebuffer {}x{} does not match layer logical {}x{} at integer buffer scale {}; expected {}x{} (no wp_viewporter for fractional scaling)",
@@ -943,5 +984,59 @@ mod tests {
         assert_eq!(decode_event(&truncated, 8), None);
         let closed = Message::new(8, SURFACE_EVENT_CLOSED, Vec::new());
         assert_eq!(decode_event(&closed, 8), Some(LayerEvent::Closed));
+    }
+
+    #[test]
+    fn hostile_layer_inputs() {
+        let mut cfg = LayerSurfaceConfig::taskbar(u32::MAX);
+        assert!(cfg.validate(5).is_err());
+        cfg = LayerSurfaceConfig::notifications(300, 100);
+        cfg.anchor = Anchor(0x1F);
+        assert!(cfg.validate(5).is_err());
+        cfg = LayerSurfaceConfig::notifications(300, 100);
+        cfg.margin.top = i32::MAX;
+        assert!(cfg.validate(5).is_err());
+        cfg = LayerSurfaceConfig::taskbar(48);
+        cfg.exclusive_zone = i32::MAX;
+        assert!(cfg.validate(5).is_err());
+        // Configure events: trailing bytes / absurd sizes rejected.
+        let mut w = ArgWriter::new();
+        w.uint(1);
+        w.uint(800);
+        w.uint(600);
+        w.uint(9);
+        assert_eq!(
+            decode_event(&Message::new(7, SURFACE_EVENT_CONFIGURE, w.finish()), 7),
+            None
+        );
+        let mut w = ArgWriter::new();
+        w.uint(1);
+        w.uint(u32::MAX);
+        w.uint(600);
+        assert_eq!(
+            decode_event(&Message::new(7, SURFACE_EVENT_CONFIGURE, w.finish()), 7),
+            None
+        );
+        assert_eq!(
+            decode_event(&Message::new(7, SURFACE_EVENT_CLOSED, vec![0; 4]), 7),
+            None
+        );
+        // Forged ack does not clear the pending obligation.
+        let mut life = LayerLifecycle::default();
+        life.on_event(LayerEvent::Configure {
+            serial: 5,
+            width: 100,
+            height: 50,
+        });
+        life.mark_acked(999);
+        assert_eq!(life.ack_due(), Some(5));
+        life.mark_acked(5);
+        assert_eq!(life.ack_due(), None);
+        assert_eq!(
+            expected_device_size((16384, 16384), u32::MAX),
+            (32768, 32768)
+        );
+        assert!(plan_presentation((100, 100), (100, 100), Some(u32::MAX), true, 4).is_err());
+        assert!(plan_presentation((100, 100), (100, 100), Some(1), true, 4).is_err());
     }
 }

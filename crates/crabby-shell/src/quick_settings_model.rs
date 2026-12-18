@@ -2,7 +2,9 @@
 //! tile catalog, availability honesty, slider model, panel
 //! header/footer, and a Settings consistency check.
 //!
-//! `quick` models the six fixed tiles the panel renders today.
+//! `quick` models the six fixed tiles the panel originally
+//! rendered; the shell panel now renders this module (persisted
+//! layout, edit mode, keyboard focus, sliders, footer, health).
 //! What was missing around them: the user cannot choose or
 //! reorder tiles (Windows Quick Settings edit mode), common
 //! toggles (battery saver, game mode, accessibility) have no
@@ -29,7 +31,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::SessionAction;
-use crate::settings::{self, Action, Category, Effect, Settings};
+use crate::settings::{self, Action, Category, Effect, Settings, Snapshot};
 use crate::settings_registry;
 
 pub const MAX_VISIBLE_TILES: usize = 12;
@@ -223,6 +225,36 @@ pub struct PanelContext {
     pub battery: Option<BatteryState>,
     pub battery_probed: bool,
     pub on_ac: Option<bool>,
+}
+
+impl PanelContext {
+    /// Build the context from the shell's live system snapshot.
+    /// Probing honesty: on Linux the snapshot reads
+    /// `/sys/class/bluetooth` and `/sys/class/power_supply`, so an
+    /// empty adapter list / absent battery is a probed absence.
+    /// On other platforms those sysfs paths do not exist and the
+    /// snapshot carries no equivalent probe, so presence stays
+    /// unknown (`None` / not probed) instead of being reported
+    /// as absent hardware.
+    pub fn from_snapshot(snap: &Snapshot) -> PanelContext {
+        let probed = snap.is_linux();
+        PanelContext {
+            interfaces_up: snap.interfaces.iter().filter(|(_, st)| st == "up").count(),
+            bluetooth_present: if probed {
+                Some(!snap.bluetooth_adapters.is_empty())
+            } else if snap.bluetooth_adapters.is_empty() {
+                None
+            } else {
+                Some(true)
+            },
+            battery: snap.battery.as_ref().map(|(_, pct, status)| BatteryState {
+                pct: (*pct).min(100),
+                charging: status.eq_ignore_ascii_case("charging"),
+            }),
+            battery_probed: probed || snap.battery.is_some(),
+            on_ac: snap.ac_online,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,11 +533,45 @@ impl TileLayout {
         }
     }
 
+    /// Atomic save: unique create-new temp beside the target,
+    /// fsync, rename. A crash mid-save leaves the previous
+    /// layout intact instead of a truncated file that would
+    /// silently fall back to the default six.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        std::fs::write(path, self.to_text())
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+        let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 
     pub fn load_from(path: &Path) -> TileLayout {
@@ -920,6 +986,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("{kind:?} link does not parse"));
             assert_eq!(cat, Some(kind.category()), "{kind:?}");
             assert_eq!(row, kind.row_id(), "{kind:?}");
+            // The row must actually exist on that page, or the
+            // panel's right-click/O deep link would dead-end.
+            let rows = settings::rows(kind.category(), &Settings::default(), &Snapshot::default());
+            assert!(
+                rows.iter().any(|r| r.id == kind.row_id()),
+                "{kind:?} row {} missing from {:?}",
+                kind.row_id(),
+                kind.category()
+            );
         }
     }
 
@@ -1095,9 +1170,13 @@ mod tests {
         assert!(ids.contains(&"auto-login-require-password"), "{ids:?}");
         assert!(ids.contains(&"brightness-zero"), "{ids:?}");
         for f in &findings {
+            let (cat, row) =
+                settings_registry::parse_deep_link(&f.deep_link).unwrap_or_else(|| panic!("{f:?}"));
+            let cat = cat.unwrap_or_else(|| panic!("{f:?} has no category"));
+            let rows = settings::rows(cat, &s, &Snapshot::default());
             assert!(
-                settings_registry::parse_deep_link(&f.deep_link).is_some(),
-                "{f:?}"
+                rows.iter().any(|r| r.id == row),
+                "{f:?} row {row} missing from {cat:?}"
             );
         }
         // 0 = never: no false positives from disabled timeouts.
@@ -1106,5 +1185,66 @@ mod tests {
         s.screen_off_min = 30;
         s.lock_after_min = 0;
         assert!(settings_health(&s, &ctx()).is_empty());
+    }
+    #[test]
+    fn context_from_snapshot_is_honest_about_probing() {
+        let mut snap = Snapshot {
+            platform: "Linux",
+            interfaces: vec![
+                ("wlan0".into(), "up".into()),
+                ("eth0".into(), "down".into()),
+            ],
+            battery: Some(("BAT0".into(), 140, "Charging".into())),
+            ac_online: Some(true),
+            ..Snapshot::default()
+        };
+        let c = PanelContext::from_snapshot(&snap);
+        assert_eq!(c.interfaces_up, 1);
+        // Linux sysfs was read: no adapter dir = probed absence.
+        assert_eq!(c.bluetooth_present, Some(false));
+        assert_eq!(
+            c.battery,
+            Some(BatteryState {
+                pct: 100,
+                charging: true
+            })
+        );
+        assert!(c.battery_probed);
+        assert_eq!(c.on_ac, Some(true));
+        // Non-Linux: empty lists are "not probed", never absent.
+        snap.platform = "Windows";
+        snap.battery = None;
+        let c = PanelContext::from_snapshot(&snap);
+        assert_eq!(c.bluetooth_present, None);
+        assert_eq!(c.battery, None);
+        assert!(!c.battery_probed);
+        snap.bluetooth_adapters = vec!["hci0".into()];
+        assert_eq!(
+            PanelContext::from_snapshot(&snap).bluetooth_present,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn layout_save_is_atomic_and_roundtrips() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-quick-layout-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = tile_layout_path(&dir);
+        let mut layout = TileLayout::default();
+        layout.show(TileKind::GameMode).unwrap();
+        layout.save_to(&path).unwrap();
+        assert_eq!(TileLayout::load_from(&path), layout);
+        // Overwrite in place; no temp litter remains.
+        layout.hide(TileKind::GameMode).unwrap();
+        layout.save_to(&path).unwrap();
+        assert_eq!(TileLayout::load_from(&path), TileLayout::default());
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["quick-settings-tiles.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

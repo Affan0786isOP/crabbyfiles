@@ -55,6 +55,15 @@ use std::time::Duration;
 /// Largest forwarded payload accepted. Launch requests are a
 /// handful of paths; anything bigger is a buggy/hostile client.
 pub const MAX_PAYLOAD: usize = 64 * 1024;
+/// Bounded inbox: a local process flooding the socket/pipe must
+/// not grow the primary's memory while the UI is busy. Excess
+/// payloads are dropped (a launch request is best-effort; the
+/// window-focus fallback still applies on Windows).
+pub const MAX_QUEUED_PAYLOADS: usize = 64;
+/// Bounded concurrent connection readers (thread-per-connection
+/// is otherwise a thread-exhaustion vector for any local user
+/// who can reach the socket).
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 /// How long a secondary retries delivery while the primary is
 /// still starting (mutex/lock taken, pipe/socket not yet up).
@@ -86,8 +95,11 @@ impl Instance {
     /// last call. Non-blocking.
     pub fn poll(&mut self) -> Vec<String> {
         let mut out = Vec::new();
-        while let Ok(payload) = self.rx.try_recv() {
-            out.push(payload);
+        while out.len() < MAX_QUEUED_PAYLOADS {
+            match self.rx.try_recv() {
+                Ok(payload) => out.push(payload),
+                Err(_) => break,
+            }
         }
         out
     }
@@ -149,6 +161,15 @@ pub fn forward(key: &str, payload: &str) -> bool {
 /// Keys end up in mutex/pipe names and file names; keep only
 /// characters that are safe in all of them.
 fn sanitize_key(key: &str) -> String {
+    // FNV-1a suffix over the *original* key: sanitizing alone
+    // collided distinct profiles (`a/b` vs `a-b`, and anything
+    // sharing a 64-char prefix), coalescing separate installs
+    // into one instance and forwarding launches to the wrong one.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     let mut out: String = key
         .chars()
         .map(|c| {
@@ -158,11 +179,12 @@ fn sanitize_key(key: &str) -> String {
                 '-'
             }
         })
-        .take(64)
+        .take(40)
         .collect();
     if out.is_empty() {
         out.push_str("default");
     }
+    out.push_str(&format!("-{hash:016x}"));
     out
 }
 
@@ -179,7 +201,8 @@ mod unix_impl {
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc::{channel, Sender};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{sync_channel, SyncSender};
 
     // Direct libc FFI (the platform crate links libc anyway via
     // std; no `libc` crate). flock is the BSD advisory lock,
@@ -200,14 +223,52 @@ mod unix_impl {
         /// or process death) releases the flock.
         _lock: File,
         socket_path: PathBuf,
+        /// (dev, ino) of the socket we bound, so Drop only unlinks
+        /// *our* socket, never a successor's/squatter's replacement.
+        socket_id: Option<(u64, u64)>,
     }
 
     impl Drop for UnixGuard {
         fn drop(&mut self) {
-            // Best effort: a leftover socket file is unlinked by
-            // the next primary once it holds the lock.
-            let _ = std::fs::remove_file(&self.socket_path);
+            use std::os::unix::fs::MetadataExt;
+            if let (Some(want), Ok(meta)) =
+                (self.socket_id, std::fs::symlink_metadata(&self.socket_path))
+            {
+                if (meta.dev(), meta.ino()) == want && !meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(&self.socket_path);
+                }
+            }
         }
+    }
+
+    fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        Some((meta.dev(), meta.ino()))
+    }
+
+    /// Is `dir` safe to place lock/socket in? It must be a real
+    /// directory owned by us, or a sticky-bit world-writable dir
+    /// (/tmp) where other users cannot unlink/replace our files.
+    /// A group/world-writable non-sticky dir lets another user
+    /// swap the lockfile for a symlink between launches.
+    fn dir_is_safe(dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(dir) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+        let uid = unsafe { getuid() };
+        if meta.uid() == uid {
+            return true;
+        }
+        let mode = meta.mode();
+        mode & 0o1000 != 0 && mode & 0o002 != 0 // sticky + world-writable (/tmp)
     }
 
     /// Runtime dir for the lockfile/socket: per-user, per-login
@@ -251,15 +312,31 @@ mod unix_impl {
     }
 
     pub fn acquire(key: &str) -> Acquire {
-        acquire_in(&runtime_dir(), key)
+        let dir = runtime_dir();
+        if dir_is_safe(&dir) {
+            acquire_in(&dir, key)
+        } else if dir_is_safe(Path::new("/tmp")) {
+            acquire_in(Path::new("/tmp"), key)
+        } else {
+            Acquire::Unavailable
+        }
     }
 
     fn acquire_in(dir: &Path, key: &str) -> Acquire {
         let (lock_path, socket_path) = paths(dir, key);
+        // O_NOFOLLOW: a planted symlink at the lockfile path must
+        // not redirect our flock + set_len(0) onto a victim file
+        // (the shared-/tmp fallback made this reachable by other
+        // local users). Failure is fail-open Unavailable.
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400000;
         let mut lock = match OpenOptions::new()
             .create(true)
             .write(true)
             .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
             .open(&lock_path)
         {
             Ok(file) => file,
@@ -282,13 +359,33 @@ mod unix_impl {
             );
             return Acquire::Unavailable;
         }
+        // Verify the lockfile is a regular file owned by us before
+        // truncating/writing it (defense in depth behind O_NOFOLLOW:
+        // a pre-created file owned by another user in /tmp).
+        {
+            use std::os::unix::fs::MetadataExt;
+            match lock.metadata() {
+                Ok(meta) if meta.is_file() && meta.uid() == unsafe { getuid() } => {
+                    let _ = lock.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                _ => return Acquire::Unavailable,
+            }
+        }
         // Primary. Record our pid for debugging (not used for
         // liveness — the flock is the truth).
         let _ = lock.set_len(0);
         let _ = writeln!(lock, "{}", std::process::id());
         // Any socket file here is stale: a live primary would
-        // still hold the lock we just took.
-        let _ = std::fs::remove_file(&socket_path);
+        // still hold the lock we just took. Only unlink a socket
+        // (or plain file) owned by us — never follow/remove a
+        // planted symlink or directory.
+        if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let ours = meta.uid() == unsafe { getuid() };
+            if ours && (meta.file_type().is_socket() || meta.is_file()) {
+                let _ = std::fs::remove_file(&socket_path);
+            }
+        }
         let listener = match UnixListener::bind(&socket_path) {
             Ok(listener) => listener,
             Err(err) => {
@@ -303,29 +400,53 @@ mod unix_impl {
             }
         };
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-        let (tx, rx) = channel();
-        std::thread::Builder::new()
+        let socket_id = socket_identity(&socket_path);
+        let (tx, rx) = sync_channel(MAX_QUEUED_PAYLOADS);
+        // A failed accept-thread spawn must fail open (releasing
+        // the lock via drop) rather than hold the lock with a dead
+        // listener while secondaries forward into the void.
+        if std::thread::Builder::new()
             .name("crabby-single-instance".into())
             .spawn(move || accept_loop(listener, tx))
-            .ok();
+            .is_err()
+        {
+            return Acquire::Unavailable;
+        }
         Acquire::Primary(Instance {
             rx,
             _guard: Guard::Unix(UnixGuard {
                 _lock: lock,
                 socket_path,
+                socket_id,
             }),
         })
     }
 
-    fn accept_loop(listener: UnixListener, tx: Sender<String>) {
+    fn accept_loop(listener: UnixListener, tx: SyncSender<String>) {
+        let active = std::sync::Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    if active.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNECTIONS {
+                        drop(stream); // shed load, keep serving later launches
+                        continue;
+                    }
                     let tx = tx.clone();
+                    let active_thread = active.clone();
+                    active.fetch_add(1, Ordering::Relaxed);
                     // One thread per connection so a client that
                     // connects and stalls cannot block later
-                    // launches (bounded by the read timeout).
-                    std::thread::spawn(move || handle(stream, tx));
+                    // launches (bounded by the read timeout and
+                    // the concurrency cap above).
+                    if std::thread::Builder::new()
+                        .spawn(move || {
+                            handle(stream, tx);
+                            active_thread.fetch_sub(1, Ordering::Relaxed);
+                        })
+                        .is_err()
+                    {
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
                 // Transient accept errors (EMFILE etc.) should not
                 // kill the guard for the process lifetime.
@@ -334,7 +455,59 @@ mod unix_impl {
         }
     }
 
-    fn handle(mut stream: UnixStream, tx: Sender<String>) {
+    /// Peer uid check: only our own user's processes may forward
+    /// launch payloads. The socket is 0600, but the /tmp fallback
+    /// plus permission races make the credential check the real
+    /// boundary. Linux: SO_PEERCRED; macOS: getpeereid.
+    fn peer_is_self(stream: &UnixStream) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            #[repr(C)]
+            struct Ucred {
+                pid: i32,
+                uid: u32,
+                gid: u32,
+            }
+            extern "C" {
+                fn getsockopt(
+                    fd: i32,
+                    level: i32,
+                    name: i32,
+                    value: *mut Ucred,
+                    len: *mut u32,
+                ) -> i32;
+            }
+            let mut cred = Ucred {
+                pid: 0,
+                uid: u32::MAX,
+                gid: 0,
+            };
+            let mut len = std::mem::size_of::<Ucred>() as u32;
+            let rc = unsafe {
+                getsockopt(stream.as_raw_fd(), 1, 17, &mut cred, &mut len) // SOL_SOCKET, SO_PEERCRED
+            };
+            rc == 0 && cred.uid == unsafe { getuid() }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            extern "C" {
+                fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
+            }
+            let (mut uid, mut gid) = (u32::MAX, 0u32);
+            let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+            rc == 0 && uid == unsafe { getuid() }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = stream;
+            true
+        }
+    }
+
+    fn handle(mut stream: UnixStream, tx: SyncSender<String>) {
+        if !peer_is_self(&stream) {
+            return;
+        }
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut buf = Vec::new();
         if Read::by_ref(&mut stream)
@@ -348,7 +521,7 @@ mod unix_impl {
             return;
         }
         if let Ok(payload) = String::from_utf8(buf) {
-            let _ = tx.send(payload);
+            let _ = tx.try_send(payload); // bounded inbox: drop on flood
         }
     }
 
@@ -360,6 +533,22 @@ mod unix_impl {
         let (_, socket_path) = paths(dir, key);
         let deadline = std::time::Instant::now() + FORWARD_RETRY;
         loop {
+            // Do not deliver launch paths to a squatter: the socket
+            // must be a real socket owned by our uid, not a symlink
+            // or another user's file.
+            let trustworthy = std::fs::symlink_metadata(&socket_path)
+                .map(|meta| {
+                    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                    meta.file_type().is_socket() && meta.uid() == unsafe { getuid() }
+                })
+                .unwrap_or(false);
+            if !trustworthy {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(FORWARD_INTERVAL);
+                continue;
+            }
             match UnixStream::connect(&socket_path) {
                 Ok(mut stream) => {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -510,6 +699,22 @@ mod unix_impl {
         }
 
         #[test]
+        fn planted_symlink_lockfile_not_followed() {
+            let dir = temp_dir("symlink");
+            let victim = dir.join("victim");
+            std::fs::write(&victim, "precious").unwrap();
+            let (lock, _socket) = paths(&dir, "k-symlink");
+            std::os::unix::fs::symlink(&victim, &lock).unwrap();
+            // Must fail open, and must not truncate the victim.
+            assert!(matches!(
+                acquire_in(&dir, "k-symlink"),
+                Acquire::Unavailable
+            ));
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
         fn forward_without_primary_fails() {
             let dir = temp_dir("nobody");
             // Shorten the retry for the test by pointing at a dir
@@ -530,7 +735,7 @@ mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::mpsc::{channel, Sender};
+    use std::sync::mpsc::{sync_channel, SyncSender};
 
     type Handle = *mut c_void;
 
@@ -542,7 +747,6 @@ mod win_impl {
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
-    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
     const SW_RESTORE: i32 = 9;
@@ -636,13 +840,28 @@ mod win_impl {
     }
 
     fn create_pipe(key: &str) -> Handle {
+        create_pipe_instance(key, false)
+    }
+
+    fn create_pipe_instance(key: &str, first: bool) -> Handle {
+        // FILE_FLAG_FIRST_PIPE_INSTANCE on the first pipe: if a
+        // squatter already created this pipe name, creation fails
+        // and we fail open instead of secondaries delivering
+        // launch paths to the squatter. Instance count is capped
+        // instead of unlimited.
+        const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
         let name = wide(&pipe_name(key));
         unsafe {
             CreateNamedPipeW(
                 name.as_ptr(),
-                PIPE_ACCESS_INBOUND,
+                PIPE_ACCESS_INBOUND
+                    | if first {
+                        FILE_FLAG_FIRST_PIPE_INSTANCE
+                    } else {
+                        0
+                    },
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
+                MAX_CONCURRENT_CONNECTIONS as u32,
                 0,
                 (MAX_PAYLOAD + 1) as u32,
                 0,
@@ -671,7 +890,7 @@ mod win_impl {
         // so a pipe failure fails open here (releasing the
         // mutex) instead of leaving secondaries forwarding into
         // the void and exiting.
-        let pipe = create_pipe(key);
+        let pipe = create_pipe_instance(key, true);
         if invalid(pipe) {
             eprintln!(
                 "crabbyfiles: single-instance pipe failed (error {}); continuing without guard",
@@ -682,7 +901,7 @@ mod win_impl {
             }
             return Acquire::Unavailable;
         }
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(MAX_QUEUED_PAYLOADS);
         let key = key.to_string();
         let pipe = pipe as usize; // handles travel as usize (Send)
         let spawned = std::thread::Builder::new()
@@ -703,7 +922,7 @@ mod win_impl {
         })
     }
 
-    fn server_loop(first_pipe: usize, key: String, tx: Sender<String>) {
+    fn server_loop(first_pipe: usize, key: String, tx: SyncSender<String>) {
         let mut pipe = first_pipe as Handle;
         loop {
             // Blocks until a secondary connects. A client that
@@ -731,7 +950,7 @@ mod win_impl {
         }
     }
 
-    fn read_payload(pipe: usize, tx: Sender<String>) {
+    fn read_payload(pipe: usize, tx: SyncSender<String>) {
         let pipe = pipe as Handle;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -749,7 +968,7 @@ mod win_impl {
             if ok == 0 || read == 0 {
                 break; // EOF (ERROR_BROKEN_PIPE) or error
             }
-            buf.extend_from_slice(&chunk[..read as usize]);
+            buf.extend_from_slice(&chunk[..(read as usize).min(chunk.len())]);
             if buf.len() > MAX_PAYLOAD {
                 break;
             }
@@ -759,7 +978,7 @@ mod win_impl {
         }
         if buf.len() <= MAX_PAYLOAD {
             if let Ok(payload) = String::from_utf8(buf) {
-                let _ = tx.send(payload);
+                let _ = tx.try_send(payload);
             }
         }
     }
@@ -854,9 +1073,16 @@ mod tests {
 
     #[test]
     fn sanitize_key_keeps_names_safe() {
-        assert_eq!(sanitize_key("abc123-_XYZ"), "abc123-_XYZ");
-        assert_eq!(sanitize_key(r"C:\Users\a b\crabby"), "C--Users-a-b-crabby");
-        assert_eq!(sanitize_key(""), "default");
-        assert_eq!(sanitize_key(&"x".repeat(100)).len(), 64);
+        assert!(sanitize_key("abc123-_XYZ").starts_with("abc123-_XYZ-"));
+        assert!(sanitize_key(r"C:\Users\a b\crabby").starts_with("C--Users-a-b-crabby-"));
+        assert!(sanitize_key("").starts_with("default-"));
+        assert!(sanitize_key(&"x".repeat(100)).len() <= 64);
+        // Distinct keys that sanitize identically must not collide.
+        assert_ne!(sanitize_key("a/b"), sanitize_key("a-b"));
+        assert_ne!(
+            sanitize_key(&format!("{}-one", "x".repeat(60))),
+            sanitize_key(&format!("{}-two", "x".repeat(60)))
+        );
+        assert_eq!(sanitize_key("same"), sanitize_key("same"));
     }
 }

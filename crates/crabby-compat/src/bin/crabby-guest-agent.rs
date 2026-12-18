@@ -26,6 +26,7 @@ use crabby_compat::guest_agent_daemon::{
 use crabby_compat::window_feed::{
     format_windows_feed, produce_windows, read_enumerator_input, write_windows_feed, FeedSource,
 };
+use crabby_compat::x11_enum::enumerate_x11_windows;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -40,8 +41,9 @@ usage:
                      [--heartbeat-secs N] [--poll-ms N] [--max-secs N]
                      [--handshake-secs N] [--reconnect-secs N] [--execute]
   crabby-guest-agent --probe
-  crabby-guest-agent feed --from wmctrl|sway|hyprland
-                     [--input FILE] [--out FILE] [--execute]
+  crabby-guest-agent feed --from wmctrl|sway|hyprland|x11
+                     [--input FILE] [--display DISPLAY]
+                     [--out FILE] [--execute]
   crabby-guest-agent clipboard --from xclip|xsel|wl
                      [--input FILE] [--out FILE] [--execute]
   crabby-guest-agent clipboard --apply xclip|xsel|wl --seam FILE
@@ -303,16 +305,35 @@ fn connect(
     Err("crabby-guest-agent transport is only available on Unix guests".into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedKind {
+    /// Operator-piped enumerator output (wmctrl/sway/hyprland).
+    Piped(FeedSource),
+    /// Native X11/EWMH enumeration over the display socket.
+    X11,
+}
+
+impl FeedKind {
+    fn describe(self) -> String {
+        match self {
+            FeedKind::Piped(source) => source.command().to_string(),
+            FeedKind::X11 => "native X11/EWMH enumeration".to_string(),
+        }
+    }
+}
+
 struct FeedArgs {
-    source: FeedSource,
+    source: FeedKind,
     input: Option<PathBuf>,
+    display: Option<String>,
     out: Option<PathBuf>,
     execute: bool,
 }
 
 fn parse_feed_args(args: &[String]) -> Result<FeedArgs, String> {
-    let mut source: Option<FeedSource> = None;
+    let mut source: Option<FeedKind> = None;
     let mut input: Option<PathBuf> = None;
+    let mut display: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut execute = false;
     let mut seen: Vec<&str> = Vec::new();
@@ -320,13 +341,14 @@ fn parse_feed_args(args: &[String]) -> Result<FeedArgs, String> {
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--from" | "--input" | "--out" => {
+            "--from" | "--input" | "--display" | "--out" => {
                 if seen.contains(&arg) {
                     return Err(format!("{arg} given twice"));
                 }
                 seen.push(match arg {
                     "--from" => "--from",
                     "--input" => "--input",
+                    "--display" => "--display",
                     _ => "--out",
                 });
                 i += 1;
@@ -336,11 +358,16 @@ fn parse_feed_args(args: &[String]) -> Result<FeedArgs, String> {
                     .ok_or_else(|| format!("{arg} needs a value"))?;
                 match arg {
                     "--from" => {
-                        source = Some(FeedSource::parse(&v).ok_or_else(|| {
-                            format!("--from needs wmctrl, sway, or hyprland, got {v:?}")
-                        })?)
+                        source = Some(if v == "x11" {
+                            FeedKind::X11
+                        } else {
+                            FeedKind::Piped(FeedSource::parse(&v).ok_or_else(|| {
+                                format!("--from needs wmctrl, sway, hyprland, or x11, got {v:?}")
+                            })?)
+                        })
                     }
                     "--input" => input = Some(PathBuf::from(v)),
+                    "--display" => display = Some(v),
                     _ => out = Some(PathBuf::from(v)),
                 }
             }
@@ -354,13 +381,20 @@ fn parse_feed_args(args: &[String]) -> Result<FeedArgs, String> {
         }
         i += 1;
     }
-    let source = source.ok_or("feed needs --from wmctrl|sway|hyprland")?;
+    let source = source.ok_or("feed needs --from wmctrl|sway|hyprland|x11")?;
     if execute && out.is_none() {
         return Err("feed --execute needs --out FILE".into());
+    }
+    if source == FeedKind::X11 && input.is_some() {
+        return Err("feed --from x11 enumerates the display itself; --input is refused".into());
+    }
+    if source != FeedKind::X11 && display.is_some() {
+        return Err("feed --display only applies to --from x11".into());
     }
     Ok(FeedArgs {
         source,
         input,
+        display,
         out,
         execute,
     })
@@ -374,14 +408,19 @@ fn run_feed(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let text = match read_enumerator_input(feed.input.as_deref()) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("crabby-guest-agent feed: {e}");
-            return ExitCode::from(1);
+    let windows = match feed.source {
+        FeedKind::X11 => {
+            let spec = feed
+                .display
+                .clone()
+                .or_else(|| std::env::var("DISPLAY").ok())
+                .unwrap_or_else(|| ":0".to_string());
+            enumerate_x11_windows(&spec)
         }
+        FeedKind::Piped(source) => read_enumerator_input(feed.input.as_deref())
+            .and_then(|text| produce_windows(source, &text)),
     };
-    let windows = match produce_windows(feed.source, &text) {
+    let windows = match windows {
         Ok(w) => w,
         Err(e) => {
             eprintln!("crabby-guest-agent feed: {e}");
@@ -395,7 +434,7 @@ fn run_feed(args: &[String]) -> ExitCode {
                 println!(
                     "wrote {} window(s) from {} to {}",
                     windows.len(),
-                    feed.source.command(),
+                    feed.source.describe(),
                     out.display()
                 );
                 ExitCode::SUCCESS
@@ -412,7 +451,7 @@ fn run_feed(args: &[String]) -> ExitCode {
                 eprintln!(
                     "dry run: {} window(s) from {}; re-run with --execute --out FILE to write the feed",
                     windows.len(),
-                    feed.source.command()
+                    feed.source.describe()
                 );
                 ExitCode::SUCCESS
             }
@@ -963,11 +1002,22 @@ mod tests {
             "--execute".into(),
         ])
         .unwrap();
-        assert_eq!(ok.source, FeedSource::Sway);
+        assert_eq!(ok.source, FeedKind::Piped(FeedSource::Sway));
         assert!(ok.execute);
         for bad in [
             vec!["--out".into(), "/tmp/feed".into()],
-            vec!["--from".into(), "x11".into()],
+            vec![
+                "--from".into(),
+                "x11".into(),
+                "--input".into(),
+                "/tmp/x".into(),
+            ],
+            vec![
+                "--from".into(),
+                "wmctrl".into(),
+                "--display".into(),
+                ":0".into(),
+            ],
             vec!["--from".into(), "wmctrl".into(), "--execute".into()],
             vec![
                 "--from".into(),

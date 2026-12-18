@@ -47,6 +47,9 @@ impl Outline {
         let mut bounds: Option<(f32, f32, f32, f32)> = None;
         for contour in &self.contours {
             for p in &contour.points {
+                if !p.x.is_finite() || !p.y.is_finite() {
+                    continue;
+                }
                 bounds = Some(match bounds {
                     None => (p.x, p.y, p.x, p.y),
                     Some((x0, y0, x1, y1)) => (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y)),
@@ -54,6 +57,49 @@ impl Outline {
             }
         }
         bounds
+    }
+    pub fn point_count(&self) -> usize {
+        self.contours.iter().map(|c| c.points.len()).sum()
+    }
+    /// Translated copy.
+    pub fn translated(&self, dx: f32, dy: f32) -> Outline {
+        Outline {
+            contours: self
+                .contours
+                .iter()
+                .map(|c| Contour {
+                    points: c
+                        .points
+                        .iter()
+                        .map(|p| Point {
+                            x: p.x + dx,
+                            y: p.y + dy,
+                            on_curve: p.on_curve,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+    /// Uniformly scaled copy (around the origin).
+    pub fn scaled(&self, factor: f32) -> Outline {
+        Outline {
+            contours: self
+                .contours
+                .iter()
+                .map(|c| Contour {
+                    points: c
+                        .points
+                        .iter()
+                        .map(|p| Point {
+                            x: p.x * factor,
+                            y: p.y * factor,
+                            on_curve: p.on_curve,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -270,6 +316,9 @@ impl Font {
             _ => return Err(FontError::BadMagic),
         }
         let num_tables = r.u16(base + 4)? as usize;
+        if num_tables > 512 {
+            return Err(FontError::Malformed("implausible table count"));
+        }
         let mut tables = HashMap::new();
         for i in 0..num_tables {
             let rec = base + 12 + i * 16;
@@ -282,9 +331,10 @@ impl Font {
             {
                 return Err(FontError::Malformed("table extends past end of file"));
             }
-            tables.insert(tag, (offset, length));
+            // Duplicate tags: first record wins (later duplicates in
+            // hostile fonts must not redirect required tables).
+            tables.entry(tag).or_insert((offset, length));
         }
-
         let table = |tag: &'static str| -> Result<(usize, usize)> {
             let key: [u8; 4] = tag.as_bytes().try_into().unwrap();
             tables
@@ -293,32 +343,56 @@ impl Font {
                 .ok_or(FontError::MissingTable(tag))
         };
 
-        let (head, _) = table("head")?;
+        // Required tables must be at least their spec minimum size;
+        // otherwise field reads spill into neighbouring tables.
+        let require_len = |tag: &'static str, min: usize| -> Result<(usize, usize)> {
+            let (off, len) = table(tag)?;
+            if len < min {
+                return Err(FontError::Malformed("required table too short"));
+            }
+            Ok((off, len))
+        };
+        let (head, _) = require_len("head", 54)?;
         let units_per_em = r.u16(head + 18)?;
         if units_per_em == 0 {
             return Err(FontError::Malformed("unitsPerEm is zero"));
         }
         let index_to_loc_format = r.i16(head + 50)?;
+        if index_to_loc_format != 0 && index_to_loc_format != 1 {
+            return Err(FontError::Malformed("indexToLocFormat not 0/1"));
+        }
 
-        let (hhea, _) = table("hhea")?;
+        let (hhea, _) = require_len("hhea", 36)?;
         let ascender = r.i16(hhea + 4)?;
         let descender = r.i16(hhea + 6)?;
         let line_gap = r.i16(hhea + 8)?;
         let num_h_metrics = r.u16(hhea + 34)?;
 
-        let (maxp, _) = table("maxp")?;
+        let (maxp, _) = require_len("maxp", 6)?;
         let num_glyphs = r.u16(maxp + 4)?;
+        if num_glyphs == 0 {
+            return Err(FontError::Malformed("numGlyphs is zero"));
+        }
+        if num_h_metrics == 0 || num_h_metrics > num_glyphs {
+            return Err(FontError::Malformed("numberOfHMetrics out of range"));
+        }
 
         // Validate presence of tables we rely on later. Color-bitmap fonts
         // (CBDT/CBLC, e.g. Noto Color Emoji) have no glyf outlines; they
         // still load for cmap/advance/fallback purposes and rasterize to
         // empty until CBDT decoding lands.
-        table("hmtx")?;
+        require_len("hmtx", num_h_metrics as usize * 4)?;
         // Outlines come from glyf, CFF charstrings, or (color emoji)
         // CBDT bitmaps. A font with none of them cannot render.
         let cff = if tables.contains_key(b"glyf") || tables.contains_key(b"CBDT") {
-            if !tables.contains_key(b"CBDT") {
-                table("loca")?;
+            if tables.contains_key(b"glyf") {
+                // glyf without loca is unusable; a CBDT font that
+                // also carries a stray glyf table still loads for
+                // cmap/advance, outlines empty.
+                if tables.contains_key(b"loca") || !tables.contains_key(b"CBDT") {
+                    let entry = if index_to_loc_format == 0 { 2 } else { 4 };
+                    require_len("loca", (num_glyphs as usize + 1) * entry)?;
+                }
             }
             None
         } else if let Some(&(off, len)) = tables.get(b"CFF ") {
@@ -326,8 +400,8 @@ impl Font {
         } else {
             return Err(FontError::MissingTable("glyf/CFF"));
         };
-        let (cmap, _) = table("cmap")?;
-        let (cmap_offset, cmap_format) = choose_cmap(&r, cmap)?;
+        let (cmap, cmap_len) = require_len("cmap", 4)?;
+        let (cmap_offset, cmap_format) = choose_cmap(&r, cmap, cmap_len)?;
 
         Ok(Font {
             data,
@@ -393,7 +467,10 @@ impl Font {
             12 => cmap_format12(&r, self.cmap_offset, cp),
             _ => None,
         };
-        gid.unwrap_or(0)
+        match gid {
+            Some(g) if g < self.num_glyphs => g,
+            _ => 0,
+        }
     }
 
     /// True if `ch` maps to a real (non-.notdef) glyph.
@@ -413,6 +490,10 @@ impl Font {
                 let sub = self.cmap_offset;
                 if let Ok(seg2) = r.u16(sub + 6) {
                     let seg_count = (seg2 / 2) as usize;
+                    let length = r.u16(sub + 2).unwrap_or(0) as usize;
+                    if seg2 % 2 != 0 || length < 16 + seg_count * 8 {
+                        return Vec::new();
+                    }
                     let end_codes = sub + 14;
                     let start_codes = end_codes + 2 * seg_count + 2;
                     for seg in 0..seg_count {
@@ -429,10 +510,15 @@ impl Font {
             12 => {
                 let sub = self.cmap_offset;
                 if let Ok(num) = r.u32(sub + 12) {
-                    for i in 0..num as usize {
+                    // Bound by bytes actually present: a hostile
+                    // group count must not loop billions of times.
+                    let declared = r.u32(sub + 4).unwrap_or(0) as usize;
+                    let present = declared.saturating_sub(16) / 12;
+                    let num = (num as usize).min(present).min(1_000_000);
+                    for i in 0..num {
                         let rec = sub + 16 + i * 12;
                         if let (Ok(start), Ok(end)) = (r.u32(rec), r.u32(rec + 4)) {
-                            if start <= end {
+                            if start <= end && end <= 0x10FFFF {
                                 ranges.push((start, end));
                             }
                         }
@@ -462,20 +548,28 @@ impl Font {
         let count = r.u16(2).ok()? as usize;
         let storage = r.u16(4).ok()? as usize;
         let mut best: Option<(u32, String)> = None;
-        for i in 0..count {
+        for i in 0..count.min(4096) {
             let rec = 6 + i * 12;
-            let (platform, encoding, language, id, len, off) = (
-                r.u16(rec).ok()?,
-                r.u16(rec + 2).ok()?,
-                r.u16(rec + 4).ok()?,
-                r.u16(rec + 6).ok()?,
-                r.u16(rec + 8).ok()? as usize,
-                r.u16(rec + 10).ok()? as usize,
-            );
+            // One malformed record must not poison the whole table.
+            let (Ok(platform), Ok(encoding), Ok(language), Ok(id), Ok(len), Ok(off)) = (
+                r.u16(rec),
+                r.u16(rec + 2),
+                r.u16(rec + 4),
+                r.u16(rec + 6),
+                r.u16(rec + 8).map(|v| v as usize),
+                r.u16(rec + 10).map(|v| v as usize),
+            ) else {
+                continue;
+            };
             if id != name_id {
                 continue;
             }
-            let bytes = name.get(storage + off..storage + off + len)?;
+            let Some(bytes) = storage
+                .checked_add(off)
+                .and_then(|start| name.get(start..start + len))
+            else {
+                continue;
+            };
             let (score, text) = match (platform, encoding) {
                 (3, 10) | (3, 1) | (0, _) => {
                     let units: Vec<u16> = bytes
@@ -491,14 +585,15 @@ impl Font {
                     };
                     (score, String::from_utf16_lossy(&units))
                 }
-                (1, 0) => (5, bytes.iter().map(|&b| b as char).collect()),
+                (1, 0) => (5, bytes.iter().map(|&b| mac_roman_char(b)).collect()),
                 _ => continue,
             };
             if best.as_ref().map_or(true, |(s, _)| score > *s) {
                 best = Some((score, text));
             }
         }
-        best.map(|(_, t)| t)
+        best.map(|(_, t)| t.trim_matches('\0').trim().to_string())
+            .filter(|t| !t.is_empty())
     }
 
     /// Typographic family name (name ID 16, falling back to 1).
@@ -510,9 +605,70 @@ impl Font {
     pub fn full_name(&self) -> Option<String> {
         self.name_string(4)
     }
+    pub fn subfamily_name(&self) -> Option<String> {
+        self.name_string(17).or_else(|| self.name_string(2))
+    }
+    pub fn postscript_name(&self) -> Option<String> {
+        self.name_string(6)
+    }
+    /// Sorted table tags present in this face.
+    pub fn table_tags(&self) -> Vec<[u8; 4]> {
+        let mut tags: Vec<[u8; 4]> = self.tables.keys().copied().collect();
+        tags.sort_unstable();
+        tags
+    }
+    /// OS/2 usWeightClass (typically 100..=900), if present and sane.
+    pub fn weight_class(&self) -> Option<u16> {
+        let os2 = self.table_data(b"OS/2")?;
+        let w = Reader::new(os2).u16(4).ok()?;
+        (1..=1000).contains(&w).then_some(w)
+    }
+    pub fn is_bold(&self) -> bool {
+        // Any of: OS/2 fsSelection bit 5, weight class >= 700, or a
+        // "Bold" subfamily token (fonts in the wild set only some).
+        let sel_bold = self
+            .table_data(b"OS/2")
+            .and_then(|os2| Reader::new(os2).u16(62).ok())
+            .map_or(false, |sel| sel & 0x20 != 0);
+        sel_bold
+            || self.weight_class().map_or(false, |w| w >= 700)
+            || self.subfamily_name().map_or(false, |n| {
+                n.to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|t| t == "bold")
+            })
+    }
+    pub fn is_italic(&self) -> bool {
+        let sel_italic = self
+            .table_data(b"OS/2")
+            .and_then(|os2| Reader::new(os2).u16(62).ok())
+            .map_or(false, |sel| sel & 0x01 != 0);
+        sel_italic
+            || self.subfamily_name().map_or(false, |n| {
+                let n = n.to_lowercase();
+                n.contains("italic") || n.contains("oblique")
+            })
+    }
+    /// post.isFixedPitch.
+    pub fn is_monospace(&self) -> bool {
+        self.table_data(b"post")
+            .and_then(|post| Reader::new(post).u32(12).ok())
+            .map_or(false, |v| v != 0)
+    }
+    /// Line height (ascender - descender + line gap), font units.
+    pub fn line_height(&self) -> i32 {
+        self.ascender as i32 - self.descender as i32 + self.line_gap as i32
+    }
+    /// Coverage test without probing glyph mapping.
+    pub fn covers(&self, ch: char) -> bool {
+        self.has_glyph(ch)
+    }
 
     /// Horizontal advance width of a glyph, in font units.
     pub fn advance(&self, glyph: GlyphId) -> f32 {
+        if glyph >= self.num_glyphs {
+            return 0.0;
+        }
         let r = Reader::new(&self.data);
         let hmtx = self.table_offset(b"hmtx");
         let idx = (glyph.min(self.num_h_metrics.saturating_sub(1))) as usize;
@@ -521,11 +677,17 @@ impl Font {
 
     /// Horizontal advance width of a glyph at `pixel_size` (em size in px).
     pub fn advance_px(&self, glyph: GlyphId, pixel_size: f32) -> f32 {
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
+            return 0.0;
+        }
         self.advance(glyph) * pixel_size / self.units_per_em as f32
     }
 
     /// Left side bearing of a glyph, in font units.
     pub fn left_side_bearing(&self, glyph: GlyphId) -> f32 {
+        if glyph >= self.num_glyphs {
+            return 0.0;
+        }
         let r = Reader::new(&self.data);
         let hmtx = self.table_offset(b"hmtx");
         if glyph < self.num_h_metrics {
@@ -540,6 +702,9 @@ impl Font {
     /// Width of a string at `pixel_size`, summing glyph advances.
     /// (Kerning and complex-script shaping belong to the shaping layer.)
     pub fn measure(&self, text: &str, pixel_size: f32) -> f32 {
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
+            return 0.0;
+        }
         let scale = pixel_size / self.units_per_em as f32;
         text.chars()
             .map(|c| self.advance(self.glyph_id(c)) * scale)
@@ -547,7 +712,10 @@ impl Font {
     }
 
     fn glyph_range(&self, glyph: GlyphId) -> Option<(usize, usize)> {
-        if glyph >= self.num_glyphs {
+        if glyph >= self.num_glyphs
+            || !self.tables.contains_key(b"glyf")
+            || !self.tables.contains_key(b"loca")
+        {
             return None;
         }
         let r = Reader::new(&self.data);
@@ -567,6 +735,10 @@ impl Font {
         if start >= end {
             return None; // empty glyph (e.g. space)
         }
+        let glyf_len = self.tables.get(b"glyf").map(|t| t.1).unwrap_or(0);
+        if end > glyf_len {
+            return None;
+        }
         Some((glyf + start, glyf + end))
     }
 
@@ -578,7 +750,10 @@ impl Font {
             return cff.outline(&self.data[off..off + len], glyph);
         }
         let mut outline = Outline::default();
-        self.outline_into(glyph, 0, &mut outline);
+        // Visit budget: depth+branching caps alone still allow
+        // 256^8 empty-component visits in a hostile composite tree.
+        let mut budget = 4096usize;
+        self.outline_into(glyph, 0, &mut outline, &mut budget);
         outline
     }
 
@@ -588,25 +763,34 @@ impl Font {
         self.cff.is_some()
     }
 
-    fn outline_into(&self, glyph: GlyphId, depth: u32, out: &mut Outline) {
-        if depth > 8 {
-            return; // guard against composite cycles in corrupt fonts
+    fn outline_into(&self, glyph: GlyphId, depth: u32, out: &mut Outline, budget: &mut usize) {
+        if depth > 8 || *budget == 0 || out.point_count() > 65_536 || out.contours.len() > 4096 {
+            return; // composite cycles / explosion in corrupt fonts
         }
-        let Some((start, _end)) = self.glyph_range(glyph) else {
+        *budget -= 1;
+        let Some((start, end)) = self.glyph_range(glyph) else {
             return;
         };
+        if end - start < 10 {
+            return; // glyph header does not fit its loca range
+        }
         let r = Reader::new(&self.data);
         let Ok(num_contours) = r.i16(start) else {
             return;
         };
         if num_contours >= 0 {
-            if let Some(contours) = parse_simple_glyph(&r, start, num_contours as usize) {
+            if let Some(contours) = parse_simple_glyph(&r, start, end, num_contours as usize) {
                 out.contours.extend(contours);
             }
         } else {
             // Composite glyph: sequence of component records.
             let mut off = start + 10;
+            let mut components = 0usize;
             loop {
+                components += 1;
+                if components > 256 || off + 4 > end || out.point_count() > 65_536 {
+                    return;
+                }
                 let (Ok(flags), Ok(component)) = (r.u16(off), r.u16(off + 2)) else {
                     return;
                 };
@@ -651,7 +835,7 @@ impl Font {
                 }
 
                 let mut sub = Outline::default();
-                self.outline_into(component, depth + 1, &mut sub);
+                self.outline_into(component, depth + 1, &mut sub, budget);
                 for contour in sub.contours {
                     let points = contour
                         .points
@@ -673,9 +857,17 @@ impl Font {
     }
 }
 
-fn parse_simple_glyph(r: &Reader, start: usize, num_contours: usize) -> Option<Vec<Contour>> {
+fn parse_simple_glyph(
+    r: &Reader,
+    start: usize,
+    end: usize,
+    num_contours: usize,
+) -> Option<Vec<Contour>> {
     if num_contours == 0 {
         return Some(Vec::new());
+    }
+    if num_contours > 8192 || start + 10 + num_contours * 2 + 2 > end {
+        return None;
     }
     let mut off = start + 10;
     let mut end_points = Vec::with_capacity(num_contours);
@@ -683,9 +875,19 @@ fn parse_simple_glyph(r: &Reader, start: usize, num_contours: usize) -> Option<V
         end_points.push(r.u16(off).ok()? as usize);
         off += 2;
     }
+    // End points must be non-decreasing and total bounded.
+    if end_points.windows(2).any(|w| w[1] < w[0]) {
+        return None;
+    }
     let total_points = end_points.last().copied()? + 1;
+    if total_points > 65_536 {
+        return None;
+    }
     let instruction_len = r.u16(off).ok()? as usize;
     off += 2 + instruction_len;
+    if off > end {
+        return None;
+    }
 
     // Flags, with repeat expansion.
     let mut flags = Vec::with_capacity(total_points);
@@ -732,6 +934,9 @@ fn parse_simple_glyph(r: &Reader, start: usize, num_contours: usize) -> Option<V
         ys.push(y);
     }
 
+    if off > end {
+        return None; // flags/coords spilled past this glyph's range
+    }
     let mut contours = Vec::with_capacity(num_contours);
     let mut first = 0usize;
     for &last in &end_points {
@@ -748,17 +953,64 @@ fn parse_simple_glyph(r: &Reader, start: usize, num_contours: usize) -> Option<V
     Some(contours)
 }
 
+/// Mac OS Roman byte -> char (high half; ASCII is identity).
+fn mac_roman_char(b: u8) -> char {
+    const HIGH: [char; 128] = [
+        '\u{00C4}', '\u{00C5}', '\u{00C7}', '\u{00C9}', '\u{00D1}', '\u{00D6}', '\u{00DC}',
+        '\u{00E1}', '\u{00E0}', '\u{00E2}', '\u{00E4}', '\u{00E3}', '\u{00E5}', '\u{00E7}',
+        '\u{00E9}', '\u{00E8}', '\u{00EA}', '\u{00EB}', '\u{00ED}', '\u{00EC}', '\u{00EE}',
+        '\u{00EF}', '\u{00F1}', '\u{00F3}', '\u{00F2}', '\u{00F4}', '\u{00F6}', '\u{00F5}',
+        '\u{00FA}', '\u{00F9}', '\u{00FB}', '\u{00FC}', '\u{2020}', '\u{00B0}', '\u{00A2}',
+        '\u{00A3}', '\u{00A7}', '\u{2022}', '\u{00B6}', '\u{00DF}', '\u{00AE}', '\u{00A9}',
+        '\u{2122}', '\u{00B4}', '\u{00A8}', '\u{2260}', '\u{00C6}', '\u{00D8}', '\u{221E}',
+        '\u{00B1}', '\u{2264}', '\u{2265}', '\u{00A5}', '\u{00B5}', '\u{2202}', '\u{2211}',
+        '\u{220F}', '\u{03C0}', '\u{222B}', '\u{00AA}', '\u{00BA}', '\u{03A9}', '\u{00E6}',
+        '\u{00F8}', '\u{00BF}', '\u{00A1}', '\u{00AC}', '\u{221A}', '\u{0192}', '\u{2248}',
+        '\u{2206}', '\u{00AB}', '\u{00BB}', '\u{2026}', '\u{00A0}', '\u{00C0}', '\u{00C3}',
+        '\u{00D5}', '\u{0152}', '\u{0153}', '\u{2013}', '\u{2014}', '\u{201C}', '\u{201D}',
+        '\u{2018}', '\u{2019}', '\u{00F7}', '\u{25CA}', '\u{00FF}', '\u{0178}', '\u{2044}',
+        '\u{20AC}', '\u{2039}', '\u{203A}', '\u{FB01}', '\u{FB02}', '\u{2021}', '\u{00B7}',
+        '\u{201A}', '\u{201E}', '\u{2030}', '\u{00C2}', '\u{00CA}', '\u{00C1}', '\u{00CB}',
+        '\u{00C8}', '\u{00CD}', '\u{00CE}', '\u{00CF}', '\u{00CC}', '\u{00D3}', '\u{00D4}',
+        '\u{F8FF}', '\u{00D2}', '\u{00DA}', '\u{00DB}', '\u{00D9}', '\u{0131}', '\u{02C6}',
+        '\u{02DC}', '\u{00AF}', '\u{02D8}', '\u{02D9}', '\u{02DA}', '\u{00B8}', '\u{02DD}',
+        '\u{02DB}', '\u{02C7}',
+    ];
+    if b < 0x80 {
+        b as char
+    } else {
+        HIGH[(b - 0x80) as usize]
+    }
+}
+
 /// Pick the best cmap subtable: prefer format 12 (full Unicode), then
 /// format 4 (BMP). Returns (absolute offset, format).
-fn choose_cmap(r: &Reader, cmap: usize) -> Result<(usize, u16)> {
+fn choose_cmap(r: &Reader, cmap: usize, cmap_len: usize) -> Result<(usize, u16)> {
     let num = r.u16(cmap + 2)? as usize;
+    if num > 256 || 4 + num * 8 > cmap_len {
+        return Err(FontError::Malformed("cmap encoding records out of range"));
+    }
     let mut best: Option<(u32, usize, u16)> = None; // (score, offset, format)
     for i in 0..num {
         let rec = cmap + 4 + i * 8;
         let platform = r.u16(rec)?;
         let encoding = r.u16(rec + 2)?;
-        let offset = cmap + r.u32(rec + 4)? as usize;
+        let rel = r.u32(rec + 4)? as usize;
+        // Subtable must live inside the cmap table and declare a
+        // length that also fits (format 4: u16 length, 12: u32).
+        if rel + 2 > cmap_len {
+            continue;
+        }
+        let offset = cmap + rel;
         let format = r.u16(offset)?;
+        let declared = match format {
+            4 => r.u16(offset + 2).map(|v| v as usize).unwrap_or(0),
+            12 => r.u32(offset + 4).map(|v| v as usize).unwrap_or(0),
+            _ => 0,
+        };
+        if (format == 4 || format == 12) && (declared < 14 || rel + declared > cmap_len) {
+            continue;
+        }
         if format != 4 && format != 12 {
             continue;
         }
@@ -787,7 +1039,16 @@ fn cmap_format4(r: &Reader, sub: usize, cp: u32) -> Option<GlyphId> {
         return None;
     }
     let cp = cp as u16;
-    let seg_count = (r.u16(sub + 6).ok()? / 2) as usize;
+    let seg_count_x2 = r.u16(sub + 6).ok()?;
+    if seg_count_x2 % 2 != 0 {
+        return None;
+    }
+    let seg_count = (seg_count_x2 / 2) as usize;
+    // Arrays need 16 + 8*segCount bytes inside the subtable length.
+    let length = r.u16(sub + 2).ok()? as usize;
+    if length < 16 + seg_count * 8 {
+        return None;
+    }
     let end_codes = sub + 14;
     let start_codes = end_codes + 2 * seg_count + 2;
     let id_deltas = start_codes + 2 * seg_count;
@@ -809,6 +1070,9 @@ fn cmap_format4(r: &Reader, sub: usize, cp: u32) -> Option<GlyphId> {
         }
         let glyph_index_addr =
             id_range_offsets + seg * 2 + range_offset as usize + (cp - start) as usize * 2;
+        if glyph_index_addr + 2 > sub + length {
+            return None;
+        }
         let gid = r.u16(glyph_index_addr).ok()?;
         if gid == 0 {
             return None;
@@ -819,7 +1083,11 @@ fn cmap_format4(r: &Reader, sub: usize, cp: u32) -> Option<GlyphId> {
 }
 
 fn cmap_format12(r: &Reader, sub: usize, cp: u32) -> Option<GlyphId> {
-    let num_groups = r.u32(sub + 12).ok()? as usize;
+    let declared = r.u32(sub + 4).ok()? as usize;
+    if declared < 16 {
+        return None;
+    }
+    let num_groups = (r.u32(sub + 12).ok()? as usize).min((declared - 16) / 12);
     let groups = sub + 16;
     // Binary search over groups sorted by start code point.
     let (mut lo, mut hi) = (0usize, num_groups);
@@ -834,7 +1102,8 @@ fn cmap_format12(r: &Reader, sub: usize, cp: u32) -> Option<GlyphId> {
             lo = mid + 1;
         } else {
             let base = r.u32(rec + 8).ok()?;
-            return Some((base + (cp - start)) as GlyphId);
+            let gid = base.checked_add(cp - start)?;
+            return u16::try_from(gid).ok();
         }
     }
     None
@@ -1073,5 +1342,49 @@ pub(crate) mod ttc_tests {
             assert!(!font.rasterize(gid, 32.0).is_empty(), "{ch} raster empty");
         }
         assert!(font.outline(font.glyph_id(' ')).is_empty());
+    }
+    #[test]
+    fn hostile_font_mutations_no_panic() {
+        let bytes = include_bytes!("../assets/crabby-fallback-sans.ttf").to_vec();
+        let base = Font::load(bytes.clone()).unwrap();
+        assert!(base.family_name().is_some());
+        assert!(base
+            .weight_class()
+            .map_or(true, |w| (1..=1000).contains(&w)));
+        let _ = (
+            base.is_bold(),
+            base.is_italic(),
+            base.is_monospace(),
+            base.table_tags(),
+        );
+        // Every truncation.
+        for len in (0..bytes.len()).step_by(997) {
+            let _ = Font::load(bytes[..len].to_vec());
+            let _ = Font::face_count(&bytes[..len]);
+            let _ = Font::load_faces(bytes[..len].to_vec());
+        }
+        // Deterministic byte mutations across header/tables.
+        let mut state = 0xDEAD_BEEFu32;
+        for _ in 0..300 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let mut mutated = bytes.clone();
+            for _ in 0..8 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let pos = (state as usize) % mutated.len().min(4096);
+                mutated[pos] = (state >> 16) as u8;
+            }
+            if let Ok(font) = Font::load(mutated) {
+                for ch in ['A', 'a', '\u{4E2D}', '\u{1F600}', ' '] {
+                    let gid = font.glyph_id(ch);
+                    let _ = font.advance(gid);
+                    let _ = font.outline(gid).bounds();
+                    let _ = font.rasterize(gid, 24.0);
+                    let _ = font.coverage();
+                    let _ = font.family_name();
+                }
+            }
+        }
+        assert_eq!(base.advance(u16::MAX), 0.0);
+        assert_eq!(base.measure("hello", f32::NAN), 0.0);
     }
 }

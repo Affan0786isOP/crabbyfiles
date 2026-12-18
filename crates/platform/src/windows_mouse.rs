@@ -45,9 +45,18 @@ pub fn mouse_button_message(msg: u32, w_param: usize) -> Option<(MouseButton, bo
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => (MouseButton::Middle, true),
         WM_MBUTTONUP => (MouseButton::Middle, false),
         WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
-            (MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8), true)
+            // Identity is XBUTTON1/XBUTTON2 (1/2) in the high word;
+            // anything else is not a real X button and must not be
+            // truncated into a plausible-looking Other(n).
+            match (w_param >> 16) & 0xFFFF {
+                id @ (1 | 2) => (MouseButton::Other(id as u8), true),
+                _ => return None,
+            }
         }
-        WM_XBUTTONUP => (MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8), false),
+        WM_XBUTTONUP => match (w_param >> 16) & 0xFFFF {
+            id @ (1 | 2) => (MouseButton::Other(id as u8), false),
+            _ => return None,
+        },
         _ => return None,
     };
     Some(decoded)
@@ -130,5 +139,13 @@ mod tests {
             .filter(|&&msg| mouse_button_message(msg, 0) == Some((MouseButton::Left, true)))
             .count();
         assert_eq!(downs, 3);
+    }
+
+    #[test]
+    fn xbutton_identity_validated() {
+        for bad in [0usize, 3 << 16, 0x101 << 16, usize::MAX] {
+            assert_eq!(mouse_button_message(WM_XBUTTONDOWN, bad), None);
+            assert_eq!(mouse_button_message(WM_XBUTTONUP, bad), None);
+        }
     }
 }

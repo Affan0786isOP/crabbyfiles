@@ -20,13 +20,29 @@ pub trait Widget {
 }
 
 fn fill_rect(fb: &mut Framebuffer, rect: Rect, color: foundation::Color) {
-    let (x0, y0) = (rect.x() as i32, rect.y() as i32);
-    let (x1, y1) = (rect.right() as i32, rect.bottom() as i32);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            fb.set_pixel(x, y, color);
-        }
+    // Span fills clipped to the framebuffer: a hostile/huge rect
+    // must not iterate billions of off-screen pixels.
+    if !(rect.x().is_finite()
+        && rect.y().is_finite()
+        && rect.width().is_finite()
+        && rect.height().is_finite())
+    {
+        return;
     }
+    let x0 = (rect.x().floor() as i32).max(0);
+    let x1 = (rect.right().ceil() as i32).min(fb.width() as i32);
+    let y0 = (rect.y().floor() as i32).max(0);
+    let y1 = (rect.bottom().ceil() as i32).min(fb.height() as i32);
+    for y in y0..y1 {
+        fb.blend_span(y, x0, x1, color);
+    }
+}
+
+fn clean_label(s: String, max_chars: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 // ---------------------------------------------------------------- Button
@@ -55,10 +71,10 @@ impl Button {
     /// `button_pad_x` on both sides (16px default, up from the
     /// old fixed 12px), `control_height` tall (36px default).
     pub fn with_density(id: WidgetId, label: impl Into<String>, settings: UiScaleSettings) -> Self {
-        let label = label.into();
+        let label = clean_label(label.into(), 256);
         let m = settings.metrics();
         let text_w = label.chars().count() as f32 * settings.body_font_size() * 0.57;
-        let w = text_w + m.button_pad_x * 2.0;
+        let w = (text_w + m.button_pad_x * 2.0).clamp(48.0, 4096.0);
         Self {
             id,
             label,
@@ -105,6 +121,25 @@ impl Button {
             };
         }
     }
+
+    pub fn is_enabled(&self) -> bool {
+        self.state != ButtonState::Disabled
+    }
+
+    /// Keyboard activation (Enter/Space on the focused button):
+    /// true when the press should fire. Disabled never fires.
+    pub fn key_activate(&mut self) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        self.state = ButtonState::Pressed;
+        true
+    }
+    pub fn key_release(&mut self) {
+        if self.state == ButtonState::Pressed {
+            self.state = ButtonState::Hover;
+        }
+    }
 }
 
 impl Widget for Button {
@@ -139,8 +174,8 @@ pub struct Label {
 
 impl Label {
     pub fn new(id: WidgetId, text: impl Into<String>) -> Self {
-        let text = text.into();
-        let w = text.chars().count() as f32 * 8.0;
+        let text = clean_label(text.into(), 4096);
+        let w = (text.chars().count() as f32 * 8.0).clamp(0.0, 8192.0);
         Self {
             id,
             text,
@@ -182,7 +217,7 @@ impl TextField {
     pub fn new(id: WidgetId, placeholder: impl Into<String>) -> Self {
         Self {
             id,
-            placeholder: placeholder.into(),
+            placeholder: clean_label(placeholder.into(), 256),
             text: String::new(),
             cursor: 0,
             anchor: None,
@@ -223,7 +258,14 @@ impl TextField {
 
     fn snapshot(&mut self) {
         self.undo.push((self.text.clone(), self.cursor));
-        if self.undo.len() > 100 {
+        // Bounded by count AND total bytes: 100 snapshots of a
+        // 1 MiB field would otherwise pin 100 MiB.
+        while self.undo.len() > 100
+            || self.undo.iter().map(|(t, _)| t.len()).sum::<usize>() > 4 * 1024 * 1024
+        {
+            if self.undo.len() <= 1 {
+                break;
+            }
             self.undo.remove(0);
         }
         self.redo.clear();
@@ -242,15 +284,108 @@ impl TextField {
         false
     }
 
+    /// Maximum field content (bytes). Single-line fields hold
+    /// names/paths/queries, not documents.
+    pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
     pub fn insert(&mut self, s: &str) {
-        let clean: String = s.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let selected = self.selection().map(|(a, b)| b - a).unwrap_or(0);
+        let room = Self::MAX_TEXT_BYTES.saturating_sub(self.text.len().saturating_sub(selected));
+        // Single-line: strip all control chars. Bounded collect:
+        // a hostile multi-MB paste is never copied whole.
+        let mut clean = String::new();
+        for c in s.chars().filter(|c| !c.is_control()) {
+            if clean.len() + c.len_utf8() > room {
+                break;
+            }
+            clean.push(c);
+        }
         if clean.is_empty() {
             return;
         }
         self.snapshot();
         self.delete_selection();
-        self.text.insert_str(self.cursor, &clean);
+        let cursor = self.cursor.min(self.text.len());
+        self.cursor = cursor;
+        self.text.insert_str(cursor, &clean);
         self.cursor += clean.len();
+    }
+
+    /// Cut: return the selection and delete it (one undo step).
+    pub fn cut(&mut self) -> String {
+        let selected = self.selected_text().to_string();
+        if !selected.is_empty() {
+            self.snapshot();
+            self.delete_selection();
+        }
+        selected
+    }
+
+    /// Word-wise caret motion (Ctrl+Left/Right): skip spaces,
+    /// then the word. Selection extension honoured.
+    pub fn move_word_left(&mut self, extend: bool) {
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        if !extend {
+            self.anchor = None;
+        }
+        let before = &self.text[..self.cursor.min(self.text.len())];
+        let trimmed = before.trim_end();
+        let mut start = trimmed.len();
+        for (i, c) in trimmed.char_indices().rev() {
+            if c.is_alphanumeric() || c == '_' {
+                start = i;
+            } else {
+                break;
+            }
+        }
+        if start == trimmed.len() && !trimmed.is_empty() {
+            // Caret after punctuation: step over one grapheme.
+            start = self.snap(trimmed.len().saturating_sub(1));
+        }
+        self.cursor = start;
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        if extend && self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        if !extend {
+            self.anchor = None;
+        }
+        let after = &self.text[self.cursor.min(self.text.len())..];
+        let skipped = after.len() - after.trim_start().len();
+        let rest = &after[skipped..];
+        let mut end = 0usize;
+        for (i, c) in rest.char_indices() {
+            if c.is_alphanumeric() || c == '_' {
+                end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if end == 0 && !rest.is_empty() {
+            end = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+        }
+        self.cursor = (self.cursor + skipped + end).min(self.text.len());
+    }
+
+    /// Delete the word before the caret (Ctrl+Backspace).
+    pub fn delete_word_left(&mut self) {
+        if self.selection().is_some_and(|(a, b)| a != b) {
+            self.snapshot();
+            self.delete_selection();
+            return;
+        }
+        let end = self.cursor;
+        self.move_word_left(false);
+        let start = self.cursor;
+        if start < end {
+            self.snapshot();
+            self.text.replace_range(start..end, "");
+            self.cursor = start;
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -296,7 +431,7 @@ impl TextField {
         self.anchor = None;
         let start = self.snap(self.cursor.saturating_sub(before));
         let end = {
-            let target = (self.cursor + after).min(self.text.len());
+            let target = self.cursor.saturating_add(after).min(self.text.len());
             // Snap forward so a partial grapheme is fully removed.
             self.boundaries()
                 .iter()
@@ -382,11 +517,30 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, s: impl Into<String>) {
-        self.text = s.into();
+        // Bounded collect, as in insert().
+        let raw = s.into();
+        let mut text = String::new();
+        for c in raw.chars().filter(|c| !c.is_control()) {
+            if text.len() + c.len_utf8() > Self::MAX_TEXT_BYTES {
+                break;
+            }
+            text.push(c);
+        }
+        self.text = text;
         self.cursor = self.text.len();
         self.anchor = None;
         self.undo.clear();
         self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
     }
 
     pub fn undo(&mut self) {
@@ -442,19 +596,40 @@ impl Node {
         self.children = children;
         self
     }
+    /// Paint in document order. Iterative + depth-capped so a
+    /// pathological tree cannot overflow the stack.
     pub fn paint_tree(&self, fb: &mut Framebuffer, theme: &Theme) {
-        self.widget.paint(fb, theme);
-        for child in &self.children {
-            child.paint_tree(fb, theme);
+        const MAX_DEPTH: usize = 128;
+        let mut stack: Vec<(&Node, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            node.widget.paint(fb, theme);
+            if depth < MAX_DEPTH {
+                stack.extend(node.children.iter().rev().map(|c| (c, depth + 1)));
+            }
         }
     }
     pub fn focusable_ids(&self, out: &mut Vec<WidgetId>) {
-        if self.widget.focusable() {
-            out.push(self.widget.id());
+        const MAX_DEPTH: usize = 128;
+        let mut stack: Vec<(&Node, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            if node.widget.focusable() {
+                out.push(node.widget.id());
+            }
+            if depth < MAX_DEPTH {
+                stack.extend(node.children.iter().rev().map(|c| (c, depth + 1)));
+            }
         }
-        for child in &self.children {
-            child.focusable_ids(out);
+    }
+    pub fn node_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut stack: Vec<(&Node, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            count += 1;
+            if depth < 128 {
+                stack.extend(node.children.iter().map(|c| (c, depth + 1)));
+            }
         }
+        count
     }
 }
 
@@ -546,5 +721,51 @@ mod tests {
         // Clamped at the ends.
         g.delete_surrounding(99, 99);
         assert_eq!(g.text(), "");
+    }
+    #[test]
+    fn text_field_word_ops_cut_and_bounds() {
+        let mut f = TextField::new(WidgetId(1), "Search");
+        f.set_text("hello brave new world");
+        f.move_word_left(false);
+        assert_eq!(&f.text()[f.cursor()..], "world");
+        f.move_word_left(false);
+        assert_eq!(&f.text()[f.cursor()..], "new world");
+        f.move_word_right(false);
+        assert_eq!(&f.text()[f.cursor()..], " world");
+        f.end(false);
+        f.delete_word_left();
+        assert_eq!(f.text(), "hello brave new ");
+        assert!(f.can_undo());
+        f.undo();
+        assert_eq!(f.text(), "hello brave new world");
+        f.select_all();
+        assert_eq!(f.cut(), "hello brave new world");
+        assert!(f.is_empty());
+        // Controls stripped, content bounded.
+        f.insert("a\nb\u{0}c\td");
+        assert_eq!(f.text(), "abcd");
+        f.set_text("x".repeat(TextField::MAX_TEXT_BYTES + 100));
+        assert!(f.text().len() <= TextField::MAX_TEXT_BYTES);
+        let before = f.text().len();
+        f.insert("more");
+        assert_eq!(f.text().len(), before);
+        // delete_surrounding overflow-safe.
+        f.set_text("abcdef");
+        f.set_cursor(3, false);
+        f.delete_surrounding(usize::MAX, usize::MAX);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn button_keyboard_activation_and_label_bounds() {
+        let mut b = Button::new(WidgetId(1), "x".repeat(5000));
+        assert_eq!(b.label.chars().count(), 256);
+        assert!(b.is_enabled());
+        assert!(b.key_activate());
+        assert_eq!(b.state, ButtonState::Pressed);
+        b.key_release();
+        b.set_enabled(false);
+        assert!(!b.key_activate());
+        assert!(!b.focusable());
     }
 }

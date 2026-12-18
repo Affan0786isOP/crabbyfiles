@@ -177,6 +177,18 @@ fn i64_at(buf: &[u8], off: usize) -> Option<i64> {
         .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
 }
 
+/// Strip control/bidi characters from kernel/driver-supplied
+/// names (interface aliases are user-renamable; disk names come
+/// from the registry) and cap length, so they are safe in UI/logs.
+pub fn sanitize_io_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(256)
+        .collect()
+}
+
 /// NUL-terminated UTF-16 field of `units` code units at `off`.
 /// Lossy: a lone surrogate in an alias becomes U+FFFD rather
 /// than dropping the whole interface row.
@@ -192,7 +204,7 @@ fn wide_at(buf: &[u8], off: usize, units: usize) -> String {
         }
         v.push(u);
     }
-    String::from_utf16_lossy(&v).trim().to_string()
+    sanitize_io_name(String::from_utf16_lossy(&v).trim())
 }
 
 /// Parse a `MIB_IF_TABLE2` buffer as filled by `GetIfTable2`.
@@ -244,6 +256,14 @@ pub fn parse_mib_if_table2(buf: &[u8]) -> Result<Vec<WindowsNetInterface>, Strin
             continue;
         }
         let interface_index = get32(OFF_INDEX);
+        if out
+            .iter()
+            .any(|r: &WindowsNetInterface| r.interface_index == interface_index)
+        {
+            return Err(format!(
+                "MIB_IF_TABLE2 reports duplicate interface index {interface_index}"
+            ));
+        }
         let alias = wide_at(row, OFF_ALIAS, 257);
         let name = if !alias.is_empty() {
             alias
@@ -345,10 +365,12 @@ pub fn combine_disk_probes(
 ) -> Result<Vec<WindowsDiskCounters>, String> {
     let mut rows: Vec<WindowsDiskCounters> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
-    for probe in probes {
+    for probe in probes.into_iter().take(1024) {
         match probe {
             DiskProbe::Absent => {}
             DiskProbe::Present(c) => {
+                // Duplicate index: first wins (probes are our own
+                // enumeration; a repeat is not a missing disk).
                 if !rows.iter().any(|r| r.device_number == c.device_number) {
                     rows.push(c);
                 }
@@ -356,7 +378,14 @@ pub fn combine_disk_probes(
             DiskProbe::Failed {
                 device_number,
                 error,
-            } => failures.push(format!("PhysicalDrive{device_number}: {error}")),
+            } => {
+                if failures.len() < 16 {
+                    failures.push(format!(
+                        "PhysicalDrive{device_number}: {}",
+                        sanitize_io_name(&error)
+                    ));
+                }
+            }
         }
     }
     if !failures.is_empty() {
@@ -536,17 +565,25 @@ pub fn parse_iflist2(buf: &[u8]) -> Result<Vec<MacNetInterface>, String> {
             continue;
         }
         let interface_index = u16::from_le_bytes(msg[OFF_INDEX..OFF_INDEX + 2].try_into().unwrap());
+        if out
+            .iter()
+            .any(|r: &MacNetInterface| r.interface_index == interface_index)
+        {
+            return Err(format!(
+                "NET_RT_IFLIST2 reports duplicate interface index {interface_index}"
+            ));
+        }
         // sockaddr_dl follows the header: len, family, index,
         // type, nlen, alen, slen, then the name bytes.
         let mut name = String::new();
         if msglen > IF_MSGHDR2_SIZE + 8 {
             let sdl = &msg[IF_MSGHDR2_SIZE..];
-            if sdl[1] == AF_LINK {
+            // sdl_len must cover the fixed part + name and fit the
+            // record; otherwise the name bytes are not trustworthy.
+            if sdl[1] == AF_LINK && (sdl[0] as usize) <= sdl.len() && sdl[0] >= 8 {
                 let nlen = sdl[5] as usize;
-                if nlen > 0 && 8 + nlen <= sdl.len() {
-                    name = String::from_utf8_lossy(&sdl[8..8 + nlen])
-                        .trim()
-                        .to_string();
+                if nlen > 0 && 8 + nlen <= (sdl[0] as usize) {
+                    name = sanitize_io_name(String::from_utf8_lossy(&sdl[8..8 + nlen]).trim());
                 }
             }
         }
@@ -604,6 +641,15 @@ pub const MAC_DISK_STAT_KEYS: [&str; 6] = [
 /// non-negative: a driver missing counters is unreadable, not
 /// a zero row that would understate the total.
 pub fn mac_disk_counters(name: String, stats: &[(String, i64)]) -> Result<MacDiskCounters, String> {
+    let name = sanitize_io_name(&name);
+    if stats.len() > 1024 {
+        return Err(format!("{name}: Statistics dictionary implausibly large"));
+    }
+    for key in MAC_DISK_STAT_KEYS {
+        if stats.iter().filter(|(k, _)| k == key).count() > 1 {
+            return Err(format!("{name}: Statistics has duplicate \"{key}\""));
+        }
+    }
     let get = |key: &str| -> Result<u64, String> {
         let v = stats
             .iter()
@@ -1561,5 +1607,41 @@ mod tests {
             .unwrap_err()
             .contains("not available"));
         assert!(sample_macos_disks().unwrap_err().contains("not available"));
+    }
+
+    #[test]
+    fn hostile_system_io_inputs() {
+        assert_eq!(sanitize_io_name("eth\u{1b}[31m0\u{202e}"), "eth[31m0");
+        // Duplicate disk probe: first wins, one row.
+        let row = WindowsDiskCounters {
+            device_number: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            combine_disk_probes([DiskProbe::Present(row.clone()), DiskProbe::Present(row)])
+                .unwrap()
+                .len(),
+            1
+        );
+        // Duplicate statistics keys refused.
+        let mut stats: Vec<(String, i64)> = MAC_DISK_STAT_KEYS
+            .iter()
+            .map(|k| (k.to_string(), 1))
+            .collect();
+        stats.push((MAC_DISK_STAT_KEYS[0].to_string(), 2));
+        assert!(mac_disk_counters("disk0".into(), &stats).is_err());
+        // Undersized routing record refused; truncations no panic.
+        let mut buf = vec![0u8; 256];
+        buf[0..2].copy_from_slice(&161u16.to_le_bytes());
+        buf[3] = RTM_IFINFO2;
+        assert!(parse_iflist2(&buf).is_err());
+        for len in 0..buf.len() {
+            let _ = parse_iflist2(&buf[..len]);
+            let _ = parse_mib_if_table2(&buf[..len]);
+            let _ = parse_disk_performance(&buf[..len], 0);
+        }
+        let junk = vec![0xffu8; 4096];
+        let _ = parse_iflist2(&junk);
+        let _ = parse_mib_if_table2(&junk);
     }
 }

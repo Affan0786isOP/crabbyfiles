@@ -7,16 +7,19 @@ heartbeat) to the host over the virtio-serial port
 `docs/COMPATIBILITY.md` for the protocol and the honest
 capability model: heartbeat is always real; windows and
 clipboard are offered only when their seam files are
-maintained, because this build has no display protocol of
-its own and never invents window or clipboard contents.
+maintained. On X11 guests the agent enumerates windows
+natively (EWMH over the display socket); clipboard contents
+are never invented.
 
 ## Pieces
 
 - `crabby-guest-agent` — the agent binary (second bin target
   of `crates/crabby-compat`). Dry run unless `--execute`;
   `--probe` reports the guest environment.
-- `crabby-guest-sync.sh` — the seam operator. It pipes real
-  enumerator output (`wmctrl -l`, `swaymsg -t get_tree`,
+- `crabby-guest-sync.sh` — the seam operator. On X11 it runs
+  the agent's native EWMH enumerator (`feed --from x11`, real
+  focus, no `wmctrl` needed); on Sway/Hyprland it pipes real
+  enumerator output (`swaymsg -t get_tree`,
   `hyprctl clients -j`) into the agent's bounded feed
   producer, pipes clipboard-reader output (`xclip`,
   `xsel`, `wl-paste`) into the clipboard bridge, and applies
@@ -45,7 +48,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now crabby-guest-agent.service crabby-guest-sync.service
 ```
 
-The sync script auto-detects sway/Hyprland/wmctrl and
+The sync script auto-detects sway/Hyprland/x11 and
 wl-clipboard/xclip/xsel from the session environment.
 Override with a drop-in (`systemctl --user edit
 crabby-guest-sync.service`) passing explicit flags, e.g.
@@ -70,6 +73,7 @@ crabby-guest-agent --probe
   `docs/TESTING_BACKLOG.md`).
 - Drag-and-drop offers are recorded by the daemon, never
   materialized; there is no sync loop for them.
-- A native display-protocol enumerator/clipboard inside the
-  guest would replace these seams; until then the seams are
-  the honest surface.
+- The native enumerator covers X11/EWMH guests; a native
+  Wayland enumerator and native clipboard would replace the
+  remaining seams. No live guest X session has been verified
+  yet — evidence is a fixture X server in the unit tests.
