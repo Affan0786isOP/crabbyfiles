@@ -1327,12 +1327,41 @@ def test_smoke_scripts():
           f"(got {len(fixture)} problems)")
 
 
+def test_checker_strict_args(tmp):
+    # Bogus/repeated flags are usage errors (rc2), never silently
+    # ignored -- a typoed flag must not run the default check,
+    # and make-icon must not treat --bogus as an output dir.
+    for cmd in (
+        ["packaging/check-release-facts.py", "--bogus"],
+        ["packaging/check-release-facts.py", "--self-test", "extra"],
+        ["packaging/check-release-facts.py",
+         "--self-test", "--self-test"],
+        ["tools/check-i18n-parity.py", "--bogus"],
+        ["tools/check-i18n-parity.py", "--strict", "--strict"],
+        ["tools/make-icon.py", "--bogus"],
+        ["tools/make-icon.py", str(tmp / "icons"), "16", "16"],
+        ["tools/make-icon.py", str(tmp / "icons"), "99999"],
+        ["tools/make-icon.py", str(tmp / "icons"), "1_6"],
+    ):
+        proc = run([sys.executable] + cmd)
+        check(proc.returncode == 2 and "Traceback" not in proc.stderr,
+              f"strict args rc2: {' '.join(cmd)}")
+    check(not (ROOT / "--bogus").exists(),
+          "make-icon created no --bogus output directory")
+    proc = run([sys.executable, "tools/make-icon.py",
+                str(tmp / "icons"), "16"])
+    check(proc.returncode == 0
+          and (tmp / "icons/crabbyfiles-16.png").is_file(),
+          "make-icon valid invocation still writes the icon")
+
+
 def main():
     rows = catalog()
     check(len(rows) == 40, f"catalog has 40 rows (got {len(rows)})")
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
+        test_checker_strict_args(tmp)
         test_workflow_wiring()
         test_workflow_paths()
         test_qa_matrix()
