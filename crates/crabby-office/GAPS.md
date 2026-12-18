@@ -321,6 +321,28 @@ external dependencies, no telemetry):
   details) are still English-only, and document content is
   never translated.
 
+- **BOS refill depth (2026-12-18)**: Sheets gained the math/
+  trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
+  DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/
+  FLOOR.MATH, XOR/TRUE/FALSE/NA, CONCATENATE/TEXT (documented
+  format subset: sections, percent/currency/thousands,
+  ISO date/time codes, quoted literals; unknown formats are
+  `#VALUE!`, not guessed)/FIXED/DOLLAR/T/N/TYPE/ISNONTEXT/
+  CLEAN/ADDRESS, lazy CHOOSE/SWITCH, ROW/COLUMN/ROWS/COLUMNS,
+  ISREF/ISFORMULA/FORMULATEXT; SWITCH/XOR/CEILING.MATH/
+  FLOOR.MATH/ISFORMULA/FORMULATEXT/CONCAT carry `_xlfn.` in
+  .xlsx and strip back on import; MOD now takes the divisor's
+  sign as in Excel). Writer gained table-of-contents
+  generation/insertion (no page numbers — no true pagination)
+  and document statistics (words/chars/sentences/reading and
+  speaking minutes). Slides gained deck-wide find/replace
+  (shape text + notes, one undo step) and a presenter timing
+  plan from notes word counts. GUI buttons for TOC/stats/
+  deck find/timing and bus verbs for them are still owed;
+  ROW()/COLUMN() with no argument and bracket-relative R1C1
+  ADDRESS need a host cell the evaluator does not carry and
+  are honest `#VALUE!`.
+
 What does **not** exist — no compatibility is claimed:
 
 - **No fidelity claim**: import stays read-only (the

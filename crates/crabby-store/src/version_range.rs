@@ -1,0 +1,1044 @@
+//! Version ranges and optional/recommended dependencies.
+//!
+//! The signed manifest relations (`deps`, Leap-8) deliberately
+//! stopped at hard dependencies with an optional minimum
+//! version: "no optional or recommended dependencies and no
+//! version ranges beyond a minimum" (`README.md`). This module
+//! is that missing layer, as a pure planner over
+//! already-verified facts:
+//!
+//! * [`VersionRange`] — npm-style ranges over [`Version`]:
+//!   comparators (`>=`, `<=`, `>`, `<`, `=`, `!=`), bare exact
+//!   and partial/wildcard versions (`1.2`, `1.2.x`, `1.x`,
+//!   `*`), caret (`^1.2.3`, with the 0.x rules), tilde
+//!   (`~1.2.3`), hyphen ranges (`1.2.3 - 2.3.4`, partial ends
+//!   included), and `||` unions. Prerelease versions only match
+//!   a comparator set that names a prerelease of the same
+//!   `major.minor.patch` (the npm rule), so `>=1.0.0` never
+//!   silently selects `2.0.0-beta`.
+//! * [`plan_optional`] — given requested apps, declared
+//!   relations with a [`RelationKind`], the offered catalog
+//!   (app, version, bytes, revoked flag) and what is
+//!   installed, decide what else to include:
+//!   required relations must resolve inside their range or
+//!   block; recommended relations are included when they
+//!   resolve cleanly and skipped *with a named reason*
+//!   otherwise; optional relations are included only when the
+//!   caller opted in per app. A recommended/optional app that
+//!   conflicts with a required/installed app is skipped, never
+//!   allowed to break the required set. Cycles among included
+//!   apps block (required) or skip the closing edge
+//!   (recommended/optional). Download bytes are totalled and
+//!   checked against an optional budget: over-budget drops
+//!   optional first, then recommended, largest first, and
+//!   reports every drop; required apps are never dropped to
+//!   fit a budget — that is a blocker.
+//!
+//! Nothing here fetches, downloads or installs; the signed
+//! manifest remains the trust root and callers must only feed
+//! offers from a signature-verified manifest. Ranges are not
+//! (yet) signed manifest lines — a publisher-declared range
+//! would need a new signed line kind, which is host/manifest
+//! work, not something this planner can bless on its own.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::Version;
+
+/// Longest range text accepted.
+pub const MAX_RANGE_TEXT_LEN: usize = 512;
+/// Most comparator sets (`||` alternatives) in one range.
+pub const MAX_RANGE_ALTERNATIVES: usize = 16;
+/// Most comparators in one set.
+pub const MAX_RANGE_COMPARATORS: usize = 32;
+/// Most relations one optional plan will consider.
+pub const MAX_OPTIONAL_RELATIONS: usize = 4_096;
+/// Most apps one optional plan will include.
+pub const MAX_OPTIONAL_APPS: usize = 1_024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+impl Op {
+    fn label(self) -> &'static str {
+        match self {
+            Op::Eq => "=",
+            Op::Ne => "!=",
+            Op::Gt => ">",
+            Op::Ge => ">=",
+            Op::Lt => "<",
+            Op::Le => "<=",
+        }
+    }
+    fn test(self, ord: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::*;
+        match self {
+            Op::Eq => ord == Equal,
+            Op::Ne => ord != Equal,
+            Op::Gt => ord == Greater,
+            Op::Ge => ord != Less,
+            Op::Lt => ord == Less,
+            Op::Le => ord != Greater,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Comparator {
+    op: Op,
+    version: Version,
+}
+
+/// A parsed version range: a union (`||`) of comparator sets
+/// (AND). An empty set matches any non-prerelease version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionRange {
+    alternatives: Vec<Vec<Comparator>>,
+    raw: String,
+}
+
+fn make_version(parts: [u64; 3], prerelease: Vec<String>) -> Version {
+    let mut raw = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+    if !prerelease.is_empty() {
+        raw.push('-');
+        raw.push_str(&prerelease.join("."));
+    }
+    Version {
+        parts,
+        prerelease,
+        raw,
+    }
+}
+
+/// Parse a partial version: `1`, `1.2`, `1.2.3`, `1.2.x`,
+/// `1.2.3-beta.1`. Returns (parts, specified count, prerelease);
+/// unspecified/wildcard parts are 0.
+fn parse_partial(text: &str) -> Option<([u64; 3], usize, Vec<String>)> {
+    let text = text.trim().trim_start_matches('v');
+    if text.is_empty() || text.len() > 64 {
+        return None;
+    }
+    let (core, pre) = match text.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (text, None),
+    };
+    let mut parts = [0u64; 3];
+    let mut specified = 0usize;
+    for (i, piece) in core.split('.').enumerate() {
+        if i >= 3 {
+            return None;
+        }
+        if matches!(piece, "x" | "X" | "*") {
+            break;
+        }
+        if piece.is_empty()
+            || !piece.bytes().all(|b| b.is_ascii_digit())
+            || (piece.len() > 1 && piece.starts_with('0'))
+        {
+            return None;
+        }
+        parts[i] = piece.parse().ok()?;
+        specified = i + 1;
+    }
+    if specified == 0 {
+        // Bare wildcard: "*" / "x".
+        if matches!(core, "*" | "x" | "X") && pre.is_none() {
+            return Some((parts, 0, Vec::new()));
+        }
+        return None;
+    }
+    let prerelease = match pre {
+        None => Vec::new(),
+        Some(p) => {
+            if specified != 3 || p.is_empty() {
+                return None;
+            }
+            let ids: Vec<String> = p.split('.').map(|s| s.to_string()).collect();
+            if ids.iter().any(|id| {
+                id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) {
+                return None;
+            }
+            ids
+        }
+    };
+    Some((parts, specified, prerelease))
+}
+
+fn bump(parts: [u64; 3], index: usize) -> Option<[u64; 3]> {
+    let mut out = parts;
+    out[index] = out[index].checked_add(1)?;
+    for slot in out.iter_mut().skip(index + 1) {
+        *slot = 0;
+    }
+    Some(out)
+}
+
+fn parse_comparator(token: &str) -> Option<Vec<Comparator>> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Some(Vec::new());
+    }
+    if let Some(rest) = token.strip_prefix('^') {
+        let (parts, specified, pre) = parse_partial(rest)?;
+        if specified == 0 {
+            return Some(Vec::new());
+        }
+        // Caret: compatible with the left-most non-zero part;
+        // partial forms widen (npm rules).
+        let upper_index = if parts[0] > 0 || specified == 1 {
+            0
+        } else if parts[1] > 0 || specified == 2 {
+            1
+        } else {
+            2
+        };
+        return Some(vec![
+            Comparator {
+                op: Op::Ge,
+                version: make_version(parts, pre),
+            },
+            Comparator {
+                op: Op::Lt,
+                version: make_version(bump(parts, upper_index)?, Vec::new()),
+            },
+        ]);
+    }
+    if let Some(rest) = token.strip_prefix('~') {
+        let (parts, specified, pre) = parse_partial(rest)?;
+        if specified == 0 {
+            return Some(Vec::new());
+        }
+        let upper_index = if specified == 1 { 0 } else { 1 };
+        return Some(vec![
+            Comparator {
+                op: Op::Ge,
+                version: make_version(parts, pre),
+            },
+            Comparator {
+                op: Op::Lt,
+                version: make_version(bump(parts, upper_index)?, Vec::new()),
+            },
+        ]);
+    }
+    for (prefix, op) in [
+        (">=", Op::Ge),
+        ("<=", Op::Le),
+        ("!=", Op::Ne),
+        (">", Op::Gt),
+        ("<", Op::Lt),
+        ("=", Op::Eq),
+    ] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            let (parts, specified, pre) = parse_partial(rest)?;
+            if specified == 0 {
+                return None; // ">=*" is nonsense, refuse
+            }
+            if specified == 3 {
+                return Some(vec![Comparator {
+                    op,
+                    version: make_version(parts, pre),
+                }]);
+            }
+            // Partial with an operator (npm): >=1.2 := >=1.2.0,
+            // >1.2 := >=1.3.0, <1.2 := <1.2.0, <=1.2 := <1.3.0,
+            // =1.2 := >=1.2.0 <1.3.0, !=1.2 is refused (no
+            // honest single-set form).
+            let low = make_version(parts, Vec::new());
+            let high = make_version(bump(parts, specified - 1)?, Vec::new());
+            return Some(match op {
+                Op::Ge => vec![Comparator {
+                    op: Op::Ge,
+                    version: low,
+                }],
+                Op::Gt => vec![Comparator {
+                    op: Op::Ge,
+                    version: high,
+                }],
+                Op::Lt => vec![Comparator {
+                    op: Op::Lt,
+                    version: low,
+                }],
+                Op::Le => vec![Comparator {
+                    op: Op::Lt,
+                    version: high,
+                }],
+                Op::Eq => vec![
+                    Comparator {
+                        op: Op::Ge,
+                        version: low,
+                    },
+                    Comparator {
+                        op: Op::Lt,
+                        version: high,
+                    },
+                ],
+                Op::Ne => return None,
+            });
+        }
+    }
+    // Bare partial / wildcard / exact.
+    let (parts, specified, pre) = parse_partial(token)?;
+    if specified == 0 {
+        return Some(Vec::new());
+    }
+    if specified == 3 {
+        return Some(vec![Comparator {
+            op: Op::Eq,
+            version: make_version(parts, pre),
+        }]);
+    }
+    Some(vec![
+        Comparator {
+            op: Op::Ge,
+            version: make_version(parts, Vec::new()),
+        },
+        Comparator {
+            op: Op::Lt,
+            version: make_version(bump(parts, specified - 1)?, Vec::new()),
+        },
+    ])
+}
+
+impl VersionRange {
+    pub fn parse(text: &str) -> Option<Self> {
+        let raw = text.trim().to_string();
+        if raw.is_empty() || raw.len() > MAX_RANGE_TEXT_LEN {
+            return None;
+        }
+        let mut alternatives: Vec<Vec<Comparator>> = Vec::new();
+        for alt in raw.split("||") {
+            if alternatives.len() >= MAX_RANGE_ALTERNATIVES {
+                return None;
+            }
+            let alt = alt.trim();
+            if alt.is_empty() {
+                return None;
+            }
+            let mut comparators: Vec<Comparator> = Vec::new();
+            // Hyphen range: "1.2.3 - 2.3" (spaces required, so
+            // prerelease hyphens are never mistaken for it).
+            if let Some((lo, hi)) = alt.split_once(" - ") {
+                let (lo_parts, lo_spec, lo_pre) = parse_partial(lo.trim())?;
+                let (hi_parts, hi_spec, hi_pre) = parse_partial(hi.trim())?;
+                if lo_spec == 0 || hi_spec == 0 {
+                    return None;
+                }
+                comparators.push(Comparator {
+                    op: Op::Ge,
+                    version: make_version(lo_parts, lo_pre),
+                });
+                if hi_spec == 3 {
+                    comparators.push(Comparator {
+                        op: Op::Le,
+                        version: make_version(hi_parts, hi_pre),
+                    });
+                } else {
+                    comparators.push(Comparator {
+                        op: Op::Lt,
+                        version: make_version(bump(hi_parts, hi_spec - 1)?, Vec::new()),
+                    });
+                }
+            } else {
+                for token in alt.split(|c: char| c.is_whitespace() || c == ',') {
+                    if token.is_empty() {
+                        continue;
+                    }
+                    comparators.extend(parse_comparator(token)?);
+                    if comparators.len() > MAX_RANGE_COMPARATORS {
+                        return None;
+                    }
+                }
+            }
+            alternatives.push(comparators);
+        }
+        if alternatives.is_empty() {
+            return None;
+        }
+        Some(Self { alternatives, raw })
+    }
+
+    /// The `*` range (any release version).
+    pub fn any() -> Self {
+        Self {
+            alternatives: vec![Vec::new()],
+            raw: "*".into(),
+        }
+    }
+
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn is_any(&self) -> bool {
+        self.alternatives.iter().all(|a| a.is_empty())
+    }
+
+    pub fn matches(&self, version: &Version) -> bool {
+        self.alternatives.iter().any(|set| {
+            if !set.iter().all(|c| c.op.test(version.cmp(&c.version))) {
+                return false;
+            }
+            // Prerelease gate (npm): a prerelease version only
+            // matches a set naming a prerelease of the same
+            // major.minor.patch.
+            if version.prerelease.is_empty() {
+                return true;
+            }
+            set.iter()
+                .any(|c| !c.version.prerelease.is_empty() && c.version.parts == version.parts)
+        })
+    }
+
+    /// Canonical comparator text, e.g. `>=1.2.0 <2.0.0 || =3.0.0`.
+    pub fn canonical(&self) -> String {
+        self.alternatives
+            .iter()
+            .map(|set| {
+                if set.is_empty() {
+                    "*".to_string()
+                } else {
+                    set.iter()
+                        .map(|c| format!("{}{}", c.op.label(), c.version.raw))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" || ")
+    }
+}
+
+/// How strongly an app wants another app present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RelationKind {
+    /// Must resolve in range or the plan blocks.
+    Required,
+    /// Included when it resolves cleanly; skipped with a
+    /// named reason otherwise.
+    Recommended,
+    /// Included only when the caller opted in for that app.
+    Optional,
+}
+
+impl RelationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            RelationKind::Required => "required",
+            RelationKind::Recommended => "recommended",
+            RelationKind::Optional => "optional",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangedRelation {
+    pub app_id: String,
+    pub dependency: String,
+    pub kind: RelationKind,
+    /// Range text as declared; parsed by the planner so a
+    /// malformed range is a named blocker/skip, not a panic.
+    pub range: String,
+}
+
+/// One offered build from a verified manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferedApp {
+    pub app_id: String,
+    pub version: Version,
+    pub size_bytes: u64,
+    pub revoked: bool,
+    pub conflicts_with: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptionalPolicy {
+    /// Apps the caller opted into for optional relations.
+    pub opt_in: BTreeSet<String>,
+    /// Download budget; `None` = unbounded.
+    pub max_download_bytes: Option<u64>,
+    /// Include recommended relations (default true via
+    /// [`OptionalPolicy::new`]; a derived `Default` has this
+    /// false, which reads as "required + opted-in only").
+    pub include_recommended: bool,
+}
+
+impl OptionalPolicy {
+    pub fn new() -> Self {
+        Self {
+            opt_in: BTreeSet::new(),
+            max_download_bytes: None,
+            include_recommended: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InclusionAction {
+    Install,
+    Update,
+    AlreadySatisfied,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncludedApp {
+    pub app_id: String,
+    pub version: Version,
+    pub action: InclusionAction,
+    pub download_bytes: u64,
+    /// Strongest relation kind that pulled this app in
+    /// (`Required` for directly requested apps).
+    pub kind: RelationKind,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedApp {
+    pub app_id: String,
+    pub kind: RelationKind,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptionalPlan {
+    /// Dependencies before dependents.
+    pub included: Vec<IncludedApp>,
+    pub skipped: Vec<SkippedApp>,
+    pub blockers: Vec<String>,
+    pub total_download_bytes: u64,
+}
+
+impl OptionalPlan {
+    pub fn can_proceed(&self) -> bool {
+        self.blockers.is_empty() && !self.included.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if !self.blockers.is_empty() {
+            return format!(
+                "cannot resolve: {} blocker(s); first: {}",
+                self.blockers.len(),
+                self.blockers[0]
+            );
+        }
+        format!(
+            "{} app(s) included ({} download bytes), {} skipped",
+            self.included.len(),
+            self.total_download_bytes,
+            self.skipped.len()
+        )
+    }
+}
+
+/// Plan requested apps plus their ranged relations. See the
+/// module docs for the inclusion discipline.
+pub fn plan_optional(
+    requested: &[String],
+    relations: &[RangedRelation],
+    offered: &[OfferedApp],
+    installed: &[(String, Version)],
+    policy: &OptionalPolicy,
+) -> OptionalPlan {
+    let mut plan = OptionalPlan::default();
+    if relations.len() > MAX_OPTIONAL_RELATIONS {
+        plan.blockers.push(format!(
+            "{} relations exceeds the {MAX_OPTIONAL_RELATIONS} cap",
+            relations.len()
+        ));
+        return plan;
+    }
+    let offered_map: HashMap<&str, &OfferedApp> =
+        offered.iter().map(|o| (o.app_id.as_str(), o)).collect();
+    let installed_map: HashMap<&str, &Version> =
+        installed.iter().map(|(id, v)| (id.as_str(), v)).collect();
+    let mut relations_by_app: BTreeMap<&str, Vec<&RangedRelation>> = BTreeMap::new();
+    for relation in relations {
+        relations_by_app
+            .entry(relation.app_id.as_str())
+            .or_default()
+            .push(relation);
+    }
+
+    // Resolve one app against a range: Ok((version, action,
+    // bytes)) or Err(reason). Installed-in-range wins over a
+    // download; an offered build must be in range, unrevoked,
+    // and not a downgrade of an installed build.
+    let resolve =
+        |app: &str, range: &VersionRange| -> Result<(Version, InclusionAction, u64), String> {
+            if let Some(version) = installed_map.get(app) {
+                if range.matches(version) {
+                    return Ok(((*version).clone(), InclusionAction::AlreadySatisfied, 0));
+                }
+            }
+            let Some(offer) = offered_map.get(app) else {
+                return Err(format!("{app} is not offered and not installed in range"));
+            };
+            if offer.revoked {
+                return Err(format!("{app} {} is revoked", offer.version.raw));
+            }
+            if !range.matches(&offer.version) {
+                return Err(format!(
+                    "{app} {} is outside range {}",
+                    offer.version.raw,
+                    range.raw()
+                ));
+            }
+            if let Some(version) = installed_map.get(app) {
+                if offer.version < **version {
+                    return Err(format!(
+                        "{app} offered {} would downgrade installed {}",
+                        offer.version.raw, version.raw
+                    ));
+                }
+                return Ok((
+                    offer.version.clone(),
+                    InclusionAction::Update,
+                    offer.size_bytes,
+                ));
+            }
+            Ok((
+                offer.version.clone(),
+                InclusionAction::Install,
+                offer.size_bytes,
+            ))
+        };
+
+    // Worklist of (app, kind, reason, range). Required edges
+    // are processed first by sorting each expansion round.
+    #[derive(Clone)]
+    struct Want {
+        app: String,
+        kind: RelationKind,
+        reason: String,
+        range: VersionRange,
+    }
+    let mut included: BTreeMap<String, IncludedApp> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut visiting: Vec<String> = Vec::new();
+
+    fn visit(
+        want: Want,
+        relations_by_app: &BTreeMap<&str, Vec<&RangedRelation>>,
+        offered_map: &HashMap<&str, &OfferedApp>,
+        installed_map: &HashMap<&str, &Version>,
+        policy: &OptionalPolicy,
+        resolve: &dyn Fn(&str, &VersionRange) -> Result<(Version, InclusionAction, u64), String>,
+        included: &mut BTreeMap<String, IncludedApp>,
+        order: &mut Vec<String>,
+        visiting: &mut Vec<String>,
+        plan: &mut OptionalPlan,
+    ) {
+        if let Some(existing) = included.get_mut(&want.app) {
+            // Already in: strengthen the recorded kind, and a
+            // required range the included version violates is
+            // a blocker (two requirers disagree).
+            if want.kind < existing.kind {
+                existing.kind = want.kind;
+            }
+            if want.kind == RelationKind::Required && !want.range.matches(&existing.version) {
+                plan.blockers.push(format!(
+                    "{} {} does not satisfy required range {} ({})",
+                    want.app,
+                    existing.version.raw,
+                    want.range.raw(),
+                    want.reason
+                ));
+            }
+            return;
+        }
+        if visiting.contains(&want.app) {
+            let cycle = format!("dependency cycle through {}", want.app);
+            match want.kind {
+                RelationKind::Required => plan.blockers.push(cycle),
+                kind => plan.skipped.push(SkippedApp {
+                    app_id: want.app.clone(),
+                    kind,
+                    reason: cycle,
+                }),
+            }
+            return;
+        }
+        if included.len() >= MAX_OPTIONAL_APPS {
+            plan.blockers
+                .push(format!("plan exceeds the {MAX_OPTIONAL_APPS} app cap"));
+            return;
+        }
+        let (version, action, bytes) = match resolve(&want.app, &want.range) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                match want.kind {
+                    RelationKind::Required => plan.blockers.push(reason),
+                    kind => plan.skipped.push(SkippedApp {
+                        app_id: want.app.clone(),
+                        kind,
+                        reason,
+                    }),
+                }
+                return;
+            }
+        };
+        // Conflict gate: a non-required app conflicting with
+        // anything already included or installed is skipped;
+        // a required conflict blocks.
+        let conflicts: Vec<String> = offered_map
+            .get(want.app.as_str())
+            .map(|o| o.conflicts_with.clone())
+            .unwrap_or_default();
+        for other in &conflicts {
+            if included.contains_key(other)
+                || visiting.contains(other)
+                || installed_map.contains_key(other.as_str())
+            {
+                let reason = format!("{} conflicts with {other}", want.app);
+                match want.kind {
+                    RelationKind::Required => plan.blockers.push(reason),
+                    kind => plan.skipped.push(SkippedApp {
+                        app_id: want.app.clone(),
+                        kind,
+                        reason,
+                    }),
+                }
+                return;
+            }
+        }
+        visiting.push(want.app.clone());
+        // Expand relations, strongest first for determinism.
+        let mut edges: Vec<&RangedRelation> = relations_by_app
+            .get(want.app.as_str())
+            .cloned()
+            .unwrap_or_default();
+        edges.sort_by_key(|e| (e.kind, e.dependency.clone()));
+        for edge in edges {
+            let take = match edge.kind {
+                RelationKind::Required => true,
+                RelationKind::Recommended => policy.include_recommended,
+                RelationKind::Optional => policy.opt_in.contains(&edge.dependency),
+            };
+            if !take {
+                plan.skipped.push(SkippedApp {
+                    app_id: edge.dependency.clone(),
+                    kind: edge.kind,
+                    reason: format!(
+                        "{} relation of {} not taken ({})",
+                        edge.kind.label(),
+                        want.app,
+                        if edge.kind == RelationKind::Optional {
+                            "not opted in"
+                        } else {
+                            "recommended relations disabled"
+                        }
+                    ),
+                });
+                continue;
+            }
+            let Some(range) = VersionRange::parse(&edge.range) else {
+                let reason = format!(
+                    "malformed range {:?} on {} -> {}",
+                    edge.range, edge.app_id, edge.dependency
+                );
+                match edge.kind {
+                    RelationKind::Required => plan.blockers.push(reason),
+                    kind => plan.skipped.push(SkippedApp {
+                        app_id: edge.dependency.clone(),
+                        kind,
+                        reason,
+                    }),
+                }
+                continue;
+            };
+            visit(
+                Want {
+                    app: edge.dependency.clone(),
+                    kind: edge.kind,
+                    reason: format!(
+                        "{} {} of {} ({})",
+                        edge.kind.label(),
+                        edge.dependency,
+                        want.app,
+                        edge.range
+                    ),
+                    range,
+                },
+                relations_by_app,
+                offered_map,
+                installed_map,
+                policy,
+                resolve,
+                included,
+                order,
+                visiting,
+                plan,
+            );
+        }
+        visiting.pop();
+        included.insert(
+            want.app.clone(),
+            IncludedApp {
+                app_id: want.app.clone(),
+                version,
+                action,
+                download_bytes: bytes,
+                kind: want.kind,
+                reason: want.reason,
+            },
+        );
+        order.push(want.app);
+    }
+
+    for app in requested {
+        visit(
+            Want {
+                app: app.clone(),
+                kind: RelationKind::Required,
+                reason: format!("requested {app}"),
+                range: VersionRange::any(),
+            },
+            &relations_by_app,
+            &offered_map,
+            &installed_map,
+            policy,
+            &resolve,
+            &mut included,
+            &mut order,
+            &mut visiting,
+            &mut plan,
+        );
+    }
+
+    // Budget: drop optional, then recommended, largest first.
+    // Required apps are never dropped; if they alone exceed
+    // the budget that is a blocker with the numbers.
+    if let Some(budget) = policy.max_download_bytes {
+        let total = |included: &BTreeMap<String, IncludedApp>| -> u64 {
+            included.values().map(|a| a.download_bytes).sum()
+        };
+        for kind in [RelationKind::Optional, RelationKind::Recommended] {
+            while total(&included) > budget {
+                let victim = included
+                    .values()
+                    .filter(|a| a.kind == kind && a.download_bytes > 0)
+                    .max_by(|a, b| {
+                        a.download_bytes
+                            .cmp(&b.download_bytes)
+                            .then_with(|| a.app_id.cmp(&b.app_id))
+                    })
+                    .map(|a| a.app_id.clone());
+                let Some(victim) = victim else { break };
+                let dropped = included.remove(&victim).unwrap();
+                order.retain(|id| id != &victim);
+                plan.skipped.push(SkippedApp {
+                    app_id: victim,
+                    kind,
+                    reason: format!(
+                        "dropped to fit download budget ({budget} bytes); was {} bytes",
+                        dropped.download_bytes
+                    ),
+                });
+            }
+        }
+        if total(&included) > budget {
+            plan.blockers.push(format!(
+                "required apps alone download {} bytes, over the {budget} byte budget",
+                total(&included)
+            ));
+        }
+    }
+
+    plan.included = order.iter().filter_map(|id| included.remove(id)).collect();
+    plan.total_download_bytes = plan.included.iter().map(|a| a.download_bytes).sum();
+    plan.blockers.sort();
+    plan.blockers.dedup();
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+    fn matches(range: &str, version: &str) -> bool {
+        VersionRange::parse(range).unwrap().matches(&v(version))
+    }
+
+    #[test]
+    fn range_forms() {
+        assert!(matches("*", "9.9.9"));
+        assert!(!matches("*", "9.9.9-beta"));
+        assert!(matches("1.2.3", "1.2.3"));
+        assert!(!matches("1.2.3", "1.2.4"));
+        assert!(matches("1.2", "1.2.9"));
+        assert!(!matches("1.2", "1.3.0"));
+        assert!(matches("1.x", "1.9.0"));
+        assert!(matches("^1.2.3", "1.9.0"));
+        assert!(!matches("^1.2.3", "2.0.0"));
+        assert!(matches("^0.2.3", "0.2.9"));
+        assert!(!matches("^0.2.3", "0.3.0"));
+        assert!(matches("^0.0.3", "0.0.3"));
+        assert!(!matches("^0.0.3", "0.0.4"));
+        assert!(matches("~1.2.3", "1.2.9"));
+        assert!(!matches("~1.2.3", "1.3.0"));
+        assert!(matches("~1", "1.9.0"));
+        assert!(!matches("~1", "2.0.0"));
+        assert!(matches(">=1.2.0 <2.0.0", "1.5.0"));
+        assert!(!matches(">=1.2.0 <2.0.0", "2.0.0"));
+        assert!(matches("1.2.3 - 2.3", "2.3.9"));
+        assert!(!matches("1.2.3 - 2.3", "2.4.0"));
+        assert!(matches("<1.0.0 || >=2.0.0", "2.1.0"));
+        assert!(!matches("<1.0.0 || >=2.0.0", "1.5.0"));
+        assert!(matches("!=1.2.3", "1.2.4"));
+        assert!(matches(">1.2", "1.3.0"));
+        assert!(!matches(">1.2", "1.2.9"));
+        assert!(matches("<=1.2", "1.2.9"));
+        // Prerelease gate.
+        assert!(!matches(">=1.0.0", "2.0.0-beta"));
+        assert!(matches(">=2.0.0-alpha", "2.0.0-beta"));
+        assert!(!matches(">=2.0.0-alpha", "2.0.1-beta"));
+        assert!(VersionRange::parse("").is_none());
+        assert!(VersionRange::parse(">=*").is_none());
+        assert!(VersionRange::parse("banana").is_none());
+        assert_eq!(
+            VersionRange::parse("^1.2.3").unwrap().canonical(),
+            ">=1.2.3 <2.0.0"
+        );
+    }
+
+    fn offer(app: &str, version: &str, bytes: u64) -> OfferedApp {
+        OfferedApp {
+            app_id: app.into(),
+            version: v(version),
+            size_bytes: bytes,
+            revoked: false,
+            conflicts_with: vec![],
+        }
+    }
+    fn rel(app: &str, dep: &str, kind: RelationKind, range: &str) -> RangedRelation {
+        RangedRelation {
+            app_id: app.into(),
+            dependency: dep.into(),
+            kind,
+            range: range.into(),
+        }
+    }
+
+    #[test]
+    fn optional_recommended_required_discipline() {
+        let offered = vec![
+            offer("editor", "2.0.0", 100),
+            offer("spell", "1.5.0", 10),
+            offer("themes", "3.0.0", 50),
+            offer("linter", "0.9.0", 10),
+        ];
+        let relations = vec![
+            rel("editor", "spell", RelationKind::Required, "^1.0.0"),
+            rel("editor", "themes", RelationKind::Optional, "*"),
+            rel("editor", "linter", RelationKind::Recommended, ">=1.0.0"),
+        ];
+        // linter is out of range: recommended skips with a
+        // reason; themes not opted in: skipped.
+        let plan = plan_optional(
+            &["editor".into()],
+            &relations,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(plan.can_proceed(), "{}", plan.summary());
+        let ids: Vec<&str> = plan.included.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, ["spell", "editor"]); // dependency first
+        assert_eq!(plan.skipped.len(), 2);
+        assert!(plan.skipped.iter().any(|s| s.app_id == "linter"));
+        // Opting in pulls themes.
+        let mut policy = OptionalPolicy::new();
+        policy.opt_in.insert("themes".into());
+        let plan = plan_optional(&["editor".into()], &relations, &offered, &[], &policy);
+        assert!(plan.included.iter().any(|a| a.app_id == "themes"));
+        // Required out of range blocks.
+        let bad = vec![rel("editor", "linter", RelationKind::Required, ">=1.0.0")];
+        let plan = plan_optional(
+            &["editor".into()],
+            &bad,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(!plan.blockers.is_empty());
+        // Installed in range satisfies without download.
+        let plan = plan_optional(
+            &["editor".into()],
+            &relations[..1],
+            &offered,
+            &[("spell".into(), v("1.2.0"))],
+            &OptionalPolicy::new(),
+        );
+        let spell = plan.included.iter().find(|a| a.app_id == "spell").unwrap();
+        assert_eq!(spell.action, InclusionAction::AlreadySatisfied);
+        assert_eq!(spell.download_bytes, 0);
+    }
+
+    #[test]
+    fn budget_drops_optional_then_recommended_never_required() {
+        let offered = vec![
+            offer("app", "1.0.0", 100),
+            offer("rec", "1.0.0", 80),
+            offer("opt", "1.0.0", 60),
+        ];
+        let relations = vec![
+            rel("app", "rec", RelationKind::Recommended, "*"),
+            rel("app", "opt", RelationKind::Optional, "*"),
+        ];
+        let mut policy = OptionalPolicy::new();
+        policy.opt_in.insert("opt".into());
+        policy.max_download_bytes = Some(150);
+        let plan = plan_optional(&["app".into()], &relations, &offered, &[], &policy);
+        assert!(plan.can_proceed(), "{}", plan.summary());
+        assert!(plan.total_download_bytes <= 150);
+        assert!(plan.included.iter().any(|a| a.app_id == "app"));
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("download budget")));
+        // Required alone over budget blocks.
+        policy.max_download_bytes = Some(50);
+        let plan = plan_optional(&["app".into()], &relations, &offered, &[], &policy);
+        assert!(!plan.blockers.is_empty());
+    }
+
+    #[test]
+    fn cycles_and_conflicts() {
+        let offered = vec![offer("a", "1.0.0", 1), offer("b", "1.0.0", 1)];
+        let relations = vec![
+            rel("a", "b", RelationKind::Required, "*"),
+            rel("b", "a", RelationKind::Required, "*"),
+        ];
+        let plan = plan_optional(
+            &["a".into()],
+            &relations,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(plan.blockers.iter().any(|b| b.contains("cycle")));
+        // Recommended conflict skips instead of blocking.
+        let mut conflicting = offer("c", "1.0.0", 1);
+        conflicting.conflicts_with = vec!["a".into()];
+        let offered = vec![offer("a", "1.0.0", 1), conflicting];
+        let relations = vec![rel("a", "c", RelationKind::Recommended, "*")];
+        let plan = plan_optional(
+            &["a".into()],
+            &relations,
+            &offered,
+            &[],
+            &OptionalPolicy::new(),
+        );
+        assert!(plan.can_proceed(), "{}", plan.summary());
+        assert!(plan.skipped.iter().any(|s| s.reason.contains("conflicts")));
+    }
+}

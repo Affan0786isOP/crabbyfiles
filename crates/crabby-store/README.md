@@ -236,6 +236,21 @@ line. The CLI `--download --install-dir` path installs into
 an arbitrary root without recording store state, so it does
 not journal. Nothing executes an installer.
 
+## Version ranges and optional dependencies (BOS refill)
+
+`src/version_range.rs` adds the layer the signed relations
+stopped short of: npm-style version ranges (comparators,
+partial/wildcard, caret/tilde with the 0.x rules, hyphen
+ranges, `||` unions, the prerelease gate) and a pure
+optional/recommended dependency planner over verified offers
+(required blocks, recommended skips with a named reason,
+optional only on opt-in, conflicts/cycles handled, download
+budget drops optional then recommended and never required).
+Ranges are not signed manifest lines yet: a publisher-declared
+range needs a new signed line kind, and GUI/bus wiring is
+still owed. Nothing here downloads or installs.
+
+
 ## Tests
 
 ```sh

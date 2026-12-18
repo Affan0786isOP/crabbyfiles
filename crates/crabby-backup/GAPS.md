@@ -83,7 +83,16 @@ Honest limits / not yet:
   `.crabenc` export layer only (PBKDF2-HMAC-SHA256, not
   memory-hard; no recovery key).
 - **Dedup is per job.** Two jobs backing up the same content
-  each keep their own chunk store. Chunk existence is trusted
+  each keep their own chunk store. `src/shared_store.rs`
+  (BOS refill 2026-12-18) is the pure cross-job planner for
+  that gap: per-job inventories (adapted from manifests),
+  exact union/saving/reclaim attribution, corrupt-chunk
+  (same hash, two lengths) and malformed-input blockers,
+  legacy unchunked bytes excluded from the saving, a
+  saving-floor verdict, and ordered verify/copy/verify/
+  repoint/retire-last steps with a confirmation fingerprint.
+  It copies and deletes nothing; executing a migration, GUI
+  wiring and bus registration are still owed. Chunk existence is trusted
   by size at ingest; Verify re-hashes every chunk, which is
   where store bit-rot is caught. GC execute is CLI/GUI only,
   deliberately not an agent verb.

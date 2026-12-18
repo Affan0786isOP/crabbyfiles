@@ -69,8 +69,8 @@ pub use sheet::{
     valid_defined_name, AutoFilter, CellAddr, CellValue, ColumnFilter, CustomCriterion, FilterOp,
     NamedRange, Sheet, SheetClipboard,
 };
-pub use slides::{Deck, Shape, ShapeKind, Slide};
-pub use writer::{Block, Document, Paragraph, Run};
+pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
+pub use writer::{Block, Document, DocumentStats, Paragraph, Run};
 
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).

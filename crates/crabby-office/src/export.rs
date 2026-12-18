@@ -1074,6 +1074,13 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "VAR.S"
                         | "VAR.P"
                         | "FORECAST.LINEAR"
+                        | "SWITCH"
+                        | "XOR"
+                        | "CEILING.MATH"
+                        | "FLOOR.MATH"
+                        | "ISFORMULA"
+                        | "FORMULATEXT"
+                        | "CONCAT"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -5280,7 +5287,7 @@ mod tests {
         // String literals and longer identifiers are untouched.
         assert_eq!(
             xlsx_formula_text("CONCAT(\"XLOOKUP(\",A1)"),
-            "CONCAT(\"XLOOKUP(\",A1)"
+            "_xlfn.CONCAT(\"XLOOKUP(\",A1)"
         );
         assert_eq!(xlsx_formula_text("MYXLOOKUP(A1)"), "MYXLOOKUP(A1)");
         assert_eq!(
