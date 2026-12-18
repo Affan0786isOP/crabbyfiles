@@ -43,8 +43,14 @@ fn read_bounded(path: &Path) -> Option<String> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
+    // Read cap+1 bytes so oversize is proven, not truncated
+    // into a parseable prefix: anything larger than the cap
+    // is corrupt or forged and loads as defaults whole.
     let mut buf = Vec::new();
-    file.take(MAX_PREFS_BYTES).read_to_end(&mut buf).ok()?;
+    file.take(MAX_PREFS_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_PREFS_BYTES {
+        return None;
+    }
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -465,6 +471,17 @@ mod hostile_tests {
         if made {
             assert_eq!(GreeterPrefs::load_from(&fifo), GreeterPrefs::default());
         }
+        // An oversized prefs file loads as defaults whole,
+        // never truncated into a parseable prefix; exactly at
+        // the cap still loads.
+        let big = base.join("big-prefs.txt");
+        let mut text = marked.serialize();
+        text.push_str(&"#".repeat(MAX_PREFS_BYTES as usize + 1 - text.len()));
+        std::fs::write(&big, &text).unwrap();
+        assert_eq!(GreeterPrefs::load_from(&big), GreeterPrefs::default());
+        text.truncate(MAX_PREFS_BYTES as usize);
+        std::fs::write(&big, &text).unwrap();
+        assert_eq!(GreeterPrefs::load_from(&big), marked);
         // Plain parent still saves and loads.
         let plain = base.join("plain").join("prefs.txt");
         prefs.save_to(&plain).unwrap();
