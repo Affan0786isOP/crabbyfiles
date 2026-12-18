@@ -160,8 +160,10 @@ pub struct SystemSummary {
     pub running_count: usize,
 }
 
-/// Process metadata. `cmdline` is empty unless the caller
-/// holds `can_read_cmdline`.
+/// Process metadata. `cmdline` is populated only by
+/// `list_processes` under `can_read_cmdline` (audited);
+/// `process_detail` always leaves it empty — use the
+/// audited `read_cmdline` verb for one process.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessSummary {
     pub pid: u32,
@@ -314,7 +316,15 @@ pub struct AgentApi {
 impl AgentApi {
     /// Facade over an injected snapshot (tests, host samplers).
     /// Kills check pid+name against this snapshot.
-    pub fn new(snapshot: SystemSnapshot, permissions: AgentPermissions) -> Self {
+    pub fn new(mut snapshot: SystemSnapshot, permissions: AgentPermissions) -> Self {
+        // Bound injected state like sampler state, so no verb
+        // clones/sorts/searches an unbounded snapshot. The
+        // sampler already caps below these limits.
+        snapshot.procs.truncate(crate::bounded::MAX_PROCESSES);
+        snapshot.cores.truncate(1_024);
+        if let Some(e) = &snapshot.sampler_error {
+            snapshot.sampler_error = Some(crate::bounded::truncate_chars(e, 512));
+        }
         let mut tracker = Tracker::new();
         let rows = tracker.update(&snapshot, 1.0);
         Self {
@@ -385,20 +395,42 @@ impl AgentApi {
     /// Inject the startup scan `list_startup_apps` reports
     /// (tests, hosts with their own autostart source). Without
     /// it, each call scans the live autostart directories.
-    pub fn with_startup_scan(mut self, scan: StartupScan) -> Self {
+    pub fn with_startup_scan(mut self, mut scan: StartupScan) -> Self {
+        scan.entries.truncate(8_192);
         self.startup_scan = Some(scan);
         self
     }
 
     /// Inject the resource-monitor state `resource_summary`
     /// reports (tests, hosts sampling counters themselves).
-    pub fn with_resources(mut self, tracker: ResourceTracker, snapshot: ResourceSnapshot) -> Self {
+    pub fn with_resources(
+        mut self,
+        mut tracker: ResourceTracker,
+        mut snapshot: ResourceSnapshot,
+    ) -> Self {
+        tracker.net_rates.truncate(1_024);
+        tracker.disk_rates.truncate(1_024);
+        snapshot.net.truncate(1_024);
+        snapshot.disks.truncate(1_024);
         self.resources = Some((tracker, snapshot));
         self
     }
 
     /// Inject the usage history the history verbs report.
-    pub fn with_history(mut self, history: UsageHistory) -> Self {
+    pub fn with_history(mut self, mut history: UsageHistory) -> Self {
+        // Same bounds the persisted store enforces.
+        while history.points.len() > crate::history::MAX_HISTORY_POINTS {
+            history.points.pop_front();
+        }
+        history.unknown_lines.truncate(64);
+        if history.apps.len() > crate::history::MAX_HISTORY_APPS {
+            let keep: std::collections::HashSet<String> = history
+                .top("", crate::history::MAX_HISTORY_APPS)
+                .into_iter()
+                .map(|a| a.name)
+                .collect();
+            history.apps.retain(|name, _| keep.contains(name));
+        }
         self.history = Some(history);
         self
     }
@@ -455,15 +487,39 @@ impl AgentApi {
 
     pub fn system_summary(&self) -> Result<SystemSummary, String> {
         self.read_gate()?;
+        let pct = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        };
+        let load = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 100_000.0)
+            } else {
+                0.0
+            }
+        };
         Ok(SystemSummary {
             sampler_available: self.sampler_available(),
-            cpu_pct: self.tracker.cpu_pct,
-            core_pct: self.tracker.core_pct.clone(),
-            mem_used_pct: self.snapshot.mem.used_pct(),
+            cpu_pct: pct(self.tracker.cpu_pct),
+            core_pct: self
+                .tracker
+                .core_pct
+                .iter()
+                .take(1_024)
+                .map(|v| pct(*v))
+                .collect(),
+            mem_used_pct: pct(self.snapshot.mem.used_pct()),
             mem_total_kb: self.snapshot.mem.total_kb,
             mem_used_kb: self.snapshot.mem.used_kb(),
-            swap_used_pct: self.snapshot.mem.swap_used_pct(),
-            load: self.snapshot.load,
+            swap_used_pct: pct(self.snapshot.mem.swap_used_pct()),
+            load: (
+                load(self.snapshot.load.0),
+                load(self.snapshot.load.1),
+                load(self.snapshot.load.2),
+            ),
             uptime_secs: self.snapshot.uptime_secs,
             process_count: self.snapshot.procs.len(),
             thread_count: self.snapshot.thread_count(),
@@ -521,17 +577,35 @@ impl AgentApi {
                 available: tracker.available,
                 net_source: label(tracker.net_source),
                 disk_source: label(tracker.disk_source),
-                net_reason: tracker.net_reason.clone(),
-                disk_reason: tracker.disk_reason.clone(),
-                rx_bps: tracker.total_rx_bps(),
-                tx_bps: tracker.total_tx_bps(),
-                read_bps: tracker.total_read_bps(),
-                write_bps: tracker.total_write_bps(),
+                net_reason: tracker
+                    .net_reason
+                    .as_deref()
+                    .map(|r| crate::bounded::truncate_chars(r, 512)),
+                disk_reason: tracker
+                    .disk_reason
+                    .as_deref()
+                    .map(|r| crate::bounded::truncate_chars(r, 512)),
+                rx_bps: tracker.total_rx_bps().filter(|v| v.is_finite()),
+                tx_bps: tracker.total_tx_bps().filter(|v| v.is_finite()),
+                read_bps: tracker.total_read_bps().filter(|v| v.is_finite()),
+                write_bps: tracker.total_write_bps().filter(|v| v.is_finite()),
                 interface_count: tracker.net_rates.len(),
                 disk_count: tracker.disk_rates.len(),
-                cpu_pressure_pct: snap.cpu_pressure.map(|p| p.some_avg10),
-                mem_pressure_pct: snap.mem_pressure.map(|p| p.some_avg10),
-                io_pressure_pct: snap.io_pressure.map(|p| p.some_avg10),
+                cpu_pressure_pct: snap
+                    .cpu_pressure
+                    .map(|p| p.some_avg10)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 100.0)),
+                mem_pressure_pct: snap
+                    .mem_pressure
+                    .map(|p| p.some_avg10)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 100.0)),
+                io_pressure_pct: snap
+                    .io_pressure
+                    .map(|p| p.some_avg10)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 100.0)),
             }),
             None => Ok(ResourceSummary {
                 available: false,
@@ -591,15 +665,29 @@ impl AgentApi {
                 total_samples: h.total_samples,
                 gap_count: h.gap_count,
                 total_cpu_secs: h.total_cpu_secs(),
-                apps: h.top(
-                    &crate::bounded::truncate_chars(query.unwrap_or(""), MAX_AGENT_INPUT_CHARS),
-                    limit.clamp(1, MAX_RESULTS),
-                ),
+                apps: h
+                    .top(
+                        &crate::bounded::truncate_chars(query.unwrap_or(""), MAX_AGENT_INPUT_CHARS),
+                        limit.clamp(1, MAX_RESULTS),
+                    )
+                    .into_iter()
+                    .map(|mut a| {
+                        a.name =
+                            crate::bounded::truncate_chars(&a.name, crate::bounded::MAX_NAME_CHARS);
+                        if !a.cpu_secs.is_finite() {
+                            a.cpu_secs = 0.0;
+                        }
+                        if !a.peak_cpu_pct.is_finite() {
+                            a.peak_cpu_pct = 0.0;
+                        }
+                        a
+                    })
+                    .collect(),
                 points: Vec::new(),
             }),
             Err(e) => Ok(HistorySummary {
                 available: false,
-                note: Some(e),
+                note: Some(crate::bounded::truncate_chars(&e, 512)),
                 total_samples: 0,
                 gap_count: 0,
                 total_cpu_secs: 0.0,
@@ -634,7 +722,7 @@ impl AgentApi {
             }
             Err(e) => Ok(HistorySummary {
                 available: false,
-                note: Some(e),
+                note: Some(crate::bounded::truncate_chars(&e, 512)),
                 total_samples: 0,
                 gap_count: 0,
                 total_cpu_secs: 0.0,
@@ -644,7 +732,7 @@ impl AgentApi {
         }
     }
 
-    fn summary(&self, row: &ProcRow) -> ProcessSummary {
+    fn summary(&self, row: &ProcRow, include_cmdline: bool) -> ProcessSummary {
         let p = &row.proc;
         ProcessSummary {
             pid: p.pid,
@@ -653,15 +741,26 @@ impl AgentApi {
             user: crate::bounded::truncate_chars(&p.user, crate::bounded::MAX_USER_CHARS),
             state: p.state,
             state_label: p.state_label(),
-            cpu_pct: row.cpu_pct,
-            cpu_time_secs: p.cpu_time_secs(),
+            cpu_pct: if row.cpu_pct.is_finite() {
+                row.cpu_pct.clamp(0.0, 1_000_000.0)
+            } else {
+                0.0
+            },
+            cpu_time_secs: {
+                let v = p.cpu_time_secs();
+                if v.is_finite() {
+                    v.min(1e12)
+                } else {
+                    0.0
+                }
+            },
             rss_kb: p.rss_kb,
             threads: p.threads,
             io_read_bytes: p.io_read_bytes,
             io_write_bytes: p.io_write_bytes,
             fd_count: p.fd_count,
             start_ticks: p.start_ticks,
-            cmdline: if self.permissions.can_read_cmdline {
+            cmdline: if include_cmdline && self.permissions.can_read_cmdline {
                 // Redacted/truncated at the boundary too, so an
                 // injected snapshot cannot bypass ingestion.
                 crate::bounded::truncate_chars(
@@ -741,19 +840,36 @@ impl AgentApi {
                     .collect()
             }
         };
-        Ok(filtered
+        let returned: Vec<ProcessSummary> = filtered
             .iter()
             .take(limit.clamp(1, MAX_RESULTS))
-            .map(|r| self.summary(r))
-            .collect())
+            .map(|r| self.summary(r, true))
+            .collect();
+        // Cmdlines in the result are a cmdline read whether
+        // or not a query was given: audit it (the search
+        // branch above already logged its own entry).
+        if self.permissions.can_read_cmdline && query.is_none() {
+            self.log(
+                now,
+                "list_processes",
+                format!("listed {} processes with cmdlines", returned.len()),
+                true,
+                "read-only",
+            );
+        }
+        Ok(returned)
     }
 
+    /// One process's metadata. `cmdline` is always empty
+    /// here: this verb has no audit timestamp, and every
+    /// cmdline read must be audited — use `read_cmdline`
+    /// (or `list_processes`, which audits) for argv.
     pub fn process_detail(&self, pid: u32) -> Result<ProcessSummary, String> {
         self.read_gate()?;
         self.rows
             .iter()
             .find(|r| r.proc.pid == pid)
-            .map(|r| self.summary(r))
+            .map(|r| self.summary(r, false))
             .ok_or_else(|| format!("no process with pid {pid} in the latest snapshot"))
     }
 
@@ -787,7 +903,10 @@ impl AgentApi {
                 overrides_system: false,
                 restriction: None,
                 supported: false,
-                note: scan.note.clone(),
+                note: scan
+                    .note
+                    .as_deref()
+                    .map(|n| crate::bounded::truncate_chars(n, 512)),
             }]);
         }
         if self.permissions.can_read_cmdline {
@@ -819,7 +938,9 @@ impl AgentApi {
                 status: e.status.label(),
                 enabled: e.status.is_enabled(),
                 overrides_system: e.overrides_system,
-                restriction: e.restriction_label(),
+                restriction: e
+                    .restriction_label()
+                    .map(|r| crate::bounded::truncate_chars(&r, 512)),
                 supported: true,
                 note: None,
             })
@@ -842,7 +963,10 @@ impl AgentApi {
         }
         match self.rows.iter().find(|r| r.proc.pid == pid) {
             Some(row) => {
-                let (name, cmdline) = (row.proc.name.clone(), row.proc.cmdline.clone());
+                let (name, cmdline) = (
+                    crate::bounded::truncate_chars(&row.proc.name, crate::bounded::MAX_NAME_CHARS),
+                    row.proc.cmdline.clone(),
+                );
                 self.log(
                     now,
                     "read_cmdline",
@@ -929,7 +1053,7 @@ impl AgentApi {
             ),
             info(
                 "process_detail",
-                "One process's metadata by pid",
+                "One process's metadata by pid (cmdline via read_cmdline)",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -1218,7 +1342,7 @@ impl AgentApi {
                         _ => "a killed process cannot be unkilled; restart it to undo",
                     },
                 );
-                Ok(msg)
+                Ok(crate::bounded::truncate_chars(&msg, 512))
             }
             Err(e) => {
                 self.log(
@@ -1228,7 +1352,7 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                Err(e)
+                Err(crate::bounded::truncate_chars(&e, 512))
             }
         }
     }
@@ -1382,6 +1506,8 @@ impl AgentApi {
         let _identity = self.guard_target("set_priority", pid, expected_name, now)?;
         match (self.renicer)(pid, nice) {
             Ok((previous_nice, message)) => {
+                let previous_nice = previous_nice.filter(|n| (-20..=19).contains(n));
+                let message = crate::bounded::truncate_chars(&message, 512);
                 let undo_note = match previous_nice {
                     Some(prev) => {
                         format!("set nice back to {prev} to undo (may need privilege)")
@@ -1415,7 +1541,7 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                Err(e)
+                Err(crate::bounded::truncate_chars(&e, 512))
             }
         }
     }
@@ -1442,6 +1568,9 @@ impl AgentApi {
         let direction = if raise { "raise" } else { "lower" };
         match (self.stepper)(pid, raise) {
             Ok((previous_nice, new_nice, message)) => {
+                let previous_nice = previous_nice.filter(|n| (-20..=19).contains(n));
+                let new_nice = new_nice.filter(|n| (-20..=19).contains(n));
+                let message = crate::bounded::truncate_chars(&message, 512);
                 let fmt_nice =
                     |n: Option<i32>| n.map(|v| v.to_string()).unwrap_or_else(|| "unknown".into());
                 self.log(
@@ -1475,7 +1604,7 @@ impl AgentApi {
                     false,
                     "no state changed",
                 );
-                Err(e)
+                Err(crate::bounded::truncate_chars(&e, 512))
             }
         }
     }
@@ -1604,6 +1733,28 @@ mod tests {
             .audit()
             .iter()
             .all(|e| !e.detail.contains("secret-token")));
+    }
+
+    #[test]
+    fn leap5_every_cmdline_read_is_audited_and_detail_withholds() {
+        let perms = AgentPermissions {
+            can_read_cmdline: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms);
+        let now = 1_700_000_100;
+        // No-query list includes cmdlines: audited.
+        let rows = api
+            .list_processes(None, SortKey::Pid, false, 10, now)
+            .unwrap();
+        assert!(rows.iter().any(|r| r.cmdline.contains("--token")));
+        assert_eq!(api.audit().len(), 1);
+        assert_eq!(api.audit()[0].action, "list_processes");
+        // process_detail never carries cmdline (no audit
+        // timestamp on that verb); read_cmdline is the path.
+        let detail = api.process_detail(4242).unwrap();
+        assert!(detail.cmdline.is_empty());
+        assert_eq!(api.audit().len(), 1, "detail added no unaudited read");
     }
 
     #[test]

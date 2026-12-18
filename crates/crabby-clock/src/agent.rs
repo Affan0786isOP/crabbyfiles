@@ -22,11 +22,17 @@ use crate::dst::{
     conversion_table, effective_offset, next_business_overlap, next_transition, next_transitions,
     offset_difference_label, ConversionRow,
 };
+use crate::leap6::{
+    countdown_announcements, estimate_drift, expand_rrule, movable_feasts, parse_rrule,
+    spoken_time, twilight_bands, DriftEstimate, DriftSample, FiscalCalendar, FiscalPosition,
+    FiscalYearLabel, MovableFeast, TwilightBands,
+};
 use crate::model::{
     alarm_collisions, alarms_ics, search_cities, upcoming_alarms, Alarm, AlarmCollision,
     CountdownTimer, FocusGoalProgress, FocusPlanEntry, FocusSession, LapInsights, Stopwatch,
     TimerState, WORLD_CITIES,
 };
+use crate::planner::CivilDate;
 use crate::planner::{
     alarm_dst_impacts, bedtimes_for_wake, daylight_year, dst_year_summary, offset_timeline,
     pace_plan, parse_time_expression, timer_finish_timeline, AlarmDstDay, DaylightYear,
@@ -685,6 +691,87 @@ impl AgentApi {
         summarize_adherence(logs, today)
     }
 
+    /// Movable feasts (Western computus) for a year.
+    pub fn movable_feasts(
+        &self,
+        year: i64,
+    ) -> Result<Option<Vec<(MovableFeast, CivilDate)>>, String> {
+        self.read_gate()?;
+        Ok(movable_feasts(year))
+    }
+
+    /// Fiscal position of a date in a calendar starting
+    /// `start_month`/`start_day`, labelled by ending year
+    /// when `label_by_ending_year` (US federal style).
+    pub fn fiscal_position(
+        &self,
+        date: CivilDate,
+        start_month: u32,
+        start_day: u32,
+        label_by_ending_year: bool,
+    ) -> Result<Option<FiscalPosition>, String> {
+        self.read_gate()?;
+        let label = if label_by_ending_year {
+            FiscalYearLabel::EndingYear
+        } else {
+            FiscalYearLabel::StartingYear
+        };
+        Ok(FiscalCalendar::new(start_month, start_day, label).and_then(|cal| cal.position(date)))
+    }
+
+    /// Expand an RRULE (supported subset, see
+    /// `leap6::parse_rrule`) from DTSTART at the clock's
+    /// offset, removing EXDATE instants.
+    pub fn rrule_occurrences(
+        &self,
+        rrule_text: &str,
+        dtstart_unix: i64,
+        exdates: &[i64],
+    ) -> Result<Vec<i64>, String> {
+        self.read_gate()?;
+        let rule = parse_rrule(rrule_text)?;
+        expand_rrule(&rule, dtstart_unix, self.offset_min, exdates)
+            .ok_or_else(|| "RRULE expansion out of range".to_string())
+    }
+
+    /// Twilight bands for a named city on a local date.
+    pub fn twilight_bands(
+        &self,
+        city_name: &str,
+        date: CivilDate,
+        now_unix: i64,
+    ) -> Result<Option<TwilightBands>, String> {
+        self.read_gate()?;
+        Ok(self.city_by_name(city_name).and_then(|city| {
+            let (offset, _) = effective_offset(city, now_unix);
+            twilight_bands(city, date, offset)
+        }))
+    }
+
+    /// Spoken form of a clock time, for screen readers.
+    pub fn spoken_time(&self, hour: u32, minute: u32) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        Ok(spoken_time(hour, minute))
+    }
+
+    /// Countdown announcement schedule for a target instant.
+    pub fn countdown_announcements(
+        &self,
+        label: &str,
+        now_unix: i64,
+        target_unix: i64,
+    ) -> Result<Vec<(i64, String)>, String> {
+        self.read_gate()?;
+        Ok(countdown_announcements(label, now_unix, target_unix))
+    }
+
+    /// Clock drift/skew estimate from synchronisation
+    /// samples; nothing is stored.
+    pub fn drift_estimate(&self, samples: &[DriftSample]) -> Result<Option<DriftEstimate>, String> {
+        self.read_gate()?;
+        Ok(estimate_drift(samples))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -820,6 +907,34 @@ impl AgentApi {
             read(
                 "adherence",
                 "Streak/adherence summary over caller-supplied day logs",
+            ),
+            read(
+                "movable_feasts",
+                "Movable feasts for a year (Western Easter computus)",
+            ),
+            read(
+                "fiscal_position",
+                "Fiscal year/quarter/period position of a date",
+            ),
+            read(
+                "rrule_occurrences",
+                "Expand an RRULE (subset) with EXDATE exclusions at the clock offset",
+            ),
+            read(
+                "twilight_bands",
+                "Civil/nautical/astronomical dawn and dusk for a city and date",
+            ),
+            read(
+                "spoken_time",
+                "Spoken form of a clock time for screen readers",
+            ),
+            read(
+                "countdown_announcements",
+                "Screen-reader countdown announcement schedule for a target",
+            ),
+            read(
+                "drift_estimate",
+                "Clock offset/drift estimate from synchronisation samples",
             ),
             read(
                 "pace_plan",
@@ -1704,6 +1819,13 @@ mod tests {
                     "moon_phase",
                     "season_events",
                     "adherence",
+                    "movable_feasts",
+                    "fiscal_position",
+                    "rrule_occurrences",
+                    "twilight_bands",
+                    "spoken_time",
+                    "countdown_announcements",
+                    "drift_estimate",
                 ]
                 .contains(&a.name)
             {
@@ -2194,5 +2316,80 @@ mod leap3_tests {
         assert!(denied.season_events(2026).is_err());
         assert!(denied.adherence(&[], today).is_err());
         assert!(denied.meeting_plan(&["London"], DEMO_NOW, 1, 60).is_err());
+    }
+    #[test]
+    fn leap6_reads_are_read_gated() {
+        let api = api();
+        let feasts = api.movable_feasts(2026).unwrap().unwrap();
+        assert_eq!(feasts.len(), 9);
+        let pos = api
+            .fiscal_position(
+                crate::planner::CivilDate::new(2026, 12, 18).unwrap(),
+                10,
+                1,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pos.fiscal_year, 2027);
+        let occ = api
+            .rrule_occurrences("FREQ=DAILY;COUNT=3", DEMO_NOW, &[])
+            .unwrap();
+        assert_eq!(occ.len(), 3);
+        assert!(api.rrule_occurrences("FREQ=HOURLY", DEMO_NOW, &[]).is_err());
+        assert!(api
+            .twilight_bands(
+                "London",
+                crate::planner::CivilDate::new(2026, 12, 21).unwrap(),
+                DEMO_NOW
+            )
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            api.twilight_bands(
+                "Atlantis",
+                crate::planner::CivilDate::new(2026, 12, 21).unwrap(),
+                DEMO_NOW
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            api.spoken_time(7, 30).unwrap().unwrap(),
+            "seven thirty in the morning"
+        );
+        assert!(!api
+            .countdown_announcements("Tea", DEMO_NOW, DEMO_NOW + 3600)
+            .unwrap()
+            .is_empty());
+        assert_eq!(api.drift_estimate(&[]).unwrap(), None);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "movable_feasts",
+            "fiscal_position",
+            "rrule_occurrences",
+            "twilight_bands",
+            "spoken_time",
+            "countdown_announcements",
+            "drift_estimate",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        // Read-denied caller gets nothing.
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.movable_feasts(2026).is_err());
+        assert!(denied.spoken_time(7, 30).is_err());
+        assert!(denied
+            .rrule_occurrences("FREQ=DAILY", DEMO_NOW, &[])
+            .is_err());
     }
 }

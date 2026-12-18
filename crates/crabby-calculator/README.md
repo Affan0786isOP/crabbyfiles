@@ -287,6 +287,31 @@ right; click an entry to reuse its result.
   recursion depth of 64 counting parenthesis nesting plus
   unary/power/bare-function chains; conversions and the
   memory register refuse non-finite values/results.
+- `applied` — Leap-6 applied depth: special functions
+  (digamma/trigamma, incomplete beta/gamma, Lambert W both
+  real branches, Bessel J/I, zeta, dilog), beta/gamma/Cauchy/
+  Laplace/logistic/Pareto/Rayleigh/triangular/Gumbel
+  distributions, nonparametric and time-series statistics
+  (Kendall tau-b, Mann-Whitney, Wilcoxon, runs, Durbin-Watson,
+  autocorrelation, Holt, Theil-Sen, Deming, KS), bond
+  price/duration/convexity/yield, XNPV/XIRR, depreciation
+  schedules, civil date-time with day-count conventions and
+  business-day rolls, geometry/geodesy, CRT/discrete-log/
+  checksums (Luhn/ISBN/CRC)/Roman/number-words, and solvers
+  (cubic roots, secant/Ridder/fixed-point, adaptive Simpson,
+  Gauss-Legendre, Romberg, RK4 ODE, 2-D Newton, power
+  iteration, Markov steady state, linear recurrences). The
+  engine gains `digamma`/`psi`/`trigamma`/`lambertw`/
+  `besselj0`/`besselj1`/`besseli0`/`besseli1`/`zeta`/`dilog`/
+  `harmonic`, `beta`/`ibeta`/`gammainc`/`roundto`/
+  `pctchange`/`lerp`, variadic `variance`/`stdev` (population)/
+  `mode`/`range`/`geomean`/`harmmean`/`rms`, and constants
+  `catalan`/`apery`. Units gain charge/magnetic/inductance/
+  conductance/luminous-intensity/radiation categories,
+  compound dimensional conversion (`kg*m/s^2` to `N`, refusing
+  `m` to `s`), and dB/dBm/pH log scales. Agent verbs gain
+  read-gated `bond` / `convert_compound` / `cubic` /
+  `checksum` / `date_add`.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests
