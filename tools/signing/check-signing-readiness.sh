@@ -23,6 +23,20 @@ info() { say "  [info]    $*"; }
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 
+# Bounded grep over a regular file: a fifo source/YAML would
+# hang the report forever and a huge one would load whole.
+# Non-regular or oversize returns 2 (unusable = not ready,
+# never parsed as a truncated prefix that could hide a
+# placeholder past the cap). Symlink-to-regular is followed,
+# as before. File contents are never printed.
+grep_bounded() { # $1=pattern $2=file $3=cap-bytes
+  [ -f "$2" ] || return 2
+  _size=$(wc -c < "$2" 2>/dev/null | tr -d ' \t')
+  case "$_size" in ''|*[!0-9]*) return 2 ;; esac
+  [ "$_size" -le "$3" ] || return 2
+  head -c "$3" "$2" 2>/dev/null | grep -Eq "$1"
+}
+
 # A variable counts as set only when it holds a non-whitespace
 # character: a blank/whitespace value (a common CI secret mistake)
 # must never read as [ready].
@@ -45,12 +59,12 @@ say "1. Ed25519 update/store manifest signing (offline seed)"
 # Some([...]); None, a missing/renamed file, or any other shape is
 # missing -- never infer "ready" from a failed grep.
 check_key() { # $1=file $2=const $3=label $4=seed-kind
-  if grep -Eq "$2: Option<\[u8; 32\]> = Some\(\[" "$1" 2>/dev/null; then
+  if grep_bounded "$2: Option<\[u8; 32\]> = Some\(\[" "$1" 1048576; then
     ok "$3 $2 is pinned"
-  elif grep -Eq "$2: Option<\[u8; 32\]> = None;" "$1" 2>/dev/null; then
+  elif grep_bounded "$2: Option<\[u8; 32\]> = None;" "$1" 1048576; then
     no "$3 $2 is None (no $4 seed generated/pinned)"
   else
-    no "$3 $2 declaration not found in ${1#"$repo_root"/} (missing/renamed file or unexpected shape; treating as unpinned)"
+    no "$3 $2 declaration not found in ${1#"$repo_root"/} (missing/renamed file, not a regular file, over 1048576 bytes, or unexpected shape; treating as unpinned)"
   fi
 }
 check_key "$repo_root/crates/core/src/update.rs" UPDATE_PUBLIC_KEY crabby_core release
@@ -122,16 +136,18 @@ for f in "$winget_dir"/*.yaml; do
     *.locale.*.yaml) locale_yaml=$f ;;
     *) version_yaml=$f ;;
   esac
-  if grep -Eq 'REPLACE_WITH|DO[ -]NOT[ -]SUBMIT' "$f" 2>/dev/null; then
-    winget_problem="${f##*/} still carries placeholder/DO-NOT-SUBMIT markers"
-  fi
+  grep_bounded 'REPLACE_WITH|DO[ -]NOT[ -]SUBMIT' "$f" 262144
+  case "$?" in
+    0) winget_problem="${f##*/} still carries placeholder/DO-NOT-SUBMIT markers" ;;
+    2) winget_problem="${f##*/} is not a regular file or is over 262144 bytes" ;;
+  esac
 done
 if [ -z "$installer_yaml" ] || [ -z "$locale_yaml" ] || [ -z "$version_yaml" ]; then
   winget_problem="incomplete 3-file set (need version + installer + locale YAML)"
 elif [ -z "$winget_problem" ]; then
-  if ! grep -Eq '^[[:space:]]*(-[[:space:]]*)?InstallerSha256:[[:space:]]*"?[0-9A-Fa-f]{64}"?[[:space:]]*$' "$installer_yaml"; then
+  if ! grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerSha256:[[:space:]]*"?[0-9A-Fa-f]{64}"?[[:space:]]*$' "$installer_yaml" 262144; then
     winget_problem="InstallerSha256 is not a real 64-hex digest"
-  elif ! grep -Eq '^[[:space:]]*(-[[:space:]]*)?InstallerUrl:[[:space:]]*"?https://[^[:space:]"]*-setup\.exe"?[[:space:]]*$' "$installer_yaml"; then
+  elif ! grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerUrl:[[:space:]]*"?https://[^[:space:]"]*-setup\.exe"?[[:space:]]*$' "$installer_yaml" 262144; then
     winget_problem="InstallerUrl is not an https setup.exe URL"
   fi
 fi
