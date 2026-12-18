@@ -14,15 +14,25 @@ what is real today; this file is the owed list.
   claimed as such anywhere.
 - Print paginates reader text extraction: layout/images not
   reproduced, no OS print spooler, non-Latin-1 becomes `?`.
-- Service workers run (Leap-17/18: register/install/activate,
-  Cache Storage, fetch interception, persistence, clear-data,
-  live clients, postMessage, background sync, navigation
-  preload, retained killable realm) but dispatch is
-  synchronous on the calling thread (a worker thread needs a
-  `Send` JS value model); no push, periodic sync or
-  notifications (absent APIs), no MessageChannel ports. No
-  WebRTC/media capture, no extensions, no sync account, no
-  password manager.
+- Service workers run (Leap-17/18/19: register/install/
+  activate, Cache Storage, fetch interception, persistence,
+  clear-data, live clients, postMessage with transferred
+  MessageChannel ports, `statechange`/`updatefound` firing,
+  background sync, navigation preload, retained killable
+  realm) but dispatch is synchronous on the calling thread.
+  Leap-19 lands the payload half of the worker-thread
+  prerequisite (message payloads are an owned `Send` clone
+  graph, `src/message_clone.rs`); the interpreter value
+  model itself is still `Rc`-based, so no worker thread is
+  claimed. Message delivery runs at synchronous
+  drain/checkpoints (load finish, page-event dispatch,
+  register/postMessage/startMessages return, worker-event
+  drain), queues/tasks/ports/channels are bounded, array
+  holes clone as `undefined`, and some host objects without
+  a type marker clone as plain objects instead of throwing.
+  No push, periodic sync or notifications (absent APIs).
+  No WebRTC/media capture, no extensions, no sync account,
+  no password manager.
 - Site permissions (Leap-9) are a stored-decision manager
   only: camera/microphone/location/notifications/clipboard
   have no engine API yet, so no prompt ever fires and no

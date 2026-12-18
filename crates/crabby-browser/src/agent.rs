@@ -163,6 +163,10 @@ pub struct BrowserHealth {
     pub service_worker_sync_tags: usize,
     /// Retained worker realms on the calling thread (killable).
     pub service_worker_retained_realms: usize,
+    /// Messaging (Leap-19), counts only, calling thread.
+    pub message_ports_open: usize,
+    pub broadcast_channels_open: usize,
+    pub message_tasks_queued: usize,
     pub history_entries: Option<usize>,
     pub audit_entries: usize,
     pub audit_dropped: usize,
@@ -594,6 +598,9 @@ impl AgentApi {
             service_worker_clients: crate::service_worker::sw_live_counts().0,
             service_worker_sync_tags: crate::service_worker::sw_live_counts().2,
             service_worker_retained_realms: crate::js::sw_retained_realm_count(),
+            message_ports_open: crate::js::messaging_counts().0,
+            broadcast_channels_open: crate::js::messaging_counts().1,
+            message_tasks_queued: crate::js::messaging_counts().2,
             history_entries: self
                 .permissions
                 .can_read_history
@@ -2855,14 +2862,7 @@ impl AgentApi {
             return Err("permission denied: service-worker listing needs the history grant".into());
         }
         fn state_name(state: crate::service_worker::WorkerState) -> &'static str {
-            use crate::service_worker::WorkerState;
-            match state {
-                WorkerState::Installing => "installing",
-                WorkerState::Waiting => "installed",
-                WorkerState::Activating => "activating",
-                WorkerState::Activated => "activated",
-                WorkerState::Redundant => "redundant",
-            }
+            state.js_name()
         }
         let views: Vec<ServiceWorkerView> = crate::service_worker::sw_registrations()
             .into_iter()
@@ -2908,8 +2908,20 @@ impl AgentApi {
         now: i64,
     ) -> Result<bool, String> {
         self.gate_destructive("unregister_service_worker", confirmed, now)?;
+        let workers: Vec<crate::service_worker::Worker> =
+            crate::service_worker::sw_registration_by_scope(scope)
+                .map(|reg| {
+                    [reg.installing, reg.waiting, reg.active]
+                        .into_iter()
+                        .flatten()
+                        .collect()
+                })
+                .unwrap_or_default();
         let removed = crate::service_worker::sw_unregister(scope);
         if removed {
+            // Queue `redundant` statechange for page
+            // listeners (Leap-19), then kill the realm.
+            crate::js::sw_worker_unregistered(scope, &workers);
             crate::js::sw_drop_worker_realm(scope);
         }
         self.log(
