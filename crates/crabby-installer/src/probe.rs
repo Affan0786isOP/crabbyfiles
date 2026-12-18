@@ -136,6 +136,9 @@ pub struct BlockFacts {
     pub model: String,
     /// Partition child names (`sda1`, `nvme0n1p2`, ...).
     pub partitions: Vec<String>,
+    /// Per-partition size in 512-byte sectors from
+    /// `/sys/block/<disk>/<part>/size`, when readable.
+    pub partition_sizes: Vec<(String, u64)>,
 }
 
 /// Why a probed disk must not be offered as an install
@@ -321,12 +324,23 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
                         .iter()
                         .map(|p| ExistingPartition {
                             name: format!("/dev/{p}"),
-                            // Per-partition size/fs/label need
-                            // blkid-style probing; honestly
-                            // unknown here, never invented.
-                            size_gib: 0,
-                            fs: "unknown".into(),
+                            size_gib: f
+                                .partition_sizes
+                                .iter()
+                                .find(|(n, _)| n == p)
+                                .map(|(_, sectors)| (sectors / 2 / 1024 / 1024) as u32)
+                                .unwrap_or(0),
+                            // Mounted partitions report their
+                            // fs from /proc/mounts; unmounted
+                            // ones stay honestly unknown until
+                            // identity/magic probing enriches.
+                            fs: mounts
+                                .iter()
+                                .find(|m| source_basename(&m.source) == Some(p.as_str()))
+                                .map(|m| m.fstype.clone())
+                                .unwrap_or_else(|| "unknown".into()),
                             label: String::new(),
+                            uuid: String::new(),
                         })
                         .collect(),
                 },
@@ -376,7 +390,17 @@ pub fn probe_live_system() -> ProbeResult {
                     })
                     .unwrap_or_default();
                 partitions.sort();
+                let partition_sizes = partitions
+                    .iter()
+                    .filter_map(|part| {
+                        std::fs::read_to_string(format!("{base}/{part}/size"))
+                            .ok()
+                            .and_then(|t| t.trim().parse::<u64>().ok())
+                            .map(|sectors| (part.clone(), sectors))
+                    })
+                    .collect();
                 facts.push(BlockFacts {
+                    partition_sizes,
                     removable: read("removable") == "1",
                     model: read("device/model"),
                     name,
@@ -392,7 +416,8 @@ pub fn probe_live_system() -> ProbeResult {
                 note: "no block devices readable under /sys/block; probing unavailable".into(),
             };
         }
-        let disks = classify(&facts, &mounts);
+        let mut disks = classify(&facts, &mounts);
+        enrich_partition_identities(&mut disks);
         let offerable = disks.iter().filter(|d| d.offerable()).count();
         ProbeResult {
             note: format!(
@@ -467,6 +492,162 @@ pub fn render_json(result: &ProbeResult) -> String {
     }
     out.push_str("]}\n");
     out
+}
+
+/// One `/dev/disk/by-*` identity link: kind is "label",
+/// "uuid", or "partlabel"; name is the link name (label or
+/// UUID, `\xNN` escapes decoded); device is the basename it
+/// points at (`sda1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityLink {
+    pub kind: String,
+    pub name: String,
+    pub device: String,
+}
+
+/// Decode udev `\xNN` escapes in by-label names. Malformed
+/// escapes stay literal; never panics on hostile names.
+pub fn decode_udev_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'x'
+            && (bytes[i + 2] as char).is_ascii_hexdigit()
+            && (bytes[i + 3] as char).is_ascii_hexdigit()
+        {
+            let hex = &name[i + 2..i + 4];
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Apply by-* identity links to probed partitions. Pure.
+/// First link of a kind wins; labels prefer by-label over
+/// by-partlabel; unknown devices are ignored.
+pub fn apply_identity_links(disks: &mut [ProbedDisk], links: &[IdentityLink]) {
+    for link in links {
+        for disk in disks.iter_mut() {
+            for part in disk.disk.partitions.iter_mut() {
+                if part.name != format!("/dev/{}", link.device) {
+                    continue;
+                }
+                match link.kind.as_str() {
+                    "uuid" if part.uuid.is_empty() => part.uuid = link.name.clone(),
+                    "label" => part.label = decode_udev_name(&link.name),
+                    "partlabel" if part.label.is_empty() => {
+                        part.label = decode_udev_name(&link.name)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Filesystem magic detection over a read-only header
+/// buffer (blkid-style signatures). Returns `None` for
+/// truncated/unknown buffers — never guesses. Offsets:
+/// ext2/3/4 magic 0xEF53 at 1080, btrfs at 65600, XFS at 0,
+/// NTFS OEM at 3, FAT32 at 82, FAT12/16 at 54, LUKS at 0,
+/// swap signature at 4086, ISO9660 CD001 at 32769.
+pub fn detect_fs_magic(buf: &[u8]) -> Option<&'static str> {
+    let has = |off: usize, magic: &[u8]| {
+        buf.len() >= off + magic.len() && &buf[off..off + magic.len()] == magic
+    };
+    if has(0, b"LUKS\xba\xbe") {
+        return Some("crypto_LUKS");
+    }
+    if has(0, b"XFSB") {
+        return Some("xfs");
+    }
+    if has(3, b"NTFS    ") {
+        return Some("ntfs");
+    }
+    if has(65600, b"_BHRfS_M") {
+        return Some("btrfs");
+    }
+    if has(1080, &[0x53, 0xef]) {
+        // ext4 vs ext2/3 needs feature flags; report ext4
+        // only with the extents incompat feature (0x40 at
+        // superblock+96), else honest ext2/3 family name.
+        if buf.len() >= 1080 + 100 && buf[1080 + 96] & 0x40 != 0 {
+            return Some("ext4");
+        }
+        return Some("ext2/3");
+    }
+    if has(82, b"FAT32   ") {
+        return Some("vfat");
+    }
+    if has(54, b"FAT12   ") || has(54, b"FAT16   ") {
+        return Some("vfat");
+    }
+    if has(4086, b"SWAPSPACE2") || has(4086, b"SWAP-SPACE") {
+        return Some("swap");
+    }
+    if has(32769, b"CD001") {
+        return Some("iso9660");
+    }
+    None
+}
+
+/// Live enrichment (Linux): by-label/by-uuid/by-partlabel
+/// links plus read-only header magic for partitions whose
+/// fs is still unknown. Opening a device node read-only
+/// can fail without privileges — that stays "unknown",
+/// never an error and never a write.
+fn enrich_partition_identities(disks: &mut [ProbedDisk]) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut links = Vec::new();
+        for kind in ["label", "uuid", "partlabel"] {
+            if let Ok(rd) = std::fs::read_dir(format!("/dev/disk/by-{kind}")) {
+                for e in rd.flatten() {
+                    if let Ok(target) = std::fs::read_link(e.path()) {
+                        if let Some(device) =
+                            target.file_name().map(|n| n.to_string_lossy().into_owned())
+                        {
+                            links.push(IdentityLink {
+                                kind: kind.into(),
+                                name: e.file_name().to_string_lossy().into_owned(),
+                                device,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        apply_identity_links(disks, &links);
+        use std::io::Read;
+        for disk in disks.iter_mut() {
+            for part in disk.disk.partitions.iter_mut() {
+                if part.fs != "unknown" {
+                    continue;
+                }
+                let mut buf = vec![0u8; 70 * 1024];
+                if let Ok(mut f) = std::fs::File::open(&part.name) {
+                    if let Ok(n) = f.read(&mut buf) {
+                        if let Some(fs) = detect_fs_magic(&buf[..n]) {
+                            part.fs = fs.into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = disks;
+    }
 }
 
 /// Wire probe verdicts into wizard state. Pure given inputs:
@@ -554,6 +735,10 @@ mod tests {
             removable,
             model: format!("Model {name}"),
             partitions: parts.iter().map(|s| s.to_string()).collect(),
+            partition_sizes: parts
+                .iter()
+                .map(|s| (s.to_string(), gib * 1024 * 1024))
+                .collect(),
         }
     }
 
@@ -730,6 +915,87 @@ mod tests {
         assert!(state.data_source.contains("demo data"));
         assert!(state.data_source.contains("no /sys/block"));
         assert_eq!(state.disks.len(), 3);
+    }
+
+    #[test]
+    fn partition_size_and_mounted_fs_come_from_probe() {
+        let mounts = parse_mounts("/dev/sda1 / ext4 rw 0 0\n");
+        let disks = classify(&[facts("sda", 256, false, &["sda1", "sda2"])], &mounts);
+        let parts = &disks[0].disk.partitions;
+        assert_eq!(parts[0].fs, "ext4");
+        assert!(parts[0].size_gib > 0);
+        assert_eq!(parts[1].fs, "unknown");
+        assert!(parts[1].uuid.is_empty());
+    }
+
+    #[test]
+    fn identity_links_fill_label_uuid_and_decode_escapes() {
+        let mut disks = classify(&[facts("sda", 256, false, &["sda1"])], &[]);
+        apply_identity_links(
+            &mut disks,
+            &[
+                IdentityLink {
+                    kind: "partlabel".into(),
+                    name: "EFI\\x20System".into(),
+                    device: "sda1".into(),
+                },
+                IdentityLink {
+                    kind: "label".into(),
+                    name: "CRABBY\\x20ROOT".into(),
+                    device: "sda1".into(),
+                },
+                IdentityLink {
+                    kind: "uuid".into(),
+                    name: "1234-ABCD".into(),
+                    device: "sda1".into(),
+                },
+                IdentityLink {
+                    kind: "uuid".into(),
+                    name: "second-ignored".into(),
+                    device: "sda1".into(),
+                },
+                IdentityLink {
+                    kind: "label".into(),
+                    name: "ghost".into(),
+                    device: "sdz9".into(),
+                },
+            ],
+        );
+        let part = &disks[0].disk.partitions[0];
+        assert_eq!(part.label, "CRABBY ROOT");
+        assert_eq!(part.uuid, "1234-ABCD");
+        assert_eq!(decode_udev_name("bad\\xZZ\\"), "bad\\xZZ\\");
+    }
+
+    #[test]
+    fn fs_magic_fixtures_and_truncation() {
+        let mut ext4 = vec![0u8; 2048];
+        ext4[1080] = 0x53;
+        ext4[1081] = 0xef;
+        ext4[1080 + 96] = 0x40;
+        assert_eq!(detect_fs_magic(&ext4), Some("ext4"));
+        let mut ext2 = vec![0u8; 2048];
+        ext2[1080] = 0x53;
+        ext2[1081] = 0xef;
+        assert_eq!(detect_fs_magic(&ext2), Some("ext2/3"));
+        let mut fat = vec![0u8; 512];
+        fat[82..90].copy_from_slice(b"FAT32   ");
+        assert_eq!(detect_fs_magic(&fat), Some("vfat"));
+        let mut ntfs = vec![0u8; 512];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        assert_eq!(detect_fs_magic(&ntfs), Some("ntfs"));
+        let mut luks = vec![0u8; 512];
+        luks[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        assert_eq!(detect_fs_magic(&luks), Some("crypto_LUKS"));
+        let mut swap = vec![0u8; 8192];
+        swap[4086..4096].copy_from_slice(b"SWAPSPACE2");
+        assert_eq!(detect_fs_magic(&swap), Some("swap"));
+        let mut iso = vec![0u8; 40000];
+        iso[32769..32774].copy_from_slice(b"CD001");
+        assert_eq!(detect_fs_magic(&iso), Some("iso9660"));
+        assert_eq!(detect_fs_magic(&[]), None);
+        assert_eq!(detect_fs_magic(&[0u8; 100]), None);
+        assert_eq!(detect_fs_magic(&ext4[..1081]), None);
     }
 }
 

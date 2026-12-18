@@ -102,8 +102,13 @@ pub const KEYBOARDS: [(&str, &str); 7] = [
 pub struct ExistingPartition {
     pub name: String,
     pub size_gib: u32,
+    /// Filesystem type, or "unknown" when probing could not
+    /// determine it read-only. Never invented.
     pub fs: String,
     pub label: String,
+    /// Filesystem UUID from /dev/disk/by-uuid when probed;
+    /// empty when unknown.
+    pub uuid: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,18 +145,21 @@ pub fn demo_disks() -> Vec<Disk> {
                     size_gib: 1,
                     fs: "fat32".into(),
                     label: "EFI".into(),
+                    uuid: String::new(),
                 },
                 ExistingPartition {
                     name: "/dev/nvme0n1p2".into(),
                     size_gib: 400,
                     fs: "ntfs".into(),
                     label: "Windows".into(),
+                    uuid: String::new(),
                 },
                 ExistingPartition {
                     name: "/dev/nvme0n1p3".into(),
                     size_gib: 111,
                     fs: "ext4".into(),
                     label: "data".into(),
+                    uuid: String::new(),
                 },
             ],
         },
@@ -167,6 +175,7 @@ pub fn demo_disks() -> Vec<Disk> {
                 size_gib: 256,
                 fs: "ext4".into(),
                 label: "old-linux".into(),
+                uuid: String::new(),
             }],
         },
         Disk {
@@ -183,6 +192,7 @@ pub fn demo_disks() -> Vec<Disk> {
                 size_gib: 4,
                 fs: "iso9660".into(),
                 label: "CRABBY_LIVE".into(),
+                uuid: String::new(),
             }],
         },
     ]

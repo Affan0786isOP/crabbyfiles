@@ -1457,8 +1457,16 @@ fn draw_partitions(
                 text.draw(
                     p,
                     &format!(
-                        "{}  {} GiB  {}  {}",
-                        part.name, part.size_gib, part.fs, part.label
+                        "{}  {} GiB  {}  {}{}",
+                        part.name,
+                        part.size_gib,
+                        part.fs,
+                        part.label,
+                        if part.uuid.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  uuid:{}", &part.uuid[..part.uuid.len().min(13)])
+                        }
                     ),
                     x,
                     ry + 22.0,

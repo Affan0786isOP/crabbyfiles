@@ -237,7 +237,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 66 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts, probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback)
+- `cargo test -p crabby-installer` — 69 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts, probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
@@ -265,9 +265,11 @@ Light/Dark/Glass for partitions and Light for every step:
    network/power checks) and wizard wiring landed (probed
    disks/requirements/hardware verdicts in Welcome/Partitions,
    refused targets listed with reasons and blocked in step
-   validation, labelled demo fallback). Still owed:
-   per-partition fs/label/UUID probing (blkid-style) and proof
-   on real hardware.
+   validation, labelled demo fallback) and per-partition
+   probing (sysfs sizes, mounted fs, /dev/disk/by-label/
+   by-uuid/by-partlabel identity, read-only header magic;
+   unreadable stays honestly unknown). Still owed: proof on
+   real hardware.
 3. QEMU install test: install to a virtual disk from the ISO,
    boot the installed system, first-boot wizard runs once.
 4. Persistence QEMU three-boot run green against a built ISO
