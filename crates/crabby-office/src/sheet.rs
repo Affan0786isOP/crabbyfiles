@@ -2688,6 +2688,229 @@ impl Sheet {
                 let frac = rank - lo as f64;
                 Ok(CellValue::Number(ns[lo] + (ns[hi] - ns[lo]) * frac))
             }
+
+            // ---- Leap-7 financial family ----
+            // Excel sign convention throughout: money paid out is
+            // negative, money received positive. `type` is 0
+            // (end of period, default) or 1 (beginning); any
+            // non-zero value counts as 1, as in Excel. These are
+            // pre-2007 names: bare in .xlsx and plain OpenFormula
+            // in .ods, so no _xlfn./COM.MICROSOFT. spelling.
+            "FV" | "PV" | "PMT" | "NPER" | "RATE" => {
+                // FV(rate,nper,pmt[,pv[,type]])
+                // PV(rate,nper,pmt[,fv[,type]])
+                // PMT(rate,nper,pv[,fv[,type]])
+                // NPER(rate,pmt,pv[,fv[,type]])
+                // RATE(nper,pmt,pv[,fv[,type[,guess]]])
+                let ns = nums(&values)?;
+                let need = if name == "RATE" { 3 } else { 3 };
+                if ns.len() < need || ns.len() > if name == "RATE" { 6 } else { 5 } {
+                    return Err("#VALUE!".into());
+                }
+                let arg = |i: usize| ns.get(i).copied().unwrap_or(0.0);
+                let finite = |v: f64| {
+                    if v.is_finite() {
+                        Ok(CellValue::Number(v))
+                    } else {
+                        Err("#NUM!".into())
+                    }
+                };
+                match name {
+                    "FV" | "PV" | "PMT" => {
+                        let (rate, nper) = (ns[0], ns[1]);
+                        if rate <= -1.0 {
+                            return Err("#NUM!".into());
+                        }
+                        let due = if arg(4) != 0.0 { 1.0 + rate } else { 1.0 };
+                        let growth = (1.0 + rate).powf(nper);
+                        let annuity = if rate == 0.0 {
+                            nper
+                        } else {
+                            (growth - 1.0) / rate * due
+                        };
+                        finite(match name {
+                            // fv = -(pv*growth + pmt*annuity)
+                            "FV" => -(arg(3) * growth + ns[2] * annuity),
+                            // pv = -(fv + pmt*annuity) / growth
+                            "PV" => -(arg(3) + ns[2] * annuity) / growth,
+                            // pmt = -(pv*growth + fv) / annuity
+                            _ => {
+                                if annuity == 0.0 {
+                                    return Err("#DIV/0!".into());
+                                }
+                                -(ns[2] * growth + arg(3)) / annuity
+                            }
+                        })
+                    }
+                    "NPER" => {
+                        let (rate, pmt, pv, fv) = (ns[0], ns[1], ns[2], arg(3));
+                        if rate <= -1.0 {
+                            return Err("#NUM!".into());
+                        }
+                        if rate == 0.0 {
+                            if pmt == 0.0 {
+                                return Err("#DIV/0!".into());
+                            }
+                            return finite(-(pv + fv) / pmt);
+                        }
+                        let due = if arg(4) != 0.0 { 1.0 + rate } else { 1.0 };
+                        let num = pmt * due / rate - fv;
+                        let den = pv + pmt * due / rate;
+                        if den == 0.0 || num / den <= 0.0 {
+                            return Err("#NUM!".into());
+                        }
+                        finite((num / den).ln() / (1.0 + rate).ln())
+                    }
+                    _ => {
+                        // RATE: Newton iteration on
+                        // fv + pv*(1+r)^n + pmt*(1+r*type)*((1+r)^n-1)/r = 0
+                        // from the guess (default 10%), bounded;
+                        // non-convergence is #NUM!, as in Excel.
+                        let (nper, pmt, pv, fv) = (ns[0], ns[1], ns[2], arg(3));
+                        let ty = if arg(4) != 0.0 { 1.0 } else { 0.0 };
+                        let mut rate = if ns.len() > 5 { ns[5] } else { 0.1 };
+                        if nper <= 0.0 {
+                            return Err("#NUM!".into());
+                        }
+                        let f = |r: f64| {
+                            if r == 0.0 {
+                                fv + pv + pmt * nper
+                            } else {
+                                let g = (1.0 + r).powf(nper);
+                                fv + pv * g + pmt * (1.0 + r * ty) * (g - 1.0) / r
+                            }
+                        };
+                        let scale = pv.abs() + fv.abs() + (pmt * nper).abs() + 1.0;
+                        let mut converged = false;
+                        for _ in 0..100 {
+                            let y = f(rate);
+                            if y.abs() <= 1e-9 * scale {
+                                converged = true;
+                                break;
+                            }
+                            let h = 1e-6 * (1.0 + rate.abs());
+                            let d = (f(rate + h) - f(rate - h)) / (2.0 * h);
+                            if d == 0.0 || !d.is_finite() {
+                                break;
+                            }
+                            let next = rate - y / d;
+                            if !next.is_finite() || next <= -1.0 {
+                                break;
+                            }
+                            if (next - rate).abs() < 1e-12 {
+                                rate = next;
+                                converged = f(rate).abs() <= 1e-7 * scale;
+                                break;
+                            }
+                            rate = next;
+                        }
+                        if converged {
+                            finite(rate)
+                        } else {
+                            Err("#NUM!".into())
+                        }
+                    }
+                }
+            }
+            "NPV" => {
+                // NPV(rate, value1, ...): each value discounted
+                // one more period (first value is end of period
+                // 1, as in Excel). Text/empty in ranges ignored.
+                let ns = nums(&values)?;
+                if ns.len() < 2 {
+                    return Err("#VALUE!".into());
+                }
+                if ns[0] <= -1.0 {
+                    return Err("#NUM!".into());
+                }
+                let total: f64 = ns[1..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| v / (1.0 + ns[0]).powi(i as i32 + 1))
+                    .sum();
+                if total.is_finite() {
+                    Ok(CellValue::Number(total))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
+            "IRR" => {
+                // IRR(values): rate where NPV including period 0
+                // is zero. Needs at least one positive and one
+                // negative cash flow, else #NUM!. Newton from
+                // 10% with a bisection fallback over (-0.9999, 10]
+                // so a bad guess cannot invent a rate; the
+                // optional Excel guess argument is not supported
+                // (flattened values cannot tell it from a final
+                // cash flow) — documented in GAPS.md.
+                let ns = nums(&values)?;
+                if ns.len() < 2 || !ns.iter().any(|v| *v > 0.0) || !ns.iter().any(|v| *v < 0.0) {
+                    return Err("#NUM!".into());
+                }
+                let npv = |r: f64| {
+                    ns.iter()
+                        .enumerate()
+                        .map(|(i, v)| v / (1.0 + r).powi(i as i32))
+                        .sum::<f64>()
+                };
+                let mut rate = 0.1f64;
+                let mut found = None;
+                for _ in 0..100 {
+                    let y = npv(rate);
+                    if y.abs() < 1e-10 {
+                        found = Some(rate);
+                        break;
+                    }
+                    let h = 1e-6 * (1.0 + rate.abs());
+                    let d = (npv(rate + h) - npv(rate - h)) / (2.0 * h);
+                    if d == 0.0 || !d.is_finite() {
+                        break;
+                    }
+                    let next = rate - y / d;
+                    if !next.is_finite() || next <= -1.0 {
+                        break;
+                    }
+                    if (next - rate).abs() < 1e-12 {
+                        if npv(next).abs() < 1e-7 {
+                            found = Some(next);
+                        }
+                        break;
+                    }
+                    rate = next;
+                }
+                if found.is_none() {
+                    // Bisection needs a sign change; scan a fixed
+                    // ladder for the first bracket.
+                    let ladder = [
+                        -0.9999, -0.9, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0,
+                    ];
+                    for pair in ladder.windows(2) {
+                        let (mut lo, mut hi) = (pair[0], pair[1]);
+                        let (flo, fhi) = (npv(lo), npv(hi));
+                        if flo == 0.0 {
+                            found = Some(lo);
+                            break;
+                        }
+                        if flo.signum() == fhi.signum() {
+                            continue;
+                        }
+                        for _ in 0..200 {
+                            let mid = (lo + hi) / 2.0;
+                            if npv(mid).signum() == flo.signum() {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        found = Some((lo + hi) / 2.0);
+                        break;
+                    }
+                }
+                match found {
+                    Some(r) if r.is_finite() => Ok(CellValue::Number(r)),
+                    _ => Err("#NUM!".into()),
+                }
+            }
             "ROUNDUP" | "ROUNDDOWN" | "TRUNC" => {
                 // Away from / toward zero at `places` digits
                 // (negative places round left of the point).
@@ -5926,5 +6149,75 @@ mod tests {
         assert_eq!(val(&s, "I7"), CellValue::Error("#DIV/0!".into()));
         s.set(CellAddr::parse("I9").unwrap(), "=CORREL(B1:B3,J1:J3)");
         assert_eq!(val(&s, "I9"), CellValue::Error("#DIV/0!".into()));
+    }
+
+    #[test]
+    fn leap7_financial_family() {
+        let mut s = Sheet::new("t");
+        for (i, v) in ["-1000", "300", "400", "500"].iter().enumerate() {
+            s.set(CellAddr::new(0, i as u32), *v);
+        }
+        // Excel reference values (sign convention included).
+        s.set(CellAddr::parse("C1").unwrap(), "=FV(0.01,10,-100)");
+        s.set(CellAddr::parse("C2").unwrap(), "=PV(0.08,10,-1000)");
+        s.set(CellAddr::parse("C3").unwrap(), "=PMT(0.08/12,120,-100000)");
+        s.set(CellAddr::parse("C4").unwrap(), "=NPER(0.01,-100,1000)");
+        s.set(CellAddr::parse("C5").unwrap(), "=RATE(10,-100,1000)");
+        s.set(CellAddr::parse("C6").unwrap(), "=NPV(0.1,300,400,500)");
+        s.set(CellAddr::parse("C7").unwrap(), "=IRR(A1:A4)");
+        s.set(CellAddr::parse("C8").unwrap(), "=FV(0,10,-100,-500)");
+        s.set(CellAddr::parse("C9").unwrap(), "=PMT(0,10,-1000)");
+        assert!(
+            (num(&s, "C1") - 1046.2212541217).abs() < 1e-6,
+            "{}",
+            num(&s, "C1")
+        );
+        assert!(
+            (num(&s, "C2") - 6710.0813989414).abs() < 1e-6,
+            "{}",
+            num(&s, "C2")
+        );
+        assert!(
+            (num(&s, "C3") - 1213.2759435536).abs() < 1e-4,
+            "{}",
+            num(&s, "C3")
+        );
+        assert!(
+            (num(&s, "C4") - 10.5886444594).abs() < 1e-6,
+            "{}",
+            num(&s, "C4")
+        );
+        assert!(num(&s, "C5").abs() < 1e-9, "{}", num(&s, "C5"));
+        assert!(
+            (num(&s, "C6") - 978.9631855748).abs() < 1e-6,
+            "{}",
+            num(&s, "C6")
+        );
+        assert!((num(&s, "C7") - 0.088963).abs() < 1e-5, "{}", num(&s, "C7"));
+        assert_eq!(num(&s, "C8"), 1500.0);
+        assert_eq!(num(&s, "C9"), 100.0);
+        // Round trip: PMT then FV returns the loan to ~zero.
+        s.set(
+            CellAddr::parse("D1").unwrap(),
+            "=FV(0.08/12,120,-C3,100000)",
+        );
+        assert!(num(&s, "D1").abs() < 1e-6, "{}", num(&s, "D1"));
+        // Honest errors.
+        let errors: &[(&str, &str, &str)] = &[
+            ("E1", "=IRR(100,200)", "#NUM!"),
+            ("E2", "=NPV(-1,100)", "#NUM!"),
+            ("E3", "=FV(0.01,10)", "#VALUE!"),
+            ("E4", "=RATE(0,-100,1000)", "#NUM!"),
+            ("E5", "=NPER(0,0,1000)", "#DIV/0!"),
+            ("E6", "=PMT(0,0,-1000)", "#DIV/0!"),
+        ];
+        for (addr, formula, want) in errors {
+            s.set(CellAddr::parse(addr).unwrap(), *formula);
+            assert_eq!(
+                val(&s, addr),
+                CellValue::Error(want.to_string()),
+                "{formula}"
+            );
+        }
     }
 }
