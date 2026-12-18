@@ -1433,6 +1433,21 @@ app, the testing still owed before the app can be called done.
 - [ ] Applet native rows: rendered Light/Dark/Glass pass
       over the 17 applet pages with native rows; backend
       wiring proof per module stays owed above
+- [x] Applet file backends round 1 (2026-12-18, glint):
+      `settings_applet_backends` guarded per-module state
+      files for the 16 text-form applet modules (graphics_diag
+      report-only), override merge + parser validation, row
+      overlay under overrides, honest applied/stored-only
+      suffixes; external syncs env -> environment.d, hidden
+      fonts -> fontconfig reject conf, scheduler -> systemd
+      user units (written, not enabled); color state-only
+      (colord not driven). crabby-shell 746 lib + 13 bin
+      tests (8 new incl. symlink/fifo victim-intact)
+- [ ] Applet backends round 2: live consumers on a real
+      session (environment.d at login, fontconfig rejection
+      in a real app, systemd timer enable/fire, colord
+      assignment), per-module rendered proof that backend
+      state shows in the page
 
 ## Compat guest-agent binary (2026-12-18, glint)
 - [x] `crabby-guest-agent` session loop vs fixture host over

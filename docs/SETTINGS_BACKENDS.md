@@ -160,8 +160,22 @@ Extension rows that duplicate a core setting
 against the writable core set, plus spelling aliases) share the
 core value and backend: reads overlay the live core value,
 confirmed writes apply through the core `apply` + effect suffix
-path, and confirmation copy names the shared setting. All other
-extension rows remain stored preferences and say so. The agent
+path, and confirmation copy names the shared setting. The 16
+Control Panel applet modules with a text form (all except the
+report-only Graphics Diagnostic) have file backends
+(`settings_applet_backends`): confirmed writes merge into a
+guarded per-module state file (`<settings dir>/applets/<module>.txt`,
+atomic 0600, symlinked parent/target refused), validated through
+the module's own parser, and rows overlay backend state under
+overrides. Where a real consumer exists the state also syncs
+out: env user scope to `environment.d/50-crabby.conf` (next
+login), hidden fonts to a fontconfig reject conf, scheduler
+tasks to systemd user timer/service units (written, never
+enabled or run from Settings; the enable argv is reported).
+Color assignments persist in backend state only — colord is not
+driven. Overrides the model parser rejects stay stored-only and
+the apply status counts them. All other extension rows remain
+stored preferences and say so. The agent
 facade reaches ext rows through the existing
 `settings.get/plan_set/set/reset` verbs (no new verbs): every ext
 write needs host confirmation, sensitive ext ids are classified
