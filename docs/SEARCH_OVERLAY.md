@@ -125,3 +125,17 @@ files).
 5. ~~OS installed-apps enumeration~~ done (Leap 4, see table);
    remaining: real Windows/macOS enumeration proof on hardware,
    binary-plist parsing, and launching via shell integration.
+
+## Unit-conversion quick answers (2026-12-18)
+
+`crates/crabby-search/src/unit_convert.rs` answers
+`5 km in miles`, `100 °F to °C`, `1 GiB in MB`, `72 mph to kmh`
+across length, mass, volume, time, temperature (affine),
+data (decimal KB/MB and binary KiB/MiB kept distinct and
+labelled), speed, area, energy, and pressure. Currency is
+deliberately not converted: rates need a network source and a
+timestamp, so those queries stay ordinary search text, as do
+cross-dimension and malformed queries. Overlay provider wiring
+(offer the answer line above results, copy-on-Enter like the
+calculator path) is owed; parser/converter/formatter are
+complete and unit-tested standalone.
