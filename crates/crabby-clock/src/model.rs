@@ -1819,9 +1819,372 @@ impl FocusSession {
     }
 }
 
+// ---------- schedule planning (Leap-2) ----------
+
+/// Cap on previewed alarm occurrences / focus-plan phases, so a
+/// caller asking for a million rows gets a bounded answer.
+pub const MAX_PLAN_ENTRIES: usize = 64;
+
+impl Alarm {
+    /// The next `count` trigger instants (Unix seconds, strictly
+    /// increasing), for schedule previews. A pending snooze is
+    /// the first entry; a repeating alarm then resumes its
+    /// schedule after the snooze instant, while a one-shot alarm
+    /// has exactly one entry (it disables itself after ringing,
+    /// snoozed or not). Disabled alarms and `count == 0` yield
+    /// nothing; `count` is capped at [`MAX_PLAN_ENTRIES`].
+    /// Occurrences the schedule would have produced while a
+    /// snooze is pending are not listed: the snooze overrides
+    /// them, matching [`Alarm::next_trigger`].
+    pub fn upcoming_triggers(&self, now_unix: i64, offset_min: i32, count: usize) -> Vec<i64> {
+        let count = count.min(MAX_PLAN_ENTRIES);
+        let mut out = Vec::new();
+        if count == 0 || !self.enabled {
+            return out;
+        }
+        let Some(first) = self.next_trigger(now_unix, offset_min) else {
+            return out;
+        };
+        out.push(first);
+        if !self.repeats() {
+            return out;
+        }
+        // Subsequent occurrences come from the plain schedule:
+        // the snooze is spent once it rings.
+        let mut scheduled = self.clone();
+        scheduled.snooze_until_unix = None;
+        let mut cursor = first;
+        while out.len() < count {
+            let Some(next) = scheduled.next_trigger(cursor, offset_min) else {
+                break;
+            };
+            if next <= cursor {
+                break; // defensive: never emit a non-increasing preview
+            }
+            out.push(next);
+            cursor = next;
+        }
+        out
+    }
+}
+
+/// Merged upcoming occurrences across alarms: `(alarm id,
+/// trigger unix)` soonest first (ties by id), at most `count`
+/// entries (capped at [`MAX_PLAN_ENTRIES`]). Unlike a
+/// next-trigger-per-alarm list, a daily alarm can appear
+/// several times, which is what a schedule preview wants.
+pub fn upcoming_alarms(
+    alarms: &[Alarm],
+    now_unix: i64,
+    offset_min: i32,
+    count: usize,
+) -> Vec<(u64, i64)> {
+    let count = count.min(MAX_PLAN_ENTRIES);
+    let mut out: Vec<(u64, i64)> = alarms
+        .iter()
+        .flat_map(|a| {
+            a.upcoming_triggers(now_unix, offset_min, count)
+                .into_iter()
+                .map(move |t| (a.id, t))
+        })
+        .collect();
+    out.sort_by_key(|(id, t)| (*t, *id));
+    out.truncate(count);
+    out
+}
+
+impl CountdownTimer {
+    /// Remaining time across the current cycle plus every cycle
+    /// still to run, in ms (saturating). Zero when finished.
+    /// A mid-run `extend` grows `duration_ms`, and later cycles
+    /// restart at that grown duration, so this projection
+    /// matches what `poll` will actually do.
+    pub fn total_remaining_ms(&self, now_ms: i64) -> i64 {
+        if self.state == TimerState::Finished {
+            return 0;
+        }
+        let cycles_after = self
+            .cycles_total
+            .max(1)
+            .saturating_sub(self.cycles_done.saturating_add(1));
+        self.remaining_ms(now_ms)
+            .saturating_add(self.duration_ms.max(0).saturating_mul(cycles_after as i64))
+    }
+
+    /// When the final cycle finishes (Unix ms), assuming the
+    /// timer runs uninterrupted from `now_ms`: exact for a
+    /// running timer, a resume-now projection for paused/idle
+    /// ones (callers must label it as such), `None` when
+    /// finished. Saturates at `i64::MAX` instead of wrapping.
+    pub fn projected_finish_ms(&self, now_ms: i64) -> Option<i64> {
+        if self.state == TimerState::Finished {
+            return None;
+        }
+        Some(now_ms.saturating_add(self.total_remaining_ms(now_ms)))
+    }
+}
+
+/// One phase of a focus plan: what runs, and the Unix-ms window
+/// it occupies if phases run back to back from the plan start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusPlanEntry {
+    pub phase: FocusPhase,
+    pub starts_at_ms: i64,
+    pub ends_at_ms: i64,
+}
+
+impl FocusSession {
+    fn planned_duration_ms(&self, phase: FocusPhase) -> i64 {
+        let mins = match phase {
+            FocusPhase::Focus => self.focus_minutes,
+            FocusPhase::ShortBreak => self.short_break_minutes,
+            FocusPhase::LongBreak => self.long_break_minutes,
+        };
+        // Fields are public and could be hand-set out of range;
+        // saturate instead of overflowing like the plain
+        // `phase_duration_ms` multiplication would.
+        mins.max(0).saturating_mul(60_000)
+    }
+
+    /// The next `count` phases as a back-to-back timeline from
+    /// `now_ms` (capped at [`MAX_PLAN_ENTRIES`]). The current
+    /// phase contributes only its remaining time (full length
+    /// when idle, the kept remainder when paused, zero when a
+    /// running phase is already overdue but unpolled); later
+    /// phases use their configured lengths and the same
+    /// set/long-break progression as `advance`, without
+    /// mutating the session or counting anything as completed.
+    /// Honest limit: phases in the real app wait for the user
+    /// to start them, so this is an earliest-finish plan, not
+    /// a promise.
+    pub fn plan(&self, now_ms: i64, count: usize) -> Vec<FocusPlanEntry> {
+        let count = count.min(MAX_PLAN_ENTRIES);
+        let mut out = Vec::new();
+        if count == 0 {
+            return out;
+        }
+        let mut phase = self.phase;
+        let mut completed_in_set = self.completed_in_set;
+        let mut cursor = now_ms;
+        let mut first = true;
+        while out.len() < count {
+            let duration = if first {
+                match self.state {
+                    // Idle/Finished: configured length, via the
+                    // saturating path (phase_duration_ms would
+                    // overflow on hand-set hostile minutes).
+                    TimerState::Idle | TimerState::Finished => self.planned_duration_ms(phase),
+                    TimerState::Running | TimerState::Paused => self.remaining_ms(now_ms).max(0),
+                }
+            } else {
+                self.planned_duration_ms(phase)
+            };
+            first = false;
+            let ends = cursor.saturating_add(duration);
+            out.push(FocusPlanEntry {
+                phase,
+                starts_at_ms: cursor,
+                ends_at_ms: ends,
+            });
+            cursor = ends;
+            phase = match phase {
+                FocusPhase::Focus => {
+                    completed_in_set = completed_in_set.saturating_add(1);
+                    if completed_in_set >= self.cycles_before_long.max(1) {
+                        completed_in_set = 0;
+                        FocusPhase::LongBreak
+                    } else {
+                        FocusPhase::ShortBreak
+                    }
+                }
+                FocusPhase::ShortBreak | FocusPhase::LongBreak => FocusPhase::Focus,
+            };
+        }
+        out
+    }
+
+    /// When the current set finishes (end of its long break,
+    /// Unix ms) if phases run back to back from `now_ms`.
+    /// Already in the long break, that is the current phase's
+    /// projected end.
+    pub fn set_finish_ms(&self, now_ms: i64) -> i64 {
+        // A set is at most 2*cycles+1 phases; 64 always covers
+        // the clamped cycles_before_long (<= 12) even mid-set.
+        for entry in self.plan(now_ms, MAX_PLAN_ENTRIES) {
+            if entry.phase == FocusPhase::LongBreak {
+                return entry.ends_at_ms;
+            }
+        }
+        now_ms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Tue 2026-12-15 17:05:30 at UTC-5 (demo instant).
+    const DEMO_NOW: i64 = 1_797_372_330;
+
+    #[test]
+    fn alarm_upcoming_triggers_preview() {
+        let mut daily = Alarm::new(1, "Meds", 21, 0);
+        daily.days = [true; 7];
+        let triggers = daily.upcoming_triggers(DEMO_NOW, -300, 3);
+        assert_eq!(triggers.len(), 3);
+        assert!(triggers.windows(2).all(|w| w[1] - w[0] == 86_400));
+        // First is tonight 21:00 local = 02:00 UTC next day.
+        assert_eq!(triggers[0] - DEMO_NOW, (21 * 60 - (17 * 60 + 5)) * 60 - 30);
+
+        // Weekday alarm skips the weekend.
+        let mut wake = Alarm::new(2, "Wake", 7, 30);
+        wake.days = [false, true, true, true, true, true, false];
+        let triggers = wake.upcoming_triggers(DEMO_NOW, -300, 4);
+        let weekdays: Vec<u32> = triggers
+            .iter()
+            .map(|t| crate::time::civil_from_unix(*t, -300).weekday)
+            .collect();
+        assert_eq!(weekdays, vec![3, 4, 5, 1]); // Wed Thu Fri Mon
+
+        // One-shot: exactly one occurrence however many asked.
+        let once = Alarm::new(3, "Flight", 5, 45);
+        assert_eq!(once.upcoming_triggers(DEMO_NOW, -300, 10).len(), 1);
+        // Disabled and zero-count yield nothing; count is capped.
+        let mut off = daily.clone();
+        off.enabled = false;
+        assert!(off.upcoming_triggers(DEMO_NOW, -300, 3).is_empty());
+        assert!(daily.upcoming_triggers(DEMO_NOW, -300, 0).is_empty());
+        assert_eq!(
+            daily.upcoming_triggers(DEMO_NOW, -300, usize::MAX).len(),
+            MAX_PLAN_ENTRIES
+        );
+    }
+
+    #[test]
+    fn alarm_upcoming_triggers_snooze_first() {
+        let mut daily = Alarm::new(1, "Meds", 21, 0);
+        daily.days = [true; 7];
+        daily.snooze_until_unix = Some(DEMO_NOW + 600);
+        let triggers = daily.upcoming_triggers(DEMO_NOW, -300, 3);
+        assert_eq!(triggers[0], DEMO_NOW + 600);
+        // Schedule resumes after the snooze: tonight 21:00 next.
+        assert!(triggers[1] > triggers[0]);
+        assert_eq!(crate::time::civil_from_unix(triggers[1], -300).hour, 21);
+        // A snoozed one-shot still rings only once.
+        let mut once = Alarm::new(2, "Flight", 5, 45);
+        once.snooze_until_unix = Some(DEMO_NOW + 600);
+        assert_eq!(
+            once.upcoming_triggers(DEMO_NOW, -300, 5),
+            vec![DEMO_NOW + 600]
+        );
+        // An expired snooze is ignored, not previewed in the past.
+        daily.snooze_until_unix = Some(DEMO_NOW - 600);
+        assert!(daily.upcoming_triggers(DEMO_NOW, -300, 1)[0] > DEMO_NOW);
+    }
+
+    #[test]
+    fn upcoming_alarms_merges_occurrences() {
+        let mut meds = Alarm::new(6, "Meds", 21, 0);
+        meds.days = [true; 7];
+        let mut wake = Alarm::new(4, "Wake", 7, 30);
+        wake.days = [false, true, true, true, true, true, false];
+        let mut off = Alarm::new(7, "Off", 18, 0);
+        off.enabled = false;
+        let merged = upcoming_alarms(&[wake, meds, off], DEMO_NOW, -300, 4);
+        let ids: Vec<u64> = merged.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![6, 4, 6, 4]); // Tue21, Wed07:30, Wed21, Thu07:30
+        assert!(merged.windows(2).all(|w| w[0].1 <= w[1].1));
+        assert!(upcoming_alarms(&[], DEMO_NOW, -300, 4).is_empty());
+        assert!(upcoming_alarms(&[Alarm::new(1, "x", 1, 0)], DEMO_NOW, -300, 0).is_empty());
+    }
+
+    #[test]
+    fn timer_projected_finish_across_cycles() {
+        let mut t = CountdownTimer::new(1, "Intervals", 60_000);
+        t.set_cycles_total(4);
+        // Idle projection: all four cycles from now.
+        assert_eq!(t.total_remaining_ms(1_000), 240_000);
+        assert_eq!(t.projected_finish_ms(1_000), Some(241_000));
+        // Second cycle running with 40 s left: 40 + 2*60 remain.
+        t.start(0);
+        t.cycles_done = 1;
+        assert_eq!(t.projected_finish_ms(20_000), Some(20_000 + 160_000));
+        // Paused keeps the projection; finished has none.
+        t.pause(20_000);
+        assert_eq!(t.projected_finish_ms(999_000), Some(999_000 + 160_000));
+        t.state = TimerState::Finished;
+        assert_eq!(t.total_remaining_ms(0), 0);
+        assert_eq!(t.projected_finish_ms(0), None);
+        // Extending grows later cycles too (poll restarts at the
+        // grown duration), and the projection follows.
+        let mut e = CountdownTimer::new(2, "Tea", 60_000);
+        e.set_cycles_total(2);
+        e.start(0);
+        e.extend(0, 60_000);
+        assert_eq!(e.projected_finish_ms(0), Some(240_000));
+        // Hostile magnitudes saturate instead of wrapping.
+        let mut big = CountdownTimer::new(3, "Big", i64::MAX);
+        big.set_cycles_total(999);
+        assert_eq!(big.projected_finish_ms(i64::MAX - 1), Some(i64::MAX));
+    }
+
+    #[test]
+    fn focus_plan_timeline_and_set_finish() {
+        let session = FocusSession::new(25, 5, 15, 4);
+        let plan = session.plan(0, 9);
+        let phases: Vec<FocusPhase> = plan.iter().map(|e| e.phase).collect();
+        assert_eq!(
+            phases,
+            vec![
+                FocusPhase::Focus,
+                FocusPhase::ShortBreak,
+                FocusPhase::Focus,
+                FocusPhase::ShortBreak,
+                FocusPhase::Focus,
+                FocusPhase::ShortBreak,
+                FocusPhase::Focus,
+                FocusPhase::LongBreak,
+                FocusPhase::Focus,
+            ]
+        );
+        // Back to back: each start is the previous end.
+        assert!(plan
+            .windows(2)
+            .all(|w| w[0].ends_at_ms == w[1].starts_at_ms));
+        assert_eq!(plan[0].ends_at_ms, 25 * 60_000);
+        assert_eq!(session.set_finish_ms(0), (25 * 4 + 5 * 3 + 15) * 60_000);
+        assert!(session.plan(0, 0).is_empty());
+        assert_eq!(session.plan(0, usize::MAX).len(), MAX_PLAN_ENTRIES);
+
+        // Mid-set running phase contributes only its remainder,
+        // and the long break still lands after the 4th focus.
+        let mut mid = FocusSession::new(25, 5, 15, 4);
+        mid.completed_in_set = 2;
+        mid.start(0);
+        let plan = mid.plan(10 * 60_000, 5);
+        assert_eq!(plan[0].ends_at_ms, 25 * 60_000);
+        assert_eq!(plan[3].phase, FocusPhase::LongBreak);
+        assert_eq!(mid.set_finish_ms(10 * 60_000), plan[3].ends_at_ms);
+        // Planning does not mutate the session.
+        assert_eq!(mid.completed_in_set, 2);
+        assert_eq!(mid.phase, FocusPhase::Focus);
+
+        // Paused remainder is kept; already in the long break,
+        // the set finishes when that break does.
+        let mut paused = FocusSession::new(25, 5, 15, 4);
+        paused.start(0);
+        paused.pause(20 * 60_000);
+        assert_eq!(paused.plan(999_000, 1)[0].ends_at_ms, 999_000 + 5 * 60_000);
+        let mut resting = FocusSession::new(25, 5, 15, 4);
+        resting.phase = FocusPhase::LongBreak;
+        assert_eq!(resting.set_finish_ms(0), 15 * 60_000);
+
+        // Hand-set hostile durations saturate, never panic.
+        let mut hostile = FocusSession::default();
+        hostile.focus_minutes = i64::MAX;
+        let plan = hostile.plan(i64::MAX - 1, 3);
+        assert_eq!(plan[1].ends_at_ms, i64::MAX);
+    }
 
     #[test]
     fn stopwatch_laps_and_pause() {

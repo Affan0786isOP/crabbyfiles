@@ -648,9 +648,41 @@ pub fn format_remaining(secs: i64) -> String {
     }
 }
 
+/// Signed relative time for schedule previews: `in 2 h 5 min`
+/// for a future instant, `3 d 4 h ago` for a past one, `now`
+/// for zero. English unit abbreviations, matching
+/// [`format_remaining`]; saturates instead of overflowing on
+/// `i64::MIN`/`MAX` deltas.
+pub fn format_relative_secs(delta_secs: i64) -> String {
+    if delta_secs == 0 {
+        return "now".into();
+    }
+    let magnitude = (delta_secs as i128).unsigned_abs().min(i64::MAX as u128) as i64;
+    if delta_secs > 0 {
+        format!("in {}", format_remaining(magnitude))
+    } else {
+        format!("{} ago", format_remaining(magnitude))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_secs_future_past_and_extremes() {
+        assert_eq!(format_relative_secs(0), "now");
+        assert_eq!(format_relative_secs(30), "in 30 s");
+        assert_eq!(format_relative_secs(3600 + 300), "in 1 h 5 min");
+        assert_eq!(format_relative_secs(-90), "1 min 30 s ago");
+        assert_eq!(
+            format_relative_secs(-(2 * 86_400 + 3 * 3600)),
+            "2 d 3 h ago"
+        );
+        // Extremes saturate instead of overflowing on negation.
+        assert!(format_relative_secs(i64::MIN).ends_with("ago"));
+        assert!(format_relative_secs(i64::MAX).starts_with("in "));
+    }
 
     #[test]
     fn civil_roundtrip_and_known_dates() {

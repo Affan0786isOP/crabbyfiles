@@ -14,11 +14,12 @@
 //!
 //! Library facade only, not a network service; see README.
 
-use crate::dst::{effective_offset, next_transition};
+use crate::dst::{effective_offset, next_transition, next_transitions};
 use crate::model::{
-    search_cities, Alarm, CountdownTimer, FocusSession, Stopwatch, TimerState, WORLD_CITIES,
+    search_cities, upcoming_alarms, Alarm, CountdownTimer, FocusPlanEntry, FocusSession, Stopwatch,
+    TimerState, WORLD_CITIES,
 };
-use crate::solar::sun_times;
+use crate::solar::{daylight_summary, sun_times};
 use crate::time::civil_from_unix;
 
 pub const MAX_ALARMS: usize = 200;
@@ -82,6 +83,12 @@ pub struct CityDetail {
     pub next_transition: Option<(i64, bool)>,
     pub sunrise_min: Option<f64>,
     pub sunset_min: Option<f64>,
+    /// Civil dawn/dusk and solar noon (minutes after local
+    /// midnight), same NOAA approximation; dawn/dusk are
+    /// `None` on white nights and polar day/night.
+    pub dawn_min: Option<f64>,
+    pub dusk_min: Option<f64>,
+    pub solar_noon_min: Option<f64>,
 }
 
 /// Counts-only health summary for `clock.health`: no alarm
@@ -348,6 +355,7 @@ impl AgentApi {
             } => (Some(sunrise_min), Some(sunset_min)),
             _ => (None, None),
         };
+        let summary = daylight_summary(city, local.year, local.month, local.day, offset_min);
         Ok(Some(CityDetail {
             name: city.name,
             country: city.country,
@@ -358,7 +366,51 @@ impl AgentApi {
             next_transition: next_transition(city, now_unix),
             sunrise_min,
             sunset_min,
+            dawn_min: summary.and_then(|d| d.dawn_min),
+            dusk_min: summary.and_then(|d| d.dusk_min),
+            solar_noon_min: summary.map(|d| d.solar_noon_min),
         }))
+    }
+
+    /// Merged upcoming alarm occurrences `(id, trigger unix)`,
+    /// soonest first; a repeating alarm can appear several
+    /// times. `count` is capped at 64 by the model.
+    pub fn upcoming_alarms(&self, now_unix: i64, count: usize) -> Result<Vec<(u64, i64)>, String> {
+        self.read_gate()?;
+        Ok(upcoming_alarms(
+            &self.alarms,
+            now_unix,
+            self.offset_min,
+            count,
+        ))
+    }
+
+    /// The next DST transitions for one city by exact
+    /// catalogue name: `(instant, dst_after)` pairs, soonest
+    /// first, `count` capped at 24. `None` for an unknown
+    /// city; an empty list for a known city with no modelled
+    /// transitions ahead (no-DST, abolished, or pre-era).
+    pub fn city_transitions(
+        &self,
+        name: &str,
+        now_unix: i64,
+        count: usize,
+    ) -> Result<Option<Vec<(i64, bool)>>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == name) else {
+            return Ok(None);
+        };
+        Ok(Some(next_transitions(city, now_unix, count)))
+    }
+
+    /// Back-to-back focus plan from `now_unix` (whole-second
+    /// boundary, like the focus controls): the current phase's
+    /// remainder, then configured phases in set order. An
+    /// earliest-finish projection — real phases wait to be
+    /// started — capped at 64 entries by the model.
+    pub fn focus_plan(&self, now_unix: i64, count: usize) -> Result<Vec<FocusPlanEntry>, String> {
+        self.read_gate()?;
+        Ok(self.focus.plan(now_unix.saturating_mul(1000), count))
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -411,7 +463,19 @@ impl AgentApi {
             ),
             read(
                 "city_detail",
-                "One city's local time, DST transition and sunrise/sunset",
+                "One city's local time, DST transition, sunrise/sunset, dawn/dusk and solar noon",
+            ),
+            read(
+                "upcoming_alarms",
+                "Merged upcoming alarm occurrences, soonest first (repeats appear per occurrence)",
+            ),
+            read(
+                "city_transitions",
+                "A city's next DST transitions (instant and direction)",
+            ),
+            read(
+                "focus_plan",
+                "Back-to-back focus phase plan from now (earliest-finish projection)",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -1117,6 +1181,44 @@ impl AgentApi {
 mod tests {
     use super::*;
 
+    #[test]
+    fn planning_reads() {
+        let api = demo_api(AgentPermissions::default());
+        let now = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+                                 // Weekday wake alarm: Wed/Thu/Fri occurrences merged.
+        let upcoming = api.upcoming_alarms(now, 3).unwrap();
+        assert_eq!(upcoming.len(), 3);
+        assert!(upcoming.iter().all(|(id, _)| *id == 1));
+        assert!(upcoming.windows(2).all(|w| w[0].1 < w[1].1));
+        assert!(api.upcoming_alarms(now, 0).unwrap().is_empty());
+        // DST transition list + unknown/no-DST honesty.
+        let london = api.city_transitions("London", now, 2).unwrap().unwrap();
+        assert_eq!(london.len(), 2);
+        assert!(london[0].1 && !london[1].1, "{london:?}"); // starts, then ends
+        assert_eq!(api.city_transitions("Tokyo", now, 2).unwrap(), Some(vec![]));
+        assert!(api.city_transitions("Atlantis", now, 2).unwrap().is_none());
+        // Focus plan from a fresh session.
+        let plan = api.focus_plan(now, 3).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].starts_at_ms, now * 1000);
+        assert_eq!(plan[0].ends_at_ms, now * 1000 + 25 * 60_000);
+        assert_eq!(plan[1].phase, crate::model::FocusPhase::ShortBreak);
+        // City detail carries dawn/dusk/noon.
+        let detail = api.city_detail("London", now).unwrap().unwrap();
+        assert!(detail.dawn_min.unwrap() < detail.sunrise_min.unwrap());
+        assert!(detail.dusk_min.unwrap() > detail.sunset_min.unwrap());
+        assert!(detail.solar_noon_min.is_some());
+        // All three reads are read-gated.
+        let blind = demo_api(AgentPermissions {
+            can_read: false,
+            can_control: true,
+            require_confirmation: false,
+        });
+        assert!(blind.upcoming_alarms(now, 3).is_err());
+        assert!(blind.city_transitions("London", now, 2).is_err());
+        assert!(blind.focus_plan(now, 3).is_err());
+    }
+
     fn demo_api(perms: AgentPermissions) -> AgentApi {
         let mut a = Alarm::new(1, "Wake", 7, 30);
         a.days = [false, true, true, true, true, true, false];
@@ -1192,6 +1294,9 @@ mod tests {
             "next_timer",
             "search_world_cities",
             "city_detail",
+            "upcoming_alarms",
+            "city_transitions",
+            "focus_plan",
             "extend_timer",
             "set_timer_cycles",
             "skip_focus",
@@ -1214,6 +1319,9 @@ mod tests {
                     "next_timer",
                     "search_world_cities",
                     "city_detail",
+                    "upcoming_alarms",
+                    "city_transitions",
+                    "focus_plan",
                 ]
                 .contains(&a.name)
             {

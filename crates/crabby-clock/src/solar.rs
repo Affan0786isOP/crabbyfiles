@@ -6,7 +6,9 @@
 //!
 //! Accuracy is a few minutes for the listed city-centre
 //! coordinates; the UI labels the times as approximate.
-//! Polar day/night (the sun never crosses the horizon that
+//! [`daylight_summary`] adds civil dawn/dusk and solar noon
+//! from the same approximation. Polar day/night (the sun
+//! never crosses the horizon that
 //! day) is reported honestly instead of a fake time. No
 //! listed city is inside the polar circles, but Reykjavik
 //! in midsummer has no true night and the estimate still
@@ -74,17 +76,10 @@ pub fn sun_times(city: &WorldCity, year: i64, month: u32, day: u32, offset_min: 
     sun_times_at(city.lat_deg, city.lon_deg, year, month, day, offset_min)
 }
 
-pub fn sun_times_at(
-    lat_deg: f64,
-    lon_deg: f64,
-    year: i64,
-    month: u32,
-    day: u32,
-    offset_min: i32,
-) -> SunTimes {
-    if !lat_deg.is_finite() || !lon_deg.is_finite() || lat_deg.abs() > 90.0 {
-        return SunTimes::PolarNight;
-    }
+/// Shared NOAA fractional-year terms for one date: solar noon
+/// (minutes after local midnight, unwrapped) and declination
+/// (radians). Callers wrap minutes into the day.
+fn solar_terms(lon_deg: f64, year: i64, month: u32, day: u32, offset_min: i32) -> (f64, f64) {
     let doy = (days_from_civil(year, month, day) - days_from_civil(year, 1, 1) + 1) as f64;
     // Fractional year at local noon, radians.
     let gamma = 2.0 * std::f64::consts::PI / 365.0 * (doy - 1.0 + 0.5);
@@ -100,23 +95,132 @@ pub fn sun_times_at(
         + 0.000907 * (2.0 * gamma).sin()
         - 0.002697 * (3.0 * gamma).cos()
         + 0.00148 * (3.0 * gamma).sin();
-    let lat = lat_deg.to_radians();
-    // Hour angle at sunrise/sunset (zenith 90.833 degrees).
-    let cos_ha = (90.833f64.to_radians().cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();
-    if cos_ha < -1.0 {
-        return SunTimes::PolarDay;
-    }
-    if cos_ha > 1.0 {
-        return SunTimes::PolarNight;
-    }
-    let ha_deg = cos_ha.acos().to_degrees();
     // Solar noon in minutes after local midnight; longitude
     // east positive, offset east positive.
     let noon_min = 720.0 - 4.0 * lon_deg - eqtime + offset_min as f64;
-    SunTimes::RiseSet {
-        sunrise_min: (noon_min - ha_deg * 4.0).rem_euclid(1440.0),
-        sunset_min: (noon_min + ha_deg * 4.0).rem_euclid(1440.0),
+    (noon_min, decl)
+}
+
+/// Where the sun sits relative to a zenith angle all day.
+enum ZenithCrossing {
+    /// Crosses twice: half-day span in minutes either side of
+    /// solar noon.
+    Twice(f64),
+    /// Never sinks to the zenith (polar day / white night).
+    AlwaysAbove,
+    /// Never climbs to the zenith (polar night / no dawn).
+    AlwaysBelow,
+}
+
+fn zenith_crossing(lat_deg: f64, decl: f64, zenith_deg: f64) -> ZenithCrossing {
+    let lat = lat_deg.to_radians();
+    let cos_ha =
+        (zenith_deg.to_radians().cos() / (lat.cos() * decl.cos())) - lat.tan() * decl.tan();
+    if cos_ha < -1.0 {
+        ZenithCrossing::AlwaysAbove
+    } else if cos_ha > 1.0 {
+        ZenithCrossing::AlwaysBelow
+    } else {
+        ZenithCrossing::Twice(cos_ha.acos().to_degrees() * 4.0)
     }
+}
+
+pub fn sun_times_at(
+    lat_deg: f64,
+    lon_deg: f64,
+    year: i64,
+    month: u32,
+    day: u32,
+    offset_min: i32,
+) -> SunTimes {
+    if !lat_deg.is_finite() || !lon_deg.is_finite() || lat_deg.abs() > 90.0 {
+        return SunTimes::PolarNight;
+    }
+    let (noon_min, decl) = solar_terms(lon_deg, year, month, day, offset_min);
+    // Hour angle at sunrise/sunset (zenith 90.833 degrees).
+    match zenith_crossing(lat_deg, decl, 90.833) {
+        ZenithCrossing::AlwaysAbove => SunTimes::PolarDay,
+        ZenithCrossing::AlwaysBelow => SunTimes::PolarNight,
+        ZenithCrossing::Twice(half_day_min) => SunTimes::RiseSet {
+            sunrise_min: (noon_min - half_day_min).rem_euclid(1440.0),
+            sunset_min: (noon_min + half_day_min).rem_euclid(1440.0),
+        },
+    }
+}
+
+/// Full daylight picture for one local date: civil dawn/dusk
+/// (sun 6 degrees below the horizon, zenith 96 degrees),
+/// sunrise/sunset, solar noon and day length. Minutes after
+/// local midnight, wrapped into 0..1440. A field is `None`
+/// when the sun never crosses that zenith that day (polar
+/// day/night, or a white night with no civil dusk) instead of
+/// a fabricated time; solar noon is always reported because
+/// the sun culminates even in polar night.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DaylightSummary {
+    pub dawn_min: Option<f64>,
+    pub sunrise_min: Option<f64>,
+    pub solar_noon_min: f64,
+    pub sunset_min: Option<f64>,
+    pub dusk_min: Option<f64>,
+    pub day_length_min: Option<f64>,
+}
+
+/// [`DaylightSummary`] for a world city on a local civil date
+/// at the offset in force that day. `None` for an invalid
+/// date (unlike the lenient [`sun_times`], which normalises).
+pub fn daylight_summary(
+    city: &WorldCity,
+    year: i64,
+    month: u32,
+    day: u32,
+    offset_min: i32,
+) -> Option<DaylightSummary> {
+    daylight_summary_at(city.lat_deg, city.lon_deg, year, month, day, offset_min)
+}
+
+/// Checked coordinate form: refuses non-finite or out-of-range
+/// latitude/longitude, offsets outside UTC-12:00..=+14:00,
+/// invalid dates and years outside 0..=9999 rather than
+/// extrapolating the approximation into nonsense.
+pub fn daylight_summary_at(
+    lat_deg: f64,
+    lon_deg: f64,
+    year: i64,
+    month: u32,
+    day: u32,
+    offset_min: i32,
+) -> Option<DaylightSummary> {
+    if !lat_deg.is_finite()
+        || !lon_deg.is_finite()
+        || lat_deg.abs() > 90.0
+        || lon_deg.abs() > 180.0
+        || !(-720..=840).contains(&offset_min)
+        || !(0..=9999).contains(&year)
+        || !crate::time::is_valid_date(year, month, day)
+    {
+        return None;
+    }
+    let (noon_min, decl) = solar_terms(lon_deg, year, month, day, offset_min);
+    let pair = |zenith_deg: f64| match zenith_crossing(lat_deg, decl, zenith_deg) {
+        ZenithCrossing::Twice(half) => (
+            Some((noon_min - half).rem_euclid(1440.0)),
+            Some((noon_min + half).rem_euclid(1440.0)),
+            Some(half * 2.0),
+        ),
+        ZenithCrossing::AlwaysAbove => (None, None, Some(1440.0)),
+        ZenithCrossing::AlwaysBelow => (None, None, Some(0.0)),
+    };
+    let (sunrise_min, sunset_min, day_length_min) = pair(90.833);
+    let (dawn_min, dusk_min, _) = pair(96.0);
+    Some(DaylightSummary {
+        dawn_min,
+        sunrise_min,
+        solar_noon_min: noon_min.rem_euclid(1440.0),
+        sunset_min,
+        dusk_min,
+        day_length_min,
+    })
 }
 
 /// Format minutes-after-midnight as `HH:MM` (24-hour, wraps
@@ -130,6 +234,94 @@ pub fn format_sun_minute(minute: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daylight_summary_dawn_noon_dusk() {
+        // London midsummer (BST): dawn before sunrise before
+        // noon before sunset before dusk, all wrapped in-day.
+        let day = daylight_summary(city("London"), 2026, 6, 21, 60).unwrap();
+        let (dawn, rise, noon, set, dusk) = (
+            day.dawn_min.unwrap(),
+            day.sunrise_min.unwrap(),
+            day.solar_noon_min,
+            day.sunset_min.unwrap(),
+            day.dusk_min.unwrap(),
+        );
+        assert!(
+            dawn < rise && rise < noon && noon < set && set < dusk,
+            "{day:?}"
+        );
+        close(noon, 13.0 * 60.0 + 2.0, 10.0, "london solar noon BST");
+        close(day.day_length_min.unwrap(), set - rise, 1.0, "day length");
+        // Summary agrees with the plain sunrise/sunset API.
+        match sun_times(city("London"), 2026, 6, 21, 60) {
+            SunTimes::RiseSet {
+                sunrise_min,
+                sunset_min,
+            } => {
+                close(rise, sunrise_min, 0.001, "summary sunrise");
+                close(set, sunset_min, 0.001, "summary sunset");
+            }
+            other => panic!("expected RiseSet, got {other:?}"),
+        }
+        // Winter: shorter twilight span, noon near 12:00 GMT.
+        let winter = daylight_summary(city("London"), 2026, 12, 21, 0).unwrap();
+        assert!(winter.dusk_min.unwrap() - winter.dawn_min.unwrap() < dusk - dawn);
+        close(
+            winter.solar_noon_min,
+            12.0 * 60.0,
+            10.0,
+            "london winter noon",
+        );
+    }
+
+    #[test]
+    fn daylight_summary_white_night_polar_and_hostile() {
+        // Reykjavik midsummer: sun sets briefly but never sinks
+        // 6 degrees, so no civil dawn/dusk exists to report.
+        let reykjavik = daylight_summary(city("Reykjavik"), 2026, 6, 21, 0).unwrap();
+        assert!(reykjavik.sunrise_min.is_some(), "{reykjavik:?}");
+        assert_eq!(reykjavik.dawn_min, None);
+        assert_eq!(reykjavik.dusk_min, None);
+        // Polar day/night: no rise/set, honest day length, but
+        // solar noon (culmination) is still reported.
+        let polar_day = daylight_summary_at(85.0, 0.0, 2026, 6, 21, 0).unwrap();
+        assert_eq!(polar_day.sunrise_min, None);
+        assert_eq!(polar_day.day_length_min, Some(1440.0));
+        let polar_night = daylight_summary_at(85.0, 0.0, 2026, 12, 21, 0).unwrap();
+        assert_eq!(polar_night.sunset_min, None);
+        assert_eq!(polar_night.day_length_min, Some(0.0));
+        assert!((0.0..1440.0).contains(&polar_night.solar_noon_min));
+        // Hostile inputs are refused, not extrapolated.
+        for args in [
+            (f64::NAN, 0.0, 2026, 6, 21, 0),
+            (91.0, 0.0, 2026, 6, 21, 0),
+            (0.0, f64::INFINITY, 2026, 6, 21, 0),
+            (0.0, 181.0, 2026, 6, 21, 0),
+            (0.0, 0.0, 2026, 2, 30, 0),
+            (0.0, 0.0, 2026, 13, 1, 0),
+            (0.0, 0.0, 10_000, 1, 1, 0),
+            (0.0, 0.0, 2026, 6, 21, 841),
+            (0.0, 0.0, 2026, 6, 21, -721),
+        ] {
+            assert_eq!(
+                daylight_summary_at(args.0, args.1, args.2, args.3, args.4, args.5),
+                None,
+                "{args:?}"
+            );
+        }
+        // Dateline city stays wrapped into the local day.
+        let kiritimati = daylight_summary(city("Kiritimati"), 2026, 12, 21, 840).unwrap();
+        for minute in [
+            kiritimati.dawn_min,
+            kiritimati.sunrise_min,
+            Some(kiritimati.solar_noon_min),
+            kiritimati.sunset_min,
+            kiritimati.dusk_min,
+        ] {
+            assert!((0.0..1440.0).contains(&minute.unwrap()), "{kiritimati:?}");
+        }
+    }
     use crate::model::WORLD_CITIES;
 
     fn city(name: &str) -> &'static WorldCity {

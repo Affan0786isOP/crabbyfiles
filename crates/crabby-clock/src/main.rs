@@ -30,20 +30,20 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_clock::dst::{business_overlap, cities_by_offset, next_transition};
+use crabby_clock::dst::{business_overlap, cities_by_offset, next_transitions};
 use crabby_clock::model::{
-    parse_duration, pinned_first, search_cities, Alarm, CountdownTimer, FocusPhase, FocusSession,
-    Stopwatch, TimerState, TIMER_PRESETS, WORLD_CITIES,
+    parse_duration, pinned_first, search_cities, upcoming_alarms, Alarm, CountdownTimer,
+    FocusPhase, FocusSession, Stopwatch, TimerState, TIMER_PRESETS, WORLD_CITIES,
 };
 use crabby_clock::strings::Locale;
 use crabby_clock::time::{
-    civil_from_unix, discover_offset_min, format_duration_ms, format_offset, format_remaining,
-    format_time, OffsetSource,
+    civil_from_unix, discover_offset_min, format_duration_ms, format_offset, format_relative_secs,
+    format_remaining, format_time, OffsetSource,
 };
 use crabby_clock::{
-    backup_path, deserialize_store_at, effective_offset, encode_png_argb, format_sun_minute,
-    load_store, load_store_at, missed_alarms, relative_day_label, save_store_full,
-    serialize_store_full, sun_times, ClockPrefs, DayPart, Store, SunTimes,
+    backup_path, daylight_summary, deserialize_store_at, effective_offset, encode_png_argb,
+    format_sun_minute, load_store, load_store_at, missed_alarms, relative_day_label,
+    save_store_full, serialize_store_full, sun_times, ClockPrefs, DayPart, Store, SunTimes,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, Modifiers, MouseButton, WindowConfig};
@@ -628,19 +628,24 @@ impl App {
             .collect()
     }
 
-    /// Enabled alarms by next trigger, soonest first.
+    /// Next alarm occurrences merged across alarms, soonest
+    /// first; a repeating alarm appears once per occurrence,
+    /// so the next-up panel is a schedule preview rather than
+    /// one row per alarm.
     fn upcoming_alarms(&self) -> Vec<(i64, String)> {
         let now = self.time.now_unix();
-        let mut out: Vec<(i64, String)> = self
-            .alarms
-            .iter()
-            .filter_map(|a| {
-                a.next_trigger(now, self.offset_min)
-                    .map(|t| (t, sanitize_display(&a.label, "Alarm")))
+        upcoming_alarms(&self.alarms, now, self.offset_min, 6)
+            .into_iter()
+            .map(|(id, t)| {
+                let label = self
+                    .alarms
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| sanitize_display(&a.label, "Alarm"))
+                    .unwrap_or_else(|| "Alarm".into());
+                (t, label)
             })
-            .collect();
-        out.sort_by_key(|(t, _)| *t);
-        out
+            .collect()
     }
 
     fn snooze_ringing(&mut self, minutes: i64) {
@@ -1876,7 +1881,7 @@ fn draw_clock_tab(
     let left_w = (w * 0.38).min(460.0);
     let card_r = Rect::new(x, y, left_w, h);
     chrome::card(p, card_r, pal, glass);
-    let radius = (left_w / 2.0 - 34.0).min(h * 0.295);
+    let radius = (left_w / 2.0 - 34.0).min(h * 0.272);
     analog_clock(
         text,
         p,
@@ -1950,17 +1955,38 @@ fn draw_clock_tab(
         let city = &WORLD_CITIES[app.selected_city.min(WORLD_CITIES.len() - 1)];
         let dy = y + radius * 2.0 + 166.0;
         if dy + 24.0 < y + h - 54.0 {
-            let dst_line = match next_transition(city, now) {
+            let transitions = next_transitions(city, now, 2);
+            let dst_line = match transitions.first() {
                 Some((when, to_dst)) => {
-                    let civil = civil_from_unix(when, effective_offset(city, when).0);
-                    format!(
-                        "{}: {} {} on {} (in {})",
+                    let civil = civil_from_unix(*when, effective_offset(city, *when).0);
+                    let short_month = |month: u32| {
+                        app.locale
+                            .month_name(month)
+                            .chars()
+                            .take(3)
+                            .collect::<String>()
+                    };
+                    let mut line = format!(
+                        "{}: {} {} {} {} ({})",
                         city.name,
-                        if to_dst { "DST starts" } else { "DST ends" },
+                        if *to_dst { "DST starts" } else { "DST ends" },
+                        civil.day,
+                        short_month(civil.month),
                         format_time(&civil, app.hour12, false),
-                        app.locale.format_date_long(&civil),
-                        format_remaining(when - now)
-                    )
+                        format_relative_secs(when - now)
+                    );
+                    // The transition after next, so a planner sees
+                    // the whole coming DST season at a glance.
+                    if let Some((then, then_dst)) = transitions.get(1) {
+                        let then_civil = civil_from_unix(*then, effective_offset(city, *then).0);
+                        line.push_str(&format!(
+                            "; then {} {} {}",
+                            if *then_dst { "starts" } else { "ends" },
+                            then_civil.day,
+                            short_month(then_civil.month)
+                        ));
+                    }
+                    line
                 }
                 None => format!("{}: no DST rule for this city", city.name),
             };
@@ -2036,6 +2062,40 @@ fn draw_clock_tab(
                     pal.muted,
                     false,
                 );
+            }
+            // Civil dawn/dusk and solar noon from the same NOAA
+            // estimate; white nights name the missing dusk
+            // instead of inventing one.
+            if dy + 60.0 < y + h - 56.0 {
+                if let Some(day) = daylight_summary(
+                    city,
+                    city_civil.year,
+                    city_civil.month,
+                    city_civil.day,
+                    city_offset,
+                ) {
+                    let strings = app.strings();
+                    let part = |label: &str, minute: Option<f64>| match minute {
+                        Some(m) => format!("{label} ~{}", format_sun_minute(m)),
+                        None => format!("{label} --:--"),
+                    };
+                    let twilight_line = format!(
+                        "{} · {} ~{} · {}",
+                        part(strings.dawn, day.dawn_min),
+                        strings.solar_noon,
+                        format_sun_minute(day.solar_noon_min),
+                        part(strings.dusk, day.dusk_min)
+                    );
+                    text.draw_center(
+                        p,
+                        &text.fit(&twilight_line, 12.0, left_w - 28.0),
+                        x + left_w / 2.0,
+                        dy + 60.0,
+                        12.0,
+                        pal.muted,
+                        false,
+                    );
+                }
             }
         }
     }
@@ -2882,7 +2942,7 @@ fn draw_timer_tab(
     let cols = 3;
     let gap = 14.0;
     let cw = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-    let chh = 168.0;
+    let chh = 192.0;
     for (i, timer) in app.timers.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
@@ -2957,6 +3017,43 @@ fn draw_timer_tab(
                 Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(8.0), 8.0),
                 4.0,
                 CRAB,
+            );
+        }
+        // Projected finish across all remaining cycles: exact
+        // while running, labelled as a resume/start-now
+        // projection otherwise.
+        if let Some(finish_ms) = timer.projected_finish_ms(now_ms) {
+            let finish = civil_from_unix(finish_ms.div_euclid(1000), app.offset_min);
+            let day_note = if finish_ms - now_ms > 86_400_000 {
+                format!(
+                    "{} ",
+                    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][finish.weekday as usize]
+                )
+            } else {
+                String::new()
+            };
+            let qualifier = match timer.state {
+                TimerState::Running => String::new(),
+                TimerState::Paused => " if resumed now".to_string(),
+                _ => " if started now".to_string(),
+            };
+            text.draw_center(
+                p,
+                &text.fit(
+                    &format!(
+                        "{} {day_note}{} ({}){qualifier}",
+                        app.strings().finishes,
+                        format_time(&finish, app.hour12, false),
+                        format_relative_secs((finish_ms - now_ms).div_euclid(1000))
+                    ),
+                    12.0,
+                    cw - 32.0,
+                ),
+                r.x() + cw / 2.0,
+                r.y() + 134.0,
+                12.0,
+                pal.muted,
+                false,
             );
         }
         let bw = (cw - 32.0 - 24.0) / 4.0;
@@ -3203,6 +3300,50 @@ fn draw_focus_tab(
         text.draw(p, label, rx + 20.0, cy + 16.0, 13.5, pal.muted);
         text.draw_right(p, &value, rx + rw - 20.0, cy + 16.0, 15.0, pal.ink, true);
         cy += 36.0;
+    }
+    // Back-to-back plan for the next phases and the set finish:
+    // an earliest-finish projection, since real phases wait to
+    // be started.
+    if cy + 150.0 < y + h {
+        cy += 10.0;
+        chrome::heading(text, p, app.strings().plan, rx + 20.0, cy + 14.0, pal);
+        cy += 34.0;
+        let plan = app.focus.plan(now_ms, 3);
+        let plan_line = plan
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{} -> {}",
+                    entry.phase.label(),
+                    format_time(
+                        &civil_from_unix(entry.ends_at_ms.div_euclid(1000), app.offset_min),
+                        app.hour12,
+                        false
+                    )
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        for line in text.wrap(&plan_line, 12.5, rw - 40.0, 3) {
+            text.draw(p, &line, rx + 20.0, cy + 16.0, 12.5, pal.muted);
+            cy += 20.0;
+        }
+        let set_finish = civil_from_unix(
+            app.focus.set_finish_ms(now_ms).div_euclid(1000),
+            app.offset_min,
+        );
+        text.draw(
+            p,
+            &format!(
+                "Set finishes {} if phases run back to back",
+                format_time(&set_finish, app.hour12, false)
+            ),
+            rx + 20.0,
+            cy + 16.0,
+            12.5,
+            pal.muted,
+        );
+        cy += 26.0;
     }
     let note = text.wrap(
         "With --store, a running phase keeps counting across a restart and a paused phase keeps its remaining time. If a phase ends while Crabby Clock is closed, only that phase completes; the next waits for you to start it.",
@@ -3519,7 +3660,7 @@ fn draw_alarms_tab(
         "Repeats on the selected days."
     };
     text.draw(p, repeat_note, ex + 18.0, y + 330.0, 12.5, pal.muted);
-    // Next-up schedule: every enabled alarm by next trigger.
+    // Next-up schedule: merged occurrences across enabled alarms.
     {
         let ny = y + 356.0;
         if ny + 120.0 < y + h - 104.0 {
@@ -3549,10 +3690,10 @@ fn draw_alarms_tab(
                 text.draw_right(
                     p,
                     &format!(
-                        "{} {} · in {}",
+                        "{} {} · {}",
                         ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][civil.weekday as usize],
                         format_time(&civil, app.hour12, false),
-                        format_remaining(when - now)
+                        format_relative_secs(when - now)
                     ),
                     ex + editor_w - 18.0,
                     ry,
@@ -3736,6 +3877,10 @@ full timezone database. Alarms ring only while Crabby Clock
 is running. Search filters cities; the star pins a city to
 the top of the world list; stopwatch laps show the
 gap to the fastest lap; ringing alarms snooze 5/10/30 min.
+Next-up lists merged alarm occurrences; timer cards show the
+projected finish across repeat cycles; the focus tab plans
+the coming phases; city detail adds dawn/dusk, solar noon
+and the following DST transition.
 Env CRABBY_CLOCK_RENDER_STATE=stopwatch|alarms|city-search|
 city-no-matches|ringing|alarm-snoozed|focus-break|a11y-focus|
 world-sorted|world-pinned|timer-finished|focus-finished|focus-finished-while-closed|store-recovered|spanish|locale-fr|world-page2|timer-custom|clock-no-seconds
@@ -4201,7 +4346,7 @@ mod gui_wiring_tests {
         assert!(app.sort_by_offset);
         // Engine DST detail for the selected city resolves.
         let city = &WORLD_CITIES[app.selected_city];
-        assert!(next_transition(city, DEMO_NOW_UNIX).is_some());
+        assert!(crabby_clock::dst::next_transition(city, DEMO_NOW_UNIX).is_some());
     }
     #[test]
     fn help_lists_every_dst_family_including_egypt() {
@@ -4215,7 +4360,7 @@ mod gui_wiring_tests {
             .iter()
             .find(|c| c.name == "Cairo")
             .expect("Cairo world-clock entry");
-        assert!(next_transition(cairo, DEMO_NOW_UNIX).is_some());
+        assert!(crabby_clock::dst::next_transition(cairo, DEMO_NOW_UNIX).is_some());
     }
     #[test]
     fn city_search_filters_and_upcoming_alarms_sort() {
@@ -4236,11 +4381,20 @@ mod gui_wiring_tests {
         assert!(!names.contains(&"London"));
         app.activate("city-search-clear");
         assert_eq!(app.visible_cities().len(), WORLD_CITIES.len());
-        // Next-up is soonest-first and excludes the disabled alarm.
+        // Next-up is soonest-first, excludes the disabled alarm,
+        // and lists repeating alarms once per occurrence.
         let upcoming = app.upcoming_alarms();
-        assert_eq!(upcoming.len(), 3);
+        assert_eq!(upcoming.len(), 6);
         assert!(upcoming.windows(2).all(|w| w[0].0 <= w[1].0));
         assert_eq!(upcoming[0].1, "Take medication");
+        assert_eq!(
+            upcoming
+                .iter()
+                .filter(|(_, l)| l == "Take medication")
+                .count(),
+            3
+        );
+        assert!(!upcoming.iter().any(|(_, l)| l == "Leave for airport"));
     }
 
     #[test]
