@@ -344,6 +344,13 @@ setup (no `--yes`); the Rust conf checker twins
 (`crabby-installer --first-boot`: appearance, defaults, privacy
 with telemetry locked off and agent access deny-by-default,
 updates), preferred by the `crabby-first-boot` hook with the
-CrabbyFiles wizard as fallback, once per home as before.
+CrabbyFiles wizard as fallback, once per home as before. The
+hook skips recovery/smoke boots without consuming the marker,
+holds its lock for the whole wizard run, and writes the done
+marker only after the wizard exits successfully, so a crash
+retries on the next login. Branding hook also writes
+`/etc/hostname`, `/etc/issue.net`, and `/etc/motd` alongside
+os-release and LightDM autologin (no greeter theme yet: no
+greeter package is pinned, autologin only).
 Detail, screenshots, tests and real-install gates:
 `docs/DISTRO_INSTALLER.md`.

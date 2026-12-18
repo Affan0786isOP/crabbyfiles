@@ -280,7 +280,40 @@ rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_FIRST_BOOT=0 sh "$FB"
 sleep 1
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "CRABBY_FIRST_BOOT=0 opt-out ignored"
-echo "first-boot: once per home, installer wizard preferred, fallback + opt-out honored"
+# Recovery/smoke boots skip OOBE and must not consume the marker.
+rm -rf "$STAGE_TMP/home/.config"
+printf 'boot=live crabby.recovery=1 quiet\n' > "$STAGE_TMP/cmdline"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE="$STAGE_TMP/cmdline" sh "$FB"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "recovery boot ran first-boot wizard"
+[ ! -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "recovery boot consumed first-boot marker"
+# A failing wizard writes no done marker and retries next login.
+cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
+#!/bin/sh
+echo "installer $*" >> "$HOME/first-boot-runs"
+exit 1
+EOS
+chmod 755 "$STAGE_TMP/stubbin/crabby-installer"
+if HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"; then
+  err "first-boot hook swallowed wizard failure"
+fi
+[ ! -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "failed wizard still marked first-boot done"
+cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
+#!/bin/sh
+echo "installer $*" >> "$HOME/first-boot-runs"
+EOS
+chmod 755 "$STAGE_TMP/stubbin/crabby-installer"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" \
+  || err "first-boot retry after failure did not succeed"
+[ -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "successful retry did not mark first-boot done"
+RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
+[ "$RUNS" = "2" ] || err "first-boot failure+retry ran $RUNS times, want 2"
+echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry honored"
+# Branding hook: hostname/banners alongside os-release + autologin.
+for needle in '/etc/hostname' '/etc/issue.net' '/etc/motd'; do
+  grep -q "$needle" "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
+    || err "branding hook missing $needle"
+done
+echo "branding: os-release, hostname, issue/issue.net, motd, autologin wired"
 
 # --- GRUB theme + boot-menu hook (fixture, idempotent) ---
 python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1
