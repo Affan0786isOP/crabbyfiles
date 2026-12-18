@@ -1565,6 +1565,41 @@ def test_app_manifest_args():
     proc = run(script + ["check"])
     check(proc.returncode == 0,
           f"app_manifest check still passes (got {proc.returncode})")
+    # Generate destination guard: a symlinked generated/ component
+    # or generated file must refuse before any write, so generate
+    # never overwrites through a link (victim stays intact).
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "app_manifest", ROOT / "tools/app-manifest/app_manifest.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    names = ["website-page.json", "listing-metadata.json"]
+    with tempfile.TemporaryDirectory(prefix="crabby-amguard-") as td:
+        base = pathlib.Path(td)
+        victim = base / "victim"
+        victim.mkdir()
+        (victim / "website-page.json").write_text("keep\n")
+        apps = base / "apps"
+        (apps / "files").mkdir(parents=True)
+        mod.APPS_DIR = apps
+        check(mod.check_generate_destination("files", names) is None,
+              "app_manifest generate guard allows a fresh destination")
+        (apps / "files" / "generated").symlink_to(victim)
+        check(mod.check_generate_destination("files", names) is not None
+              and (victim / "website-page.json").read_text() == "keep\n"
+              and not (victim / "listing-metadata.json").exists(),
+              "app_manifest generate guard refuses symlinked generated/")
+        (apps / "files" / "generated").unlink()
+        (apps / "files" / "generated").mkdir()
+        (apps / "files" / "generated" / "website-page.json").symlink_to(
+            victim / "website-page.json")
+        check(mod.check_generate_destination("files", names) is not None
+              and (victim / "website-page.json").read_text() == "keep\n",
+              "app_manifest generate guard refuses symlinked generated file")
+        (apps / "files" / "generated" / "website-page.json").unlink()
+        (apps / "files" / "generated" / "website-page.json").write_text("{}\n")
+        check(mod.check_generate_destination("files", names) is None,
+              "app_manifest generate guard allows regenerating regular files")
 def test_render_tools_strict():
     # Screenshot render tools take no arguments (suite takes app
     # names); a typoed flag must refuse rc2 before any cargo build
