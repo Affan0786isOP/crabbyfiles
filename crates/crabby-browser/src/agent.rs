@@ -508,7 +508,14 @@ impl AgentApi {
                 "Cancel an unfinished download by id",
                 p.can_control,
                 p.require_confirmation,
-                control_reason,
+                control_reason.clone(),
+            ),
+            info(
+                "retry_download",
+                "Queue a paused/failed download for retry (bounded attempts; range-resume only with a strong validator)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
             ),
             info(
                 "remove_history_entry",
@@ -900,7 +907,7 @@ impl AgentApi {
                 "cancel_download",
                 format!("cancelled download {id}"),
                 true,
-                "a cancelled download cannot be resumed; start it again in the GUI",
+                "a cancelled download restarts as a new download; paused/failed ones can retry",
             );
             Ok(())
         } else {
@@ -912,6 +919,52 @@ impl AgentApi {
                 "no state changed",
             );
             Err(format!("no unfinished download with id {id}"))
+        }
+    }
+
+    /// Queue a paused/failed download for retry and return
+    /// the resume plan the fetch layer must follow. Honest
+    /// scope: this records the retry (bounded attempts, held
+    /// bytes kept only for a validator-backed range resume);
+    /// the host/GUI performs the actual fetch, as with tab
+    /// open/navigate recording.
+    pub fn retry_download(&mut self, id: u64, confirmed: bool, now: i64) -> Result<String, String> {
+        self.gate("retry_download", confirmed, now)?;
+        match self.downloads.retry(id) {
+            Some(plan) => {
+                let description = match &plan {
+                    crate::library::ResumePlan::Fresh { reason } => {
+                        format!("restart from byte 0 ({reason})")
+                    }
+                    crate::library::ResumePlan::Range { from, .. } => {
+                        format!("range-resume from byte {from} with If-Range validator")
+                    }
+                    crate::library::ResumePlan::VerifyOnly => {
+                        "all bytes held; verification only".to_string()
+                    }
+                    crate::library::ResumePlan::NotResumable { reason } => {
+                        format!("not resumable ({reason})")
+                    }
+                };
+                self.log(
+                    now,
+                    "retry_download",
+                    format!("queued download {id}: {description}"),
+                    true,
+                    "cancel the download to undo the queued retry",
+                );
+                Ok(description)
+            }
+            None => {
+                self.log(
+                    now,
+                    "retry_download",
+                    format!("download {id} missing or not resumable"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("download {id} is missing or not resumable"))
+            }
         }
     }
 
@@ -1069,12 +1122,20 @@ impl AgentApi {
                 ),
             ));
         }
+        let (etag, last_modified) = crate::downloads::validators_from_headers(&fetched.headers);
+        self.downloads
+            .note_response(id, Some(total), etag.as_deref(), last_modified.as_deref());
+        let digest = match self.downloads.verify_bytes(id, &fetched.bytes) {
+            Ok(digest) => digest,
+            Err(msg) => return Ok(fail(self, format!("Download failed: {msg}"))),
+        };
         let dir = dest_dir
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| crate::downloads::downloads_dir(None));
         match crate::downloads::save_download(&dir, &filename, &fetched.bytes) {
             Ok(path) => {
-                self.downloads.complete(id, total, &path.to_string_lossy());
+                self.downloads
+                    .complete_verified(id, total, &path.to_string_lossy(), Some(&digest));
                 let warning = if crate::downloads::is_executable_name(&filename) {
                     " (executable file type - verify before opening)"
                 } else {
