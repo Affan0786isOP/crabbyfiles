@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub mod agent;
 pub mod capture;
+pub mod core;
 pub mod desktop;
 pub mod layer_taskbar;
 pub mod quick;
@@ -18,6 +19,7 @@ pub mod settings_backends;
 pub mod settings_backends_platform;
 pub mod settings_bundle;
 pub mod settings_control_applets;
+pub mod settings_core;
 pub mod settings_devices;
 pub mod settings_display;
 pub mod settings_gaming;

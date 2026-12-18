@@ -13,13 +13,15 @@
 //! Honest limits: readouts are real where /proc and /sys expose
 //! them and labelled unavailable where they do not (volume,
 //! and battery/backlight/Bluetooth in most VMs). System
-//! mutations are plan + confirm into a labelled stub executor:
-//! the model updates and the exact unprivileged command a real
-//! backend would run is shown, but hardware is not touched and
-//! sudo is never involved. The tray is the SNI registry model;
+//! mutations are plan + confirm into the real backend executor
+//! (`backend`): allowlisted unprivileged argv only, never sudo,
+//! sysfs brightness, and the model updates only when the
+//! backend actually applied (dry-run and failure are reported
+//! honestly, hardware untouched). The tray is the SNI registry model;
 //! the D-Bus watcher/host transport is crabby-shell integration.
 
 pub mod agent;
+pub mod backend;
 pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
@@ -27,6 +29,11 @@ pub mod probe;
 pub mod tray;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, StateSnapshot};
+pub use backend::{
+    argv_for_change, brightness_value, execute_and_apply, execute_plan, find_backlight,
+    write_brightness, BackendOutcome, CommandRunner, RunnerError, SystemRunner,
+    ALLOWED_PROGRAMS,
+};
 pub use model::{
     add_months, civil_from_unix, days_in_month, month_grid, weekday, Battery, CalCell, Change,
     Civil, MutationPlan, PowerProfile, QuickState, Slider, Toggle, MONTHS, WEEKDAYS,

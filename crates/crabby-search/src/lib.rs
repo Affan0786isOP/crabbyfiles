@@ -7,22 +7,28 @@
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! renders the overlay on the shared Crabby UI engine.
 //!
-//! Honest limits: apps/settings/system-actions are catalogs
-//! (executing explains the missing shell hookup instead of
-//! pretending), files are a bounded live scan of a home subset
+//! Honest limits: suite apps/settings/system-actions are
+//! catalogs and OS installed apps are enumerated read-only
+//! (`installed_apps`: .desktop/.app/Start Menu, never executed);
+//! executing any of them explains the missing shell hookup
+//! instead of pretending, files are a bounded live scan of a home subset
 //! by default or the persistent CrabbyFiles index with
 //! operator/content search when opted in (`file_search`,
 //! `--index`/`--index-cache`; synchronous at open, no watcher
 //! yet), clipboard reads the real Crabby Clipboard store
 //! when one is supplied (`--clipboard-store`, loaded once
 //! read-only, sensitive entries excluded) and is honestly
-//! not wired otherwise, there is no global hotkey yet, and the
+//! not wired otherwise, the global-hotkey chord/overlay model
+//! exists (`overlay`) but OS registration is the shell's
+//! platform job, and the
 //! agent API is a library facade, not a network endpoint.
 
 pub mod agent;
 pub mod calc;
 pub mod file_search;
+pub mod installed_apps;
 pub mod model;
+pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
 
@@ -31,14 +37,22 @@ pub use file_search::{
     overlay_index_options, FileSearchHit, IndexOpenReport, IndexSource, IndexedFilesProvider,
     SavedSearch, SavedSearchError, SavedSearchStore,
 };
+pub use installed_apps::{
+    default_app_dirs, exec_program_name, parse_desktop_entry, parse_info_plist,
+    scan_installed_apps, InstalledApp, InstalledAppsProvider, InstalledAppsReport,
+};
 pub use model::{
     fuzzy_score, human_size, parse_query, relative_time, score_item, Category, Engine, History,
     ItemAction, ParsedQuery, Preview, Provider, ScoredItem, SearchItem, SourceStatus,
 };
+pub use overlay::{
+    empty_state_message, hotkey_conflict, EscapeResult, HotkeyChord, OverlayState, ProviderHealth,
+    RecentQueries,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use providers::{
     demo_providers, live_providers, live_providers_indexed, live_providers_indexed_with_clipboard,
-    live_providers_with_clipboard, ClipboardProvider,
+    live_providers_with_clipboard, ClipboardProvider, FilesProvider,
 };
 
 /// Wall-clock Unix seconds.

@@ -113,9 +113,14 @@ projection `to_shared`, `ActionError -> AgentError`).
 Registry with deny-by-default action grants, host confirmation
 prompts, dry-run plans, audit log, and undo ids; exposed via MCP
 over stdio and authenticated local IPC. No network listener.
-Registered apps today: files, calculator, clock, clipboard, paint —
-the other facades are library-only until registered. File actions
-inherit the core policy above (roots, sensitive-name denial, quota).
+Registered apps today: the full suite (catalog 414 at Leap 4).
+File actions inherit the core policy above (roots,
+sensitive-name denial, quota). `search.query` is sensitive
+(not `readonly`): its file results are scoped to the host's
+granted roots with `Deny` carve-outs excluded, credential-named
+and symlinked entries skipped, and the OS installed-apps
+inventory appears only under the host flag
+`--allow-search-installed-apps`; clipboard stays unwired.
 
 ## Residual risks / not yet done
 
@@ -123,8 +128,11 @@ inherit the core policy above (roots, sensitive-name denial, quota).
   facades take `confirmed: bool` from the caller; only the bus/host
   prompt makes confirmation meaningful. Never expose a facade
   directly to an untrusted caller without a host gate.
-- **Quotas/expiry only in the file facade.** Other facades have
-  per-call bounds in places but no session caps or grant expiry yet.
+- **Quotas/expiry only in some facades.** File facade, search
+  facade (`SessionQuota` on query/execute/undo, capped query/
+  limit/audit) and Security Center scope grants (per-scope
+  expiry, persisted, denied at/after expiry) enforce them;
+  other facades still have per-call bounds only.
 - **Plugin grants.** WASM plugin consent is deny-by-default with a
   first-run prompt, but grants are not yet bound to a code hash with
   re-prompt on change (audit finding; not addressed here).

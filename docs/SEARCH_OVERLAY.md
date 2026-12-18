@@ -42,14 +42,17 @@ only, the preview pane stays opaque paper in every theme.
 
 | Provider | Status | Reality |
 |---|---|---|
-| Apps | Catalog only | 20 Crabby suite apps with keywords. No OS installed-apps scan (no Start Menu / .desktop / LaunchServices enumeration yet); launching needs Crabby Shell integration. |
+| Apps | Catalog only | 20 Crabby suite apps with keywords; launching needs Crabby Shell integration. |
+| Installed apps | Live / Not wired yet | OS enumeration (`src/installed_apps.rs`): Linux `.desktop` (XDG dirs incl. Flatpak/Snap exports, `NoDisplay`/`Hidden`/`OnlyShowIn` honored, `Exec=` reduced to the bare program name — arguments never stored), macOS `.app` bundles (`Info.plist` display name/bundle id, background `LSUIElement` skipped, binary-plist fallback to bundle name), Windows Start Menu `.lnk`/`.url` name-only (targets/URLs never read). Bounded (2,000 apps / 512 dirs / depth 4 / 256 KiB per entry), first-root-wins dedupe, control-char sanitized, truncation reported in the note. Enumeration never executes anything; launching still needs shell integration (`wired: false`). |
 | Files | Live scan / Live index / Demo data | Default: real bounded walk at startup: home `Documents`/`Downloads`/`Desktop` (or `--scan-root`), depth 3, 4000-entry cap, names + size + mtime only. With `--index` / `--index-cache PATH`: the persistent CrabbyFiles index (`src/file_search.rs` over `crabby-core`) — crawl once, cache validated against roots, mtime-pruned incremental update on reopen (full refresh also sees in-place edits), operator search (`ext:` `size:` `modified:`/`dm:` `path:` `name:` `kind:` `content:"phrase"`), ranked by name quality + content occurrences + recency with score breakdown, fuzzy fallback for plain typing, overlay caps 60k entries / 2k content docs with truncation reported in the provider note, progress + cooperative cancellation in the library API (cancelled refresh keeps the previous index). Saved searches (named queries) persist via `SavedSearchStore`. `--demo` swaps in a labelled fixture. Opening a file needs shell/CrabbyFiles integration. |
 | Settings | Catalog only | 13 settings pages with keywords (`wifi` → Network). No shell settings deep links yet. |
 | Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/empty trash/screenshot/new folder/terminal-here are catalog-only. |
 | Calculator | Live | Own evaluator (`+ - * / % ^`, parens, postfix percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/sin/cos/tan); Enter copies the result via the platform clipboard. No units/variables — that is Crabby Calculator's job. |
 | Clipboard | Live store / Demo data / Not wired yet | With `--clipboard-store PATH`, real Crabby Clipboard history loaded once at startup via `crabby-clipboard`'s public load API (read-only, never saved back; corrupt/sensitive/duplicate drops reported by count in the provider note). Sensitive-looking entries are excluded at the provider boundary — no result field carries them and a secret-substring query matches nothing. Body-text token matching with provider rank hints; caps 50 (empty query) / 100 (query). Crabby Clipboard has no canonical default store path, so without the flag: no entries, labelled not wired. Demo entries under `--demo`; injected entries still accepted for host integration. No watcher: restart to refresh. |
 
-Executing a catalog item never pretends: the GUI status bar
+The bounded file scan skips credential-named entries
+(`credentials.json`, `*.pem`, ...) and never lists or descends
+symlinks, so a planted link cannot widen the scan. Executing a catalog item never pretends: the GUI status bar
 and the agent `Execution { wired: false, message }` name the
 missing hookup. There is **no global hotkey, no background
 indexer/filesystem watcher (indexing is synchronous at
@@ -63,7 +66,16 @@ following the suite pattern (crabby-clipboard/crabby-services):
 
 - Permissions: `can_query` (default on), `can_execute`,
   `can_read_clipboard`, `can_read_sensitive`,
-  `require_confirmation` (all default off/on-safe).
+  `require_confirmation` (all default off/on-safe). A shared
+  `SessionQuota` (request/mutation caps + grant expiry) is
+  enforced on query/execute/undo; query text (512 chars),
+  result limit (100) and the audit ring (10,000) are capped.
+- On the suite agent bus, `search.query` is a **sensitive**
+  verb (not covered by `readonly`): file results are scoped
+  to the host's granted roots with `Deny` carve-outs excluded
+  (no roots = no file names), the installed-apps inventory is
+  present only with the host flag
+  `--allow-search-installed-apps`, and clipboard is not wired.
 - `query(text, limit, now)` — ranked `ResultView`s carrying
   category, provider, honest status label, score, verb,
   `wired` and `destructive` flags. Clipboard results are
@@ -110,5 +122,6 @@ files).
    sensitive entries excluded). Remaining: a canonical default
    store location shared by Clipboard/Search/shell, and
    refresh-on-open instead of load-once-at-startup.
-5. OS installed-apps enumeration per platform (Start Menu,
-   `.desktop`, LaunchServices) behind the same provider trait.
+5. ~~OS installed-apps enumeration~~ done (Leap 4, see table);
+   remaining: real Windows/macOS enumeration proof on hardware,
+   binary-plist parsing, and launching via shell integration.

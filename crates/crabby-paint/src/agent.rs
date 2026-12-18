@@ -494,7 +494,13 @@ impl AgentApi {
         }
     }
 
-    pub fn clear(&mut self, color: u32, confirmed: bool, now: i64) -> Result<(), String> {
+    /// Clear to `color`; `Ok(true)` when the canvas changed
+    /// (a history snapshot was pushed), `Ok(false)` for the
+    /// already-that-colour no-op. Callers must use this, not
+    /// an undo-depth delta: at the history byte cap a push
+    /// trims the oldest snapshot, so depth can stay flat
+    /// across a real change.
+    pub fn clear(&mut self, color: u32, confirmed: bool, now: i64) -> Result<bool, String> {
         self.gate("clear", confirmed, now)?;
         if self.canvas.pixels.iter().all(|&px| px == color) {
             self.log(
@@ -504,7 +510,7 @@ impl AgentApi {
                 true,
                 "no state changed",
             );
-            return Ok(());
+            return Ok(false);
         }
         self.push_history();
         self.canvas.clear(color);
@@ -515,7 +521,7 @@ impl AgentApi {
             true,
             "undo restores the previous canvas",
         );
-        Ok(())
+        Ok(true)
     }
 
     /// Undo the last agent canvas change. A control action
@@ -866,15 +872,18 @@ mod tests {
         assert!(api.undo(true, 1).is_err());
         assert!(api.undo(false, 2).is_err());
         let before = api.pick(0, 0).unwrap();
-        api.clear(0xffff_ffff, true, 3).unwrap();
+        assert!(api.clear(0xffff_ffff, true, 3).unwrap(), "changed");
         assert_ne!(api.pick(0, 0).unwrap(), before);
         api.undo(true, 4).unwrap();
         assert_eq!(api.pick(0, 0).unwrap(), before);
         api.redo(true, 5).unwrap();
         assert_eq!(api.pick(0, 0).unwrap(), 0xffff_ffff);
-        // Clear to the current colour is a no-op: no new undo step.
+        // Clear to the current colour is a no-op: reports
+        // unchanged and pushes no new undo step. (The bool,
+        // not a depth delta, is the signal hosts must use:
+        // depth stays flat at the history byte cap.)
         let depth = api.info().unwrap().undo_depth;
-        api.clear(0xffff_ffff, true, 6).unwrap();
+        assert!(!api.clear(0xffff_ffff, true, 6).unwrap(), "no-op");
         assert_eq!(api.info().unwrap().undo_depth, depth);
     }
 

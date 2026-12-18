@@ -197,7 +197,7 @@ fn header(page: &Page) -> Row {
     Row {
         id: format!("ext.{}.__header", page.module),
         label: page.title.to_string(),
-        desc: "Stored preferences; a backend applies them where one exists".into(),
+        desc: "Advanced rows: shared core settings apply live; the rest are stored preferences".into(),
         kind: RowKind::Info("More".into()),
     }
 }
@@ -263,7 +263,11 @@ pub fn module_rows_with(page: &Page, cfg: &Config) -> Vec<Row> {
     let mut seen = std::collections::BTreeSet::new();
     rows.retain(|r| seen.insert(r.id.clone()));
     for r in &mut rows {
-        apply_override(cfg, r);
+        if core_dispatch_target(&r.id).is_some() {
+            apply_core_overlay(cfg, r);
+        } else {
+            apply_override(cfg, r);
+        }
     }
     rows
 }
@@ -894,6 +898,296 @@ pub fn category_for_ext_id(id: &str) -> Option<Category> {
     page_for_module(module).map(|p| p.category)
 }
 
+
+// ---------- ext -> core backend dispatch (LEAP 3) ----------
+
+/// Writable core row ids an extension row may duplicate. Kept in
+/// sync with `settings::category_setting_ids` plus the writable
+/// rows outside that reset list (`notifications.dnd`,
+/// `sound.muted`, default-app dynamic choices); a test asserts
+/// every id here is a real core row.
+pub const WRITABLE_CORE_IDS: &[&str] = &[
+    "display.brightness", "display.scale", "display.night_light",
+    "display.resolution", "display.orientation",
+    "sound.volume", "sound.muted", "sound.system_sounds",
+    "notifications.dnd",
+    "network.wifi", "network.airplane", "network.metered",
+    "power.plan", "power.battery_saver", "power.screen_off",
+    "power.sleep", "power.lid_action",
+    "storage.sense", "storage.cleanup_schedule",
+    "bluetooth.enabled", "bluetooth.discoverable",
+    "bluetooth.auto_connect",
+    "printers.default", "printers.duplex", "printers.color",
+    "default_apps.browser", "default_apps.mail",
+    "default_apps.files", "default_apps.terminal",
+    "personalization.theme", "personalization.accent",
+    "personalization.wallpaper", "personalization.density_preset",
+    "personalization.ui_scale", "personalization.padding",
+    "personalization.icon_scale", "personalization.radius",
+    "personalization.taskbar_size", "personalization.sidebar_size",
+    "personalization.taskbar_clock",
+    "gaming.game_mode", "gaming.fps_overlay", "gaming.capture",
+    "gaming.capture_quality",
+    "accounts.auto_login", "accounts.lock_after",
+    "accounts.require_password_on_wake",
+    "time.timezone", "time.language", "time.keyboard_layout",
+    "time.time_format", "time.date_format", "time.first_day",
+    "update.channel", "update.auto",
+    "privacy.location", "privacy.microphone", "privacy.camera",
+    "privacy.activity_history", "privacy.nearby_discoverable",
+    "privacy.agent_access",
+    "accessibility.text_scale", "accessibility.high_contrast",
+    "accessibility.reduce_motion", "accessibility.large_cursor",
+    "accessibility.sticky_keys", "accessibility.screen_reader",
+];
+
+/// Extension rows whose native id names the same preference as a
+/// core row under a different spelling. Only exact semantic
+/// duplicates belong here; near-misses stay stored preferences.
+const CORE_ALIASES: &[(&str, &str)] = &[
+    ("ext.display.night_light.enabled", "display.night_light"),
+    ("ext.storage.storage_sense.enabled", "storage.sense"),
+    ("ext.accessibility.vision.reduce_motion", "accessibility.reduce_motion"),
+    ("ext.accessibility.mobility.sticky_keys", "accessibility.sticky_keys"),
+    ("ext.personalization.personalization.effects.reduce_motion", "accessibility.reduce_motion"),
+];
+
+/// If this extension row duplicates a core setting, the core id
+/// whose real backend (and persisted value) it shares. Such rows
+/// are no longer stored-only: reads show the core value and
+/// confirmed writes go through the core apply + backend effect,
+/// exactly like the core row itself.
+pub fn core_dispatch_target(ext_id: &str) -> Option<&'static str> {
+    if let Some((_, core)) = CORE_ALIASES.iter().find(|(ext, _)| *ext == ext_id) {
+        return Some(core);
+    }
+    let native = ext_id.strip_prefix("ext.")?.split_once('.')?.1;
+    WRITABLE_CORE_IDS.iter().copied().find(|id| *id == native)
+}
+
+/// Current core value for a dispatched row, in the override value
+/// spelling (`on`/`off`, option label, `NN%`), read from the
+/// persisted core settings. `None` when the core row kind cannot
+/// be represented (caller keeps the model default).
+fn core_value(core_id: &str, cfg: &Config) -> Option<String> {
+    let core_settings = settings::Settings::from_config(cfg);
+    let snap = settings::Snapshot::default();
+    for cat in Category::ALL {
+        for row in settings::rows(cat, &core_settings, &snap) {
+            if row.id == core_id {
+                return match row.kind {
+                    RowKind::Toggle { on, .. } => {
+                        Some(if on { "on".into() } else { "off".into() })
+                    }
+                    RowKind::Choice { options, selected } => {
+                        options.get(selected).cloned()
+                    }
+                    RowKind::Stepper { label, .. } => Some(label),
+                    _ => None,
+                };
+            }
+        }
+    }
+    None
+}
+
+/// Overlay the live core value onto a dispatched extension row so
+/// the panel never shows a stale model default for a setting the
+/// core page already changed. Choice rows whose option spellings
+/// differ from the core row's are left alone (no coercion).
+fn apply_core_overlay(cfg: &Config, r: &mut Row) {
+    let Some(core_id) = core_dispatch_target(&r.id) else {
+        return;
+    };
+    let Some(value) = core_value(core_id, cfg) else {
+        return;
+    };
+    let applied = match &mut r.kind {
+        RowKind::Toggle { on, .. } => match value.as_str() {
+            "on" => { *on = true; true }
+            "off" => { *on = false; true }
+            _ => false,
+        },
+        RowKind::Choice { options, selected } => {
+            match options.iter().position(|o| o.eq_ignore_ascii_case(&value)) {
+                Some(i) => { *selected = i; true }
+                None => false,
+            }
+        }
+        RowKind::Stepper { label, frac } => {
+            match value.strip_suffix('%').and_then(|n| n.trim().parse::<i64>().ok()) {
+                Some(n) if (0..=100).contains(&n) => {
+                    *label = format!("{n}%");
+                    *frac = n as f32 / 100.0;
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if applied && !r.desc.contains("core backend") {
+        r.desc = format!("{} (shares the {core_id} core backend)", r.desc);
+    }
+}
+
+/// Execute the shell effect of a dispatched core write with the
+/// same honest suffixes the GUI core path and AgentApi use.
+/// Caller has already confirmation-gated the write.
+fn dispatch_effect_suffix(
+    effect: settings::Effect,
+    core_id: &str,
+    s: &settings::Settings,
+) -> String {
+    use crate::settings_backends as backends;
+    use crate::settings_backends_platform as pb;
+    let platform = crate::settings_display::Platform::current();
+    let caps = || pb::ToolCaps::probe(&backends::path_dirs());
+    match effect {
+        settings::Effect::None | settings::Effect::Theme => String::new(),
+        settings::Effect::Volume => {
+            let plan = pb::plan_volume_for(platform, &caps(), s.volume_pct, s.muted);
+            settings::backend_plan_suffix(platform, core_id, &plan, true)
+        }
+        settings::Effect::Brightness => {
+            if platform == crate::settings_display::Platform::Linux {
+                backends::apply_brightness(
+                    std::path::Path::new("/sys/class/backlight"),
+                    s.brightness_pct,
+                )
+                .suffix()
+            } else {
+                let plan = pb::plan_brightness_for(platform, &caps(), s.brightness_pct);
+                settings::backend_plan_suffix(platform, core_id, &plan, true)
+            }
+        }
+        settings::Effect::PowerPlan => {
+            if settings::apply_power_plan(&s.power_plan) {
+                " (governor applied)".into()
+            } else {
+                " (stored; governor needs admin)".into()
+            }
+        }
+        settings::Effect::DoNotDisturb => {
+            " (stored; notification server picks it up on next start)".into()
+        }
+        settings::Effect::Wifi => settings::wifi_backend_suffix(s.wifi, true),
+        settings::Effect::Bluetooth => {
+            let plan = pb::plan_bluetooth_for(platform, &caps(), s.bluetooth_enabled);
+            settings::backend_plan_suffix(platform, core_id, &plan, true)
+        }
+        settings::Effect::Airplane => {
+            let plan = pb::plan_airplane_for(platform, &caps(), s.airplane_mode);
+            settings::backend_plan_suffix(platform, core_id, &plan, true)
+        }
+        settings::Effect::DisplayMode => {
+            let snap = settings::snapshot();
+            if settings::apply_display_mode(&snap, s) {
+                " (applied via xrandr)".into()
+            } else {
+                " (stored; xrandr unavailable)".into()
+            }
+        }
+        settings::Effect::SystemPlan => {
+            let snap = settings::snapshot();
+            settings::system_plan_suffix(&snap, s, core_id, true)
+        }
+    }
+}
+
+/// Confirmed write to a dispatched extension row: translate the
+/// interaction onto the core setting, persist it, run the core
+/// backend effect, and report honestly. The ext override is not
+/// written — the core value is the single source of truth.
+fn apply_dispatched_write(
+    row: &Row,
+    core_id: &str,
+    action: Action,
+    choice_value: Option<&str>,
+) -> Result<String, String> {
+    let mut s = settings::Settings::load();
+    let (effect, mut status) = match (&row.kind, action) {
+        (RowKind::Toggle { on, locked }, Action::Toggle) => {
+            if *locked {
+                return Err(format!("{} is locked", row.label));
+            }
+            // Toggle only when the core value differs from the
+            // desired state, so a stale ext row cannot flip the
+            // core setting the wrong way.
+            let cfg = settings::load_config_file();
+            let current_on = core_value(core_id, &cfg).as_deref() == Some("on");
+            if current_on == !on {
+                (settings::Effect::None, format!("{} already {}", row.label, if *on { "off" } else { "on" }))
+            } else {
+                settings::apply(&mut s, core_id, Action::Toggle)
+            }
+        }
+        (RowKind::Choice { options, .. }, Action::Choice(j)) => {
+            let value = match choice_value {
+                Some(v) => {
+                    if !options.iter().any(|o| o == v) {
+                        return Err(format!("invalid choice {v:?} for {}", row.label));
+                    }
+                    v.to_string()
+                }
+                None => options
+                    .get(j)
+                    .cloned()
+                    .ok_or_else(|| "invalid choice".to_string())?,
+            };
+            if settings::is_dynamic_choice(core_id) {
+                let status = settings::apply_choice_value(&mut s, core_id, &value);
+                if status.is_empty() || status.starts_with("Unknown") {
+                    return Err(format!("{value} is not valid for {core_id}"));
+                }
+                let snap = settings::snapshot();
+                let suffix = settings::dynamic_backend_status(&snap, &s, core_id, &value);
+                s.save().map_err(|e| e.to_string())?;
+                let _ = crate::settings_bundle::record_history(&row.id, &value);
+                return Ok(format!("{status}{suffix} (via {core_id})"));
+            }
+            // Static choice: match the ext option spelling against
+            // the core row's options; no match = honest refusal,
+            // never a guessed index.
+            let snap = settings::Snapshot::default();
+            let core_options = Category::ALL
+                .iter()
+                .flat_map(|cat| settings::rows(*cat, &s, &snap))
+                .find(|r| r.id == core_id)
+                .and_then(|r| match r.kind {
+                    RowKind::Choice { options, .. } => Some(options),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("{core_id} is not a choice setting"))?;
+            let index = core_options
+                .iter()
+                .position(|o| {
+                    o.eq_ignore_ascii_case(&value)
+                        || o.replace(' ', "-").eq_ignore_ascii_case(&value)
+                })
+                .ok_or_else(|| {
+                    format!("{value} has no equivalent in {core_id}: {}", core_options.join(", "))
+                })?;
+            settings::apply(&mut s, core_id, Action::Choice(index))
+        }
+        (RowKind::Stepper { label, .. }, Action::Step(d)) => {
+            let n: i64 = label
+                .strip_suffix('%')
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| format!("{} is not a percent stepper", row.label))?;
+            let pct = (n + d as i64 * 5).clamp(0, 100) as u8;
+            let effect = settings::set_stepper_value(&mut s, core_id, pct)
+                .ok_or_else(|| format!("{core_id} is not a stepper setting"))?;
+            (effect, format!("{}: {pct}%", row.label))
+        }
+        _ => return Err(format!("{} is read-only", row.label)),
+    };
+    status.push_str(&dispatch_effect_suffix(effect, core_id, &s));
+    s.save().map_err(|e| e.to_string())?;
+    let _ = crate::settings_bundle::record_history(&row.id, &status);
+    Ok(format!("{status} (via {core_id})"))
+}
+
 // ---------- confirmation-gated writes ----------
 
 /// Every extension write confirms first: these are stored
@@ -905,13 +1199,25 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
         Action::Step(_) => "adjust",
         Action::Press => "request",
     };
+    let (body, confirm_label) = match core_dispatch_target(&row.id) {
+        Some(core_id) => (
+            format!(
+                "This changes the shared {core_id} setting and applies it through the core backend, exactly like the core Settings row."
+            ),
+            "Apply",
+        ),
+        None => (
+            format!(
+                "This stores the preference locally ({}). No system backend applies it yet, and nothing else changes.",
+                row.id
+            ),
+            "Store",
+        ),
+    };
     Confirmation {
         title: format!("{} {}?", capitalize(what), row.label),
-        body: format!(
-            "This stores the preference locally ({}). No system backend applies it yet, and nothing else changes.",
-            row.id
-        ),
-        confirm_label: "Store".into(),
+        body,
+        confirm_label: confirm_label.into(),
         danger: matches!(&row.kind, RowKind::Button { danger: true, .. }),
     }
 }
@@ -931,6 +1237,9 @@ pub fn apply_write(
     action: Action,
     choice_value: Option<&str>,
 ) -> Result<String, String> {
+    if let Some(core_id) = core_dispatch_target(&row.id) {
+        return apply_dispatched_write(row, core_id, action, choice_value);
+    }
     let value = match (&row.kind, action) {
         (RowKind::Toggle { on, locked }, Action::Toggle) => {
             if *locked {
@@ -1142,5 +1451,75 @@ mod tests {
             },
         };
         assert!(apply_write(&stepper, Action::Step(1), None).is_err());
+    }
+
+    #[test]
+    fn dispatch_targets_are_real_writable_core_rows() {
+        let s = settings::Settings::default();
+        let snap = settings::Snapshot::default();
+        let core_rows: Vec<Row> = Category::ALL
+            .iter()
+            .flat_map(|cat| settings::rows(*cat, &s, &snap))
+            .collect();
+        for id in WRITABLE_CORE_IDS {
+            let row = core_rows
+                .iter()
+                .find(|r| r.id == *id)
+                .unwrap_or_else(|| panic!("{id} is not a core row"));
+            assert!(
+                !matches!(row.kind, RowKind::Info(_) | RowKind::Button { .. }),
+                "{id} must be writable"
+            );
+        }
+        for (ext, core) in CORE_ALIASES {
+            assert_eq!(core_dispatch_target(ext), Some(*core));
+            assert!(WRITABLE_CORE_IDS.contains(core));
+        }
+        // Exact-duplicate ext ids dispatch; near-misses do not.
+        assert_eq!(
+            core_dispatch_target("ext.devices.bluetooth.enabled"),
+            Some("bluetooth.enabled")
+        );
+        assert_eq!(
+            core_dispatch_target("ext.personalization.personalization.accent"),
+            Some("personalization.accent")
+        );
+        assert_eq!(core_dispatch_target("ext.gaming.mode"), None);
+        assert_eq!(core_dispatch_target("ext.devices.bluetooth.scan"), None);
+        assert_eq!(core_dispatch_target("display.brightness"), None);
+    }
+
+    #[test]
+    fn dispatched_rows_show_core_value_not_model_default() {
+        // A stored override must not shadow the core value, and
+        // the confirmation copy must name the backend.
+        let mut cfg = Config::new();
+        cfg.set("bluetooth.enabled", ConfigValue::Bool(false));
+        cfg.set(
+            "ext.devices.bluetooth.enabled",
+            ConfigValue::String("on".into()),
+        );
+        let page = page_for_module("devices").unwrap();
+        let rows = module_rows_with(page, &cfg);
+        if let Some(row) = rows.iter().find(|r| r.id == "ext.devices.bluetooth.enabled") {
+            assert!(
+                matches!(row.kind, RowKind::Toggle { on: false, .. }),
+                "core value (off) wins over override/model default: {:?}",
+                row.kind
+            );
+            let conf = confirmation_for(row, Action::Toggle);
+            assert!(conf.body.contains("bluetooth.enabled"), "{}", conf.body);
+            assert_eq!(conf.confirm_label, "Apply");
+        }
+        // Non-dispatched rows keep the stored-only honesty copy.
+        let stored = Row {
+            id: "ext.gaming.mode".into(),
+            label: "Mode".into(),
+            desc: String::new(),
+            kind: RowKind::Toggle { on: false, locked: false },
+        };
+        let conf = confirmation_for(&stored, Action::Toggle);
+        assert!(conf.body.contains("No system backend"), "{}", conf.body);
+        assert_eq!(conf.confirm_label, "Store");
     }
 }

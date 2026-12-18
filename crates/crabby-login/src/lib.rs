@@ -20,6 +20,7 @@
 pub mod agent;
 pub mod discover;
 pub mod model;
+pub mod persist;
 pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
 
@@ -28,6 +29,7 @@ pub use discover::{
     discover_sessions, discover_sessions_in, discover_users, parse_desktop_session, parse_passwd,
     session_dirs,
 };
+pub use persist::GreeterPrefs;
 pub use model::{
     caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,
     AuthOutcome, CredentialEntry, CredentialKind, DemoAuthenticator, DesktopSession, EntryFeedback,

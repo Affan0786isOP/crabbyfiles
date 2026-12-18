@@ -116,9 +116,9 @@ impl App {
         let status = if demo {
             "Demo data: fixture files and clipboard, seeded recents. Catalogs and calculator are real.".into()
         } else if clipboard_store.is_some() {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Apps/settings/actions are catalogs until shell integration lands.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard entries loaded from the Crabby Clipboard store at startup; sensitive entries are hidden. Suite apps/settings/actions are catalogs and OS installed apps are enumerated read-only; launching needs shell integration.".into()
         } else {
-            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Apps/settings/actions are catalogs until shell integration lands.".into()
+            "Files are live (bounded scan, or the persistent index with --index/--index-cache). Clipboard needs --clipboard-store PATH to show Crabby Clipboard entries. Suite apps/settings/actions are catalogs and OS installed apps are enumerated read-only; launching needs shell integration.".into()
         };
         Self {
             kind,

@@ -2750,6 +2750,11 @@ impl AgentScope {
 pub struct AgentPermission {
     pub scope: AgentScope,
     pub granted: bool,
+    /// Optional grant expiry (Unix seconds). A grant at or past
+    /// its expiry is denied by `evaluate_at` even though the
+    /// stored flag still says granted — time-boxed consent
+    /// must not silently become permanent consent.
+    pub expires_at_unix: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -2772,6 +2777,7 @@ impl AgentPolicy {
                 .map(|scope| AgentPermission {
                     scope,
                     granted: false,
+                    expires_at_unix: None,
                 })
                 .collect(),
         }
@@ -2797,12 +2803,55 @@ impl AgentPolicy {
         let mut found = false;
         for p in self.permissions.iter_mut().filter(|p| p.scope == scope) {
             p.granted = granted;
+            if !granted {
+                p.expires_at_unix = None;
+            }
             found = true;
         }
         if !found {
-            self.permissions.push(AgentPermission { scope, granted });
+            self.permissions.push(AgentPermission {
+                scope,
+                granted,
+                expires_at_unix: None,
+            });
         }
         Ok(())
+    }
+    /// Time-box a grant. Setting an expiry on an ungranted or
+    /// non-delegable scope is refused, so a persisted expiry
+    /// line can never resurrect a grant by itself.
+    pub fn set_grant_expiry(
+        &mut self,
+        scope: AgentScope,
+        expires_at_unix: Option<i64>,
+    ) -> Result<(), String> {
+        if expires_at_unix.is_some() && !scope.delegable() {
+            return Err("this scope can never be delegated to an agent".into());
+        }
+        if expires_at_unix.is_some() && !self.is_granted(scope) {
+            return Err(format!("scope {} is not granted", scope.id()));
+        }
+        for p in self.permissions.iter_mut().filter(|p| p.scope == scope) {
+            p.expires_at_unix = expires_at_unix;
+        }
+        Ok(())
+    }
+    /// Granted *and* unexpired at `now_unix`. With duplicate
+    /// entries (public vec), every granted entry must be
+    /// unexpired — one expired duplicate denies.
+    pub fn is_granted_at(&self, scope: AgentScope, now_unix: i64) -> bool {
+        let mut any_granted = false;
+        for p in self.permissions.iter().filter(|p| p.scope == scope) {
+            if p.granted {
+                any_granted = true;
+                if let Some(expiry) = p.expires_at_unix {
+                    if now_unix >= expiry {
+                        return false;
+                    }
+                }
+            }
+        }
+        any_granted
     }
     pub fn serialize(&self) -> String {
         let mut out = String::from("# crabby-security agent-policy v1\n");
@@ -2812,6 +2861,17 @@ impl AgentPolicy {
                 scope.id(),
                 if self.is_granted(scope) { 1 } else { 0 }
             ));
+            if self.is_granted(scope) {
+                if let Some(expiry) = self
+                    .permissions
+                    .iter()
+                    .filter(|p| p.scope == scope && p.granted)
+                    .filter_map(|p| p.expires_at_unix)
+                    .min()
+                {
+                    out.push_str(&format!("{}.expires={expiry}\n", scope.id()));
+                }
+            }
         }
         out
     }
@@ -2821,6 +2881,7 @@ impl AgentPolicy {
     /// beyond what the UI can grant.
     pub fn parse_serialized(text: &str) -> Result<Self, String> {
         let mut policy = Self::new();
+        let mut expiries: Vec<(AgentScope, i64)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2829,8 +2890,19 @@ impl AgentPolicy {
             let (id, v) = line
                 .split_once('=')
                 .ok_or_else(|| format!("bad agent-policy line {line:?}"))?;
-            let scope = AgentScope::from_id(id.trim())
-                .ok_or_else(|| format!("unknown agent scope {id:?}"))?;
+            let id = id.trim();
+            if let Some(base) = id.strip_suffix(".expires") {
+                let scope = AgentScope::from_id(base)
+                    .ok_or_else(|| format!("unknown agent scope {id:?}"))?;
+                let expiry: i64 = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad expiry value {v:?} for {id}"))?;
+                expiries.push((scope, expiry));
+                continue;
+            }
+            let scope =
+                AgentScope::from_id(id).ok_or_else(|| format!("unknown agent scope {id:?}"))?;
             let granted = match v.trim() {
                 "1" => true,
                 "0" => false,
@@ -2838,11 +2910,27 @@ impl AgentPolicy {
             };
             policy.set_granted(scope, granted)?;
         }
+        // Expiries apply only to scopes the file also grants;
+        // set_grant_expiry refuses the rest, so a stray expiry
+        // line cannot create access.
+        for (scope, expiry) in expiries {
+            policy.set_grant_expiry(scope, Some(expiry))?;
+        }
         Ok(policy)
     }
     /// The single decision point every agent action goes through.
     /// `agent_api_enabled` is the master privacy toggle.
     pub fn evaluate(&self, scope: AgentScope, agent_api_enabled: bool) -> Decision {
+        self.evaluate_at(scope, agent_api_enabled, now_unix() as i64)
+    }
+    /// `evaluate` at an explicit time, so grant expiry is
+    /// enforced (and testable) rather than advisory.
+    pub fn evaluate_at(
+        &self,
+        scope: AgentScope,
+        agent_api_enabled: bool,
+        now_unix: i64,
+    ) -> Decision {
         if !agent_api_enabled {
             return Decision::Deny("agent API is turned off in Privacy".into());
         }
@@ -2851,6 +2939,12 @@ impl AgentPolicy {
         }
         if !self.is_granted(scope) {
             return Decision::Deny(format!("scope {} is not granted", scope.id()));
+        }
+        if !self.is_granted_at(scope, now_unix) {
+            return Decision::Deny(format!(
+                "scope {} grant has expired; the user must re-grant it",
+                scope.id()
+            ));
         }
         if scope.requires_confirmation() {
             return Decision::NeedsConfirmation(format!(
@@ -3873,6 +3967,7 @@ mod tests {
         policy.permissions.push(AgentPermission {
             scope: AgentScope::ReadStatus,
             granted: true,
+            expires_at_unix: None,
         });
         policy.set_granted(AgentScope::ReadStatus, false).unwrap();
         assert!(!policy.is_granted(AgentScope::ReadStatus));
@@ -3882,6 +3977,42 @@ mod tests {
         };
         policy.set_granted(AgentScope::ReadStatus, true).unwrap();
         assert!(policy.is_granted(AgentScope::ReadStatus));
+    }
+
+    #[test]
+    fn agent_grant_expiry_denies_and_roundtrips() {
+        let mut policy = AgentPolicy::new();
+        // Expiry cannot create or resurrect a grant.
+        assert!(policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(2_000))
+            .is_err());
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        policy
+            .set_grant_expiry(AgentScope::ReadStatus, Some(2_000))
+            .unwrap();
+        assert_eq!(
+            policy.evaluate_at(AgentScope::ReadStatus, true, 1_999),
+            Decision::Allow
+        );
+        match policy.evaluate_at(AgentScope::ReadStatus, true, 2_000) {
+            Decision::Deny(reason) => assert!(reason.contains("expired"), "{reason}"),
+            other => panic!("expired grant must deny, got {other:?}"),
+        }
+        // Persistence round-trips the expiry; a stray expiry
+        // line for an ungranted scope is rejected, not applied.
+        let text = policy.serialize();
+        assert!(text.contains("security.status.read.expires=2000"), "{text}");
+        let parsed = AgentPolicy::parse_serialized(&text).unwrap();
+        assert!(!parsed.is_granted_at(AgentScope::ReadStatus, 2_000));
+        assert!(parsed.is_granted_at(AgentScope::ReadStatus, 1_999));
+        assert!(AgentPolicy::parse_serialized("security.audit.read.expires=2000\n").is_err());
+        // Revoke clears expiry; re-grant starts unexpired.
+        policy.set_granted(AgentScope::ReadStatus, false).unwrap();
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert_eq!(
+            policy.evaluate_at(AgentScope::ReadStatus, true, 9_999),
+            Decision::Allow
+        );
     }
 
     #[test]

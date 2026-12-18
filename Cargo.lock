@@ -546,6 +546,7 @@ dependencies = [
 name = "crabby-search"
 version = "0.2.0"
 dependencies = [
+ "crabby-agent-types",
  "crabby-clipboard",
  "crabby-core",
  "crabby-suite-ui",
