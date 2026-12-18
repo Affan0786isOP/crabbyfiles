@@ -923,6 +923,12 @@ impl Shell {
                 Ok(s) => s,
                 Err(e) => format!("Could not store setting: {e}"),
             };
+            if settings_registry::core_dispatch_target(&row.id).is_some() {
+                self.settings = Settings::load();
+                self.theme = theme_for(&self.settings.theme);
+                self.settings.publish_density();
+                self.snapshot = settings::snapshot();
+            }
             return;
         }
         if let Some(cat) = pending.reset_category {
@@ -4845,14 +4851,34 @@ fn settings_rows(shell: &Shell) -> Vec<settings::Row> {
         rows.extend(settings_registry::category_rows(shell.category));
         rows
     } else {
-        settings_search_hits(shell)
-            .into_iter()
-            .map(|hit| {
-                let mut row = hit.row;
-                row.desc = format!("{} - {}", hit.category.label(), row.desc);
-                row
-            })
-            .collect()
+        // Core pages first: searching "firewall" or "sistema"
+        // lands on the page (with its honest backend status),
+        // then ranked row hits below it.
+        let mut rows: Vec<settings::Row> =
+            crabby_shell::settings_core::search_pages(&shell.settings_query)
+                .into_iter()
+                .take(6)
+                .map(|page| settings::Row {
+                    id: format!("page.{}", page.id),
+                    label: page.title.to_string(),
+                    desc: format!(
+                        "{} - {}",
+                        page.bundle
+                            .label_lang(Lang::from_id(&shell.settings.language)),
+                        page.status.label()
+                    ),
+                    kind: settings::RowKind::Button {
+                        label: "Open".into(),
+                        danger: false,
+                    },
+                })
+                .collect();
+        rows.extend(settings_search_hits(shell).into_iter().map(|hit| {
+            let mut row = hit.row;
+            row.desc = format!("{} - {}", hit.category.label(), row.desc);
+            row
+        }));
+        rows
     }
 }
 
@@ -6203,6 +6229,15 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 let rr = lay.rows[i];
                 if !rr.contains(pt) || row.id.ends_with(".__header") {
                     continue;
+                }
+                if let Some(page_id) = row.id.strip_prefix("page.") {
+                    if let Some(page) =
+                        crabby_shell::settings_core::page_by_id(page_id)
+                    {
+                        let link = crabby_shell::settings_core::deep_link(page);
+                        shell.open_settings_link(&link);
+                    }
+                    return;
                 }
                 // A search hit deep-links to its category and row.
                 if searching {

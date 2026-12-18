@@ -745,3 +745,19 @@ app, the testing still owed before the app can be called done.
       a11y labels; mirrored RTL (ar) chrome layout proof
 - [ ] Agent download SSRF guard adversarial pass (redirects to
       private hosts, DNS rebinding) beyond unit refusal tests
+
+## Settings core LEAP 3 (2026-12-17, chief/leap3-settings-core)
+- [ ] End gate at integration: fmt, crabby-shell + crabby-agent
+      tests (catalog 414 unchanged), workspace check once
+- [ ] Light/Dark/Glass screenshot trio: Settings search with core
+      page hits (bundle + backend status), dispatched ext row
+      confirmation copy, es bundle labels; gallery recount once
+- [ ] Real hardware: dispatched ext writes (bluetooth, night
+      light, reduce motion, storage sense) apply via core
+      backends on Linux/Windows/macOS; sibling page launches
+      (devmgr/services/security/firewall/recovery) from search
+- [ ] Agent ext set/reset against a real profile (stored
+      override + dispatched) with host confirmation; undo token
+      round-trip for ext ids in shell_apps
+- [ ] Screen-reader/keyboard pass over search page hits;
+      per-page title i18n beyond bundle/chrome labels
