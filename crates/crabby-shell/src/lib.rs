@@ -29,6 +29,7 @@ pub mod settings_devices;
 pub mod settings_display;
 pub mod settings_gaming;
 pub mod settings_input;
+pub mod settings_migration;
 pub mod settings_multitasking;
 pub mod settings_network;
 pub mod settings_notifications;
