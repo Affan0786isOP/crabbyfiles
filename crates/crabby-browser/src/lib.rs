@@ -9,7 +9,8 @@
 //! modal chrome editor (reading item title/tags/note and
 //! tab-group name/color, [`editor`]), Leap-16 tab-strip drag-to-group /
 //! narrow-window chip+tab shrinking / RTL chrome mirroring
-//! ([`strip`]) and save-for-later metadata (site/length tags
+//! and Leap-17 multi-select / whole-group drag / tear-off
+//! to a new window ([`strip`]) and save-for-later metadata (site/length tags
 //! + excerpt note) -- and now fetching plus
 //! rendering simple pages: `file://`, `data:text/html|plain`,
 //! `http://`, and `https://` over the foundation TLS 1.3 client,
@@ -261,10 +262,12 @@ pub use storage::{
     MAX_STORAGE_BYTES_PER_ORIGIN,
 };
 pub use strip::{
-    apply_drop, mirror_x, move_tab_keyboard, plan_strip, reorder_destination, resolve_drop,
-    ChipMode, DragEffect, DropCell, DropTarget, StripCellInput, StripPlan, StripRect, TabDrag,
-    TabMode, CAPTION_W, CELL_GAP, CHIP_COUNT_W, CHIP_MAX_W, DRAG_THRESHOLD_PX, LEADING_W,
-    NEW_TAB_W, PINNED_W, TAB_MAX_W, TAB_MIN_W,
+    apply_drop, import_tear_off, mirror_x, move_block_keyboard, move_tab_keyboard, plan_strip,
+    plan_tear_off, remove_torn_tabs, reorder_destination, resolve_drop, ChipMode, DragEffect,
+    DropCell, DropTarget, StripCellInput, StripPlan, StripRect, TabDrag, TabMode, TabSelection,
+    TearOffPlan, TornGroup, TornTab, CAPTION_W, CELL_GAP, CHIP_COUNT_W, CHIP_MAX_W,
+    DRAG_THRESHOLD_PX, LEADING_W, MAX_TEAROFF_BYTES, MAX_TEAROFF_TABS, NEW_TAB_W, PINNED_W,
+    TAB_MAX_W, TAB_MIN_W, TEAR_OFF_DY,
 };
 pub use tools::{
     apply_clear, extract_reader, suggestions, suggestions_with_reading, ClearReport,

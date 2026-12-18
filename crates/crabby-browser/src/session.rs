@@ -576,6 +576,110 @@ impl Session {
             .unwrap_or(0);
     }
 
+    /// Leap-17: move a set of tabs (by id, strip order kept)
+    /// as one block to `insert_at`, an index into the strip
+    /// *after* the block is removed. Pinned tabs in `ids` are
+    /// left in place (they never drag), unknown ids are
+    /// skipped, and the block never lands inside the pinned
+    /// block. Returns the block's first index, or None when
+    /// nothing moved.
+    pub fn move_block(&mut self, ids: &[u64], insert_at: usize) -> Option<usize> {
+        let active_id = self.active().id;
+        let mut block: Vec<Tab> = Vec::new();
+        let mut rest: Vec<Tab> = Vec::new();
+        for tab in self.tabs.drain(..) {
+            if !tab.pinned && ids.contains(&tab.id) && !block.iter().any(|t: &Tab| t.id == tab.id) {
+                block.push(tab);
+            } else {
+                rest.push(tab);
+            }
+        }
+        if block.is_empty() {
+            self.tabs = rest;
+            return None;
+        }
+        let first_unpinned = rest.iter().take_while(|t| t.pinned).count();
+        let at = insert_at.clamp(first_unpinned, rest.len());
+        let tail: Vec<Tab> = rest.split_off(at);
+        rest.extend(block);
+        rest.extend(tail);
+        self.tabs = rest;
+        self.active = self
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or(0);
+        Some(at)
+    }
+
+    /// Leap-17 tear-off: remove tabs by id *without* putting
+    /// them in recently-closed (they live on in the new
+    /// window). Pinned/unknown ids are skipped. Removing
+    /// every tab leaves a fresh start tab so this window
+    /// stays usable. Returns the removed tabs in strip order.
+    pub fn take_tabs(&mut self, ids: &[u64]) -> Vec<Tab> {
+        let active_id = self.active().id;
+        let mut taken: Vec<Tab> = Vec::new();
+        let mut rest: Vec<Tab> = Vec::new();
+        for tab in self.tabs.drain(..) {
+            if !tab.pinned && ids.contains(&tab.id) && !taken.iter().any(|t: &Tab| t.id == tab.id) {
+                taken.push(tab);
+            } else {
+                rest.push(tab);
+            }
+        }
+        if taken.is_empty() {
+            self.tabs = rest;
+            return taken;
+        }
+        self.tabs = rest;
+        if self.tabs.is_empty() {
+            let id = self.alloc_id();
+            self.tabs.push(Tab::start_page(id));
+            self.active = 0;
+        } else {
+            self.active = self
+                .tabs
+                .iter()
+                .position(|t| t.id == active_id)
+                .unwrap_or_else(|| self.active.min(self.tabs.len() - 1));
+        }
+        self.prune_empty_groups();
+        taken
+    }
+
+    /// Leap-17 tear-off import: restore zoom/scroll and the
+    /// back/forward stacks onto a just-opened tab. Stacks are
+    /// capped and zoom/scroll sanitized, so a hostile handoff
+    /// cannot poison the receiving session.
+    pub fn restore_tab_state(
+        &mut self,
+        index: usize,
+        zoom: f32,
+        scroll: f32,
+        back: Vec<(String, String)>,
+        forward: Vec<(String, String)>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        tab.set_zoom(zoom);
+        tab.scroll = if scroll.is_finite() {
+            scroll.max(0.0)
+        } else {
+            0.0
+        };
+        let cap = |stack: Vec<(String, String)>| -> Vec<NavEntry> {
+            stack
+                .into_iter()
+                .take(MAX_TAB_STACK)
+                .map(|(url, title)| NavEntry::new(url, title))
+                .collect()
+        };
+        tab.back = cap(back);
+        tab.forward = cap(forward);
+    }
+
     // ---- tab groups (Leap-8) ----
 
     pub fn groups(&self) -> &[TabGroup] {

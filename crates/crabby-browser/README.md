@@ -51,7 +51,27 @@ Real today:
   (full/compact/icon-only) in stages so narrow windows keep
   every control on-window (caption drops first;
   `--page tabdrag` / `--page tabgroups-narrow --width 760`
-  seeds).
+  seeds). Leap-17 completes the strip: Ctrl/Cmd-click
+  multi-selects tabs and Shift-click selects the visible
+  range from the anchor (pinned tabs excluded, Esc clears,
+  selected tabs paint tinted + ringed with a count status);
+  the selection drags as one block (onto a chip to group
+  them all, onto an edge to reorder, onto the new-tab
+  button to ungroup to the end; mixed-group blocks ungroup
+  on reorder, a whole group selected tab-by-tab keeps its
+  group), the menu gains Group selected / Move to new
+  window / Close selected while a selection exists, and
+  Ctrl+Shift+Left/Right moves the block. Dragging a group
+  chip moves the whole group (click still collapses; a
+  group never nests into or splits another group).
+  Dragging any payload well below the strip -- or menu /
+  Ctrl+Shift+N -- tears it off into a new window: a bounded
+  escaped handoff file (`--tearoff <file>`, read once and
+  deleted) carries URLs, back/forward stacks, zoom/scroll
+  and, for a whole group, its name/color/collapsed state;
+  the source tabs leave only after the new window spawns,
+  so a failed spawn changes nothing. Seeds:
+  `--page tabselect|groupdrag|tearoff`.
 - Site permissions (Leap-9, `src/permissions.rs`,
   `crabby://permissions`, menu + Settings link): per-origin
   camera/microphone/location/notifications/clipboard/autoplay
@@ -441,7 +461,9 @@ wheel / PageUp / PageDown / Home / End scroll the page.
   name/color) behind the shell dialog.
 - `src/strip.rs` -- Leap-16 tab-strip planner (narrow-window
   chip/tab shrink stages), drag-to-group state machine +
-  drop application, keyboard tab move, RTL mirror geometry.
+  drop application, keyboard tab move, RTL mirror geometry;
+  Leap-17 multi-select model, block/whole-group drag rules,
+  tear-off plan/handoff encode-decode/import.
 - `src/print.rs` -- print settings, pagination, PDF writer.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
@@ -544,12 +566,13 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 170 chrome keys en/es/fr/de/ar, wiring
+- **i18n**: 182 chrome keys en/es/fr/de/ar, wiring
   print dialog, start page, history/bookmarks/downloads empty
   states and search hints, settings descriptions, common
   status strings, the reading-list page/menu, site
   permissions, the Leap-15 editor/filter labels, and the
-  Leap-16 drag/save-metadata labels. Deeper engine/error
+  Leap-16 drag/save-metadata and Leap-17 selection/group-
+  drag/tear-off labels. Deeper engine/error
   text still falls back to English (labeled). Leap-16
   mirrors the chrome bars for RTL (strip/toolbar/bookmarks/
   menu/omnibox/status); internal-page bodies stay LTR.

@@ -36,11 +36,12 @@ what is real today; this file is the owed list.
   and no "ask every time" one-shot grants.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 170 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 182 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
   descriptions, reading-list page/menu, site-permissions
   page/menu, Leap-15 editor/filter and Leap-16 drag/save
-  labels wired); engine/error text, page content and long
+  labels and Leap-17 selection/tear-off labels wired);
+  engine/error text, page content and long
   dynamic status strings remain English (fallback, labeled
   in the settings language row).
 - Mirrored RTL chrome landed in Leap-16 for the tab strip,
@@ -88,9 +89,20 @@ what is real today; this file is the owed list.
   landed in Leap-16 (`src/strip.rs` planner + drag machine,
   ghost/ring/insertion bar, Ctrl+Shift+arrow keyboard move;
   `--page tabdrag` and `--page tabgroups-narrow --width 760`
-  seeds, gallery trio owed). Still owed: dragging a whole
-  group by its chip, tab tear-off into a new window, and
-  multi-select drag.
+  seeds, gallery trio owed). Leap-17 closes the strip:
+  multi-select (Ctrl/Cmd toggle, Shift visible range,
+  pinned excluded) with block drag, whole-group drag by
+  its chip (never nests/splits another group, click still
+  collapses), and tear-off into a new window by dragging
+  below the strip or menu/Ctrl+Shift+N (bounded `--tearoff`
+  handoff with stacks/zoom/scroll and whole-group
+  name/color/collapsed; source tabs leave only after the
+  spawn succeeds; `--page tabselect|groupdrag|tearoff`
+  seeds, gallery trio owed). Still owed: real-window proof
+  of the spawn/tear-off gesture on Windows/macOS (headless
+  model + screenshot seeds only), dragging between two
+  existing windows, and multi-window profile saves are
+  last-writer-wins (no cross-window profile merge).
 - Suggestions dropdown renders in the GUI address bar
   (Leap-7: merged bookmark/reading/history rows, badges,
   search fallback, keyboard cycle, Esc dismissal, ghost-text

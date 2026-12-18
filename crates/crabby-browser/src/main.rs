@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff]
 //!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
@@ -587,8 +587,12 @@ struct App {
     reading_unread_only: bool,
     /// Open modal chrome editor (reading item / tab group).
     editor: Option<ChromeEditor>,
-    /// In-progress tab drag (Leap-16 drag-to-group), if any.
+    /// In-progress tab drag (Leap-16 drag-to-group; Leap-17
+    /// multi-select block / whole-group / tear-off), if any.
     tab_drag: Option<TabDrag>,
+    /// Leap-17 tab multi-selection (Ctrl/Cmd-click toggle,
+    /// Shift-click range). Painted only above one tab.
+    selection: TabSelection,
     /// Physical drop cells from the last strip paint, for
     /// drag target resolution between frames.
     strip_drop_cells: Vec<DropCell>,
@@ -787,6 +791,7 @@ impl App {
             reading_unread_only: false,
             editor: None,
             tab_drag: None,
+            selection: TabSelection::new(),
             strip_drop_cells: Vec::new(),
             site_permissions: SitePermissions::new(),
             downloads: Downloads::new(),
@@ -921,11 +926,16 @@ impl App {
 
     /// Finish a tab drag on pointer-up: apply the drop and
     /// report it in the status line. A click (no threshold
-    /// crossed) leaves the activation from mouse-down alone.
+    /// crossed) leaves the activation from mouse-down alone,
+    /// except a chip click toggles collapse here (Leap-17
+    /// defers it so the chip can also start a group drag)
+    /// and a plain click on a selected tab collapses the
+    /// multi-selection to that tab.
     fn finish_tab_drag(&mut self) {
         let Some(drag) = self.tab_drag.take() else {
             return;
         };
+        let payload = drag.payload_ids.clone();
         match apply_drop(&mut self.session, &drag) {
             DragEffect::Grouped(gid) => {
                 let label = self
@@ -933,24 +943,120 @@ impl App {
                     .group(gid)
                     .map(|g| g.label())
                     .unwrap_or_default();
-                self.status = format!("{}: {label}", self.tr("tab_grouped"));
+                self.status = if payload.len() > 1 {
+                    format!("{} {}: {label}", payload.len(), self.tr("tabs_grouped"))
+                } else {
+                    format!("{}: {label}", self.tr("tab_grouped"))
+                };
+                self.selection.clear();
             }
             DragEffect::Reordered(_) => self.status = self.tr("tab_moved"),
             DragEffect::UngroupedToEnd => self.status = self.tr("group_removed"),
-            DragEffect::Click | DragEffect::NoChange => {}
+            DragEffect::MovedBlock { count, .. } => {
+                self.status = format!("{count} {}", self.tr("tabs_moved"));
+            }
+            DragEffect::GroupMoved { .. } => {
+                self.status = self.tr("group_moved");
+            }
+            DragEffect::TearOff(plan) => {
+                self.spawn_tear_off(&plan, &payload);
+            }
+            DragEffect::Click => {
+                if let Some(gid) = drag.group_drag {
+                    // Chip click: collapse/expand, as before.
+                    self.apply(Action::GroupChip(gid));
+                } else if self.selection.len() > 1 && self.selection.contains(drag.tab_id) {
+                    let session = &self.session;
+                    self.selection.select_single(session, drag.tab_id);
+                }
+            }
+            DragEffect::NoChange => {}
         }
+        self.selection.prune(&self.session);
         self.sync_address();
     }
 
-    /// Ctrl+Shift+Left/Right: move the active tab visually.
-    /// The logical delta flips in RTL so the tab follows the
-    /// arrow key on screen; pinned/group rules match drag.
+    /// Leap-17 tear-off: write the bounded handoff file,
+    /// spawn this binary with `--tearoff <file>`, and only
+    /// then remove the payload from this window. Any failure
+    /// before the spawn leaves the session untouched and
+    /// says so; the child deletes the handoff after reading.
+    fn spawn_tear_off(&mut self, plan: &TearOffPlan, payload: &[u64]) -> bool {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "crabby-browser-tearoff-{}-{stamp}.txt",
+            std::process::id()
+        ));
+        let spawned = std::fs::write(&path, plan.encode()).and_then(|()| {
+            let exe = std::env::current_exe()?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--tearoff").arg(&path);
+            cmd.arg("--lang").arg(self.locale.tag());
+            cmd.spawn()
+        });
+        match spawned {
+            Ok(_child) => {
+                let left = remove_torn_tabs(&mut self.session, payload);
+                self.selection.clear();
+                self.status = format!("{left} {}", self.tr("torn_off"));
+                self.sync_address();
+                true
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                self.status = self.tr("tear_off_failed");
+                false
+            }
+        }
+    }
+
+    /// Menu/keyboard tear-off of the current selection, or
+    /// the active tab's whole group, or just the active tab.
+    fn tear_off_current(&mut self) {
+        let (payload, group_drag) = if self.selection.len() > 1 {
+            (self.selection.ordered_ids(&self.session), None)
+        } else if let Some(gid) = self.session.active().group_id {
+            (
+                self.session
+                    .group_members(gid)
+                    .iter()
+                    .map(|i| self.session.tabs()[*i].id)
+                    .collect(),
+                Some(gid),
+            )
+        } else {
+            (vec![self.session.active().id], None)
+        };
+        match plan_tear_off(&self.session, &payload, group_drag) {
+            Some(plan) => {
+                self.spawn_tear_off(&plan, &payload);
+            }
+            None => self.status = self.tr("tear_off_failed"),
+        }
+    }
+
+    /// Ctrl+Shift+Left/Right: move the active tab visually,
+    /// or the whole multi-selection / active group as a block
+    /// (Leap-17). The logical delta flips in RTL so the tabs
+    /// follow the arrow key on screen; pinned/group rules
+    /// match drag.
     fn move_active_tab_visual(&mut self, visual_delta: isize) {
         let delta = if self.rtl() {
             -visual_delta
         } else {
             visual_delta
         };
+        if self.selection.len() > 1 {
+            let payload = self.selection.ordered_ids(&self.session);
+            if move_block_keyboard(&mut self.session, &payload, None, delta).is_some() {
+                self.status = format!("{} {}", payload.len(), self.tr("tabs_moved"));
+                self.sync_address();
+            }
+            return;
+        }
         let index = self.session.active_index();
         if move_tab_keyboard(&mut self.session, index, delta).is_some() {
             self.status = self.tr("tab_moved");
@@ -2859,6 +2965,53 @@ impl App {
                                     .into();
                         }
                     },
+                    "group-selected" => {
+                        let indices: Vec<usize> = self
+                            .session
+                            .tabs()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, t)| self.selection.contains(t.id))
+                            .map(|(i, _)| i)
+                            .collect();
+                        if indices.len() >= 2 {
+                            let color = self.session.next_group_color();
+                            if self.session.create_group(&indices, "", color).is_some() {
+                                self.status =
+                                    format!("{} {}", indices.len(), self.tr("tabs_grouped"));
+                                self.selection.clear();
+                            }
+                        } else {
+                            self.status = self.tr("select_tabs_hint");
+                        }
+                    }
+                    "tear-off" => self.tear_off_current(),
+                    "close-selected" => {
+                        self.stash_scroll();
+                        let mut ids = self.selection.ordered_ids(&self.session);
+                        ids.sort_by_key(|id| {
+                            std::cmp::Reverse(
+                                self.session
+                                    .tabs()
+                                    .iter()
+                                    .position(|t| t.id == *id)
+                                    .unwrap_or(0),
+                            )
+                        });
+                        let mut closed = 0;
+                        for id in &ids {
+                            if let Some(i) = self.session.tabs().iter().position(|t| t.id == *id) {
+                                if self.session.close_tab(i).is_some() {
+                                    closed += 1;
+                                }
+                            }
+                        }
+                        self.selection.clear();
+                        self.restore_scroll();
+                        self.status =
+                            format!("Closed {closed} selected tab(s) - Ctrl+Shift+T restores");
+                        self.sync_address();
+                    }
                     "close-others" => {
                         self.stash_scroll();
                         let keep = self.session.active_index();
@@ -3331,10 +3484,19 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                 .get(*i)
                 .map(|t| t.title().to_string())
                 .unwrap_or_default();
-            let label = match app.session.group_of_tab(*i) {
+            let mut label = match app.session.group_of_tab(*i) {
                 Some(group) => format!("{title} ({}: {})", app.tr("tab_group"), group.label()),
                 None => title,
             };
+            if app.selection.len() > 1
+                && app
+                    .session
+                    .tabs()
+                    .get(*i)
+                    .is_some_and(|t| app.selection.contains(t.id))
+            {
+                label = format!("{label} ({})", app.tr("tabs_selected"));
+            }
             (label, Role::Tab)
         }
         Action::CloseTab(_) => (app.tr("close_tab"), Role::Button),
@@ -3350,7 +3512,7 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
                         app.session.group_members(*id).len(),
                         "tabs",
                         if g.collapsed { "collapsed" } else { "expanded" },
-                        app.tr("drag_tab_hint")
+                        app.tr("drag_group_hint")
                     )
                 })
                 .unwrap_or_else(|| app.tr("tab_group"));
@@ -3922,9 +4084,11 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
             color: Color,
             collapsed: bool,
             members: usize,
+            first_index: usize,
         },
         Tab {
             index: usize,
+            id: u64,
             title: String,
             pinned: bool,
             internal: bool,
@@ -3943,10 +4107,12 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                     color: Color::rgb(r, gr, b),
                     collapsed: g.collapsed,
                     members: app.session.group_members(*id).len(),
+                    first_index: app.session.group_members(*id).first().copied().unwrap_or(0),
                 }
             }),
             StripItem::Tab(i) => app.session.tabs().get(*i).map(|tab| Cell::Tab {
                 index: *i,
+                id: tab.id,
                 title: tab.title().to_string(),
                 pinned: tab.pinned,
                 internal: tab.current.url.starts_with("crabby://"),
@@ -3995,6 +4161,17 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         .filter(|d| d.active && !d.is_cancelled())
         .map(|d| d.target);
     let dragged_id = app.tab_drag.as_ref().filter(|d| d.active).map(|d| d.tab_id);
+    let dragged_payload: Vec<u64> = app
+        .tab_drag
+        .as_ref()
+        .filter(|d| d.active)
+        .map(|d| d.payload_ids.clone())
+        .unwrap_or_default();
+    let dragged_group = app
+        .tab_drag
+        .as_ref()
+        .filter(|d| d.active)
+        .and_then(|d| d.group_drag);
     let mut drop_cells: Vec<DropCell> = Vec::new();
     let mut x = LEADING_W;
     for (cell, cell_w) in cells.iter().zip(plan.widths.iter()) {
@@ -4006,12 +4183,28 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 color,
                 collapsed,
                 members,
+                first_index,
             } => {
                 let logical = Rect::new(x, 10.0, cell_w, tab_bar_h() - 13.0);
                 let rect = mrect(logical);
                 p.rounded_rect(rect, 9.0, *color);
                 // Drag hover: a white ring + the drop hint in
                 // the status line (set by the move handler).
+                if dragged_group == Some(*id) {
+                    // The chip being dragged as a whole group.
+                    p.border(rect, 9.0, 2.5, Color::rgb(0xff, 0xff, 0xff));
+                    p.border(
+                        Rect::new(
+                            rect.x() - 2.0,
+                            rect.y() - 2.0,
+                            rect.width() + 4.0,
+                            rect.height() + 4.0,
+                        ),
+                        11.0,
+                        1.5,
+                        CRAB,
+                    );
+                }
                 if drag_target == Some(DropTarget::Group(*id)) {
                     p.border(rect, 9.0, 2.5, Color::rgb(0xff, 0xff, 0xff));
                     p.border(
@@ -4070,12 +4263,14 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 hit(app, edit, Action::GroupEdit(*id));
                 drop_cells.push(DropCell::Chip {
                     group_id: *id,
+                    first_index: *first_index,
                     rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
                 });
                 x += cell_w + CELL_GAP;
             }
             Cell::Tab {
                 index: i,
+                id: tab_id,
                 title,
                 pinned,
                 internal,
@@ -4085,10 +4280,16 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 let logical = Rect::new(x, 7.0, cell_w, tab_bar_h() - 7.0);
                 let rect = mrect(logical);
                 let is_active = *i == active;
-                let is_dragged = dragged_id
-                    .is_some_and(|id| app.session.tabs().get(*i).is_some_and(|tab| tab.id == id));
+                let is_dragged =
+                    dragged_payload.contains(tab_id) || dragged_id.is_some_and(|id| id == *tab_id);
+                let is_selected = app.selection.len() > 1 && app.selection.contains(*tab_id);
                 let fill = if is_active {
                     content_bg(app)
+                } else if is_selected {
+                    // Selected tabs read at a glance in every
+                    // theme: crab-tinted fill plus the ring
+                    // below, never color alone.
+                    Color::rgba(0xf0, 0x64, 0x23, 52)
                 } else if rect.contains(app.hover) {
                     t.surface_hover
                 } else {
@@ -4097,7 +4298,10 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 p.rounded_rect(rect, 9.0, fill);
                 if is_dragged {
                     p.border(rect, 9.0, 2.0, CRAB);
-                } else if is_active {
+                } else if is_selected {
+                    p.border(rect, 9.0, 1.8, CRAB);
+                }
+                if is_active && !is_dragged {
                     p.fill_rect(
                         Rect::new(
                             rect.x() + 12.0,
@@ -4179,6 +4383,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
                 }
                 drop_cells.push(DropCell::Tab {
                     index: *i,
+                    id: *tab_id,
                     group_id: *group_id,
                     pinned: *pinned,
                     rect: StripRect::new(rect.x(), rect.y(), rect.width(), rect.height()),
@@ -4231,13 +4436,23 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
     let t = app.theme;
-    // Drag ghost: the dragged tab follows the pointer so the
-    // drop target reads clearly in every theme.
+    // Drag ghost: the payload follows the pointer so the drop
+    // target reads clearly in every theme. Leap-17 payloads
+    // label themselves: a group ghost carries the group name
+    // and color, a multi-selection its count, and a tear-off
+    // hover says releasing opens a new window.
     if let Some(drag) = app.tab_drag.as_ref().filter(|d| d.active) {
         if let Some(tab) = app.session.tabs().iter().find(|tab| tab.id == drag.tab_id) {
+            let tear_off = drag.target == DropTarget::TearOff && !drag.is_cancelled();
+            let ghost_w = if tear_off { 252.0 } else { 176.0 };
             // Ghost hangs below the pointer so the drop target
             // (chip ring / insertion bar) stays visible.
-            let ghost = Rect::new(app.hover.x - 80.0, app.hover.y + 14.0, 160.0, 32.0);
+            let ghost = Rect::new(
+                app.hover.x - ghost_w / 2.0,
+                app.hover.y + 14.0,
+                ghost_w,
+                32.0,
+            );
             p.shadow(
                 ghost,
                 9.0,
@@ -4247,21 +4462,36 @@ fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
             );
             p.rounded_rect(ghost, 9.0, content_bg(app));
             p.border(ghost, 9.0, 1.5, CRAB);
-            if let Some(gid) = tab.group_id {
-                if let Some(group) = app.session.group(gid) {
-                    let (r, g, b) = group.color.rgb();
-                    p.fill_rect(
-                        Rect::new(
-                            ghost.x() + 10.0,
-                            ghost.bottom() - 4.0,
-                            ghost.width() - 20.0,
-                            3.0,
-                        ),
-                        Color::rgb(r, g, b),
-                    );
-                }
+            let group = drag
+                .group_drag
+                .or(tab.group_id)
+                .and_then(|gid| app.session.group(gid));
+            if let Some(group) = group {
+                let (r, g, b) = group.color.rgb();
+                p.fill_rect(
+                    Rect::new(
+                        ghost.x() + 10.0,
+                        ghost.bottom() - 4.0,
+                        ghost.width() - 20.0,
+                        3.0,
+                    ),
+                    Color::rgb(r, g, b),
+                );
             }
-            let label = text.fit(tab.title(), 13.0, 128.0);
+            let label = if tear_off {
+                app.tr("tear_off_hint")
+            } else if let Some(group) = drag.group_drag.and_then(|gid| app.session.group(gid)) {
+                format!(
+                    "{} ({})",
+                    group.label(),
+                    crabby_browser::i18n::tabs_label(&app.locale, drag.payload_ids.len())
+                )
+            } else if drag.payload_ids.len() > 1 {
+                format!("{} {}", drag.payload_ids.len(), app.tr("tabs_selected"))
+            } else {
+                tab.title().to_string()
+            };
+            let label = text.fit(&label, 13.0, ghost_w - 48.0);
             text.draw(
                 p,
                 &label,
@@ -4270,6 +4500,19 @@ fn draw_drag_ghost(app: &App, text: &Text, p: &mut Painter) {
                 13.0,
                 t.text,
             );
+            // Count badge for block payloads.
+            if drag.payload_ids.len() > 1 {
+                let badge = Rect::new(ghost.right() - 30.0, ghost.y() + 6.0, 22.0, 20.0);
+                p.rounded_rect(badge, 10.0, CRAB);
+                text.draw_center(
+                    p,
+                    &drag.payload_ids.len().to_string(),
+                    badge.center().x,
+                    badge.center().y + 4.5,
+                    12.0,
+                    Color::rgb(0xff, 0xff, 0xff),
+                );
+            }
         }
     }
 }
@@ -7143,8 +7386,10 @@ fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    // (action key, i18n label key, shortcut)
-    let items: [(&str, &str, &str); 17] = [
+    // (action key, i18n label key, shortcut). Leap-17 adds
+    // selection actions only while a multi-selection exists,
+    // so the menu never promises bulk actions on one tab.
+    let mut items: Vec<(&str, &str, &str)> = vec![
         ("history", "history", "Ctrl+H"),
         ("bookmarks", "bookmarks", "Ctrl+D"),
         ("reading-list", "reading_list", "Ctrl+Shift+L"),
@@ -7163,6 +7408,21 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("site-permissions", "site_permissions", ""),
         ("settings", "settings", ""),
     ];
+    if app.selection.len() > 1 {
+        let at = items
+            .iter()
+            .position(|(key, _, _)| *key == "close-others")
+            .unwrap_or(items.len());
+        items.insert(at, ("group-selected", "group_selected", ""));
+        items.insert(at + 1, ("tear-off", "move_to_new_window", "Ctrl+Shift+N"));
+        items.insert(at + 2, ("close-selected", "close_selected", ""));
+    } else if app.session.active().group_id.is_some() {
+        let at = items
+            .iter()
+            .position(|(key, _, _)| *key == "close-others")
+            .unwrap_or(items.len());
+        items.insert(at, ("tear-off", "move_to_new_window", "Ctrl+Shift+N"));
+    }
     let rtl = app.rtl();
     // Menu hangs from the trailing edge: right in LTR, left
     // in RTL (under the mirrored menu button).
@@ -7170,7 +7430,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         if rtl { 16.0 } else { w - 272.0 },
         tab_bar_h() + toolbar_h() - 4.0,
         256.0,
-        items.len() as f32 * 38.0 + 16.0 + 46.0,
+        items.len() as f32 * 36.0 + 16.0 + 46.0,
     );
     p.shadow(
         rect,
@@ -7184,9 +7444,9 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     for (i, (key, label, shortcut)) in items.iter().enumerate() {
         let row = Rect::new(
             rect.x() + 6.0,
-            rect.y() + 8.0 + i as f32 * 38.0,
+            rect.y() + 8.0 + i as f32 * 36.0,
             rect.width() - 12.0,
-            38.0,
+            36.0,
         );
         if row.contains(app.hover) {
             p.rounded_rect(row, 8.0, t.surface_hover);
@@ -7255,7 +7515,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         hit(app, row, Action::MenuItem(key));
     }
     // Zoom row: per-site memory, standard ladder.
-    let zy = rect.y() + 8.0 + items.len() as f32 * 38.0 + 4.0;
+    let zy = rect.y() + 8.0 + items.len() as f32 * 36.0 + 4.0;
     p.fill_rect(
         Rect::new(rect.x() + 12.0, zy - 2.0, rect.width() - 24.0, 1.0),
         t.border,
@@ -8617,6 +8877,7 @@ struct Args {
     height: Option<u32>,
     demo: bool,
     once: bool,
+    tearoff: Option<String>,
     help: bool,
     version: bool,
     url: Option<String>,
@@ -8625,11 +8886,12 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw|tabselect|groupdrag|tearoff] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
-      Ctrl+Shift+L reading list, Ctrl+Shift+Left/Right move tab,\n\
+      Ctrl+Shift+L reading list, Ctrl+Shift+Left/Right move tab/selection,\n\
+      Ctrl+click select tabs, Shift+click range, drag below strip = new window,\n\
       Alt+Left/Right back/forward, Ctrl +/-/0 zoom (per-site), Ctrl+P print/PDF, F5 reload.\n";
 
 fn parse_theme(s: &str) -> Option<ThemeKind> {
@@ -8651,6 +8913,7 @@ fn parse_args() -> Args {
         height: None,
         demo: false,
         once: false,
+        tearoff: None,
         help: false,
         version: false,
         url: None,
@@ -8662,6 +8925,7 @@ fn parse_args() -> Args {
             "--version" | "-V" => args.version = true,
             "--lang" => args.lang = it.next(),
             "--once" => args.once = true,
+            "--tearoff" => args.tearoff = it.next(),
             "--demo" => args.demo = true,
             "--theme" => args.theme = it.next().and_then(|v| parse_theme(&v)),
             "--render" => args.render = it.next(),
@@ -8673,6 +8937,9 @@ fn parse_args() -> Args {
             }
             other if other.starts_with("--render=") => {
                 args.render = Some(other["--render=".len()..].to_string())
+            }
+            other if other.starts_with("--tearoff=") => {
+                args.tearoff = Some(other["--tearoff=".len()..].to_string())
             }
             other if other.starts_with("--page=") => {
                 args.page = Some(other["--page=".len()..].to_string())
@@ -9051,6 +9318,96 @@ fn apply_page(app: &mut App, page: &str) {
             apply_page(app, "tabgroups");
             app.status = app.tr("drag_tab_hint");
         }
+        "tabselect" => {
+            // Leap-17 screenshot seed: three tabs multi-selected
+            // and being dragged as one block over the Rust chip
+            // (selection rings, count badge, drop hint).
+            apply_page(app, "tabgroups");
+            let ids: Vec<u64> = [0usize, 2, 5]
+                .iter()
+                .filter_map(|i| app.session.tabs().get(*i).map(|t| t.id))
+                .collect();
+            for id in &ids {
+                app.selection.toggle(&app.session, *id);
+            }
+            if let Some(group) = app
+                .session
+                .groups()
+                .iter()
+                .find(|g| g.name == "Rust")
+                .cloned()
+            {
+                if let Some(mut drag) = TabDrag::begin_multi(5, ids[2], &ids, 1050.0, 24.0) {
+                    drag.active = true;
+                    drag.current = (338.0, 24.0);
+                    drag.target = DropTarget::Group(group.id);
+                    app.tab_drag = Some(drag);
+                }
+                app.hover = Point::new(338.0, 24.0);
+                app.status = format!(
+                    "{} {} - {}: {}",
+                    ids.len(),
+                    app.tr("tabs_selected"),
+                    app.tr("drop_to_group"),
+                    group.label()
+                );
+            }
+        }
+        "groupdrag" => {
+            // Leap-17 screenshot seed: the whole Rust group
+            // dragged by its chip toward the end of the strip
+            // (chip ring, group ghost, insertion bar).
+            apply_page(app, "tabgroups");
+            if let Some(group) = app
+                .session
+                .groups()
+                .iter()
+                .find(|g| g.name == "Rust")
+                .cloned()
+            {
+                let members: Vec<u64> = app
+                    .session
+                    .group_members(group.id)
+                    .iter()
+                    .map(|i| app.session.tabs()[*i].id)
+                    .collect();
+                let first = app.session.group_members(group.id)[0];
+                if let Some(mut drag) = TabDrag::begin_group(group.id, first, &members, 338.0, 24.0)
+                {
+                    drag.active = true;
+                    drag.current = (980.0, 24.0);
+                    let last = app.session.tabs().len() - 1;
+                    drag.target = DropTarget::Reorder {
+                        target: last,
+                        before: false,
+                    };
+                    app.tab_drag = Some(drag);
+                }
+                app.hover = Point::new(980.0, 24.0);
+                app.status = app.tr("drag_group_hint");
+            }
+        }
+        "tearoff" => {
+            // Leap-17 screenshot seed: a multi-selection dragged
+            // below the strip; releasing would open a new
+            // window (tear-off ghost + status).
+            apply_page(app, "tabgroups");
+            let ids: Vec<u64> = [0usize, 5]
+                .iter()
+                .filter_map(|i| app.session.tabs().get(*i).map(|t| t.id))
+                .collect();
+            for id in &ids {
+                app.selection.toggle(&app.session, *id);
+            }
+            if let Some(mut drag) = TabDrag::begin_multi(5, ids[1], &ids, 1050.0, 24.0) {
+                drag.active = true;
+                drag.current = (640.0, 210.0);
+                drag.target = DropTarget::TearOff;
+                app.tab_drag = Some(drag);
+            }
+            app.hover = Point::new(640.0, 210.0);
+            app.status = app.tr("tear_off_hint");
+        }
         "reading-meta" => {
             // Leap-16 screenshot seed: reading list whose front
             // item was saved with derived metadata (site/length
@@ -9123,6 +9480,25 @@ fn main() {
         // Explicit --theme wins over the saved theme.
         if args.theme.is_some() {
             app.theme = theme_for(kind);
+        }
+    }
+    if let Some(path) = &args.tearoff {
+        // Leap-17 tear-off child: read the bounded handoff
+        // once, delete it, and open the torn tabs. A missing
+        // or hostile file opens a normal window and says so.
+        let plan = std::fs::read(path)
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_TEAROFF_BYTES)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|text| TearOffPlan::decode(&text));
+        let _ = std::fs::remove_file(path);
+        match plan {
+            Some(plan) => {
+                let arrived = import_tear_off(&mut app.session, &plan);
+                app.status = format!("{arrived} {}", app.tr("torn_off"));
+                app.sync_address();
+            }
+            None => app.status = app.tr("tear_off_failed"),
         }
     }
     if let Some(url) = &args.url {
@@ -9233,16 +9609,34 @@ fn main() {
                         (active, drag.target)
                     };
                     if active && !was_active {
-                        app.status = app.tr("drag_tab_hint");
+                        let drag = app.tab_drag.as_ref().unwrap();
+                        app.status = if drag.is_group_drag() {
+                            app.tr("drag_group_hint")
+                        } else if drag.is_multi() {
+                            format!(
+                                "{} {} - {}",
+                                drag.payload_ids.len(),
+                                app.tr("tabs_selected"),
+                                app.tr("drag_tab_hint")
+                            )
+                        } else {
+                            app.tr("drag_tab_hint")
+                        };
                     }
                     if active {
-                        if let DropTarget::Group(gid) = target {
-                            let label = app
-                                .session
-                                .group(gid)
-                                .map(|g| g.label())
-                                .unwrap_or_default();
-                            app.status = format!("{}: {label}", app.tr("drop_to_group"));
+                        match target {
+                            DropTarget::Group(gid) => {
+                                let label = app
+                                    .session
+                                    .group(gid)
+                                    .map(|g| g.label())
+                                    .unwrap_or_default();
+                                app.status = format!("{}: {label}", app.tr("drop_to_group"));
+                            }
+                            DropTarget::TearOff => {
+                                app.status = app.tr("tear_off_hint");
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -9298,7 +9692,7 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
                 let pt = Point::new(x as f32, y as f32);
                 if app.editor.is_some() {
@@ -9367,21 +9761,85 @@ fn main() {
                         .map(|(_, a)| a.clone());
                     match action {
                         Some(action) => {
-                            // Leap-16: a tab press may become a
-                            // drag; activation still happens now
-                            // (Chrome behavior), the drop applies
-                            // on pointer-up past the threshold.
-                            if let Action::Tab(i) = action {
-                                if let Some(tab) = app.session.tabs().get(i) {
-                                    app.tab_drag =
-                                        TabDrag::begin(i, tab.id, tab.pinned, pt.x, pt.y);
+                            // Leap-16/17: a tab or chip press may
+                            // become a drag; tab activation still
+                            // happens now (Chrome behavior), the
+                            // drop applies on pointer-up past the
+                            // threshold. Ctrl/Cmd-click toggles
+                            // multi-selection, Shift-click ranges
+                            // from the anchor; pressing an already
+                            // selected tab drags the whole block
+                            // (a plain click collapses it on
+                            // release, in finish_tab_drag). A chip
+                            // press starts a whole-group drag and
+                            // defers collapse-toggle to release.
+                            let mut defer_apply = false;
+                            match action {
+                                Action::Tab(i) => {
+                                    if let Some(tab) = app.session.tabs().get(i).cloned() {
+                                        if modifiers.primary() && !tab.pinned {
+                                            let now_selected =
+                                                app.selection.toggle(&app.session, tab.id);
+                                            app.status = if app.selection.len() > 1 {
+                                                format!(
+                                                    "{} {}",
+                                                    app.selection.len(),
+                                                    app.tr("tabs_selected")
+                                                )
+                                            } else if now_selected {
+                                                app.tr("select_tabs_hint")
+                                            } else {
+                                                app.tr("drag_tab_hint")
+                                            };
+                                            defer_apply = !now_selected;
+                                        } else if modifiers.shift && !tab.pinned {
+                                            let n =
+                                                app.selection.select_range(&app.session, tab.id);
+                                            app.status = format!("{n} {}", app.tr("tabs_selected"));
+                                        } else if !(app.selection.len() > 1
+                                            && app.selection.contains(tab.id))
+                                        {
+                                            app.selection.select_single(&app.session, tab.id);
+                                        }
+                                        let payload = app.selection.ordered_ids(&app.session);
+                                        app.tab_drag = if payload.len() > 1
+                                            && payload.contains(&tab.id)
+                                        {
+                                            TabDrag::begin_multi(i, tab.id, &payload, pt.x, pt.y)
+                                        } else {
+                                            TabDrag::begin(i, tab.id, tab.pinned, pt.x, pt.y)
+                                        };
+                                        if let Some(drag) = &mut app.tab_drag {
+                                            drag.strip_bottom = tab_bar_h();
+                                        }
+                                    }
                                 }
+                                Action::GroupChip(gid) => {
+                                    let members: Vec<u64> = app
+                                        .session
+                                        .group_members(gid)
+                                        .iter()
+                                        .map(|i| app.session.tabs()[*i].id)
+                                        .collect();
+                                    let first = app.session.group_members(gid).first().copied();
+                                    if let Some(first) = first {
+                                        app.tab_drag =
+                                            TabDrag::begin_group(gid, first, &members, pt.x, pt.y);
+                                        if let Some(drag) = &mut app.tab_drag {
+                                            drag.strip_bottom = tab_bar_h();
+                                        }
+                                        defer_apply = app.tab_drag.is_some();
+                                    }
+                                }
+                                _ => {}
                             }
                             let was_menu = matches!(
                                 action,
                                 Action::MenuToggle | Action::ZoomStep(_) | Action::ZoomReset
                             );
-                            app.apply(action);
+                            if !defer_apply {
+                                app.apply(action);
+                            }
                             if !was_menu && app.menu_open {
                                 // Clicking elsewhere closes the menu.
                                 app.menu_open = false;
@@ -9545,6 +10003,9 @@ fn main() {
                                 app.address_focused = false;
                                 app.omnibox.close();
                                 app.sync_address();
+                            } else if app.selection.len() > 1 {
+                                app.selection.clear();
+                                app.status = app.tr("drag_tab_hint");
                             }
                         }
                         Key::Enter => {
@@ -9591,6 +10052,8 @@ fn main() {
                         Key::Up if app.address_focused => {
                             app.omnibox.move_previous();
                         }
+                        Key::Left if primary && modifiers.shift => app.move_active_tab_visual(-1),
+                        Key::Right if primary && modifiers.shift => app.move_active_tab_visual(1),
                         Key::PageDown => app.page_scroll += 520.0,
                         Key::PageUp => app.page_scroll = (app.page_scroll - 520.0).max(0.0),
                         Key::Home if !app.address_focused => {
@@ -9616,8 +10079,6 @@ fn main() {
                             app.restore_scroll();
                             app.sync_address();
                         }
-                        Key::Left if primary && modifiers.shift => app.move_active_tab_visual(-1),
-                        Key::Right if primary && modifiers.shift => app.move_active_tab_visual(1),
                         Key::Left if modifiers.alt => app.go(-1),
                         Key::Right if modifiers.alt => app.go(1),
                         Key::F(5) => app.apply(Action::Reload),
@@ -9630,6 +10091,11 @@ fn main() {
                             if primary && modifiers.shift && c.eq_ignore_ascii_case(&'l') =>
                         {
                             app.navigate_input(InternalPage::ReadingList.url());
+                        }
+                        Key::Char(c)
+                            if primary && modifiers.shift && c.eq_ignore_ascii_case(&'n') =>
+                        {
+                            app.tear_off_current();
                         }
                         Key::Char(c) if primary => match c.to_ascii_lowercase() {
                             't' => app.apply(Action::NewTab),
