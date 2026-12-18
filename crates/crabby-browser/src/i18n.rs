@@ -517,6 +517,47 @@ const STRINGS: &[(&str, [&str; 5])] = &[
             "علامة تبويب جديدة",
         ],
     ),
+    ("print_note", ["Text-extraction print: layout and images are not reproduced. No OS spooler yet - save as PDF, then print the file.", "Impresión de texto extraído: no se reproducen el diseño ni las imágenes. Aún no hay cola del sistema: guarda como PDF e imprime el archivo.", "Impression du texte extrait : la mise en page et les images ne sont pas reproduites. Pas encore de spouleur système : enregistrez en PDF, puis imprimez le fichier.", "Textdruck: Layout und Bilder werden nicht reproduziert. Noch kein System-Druckdienst – als PDF speichern und dann drucken.", "طباعة النص المستخرج: لا يتم إعادة إنتاج التخطيط والصور. لا توجد خدمة طباعة نظام بعد - احفظ كـ PDF ثم اطبع الملف."]),
+    ("paper_size", ["Paper size", "Tamaño de papel", "Format de papier", "Papierformat", "حجم الورق"]),
+    ("orientation", ["Orientation", "Orientación", "Orientation", "Ausrichtung", "الاتجاه"]),
+    ("margins", ["Margins", "Márgenes", "Marges", "Ränder", "الهوامش"]),
+    ("headers_footers", ["Headers and footers", "Encabezados y pies", "En-têtes et pieds de page", "Kopf- und Fußzeilen", "الرؤوس والتذييلات"]),
+    ("on", ["On", "Activado", "Activé", "Ein", "مفعّل"]),
+    ("off", ["Off", "Desactivado", "Désactivé", "Aus", "معطّل"]),
+    ("scale", ["Scale", "Escala", "Échelle", "Skalierung", "المقياس"]),
+    ("pages_range", ["Pages (blank = all, e.g. 1-3, 5)", "Páginas (vacío = todas, ej. 1-3, 5)", "Pages (vide = toutes, ex. 1-3, 5)", "Seiten (leer = alle, z. B. 1-3, 5)", "الصفحات (فارغ = الكل، مثل 1-3، 5)"]),
+    ("all_pages_hint", ["All pages - type to narrow", "Todas las páginas: escribe para filtrar", "Toutes les pages - saisissez pour filtrer", "Alle Seiten – tippen zum Eingrenzen", "كل الصفحات - اكتب للتصفية"]),
+    ("start_subtitle", ["A familiar browser shell on Crabby's own pure-Rust UI engine.", "Un navegador familiar sobre el motor de interfaz propio de Crabby en Rust puro.", "Un navigateur familier sur le moteur d'interface propre de Crabby en Rust pur.", "Eine vertraute Browser-Oberfläche auf Crabbys eigener UI-Engine in reinem Rust.", "متصفح مألوف على محرك واجهة كرابي الخاص بلغة Rust النقية."]),
+    ("shortcuts", ["Shortcuts", "Accesos directos", "Raccourcis", "Verknüpfungen", "الاختصارات"]),
+    ("history_note", ["Stored only on this device. Internal pages are not recorded.", "Guardado solo en este dispositivo. Las páginas internas no se registran.", "Stocké uniquement sur cet appareil. Les pages internes ne sont pas enregistrées.", "Nur auf diesem Gerät gespeichert. Interne Seiten werden nicht aufgezeichnet.", "يُحفظ على هذا الجهاز فقط. لا تُسجَّل الصفحات الداخلية."]),
+    ("search_history_hint", ["Search history by title or address", "Buscar en el historial por título o dirección", "Rechercher dans l'historique par titre ou adresse", "Verlauf nach Titel oder Adresse durchsuchen", "ابحث في السجل بالعنوان أو العنوان الإلكتروني"]),
+    ("no_history", ["No history yet", "Aún no hay historial", "Aucun historique pour le moment", "Noch kein Verlauf", "لا يوجد سجل بعد"]),
+    ("no_history_sub", ["Pages you open will appear here.", "Las páginas que abras aparecerán aquí.", "Les pages que vous ouvrez apparaîtront ici.", "Seiten, die Sie öffnen, erscheinen hier.", "ستظهر الصفحات التي تفتحها هنا."]),
+    ("try_other_search", ["Try a different search.", "Prueba otra búsqueda.", "Essayez une autre recherche.", "Versuchen Sie eine andere Suche.", "جرّب بحثًا مختلفًا."]),
+    ("bookmarks_note", ["Star a page to save it. Import/export uses the standard Netscape HTML format.", "Marca una página con la estrella para guardarla. Importar/exportar usa el formato HTML estándar de Netscape.", "Marquez une page d'une étoile pour l'enregistrer. L'import/export utilise le format HTML Netscape standard.", "Seite mit Stern speichern. Import/Export nutzt das Standard-Netscape-HTML-Format.", "ضع نجمة على صفحة لحفظها. يستخدم الاستيراد/التصدير تنسيق Netscape HTML القياسي."]),
+    ("search_bookmarks_hint", ["Search bookmarks by title, address or folder", "Buscar marcadores por título, dirección o carpeta", "Rechercher des signets par titre, adresse ou dossier", "Lesezeichen nach Titel, Adresse oder Ordner durchsuchen", "ابحث في الإشارات بالعنوان أو العنوان الإلكتروني أو المجلد"]),
+    ("no_bookmarks", ["No bookmarks yet", "Aún no hay marcadores", "Aucun signet pour le moment", "Noch keine Lesezeichen", "لا توجد إشارات بعد"]),
+    ("bookmarks_bar", ["Bookmarks bar", "Barra de marcadores", "Barre de signets", "Lesezeichenleiste", "شريط الإشارات"]),
+    ("downloads_note", ["Files save to your Downloads folder. Completed rows show the saved path.", "Los archivos se guardan en tu carpeta Descargas. Las filas completadas muestran la ruta guardada.", "Les fichiers sont enregistrés dans votre dossier Téléchargements. Les lignes terminées montrent le chemin enregistré.", "Dateien werden im Downloads-Ordner gespeichert. Abgeschlossene Zeilen zeigen den gespeicherten Pfad.", "تُحفظ الملفات في مجلد التنزيلات. تظهر الصفوف المكتملة المسار المحفوظ."]),
+    ("search_downloads_hint", ["Search downloads by name or source", "Buscar descargas por nombre o fuente", "Rechercher des téléchargements par nom ou source", "Downloads nach Name oder Quelle durchsuchen", "ابحث في التنزيلات بالاسم أو المصدر"]),
+    ("no_downloads", ["No downloads yet", "Aún no hay descargas", "Aucun téléchargement pour le moment", "Noch keine Downloads", "لا توجد تنزيلات بعد"]),
+    ("pause", ["Pause", "Pausar", "Pause", "Pause", "إيقاف مؤقت"]),
+    ("resume", ["Resume", "Reanudar", "Reprendre", "Fortsetzen", "استئناف"]),
+    ("privacy_note", ["Third-party cookie blocking is enforced by the engine. No telemetry.", "El bloqueo de cookies de terceros lo aplica el motor. Sin telemetría.", "Le blocage des cookies tiers est appliqué par le moteur. Aucune télémétrie.", "Blockieren von Drittanbieter-Cookies wird von der Engine erzwungen. Keine Telemetrie.", "يفرض المحرك حظر ملفات تعريف ارتباط الطرف الثالث. لا توجد بيانات قياس عن بُعد."]),
+    ("tracking_off", ["Off", "Desactivado", "Désactivé", "Aus", "معطّل"]),
+    ("tracking_standard", ["Standard", "Estándar", "Standard", "Standard", "قياسي"]),
+    ("tracking_strict", ["Strict", "Estricto", "Strict", "Streng", "صارم"]),
+    ("block_cookies_desc", ["Sites cannot set cookies for other sites", "Los sitios no pueden crear cookies para otros sitios", "Les sites ne peuvent pas créer de cookies pour d'autres sites", "Websites können keine Cookies für andere Websites setzen", "لا تستطيع المواقع تعيين ملفات تعريف ارتباط لمواقع أخرى"]),
+    ("do_not_track_desc", ["Ask sites not to track you (sites may ignore it)", "Pide a los sitios que no te rastreen (pueden ignorarlo)", "Demander aux sites de ne pas vous pister (ils peuvent l'ignorer)", "Websites bitten, Sie nicht zu verfolgen (sie können es ignorieren)", "اطلب من المواقع عدم تتبعك (قد تتجاهل ذلك)"]),
+    ("https_only_desc", ["Upgrade http addresses to https, except localhost", "Actualiza direcciones http a https, excepto localhost", "Mettre à niveau les adresses http vers https, sauf localhost", "http-Adressen auf https aktualisieren, außer localhost", "ترقية عناوين http إلى https، باستثناء localhost"]),
+    ("clear_on_exit_desc", ["History, cookies, cache and site storage are cleared when the browser closes", "El historial, las cookies, la caché y el almacenamiento del sitio se borran al cerrar el navegador", "L'historique, les cookies, le cache et le stockage des sites sont effacés à la fermeture du navigateur", "Verlauf, Cookies, Cache und Website-Speicher werden beim Schließen des Browsers gelöscht", "يُمسح السجل وملفات تعريف الارتباط وذاكرة التخزين المؤقت وتخزين المواقع عند إغلاق المتصفح"]),
+    ("search_engine_desc", ["Used when the address bar gets words instead of a site", "Se usa cuando la barra de direcciones recibe palabras en vez de un sitio", "Utilisé quand la barre d'adresse reçoit des mots plutôt qu'un site", "Wird verwendet, wenn die Adressleiste Wörter statt einer Website erhält", "يُستخدم عندما يحصل شريط العنوان على كلمات بدلاً من موقع"]),
+    ("privacy", ["Privacy", "Privacidad", "Confidentialité", "Datenschutz", "الخصوصية"]),
+    ("privacy_settings", ["Privacy settings", "Configuración de privacidad", "Paramètres de confidentialité", "Datenschutzeinstellungen", "إعدادات الخصوصية"]),
+    ("bookmark_added", ["Bookmark added", "Marcador añadido", "Signet ajouté", "Lesezeichen hinzugefügt", "تمت إضافة الإشارة"]),
+    ("bookmark_removed", ["Bookmark removed", "Marcador eliminado", "Signet retiré", "Lesezeichen entfernt", "تمت إزالة الإشارة"]),
+    ("profile_restored", ["Profile restored", "Perfil restaurado", "Profil restauré", "Profil wiederhergestellt", "تمت استعادة الملف الشخصي"]),
+    ("blocked_link", ["Blocked link: script and data links are not followed", "Enlace bloqueado: no se siguen enlaces de script ni de datos", "Lien bloqué : les liens script et data ne sont pas suivis", "Blockierter Link: Skript- und Datenlinks werden nicht gefolgt", "رابط محظور: لا يتم اتباع روابط البرامج النصية والبيانات"]),
 ];
 
 fn catalog() -> MessageCatalog {
@@ -642,6 +683,24 @@ mod tests {
             "Restore closed tab"
         );
         assert_eq!(tr(&Locale::parse("pt"), "no_results"), "No results");
+    }
+
+    #[test]
+    fn leap2_keys_translate_es_fr_de() {
+        assert_eq!(tr(&Locale::parse("es"), "no_history"), "Aún no hay historial");
+        assert_eq!(tr(&Locale::parse("fr"), "paper_size"), "Format de papier");
+        assert_eq!(tr(&Locale::parse("de"), "shortcuts"), "Verknüpfungen");
+        assert!(tr(&Locale::parse("fr"), "clear_on_exit_desc").contains("historique"));
+        assert!(tr(&Locale::parse("de"), "privacy_note").contains("Telemetrie"));
+        assert_eq!(tr(&Locale::english(), "clear_on_exit_desc"),
+            "History, cookies, cache and site storage are cleared when the browser closes");
+        // No leap-2 key silently falls back to English in es/fr/de
+        // (except identical cognates like Pause/Standard/Scale-ish).
+        for key in ["print_note","history_note","bookmarks_note","downloads_note","privacy_note"] {
+            for loc in ["es","fr","de"] {
+                assert_ne!(tr(&Locale::parse(loc), key), tr(&Locale::english(), key), "{key} {loc}");
+            }
+        }
     }
 
     #[test]

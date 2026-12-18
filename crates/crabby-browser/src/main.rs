@@ -771,7 +771,7 @@ impl App {
             script_nav_chain: Vec::new(),
             following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
-            status: "Ready".into(),
+            status: crabby_browser::i18n::tr(&crabby_browser::i18n::detect_locale(None), "ready"),
             hits: Vec::new(),
             form_state: FormState::new(),
             control_rects: Vec::new(),
@@ -1530,7 +1530,7 @@ impl App {
             }
         }
         if is_blocked_link(url) {
-            self.status = "Blocked link: script and data links are not followed".into();
+            self.status = self.tr("blocked_link");
             return;
         }
         if url.starts_with("crabby://") {
@@ -1884,8 +1884,17 @@ impl App {
     /// every interaction save, defeating both).
     fn save_profile_on_exit(&mut self) {
         if self.profile_dir.is_some() && self.privacy.clear_on_exit {
+            // What the settings row promises: history, cookies,
+            // cache and site storage. The session is reset too,
+            // or restored tabs would resurrect the very URLs
+            // history-clearing was meant to erase. Bookmarks,
+            // settings and the downloads list are user-kept
+            // data and stay.
             clear_cookies();
             clear_cache();
+            clear_web_storage();
+            self.history.clear();
+            self.session = Session::new();
             self.sync_stores();
         }
         self.save_profile();
@@ -1971,7 +1980,7 @@ impl App {
                         profile.skipped_lines
                     )
                 } else if restored {
-                    "Profile restored".into()
+                    self.tr("profile_restored")
                 } else {
                     "Ready".into()
                 }
@@ -2321,9 +2330,9 @@ impl App {
                     let now_bookmarked =
                         self.bookmarks.toggle(&entry.title, &entry.url, now_secs());
                     self.status = if now_bookmarked {
-                        "Bookmark added".into()
+                        self.tr("bookmark_added")
                     } else {
-                        "Bookmark removed".into()
+                        self.tr("bookmark_removed")
                     };
                 }
             }
@@ -2951,10 +2960,10 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    text.draw(p, "Print", rect.x() + 28.0, rect.y() + 42.0, 20.0, t.text);
+    text.draw(p, &app.tr("print"), rect.x() + 28.0, rect.y() + 42.0, 20.0, t.text);
     text.draw(
         p,
-        "Text-extraction print: layout and images are not reproduced. No OS spooler yet - save as PDF, then print the file.",
+        &app.tr("print_note"),
         rect.x() + 28.0,
         rect.y() + 66.0,
         12.5,
@@ -3058,33 +3067,28 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     // Settings column.
     let col = Rect::new(rect.x() + 556.0, rect.y() + 88.0, 336.0, 452.0);
-    let rows: [(&str, String, &'static str); 4] = [
-        ("Paper size", settings.size.label().to_string(), "size"),
+    let rows: [(String, String, &'static str); 4] = [
+        (app.tr("paper_size"), settings.size.label().to_string(), "size"),
         (
-            "Orientation",
+            app.tr("orientation"),
             settings.orientation.label().to_string(),
             "orientation",
         ),
-        ("Margins", settings.margins.label().to_string(), "margins"),
+        (app.tr("margins"), settings.margins.label().to_string(), "margins"),
         (
-            "Headers and footers",
-            if settings.headers_footers {
-                "On"
-            } else {
-                "Off"
-            }
-            .to_string(),
+            app.tr("headers_footers"),
+            app.tr(if settings.headers_footers { "on" } else { "off" }),
             "headers",
         ),
     ];
     let mut y = col.y();
     for (label, value, key) in rows {
-        text.draw(p, label, col.x(), y + 16.0, 13.0, t.text_muted);
+        text.draw(p, &label, col.x(), y + 16.0, 13.0, t.text_muted);
         let btn = Rect::new(col.x(), y + 24.0, col.width(), 40.0);
         button(app, text, p, btn, &value, false, Action::PrintCycle(key));
         y += 76.0;
     }
-    text.draw(p, "Scale", col.x(), y + 16.0, 13.0, t.text_muted);
+    text.draw(p, &app.tr("scale"), col.x(), y + 16.0, 13.0, t.text_muted);
     let minus = Rect::new(col.x(), y + 24.0, 64.0, 40.0);
     button(app, text, p, minus, "-", false, Action::PrintScale(-10));
     text.draw_center(
@@ -3100,7 +3104,7 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     y += 76.0;
     text.draw(
         p,
-        "Pages (blank = all, e.g. 1-3, 5)",
+        &app.tr("pages_range"),
         col.x(),
         y + 16.0,
         13.0,
@@ -3110,7 +3114,7 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.rounded_rect(range_rect, 10.0, card_fill(app));
     p.border(range_rect, 10.0, 1.0, t.border);
     let (range_shown, range_color) = if settings.range_text.is_empty() {
-        ("All pages - type to narrow".to_string(), t.text_faint)
+        (app.tr("all_pages_hint"), t.text_faint)
     } else {
         (settings.range_text.clone(), t.text)
     };
@@ -3128,12 +3132,12 @@ fn draw_print(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         save,
-        "Save as PDF",
+        &app.tr("save_pdf"),
         true,
         Action::PrintSavePdf,
     );
     let cancel = Rect::new(col.right() - 124.0, rect.bottom() - 64.0, 124.0, 44.0);
-    button(app, text, p, cancel, "Cancel", false, Action::PrintClose);
+    button(app, text, p, cancel, &app.tr("cancel"), false, Action::PrintClose);
 }
 
 fn chrome_panel(app: &App, p: &mut Painter, rect: Rect) {
@@ -3486,7 +3490,7 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     text.draw(
         p,
-        "A familiar browser shell on Crabby's own pure-Rust UI engine.",
+        &app.tr("start_subtitle"),
         hero.x() + 170.0,
         hero.y() + 94.0,
         14.5,
@@ -3529,7 +3533,7 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     }
     tiles.truncate(6);
     let tiles_y = hero.bottom() + 26.0;
-    text.draw(p, "Shortcuts", col.x(), tiles_y + 4.0, 15.0, t.text);
+    text.draw(p, &app.tr("shortcuts"), col.x(), tiles_y + 4.0, 15.0, t.text);
     let tile_count = tiles.len().max(1) as f32;
     let tile_w = (col.width() - (tile_count - 1.0) * 14.0) / tile_count;
     for (i, (title, url)) in tiles.iter().enumerate() {
@@ -3610,7 +3614,7 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     text.draw(
         p,
-        "Privacy",
+        &app.tr("privacy"),
         right.x() + 46.0,
         right.y() + 33.0,
         15.0,
@@ -3638,7 +3642,7 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         text,
         p,
         btn,
-        "Privacy settings",
+        &app.tr("privacy_settings"),
         false,
         Action::SettingsPage,
     );
@@ -3760,7 +3764,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         &title,
-        "Stored only on this device. Internal pages are not recorded.",
+        &app.tr("history_note"),
     );
     let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
     button(
@@ -3792,7 +3796,7 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         y,
-        "Search history by title or address",
+        &app.tr("search_history_hint"),
         filtered.len(),
         total,
     );
@@ -3807,10 +3811,11 @@ fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         );
         let no_matches = app.tr("no_matches");
         let (head, sub) = if total == 0 {
-            ("No history yet", "Pages you open will appear here.")
+            (app.tr("no_history"), app.tr("no_history_sub"))
         } else {
-            (no_matches.as_str(), "Try a different search.")
+            (no_matches.clone(), app.tr("try_other_search"))
         };
+        let (head, sub) = (head.as_str(), sub.as_str());
         text.draw_center(p, head, rect.center().x, rect.y() + 82.0, 15.0, t.text);
         text.draw_center(
             p,
@@ -3876,7 +3881,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         p,
         col,
         &title,
-        "Star a page to save it. Import/export uses the standard Netscape HTML format.",
+        &app.tr("bookmarks_note"),
     );
     let total = app.bookmarks.len();
     let filtered: Vec<(u64, String, String, String)> = app
@@ -3891,7 +3896,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         p,
         col,
         y,
-        "Search bookmarks by title, address or folder",
+        &app.tr("search_bookmarks_hint"),
         filtered.len(),
         total,
     );
@@ -3908,7 +3913,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
         text.draw_center(
             p,
             if total == 0 {
-                "No bookmarks yet".to_string()
+                app.tr("no_bookmarks")
             } else {
                 app.tr("no_matches")
             }
@@ -3928,7 +3933,7 @@ fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rec
     for (id, title, url, folder) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
         let meta = if folder.is_empty() {
-            "Bookmarks bar".to_string()
+            app.tr("bookmarks_bar")
         } else {
             folder
         };
@@ -3951,7 +3956,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         &title,
-        "Files save to your Downloads folder. Completed rows show the saved path.",
+        &app.tr("downloads_note"),
     );
     let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
     button(
@@ -3994,7 +3999,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         y,
-        "Search downloads by name or source",
+        &app.tr("search_downloads_hint"),
         filtered.len(),
         total,
     );
@@ -4010,7 +4015,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         text.draw_center(
             p,
             if total == 0 {
-                "No downloads yet".to_string()
+                app.tr("no_downloads")
             } else {
                 app.tr("no_matches")
             }
@@ -4105,18 +4110,18 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             state_color,
         );
         if !state.is_finished() {
-            let pause_label = if state == DownloadState::Paused {
-                "Resume"
+            let pause_label = app.tr(if state == DownloadState::Paused {
+                "resume"
             } else {
-                "Pause"
-            };
+                "pause"
+            });
             let pause_btn = Rect::new(rect.right() - 160.0, rect.y() + 18.0, 72.0, 32.0);
             button(
                 app,
                 text,
                 p,
                 pause_btn,
-                pause_label,
+                &pause_label,
                 false,
                 Action::DownloadPauseResume(id),
             );
@@ -4126,7 +4131,7 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
                 text,
                 p,
                 cancel_btn,
-                "Cancel",
+                &app.tr("cancel"),
                 false,
                 Action::DownloadCancel(id),
             );
@@ -4218,7 +4223,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         &settings_title,
-        "Third-party cookie blocking is enforced by the engine. No telemetry.",
+        &app.tr("privacy_note"),
     );
     // Tracking protection card.
     let card1 = Rect::new(col.x(), y, col.width(), 118.0);
@@ -4252,9 +4257,9 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         seg,
         &[
-            (TrackingProtection::Off, "Off"),
-            (TrackingProtection::Standard, "Standard"),
-            (TrackingProtection::Strict, "Strict"),
+            (TrackingProtection::Off, app.tr("tracking_off").as_str()),
+            (TrackingProtection::Standard, app.tr("tracking_standard").as_str()),
+            (TrackingProtection::Strict, app.tr("tracking_strict").as_str()),
         ],
         app.privacy.tracking_protection,
         Action::Tracking,
@@ -4264,28 +4269,28 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     // Toggles card.
     let card2 = Rect::new(col.x(), y, col.width(), 4.0 * 52.0 + 16.0);
     card(p, app, card2);
-    let rows: [(String, &str, bool, &'static str); 4] = [
+    let rows: [(String, String, bool, &'static str); 4] = [
         (
             app.tr("block_cookies"),
-            "Sites cannot set cookies for other sites",
+            app.tr("block_cookies_desc"),
             app.privacy.block_third_party_cookies,
             "cookies",
         ),
         (
             app.tr("do_not_track"),
-            "Ask sites not to track you (sites may ignore it)",
+            app.tr("do_not_track_desc"),
             app.privacy.do_not_track,
             "dnt",
         ),
         (
             app.tr("https_only"),
-            "Upgrade http addresses to https, except localhost",
+            app.tr("https_only_desc"),
             app.privacy.https_only,
             "https",
         ),
         (
             app.tr("clear_on_exit"),
-            "History, cookies and cache are cleared when the browser closes",
+            app.tr("clear_on_exit_desc"),
             app.privacy.clear_on_exit,
             "exit",
         ),
@@ -4320,7 +4325,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     text.draw(
         p,
-        "Used when the address bar gets words instead of a site",
+        &app.tr("search_engine_desc"),
         card3.x() + 24.0,
         card3.y() + 53.0,
         13.0,
