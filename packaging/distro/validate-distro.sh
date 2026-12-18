@@ -447,6 +447,60 @@ rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
 [ "$rc" = 2 ] || err "stage-suite.sh wrote through symlinked desktop rc=$rc"
 [ "$(cat "$STAGE_TMP/victim.desktop")" = victim ] \
   || err "stage-suite.sh truncated symlinked desktop target"
+# Bounded catalog + staged-source reads: a fifo catalog hangs
+# stage-suite.sh/build-iso.sh forever, an oversized one loads
+# whole, and a fifo shared icon / skel mimeapps.list hangs the
+# install copy after partial staging. All must refuse rc1 under
+# timeout with nothing staged/created. Fixture roots copy the
+# real scripts so ROOT resolves inside the fixture.
+mkdir -p "$STAGE_TMP/fixroot/packaging/distro" \
+         "$STAGE_TMP/fixroot/assets/icons" \
+         "$STAGE_TMP/fix-inc/etc/skel/.config"
+cp "$DISTRO/stage-suite.sh" "$DISTRO/build-iso.sh" \
+   "$STAGE_TMP/fixroot/packaging/distro/"
+cp "$CFG/includes.chroot/etc/skel/.config/mimeapps.list" \
+   "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+printf 'png' > "$STAGE_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+mkfifo "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh fifo catalog rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-inc/usr" ] \
+  || err "stage-suite.sh staged with a fifo catalog"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/build-iso.sh" \
+  "$STAGE_TMP/fix-work" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "build-iso.sh fifo catalog rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-work" ] \
+  || err "build-iso.sh created workdir with a fifo catalog"
+rm "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+python3 -c 'import sys; sys.stdout.write("x" * 262145)' \
+  > "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh oversized catalog rc=$rc, want 1"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/build-iso.sh" \
+  "$STAGE_TMP/fix-work" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "build-iso.sh oversized catalog rc=$rc, want 1"
+[ ! -e "$STAGE_TMP/fix-work" ] \
+  || err "build-iso.sh created workdir with an oversized catalog"
+cp "$MANIFEST" "$STAGE_TMP/fixroot/packaging/suite-apps.tsv"
+rm "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+mkfifo "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh fifo mimeapps rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-inc/usr" ] \
+  || err "stage-suite.sh staged a partial suite before fifo mimeapps refusal"
+rm "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+cp "$CFG/includes.chroot/etc/skel/.config/mimeapps.list" \
+   "$STAGE_TMP/fix-inc/etc/skel/.config/mimeapps.list"
+rm "$STAGE_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+mkfifo "$STAGE_TMP/fixroot/assets/icons/crabbyfiles-256.png"
+rc=0; timeout 10 sh "$STAGE_TMP/fixroot/packaging/distro/stage-suite.sh" \
+  "$STAGE_TMP/release" "$STAGE_TMP/fix-inc" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh fifo shared icon rc=$rc, want 1 (no hang)"
+[ ! -e "$STAGE_TMP/fix-inc/usr" ] \
+  || err "stage-suite.sh staged a partial suite before fifo icon refusal"
 rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
 rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?
