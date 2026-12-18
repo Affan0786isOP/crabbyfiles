@@ -106,7 +106,7 @@ pub use crabby_core::archive::MtimeWarning;
 use crabby_core::archive::{
     contained_join, create_contained_dir, detect_format, list_zip, mtime_warning_summary,
     prepare_dest, read_archive_entry, safe_join, write_contained_file, ArchiveError,
-    ExtractionBudget, MtimeRestorer, ZipWriter,
+    ExtractionBudget, ExtractionLimits, MtimeRestorer, ZipWriter,
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
@@ -153,6 +153,45 @@ pub const MAX_PREVIEW_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 /// Prefs file bound for load and no-clobber save.
 pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
+/// The one decompression-bomb budget every path shares, from
+/// core: at most 100,000 entries and 10 GiB unpacked per
+/// extraction, and no entry (or whole archive, where per-entry
+/// packed sizes are not stored) may expand more than 100:1 —
+/// with entries at or below the 16 MiB ratio allowance exempt,
+/// because tiny files legitimately compress at extreme ratios.
+/// Listing health (`analysis::analyze_listing`), read, preview,
+/// integrity test, extract, and convert all judge ratio against
+/// these same numbers via [`ratio_budget_refuses`] /
+/// `ExtractionBudget`, so a listing can never call an entry
+/// clean that extraction then refuses as a bomb, or vice versa.
+/// The other caps are deliberately different because they bound
+/// different things, and are named where they apply: archive
+/// bytes held at open ([`MAX_ARCHIVE_BYTES`], 512 MiB), preview
+/// decode ([`MAX_PREVIEW_ENTRY_BYTES`], 64 MiB — above the ratio
+/// allowance, so a previewable entry can still be ratio-refused
+/// and says so), agent content reads (1 MiB, `agent` module),
+/// and create/convert in-memory totals ([`MAX_CREATE_BYTES`]).
+pub fn extraction_limits() -> ExtractionLimits {
+    ExtractionLimits::default()
+}
+
+/// Whether the shared bomb budget refuses one entry on ratio
+/// alone: declared size past the ratio allowance and more than
+/// `max_ratio` times its packed size. A packed size of zero
+/// with a past-allowance declared size is a bomb by
+/// construction (core's budget treats it the same way); unknown
+/// packed size (`None`, solid folders) is judged by the
+/// whole-archive ratio instead and never guessed here.
+pub fn ratio_budget_refuses(size: u64, packed_size: Option<u64>) -> bool {
+    let limits = extraction_limits();
+    match packed_size {
+        Some(packed) => {
+            size > limits.ratio_allowance_bytes && size > packed.saturating_mul(limits.max_ratio)
+        }
+        None => false,
+    }
+}
+
 /// Whether an entry is password-protected, as far as we can tell
 /// without a password. `Unknown` is used where the format can hide
 /// encryption behind data we do not parse (never silently `No`).
@@ -194,8 +233,22 @@ pub struct EntryView {
     /// decryptability is checked dynamically; undecryptable
     /// encryption never prompts.
     pub decryptable: bool,
-    /// Link entries are refused at extract time (targets can escape).
+    /// Link entries are refused at read/extract/convert time:
+    /// every link, internal ones included, because a target
+    /// that is internal today can chain through another link
+    /// (or a later-extracted entry) to outside the destination,
+    /// and no format here proves the whole chain stays inside.
     pub is_link: bool,
+    /// "symlink" / "hardlink" when the format stores the kind
+    /// (tar typeflag, ZIP/7z Unix mode), plain "link" when it
+    /// does not (RAR redirection, cpio/ar/ISO target records).
+    /// `None` for non-link entries.
+    pub link_kind: Option<&'static str>,
+    /// Stored link target when the listing carries one (tar,
+    /// RAR, cpio/ar/ISO). ZIP/7z store a symlink's target as
+    /// the entry *contents*, which listing does not decode, so
+    /// it stays `None` — unknown, never invented.
+    pub link_target: Option<String>,
     /// Special-file kind (device/fifo/socket/7z anti-item/unknown
     /// tar typeflag) when the entry is not a regular file, dir, or
     /// link. Special entries list only: read/extract/convert refuse
@@ -226,12 +279,134 @@ impl EntryView {
             _ => None,
         }
     }
+    /// Lexical escape class of this entry's link target, when
+    /// it is a link with a stored target. Classification only
+    /// names the refusal: internal links are refused too (see
+    /// `is_link`), so this never widens what may extract.
+    pub fn link_escape(&self) -> Option<LinkEscape> {
+        if !self.is_link {
+            return None;
+        }
+        Some(match &self.link_target {
+            Some(target) => classify_link_target(&self.name, self.link_kind, target),
+            None => LinkEscape::Unknown,
+        })
+    }
     pub fn file_name(&self) -> &str {
         self.name
             .trim_end_matches('/')
             .rsplit('/')
             .next()
             .unwrap_or(&self.name)
+    }
+}
+
+/// Where a stored link target points, judged lexically
+/// against the extraction root (no filesystem access: the
+/// destination may not exist yet, and following anything to
+/// decide would defeat the refusal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkEscape {
+    /// Absolute target (`/etc/passwd`, `C:\\evil`, UNC).
+    Absolute,
+    /// Relative target whose `..` components climb above the
+    /// extraction root (`a/link -> ../../etc`, hardlink
+    /// `../outside`).
+    Escapes,
+    /// Relative target that stays under the extraction root
+    /// lexically. Still refused: it can chain through another
+    /// link entry or a planted symlink to outside.
+    Internal,
+    /// No stored target to judge (ZIP/7z symlink contents are
+    /// not decoded at listing, empty target).
+    Unknown,
+}
+
+impl LinkEscape {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LinkEscape::Absolute => "absolute target",
+            LinkEscape::Escapes => "target escapes the destination",
+            LinkEscape::Internal => "internal target",
+            LinkEscape::Unknown => "target not stored in the listing",
+        }
+    }
+    /// Absolute or climbing out: the shapes that would write
+    /// outside the destination if a link were ever created and
+    /// then written through.
+    pub fn escapes(self) -> bool {
+        matches!(self, LinkEscape::Absolute | LinkEscape::Escapes)
+    }
+}
+
+/// Classify `target` for a link entry named `entry_name`.
+/// Symlink targets resolve relative to the entry's parent
+/// directory; hardlink targets name another archive member
+/// and resolve relative to the extraction root (tar/RAR
+/// semantics), so the same `../x` escapes from a root hardlink
+/// but is internal from `a/b/link`. Backslashes count as
+/// separators (a Windows-created target must not smuggle
+/// traversal past a Unix check, or vice versa).
+pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &str) -> LinkEscape {
+    let target = target.trim();
+    if target.is_empty() {
+        return LinkEscape::Unknown;
+    }
+    let normalized = target.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if normalized.starts_with('/')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+    {
+        return LinkEscape::Absolute;
+    }
+    let mut depth: i64 = if link_kind == Some("hardlink") {
+        0
+    } else {
+        entry_name
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map(|(parent, _)| {
+                parent
+                    .split('/')
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .count() as i64
+            })
+            .unwrap_or(0)
+    };
+    for comp in normalized.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return LinkEscape::Escapes;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    LinkEscape::Internal
+}
+
+/// The one link refusal every path reports, naming kind,
+/// target, and escape class so a user can tell a hostile
+/// `/etc/passwd` symlink from a benign internal one — both
+/// refused, for the chain reason on `EntryView::is_link`.
+fn link_refusal(entry: &EntryView) -> ArchiveError {
+    let kind = entry.link_kind.unwrap_or("link");
+    let class = entry
+        .link_escape()
+        .map(|c| c.label())
+        .unwrap_or("target not stored in the listing");
+    match &entry.link_target {
+        Some(target) => ArchiveError::UnsafePath(format!(
+            "{} ({kind} entry to {target}; {class}; links are never read, extracted, or converted)",
+            entry.name
+        )),
+        None => ArchiveError::UnsafePath(format!(
+            "{} ({kind} entry; {class}; links are never read, extracted, or converted)",
+            entry.name
+        )),
     }
 }
 
@@ -937,10 +1112,7 @@ impl ArchiveDoc {
             .get(index)
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
         if entry.is_link {
-            return Err(ArchiveError::UnsafePath(format!(
-                "{} (link entry)",
-                entry.name
-            )));
+            return Err(link_refusal(entry));
         }
         if let Some(kind) = entry.special {
             return Err(ArchiveError::UnsafePath(format!(
@@ -1179,7 +1351,10 @@ impl ArchiveDoc {
     /// *every* selected entry is preflighted before anything is
     /// written — path-slip, link entries, encrypted entries,
     /// duplicate destinations, a pre-existing symlink/junction
-    /// anywhere in a destination chain, a file/dir type clash, an
+    /// anywhere in a destination chain (internal targets and
+    /// chains included), a hardlinked or non-regular
+    /// destination file, a non-directory existing parent, a
+    /// file/dir type clash, an
     /// `Overwrite::Fail` conflict, and the decompression-bomb
     /// budget all abort the whole operation unwritten. Writes go
     /// through core's contained extraction (O_NOFOLLOW on Unix),
@@ -1225,10 +1400,7 @@ impl ArchiveDoc {
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
             if entry.is_link {
-                return Err(ArchiveError::UnsafePath(format!(
-                    "{} (link entry)",
-                    entry.name
-                )));
+                return Err(link_refusal(entry));
             }
             if let Some(kind) = entry.special {
                 return Err(ArchiveError::UnsafePath(format!(
@@ -1292,6 +1464,27 @@ impl ArchiveDoc {
             std::collections::HashMap::new();
         let mut budget = ExtractionBudget::default();
         for entry in entries {
+            let path = safe_join(&dest, &entry.name)?;
+            // An existing ancestor that is not a directory (a
+            // regular file, fifo, ...) can never become the
+            // entry's parent: refuse in preflight instead of
+            // failing mid-write after earlier entries landed.
+            // (Symlink ancestors already refused in
+            // contained_join, internal targets included.)
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if dir == dest || !dir.starts_with(&dest) {
+                    break;
+                }
+                if let Ok(meta) = fs::symlink_metadata(dir) {
+                    if !meta.is_dir() {
+                        return Err(ArchiveError::Invalid(
+                            "destination parent exists and is not a directory",
+                        ));
+                    }
+                }
+                ancestor = dir.parent();
+            }
             let path = contained_join(&dest, &entry.name)?;
             // Case-insensitive destination collision: on Windows /
             // default macOS filesystems `A.txt` and `a.txt` are one
@@ -1333,6 +1526,33 @@ impl ArchiveDoc {
                     return Err(ArchiveError::Invalid(
                         "destination exists and is a directory",
                     ));
+                }
+                if !entry.is_dir && !meta.is_file() {
+                    // FIFO/device/socket at the destination:
+                    // core's contained write refuses these, but
+                    // only when its turn comes — preflight so
+                    // nothing earlier is written first. (A
+                    // symlink here already refused above.)
+                    return Err(ArchiveError::UnsafePath(format!(
+                        "{} (destination exists and is not a regular file)",
+                        entry.name
+                    )));
+                }
+                #[cfg(unix)]
+                if !entry.is_dir && overwrite != Overwrite::Skip {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() > 1 {
+                        // Multiply-linked destination: writing
+                        // would truncate the same inode outside
+                        // the destination. Core refuses at write
+                        // time; mirror it in preflight so the
+                        // whole extraction stays unwritten.
+                        // Skip never writes, so it may skip it.
+                        return Err(ArchiveError::UnsafePath(format!(
+                            "{} (destination is hardlinked outside the extraction; refusing to truncate a shared file)",
+                            entry.name
+                        )));
+                    }
                 }
                 if !entry.is_dir && overwrite == Overwrite::Fail {
                     return Err(ArchiveError::Invalid("destination file exists"));
@@ -1645,6 +1865,12 @@ fn tar_entry_views(data: &[u8], method: &str) -> Result<Vec<EntryView>> {
                 encryption: Encryption::No,
                 decryptable: false,
                 is_link,
+                link_kind: match e.kind {
+                    TarKind::Symlink => Some("symlink"),
+                    TarKind::Hardlink => Some("hardlink"),
+                    _ => None,
+                },
+                link_target: if is_link { e.link_name.clone() } else { None },
                 special,
                 crc32: None,
                 solid: false,
@@ -1735,6 +1961,10 @@ fn rar_entry_views(
                 },
                 decryptable: e.is_decryptable(),
                 is_link: e.link_target.is_some(),
+                // Core keeps the target but not the redirection
+                // type, so the kind stays the honest generic.
+                link_kind: e.link_target.as_ref().map(|_| "link"),
+                link_target: e.link_target.clone(),
                 special: None,
                 crc32: e.crc32(),
                 solid: e.solid,
@@ -1777,6 +2007,10 @@ fn build_entries(
                         encryption,
                         decryptable: false,
                         is_link: unix_mode & 0o170000 == 0o120000,
+                        link_kind: (unix_mode & 0o170000 == 0o120000).then_some("symlink"),
+                        // Target is the entry contents; listing
+                        // does not decode it.
+                        link_target: None,
                         special: special_from_mode(Some(unix_mode)),
                         crc32: Some(e.crc32),
                         solid: false,
@@ -1836,6 +2070,11 @@ fn build_entries(
                     .attrib
                     .map(|a| (a >> 16) & 0o170000 == 0o120000)
                     .unwrap_or(false),
+                link_kind: e
+                    .attrib
+                    .is_some_and(|a| (a >> 16) & 0o170000 == 0o120000)
+                    .then_some("symlink"),
+                link_target: None,
                 special: if e.is_anti {
                     Some("anti item (deletion marker)")
                 } else {
@@ -1873,6 +2112,14 @@ fn build_entries(
                         encryption: Encryption::No,
                         decryptable: false,
                         is_link: e.is_link(),
+                        link_kind: if e.mode.is_some_and(|m| m & 0o170000 == 0o120000) {
+                            Some("symlink")
+                        } else if e.link_target.is_some() {
+                            Some("link")
+                        } else {
+                            None
+                        },
+                        link_target: e.link_target.clone(),
                         special: special_from_mode(e.mode),
                         crc32: None,
                         solid: false,
@@ -1924,6 +2171,8 @@ fn build_entries(
                     encryption: Encryption::No,
                     decryptable: false,
                     is_link: false,
+                    link_kind: None,
+                    link_target: None,
                     special: None,
                     crc32: None,
                     solid: false,
@@ -2348,6 +2597,13 @@ impl ArchiveDoc {
         };
         let mut seen: HashSet<usize> = HashSet::new();
         let mut shells: Vec<CreateItem> = Vec::new();
+        // Per-entry bomb budget, mirroring extraction exactly:
+        // without it a >100:1 entry laundered by a large stored
+        // neighbour passed the whole-archive ratio below, the
+        // plan said ready, and convert then failed mid-decode
+        // in read_entry. Plan and writer must never disagree.
+        let mut budget = ExtractionBudget::default();
+        let mut budget_problem: Option<String> = None;
         for index in wanted {
             if !seen.insert(index) {
                 continue;
@@ -2365,8 +2621,8 @@ impl ArchiveDoc {
             }
             if entry.is_link {
                 plan.problems.push(format!(
-                    "{} is a link entry; links are never carried into a new archive",
-                    entry.name
+                    "{}; links are never carried into a new archive",
+                    link_refusal(entry)
                 ));
             }
             if let Some(kind) = entry.special {
@@ -2393,6 +2649,13 @@ impl ArchiveDoc {
                 }
                 Encryption::No => {}
             }
+            if budget_problem.is_none() {
+                if let Err(e) =
+                    budget.check_entry(if entry.is_dir { 0 } else { entry.size }, entry.packed_size)
+                {
+                    budget_problem = Some(e.to_string());
+                }
+            }
             shells.push(CreateItem {
                 archive_name: entry.name.clone(),
                 data: Vec::new(),
@@ -2402,6 +2665,9 @@ impl ArchiveDoc {
         }
         if plan.indices.is_empty() && plan.problems.is_empty() {
             plan.problems.push("nothing selected to convert".into());
+        }
+        if let Some(problem) = budget_problem {
+            plan.problems.push(problem);
         }
         if plan.indices.len() > MAX_CREATE_ITEMS {
             plan.problems.push(format!(
@@ -5570,6 +5836,110 @@ mod agent_audit_tests {
     }
 
     #[test]
+    fn link_target_classification_is_lexical_and_kind_aware() {
+        use LinkEscape::*;
+        let sym = Some("symlink");
+        let hard = Some("hardlink");
+        assert_eq!(classify_link_target("a", sym, "/etc/passwd"), Absolute);
+        assert_eq!(classify_link_target("a", sym, "C:\\evil"), Absolute);
+        assert_eq!(
+            classify_link_target("a", sym, "\\\\server\\share"),
+            Absolute
+        );
+        assert_eq!(classify_link_target("a", sym, "../outside"), Escapes);
+        assert_eq!(classify_link_target("a/b/link", sym, "../../etc"), Internal);
+        assert_eq!(
+            classify_link_target("a/b/link", sym, "../../../etc"),
+            Escapes
+        );
+        assert_eq!(classify_link_target("a/link", sym, "..\\..\\etc"), Escapes);
+        assert_eq!(
+            classify_link_target("a/link", sym, "../sibling.txt"),
+            Internal
+        );
+        assert_eq!(classify_link_target("a/link", sym, "sub/../file"), Internal);
+        // Hardlink targets resolve from the extraction root,
+        // not the entry's directory: same target, other verdict.
+        assert_eq!(
+            classify_link_target("a/b/hard", hard, "../outside"),
+            Escapes
+        );
+        assert_eq!(classify_link_target("a/b/hard", hard, "real.txt"), Internal);
+        assert_eq!(classify_link_target("a", sym, ""), Unknown);
+        assert!(Absolute.escapes() && Escapes.escapes());
+        assert!(!Internal.escapes() && !Unknown.escapes());
+    }
+
+    #[test]
+    fn tar_link_variants_refuse_everywhere_with_named_target() {
+        // Absolute, escaping, internal, and hardlink targets:
+        // all refused on read/preview/extract/convert (internal
+        // links can chain out through another link), each
+        // refusal naming kind, target, and escape class.
+        let tar = crafted_tar(&[
+            ("real.txt", b'0', 0o644, "", b"data"),
+            ("abs", b'2', 0o777, "/etc/passwd", b""),
+            ("esc", b'2', 0o777, "../../etc/passwd", b""),
+            ("inner", b'2', 0o777, "real.txt", b""),
+            ("hard-out", b'1', 0o644, "../outside.txt", b""),
+            ("hard-in", b'1', 0o644, "real.txt", b""),
+            ("abs/through.txt", b'0', 0o644, "", b"pwned"),
+        ]);
+        let doc = ArchiveDoc::open_bytes("links.tar".into(), tar).unwrap();
+        let kinds: Vec<_> = doc
+            .entries
+            .iter()
+            .map(|e| (e.link_kind, e.link_escape()))
+            .collect();
+        assert_eq!(kinds[1], (Some("symlink"), Some(LinkEscape::Absolute)));
+        assert_eq!(kinds[2], (Some("symlink"), Some(LinkEscape::Escapes)));
+        assert_eq!(kinds[3], (Some("symlink"), Some(LinkEscape::Internal)));
+        assert_eq!(kinds[4], (Some("hardlink"), Some(LinkEscape::Escapes)));
+        assert_eq!(kinds[5], (Some("hardlink"), Some(LinkEscape::Internal)));
+        assert_eq!(doc.entries[1].link_target.as_deref(), Some("/etc/passwd"));
+        let health = analyze_listing(&doc.entries);
+        assert_eq!(health.links, 5);
+        assert_eq!(health.escaping_links, vec!["abs", "esc", "hard-out"]);
+        for index in 1..=5 {
+            let err = doc.read_entry(index).unwrap_err().to_string();
+            assert!(err.contains("links are never"), "{index}: {err}");
+            assert!(doc.preview_entry(index, 64).is_err(), "{index}");
+            assert!(!doc.convert_plan(Some(&[index])).is_ready(), "{index}");
+        }
+        let err = doc.read_entry(1).unwrap_err().to_string();
+        assert!(err.contains("symlink entry to /etc/passwd"), "{err}");
+        assert!(err.contains("absolute target"), "{err}");
+        // Extracting everything, or the through-link file
+        // together with its link, writes nothing. The file
+        // alone extracts as a real directory + file (the link
+        // entry is not created), never through a symlink.
+        let dir = tempdir("tar-links");
+        let dest = dir.join("out");
+        assert!(doc.extract_all(&dest, Overwrite::Fail).is_err());
+        assert!(doc.extract(&[1, 6], &dest, Overwrite::Fail).is_err());
+        assert!(!dest.join("abs").exists(), "nothing written");
+        let report = doc.extract(&[6], &dest, Overwrite::Fail).unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert!(dest.join("abs").is_dir());
+        assert!(!fs::symlink_metadata(dest.join("abs"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(dest.join("abs/through.txt")).unwrap(), b"pwned");
+        // Integrity test reports links skipped, never OK.
+        let integrity = doc.test_integrity();
+        assert_eq!(
+            integrity
+                .results
+                .iter()
+                .filter(|(_, st)| *st == EntryStatus::LinkSkipped)
+                .count(),
+            5
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn extract_case_collision_refused_and_duplicate_dirs_deduped() {
         // Case-colliding destinations would silently replace each
         // other on Windows/default-macOS filesystems.
@@ -5637,28 +6007,171 @@ mod agent_audit_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn ratio_bound_is_identical_across_listing_read_extract_convert() {
+        // One bound, every path: the helper listing health uses
+        // must agree with core's budget (read/extract/test) on
+        // both sides of the 16 MiB allowance and the 100:1 line.
+        let mib = 1024 * 1024;
+        for (size, packed) in [
+            (16 * mib, 1),
+            (16 * mib + 1, 1),
+            (20_000_000, 200_000),
+            (20_000_001, 200_000),
+            (20 * mib, 0),
+            (1024, 1),
+            (64 * mib, 64 * mib),
+        ] {
+            let budget_refuses = ExtractionBudget::default()
+                .check_single(size, Some(packed))
+                .is_err();
+            assert_eq!(
+                ratio_budget_refuses(size, Some(packed)),
+                budget_refuses,
+                "size {size} packed {packed}"
+            );
+        }
+        assert!(
+            !ratio_budget_refuses(20 * mib, None),
+            "solid: whole-archive judged"
+        );
+    }
+
+    #[test]
+    fn convert_plan_refuses_per_entry_bomb_laundered_by_stored_neighbour() {
+        // >100:1 entry past the allowance beside a 2 MiB stored
+        // file: the whole-archive ratio passes (~9:1), so only
+        // the per-entry budget can refuse — and the plan must
+        // say so up front instead of convert failing mid-decode.
+        let mut w = ZipWriter::new();
+        w.add_file("bomb.bin", &vec![0u8; 17 * 1024 * 1024], true);
+        w.add_file("stored.bin", &vec![7u8; 2 * 1024 * 1024], false);
+        let doc = ArchiveDoc::open_bytes("launder.zip".into(), w.finish()).unwrap();
+        assert!(ratio_budget_refuses(
+            doc.entries[0].size,
+            doc.entries[0].packed_size
+        ));
+        let plan = doc.convert_plan(None);
+        assert!(!plan.is_ready(), "{}", plan.summary());
+        assert!(
+            plan.problems.iter().any(|p| p.contains("ratio")),
+            "{:?}",
+            plan.problems
+        );
+        // Read and extract refuse the same entry on the same bound.
+        assert!(doc.read_entry(0).is_err());
+        let dir = tempdir("convert-bomb");
+        assert!(doc
+            .extract(&[0], &dir.join("out"), Overwrite::Fail)
+            .is_err());
+        assert!(!dir.join("out/bomb.bin").exists());
+        // The stored neighbour alone converts fine.
+        assert!(doc.convert_plan(Some(&[1])).is_ready());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn extract_rolls_back_created_files_on_write_failure() {
-        // Second entry's destination parent is a pre-existing
-        // file, so its write fails mid-pass; the first entry's
-        // newly created file/dir must be rolled back, while the
-        // pre-existing file stays.
+        // Second entry's file name exceeds the filesystem's
+        // component limit, so its write fails mid-pass
+        // (preflight cannot see it; permission-based failures
+        // do not reproduce as root); the first entry's newly
+        // created file/dir must be rolled back.
         let mut w = ZipWriter::new();
         w.add_file("newdir/first.txt", b"first", false);
-        w.add_file("blocker/second.txt", b"second", false);
+        w.add_file(&"x".repeat(300), b"second", false);
         let doc = ArchiveDoc::open_bytes("rollback.zip".into(), w.finish()).unwrap();
         let dir = tempdir("rollback");
         let dest = dir.join("out");
-        fs::create_dir_all(&dest).unwrap();
-        fs::write(dest.join("blocker"), b"pre-existing").unwrap();
         assert!(doc.extract_all(&dest, Overwrite::Replace).is_err());
         assert!(
             !dest.join("newdir/first.txt").exists(),
             "created file rolled back"
         );
         assert!(!dest.join("newdir").exists(), "created dir rolled back");
-        assert_eq!(fs::read(dest.join("blocker")).unwrap(), b"pre-existing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_preflight_refuses_hardlinked_and_nonregular_destinations() {
+        // Core's contained write refuses these at write time;
+        // preflight must refuse the whole extraction before an
+        // earlier entry is written (rollback cannot restore a
+        // replaced file, so late refusal is not equivalent).
+        let dir = tempdir("hardlink-dest");
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        fs::hard_link(&outside, dest.join("evil.txt")).unwrap();
+        let doc = doc_with(&[("good.txt", b"good"), ("evil.txt", b"pwned")]);
+        for mode in [Overwrite::Replace, Overwrite::Fail] {
+            let err = doc.extract_all(&dest, mode).unwrap_err().to_string();
+            assert!(err.contains("hardlinked"), "{mode:?}: {err}");
+            assert_eq!(fs::read(&outside).unwrap(), b"original");
+            assert!(!dest.join("good.txt").exists(), "preflight wrote a file");
+        }
+        // Skip never writes, so it skips the hardlinked file
+        // and extracts the rest.
+        let report = doc.extract_all(&dest, Overwrite::Skip).unwrap();
+        assert_eq!(report.written.len(), 1);
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
+        // Non-regular destination (unix socket): same preflight.
+        let dest2 = dir.join("out2");
+        fs::create_dir_all(&dest2).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(dest2.join("evil.txt")).unwrap();
+        let err = doc
+            .extract_all(&dest2, Overwrite::Replace)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(!dest2.join("good.txt").exists(), "preflight wrote a file");
+        // Existing regular file as a destination parent:
+        // preflight, not a mid-write failure.
+        let dest3 = dir.join("out3");
+        fs::create_dir_all(&dest3).unwrap();
+        fs::write(dest3.join("blocker"), b"pre-existing").unwrap();
+        let doc = doc_with(&[("good.txt", b"good"), ("blocker/second.txt", b"second")]);
+        let err = doc
+            .extract_all(&dest3, Overwrite::Replace)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(!dest3.join("good.txt").exists(), "preflight wrote a file");
+        assert_eq!(fs::read(dest3.join("blocker")).unwrap(), b"pre-existing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_refuses_symlink_chains_and_internal_symlink_destinations() {
+        // Strictness is uniform: a chain link->link->outside
+        // and a link whose target is inside the destination
+        // are both refused in every overwrite mode, so no
+        // extraction ever writes through a pre-existing link.
+        let dir = tempdir("symlink-chain");
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("hop2")).unwrap();
+        std::os::unix::fs::symlink(dest.join("hop2"), dest.join("evil.txt")).unwrap();
+        fs::write(dest.join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(dest.join("real.txt"), dest.join("inner.txt")).unwrap();
+        let doc = doc_with(&[
+            ("good.txt", b"good"),
+            ("evil.txt", b"pwned"),
+            ("inner.txt", b"pwned"),
+        ]);
+        for mode in [Overwrite::Replace, Overwrite::Skip, Overwrite::Fail] {
+            assert!(doc.extract_all(&dest, mode).is_err(), "{mode:?}");
+            assert_eq!(fs::read(&outside).unwrap(), b"original");
+            assert_eq!(fs::read(dest.join("real.txt")).unwrap(), b"real");
+            assert!(!dest.join("good.txt").exists(), "preflight wrote a file");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

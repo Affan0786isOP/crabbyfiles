@@ -16,7 +16,7 @@
 //! collisions), and total size. `create_archive` runs this same
 //! preflight so the GUI report and the writer can never disagree.
 
-use crate::{format_size, CreateItem, Encryption, EntryView};
+use crate::{format_size, ratio_budget_refuses, CreateItem, Encryption, EntryView, LinkEscape};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -32,6 +32,12 @@ pub struct ListingHealth {
     pub empty_files: usize,
     pub encrypted: usize,
     pub links: usize,
+    /// Link entries whose stored target is absolute or climbs
+    /// above the destination (all links refuse extraction;
+    /// these are the ones that would escape if created and
+    /// written through). Internal/unknown-target links count
+    /// in `links` only.
+    pub escaping_links: Vec<String>,
     /// Device/fifo/socket/anti-item entries (list only).
     pub special: usize,
     pub split: usize,
@@ -48,9 +54,12 @@ pub struct ListingHealth {
     /// `.tar.xz`, `.deb`, `.iso`, ...): extraction writes them
     /// as files; opening them is a separate, explicit step.
     pub nested_archives: Vec<String>,
-    /// Entries whose known packed size expands more than 100x
-    /// to at least 10 MiB: classic decompression-bomb shape,
-    /// flagged before extraction (the budget still decides).
+    /// Entries the shared decompression-bomb budget refuses on
+    /// ratio alone (past the 16 MiB allowance and expanding
+    /// more than 100:1, packed size zero included): exactly the
+    /// entries read/extract/convert refuse, judged by the same
+    /// `crate::ratio_budget_refuses`, so health and extraction
+    /// can never disagree about the bound.
     pub extreme_ratio: Vec<String>,
     /// Names Windows cannot extract as-is (reserved device
     /// names, trailing dot/space, illegal characters).
@@ -166,13 +175,14 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         if !e.is_dir && looks_like_nested_archive(&e.name) {
             h.nested_archives.push(e.name.clone());
         }
-        if let Some(packed) = e.packed_size {
-            if e.size >= 10 * 1024 * 1024 && packed > 0 && e.size / packed > 100 {
-                h.extreme_ratio.push(e.name.clone());
-            }
+        if !e.is_dir && ratio_budget_refuses(e.size, e.packed_size) {
+            h.extreme_ratio.push(e.name.clone());
         }
         if e.is_link {
             h.links += 1;
+            if e.link_escape().is_some_and(LinkEscape::escapes) {
+                h.escaping_links.push(e.name.clone());
+            }
         }
         if e.special.is_some() {
             h.special += 1;
@@ -379,6 +389,8 @@ mod tests {
             encryption: Encryption::No,
             decryptable: false,
             is_link: false,
+            link_kind: None,
+            link_target: None,
             special: None,
             crc32: None,
             solid: false,
@@ -440,6 +452,33 @@ mod tests {
         assert!(h.summary().contains("nested"));
         assert!(looks_like_nested_archive("a/b.TGZ"));
         assert!(!looks_like_nested_archive("notes.txt"));
+    }
+
+    #[test]
+    fn extreme_ratio_matches_the_extraction_budget_boundaries() {
+        // The health flag and the bomb budget are one bound:
+        // 16 MiB allowance, 100:1, packed zero included. (This
+        // used to flag at 10 MiB via integer division and exempt
+        // packed==0, so listing and extraction disagreed.)
+        let mib = 1024 * 1024;
+        let cases = [
+            entry("at-allowance.bin", 16 * mib, Some(1)),
+            entry("past-allowance.bin", 16 * mib + 1, Some(1)),
+            entry("exactly-100x.bin", 20_000_000, Some(200_000)),
+            entry("just-over-100x.bin", 20_000_001, Some(200_000)),
+            entry("packed-zero.bin", 20 * mib, Some(0)),
+            entry("packed-unknown.bin", 20 * mib, None),
+            entry("dir/", 20 * mib, Some(0)),
+        ];
+        let h = analyze_listing(&cases);
+        assert_eq!(
+            h.extreme_ratio,
+            vec![
+                "past-allowance.bin",
+                "just-over-100x.bin",
+                "packed-zero.bin"
+            ]
+        );
     }
 
     fn item(name: &str, data: &[u8], is_dir: bool) -> CreateItem {

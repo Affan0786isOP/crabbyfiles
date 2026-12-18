@@ -120,6 +120,10 @@ pub struct IcsImport {
     /// definition, with a warning). Each event using one also
     /// carries its definition on its zone.
     pub timezones: Vec<VTimeZone>,
+    /// Leap-15: `VAVAILABILITY` documents (RFC 7953) from the
+    /// document, parsed by [`crate::vavailability`] instead of
+    /// skipped as unsupported.
+    pub availability: Vec<crate::vavailability::AvailabilityDoc>,
     /// Non-fatal notes (skipped components, unresolved zones, ...).
     pub warnings: Vec<String>,
 }
@@ -1245,7 +1249,10 @@ pub fn parse_ics(
                         // nested props, not fatal. STANDARD /
                         // DAYLIGHT inside VTIMEZONE were already
                         // collected by the pre-scan.
-                        if !matches!(other, "STANDARD" | "DAYLIGHT") {
+                        if !matches!(
+                            other,
+                            "STANDARD" | "DAYLIGHT" | "VAVAILABILITY" | "AVAILABLE"
+                        ) {
                             warnings.push(format!(
                                 "line {line_no}: skipped unsupported component {other}"
                             ));
@@ -1428,6 +1435,7 @@ pub fn parse_ics(
         calendar,
         events,
         timezones,
+        availability: crate::vavailability::parse_vavailability(input),
         warnings,
     })
 }
@@ -1594,7 +1602,26 @@ fn build_event(
             p.param("CN").map(|s| s.to_string()).unwrap_or(addr)
         };
         if !who.is_empty() && event.attendees.len() < 5_000 && !event.attendees.contains(&who) {
-            event.attendees.push(who);
+            event.attendees.push(who.clone());
+        }
+        // Leap-15: keep the RSVP state instead of discarding
+        // PARTSTAT at import (iTIP replies depend on it).
+        if !who.is_empty() {
+            if let Some(partstat) = p.param("PARTSTAT") {
+                let partstat = partstat.trim().to_ascii_uppercase();
+                if matches!(
+                    partstat.as_str(),
+                    "NEEDS-ACTION" | "ACCEPTED" | "DECLINED" | "TENTATIVE" | "DELEGATED"
+                ) && partstat != "NEEDS-ACTION"
+                    && event.attendee_partstats.len() < 5_000
+                    && !event
+                        .attendee_partstats
+                        .iter()
+                        .any(|(a, _)| a.eq_ignore_ascii_case(&who))
+                {
+                    event.attendee_partstats.push((who, partstat));
+                }
+            }
         }
     }
     if let Some(p) = get("RRULE") {
@@ -2291,13 +2318,27 @@ fn write_ics_method(
             }
         }
         for attendee in &event.attendees {
+            let partstat = event
+                .attendee_partstats
+                .iter()
+                .find(|(a, _)| a.eq_ignore_ascii_case(attendee))
+                .map(|(_, p)| p.as_str());
+            let partstat_param = match partstat {
+                Some(p) if matches!(p, "ACCEPTED" | "DECLINED" | "TENTATIVE" | "DELEGATED") => {
+                    format!(";PARTSTAT={p}")
+                }
+                _ => String::new(),
+            };
             if attendee.contains('@') {
                 push_prop(
                     &mut out,
-                    format!("ATTENDEE:mailto:{}", sanitize_uri(attendee)),
+                    format!("ATTENDEE{partstat_param}:mailto:{}", sanitize_uri(attendee)),
                 );
             } else {
-                push_prop(&mut out, format!("ATTENDEE;CN={}:", cn_param(attendee)));
+                push_prop(
+                    &mut out,
+                    format!("ATTENDEE;CN={}{partstat_param}:", cn_param(attendee)),
+                );
             }
         }
         if !event.categories.is_empty() {

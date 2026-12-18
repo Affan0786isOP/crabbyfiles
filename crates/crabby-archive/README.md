@@ -30,7 +30,18 @@ new dependencies). Container/codec work is reused read-only from
   model can sort newest-first (`SortKey::ModifiedDesc`).
 - Extract all / extract selected, with preflight path-slip
   protection: `..`, absolute paths, drive letters, and link entries
-  abort the whole extraction before anything is written.
+  abort the whole extraction before anything is written. Every
+  link entry refuses — absolute, `..`-escaping, and internal
+  targets alike (an internal link can chain out through another
+  link or a planted symlink) — and the refusal names the kind
+  (symlink/hardlink where the format stores it), the stored
+  target, and its escape class; ZIP/7z symlink targets are entry
+  contents and are honestly reported as not stored in the
+  listing. A pre-existing symlink anywhere in a destination
+  chain (chains and internal targets included), a hardlinked or
+  non-regular (fifo/device/socket) destination file, and a
+  non-directory existing parent likewise abort in preflight,
+  before any earlier entry is written.
 - Integrity test: fully decodes every entry (CRC checks inside
   core) and reports OK / FAILED / password-protected per archive.
 - Create ZIP / TAR / TAR.GZ / TAR.XZ / 7Z from a drag-and-drop
@@ -129,8 +140,15 @@ new dependencies). Container/codec work is reused read-only from
 - Containment: open is size-capped (512 MiB) with a listed-entry
   cap; preview refuses entries declaring over 64 MiB (named
   limit, extract instead) rather than decoding them into RAM;
-  read/preview/test enforce the decompression-bomb budget
-  before inflating; extraction decode-verifies every entry
+  listing health, read, preview, integrity test, extraction,
+  and convert all enforce the same decompression-bomb budget
+  before inflating (100,000 entries, 10 GiB unpacked, 100:1
+  ratio with entries at/below 16 MiB exempt — so an entry the
+  listing flags extreme-ratio is exactly one extraction
+  refuses, and a previewable 64 MiB entry can still be
+  ratio-refused and says so; agent content reads cap at
+  1 MiB, create/convert in-memory totals at 512 MiB, each
+  named where it applies); extraction decode-verifies every entry
   (CRC + decoded size vs listing) before writing anything, so a
   corrupt or size-lying entry leaves no partial tree (I/O errors
   mid-write are reported, not hidden); create-queue expansion is

@@ -426,8 +426,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   check mirrors it, and `guest-agent client --focus-clear`
   scripts it.
   Honest capability model: heartbeat is always real; windows,
-  clipboard, and drag-drop caps are offered only with their
-  operator seams configured (`--windows-feed` file an external
+  clipboard, drag-drop, and file-transfer caps are offered
+  only with their operator seams configured (`--windows-feed` file an external
   enumerator maintains, `--clipboard-file` a guest clipboard
   bridge syncs, `--drag-drop-dir` directory holding
   `outbox`/`inbox` name lists) because this pure-std build has
@@ -446,7 +446,83 @@ refuse to launch, and `assoc decide` stays decision-only.
   validated against exactly what the daemon will announce and
   written atomically at 0600 with symlinked parent/target
   refusal; the consumer prints recorded inbox names and
-  creates nothing. The feed
+  creates nothing. File-content transfer is a separate
+  negotiated capability (`caps::FILE_TRANSFER`, kinds 12-18:
+  `FileOffer`/`FileAccept`/`FileChunk`/`FileComplete`/
+  `FileAbort`/`FileStored`/`FileResume`; `file_transfer.rs`
+  endpoints,
+  wired through the host transport, the guest client, and
+  the daemon). An offer carries one base name (never a
+  path), the exact size, and the SHA-256; no chunk flows
+  until the receiver accepts, and it may abort instead —
+  policy is opt-in per direction, with a per-file cap at or
+  below the 512 MiB protocol ceiling, chunks of at most
+  256 KiB strictly in order, and at most 4 concurrent
+  transfers. The receiver writes only into an
+  operator-configured inbox directory that already exists
+  as a plain directory (no symlinked component): bytes land
+  in a digest-keyed `.crabby-xfer-<sha256hex>.part` dotfile
+  (`O_EXCL`, 0600) beside a `.crabby-xfer-<sha256hex>.meta`
+  sidecar recording the offered name/size/digest and
+  whether the partial is active or suspended, and the
+  final name appears only after exact size and digest
+  verify, via a hard link that refuses to overwrite an
+  existing file, so nothing partial is ever visible under
+  the offered name and `FileStored` is sent only after
+  verification. The sender reads only a regular file
+  (symlinks refused), hashes it streaming before offering,
+  and detects it changing size mid-send; contents are
+  never printed.
+  Resume is a separately negotiated capability
+  (`caps::FILE_RESUME`, kind 18 `FileResume`), offered
+  wherever file transfer is offered (daemon file seams,
+  guest client `--caps file`) and usable only when both
+  sides negotiate it. When it is negotiated, a receive
+  interrupted by EOF, a transport error, or a peer abort
+  suspends instead of deleting: the partial and sidecar
+  stay in the inbox as dotfiles (reported as retained
+  `N of M` bytes, never as stored), and a later offer of
+  the same name/size/digest is answered
+  `FileResume { offset }` instead of `FileAccept`, so the
+  sender seeks and only the suffix crosses. Resuming
+  stream-rehashes the retained prefix to rebuild the
+  digest state, so verification is never skipped and
+  resume costs a read of the prefix. A digest/size
+  mismatch at `FileComplete`, an abort-delete, and a
+  completed store all remove the retained state; a peer
+  that does not negotiate resume gets a fresh
+  `FileAccept` from offset 0 and any valid suspended
+  state is discarded. Honest limits: retained state has
+  no expiry — a suspended partial stays in the inbox
+  until the same file resumes/completes or an operator
+  removes the two dotfiles; a partial left `active` by a
+  crashed receiver refuses later begins for that digest
+  (it may be a live writer) until an operator clears it;
+  corrupt, mismatched, symlinked, or half-present
+  retained state is refused with nothing deleted. Resume
+  is proven over fixture sockets/socketpairs in both
+  directions (host serve, guest client, daemon), and a
+  full 512 MiB transfer at the protocol ceiling is
+  proven over a local Unix socket by an ignored soak test
+  (`soak_512mib`, run explicitly); no live guest channel
+  has carried a resumed or ceiling-size file yet.
+  Surfaces: host `guest-agent serve --file-inbox DIR
+  [--send-file PATH]... [--file-max-mib N]`, guest-side
+  `guest-agent client --caps ...,file [--send-file PATH]
+  [--file-inbox DIR] [--file-max-mib N]` (dry run prints the
+  file plan without connecting), and the daemon's
+  `--file-inbox DIR` / `--file-outbox DIR` /
+  `--file-max-mib N` — outbox files are offered to the host
+  and renamed `.sent` only once the host confirms storage;
+  the packaged systemd user unit points both at
+  `~/.local/share/crabby/guest-agent/files-{inbox,outbox}`.
+  `guest-agent check` validates captures containing file
+  kinds under a permissive file policy. Evidence is fixture
+  files and socketpair/socket hosts only: no live guest
+  channel has carried a file (resumed or otherwise), the
+  virtio-serial wiring is still plan-level, and there is
+  no Windows guest agent.
+  The feed
   file itself now has in-tree producers
   (`window_feed.rs` + `x11_enum.rs` + `wayland_enum.rs`, CLI
   `crabby-guest-agent feed --from

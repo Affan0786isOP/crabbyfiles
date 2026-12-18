@@ -136,6 +136,7 @@ pub use channels::{
 };
 pub mod txn;
 pub mod update_plan;
+pub mod version_range;
 pub use library::{
     audit_library, reclaim_library, ArtifactLocation, ArtifactRole, Integrity, LibraryAudit,
     LibraryFinding, ReclaimReport,
@@ -145,8 +146,8 @@ pub use state::{
     JournalEntry, JournalKind, StoreState, MAX_JOURNAL_ENTRIES, STATE_FILE,
 };
 pub use txn::{
-    begin_install, commit_install, pending_txn, recover_installs, txn_path, InstallTxn,
-    RecoveryOutcome, RecoveryReport, TXN_FILE,
+    abort_install, begin_install, commit_install, pending_txn, recover_installs, txn_path,
+    InstallTxn, RecoveryOutcome, RecoveryReport, TXN_FILE,
 };
 pub use update_plan::{
     assess_migration, build_update_plan, channel_switch_report, compare_versions, downgrade_guard,
@@ -156,16 +157,25 @@ pub use update_plan::{
     MigrationLevel, RetentionDecision, RetentionPlan, RetentionPolicy, RollbackRequest,
     RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep, VersionRelation, VersionStep,
 };
+pub use version_range::{
+    plan_optional, IncludedApp, InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy,
+    RangedRelation, RelationKind, SkippedApp, VersionRange, MAX_OPTIONAL_APPS,
+    MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN,
+};
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
     accept_fetched_manifest, cached_manifest_epoch, check_remote_updates,
-    check_remote_updates_gated, discard_staged, download_and_stage, download_delta_and_stage,
-    fetch_bytes, fetch_remote_manifest, fetch_remote_signed_manifest, gate_fetched_manifest,
-    install_staged, load_cached_manifest, parse_pubkey_hex, pending_staged, plan_download,
-    remote_config_from_env, require_secure_url, resolve_remote_config, save_cached_manifest,
-    stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan, InstalledArtifact,
-    RemoteConfig, RemoteError, StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+    check_remote_updates_gated, check_remote_updates_gated_report, discard_staged,
+    download_and_stage, download_delta_and_stage, fetch_bytes, fetch_bytes_conditional,
+    fetch_remote_manifest, fetch_remote_signed_manifest, gate_fetched_manifest, install_staged,
+    load_cached_manifest, load_cached_validators, parse_pubkey_hex, parse_retry_after,
+    pending_staged, plan_download, remote_config_from_env, require_secure_url,
+    resolve_remote_config, resolve_remote_config_with_mirrors, save_cached_manifest,
+    save_cached_validators, stage_artifact_bytes, uninstall_artifact, CachedManifest, DownloadPlan,
+    FetchOutcome, GatedCheckReport, InstalledArtifact, RemoteConfig, RemoteError, StagedInstall,
+    Validators, ENV_MANIFEST_MIRRORS, MAX_MANIFEST_MIRRORS, STORE_MANIFEST_MIRRORS,
+    STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version

@@ -258,7 +258,7 @@ pub use silk::{
 };
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
-    SmartPlaylist, SmartSort, StatsMap, TrackStats,
+    SmartPlaylist, SmartSort, SmartTextReport, StatsMap, TrackStats,
 };
 pub use subtitles::{
     embedded_from_mp4, load_embedded_cues, Cue, CueSheet, SubtitleFormat, SubtitleSelection,

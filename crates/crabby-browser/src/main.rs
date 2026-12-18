@@ -1497,7 +1497,7 @@ impl App {
         self.load_fixture_page(MAP_SET_DEMO_HTML, MAP_SET_DEMO_URL);
     }
 
-    /// Service-worker fixture (--page sw, Leap-18): seeds an
+    /// Service-worker fixture (--page sw, Leap-18/19): seeds an
     /// in-memory registration + cache on the fixture origin
     /// (demo/render runs never open the profile, so nothing
     /// persists), then loads the fixture page whose script
@@ -1517,8 +1517,14 @@ impl App {
                     { headers: { 'Content-Type': 'text/plain' } })));\
               });\
               self.addEventListener('message', (e) => {\
-                if (e.source) { e.source.postMessage({ echo: e.data }); }\
-              });";
+                if (e.ports && e.ports[0]) {\
+                  e.ports[0].postMessage('hello from worker port');\
+                } else if (e.source) {\
+                  e.source.postMessage({ echo: e.data });\
+                }\
+              });\
+              const bc = new BroadcastChannel('crabby-sw-demo');\
+              bc.onmessage = (e) => { bc.postMessage('heard ' + e.data); };";
             if sw::sw_register(&request, source.to_string()).is_ok() {
                 sw::sw_install_succeeded(scope, false, false);
                 sw::sw_activate_succeeded(scope);
@@ -2150,6 +2156,7 @@ impl App {
             clear_cache();
             clear_web_storage();
             clear_service_workers();
+            crabby_browser::sw_drop_all_worker_realms();
             self.history.clear();
             self.session = Session::new();
             self.sync_stores();
@@ -2932,6 +2939,7 @@ impl App {
                     }
                     if sel.service_workers {
                         clear_service_workers();
+                        crabby_browser::sw_drop_all_worker_realms();
                     }
                     let report = apply_clear(
                         sel,

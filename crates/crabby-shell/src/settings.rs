@@ -4689,13 +4689,17 @@ pub fn wifi_backend_suffix(on: bool, confirmed: bool) -> String {
     backend_plan_suffix(platform, "network.wifi", &plan, confirmed)
 }
 
-/// Build + execute the backend plan for a system-plan row
-/// ([`is_system_plan_id`]) from the already-updated stored
-/// preference, returning the honest applied-vs-stored suffix.
-/// Callers gate confirmation first (GUI dialog / agent
-/// `confirmed`); `confirmed=false` makes the executor refuse and
-/// the suffix says so. Shared by GUI and AgentApi.
-pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bool) -> String {
+/// Build (never execute) the backend plan for a system-plan
+/// row ([`is_system_plan_id`]) from the stored preference.
+/// `Ok(None)` = not a system-plan row; `Err` = the value
+/// cannot form a safe plan (callers report stored-only with
+/// that reason). Shared by the single-row suffix path and
+/// the transactional batch engine.
+pub fn system_plan_for(
+    snap: &Snapshot,
+    s: &Settings,
+    id: &str,
+) -> Result<Option<crate::settings_backends::BackendPlan>, String> {
     use crate::settings_backends as backends;
     use crate::settings_backends_platform as pb;
     let platform = crate::settings_display::Platform::current();
@@ -4705,12 +4709,12 @@ pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bo
         "power.screen_off" => pb::plan_screen_off_for(platform, &caps, s.screen_off_min as u32),
         "time.language" => match pb::plan_locale_for(platform, &caps, &s.language) {
             Ok(plan) => plan,
-            Err(e) => return format!(" (stored; {e})"),
+            Err(e) => return Err(e),
         },
         "time.keyboard_layout" => {
             match pb::plan_keyboard_layout_for(platform, &caps, &s.keyboard_layout) {
                 Ok(plan) => plan,
-                Err(e) => return format!(" (stored; {e})"),
+                Err(e) => return Err(e),
             }
         }
         "display.night_light" => pb::plan_night_light_for(platform, &caps, s.night_light),
@@ -4765,12 +4769,12 @@ pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bo
             };
             match pb::plan_printer_option_for(platform, &caps, printer, key, value) {
                 Ok(plan) => plan,
-                Err(e) => return format!(" (stored; {e})"),
+                Err(e) => return Err(e),
             }
         }
         "power.lid_action" => match pb::plan_lid_action_for(platform, &caps, &s.lid_action) {
             Ok(plan) => plan,
-            Err(e) => return format!(" (stored; {e})"),
+            Err(e) => return Err(e),
         },
         "accounts.lock_after" => pb::plan_lock_after_for(platform, &caps, s.lock_after_min as u32),
         "accounts.require_password_on_wake" => {
@@ -4785,9 +4789,23 @@ pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bo
         "accessibility.screen_reader" => {
             pb::plan_screen_reader_for(platform, &caps, s.screen_reader)
         }
-        _ => return String::new(),
+        _ => return Ok(None),
     };
-    backend_plan_suffix(platform, id, &plan, confirmed)
+    Ok(Some(plan))
+}
+
+/// Build + execute the backend plan for a system-plan row
+/// from the already-updated stored preference, returning the
+/// honest applied-vs-stored suffix. Single-row path; batch
+/// callers (profile apply, bundle import) use
+/// [`system_plan_for`] with the transactional batch engine.
+pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bool) -> String {
+    let platform = crate::settings_display::Platform::current();
+    match system_plan_for(snap, s, id) {
+        Ok(Some(plan)) => backend_plan_suffix(platform, id, &plan, confirmed),
+        Ok(None) => String::new(),
+        Err(e) => format!(" (stored; {e})"),
+    }
 }
 
 /// System write behind a confirmed dynamic choice; returns a
@@ -6382,11 +6400,7 @@ mod tests {
         // model defaults.
         let d = api.get("ext.devices.bluetooth.enabled").unwrap();
         assert_eq!(d.kind, "toggle");
-        assert!(
-            d.description.contains("core backend"),
-            "{}",
-            d.description
-        );
+        assert!(d.description.contains("core backend"), "{}", d.description);
         // Unknown ext ids stay explicit errors; list stays core.
         assert!(api.get("ext.gaming.no_such_row").is_err());
         assert!(api

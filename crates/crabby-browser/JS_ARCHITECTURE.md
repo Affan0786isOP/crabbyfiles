@@ -115,9 +115,40 @@ Rejected alternatives:
   (`src/webfonts.rs`, `Document::load_webfonts`), measured and
   rasterized as the serving face; WOFF2/`local()` fail honestly
   in the banner note. See `WEBFONTS.md`.
+- **Byte/text web APIs** (`src/webapi.rs` pure rules, wired
+  in `js.rs` as marker objects with dynamic properties):
+  `atob`/`btoa`, `TextEncoder`/`TextDecoder`
+  (utf-8/utf-16le/utf-16be/windows-1252 labels, BOM, fatal,
+  streaming), `ArrayBuffer`, the nine numeric typed arrays
+  (shared buffers, conversion rules, full method surface),
+  `DataView`, `Blob`/`File` (also real fetch bodies and
+  `Response.arrayBuffer()`/`blob()`/`bytes()`),
+  `AbortController`/`AbortSignal` (incl. `timeout`/`any`;
+  fetch honours pre-aborted signals), `DOMException`,
+  `structuredClone` with cycles, `crypto`
+  (getRandomValues/randomUUID/subtle.digest SHA-256),
+  `history.pushState`/`replaceState`/`state`,
+  `getComputedStyle` (inline + defaults), `performance.now`,
+  and init-honouring Event constructors. Limits: no BigInt
+  typed arrays, no resizable/detachable buffers (transfer
+  copies), no Blob.stream(), subtle is digest-only, other
+  TextDecoder labels throw RangeError, AbortSignal.timeout
+  fires on the post-load timer drain regardless of delay,
+  fetch cannot abort mid-flight (synchronous).
 - **Service workers**: registry/lifecycle/cache model in
   `src/service_worker.rs`, not wired into JS yet
   (`navigator.serviceWorker` absent). Plan: `SERVICE_WORKER.md`.
+- **Service workers**: wired (Leap-17/18/19) --
+  `navigator.serviceWorker` register/install/activate/fetch/
+  message/sync in a no-DOM worker realm, Cache Storage,
+  live clients, postMessage with transferred MessageChannel
+  ports, `statechange`/`updatefound` firing, background
+  sync, navigation preload, retained killable realm.
+  Messaging (`structuredClone`, `BroadcastChannel`,
+  `window.postMessage`, ports) shares the owned `Send`
+  clone graph in `src/message_clone.rs`; dispatch stays
+  synchronous on the calling thread. Design + remaining
+  phases: `SERVICE_WORKER.md`.
 
 ## Honest limits (labeled in UI/banner)
 
@@ -160,4 +191,6 @@ Rejected alternatives:
 2. JS depth as real pages demand it: block scoping/TDZ,
    generators, optional-call short-circuiting;
    re-evaluate Boa if the subset ceiling becomes the bottleneck.
-3. Service-worker wiring per `SERVICE_WORKER.md`.
+3. Worker-thread dispatch once the interpreter value model
+   is `Send` (payloads already cross as `Send` clone graphs);
+   push/periodic-sync only with a push service + permission UX.

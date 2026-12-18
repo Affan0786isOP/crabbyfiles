@@ -101,7 +101,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   adapter rows: browser service-worker list/unregister,
   calendar presence day-brief/focus-audit/OOO-conflicts/
   next-up, mail assess_message_safety — sensitive reads,
-  unregister destructive; gallery 2105).
+  unregister destructive; gallery 2111).
 
 ### Installer Install step wired to helper bridge (2026-12-18)
 - **Rendered Install step consumes WizardRun**: Summary seals

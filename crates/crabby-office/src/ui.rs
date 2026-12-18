@@ -14,7 +14,7 @@ use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
-use crate::sheet::{CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
+use crate::sheet::{AutoFilter, CellAddr, CellValue, NumFmt, Sheet, SheetClipboard};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
 
@@ -104,6 +104,11 @@ pub struct OfficeApp {
     /// replacement field). Enter advances needle -> replacement
     /// -> replace-all; Esc closes without changing anything.
     pub replace_prompt: Option<(String, String, bool)>,
+    /// Sheets AutoFilter criterion prompt (Leap-17):
+    /// (column, buffer) while up; Enter applies the parsed
+    /// criterion to that column, Esc cancels. The buffer is
+    /// prefilled with the column's current criterion spelling.
+    pub filter_prompt: Option<(u32, String)>,
     /// Slides presenter view: slide fills the window content,
     /// arrows/Enter/click advance, Esc exits. Notes stay hidden
     /// from the audience surface (status line shows them to the
@@ -170,6 +175,7 @@ impl OfficeApp {
             find_prompt: None,
             find_cursor: 0,
             replace_prompt: None,
+            filter_prompt: None,
             presenting: false,
             notes_focus: false,
             sort_ascending: false,
@@ -536,6 +542,8 @@ impl OfficeApp {
         } else if self.presenting {
             self.presenting = false;
             self.status = self.locale.t("presenter.closed").into();
+        } else if self.filter_prompt.take().is_some() {
+            self.status = "Filter criterion unchanged.".into();
         } else if self.replace_prompt.take().is_some() {
             self.status = self.locale.t("replace.closed").into();
         } else if self.find_prompt.take().is_some() {
@@ -623,6 +631,96 @@ impl OfficeApp {
             self.dirty = true;
         }
         self.status = self.locale.tf("replace.done", &[&n.to_string(), &needle]);
+    }
+
+    /// Data > Filter (Leap-17): first press installs an
+    /// AutoFilter over the used range (header row 1) when
+    /// none exists; with a filter present it opens the
+    /// criterion prompt for the selected column, prefilled
+    /// with that column's current criterion. Values are
+    /// comma-separated checkbox values (plus `(blanks)`), or
+    /// a comparison/custom form: `>100`, `>=20 and <30`,
+    /// `contains:foo`, `begins:`, `ends:`, `notcontains:`,
+    /// or a Leap-18 form: `top:10`, `bottom:10%`,
+    /// `colour:FF0000`, `fontcolour:none`, `above-average`,
+    /// `dynamic:today@2026-12-18` (explicit reference date;
+    /// the model has no clock). Empty clears the column.
+    pub fn begin_filter(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Filter is a Sheets action.".into();
+            return;
+        }
+        if self.sheet.filter.is_none() {
+            let Some((max_col, max_row)) = self.sheet.used_range() else {
+                self.status = "Filter: the sheet is empty.".into();
+                return;
+            };
+            if max_row < 1 {
+                self.status = "Filter: need a header row plus data rows.".into();
+                return;
+            }
+            let (lo, hi) = match self.sheet_range() {
+                Some((lo, hi)) if hi.row > lo.row => (lo, hi),
+                _ => (CellAddr::new(0, 0), CellAddr::new(max_col, max_row)),
+            };
+            if self.sheet.set_filter(AutoFilter {
+                lo,
+                hi,
+                criteria: std::collections::BTreeMap::new(),
+            }) {
+                self.dirty = true;
+                self.status = format!(
+                    "AutoFilter on {}:{} - select a column and press Filter again to set its criterion; Clear filter removes it.",
+                    lo.name(),
+                    hi.name()
+                );
+            }
+            return;
+        }
+        let col = self.sheet.selected.col;
+        let current = self
+            .sheet
+            .filter
+            .as_ref()
+            .and_then(|f| f.criteria.get(&col))
+            .map(|c| c.label())
+            .unwrap_or_default();
+        self.open_error = None;
+        self.filter_prompt = Some((col, current));
+        self.status = format!(
+            "Filter column {}: North,South,(blanks), >100, contains:foo, top:10, colour:FF0000, above-average, dynamic:today@2026-12-18. Enter applies, Esc cancels.",
+            CellAddr::col_letters(col)
+        );
+    }
+
+    /// Enter in the filter prompt: parse + apply to the
+    /// prompt's column. An unparseable criterion keeps the
+    /// prompt up and says so; nothing is half-applied.
+    pub fn confirm_filter(&mut self) {
+        let Some((col, buf)) = self.filter_prompt.clone() else {
+            return;
+        };
+        if self.sheet.set_filter_column_text(col, &buf) {
+            self.filter_prompt = None;
+            self.dirty = true;
+            let (visible, total) = self.sheet.filter_counts();
+            self.status = if buf.trim().is_empty() {
+                format!(
+                    "Filter column {} cleared - {visible} of {total} data rows visible.",
+                    CellAddr::col_letters(col)
+                )
+            } else {
+                format!(
+                    "Filter column {}: {} - {visible} of {total} data rows visible.",
+                    CellAddr::col_letters(col),
+                    buf.trim()
+                )
+            };
+        } else {
+            self.status = format!(
+                "Filter criterion not understood: {buf:?}. Use values, >100, contains:foo, top:10, colour:FF0000, above-average, or dynamic:today@2026-12-18."
+            );
+        }
     }
 
     /// Review > Lint / Ctrl+L: run the Leap-14 lint planner
@@ -861,6 +959,8 @@ impl OfficeApp {
                             } else if let Some(buf) = &mut self.find_prompt {
                                 *buf = text;
                                 self.find_cursor = 0;
+                            } else if let Some((_, buf)) = &mut self.filter_prompt {
+                                *buf = text;
                             } else if let Some((needle, replacement, editing)) =
                                 &mut self.replace_prompt
                             {
@@ -1259,6 +1359,7 @@ impl OfficeApp {
                 | "replace"
                 | "replace-confirm"
                 | "replace-close"
+                | "filter-close"
                 | "present"
                 | "present-next"
                 | "present-prev"
@@ -1517,6 +1618,40 @@ impl OfficeApp {
                     }
                 }
             }
+            (AppMode::Sheets, "freeze") => {
+                // Freeze at the selection (columns left of it,
+                // rows above it); A1 freezes the top row, the
+                // common case. Pressing again unfreezes.
+                if self.sheet.freeze != (0, 0) {
+                    self.sheet.set_freeze(0, 0);
+                    self.status = "Panes unfrozen.".into();
+                } else {
+                    let sel = self.sheet.selected;
+                    let (cols, rows) = if sel.col == 0 && sel.row == 0 {
+                        (0, 1)
+                    } else {
+                        (sel.col, sel.row)
+                    };
+                    if self.sheet.set_freeze(cols, rows) {
+                        self.status = format!(
+                            "Froze {cols} column(s) and {rows} row(s) at {}. Freeze again unfreezes; saved in .xlsx/.ods too.",
+                            CellAddr::new(cols, rows).name()
+                        );
+                    }
+                }
+            }
+            (AppMode::Sheets, "filter") => self.begin_filter(),
+            (AppMode::Sheets, "clear-filter") => {
+                if self.sheet.clear_filter() {
+                    self.filter_prompt = None;
+                    self.status = "AutoFilter cleared; all rows visible.".into();
+                } else {
+                    self.dirty = was_dirty;
+                    self.status = "No AutoFilter to clear.".into();
+                }
+            }
+            (_, "filter-confirm") => self.confirm_filter(),
+            (_, "filter-close") => self.escape(),
             (_, "copy-cells") => {
                 self.copy_selection();
             }
@@ -1714,6 +1849,10 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some((_, buf)) = &mut self.filter_prompt {
+            buf.push_str(s);
+            return;
+        }
         if self.presenting {
             return;
         }
@@ -1783,6 +1922,10 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some((_, buf)) = &mut self.filter_prompt {
+            buf.pop();
+            return;
+        }
         if self.mode == AppMode::Slides && self.notes_focus {
             let cur = self.deck.current;
             let mut notes = self
@@ -1847,6 +1990,10 @@ impl OfficeApp {
         }
         if self.replace_prompt.is_some() {
             self.confirm_replace();
+            return;
+        }
+        if self.filter_prompt.is_some() {
+            self.confirm_filter();
             return;
         }
         if self.presenting {
@@ -2195,6 +2342,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Data",
                 buttons: vec![
                     b("act:sort", "Sort", "sort"),
+                    b("act:filter", "Filter", "filter"),
+                    b("act:clear-filter", "Clear filter", "clear-filter"),
+                    b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
                     b("act:unmerge", "Unmerge", "unmerge"),
@@ -2510,6 +2660,54 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     ink.with_alpha(140),
                 );
             }
+        }
+        "filter" | "clear-filter" => {
+            // Funnel: wide top narrowing to a stem; clear adds
+            // a crab-orange cross.
+            p.polygon(
+                &[
+                    Point::new(cx - 10.0, cy - 9.0),
+                    Point::new(cx + 10.0, cy - 9.0),
+                    Point::new(cx + 3.0, cy - 1.0),
+                    Point::new(cx + 3.0, cy + 9.0),
+                    Point::new(cx - 3.0, cy + 9.0),
+                    Point::new(cx - 3.0, cy - 1.0),
+                ],
+                ink,
+            );
+            if kind == "clear-filter" {
+                p.line(
+                    Point::new(cx + 4.0, cy + 3.0),
+                    Point::new(cx + 11.0, cy + 10.0),
+                    2.2,
+                    CRAB,
+                );
+                p.line(
+                    Point::new(cx + 11.0, cy + 3.0),
+                    Point::new(cx + 4.0, cy + 10.0),
+                    2.2,
+                    CRAB,
+                );
+            }
+        }
+        "freeze" => {
+            // Grid with the frozen top row + left column filled.
+            let r = Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0);
+            p.border(r, 2.0, 1.6, ink);
+            p.fill_rect(Rect::new(r.x(), r.y(), 22.0, 6.0), CRAB.with_alpha(200));
+            p.fill_rect(Rect::new(r.x(), r.y(), 7.0, 18.0), CRAB.with_alpha(200));
+            p.line(
+                Point::new(cx + 3.5, cy - 3.0),
+                Point::new(cx + 3.5, cy + 9.0),
+                1.2,
+                ink.with_alpha(140),
+            );
+            p.line(
+                Point::new(cx - 4.0, cy + 3.0),
+                Point::new(cx + 11.0, cy + 3.0),
+                1.2,
+                ink.with_alpha(140),
+            );
         }
         "sum" => {
             text.draw_center(p, "fx", cx, cy + 6.0, 16.0, ink, true);
@@ -3595,6 +3793,25 @@ fn draw_writer(
 
 // ---------------- Sheets surface ----------------
 
+/// Visible indices for one grid axis (Leap-17): the frozen
+/// prefix `0..frozen` pinned first, then the scrollable
+/// window starting at `first`, skipping hidden indices
+/// (AutoFilter rows), `count` entries total. The scan is
+/// bounded so a filter hiding a huge range cannot stall a
+/// frame; a short axis simply renders fewer rows.
+fn visible_axis(frozen: u32, first: u32, count: u32, hidden: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut out: Vec<u32> = (0..frozen.min(count)).collect();
+    let mut i = first.max(frozen);
+    let cap = first.saturating_add(100_000);
+    while (out.len() as u32) < count && i < cap {
+        if !hidden(i) && !out.contains(&i) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn draw_sheets(
     app: &mut OfficeApp,
     text: &Text,
@@ -3698,10 +3915,16 @@ fn draw_sheets(
     } else {
         sel.row - (rows - 2)
     };
+    // Frozen panes pin the first columns/rows; AutoFilter
+    // hidden rows leave the viewport entirely (Leap-17).
+    let (freeze_cols, freeze_rows) = app.sheet.freeze;
+    let vis_cols = visible_axis(freeze_cols, first_col, cols, |_| false);
+    let vis_rows = visible_axis(freeze_rows, first_row, rows, |r| app.sheet.row_hidden(r));
     let avail_w = grid_w - row_head_w - 12.0;
-    let raw_total: f32 = (0..cols).map(|c| app.sheet.col_width(first_col + c)).sum();
-    let col_ws: Vec<f32> = (0..cols)
-        .map(|c| app.sheet.col_width(first_col + c) / raw_total * avail_w)
+    let raw_total: f32 = vis_cols.iter().map(|c| app.sheet.col_width(*c)).sum();
+    let col_ws: Vec<f32> = vis_cols
+        .iter()
+        .map(|c| app.sheet.col_width(*c) / raw_total * avail_w)
         .collect();
     let row_h = ((grid.height() - col_head_h - 38.0) / rows as f32).max(24.0);
 
@@ -3718,9 +3941,9 @@ fn draw_sheets(
     );
     let mut cx = grid.x() + 6.0 + row_head_w;
     let mut col_xs = Vec::new();
-    for c in 0..cols {
-        let col = first_col + c;
-        let r = Rect::new(cx, grid.y() + 6.0, col_ws[c as usize], col_head_h);
+    for (c, col) in vis_cols.iter().enumerate() {
+        let col = *col;
+        let r = Rect::new(cx, grid.y() + 6.0, col_ws[c], col_head_h);
         let active = col == sel.col;
         p.fill_rect(r, if active { pal.accent_soft } else { pal.chip });
         p.border(r, 0.0, 1.0, pal.border);
@@ -3737,13 +3960,13 @@ fn draw_sheets(
             active,
         );
         col_xs.push(cx);
-        cx += col_ws[c as usize];
+        cx += col_ws[c];
     }
 
     // Rows.
     let mut row_ys: Vec<f32> = Vec::new();
-    for vis_row in 0..rows {
-        let row = first_row + vis_row;
+    for (vis_row, row) in vis_rows.iter().enumerate() {
+        let row = *row;
         let ry = grid.y() + 6.0 + col_head_h + vis_row as f32 * row_h;
         if ry + row_h > grid.bottom() - 34.0 {
             break;
@@ -3776,15 +3999,10 @@ fn draw_sheets(
             active_row,
         );
 
-        for vis_col in 0..cols {
-            let col = first_col + vis_col;
+        for (vis_col, col) in vis_cols.iter().enumerate() {
+            let col = *col;
             let addr = CellAddr::new(col, row);
-            let r = Rect::new(
-                col_xs[vis_col as usize],
-                ry,
-                col_ws[vis_col as usize],
-                row_h,
-            );
+            let r = Rect::new(col_xs[vis_col], ry, col_ws[vis_col], row_h);
             let merge = app.sheet.merge_at(addr);
             // Covered cells take the anchor's fill so the merged
             // span reads as one cell; borders/text are drawn in
@@ -3821,6 +4039,22 @@ fn draw_sheets(
                     ],
                     pal.info.with_alpha(200),
                 );
+            }
+            // AutoFilter dropdown marker on header cells
+            // (Leap-17): filled crab when the column carries
+            // a criterion, faint when it does not.
+            if let Some(f) = &app.sheet.filter {
+                if row == f.lo.row && col >= f.lo.col && col <= f.hi.col {
+                    let active = f.criteria.contains_key(&col);
+                    p.polygon(
+                        &[
+                            Point::new(r.right() - 16.0, r.y() + 6.0),
+                            Point::new(r.right() - 6.0, r.y() + 6.0),
+                            Point::new(r.right() - 11.0, r.y() + 13.0),
+                        ],
+                        if active { CRAB } else { pal.faint },
+                    );
+                }
             }
             let display = if merge.is_none() {
                 app.sheet.display(addr)
@@ -3877,19 +4111,27 @@ fn draw_sheets(
     // Shift-selected range gets a translucent overlay + border.
     {
         let rect_for = |lo: CellAddr, hi: CellAddr| -> Option<Rect> {
-            let c0 = lo.col.max(first_col);
-            let c1 = hi.col.min(first_col + cols - 1);
-            let r0 = lo.row.max(first_row);
-            let r1 = hi
-                .row
-                .min(first_row + row_ys.len().saturating_sub(1) as u32);
-            if c0 > c1 || r0 > r1 || row_ys.is_empty() {
-                return None;
-            }
-            let x = col_xs[(c0 - first_col) as usize];
-            let right = col_xs[(c1 - first_col) as usize] + col_ws[(c1 - first_col) as usize];
-            let y = row_ys[(r0 - first_row) as usize];
-            let bottom = row_ys[(r1 - first_row) as usize] + row_h;
+            // Map through the visible axes so merges/selection
+            // stay aligned with frozen panes and hidden rows.
+            let col_idx: Vec<usize> = vis_cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c >= lo.col && **c <= hi.col)
+                .map(|(i, _)| i)
+                .collect();
+            let row_idx: Vec<usize> = vis_rows
+                .iter()
+                .take(row_ys.len())
+                .enumerate()
+                .filter(|(_, r)| **r >= lo.row && **r <= hi.row)
+                .map(|(i, _)| i)
+                .collect();
+            let (c0, c1) = (*col_idx.first()?, *col_idx.last()?);
+            let (r0, r1) = (*row_idx.first()?, *row_idx.last()?);
+            let x = col_xs[c0];
+            let right = col_xs[c1] + col_ws[c1];
+            let y = row_ys[r0];
+            let bottom = row_ys[r1] + row_h;
             Some(Rect::new(x, y, right - x, bottom - y))
         };
         for (lo, hi) in app.sheet.merges.clone() {
@@ -3942,6 +4184,31 @@ fn draw_sheets(
                     1.0,
                     1.0,
                     Color::WHITE,
+                );
+            }
+        }
+    }
+
+    // Freeze boundary lines (Leap-17): the pinned pane edge
+    // reads as a solid accent rule, like Excel's frozen line.
+    if freeze_cols > 0 {
+        if let Some(i) = vis_cols.iter().position(|c| *c == freeze_cols - 1) {
+            if i + 1 < vis_cols.len() {
+                let x = col_xs[i] + col_ws[i];
+                p.fill_rect(
+                    Rect::new(x - 1.0, grid.y() + 6.0, 2.0, grid.height() - 44.0),
+                    pal.accent,
+                );
+            }
+        }
+    }
+    if freeze_rows > 0 {
+        if let Some(i) = vis_rows.iter().position(|r| *r == freeze_rows - 1) {
+            if i + 1 < row_ys.len() {
+                let y = row_ys[i] + row_h;
+                p.fill_rect(
+                    Rect::new(grid.x() + 6.0, y - 1.0, grid.width() - 12.0, 2.0),
+                    pal.accent,
                 );
             }
         }
@@ -4936,6 +5203,7 @@ fn draw_open_overlay(
         && app.open_error.is_none()
         && app.find_prompt.is_none()
         && app.replace_prompt.is_none()
+        && app.filter_prompt.is_none()
         && app.pending_confirm.is_none()
     {
         return;
@@ -5048,6 +5316,65 @@ fn draw_open_overlay(
                     "act:replace-confirm",
                     if editing { "Replace all" } else { "Next" },
                 ),
+            ],
+        );
+    } else if let Some((col, buf)) = app.filter_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Filter column {}", CellAddr::col_letters(col)),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                "Values (North,South,(blanks)), custom (>100, contains:foo), top:10, bottom:10%, colour:FF0000, above-average, dynamic:today@2026-12-18. Empty clears. Enter applies; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            "North,South or >100".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:filter-close", "Cancel"),
+                ("act:filter-confirm", "Apply filter"),
             ],
         );
     } else if let Some(buf) = app.find_prompt.clone() {
@@ -6009,6 +6336,113 @@ mod gui_wiring_tests {
                     .flat_map(|g| g.buttons.iter())
                     .any(|b| b.id == "act:lint"),
                 "{mode:?} review ribbon lacks Lint"
+            );
+        }
+    }
+
+    #[test]
+    fn freeze_and_filter_ribbon_actions_and_prompt() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        for (addr, v) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "North"),
+            ("B2", "10"),
+            ("A3", "South"),
+            ("B3", "20"),
+            ("A4", "Northwest"),
+            ("B4", "30"),
+        ] {
+            app.sheet.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        // Data ribbon carries the three buttons.
+        let ids: Vec<&str> = ribbon_groups(AppMode::Sheets, 4)
+            .iter()
+            .flat_map(|g| g.buttons.iter().map(|b| b.id))
+            .collect();
+        for id in ["act:filter", "act:clear-filter", "act:freeze"] {
+            assert!(ids.contains(&id), "Data ribbon lacks {id}");
+        }
+        // Freeze at B2 pins column A + row 1; again unfreezes.
+        app.sheet.selected = CellAddr::parse("B2").unwrap();
+        app.activate("act:freeze");
+        assert_eq!(app.sheet.freeze, (1, 1));
+        assert!(app.status.contains("Froze 1 column"), "{}", app.status);
+        app.activate("act:freeze");
+        assert_eq!(app.sheet.freeze, (0, 0));
+        // A1 freezes the top row.
+        app.sheet.selected = CellAddr::new(0, 0);
+        app.activate("act:freeze");
+        assert_eq!(app.sheet.freeze, (0, 1));
+        app.activate("act:freeze");
+        // First Filter press installs over the used range.
+        app.activate("act:filter");
+        let f = app.sheet.filter.clone().expect("filter installed");
+        assert_eq!(f.reference(), "A1:B4");
+        assert!(app.filter_prompt.is_none());
+        // Second press opens the criterion prompt for the
+        // selected column; typing + Enter applies a custom
+        // criterion and reports visible rows.
+        app.sheet.selected = CellAddr::parse("B2").unwrap();
+        app.activate("act:filter");
+        assert_eq!(app.filter_prompt, Some((1, String::new())));
+        app.type_text(">=20");
+        app.enter();
+        assert!(app.filter_prompt.is_none());
+        assert_eq!(app.sheet.filter_counts(), (2, 3));
+        assert!(app.status.contains("2 of 3"), "{}", app.status);
+        // Prompt prefills the current criterion; a bad
+        // criterion keeps the prompt up and changes nothing.
+        app.activate("act:filter");
+        assert_eq!(app.filter_prompt, Some((1, ">=20".to_string())));
+        app.filter_prompt = Some((1, ">".to_string()));
+        app.enter();
+        assert!(app.filter_prompt.is_some(), "bad criterion keeps prompt");
+        assert_eq!(app.sheet.filter_counts(), (2, 3));
+        app.escape();
+        assert!(app.filter_prompt.is_none());
+        // Checkbox criterion on column A via the prompt.
+        app.sheet.selected = CellAddr::parse("A2").unwrap();
+        app.activate("act:filter");
+        app.type_text("North,Northwest");
+        app.enter();
+        assert_eq!(app.sheet.filter_counts(), (1, 3), "Northwest/30");
+        // Clear filter restores every row.
+        app.activate("act:clear-filter");
+        assert!(app.sheet.filter.is_none());
+        assert!(!app.sheet.row_hidden(2));
+        // Visible axis: frozen prefix pinned, hidden skipped.
+        assert_eq!(visible_axis(1, 5, 4, |_| false), vec![0, 5, 6, 7]);
+        assert_eq!(
+            visible_axis(1, 0, 4, |r| r == 2),
+            vec![0, 1, 3, 4],
+            "hidden row leaves the viewport"
+        );
+        assert_eq!(visible_axis(0, 0, 3, |_| true).len(), 0);
+        // Leap-18 prompt forms through the same prompt:
+        // top:2 on Sales (20,30 visible), then the prompt
+        // prefills it and the card draws in every theme.
+        app.activate("act:filter");
+        app.sheet.selected = CellAddr::parse("B2").unwrap();
+        app.activate("act:filter");
+        app.type_text("top:2");
+        app.enter();
+        assert_eq!(app.sheet.filter_counts(), (2, 3));
+        assert!(app.status.contains("top:2"), "{}", app.status);
+        app.activate("act:filter");
+        assert_eq!(app.filter_prompt, Some((1, "top:2".to_string())));
+        // Grid draws with freeze + filter in every theme
+        // without panicking and registers the ribbon hits.
+        app.sheet.set_freeze(1, 1);
+        let text = Text::load();
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            app.kind = kind;
+            app.ribbon_tab = 4;
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert!(
+                app.hits.entries().any(|(_, id, _)| id == "act:freeze"),
+                "{kind:?} Data ribbon freeze hit"
             );
         }
     }

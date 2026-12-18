@@ -369,6 +369,68 @@ impl Block {
 
 const UNDO_CAP: usize = 100;
 
+/// Counts from [`Document::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DocumentStats {
+    pub words: usize,
+    pub chars: usize,
+    pub chars_no_spaces: usize,
+    pub sentences: usize,
+    pub paragraphs: usize,
+    pub headings: usize,
+    pub titles: usize,
+    pub list_items: usize,
+    pub tables: usize,
+    pub table_cells: usize,
+    pub reading_minutes: usize,
+    pub speaking_minutes: usize,
+}
+
+fn minutes_at_wpm(words: usize, wpm: usize) -> usize {
+    if words == 0 {
+        0
+    } else {
+        words.div_ceil(wpm).max(1)
+    }
+}
+
+fn count_sentences(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let mut has_word = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_alphanumeric() {
+            has_word = true;
+        }
+        if matches!(c, '.' | '!' | '?') {
+            // Decimal points and ellipses are not boundaries
+            // unless followed by space/end after the run.
+            let mut j = i;
+            while j < chars.len() && matches!(chars[j], '.' | '!' | '?') {
+                j += 1;
+            }
+            let boundary = j >= chars.len() || chars[j].is_whitespace();
+            let decimal = c == '.'
+                && i > 0
+                && chars[i - 1].is_ascii_digit()
+                && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit());
+            if boundary && !decimal && has_word {
+                count += 1;
+                has_word = false;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    if has_word {
+        count += 1;
+    }
+    count
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     pub title: String,
@@ -649,6 +711,121 @@ impl Document {
                 _ => None,
             })
             .collect()
+    }
+    /// Table of contents entries from Heading 1-3 blocks:
+    /// (block, level 1-3, text). Title is the document title,
+    /// not a TOC entry; empty headings are skipped (they would
+    /// render as blank TOC lines) but still counted in stats.
+    pub fn table_of_contents(&self) -> Vec<(usize, u8, String)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| match b {
+                Block::Para(p) => {
+                    let level = match p.style {
+                        ParaStyle::Heading1 => 1,
+                        ParaStyle::Heading2 => 2,
+                        ParaStyle::Heading3 => 3,
+                        _ => return None,
+                    };
+                    let text = p.text().trim().to_string();
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some((i, level, text))
+                    }
+                }
+                Block::Table(_) => None,
+            })
+            .collect()
+    }
+    /// TOC as indented plain text (two spaces per level past
+    /// the first), one entry per line. No page numbers: the
+    /// model has no true pagination, so inventing them would
+    /// be dishonest.
+    pub fn table_of_contents_text(&self) -> String {
+        self.table_of_contents()
+            .iter()
+            .map(|(_, level, text)| format!("{}{}", "  ".repeat((*level - 1) as usize), text))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    /// Insert a generated TOC (a "Contents" Heading 1 plus one
+    /// Normal paragraph per entry, indented by level) at block
+    /// `at`, as one undo step. Returns entries inserted; 0 and
+    /// no change when the document has no headings. The TOC
+    /// paragraphs are ordinary text afterwards (no live field),
+    /// so re-running after edits is the refresh path.
+    pub fn insert_table_of_contents(&mut self, at: usize) -> usize {
+        let entries = self.table_of_contents();
+        if entries.is_empty() {
+            return 0;
+        }
+        self.checkpoint();
+        let at = at.min(self.blocks.len());
+        let mut blocks: Vec<Block> = Vec::with_capacity(entries.len() + 1);
+        blocks.push(Block::Para(Paragraph::styled(
+            "Contents",
+            ParaStyle::Heading1,
+        )));
+        for (_, level, text) in &entries {
+            let mut para =
+                Paragraph::new(format!("{}{}", "  ".repeat((*level - 1) as usize), text));
+            para.level = level - 1;
+            blocks.push(Block::Para(para));
+        }
+        let count = entries.len();
+        for (offset, block) in blocks.into_iter().enumerate() {
+            self.blocks.insert(at + offset, block);
+        }
+        count
+    }
+    /// Document statistics for a status bar / properties panel.
+    /// Sentences split on `.`/`!`/`?` runs followed by space or
+    /// end (so "3.5" is not a boundary); reading time is
+    /// 200 wpm, speaking time 130 wpm, both rounded up to whole
+    /// minutes with 0 only for an empty document. Table cell
+    /// text counts toward words/chars but not paragraphs.
+    pub fn stats(&self) -> DocumentStats {
+        let mut st = DocumentStats::default();
+        for block in &self.blocks {
+            match block {
+                Block::Para(p) => {
+                    st.paragraphs += 1;
+                    match p.style {
+                        ParaStyle::Title => st.titles += 1,
+                        ParaStyle::Heading1 | ParaStyle::Heading2 | ParaStyle::Heading3 => {
+                            st.headings += 1
+                        }
+                        _ => {}
+                    }
+                    if p.list != ListKind::None {
+                        st.list_items += 1;
+                    }
+                    let text = p.text();
+                    st.words += text.split_whitespace().count();
+                    st.chars += text.chars().count();
+                    st.chars_no_spaces += text.chars().filter(|c| !c.is_whitespace()).count();
+                    st.sentences += count_sentences(&text);
+                }
+                Block::Table(t) => {
+                    st.tables += 1;
+                    st.table_cells += t.rows() * t.cols();
+                    for row in &t.cells {
+                        for cell in row {
+                            st.words += cell.split_whitespace().count();
+                            st.chars += cell.chars().count();
+                            st.chars_no_spaces +=
+                                cell.chars().filter(|c| !c.is_whitespace()).count();
+                            st.sentences += count_sentences(cell);
+                        }
+                    }
+                }
+            }
+        }
+        st.reading_minutes = minutes_at_wpm(st.words, 200);
+        st.speaking_minutes = minutes_at_wpm(st.words, 130);
+        st
     }
     /// Case-insensitive find: (block, char_start, char_end) hits.
     /// Hits are non-overlapping (replace-all applies them
@@ -1280,5 +1457,34 @@ mod tests {
         assert_eq!(p.text(), "héXllo");
         p.delete_range(0, 2);
         assert_eq!(p.text(), "Xllo");
+    }
+
+    #[test]
+    fn toc_and_stats() {
+        let mut doc = Document::new("Report");
+        doc.append_para(Paragraph::styled("Report", ParaStyle::Title));
+        doc.append_para(Paragraph::styled("Intro", ParaStyle::Heading1));
+        doc.append_para(Paragraph::new("Pi is 3.5 roughly. It ships! Really?"));
+        doc.append_para(Paragraph::styled("Details", ParaStyle::Heading2));
+        doc.append_para(Paragraph::styled("", ParaStyle::Heading3));
+        let toc = doc.table_of_contents();
+        assert_eq!(toc.len(), 2);
+        assert_eq!(toc[0].1, 1);
+        assert_eq!(toc[1], (4, 2, "Details".to_string()));
+        assert_eq!(doc.table_of_contents_text(), "Intro\n  Details");
+        let st = doc.stats();
+        assert_eq!(st.headings, 3);
+        assert_eq!(st.titles, 1);
+        assert_eq!(st.sentences, 6); // Report, Intro, 3 in body, Details
+        assert!(st.words >= 10);
+        assert_eq!(st.reading_minutes, 1);
+        let before = doc.blocks.len();
+        assert_eq!(doc.insert_table_of_contents(1), 2);
+        assert_eq!(doc.blocks.len(), before + 3);
+        assert_eq!(doc.para(1).unwrap().text(), "Contents");
+        assert!(doc.undo());
+        assert_eq!(doc.blocks.len(), before);
+        let empty = Document::new("x");
+        assert_eq!(empty.stats().reading_minutes, 0);
     }
 }

@@ -311,6 +311,24 @@ impl App {
     fn with_home(theme: Theme, home: PathBuf) -> Self {
         let catalog = builtin_catalog();
         let mut store = Store::new();
+        // Crash recovery first (Leap-17 GUI wiring): a journal
+        // left by an interrupted verified install is reconciled
+        // before state is read, so the GUI never shows the
+        // pre-crash version while verified bytes sit installed
+        // (or claims bytes that never landed). Refusals keep
+        // the journal and block new installs at begin time.
+        let mut recovery_note: Option<String> = None;
+        if txn_path(&home).is_file() {
+            match recover_installs(&home, now_unix()) {
+                Ok((report, _)) => recovery_note = Some(report.summary()),
+                Err(e) => {
+                    recovery_note = Some(format!(
+                        "install recovery failed: {e}; journal kept, new installs will refuse until it is resolved"
+                    ));
+                }
+            }
+        }
+        let recovered = recovery_note.is_some();
         let (state, persisted, state_blocked, state_note) = match load_state(&home) {
             Ok(Some(state)) => {
                 for (id, version) in &state.installed {
@@ -321,6 +339,12 @@ impl App {
                     state_path(&home).display()
                 );
                 (state, true, false, Some(note))
+            }
+            Ok(None) if recovered => {
+                // Recovery ran but no state file exists (e.g.
+                // rolled back a first install): show the real
+                // empty state, never the preview seed.
+                (StoreState::default(), true, false, recovery_note.clone())
             }
             Ok(None) => {
                 // Preview seed state so every lifecycle chip is
@@ -377,6 +401,12 @@ impl App {
             ),
             None => "Local catalog · simulated downloads (no remote store configured) · no purchases, no telemetry".into(),
             },
+        };
+        let status = match &recovery_note {
+            Some(note) if !status.contains(note.as_str()) => {
+                format!("{note} - {status}")
+            }
+            _ => status,
         };
         Self {
             theme,
@@ -1593,6 +1623,32 @@ impl App {
         }
         let app_id = manifest_entry.app_id.clone();
         let target = manifest_entry.version.clone();
+        if self.state_blocked {
+            self.status =
+                "Store state file is malformed; refusing to install until it is fixed.".into();
+            return false;
+        }
+        // Transaction journal first (Leap-17): pin the signed
+        // entry's hash/size before any byte moves, so a crash
+        // mid-download/install is recoverable on next launch.
+        // A pending journal (unresolved earlier crash) refuses
+        // the new install instead of overwriting the evidence.
+        let journal_from = self.state.installed.get(&app_id).cloned();
+        let journaled = journal_from.as_ref() != Some(&target);
+        if journaled {
+            let txn = InstallTxn {
+                app_id: app_id.clone(),
+                from_version: journal_from,
+                to_version: target.clone(),
+                sha256_hex: manifest_entry.sha256_hex.to_ascii_lowercase(),
+                size_bytes: manifest_entry.size_bytes,
+                started_unix: now_unix(),
+            };
+            if let Err(e) = begin_install(&self.home, &txn) {
+                self.status = format!("Refusing to start install for {app_id} v{target}: {e}");
+                return false;
+            }
+        }
         let installed_version = self.store.state(&app_id).installed_version().cloned();
         let request = match &kind {
             DownloadKind::Install => StoreEvent::RequestInstall {
@@ -1605,6 +1661,9 @@ impl App {
             },
         };
         if let Err(e) = self.store.apply(&app_id, request) {
+            if journaled {
+                let _ = abort_install(&self.home, &app_id, &target);
+            }
             self.status = format!("Refusing to start download for {app_id} v{target}: {e}");
             return false;
         }
@@ -2651,6 +2710,34 @@ impl App {
         });
     }
 
+    /// Close out the install journal after a failed/cancelled
+    /// verified download (Leap-17): abort when nothing
+    /// recoverable landed; if verified bytes did land, run
+    /// recovery so the install is recorded, and sync the GUI
+    /// state with the recovered record. Returns a status
+    /// suffix (empty when the journal simply cleared).
+    fn abort_or_recover(&mut self, app_id: &str, target: Option<&Version>) -> String {
+        let Some(target) = target else {
+            return " Install journal kept (target version unknown); recovery will reconcile on next launch."
+                .into();
+        };
+        match abort_install(&self.home, app_id, target) {
+            Ok(_) => String::new(),
+            Err(abort_err) => match recover_installs(&self.home, now_unix()) {
+                Ok((report, Some(state))) => {
+                    if let Some(installed) = state.installed.get(app_id).cloned() {
+                        self.store.set_installed(app_id, installed);
+                    }
+                    self.state = state;
+                    self.persisted = true;
+                    format!(" {}", report.summary())
+                }
+                Ok((report, None)) => format!(" {}", report.summary()),
+                Err(e) => format!(" Install journal kept ({abort_err}); recovery failed: {e}"),
+            },
+        }
+    }
+
     fn poll_remote(&mut self) {
         // Drain first: handling a message mutates self (persist).
         let msgs: Vec<RemoteMsg> = match &self.remote_rx {
@@ -2736,6 +2823,19 @@ impl App {
                             | InstallState::Verifying { .. }
                             | InstallState::Installing { .. }
                     );
+                    // The journal's to-version, for commit/abort
+                    // below (Leap-17): state machine target, or
+                    // the signed manifest entry as fallback.
+                    let txn_target = match self.store.state(&id) {
+                        InstallState::Downloading { target, .. }
+                        | InstallState::Verifying { target, .. }
+                        | InstallState::Installing { target, .. } => Some(target.clone()),
+                        _ => self
+                            .remote_manifest
+                            .as_ref()
+                            .and_then(|m| m.entry(&id))
+                            .map(|e| e.version.clone()),
+                    };
                     match result {
                         Ok(path) => {
                             // Bytes were SHA-256 verified before
@@ -2759,40 +2859,66 @@ impl App {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs() as i64)
                                 .unwrap_or(0);
+                            // Commit the journal only once state
+                            // recording the to-version is saved;
+                            // if saving failed the journal stays
+                            // and next launch rolls forward.
+                            let mut journal_note = String::new();
                             match (&kind, target) {
                                 (DownloadKind::Rollback { from }, Some(version)) => {
                                     self.state.record_rollback(&id, version.clone(), now);
                                     if self.persist() {
+                                        if let Err(e) = commit_install(&self.home, &id, &version) {
+                                            journal_note = format!(
+                                                " Install journal not cleared ({e}); recovery will reconcile on next launch."
+                                            );
+                                        }
                                         self.status = format!(
                                             "Rolled back {id} v{from} -> v{version}: verified artifact at {path}; recorded in version history"
                                         );
                                     } else {
+                                        journal_note =
+                                            " Install journal kept; recovery on next launch will record it."
+                                                .into();
                                         self.status = format!(
                                             "Rolled back {id} v{from} -> v{version} at {path}, but saving store state failed; history may not survive restart"
                                         );
                                     }
                                 }
                                 (_, Some(version)) => {
-                                    self.state.record_install(&id, version, now);
+                                    self.state.record_install(&id, version.clone(), now);
                                     if self.persist() {
+                                        if let Err(e) = commit_install(&self.home, &id, &version) {
+                                            journal_note = format!(
+                                                " Install journal not cleared ({e}); recovery will reconcile on next launch."
+                                            );
+                                        }
                                         self.status = if was_cancelled {
                                             format!("Cancel arrived after install; verified artifact installed at {path}")
                                         } else {
                                             format!("Installed verified artifact at {path}")
                                         };
                                     } else {
+                                        journal_note =
+                                            " Install journal kept; recovery on next launch will record it."
+                                                .into();
                                         self.status = format!(
                                             "Installed verified artifact at {path}, but saving store state failed; it may not survive restart"
                                         );
                                     }
                                 }
                                 (_, None) => {
+                                    journal_note =
+                                        " Install journal kept (target version unknown); recovery will reconcile on next launch."
+                                            .into();
                                     self.status = format!("Installed verified artifact at {path}");
                                 }
                             }
+                            self.status.push_str(&journal_note);
                         }
                         Err(e) if was_cancelled && e.contains("cancelled") => {
-                            self.status = format!("Cancelled {id}; nothing was installed.");
+                            let note = self.abort_or_recover(&id, txn_target.as_ref());
+                            self.status = format!("Cancelled {id}; nothing was installed.{note}");
                         }
                         Err(e) => {
                             let stage = if e.contains("hash mismatch") || e.contains("signature") {
@@ -2810,11 +2936,14 @@ impl App {
                             );
                             // Nothing was recorded: the version
                             // that was installed stays installed.
+                            let note = self.abort_or_recover(&id, txn_target.as_ref());
                             self.status = match &kind {
                                 DownloadKind::Rollback { from } => format!(
-                                    "Rollback failed: {e}; v{from} remains installed and history is unchanged"
+                                    "Rollback failed: {e}; v{from} remains installed and history is unchanged{note}"
                                 ),
-                                DownloadKind::Install => format!("Download failed: {e}"),
+                                DownloadKind::Install => {
+                                    format!("Download failed: {e}{note}")
+                                }
                             };
                         }
                     }
@@ -5211,7 +5340,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let installed = installed_set(args)?;
-            let (manifest, offers, freshness) = check_remote_updates_gated(
+            let report = check_remote_updates_gated_report(
                 &client,
                 &config,
                 &installed,
@@ -5221,6 +5350,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 now,
             )
             .map_err(|e| e.to_string())?;
+            println!("source: {}", report.source_label());
+            let (manifest, offers, freshness) = (report.manifest, report.offers, report.freshness);
             if manifest.effective_rollout_percent() < 100 {
                 // Stable bucket for the wave; persisted with the
                 // accepted-manifest clock below, never transmitted.
@@ -7204,5 +7335,90 @@ mod gui_wiring_tests {
             "{}",
             offline_bundle_detail(&app, "com.example.app")
         );
+    }
+
+    #[test]
+    fn gui_recovers_interrupted_install_and_refuses_pending_journal() {
+        let dir = std::env::temp_dir().join(format!("crabby-store-gui-txn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        save_state(&dir, &state).unwrap();
+        // Crash after the verified artifact landed, before the
+        // state save: journal + artifact, state still 0.1.3.
+        let bytes = b"new-bytes";
+        begin_install(
+            &dir,
+            &InstallTxn {
+                app_id: "com.crabbyfiles.files".into(),
+                from_version: Some(v("0.1.3")),
+                to_version: v("0.1.4"),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
+                size_bytes: bytes.len() as u64,
+                started_unix: 200,
+            },
+        )
+        .unwrap();
+        let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.4");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("artifact.bin"), bytes).unwrap();
+        // GUI load recovers: rolls forward, records, clears.
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert!(
+            app.status.contains("recovered interrupted install"),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|x| x.raw.as_str()),
+            Some("0.1.4")
+        );
+        assert_eq!(
+            load_state(&dir).unwrap().unwrap().installed["com.crabbyfiles.files"],
+            v("0.1.4")
+        );
+        assert!(pending_txn(&dir).unwrap().is_none());
+        // A pending (unresolved) journal refuses a new verified
+        // install at begin time; nothing downloads.
+        begin_install(
+            &dir,
+            &InstallTxn {
+                app_id: "com.crabbyfiles.files".into(),
+                from_version: Some(v("0.1.4")),
+                to_version: v("0.1.5"),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(b"next")),
+                size_bytes: 4,
+                started_unix: 300,
+            },
+        )
+        .unwrap();
+        let entry = ManifestEntry {
+            app_id: "com.crabbyfiles.files".into(),
+            version: v("0.1.6"),
+            size_bytes: 4,
+            sha256_hex: hex_encode(&foundation::crypto::sha256(b"next")),
+            url: "https://example.invalid/files.bin".into(),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+            security_floor: None,
+            revoked: Vec::new(),
+            depends_on: Vec::new(),
+            conflicts_with: Vec::new(),
+        };
+        assert!(!app.start_verified_download(entry, DownloadKind::Install));
+        assert!(app.status.contains("already pending"), "{}", app.status);
+        assert!(app.real_downloading.is_empty());
+        assert!(pending_txn(&dir).unwrap().is_some(), "journal preserved");
+        // Abort path used on failure/cancel clears it (nothing
+        // landed for 0.1.5).
+        let note = app.abort_or_recover("com.crabbyfiles.files", Some(&v("0.1.5")));
+        assert!(note.is_empty(), "{note}");
+        assert!(pending_txn(&dir).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

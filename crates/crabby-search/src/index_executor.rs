@@ -32,9 +32,13 @@
 //!
 //! Honest limits: mtime+size change detection misses in-place
 //! edits that preserve both (same blind spot `file_search`
-//! documents; a full rebuild covers it). No watcher: the host
-//! arms the planner's `next_run_at` timer. No telemetry; the
-//! manifest contains only paths the user chose to index.
+//! documents; a full rebuild covers it). The host half
+//! ([`IndexHost`]) arms the planner's `next_run_at` timer and
+//! polls a bounded directory-mtime signature as its watcher
+//! (pure Rust, no inotify/FSEvents dependency; labelled
+//! polling, never claimed as OS notifications). No
+//! telemetry; the manifest contains only paths the user
+//! chose to index.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -550,6 +554,229 @@ pub fn query_manifests(roots: &[ManagedRoot], query: &str, limit: usize) -> Vec<
     hits
 }
 
+// ---------- host: watcher + next_run_at arming ----------
+
+/// How often the host polls root signatures for changes.
+pub const WATCH_POLL_SECS: i64 = 5;
+/// Quiet period after the last detected change before the
+/// maintenance run fires, so a burst of writes (an unzip, a
+/// build) coalesces into one run.
+pub const WATCH_DEBOUNCE_SECS: i64 = 10;
+/// Directory entries folded into one root signature.
+pub const MAX_SIGNATURE_DIRS: usize = 512;
+/// Fallback re-arm when a plan carries no next_run_at (all
+/// roots acted or unavailable): retry on the stale cadence,
+/// never busy-loop.
+pub const MIN_REARM_SECS: i64 = 60;
+
+/// Bounded signature of a root: (relative dir, mtime) for
+/// the root and its subdirectories, depth-capped, symlinks
+/// never followed. Directory mtimes move on create/delete/
+/// rename inside them, which is what an index refresh needs
+/// to notice; in-place content edits are caught by the
+/// scheduled stale run's size+mtime diff, not the watcher,
+/// and the label says so.
+pub fn root_signature(root: &Path) -> Vec<(String, i64)> {
+    let mut out: Vec<(String, i64)> = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+    while let Some((dir, rel, depth)) = stack.pop() {
+        if out.len() >= MAX_SIGNATURE_DIRS {
+            break;
+        }
+        let mtime = std::fs::metadata(&dir)
+            .and_then(|md| md.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        out.push((rel.clone(), mtime));
+        if depth >= 4 {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for child in children {
+            let Ok(ft) = child.file_type() else { continue };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let name = child.file_name().to_string_lossy().into_owned();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            stack.push((child.path(), child_rel, depth + 1));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// What one host tick did, for the status line / log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostTick {
+    /// Nothing due; next run armed at the given time.
+    Armed { next_run_at: Option<i64> },
+    /// A change was seen; run scheduled after the debounce.
+    ChangeDetected { run_at: i64 },
+    /// Maintenance ran; summary + re-armed time.
+    Ran {
+        summary: String,
+        next_run_at: Option<i64>,
+    },
+}
+
+/// The long-lived host the overlay/shell drives: managed
+/// roots + policy + the armed timer + watcher signatures.
+/// `tick(now, conditions)` is the whole contract: call it
+/// on the UI loop's existing timeout, it polls signatures
+/// at most every [`WATCH_POLL_SECS`], runs maintenance when
+/// the armed time passes or a debounced change settles, and
+/// re-arms from the executed plan's `next_run_at`.
+pub struct IndexHost {
+    pub roots: Vec<ManagedRoot>,
+    pub policy: MaintenancePolicy,
+    next_run_at: Option<i64>,
+    signatures: Vec<Vec<(String, i64)>>,
+    last_poll_at: i64,
+    dirty_since: Option<i64>,
+    pub last_summary: String,
+}
+
+impl IndexHost {
+    pub fn new(roots: Vec<ManagedRoot>, policy: MaintenancePolicy) -> Self {
+        let signatures = roots.iter().map(|r| root_signature(&r.root)).collect();
+        Self {
+            roots,
+            policy,
+            // Due immediately: the first tick plans against
+            // real disk state and arms from the result.
+            next_run_at: Some(0),
+            signatures,
+            last_poll_at: i64::MIN / 2,
+            dirty_since: None,
+            last_summary: "index host not run yet".into(),
+        }
+    }
+
+    pub fn next_run_at(&self) -> Option<i64> {
+        self.next_run_at
+    }
+    /// Seconds until the armed run (None = nothing armed,
+    /// 0 = due now). The host loop can sleep this long.
+    pub fn arm_in_secs(&self, now: i64) -> Option<i64> {
+        self.next_run_at.map(|at| (at - now).max(0))
+    }
+    pub fn dirty(&self) -> bool {
+        self.dirty_since.is_some()
+    }
+
+    fn refresh_signatures(&mut self) {
+        self.signatures = self.roots.iter().map(|r| root_signature(&r.root)).collect();
+    }
+
+    /// One host tick. Conditions carry the caller's clock /
+    /// battery / disk facts; `now` must match
+    /// `conditions.now`.
+    pub fn tick(&mut self, now: i64, conditions: MaintenanceConditions) -> HostTick {
+        // Watcher poll (bounded cadence).
+        if now.saturating_sub(self.last_poll_at) >= WATCH_POLL_SECS {
+            self.last_poll_at = now;
+            let fresh: Vec<Vec<(String, i64)>> =
+                self.roots.iter().map(|r| root_signature(&r.root)).collect();
+            if fresh != self.signatures {
+                self.signatures = fresh;
+                if self.dirty_since.is_none() {
+                    self.dirty_since = Some(now);
+                    return HostTick::ChangeDetected {
+                        run_at: now + WATCH_DEBOUNCE_SECS,
+                    };
+                }
+                // Still changing: extend the quiet period.
+                self.dirty_since = Some(now);
+            }
+        }
+        let change_due = self
+            .dirty_since
+            .map(|since| now.saturating_sub(since) >= WATCH_DEBOUNCE_SECS)
+            .unwrap_or(false);
+        let timer_due = self.next_run_at.map(|at| now >= at).unwrap_or(false);
+        if !change_due && !timer_due {
+            return HostTick::Armed {
+                next_run_at: match (self.next_run_at, self.dirty_since) {
+                    (Some(at), Some(since)) => Some(at.min(since + WATCH_DEBOUNCE_SECS)),
+                    (Some(at), None) => Some(at),
+                    (None, Some(since)) => Some(since + WATCH_DEBOUNCE_SECS),
+                    (None, None) => None,
+                },
+            };
+        }
+        let (plan, report) = run_maintenance(&mut self.roots, &self.policy, conditions);
+        self.dirty_since = None;
+        self.refresh_signatures();
+        self.last_poll_at = now;
+        // Re-arm: the plan's next stale time when it has one,
+        // else the stale cadence from now (floored so a
+        // pathological policy cannot busy-loop the host).
+        let fallback = now + self.policy.stale_after_secs.max(MIN_REARM_SECS);
+        self.next_run_at = Some(match plan.next_run_at {
+            Some(at) if at > now => at,
+            _ => fallback,
+        });
+        self.last_summary = format!("{}; {}", plan.summary(), report.summary());
+        HostTick::Ran {
+            summary: self.last_summary.clone(),
+            next_run_at: self.next_run_at,
+        }
+    }
+
+    /// Status line: armed time + watcher state, honestly
+    /// labelled as polling.
+    pub fn status_line(&self, now: i64) -> String {
+        let armed = match self.arm_in_secs(now) {
+            Some(0) => "due now".to_string(),
+            Some(secs) => format!("next run in {secs}s"),
+            None => "no run armed".to_string(),
+        };
+        let watch = if self.dirty() {
+            "change detected, debouncing"
+        } else {
+            "watching (polling)"
+        };
+        format!(
+            "Index: {} root(s), {armed}, {watch}. {}",
+            self.roots.len(),
+            self.last_summary
+        )
+    }
+}
+
+/// Default manifest path for a root label under a state dir:
+/// label sanitized to a file name, never a path escape.
+pub fn manifest_path_for(state_dir: &Path, label: &str) -> PathBuf {
+    let safe: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let safe = if safe.trim_matches('-').is_empty() {
+        "root".to_string()
+    } else {
+        safe
+    };
+    state_dir.join(format!("{safe}.manifest"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +938,87 @@ mod tests {
         assert_eq!(report.roots[0].action, RootAction::Unavailable);
         assert_eq!(roots[0].manifest.entries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn host_arms_runs_and_rearms() {
+        let dir = temp_root("host");
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let state = temp_root("host-state");
+        let manifest = state.join("docs.manifest");
+        let root = ManagedRoot::open("docs", RootKind::Documents, dir.clone(), manifest);
+        let mut host = IndexHost::new(vec![root], MaintenancePolicy::default());
+        assert_eq!(host.arm_in_secs(1_000), Some(0), "due immediately");
+        let cond = MaintenanceConditions {
+            now: 1_000,
+            ..Default::default()
+        };
+        match host.tick(1_000, cond) {
+            HostTick::Ran { next_run_at, .. } => {
+                let at = next_run_at.expect("re-armed");
+                assert!(at > 1_000, "next run in the future: {at}");
+            }
+            other => panic!("expected Ran, got {other:?}"),
+        }
+        assert_eq!(host.roots[0].manifest.entries.len(), 1);
+        // Not due again right away.
+        let cond = MaintenanceConditions {
+            now: 1_010,
+            ..Default::default()
+        };
+        assert!(matches!(host.tick(1_010, cond), HostTick::Armed { .. }));
+        assert!(host.status_line(1_010).contains("polling"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_watcher_debounces_changes() {
+        let dir = temp_root("watch");
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        let state = temp_root("watch-state");
+        let manifest = state.join("docs.manifest");
+        let root = ManagedRoot::open("docs", RootKind::Documents, dir.clone(), manifest);
+        let mut host = IndexHost::new(vec![root], MaintenancePolicy::default());
+        let cond = |now| MaintenanceConditions {
+            now,
+            ..Default::default()
+        };
+        assert!(matches!(
+            host.tick(2_000, cond(2_000)),
+            HostTick::Ran { .. }
+        ));
+        // New file in a new subdir moves the signature.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "two").unwrap();
+        let poll_at = 2_000 + WATCH_POLL_SECS + 1;
+        match host.tick(poll_at, cond(poll_at)) {
+            HostTick::ChangeDetected { run_at } => {
+                assert_eq!(run_at, poll_at + WATCH_DEBOUNCE_SECS);
+            }
+            other => panic!("expected ChangeDetected, got {other:?}"),
+        }
+        assert!(host.dirty());
+        // Inside the debounce window: armed, not run.
+        let early = poll_at + 2;
+        assert!(matches!(
+            host.tick(early, cond(early)),
+            HostTick::Armed { .. }
+        ));
+        // After the quiet period the run lands and indexes b.txt.
+        let due = poll_at + WATCH_DEBOUNCE_SECS + 1;
+        assert!(matches!(host.tick(due, cond(due)), HostTick::Ran { .. }));
+        assert!(!host.dirty());
+        assert!(host.roots[0].manifest.entries.contains_key("sub/b.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_path_is_sanitized() {
+        let p = manifest_path_for(Path::new("/state"), "../etc/passwd");
+        assert_eq!(p.parent(), Some(Path::new("/state")));
+        assert!(!p.to_string_lossy().contains(".."));
+        assert_eq!(
+            manifest_path_for(Path::new("/state"), "///"),
+            Path::new("/state/root.manifest")
+        );
     }
 }

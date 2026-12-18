@@ -772,6 +772,41 @@ impl AgentApi {
         Ok(estimate_drift(samples))
     }
 
+    /// Next cron fire time (Leap-7), read-gated.
+    pub fn cron_next(
+        &self,
+        expr: &str,
+        after_unix: i64,
+        offset_min: i32,
+    ) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::cron_next_after(expr, after_unix, offset_min))
+    }
+
+    /// Jet-lag adjustment plan (Leap-7), read-gated.
+    pub fn jetlag(
+        &self,
+        from_offset_min: i32,
+        to_offset_min: i32,
+    ) -> Result<Option<crate::leap7::JetlagPlan>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::jetlag_plan(from_offset_min, to_offset_min))
+    }
+
+    /// Greenwich mean sidereal time in degrees (Leap-7),
+    /// read-gated.
+    pub fn gmst(&self, now_unix: i64) -> Result<Option<f64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::gmst_deg(now_unix))
+    }
+
+    /// RFC 3339 formatting at a fixed offset (Leap-7),
+    /// read-gated.
+    pub fn rfc3339(&self, unix_secs: i64, offset_min: i32) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        Ok(crate::leap7::format_rfc3339(unix_secs, offset_min, true))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,

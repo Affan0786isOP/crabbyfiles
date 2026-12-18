@@ -10,6 +10,21 @@
 //! shipping a guest-side agent remain owed, and nothing here
 //! spawns QEMU or a guest binary.
 //!
+//! File transfer (opt-in, see [`ServeFileOptions`]) receives
+//! guest files into a configured inbox and offers host files
+//! one at a time; storage/digest failures abort that transfer
+//! with a reason, never the session, and nothing is stored
+//! under an offered name until size and SHA-256 verify.
+//! When the guest also negotiates `caps::FILE_RESUME`, a
+//! receive interrupted by EOF, a transport error, or a guest
+//! abort retains its partial bytes in the inbox (reported as
+//! retained, never as stored) and a re-offer of the same
+//! file is answered `FileResume` from the retained offset;
+//! a guest resume request for a host file likewise seeks
+//! the sender so only the suffix crosses. Without the cap,
+//! partials are cleaned up and transfers start at 0, as
+//! before.
+//!
 //! Safety rules, enforced before any allocation is trusted:
 //! the 4-byte length header is checked against
 //! [`MAX_FRAME_BYTES`] before the payload buffer exists, every
@@ -21,19 +36,26 @@
 //! EOF exactly at a frame boundary after the hello is a clean
 //! disconnect; EOF mid-frame or before the hello is an error.
 
+use crate::file_transfer::{FileReceiver, FileSender};
 use crate::guest_agent::{
-    decode_frame, encode_message, AgentMessage, AgentSession, SessionState, MAX_FRAME_BYTES,
+    caps, decode_frame, encode_message, AgentMessage, AgentSession, FileTransferPolicy,
+    SessionState, MAX_FRAME_BYTES,
 };
 use crate::vm::ClipboardPolicy;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 
 /// Default per-session inbound message cap. At the 1 MiB
 /// frame cap this still bounds total inbound bytes; callers
-/// running a real channel pass their own limit.
+/// running a real channel pass their own limit. File chunks
+/// count toward it, so a caller receiving large files raises
+/// it (a 512 MiB file at 256 KiB chunks is 2048 frames).
 pub const DEFAULT_MAX_MESSAGES: usize = 100_000;
 
 /// What one served session did, for the caller's report.
-/// Counts only — message contents are never retained.
+/// Counts and base names only — message contents are never
+/// retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransportReport {
     pub messages: usize,
@@ -43,6 +65,93 @@ pub struct TransportReport {
     /// cleanly at a frame boundary after the hello.
     pub clean_close: bool,
     pub final_state: SessionState,
+    /// Guest -> host files verified and stored in the inbox.
+    pub files_received: Vec<String>,
+    /// Host -> guest files the guest confirmed stored.
+    pub files_sent: Vec<String>,
+    /// Transfers aborted by either side (policy, storage,
+    /// digest, or guest refusal), counted once each. A
+    /// receive suspended for resume is not counted here; it
+    /// is listed in `files_retained_for_resume` instead.
+    pub files_aborted: usize,
+    /// Receives interrupted before completion whose partial
+    /// bytes were retained in the inbox for a later resume
+    /// (only when resume was negotiated): `(name, retained
+    /// bytes, total size)`. These files were NOT stored
+    /// under their offered name.
+    pub files_retained_for_resume: Vec<(String, u64, u64)>,
+    /// Host -> guest files the guest resumed from a retained
+    /// offset: `(name, resumed-from offset)`. Only non-zero
+    /// offsets are listed; the file still counts in
+    /// `files_sent` once the guest confirms storage.
+    pub files_sent_resumed_from: Vec<(String, u64)>,
+}
+
+/// Suspend one interrupted receiver for a later resume when
+/// resume was negotiated and it holds bytes worth keeping;
+/// otherwise abort it (partial removed), as before resume
+/// existed. Returns a suspend failure to report: the
+/// partial is still retained then, but its sidecar may read
+/// active and refuse a later begin until an operator
+/// clears it, so it is not listed as cleanly retained.
+fn retain_or_abort(
+    receiver: FileReceiver,
+    resume_negotiated: bool,
+    retained: &mut Vec<(String, u64, u64)>,
+) -> Option<String> {
+    if resume_negotiated && receiver.received() > 0 {
+        let entry = (
+            receiver.name().to_string(),
+            receiver.received(),
+            receiver.size(),
+        );
+        match receiver.suspend() {
+            Ok(()) => {
+                retained.push(entry);
+                None
+            }
+            Err(reason) => Some(format!(
+                "retaining {} ({} of {} bytes) for resume failed: {reason}",
+                entry.0, entry.1, entry.2
+            )),
+        }
+    } else {
+        receiver.abort();
+        None
+    }
+}
+
+/// Honest suffix for an error that leaves retained partials
+/// behind: they are resumable, never stored.
+fn retained_note(retained: &[(String, u64, u64)]) -> String {
+    if retained.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = retained
+        .iter()
+        .map(|(name, kept, size)| format!("{name} ({kept} of {size} bytes)"))
+        .collect();
+    format!("; retained for resume, not stored: {}", parts.join(", "))
+}
+
+/// File-transfer configuration for [`serve_session_with_files`].
+/// Both directions opt-in: no `inbox` = guest offers aborted
+/// with a reason; empty `send_files` = nothing offered.
+#[derive(Clone, Debug)]
+pub struct ServeFileOptions {
+    pub policy: FileTransferPolicy,
+    pub inbox: Option<PathBuf>,
+    pub send_files: Vec<PathBuf>,
+}
+
+impl Default for ServeFileOptions {
+    fn default() -> Self {
+        Self {
+            policy: FileTransferPolicy::disabled(),
+            inbox: None,
+            send_files: Vec::new(),
+        }
+    }
 }
 
 fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, String> {
@@ -79,7 +188,8 @@ fn send<W: Write>(writer: &mut W, msg: &AgentMessage) -> Result<(), String> {
 /// stream. `on_message` is called with each accepted message
 /// (for logging/reporting); it cannot influence validation.
 /// Returns the report on clean close, or the refusal reason
-/// after sending one best-effort `Error` frame.
+/// after sending one best-effort `Error` frame. File transfer
+/// is disabled; see [`serve_session_with_files`].
 pub fn serve_session<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -87,28 +197,84 @@ pub fn serve_session<R: Read, W: Write>(
     max_messages: usize,
     on_message: &mut dyn FnMut(&AgentMessage),
 ) -> Result<TransportReport, String> {
+    serve_session_with_files(
+        reader,
+        writer,
+        policy,
+        &ServeFileOptions::default(),
+        max_messages,
+        on_message,
+    )
+}
+
+/// [`serve_session`] plus file transfer: guest offers are
+/// received into `files.inbox` (accepted only when the inbox
+/// is configured and the receiver can begin; otherwise
+/// aborted with a reason the guest can log), and each path in
+/// `files.send_files` is offered host -> guest one at a time
+/// after the hello, streaming on the guest's accept and
+/// counting as sent only on its `FileStored`. A guest abort
+/// of a sent file is recorded and the next file is offered;
+/// it does not kill the session. Receiver storage/digest
+/// failures abort that transfer, not the session; protocol
+/// violations still end it.
+pub fn serve_session_with_files<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    max_messages: usize,
+    on_message: &mut dyn FnMut(&AgentMessage),
+) -> Result<TransportReport, String> {
+    // Open (and hash) send files before the session starts so
+    // a bad path fails fast, not mid-handshake.
+    let mut senders = Vec::new();
+    for path in &files.send_files {
+        senders.push(FileSender::open(path, files.policy.max_file_bytes)?);
+    }
     let mut session = AgentSession::new();
-    let mut messages = 0usize;
-    let mut peak_windows = 0usize;
+    let mut state = ServeState {
+        messages: 0,
+        peak_windows: 0,
+        files_received: Vec::new(),
+        files_sent: Vec::new(),
+        files_aborted: 0,
+        files_retained_for_resume: Vec::new(),
+        files_sent_resumed_from: Vec::new(),
+        suspend_errors: Vec::new(),
+    };
     let result = serve_loop(
         reader,
         writer,
         policy,
+        files,
+        senders,
         max_messages,
         on_message,
         &mut session,
-        &mut messages,
-        &mut peak_windows,
+        &mut state,
     );
     match result {
         Ok(clean_close) => Ok(TransportReport {
-            messages,
+            messages: state.messages,
             negotiated_caps: session.negotiated_caps(),
-            peak_windows,
+            peak_windows: state.peak_windows,
             clean_close,
             final_state: session.state(),
+            files_received: state.files_received,
+            files_sent: state.files_sent,
+            files_aborted: state.files_aborted,
+            files_retained_for_resume: state.files_retained_for_resume,
+            files_sent_resumed_from: state.files_sent_resumed_from,
         }),
         Err(reason) => {
+            let mut reason = format!(
+                "{reason}{}",
+                retained_note(&state.files_retained_for_resume)
+            );
+            if !state.suspend_errors.is_empty() {
+                reason.push_str(&format!("; {}", state.suspend_errors.join("; ")));
+            }
             // One best-effort error frame; the guest may
             // already be gone, so a failed write changes
             // nothing about the refusal.
@@ -124,19 +290,87 @@ pub fn serve_session<R: Read, W: Write>(
     }
 }
 
+#[derive(Default)]
+struct ServeState {
+    messages: usize,
+    peak_windows: usize,
+    files_received: Vec<String>,
+    files_sent: Vec<String>,
+    files_aborted: usize,
+    files_retained_for_resume: Vec<(String, u64, u64)>,
+    files_sent_resumed_from: Vec<(String, u64)>,
+    suspend_errors: Vec<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_loop<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    senders: Vec<FileSender>,
     max_messages: usize,
     on_message: &mut dyn FnMut(&AgentMessage),
     session: &mut AgentSession,
-    messages: &mut usize,
-    peak_windows: &mut usize,
+    state: &mut ServeState,
 ) -> Result<bool, String> {
+    // Receivers live in the wrapper so every inner exit —
+    // clean EOF, shutdown, transport/protocol error, message
+    // cap — passes the same cleanup: an interrupted receive
+    // is suspended for resume when the cap was negotiated,
+    // instead of being dropped and deleted.
+    let mut receivers: BTreeMap<u32, FileReceiver> = BTreeMap::new();
+    let result = serve_loop_inner(
+        reader,
+        writer,
+        policy,
+        files,
+        senders,
+        max_messages,
+        on_message,
+        session,
+        state,
+        &mut receivers,
+    );
+    let resume_negotiated = session.negotiated_caps() & caps::FILE_RESUME != 0;
+    for (_, receiver) in std::mem::take(&mut receivers) {
+        if let Some(error) = retain_or_abort(
+            receiver,
+            resume_negotiated,
+            &mut state.files_retained_for_resume,
+        ) {
+            state.suspend_errors.push(error);
+        }
+    }
+    match result {
+        Ok(_) if !state.suspend_errors.is_empty() => Err(state.suspend_errors.join("; ")),
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_loop_inner<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    mut senders: Vec<FileSender>,
+    max_messages: usize,
+    on_message: &mut dyn FnMut(&AgentMessage),
+    session: &mut AgentSession,
+    state: &mut ServeState,
+    receivers: &mut BTreeMap<u32, FileReceiver>,
+) -> Result<bool, String> {
+    // Host -> guest send queue: one active transfer at a time,
+    // offered after the hello-ack. Ids start high so they do
+    // not collide with a guest that counts from 1 (collision
+    // is still validated, never assumed away).
+    let mut next_send_id: u32 = 0x8000_0000;
+    let mut active_send: Option<(u32, FileSender, u64)> = None;
+    let mut send_queue: std::collections::VecDeque<FileSender> = senders.drain(..).collect();
+
     loop {
-        if *messages >= max_messages {
+        if state.messages >= max_messages {
             return Err(format!(
                 "session message cap of {max_messages} reached; closing"
             ));
@@ -168,13 +402,239 @@ fn serve_loop<R: Read, W: Write>(
         }
         let (msg, consumed) = decode_frame(&frame)?;
         debug_assert_eq!(consumed, frame.len());
-        let ack = session.accept(&msg, policy)?;
-        *messages += 1;
-        *peak_windows = (*peak_windows).max(session.open_windows());
+        let ack = session.accept(&msg, policy, &files.policy)?;
+        state.messages += 1;
+        state.peak_windows = state.peak_windows.max(session.open_windows());
         on_message(&msg);
         if let Some(ack) = ack {
             send(writer, &ack)?;
         }
+
+        match &msg {
+            AgentMessage::FileOffer {
+                transfer_id,
+                name,
+                size,
+                sha256,
+                ..
+            } => {
+                let reply = match &files.inbox {
+                    Some(inbox) => match FileReceiver::begin_with_resume(
+                        inbox,
+                        *transfer_id,
+                        name,
+                        *size,
+                        *sha256,
+                        files.policy.max_file_bytes,
+                        session.negotiated_caps() & caps::FILE_RESUME != 0,
+                    ) {
+                        Ok(receiver) => {
+                            let resumed_from = receiver.resumed_from();
+                            receivers.insert(*transfer_id, receiver);
+                            if resumed_from > 0 {
+                                session.resume_file_transfer(*transfer_id, resumed_from)?;
+                                AgentMessage::FileResume {
+                                    transfer_id: *transfer_id,
+                                    offset: resumed_from,
+                                }
+                            } else {
+                                session.accept_file_transfer(*transfer_id)?;
+                                AgentMessage::FileAccept {
+                                    transfer_id: *transfer_id,
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            session.abort_file_transfer(*transfer_id);
+                            state.files_aborted += 1;
+                            AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            }
+                        }
+                    },
+                    None => {
+                        session.abort_file_transfer(*transfer_id);
+                        state.files_aborted += 1;
+                        AgentMessage::FileAbort {
+                            transfer_id: *transfer_id,
+                            reason: "no file inbox configured".into(),
+                        }
+                    }
+                };
+                send(writer, &reply)?;
+            }
+            AgentMessage::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                if let Some(receiver) = receivers.get_mut(transfer_id) {
+                    if let Err(reason) = receiver.write_chunk(*offset, data) {
+                        if let Some(receiver) = receivers.remove(transfer_id) {
+                            let name = receiver.name().to_string();
+                            receiver.abort();
+                            state
+                                .files_retained_for_resume
+                                .retain(|(kept, _, _)| kept != &name);
+                        }
+                        session.abort_file_transfer(*transfer_id);
+                        state.files_aborted += 1;
+                        send(
+                            writer,
+                            &AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            },
+                        )?;
+                    }
+                }
+            }
+            AgentMessage::FileComplete { transfer_id } => {
+                if let Some(receiver) = receivers.remove(transfer_id) {
+                    let name = receiver.name().to_string();
+                    let reply = match receiver.finish() {
+                        Ok(_) => {
+                            state
+                                .files_retained_for_resume
+                                .retain(|(kept, _, _)| kept != &name);
+                            state.files_received.push(name);
+                            AgentMessage::FileStored {
+                                transfer_id: *transfer_id,
+                            }
+                        }
+                        Err(reason) => {
+                            // Digest/size mismatch deletes the
+                            // retained state too.
+                            state
+                                .files_retained_for_resume
+                                .retain(|(kept, _, _)| kept != &name);
+                            state.files_aborted += 1;
+                            AgentMessage::FileAbort {
+                                transfer_id: *transfer_id,
+                                reason: reason.chars().take(200).collect(),
+                            }
+                        }
+                    };
+                    send(writer, &reply)?;
+                }
+            }
+            AgentMessage::FileAccept { transfer_id }
+            | AgentMessage::FileResume { transfer_id, .. } => {
+                if let Some((active_id, sender, resumed_from)) = &mut active_send {
+                    if *active_id == *transfer_id {
+                        if let AgentMessage::FileResume { offset, .. } = &msg {
+                            // Guest retained `offset` bytes
+                            // from an earlier session: stream
+                            // only the suffix. The session
+                            // validator already bounds the
+                            // offset by the offered size; this
+                            // check is the driver's own, and
+                            // an over-size offset aborts the
+                            // transfer and ends the session
+                            // like other protocol violations.
+                            if *offset > sender.size() {
+                                let reason = format!(
+                                    "file resume offset {offset} past file size {}",
+                                    sender.size()
+                                );
+                                let _ = send(
+                                    writer,
+                                    &AgentMessage::FileAbort {
+                                        transfer_id: *transfer_id,
+                                        reason: reason.clone(),
+                                    },
+                                );
+                                return Err(reason);
+                            }
+                            if let Err(reason) = sender.seek_to(*offset) {
+                                let _ = send(
+                                    writer,
+                                    &AgentMessage::FileAbort {
+                                        transfer_id: *transfer_id,
+                                        reason: reason.chars().take(200).collect(),
+                                    },
+                                );
+                                return Err(format!(
+                                    "cannot resume {} at offset {offset}: {reason}",
+                                    sender.name()
+                                ));
+                            }
+                            *resumed_from = *offset;
+                        }
+                        while let Some(chunk) = sender.next_chunk(*transfer_id) {
+                            let chunk = chunk?;
+                            if let AgentMessage::FileChunk { data, .. } = &chunk {
+                                session.note_file_chunk_sent(*transfer_id, data.len() as u64)?;
+                            }
+                            send(writer, &chunk)?;
+                        }
+                        session.note_file_complete_sent(*transfer_id)?;
+                        send(
+                            writer,
+                            &AgentMessage::FileComplete {
+                                transfer_id: *transfer_id,
+                            },
+                        )?;
+                    }
+                }
+            }
+            AgentMessage::FileStored { transfer_id } => {
+                if let Some((active_id, sender, resumed_from)) = &active_send {
+                    if *active_id == *transfer_id {
+                        state.files_sent.push(sender.name().to_string());
+                        if *resumed_from > 0 {
+                            state
+                                .files_sent_resumed_from
+                                .push((sender.name().to_string(), *resumed_from));
+                        }
+                        active_send = None;
+                    }
+                }
+            }
+            AgentMessage::FileAbort { transfer_id, .. } => {
+                // Guest interrupted a receive: retain the
+                // partial for a later resume when resume was
+                // negotiated, instead of deleting it. That
+                // is a suspension, not an abort, in the
+                // report.
+                let mut suspended = false;
+                if let Some(receiver) = receivers.remove(transfer_id) {
+                    let before = state.files_retained_for_resume.len();
+                    if let Some(error) = retain_or_abort(
+                        receiver,
+                        session.negotiated_caps() & caps::FILE_RESUME != 0,
+                        &mut state.files_retained_for_resume,
+                    ) {
+                        return Err(error);
+                    }
+                    suspended = state.files_retained_for_resume.len() > before;
+                }
+                if let Some((active_id, _, _)) = &active_send {
+                    if *active_id == *transfer_id {
+                        active_send = None;
+                    }
+                }
+                if !suspended {
+                    state.files_aborted += 1;
+                }
+            }
+            _ => {}
+        }
+
+        // Offer the next queued host -> guest file once the
+        // session is ready and no send is active.
+        if session.state() == SessionState::Ready && active_send.is_none() {
+            if let Some(sender) = send_queue.pop_front() {
+                let id = next_send_id;
+                next_send_id = next_send_id.wrapping_add(1);
+                session.note_file_offer_sent(id, sender.size(), &files.policy)?;
+                let offer = sender.offer(id, false);
+                send(writer, &offer)?;
+                active_send = Some((id, sender, 0));
+            }
+        }
+
         if session.state() == SessionState::Closed {
             return Ok(true);
         }
@@ -422,5 +882,798 @@ mod tests {
         remove_guest_socket(&path);
         assert!(path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-guest-transport-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn file_options(inbox: Option<PathBuf>, send_files: Vec<PathBuf>) -> ServeFileOptions {
+        ServeFileOptions {
+            policy: FileTransferPolicy::permissive(),
+            inbox,
+            send_files,
+        }
+    }
+
+    #[test]
+    fn guest_file_received_into_inbox_and_confirmed() {
+        let inbox = temp_dir("inbox");
+        let data = b"guest bytes over the wire".to_vec();
+        let inbound = stream(&[
+            hello(),
+            AgentMessage::FileOffer {
+                transfer_id: 1,
+                guest_to_host: true,
+                name: "note.txt".into(),
+                size: data.len() as u64,
+                sha256: crate::file_transfer::sha256(&data),
+            },
+            AgentMessage::FileChunk {
+                transfer_id: 1,
+                offset: 0,
+                data: data.clone(),
+            },
+            AgentMessage::FileComplete { transfer_id: 1 },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(Some(inbox.clone()), Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_received, vec!["note.txt".to_string()]);
+        assert_eq!(report.files_aborted, 0);
+        assert_eq!(std::fs::read(inbox.join("note.txt")).unwrap(), data);
+        let replies = crate::guest_agent::decode_stream(&writer).unwrap();
+        assert!(matches!(replies[0], AgentMessage::HelloAck { .. }));
+        assert!(matches!(
+            replies[1],
+            AgentMessage::FileAccept { transfer_id: 1 }
+        ));
+        assert!(matches!(
+            replies[2],
+            AgentMessage::FileStored { transfer_id: 1 }
+        ));
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn guest_file_aborted_without_inbox_or_on_digest_mismatch() {
+        let data = b"abc".to_vec();
+        let offer = AgentMessage::FileOffer {
+            transfer_id: 1,
+            guest_to_host: true,
+            name: "a.bin".into(),
+            size: 3,
+            sha256: crate::file_transfer::sha256(b"xyz"),
+        };
+        // No inbox: offer aborted, session continues to shutdown.
+        let inbound = stream(&[
+            hello(),
+            offer.clone(),
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(None, Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_aborted, 1);
+        assert!(report.files_received.is_empty());
+        let replies = crate::guest_agent::decode_stream(&writer).unwrap();
+        assert!(matches!(
+            &replies[1],
+            AgentMessage::FileAbort { reason, .. } if reason.contains("no file inbox")
+        ));
+        // Digest mismatch: chunks accepted, complete rejected,
+        // nothing stored, session still clean.
+        let inbox = temp_dir("mismatch");
+        let inbound = stream(&[
+            hello(),
+            offer,
+            AgentMessage::FileChunk {
+                transfer_id: 1,
+                offset: 0,
+                data,
+            },
+            AgentMessage::FileComplete { transfer_id: 1 },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(Some(inbox.clone()), Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_aborted, 1);
+        assert!(report.clean_close);
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn host_file_offered_and_counted_sent_on_stored() {
+        let dir = temp_dir("send");
+        let path = dir.join("host.bin");
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        // Guest script: hello, accept the host offer (id starts
+        // at 0x8000_0000), confirm stored, shutdown. The host
+        // streams chunks between accept and stored; the stream
+        // fixture pre-scripts the replies in order.
+        let inbound = stream(&[
+            hello(),
+            AgentMessage::FileAccept {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::FileStored {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(None, vec![path]),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_sent, vec!["host.bin".to_string()]);
+        let frames = crate::guest_agent::decode_stream(&writer).unwrap();
+        // ack, offer, chunk(s), complete.
+        assert!(matches!(frames[0], AgentMessage::HelloAck { .. }));
+        match &frames[1] {
+            AgentMessage::FileOffer {
+                transfer_id,
+                guest_to_host,
+                name,
+                size,
+                sha256,
+            } => {
+                assert_eq!(*transfer_id, 0x8000_0000);
+                assert!(!guest_to_host);
+                assert_eq!(name, "host.bin");
+                assert_eq!(*size, data.len() as u64);
+                assert_eq!(*sha256, crate::file_transfer::sha256(&data));
+            }
+            other => panic!("expected offer, got {}", other.describe()),
+        }
+        let mut reassembled = Vec::new();
+        for frame in &frames[2..] {
+            if let AgentMessage::FileChunk { data, .. } = frame {
+                reassembled.extend_from_slice(data);
+            }
+        }
+        assert_eq!(reassembled, data);
+        assert!(matches!(
+            frames.last().unwrap(),
+            AgentMessage::FileComplete { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn hello_with_caps(caps_offered: u32) -> AgentMessage {
+        AgentMessage::Hello {
+            version: PROTOCOL_VERSION,
+            agent_name: "fixture-agent".into(),
+            caps: caps_offered,
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_msg(stream: &mut std::os::unix::net::UnixStream) -> AgentMessage {
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).unwrap();
+        let len = u32::from_le_bytes(header) as usize;
+        let mut frame = header.to_vec();
+        frame.resize(4 + len, 0);
+        stream.read_exact(&mut frame[4..]).unwrap();
+        decode_frame(&frame).unwrap().0
+    }
+
+    #[cfg(unix)]
+    fn write_msg(stream: &mut std::os::unix::net::UnixStream, msg: &AgentMessage) {
+        stream.write_all(&encode_message(msg).unwrap()).unwrap();
+    }
+
+    /// Serve one session on a fresh socket in `dir`, logging
+    /// every inbound chunk's `(offset, len)`.
+    #[cfg(unix)]
+    fn serve_once(
+        dir: &std::path::Path,
+        inbox: Option<PathBuf>,
+        chunk_log: std::sync::Arc<std::sync::Mutex<Vec<(u64, usize)>>>,
+    ) -> (
+        PathBuf,
+        std::thread::JoinHandle<Result<TransportReport, String>>,
+    ) {
+        let path = dir.join("agent.sock");
+        remove_guest_socket(&path);
+        let listener = bind_guest_socket(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = sock.try_clone().unwrap();
+            serve_session_with_files(
+                &mut reader,
+                &mut sock,
+                &policy(),
+                &file_options(inbox, Vec::new()),
+                DEFAULT_MAX_MESSAGES,
+                &mut |msg| {
+                    if let AgentMessage::FileChunk { offset, data, .. } = msg {
+                        chunk_log.lock().unwrap().push((*offset, data.len()));
+                    }
+                },
+            )
+        });
+        (path, handle)
+    }
+
+    /// Raw guest: offer `payload.bin`, send `partial` bytes,
+    /// then drop the connection mid-transfer.
+    #[cfg(unix)]
+    fn interrupted_guest_send(
+        dir: &std::path::Path,
+        inbox: &std::path::Path,
+        data: &[u8],
+        partial: usize,
+        caps_offered: u32,
+    ) -> TransportReport {
+        let (path, server) = serve_once(
+            dir,
+            Some(inbox.to_path_buf()),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut guest = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        guest
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write_msg(&mut guest, &hello_with_caps(caps_offered));
+        match read_msg(&mut guest) {
+            AgentMessage::HelloAck { caps: granted, .. } => {
+                assert_eq!(granted, caps_offered & caps::KNOWN)
+            }
+            other => panic!("expected hello-ack, got {}", other.describe()),
+        }
+        write_msg(
+            &mut guest,
+            &AgentMessage::FileOffer {
+                transfer_id: 1,
+                guest_to_host: true,
+                name: "payload.bin".into(),
+                size: data.len() as u64,
+                sha256: crate::file_transfer::sha256(data),
+            },
+        );
+        match read_msg(&mut guest) {
+            AgentMessage::FileAccept { transfer_id: 1 } => {}
+            other => panic!("expected file-accept, got {}", other.describe()),
+        }
+        write_msg(
+            &mut guest,
+            &AgentMessage::FileChunk {
+                transfer_id: 1,
+                offset: 0,
+                data: data[..partial].to_vec(),
+            },
+        );
+        drop(guest);
+        server.join().unwrap().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn inbox_entry_names(inbox: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(inbox)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_receive_resumes_over_socket_with_only_suffix() {
+        let dir = temp_dir("resume-e2e");
+        let inbox = dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        let partial = 100_000usize;
+
+        // Session 1: guest drops mid-transfer. The partial
+        // is retained as dotfiles, never under the final
+        // name, and reported retained — not received.
+        let report = interrupted_guest_send(
+            &dir,
+            &inbox,
+            &data,
+            partial,
+            caps::FILE_TRANSFER | caps::FILE_RESUME,
+        );
+        assert!(report.files_received.is_empty());
+        assert_eq!(report.files_aborted, 0);
+        assert_eq!(
+            report.files_retained_for_resume,
+            vec![("payload.bin".to_string(), partial as u64, data.len() as u64)]
+        );
+        assert!(!inbox.join("payload.bin").exists());
+        let retained = inbox_entry_names(&inbox);
+        assert_eq!(retained.len(), 2, "partial + sidecar: {retained:?}");
+        assert!(retained.iter().all(|n| n.starts_with('.')), "{retained:?}");
+
+        // Session 2: the real client re-offers the same file;
+        // the host answers FileResume and only the suffix
+        // crosses the socket.
+        let send_path = dir.join("payload.bin");
+        std::fs::write(&send_path, &data).unwrap();
+        let chunk_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (path, server) = serve_once(&dir, Some(inbox.clone()), chunk_log.clone());
+        let client = crate::guest_agent_client::run_client_with_files(
+            &path,
+            "fixture-agent",
+            caps::FILE_TRANSFER,
+            &[],
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10),
+            &crate::guest_agent_client::ClientFileOptions {
+                send_file: Some(send_path),
+                inbox: None,
+                max_file_bytes: crate::guest_agent::MAX_FILE_BYTES,
+            },
+        )
+        .unwrap();
+        let report = server.join().unwrap().unwrap();
+        assert_eq!(client.files_sent, vec!["payload.bin".to_string()]);
+        assert_eq!(
+            client.files_sent_resumed_from,
+            vec![("payload.bin".to_string(), partial as u64)]
+        );
+        assert_eq!(report.files_received, vec!["payload.bin".to_string()]);
+        assert!(report.files_retained_for_resume.is_empty());
+        assert_eq!(
+            report.negotiated_caps & caps::FILE_RESUME,
+            caps::FILE_RESUME
+        );
+        let chunks = chunk_log.lock().unwrap();
+        assert_eq!(
+            chunks.first().map(|(offset, _)| *offset),
+            Some(partial as u64)
+        );
+        assert_eq!(
+            chunks.iter().map(|(_, len)| len).sum::<usize>(),
+            data.len() - partial,
+            "only suffix bytes crossed: {chunks:?}"
+        );
+        drop(chunks);
+        assert_eq!(std::fs::read(inbox.join("payload.bin")).unwrap(), data);
+        assert_eq!(
+            inbox_entry_names(&inbox),
+            vec!["payload.bin".to_string()],
+            "sidecar and partial are gone after the stored resume"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_resume_cap_peer_gets_fresh_accept_and_full_resend() {
+        let dir = temp_dir("resume-nocap");
+        let inbox = dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 241) as u8).collect();
+        let partial = 100_000usize;
+        let report = interrupted_guest_send(
+            &dir,
+            &inbox,
+            &data,
+            partial,
+            caps::FILE_TRANSFER | caps::FILE_RESUME,
+        );
+        assert_eq!(report.files_retained_for_resume.len(), 1);
+
+        // Same offer from a peer that does not negotiate
+        // resume: fresh FileAccept from 0, full resend, the
+        // retained state is discarded.
+        let (path, server) = serve_once(
+            &dir,
+            Some(inbox.clone()),
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        );
+        let mut guest = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        guest
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write_msg(&mut guest, &hello_with_caps(caps::FILE_TRANSFER));
+        match read_msg(&mut guest) {
+            AgentMessage::HelloAck { caps: granted, .. } => {
+                assert_eq!(granted, caps::FILE_TRANSFER)
+            }
+            other => panic!("expected hello-ack, got {}", other.describe()),
+        }
+        write_msg(
+            &mut guest,
+            &AgentMessage::FileOffer {
+                transfer_id: 1,
+                guest_to_host: true,
+                name: "payload.bin".into(),
+                size: data.len() as u64,
+                sha256: crate::file_transfer::sha256(&data),
+            },
+        );
+        match read_msg(&mut guest) {
+            AgentMessage::FileAccept { transfer_id: 1 } => {}
+            other => panic!("expected fresh file-accept, got {}", other.describe()),
+        }
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + 100_000).min(data.len());
+            write_msg(
+                &mut guest,
+                &AgentMessage::FileChunk {
+                    transfer_id: 1,
+                    offset: offset as u64,
+                    data: data[offset..end].to_vec(),
+                },
+            );
+            offset = end;
+        }
+        write_msg(&mut guest, &AgentMessage::FileComplete { transfer_id: 1 });
+        match read_msg(&mut guest) {
+            AgentMessage::FileStored { transfer_id: 1 } => {}
+            other => panic!("expected file-stored, got {}", other.describe()),
+        }
+        write_msg(
+            &mut guest,
+            &AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        );
+        drop(guest);
+        let report = server.join().unwrap().unwrap();
+        assert_eq!(report.files_received, vec!["payload.bin".to_string()]);
+        assert!(report.files_retained_for_resume.is_empty());
+        assert_eq!(std::fs::read(inbox.join("payload.bin")).unwrap(), data);
+        assert_eq!(inbox_entry_names(&inbox), vec!["payload.bin".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_receive_without_resume_cap_cleans_up() {
+        let inbox = temp_dir("resume-cleanup");
+        let data = b"0123456789".to_vec();
+        // EOF mid-transfer, resume not negotiated: partial
+        // removed, nothing retained, nothing stored.
+        let inbound = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER),
+            AgentMessage::FileOffer {
+                transfer_id: 1,
+                guest_to_host: true,
+                name: "a.bin".into(),
+                size: data.len() as u64,
+                sha256: crate::file_transfer::sha256(&data),
+            },
+            AgentMessage::FileChunk {
+                transfer_id: 1,
+                offset: 0,
+                data: data[..4].to_vec(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(Some(inbox.clone()), Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(report.files_received.is_empty());
+        assert!(report.files_retained_for_resume.is_empty());
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn peer_abort_mid_receive_suspends_for_resume() {
+        let inbox = temp_dir("resume-abort");
+        let data = b"0123456789".to_vec();
+        let inbound = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER | caps::FILE_RESUME),
+            AgentMessage::FileOffer {
+                transfer_id: 1,
+                guest_to_host: true,
+                name: "a.bin".into(),
+                size: data.len() as u64,
+                sha256: crate::file_transfer::sha256(&data),
+            },
+            AgentMessage::FileChunk {
+                transfer_id: 1,
+                offset: 0,
+                data: data[..4].to_vec(),
+            },
+            AgentMessage::FileAbort {
+                transfer_id: 1,
+                reason: "guest going away".into(),
+            },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(Some(inbox.clone()), Vec::new()),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(report.files_received.is_empty());
+        assert_eq!(report.files_aborted, 0, "suspension is not an abort");
+        assert_eq!(
+            report.files_retained_for_resume,
+            vec![("a.bin".to_string(), 4, 10)]
+        );
+        assert!(!inbox.join("a.bin").exists());
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn host_send_resumes_from_guest_offset() {
+        let dir = temp_dir("resume-send");
+        let path = dir.join("host.bin");
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let inbound = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER | caps::FILE_RESUME),
+            AgentMessage::FileResume {
+                transfer_id: 0x8000_0000,
+                offset: 400,
+            },
+            AgentMessage::FileStored {
+                transfer_id: 0x8000_0000,
+            },
+            AgentMessage::Shutdown {
+                reason: "done".into(),
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let report = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(None, vec![path]),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.files_sent, vec!["host.bin".to_string()]);
+        assert_eq!(
+            report.files_sent_resumed_from,
+            vec![("host.bin".to_string(), 400)]
+        );
+        let frames = crate::guest_agent::decode_stream(&writer).unwrap();
+        let mut reassembled = Vec::new();
+        let mut first_offset = None;
+        for frame in &frames {
+            if let AgentMessage::FileChunk { offset, data, .. } = frame {
+                first_offset.get_or_insert(*offset);
+                reassembled.extend_from_slice(data);
+            }
+        }
+        assert_eq!(first_offset, Some(400));
+        assert_eq!(reassembled, data[400..]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_send_refuses_resume_offset_past_size() {
+        let dir = temp_dir("resume-oversize");
+        let path = dir.join("host.bin");
+        std::fs::write(&path, vec![7u8; 1000]).unwrap();
+        let inbound = stream(&[
+            hello_with_caps(caps::FILE_TRANSFER | caps::FILE_RESUME),
+            AgentMessage::FileResume {
+                transfer_id: 0x8000_0000,
+                offset: 1001,
+            },
+        ]);
+        let mut reader = Cursor::new(inbound);
+        let mut writer: Vec<u8> = Vec::new();
+        let err = serve_session_with_files(
+            &mut reader,
+            &mut writer,
+            &policy(),
+            &file_options(None, vec![path]),
+            DEFAULT_MAX_MESSAGES,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("offset"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 512 MiB ceiling soak over a real Unix socket between
+    /// the host serve path and the guest client path.
+    /// Ignored in normal suites (half a gigabyte of disk IO
+    /// and several streaming SHA-256 passes); run explicitly
+    /// with `-- --ignored soak_512mib --nocapture`.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "512 MiB soak; run explicitly with --ignored soak_512mib"]
+    fn soak_512mib_full_transfer_over_unix_socket() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        struct TempGuard(PathBuf);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let started = std::time::Instant::now();
+        // Not temp_dir(): /tmp is often a small tmpfs that
+        // cannot hold the send file plus the stored file
+        // (1 GiB together). Scratch under the cargo target
+        // directory instead, on the real disk, and clean up
+        // via the guard even on panic.
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        let dir = base.join(format!("crabby-soak-512mib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempGuard(dir.clone());
+        let inbox = dir.join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        // A pre-existing inbox file must survive untouched:
+        // the soak file publishes beside it, never over it.
+        std::fs::write(inbox.join("sentinel.txt"), b"keep me").unwrap();
+
+        // Generate exactly MAX_FILE_BYTES of deterministic
+        // content streaming in 256 KiB blocks (the pattern
+        // varies per 4 KiB segment), hashing as we go so
+        // neither side ever holds the file in RAM.
+        let size = crate::guest_agent::MAX_FILE_BYTES;
+        assert_eq!(size % (256 * 1024), 0);
+        let send_path = dir.join("soak.bin");
+        let mut hasher = crate::file_transfer::Sha256::new();
+        {
+            let mut file = std::fs::File::create(&send_path).unwrap();
+            let mut block = vec![0u8; 256 * 1024];
+            let mut offset: u64 = 0;
+            while offset < size {
+                for (i, segment) in block.chunks_mut(4096).enumerate() {
+                    let segment_index = (offset / 4096) + i as u64;
+                    segment.fill((segment_index % 251) as u8);
+                }
+                file.write_all(&block).unwrap();
+                hasher.update(&block);
+                offset += block.len() as u64;
+            }
+            file.sync_all().unwrap();
+        }
+        let expected_digest = hasher.finalize();
+        assert_eq!(std::fs::metadata(&send_path).unwrap().len(), size);
+
+        let chunk_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let chunk_bytes = std::sync::Arc::new(AtomicU64::new(0));
+        let path = dir.join("agent.sock");
+        let listener = bind_guest_socket(&path).unwrap();
+        let server_inbox = inbox.clone();
+        let server_chunks = chunk_count.clone();
+        let server_bytes = chunk_bytes.clone();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = sock.try_clone().unwrap();
+            serve_session_with_files(
+                &mut reader,
+                &mut sock,
+                &policy(),
+                &file_options(Some(server_inbox), Vec::new()),
+                DEFAULT_MAX_MESSAGES,
+                &mut |msg| {
+                    if let AgentMessage::FileChunk { data, .. } = msg {
+                        server_chunks.fetch_add(1, Ordering::SeqCst);
+                        server_bytes.fetch_add(data.len() as u64, Ordering::SeqCst);
+                    }
+                },
+            )
+        });
+        let client = crate::guest_agent_client::run_client_with_files(
+            &path,
+            "fixture-agent",
+            caps::FILE_TRANSFER,
+            &[],
+            std::time::Duration::from_secs(900),
+            // Zero collect wait: the send-verdict wait is
+            // still bounded by the timeout above, and the
+            // client returns as soon as storage is confirmed
+            // instead of idling out a collection deadline
+            // against a host that has nothing more to say.
+            std::time::Duration::ZERO,
+            &crate::guest_agent_client::ClientFileOptions {
+                send_file: Some(send_path),
+                inbox: None,
+                max_file_bytes: size,
+            },
+        )
+        .unwrap();
+        let report = server.join().unwrap().unwrap();
+        assert_eq!(client.files_sent, vec!["soak.bin".to_string()]);
+        assert_eq!(report.files_received, vec!["soak.bin".to_string()]);
+        assert_eq!(report.files_aborted, 0);
+        assert!(report.files_retained_for_resume.is_empty());
+        assert_eq!(chunk_count.load(Ordering::SeqCst), 2048);
+        assert_eq!(chunk_bytes.load(Ordering::SeqCst), size);
+
+        // Verify the stored file streaming: exact size and
+        // digest, sentinel untouched, no partial/sidecar.
+        let stored_path = inbox.join("soak.bin");
+        assert_eq!(std::fs::metadata(&stored_path).unwrap().len(), size);
+        let mut verify = crate::file_transfer::Sha256::new();
+        {
+            let mut file = std::fs::File::open(&stored_path).unwrap();
+            let mut block = vec![0u8; 256 * 1024];
+            loop {
+                let n = file.read(&mut block).unwrap();
+                if n == 0 {
+                    break;
+                }
+                verify.update(&block[..n]);
+            }
+        }
+        assert_eq!(verify.finalize(), expected_digest);
+        assert_eq!(
+            std::fs::read(inbox.join("sentinel.txt")).unwrap(),
+            b"keep me"
+        );
+        assert_eq!(
+            inbox_entry_names(&inbox),
+            vec!["sentinel.txt".to_string(), "soak.bin".to_string()]
+        );
+        eprintln!(
+            "soak_512mib: {} bytes in 2048 chunks over a Unix socket in {:?}",
+            size,
+            started.elapsed()
+        );
     }
 }

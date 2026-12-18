@@ -51,9 +51,15 @@
 //! subset, no transforms, flex/grid/float/positioning are
 //! subsets (see `engine` docs), synchronous fetch. Service
 //! workers register/run/intercept in secure contexts with
-//! Cache Storage, live clients, postMessage, background sync
-//! and navigation preload (`service_worker`,
-//! SERVICE_WORKER.md); no push/periodic-sync (absent APIs).
+//! Cache Storage, live clients, postMessage (with
+//! MessageChannel ports and `statechange`/`updatefound`
+//! firing, Leap-19), background sync and navigation preload
+//! (`service_worker`, SERVICE_WORKER.md); no
+//! push/periodic-sync (absent APIs). Message payloads travel
+//! as the owned `Send` clone graph in [`message_clone`]
+//! (structuredClone/BroadcastChannel share it); dispatch
+//! itself stays synchronous until the interpreter value
+//! model is `Send`.
 //! [`restore`] adds multi-window session snapshots, crash
 //! detection and selective restore planning above the
 //! single-window session model. [`memory_saver`] adds the
@@ -98,6 +104,7 @@ pub mod import_export;
 pub mod js;
 pub mod library;
 pub mod memory_saver;
+pub mod message_clone;
 pub mod netstate;
 pub mod omnibox;
 pub mod permission_planner;
@@ -116,6 +123,7 @@ pub mod storage;
 pub mod strip;
 pub mod tools;
 pub mod url;
+pub mod webapi;
 pub mod webfonts;
 
 pub use agent::{
@@ -180,8 +188,8 @@ pub use import_export::{
     MAX_JSON_DEPTH, MAX_JSON_NODES,
 };
 pub use js::{
-    dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime, DispatchOutcome,
-    PageRuntime, ScriptReport,
+    dispatch_page_event, run_document_scripts, run_document_scripts_with_runtime,
+    sw_drop_all_worker_realms, DispatchOutcome, PageRuntime, ScriptReport,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,
@@ -274,4 +282,10 @@ pub use tools::{
 pub use url::{
     is_local_host, parse_absolute, parse_address, preprocess_url_input, Address, InternalPage,
     ParsedUrl, SearchEngine,
+};
+pub use webapi::{
+    atob, base64_decode_forgiving, base64_encode, btoa, clamp_u8, complete_prefix_len,
+    decode_bytes, decode_windows_1252, dom_exception_code, encode_into, format_uuid_v4,
+    normalize_blob_type, random_bytes, slice_range, DataViewKind, Encoding, TypedKind,
+    MAX_RANDOM_VALUES_BYTES, MAX_WEBAPI_BYTES,
 };

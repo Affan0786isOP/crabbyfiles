@@ -17,10 +17,13 @@ use crabby_compat::gaming::{
     parse_gaming_compat, save_merged_profile_store,
 };
 use crabby_compat::guest_agent::{
-    caps, decode_stream, AgentMessage, AgentSession, ClipboardFormat,
+    caps, decode_stream, AgentMessage, AgentSession, ClipboardFormat, FileTransferPolicy,
+    MAX_FILE_BYTES,
 };
-use crabby_compat::guest_agent_client::{run_client, ClientSession};
-use crabby_compat::guest_transport::{serve_session, DEFAULT_MAX_MESSAGES};
+use crabby_compat::guest_agent_client::{run_client_with_files, ClientFileOptions, ClientSession};
+use crabby_compat::guest_transport::{
+    serve_session_with_files, ServeFileOptions, DEFAULT_MAX_MESSAGES,
+};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::{
     classify_failure, load_store_file, save_store_file, LearningConsent,
@@ -378,7 +381,7 @@ fn apply_profile_store_flag(
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest end is the crabby-guest-agent binary)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N]  (bind a 0600 Unix socket, serve one guest-agent session; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat,file] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--send-file PATH] [--file-inbox DIR] [--file-max-mib N] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist; --send-file offers one file to the host, --file-inbox receives host files)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -673,13 +676,48 @@ fn image_op(args: &[String], roots: &ProbeRoots) -> ExitCode {
     }
 }
 
+/// `--file-max-mib N` value -> byte cap. Bounded by the
+/// protocol hard ceiling (`MAX_FILE_BYTES`, 512 MiB): a
+/// larger request is a usage error, never silently clamped.
+fn parse_file_max_mib(v: &str) -> Option<u64> {
+    let mib: u64 = v.parse().ok()?;
+    if mib == 0 || mib > MAX_FILE_BYTES / (1024 * 1024) {
+        return None;
+    }
+    Some(mib * 1024 * 1024)
+}
+
+/// `--caps a,b,c` value -> capability bitmask. Unknown or
+/// repeated tokens refuse; an empty list refuses.
+fn parse_caps_list(v: &str) -> Option<u32> {
+    let mut offered = 0u32;
+    for name in v.split(',') {
+        let bit = match name {
+            "windows" => caps::WINDOWS,
+            "clipboard" => caps::CLIPBOARD,
+            "drag" => caps::DRAG_DROP,
+            "heartbeat" => caps::HEARTBEAT,
+            "file" => caps::FILE_TRANSFER,
+            _ => return None,
+        };
+        if offered & bit != 0 {
+            return None;
+        }
+        offered |= bit;
+    }
+    (offered != 0).then_some(offered)
+}
+
 /// `guest-agent serve <socket-path> [--timeout-secs N]
-/// [--max-messages N]`: bind a 0600 Unix socket and serve
+/// [--max-messages N] [--file-inbox DIR] [--send-file PATH]...
+/// [--file-max-mib N]`: bind a 0600 Unix socket and serve
 /// one guest-agent session over it — the host end of the
-/// channel a virtio-serial/vdagent link presents. The guest
-/// binary and virtio-serial wiring remain owed; this proves
-/// the host loop against whatever connects. The socket file
-/// is removed on exit; an existing path is refused.
+/// channel a virtio-serial/vdagent link presents. File
+/// transfer is opt-in per direction: `--file-inbox` receives
+/// guest files into that existing directory, each
+/// `--send-file` is offered host -> guest; with neither, the
+/// file cap is not enabled. The socket file is removed on
+/// exit; an existing path is refused.
 fn guest_agent_serve(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         return usage();
@@ -689,24 +727,67 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
     }
     let mut timeout_secs: u64 = 30;
     let mut max_messages = DEFAULT_MAX_MESSAGES;
+    let mut file_inbox: Option<PathBuf> = None;
+    let mut send_files: Vec<PathBuf> = Vec::new();
+    let mut file_max_bytes: Option<u64> = None;
     let mut seen: Vec<&str> = Vec::new();
     let mut i = 1;
     while i < args.len() {
-        if seen.contains(&args[i].as_str()) {
-            eprintln!("{} given twice", args[i]);
-            return usage();
-        }
-        seen.push(args[i].as_str());
-        let value = args.get(i + 1).and_then(|v| v.parse::<u64>().ok());
-        match (args[i].as_str(), value) {
-            ("--timeout-secs", Some(v)) if (1..=3600).contains(&v) => timeout_secs = v,
-            ("--max-messages", Some(v)) if (1..=10_000_000).contains(&v) => {
-                max_messages = v as usize
+        // --send-file is the one repeatable flag; every other
+        // flag given twice refuses.
+        if args[i] != "--send-file" {
+            if seen.contains(&args[i].as_str()) {
+                eprintln!("{} given twice", args[i]);
+                return usage();
             }
+            seen.push(args[i].as_str());
+        }
+        let raw = args.get(i + 1).filter(|v| !v.starts_with("--"));
+        match (args[i].as_str(), raw) {
+            ("--timeout-secs", Some(v)) => match v.parse::<u64>() {
+                Ok(n) if (1..=3600).contains(&n) => timeout_secs = n,
+                _ => return usage(),
+            },
+            ("--max-messages", Some(v)) => match v.parse::<u64>() {
+                Ok(n) if (1..=10_000_000).contains(&n) => max_messages = n as usize,
+                _ => return usage(),
+            },
+            ("--file-inbox", Some(v)) => file_inbox = Some(PathBuf::from(v)),
+            ("--send-file", Some(v)) => {
+                let path = PathBuf::from(v);
+                if send_files.contains(&path) {
+                    eprintln!("--send-file {} given twice", path.display());
+                    return usage();
+                }
+                send_files.push(path);
+            }
+            ("--file-max-mib", Some(v)) => match parse_file_max_mib(v) {
+                Some(n) => file_max_bytes = Some(n),
+                None => return usage(),
+            },
             _ => return usage(),
         }
         i += 2;
     }
+    if file_max_bytes.is_some() && file_inbox.is_none() && send_files.is_empty() {
+        eprintln!("--file-max-mib needs --file-inbox and/or --send-file");
+        return usage();
+    }
+    let file_options = if file_inbox.is_some() || !send_files.is_empty() {
+        ServeFileOptions {
+            policy: FileTransferPolicy {
+                enabled: true,
+                host_to_guest: !send_files.is_empty(),
+                guest_to_host: file_inbox.is_some(),
+                max_file_bytes: file_max_bytes.unwrap_or(MAX_FILE_BYTES),
+                max_concurrent: 4,
+            },
+            inbox: file_inbox,
+            send_files,
+        }
+    } else {
+        ServeFileOptions::default()
+    };
     #[cfg(unix)]
     {
         use crabby_compat::guest_transport::{bind_guest_socket, remove_guest_socket};
@@ -722,6 +803,12 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
             "listening on {} (one session, {timeout_secs}s io timeout)",
             path.display()
         );
+        if let Some(inbox) = &file_options.inbox {
+            println!("file inbox: {}", inbox.display());
+        }
+        for send in &file_options.send_files {
+            println!("file to offer: {}", send.display());
+        }
         let code = match listener.accept() {
             Ok((mut sock, _)) => {
                 let timeout = Some(std::time::Duration::from_secs(timeout_secs));
@@ -732,20 +819,38 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
                     PathBuf::from("serve.qcow2"),
                 ));
                 match sock.try_clone() {
-                    Ok(mut reader) => match serve_session(
+                    Ok(mut reader) => match serve_session_with_files(
                         &mut reader,
                         &mut sock,
                         &policy,
+                        &file_options,
                         max_messages,
                         &mut |msg| println!("{}", msg.describe()),
                     ) {
                         Ok(report) => {
+                            for name in &report.files_received {
+                                println!("file received: {name}");
+                            }
+                            for name in &report.files_sent {
+                                println!("file sent: {name}");
+                            }
+                            for (name, offset) in &report.files_sent_resumed_from {
+                                println!("file sent resumed from byte {offset}: {name}");
+                            }
+                            for (name, retained, size) in &report.files_retained_for_resume {
+                                println!(
+                                    "file retained for resume, not stored: {name} ({retained} of {size} bytes)"
+                                );
+                            }
                             println!(
-                                "ok: {} frame(s), caps 0x{:08x}, peak {} window(s), clean close {}",
+                                "ok: {} frame(s), caps 0x{:08x}, peak {} window(s), clean close {}, files received {}, sent {}, aborted {}",
                                 report.messages,
                                 report.negotiated_caps,
                                 report.peak_windows,
-                                report.clean_close
+                                report.clean_close,
+                                report.files_received.len(),
+                                report.files_sent.len(),
+                                report.files_aborted
                             );
                             ExitCode::SUCCESS
                         }
@@ -770,7 +875,7 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
     }
     #[cfg(not(unix))]
     {
-        let _ = (timeout_secs, max_messages);
+        let _ = (timeout_secs, max_messages, &file_options);
         eprintln!("refused: guest-agent serve needs a Unix socket host");
         ExitCode::from(1)
     }
@@ -1711,6 +1816,39 @@ fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<Stri
 }
 
 #[cfg(test)]
+mod guest_agent_arg_tests {
+    use super::{caps, parse_caps_list, parse_file_max_mib, MAX_FILE_BYTES};
+
+    #[test]
+    fn caps_list_accepts_file_token_and_refuses_bad_lists() {
+        assert_eq!(parse_caps_list("file"), Some(caps::FILE_TRANSFER));
+        assert_eq!(
+            parse_caps_list("windows,heartbeat,file"),
+            Some(caps::WINDOWS | caps::HEARTBEAT | caps::FILE_TRANSFER)
+        );
+        for bad in [
+            "",
+            "file,file",
+            "windows,windows",
+            "bogus",
+            "file,",
+            ",file",
+        ] {
+            assert_eq!(parse_caps_list(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn file_max_mib_is_bounded_by_protocol_ceiling() {
+        assert_eq!(parse_file_max_mib("1"), Some(1024 * 1024));
+        assert_eq!(parse_file_max_mib("512"), Some(MAX_FILE_BYTES));
+        for bad in ["0", "513", "-1", "abc", "1.5", ""] {
+            assert_eq!(parse_file_max_mib(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod utf8_args_tests {
     use super::utf8_args;
     use std::ffi::OsString;
@@ -2633,6 +2771,10 @@ fn main() -> ExitCode {
             let mut execute = false;
             let mut agent_name = "crabby-guest-agent".to_string();
             let mut offered = caps::KNOWN;
+            let mut caps_given = false;
+            let mut send_file: Option<PathBuf> = None;
+            let mut file_inbox: Option<PathBuf> = None;
+            let mut file_max_bytes: Option<u64> = None;
             let mut script: Vec<AgentMessage> = Vec::new();
             let mut wait_secs: u64 = 0;
             let mut timeout_secs: u64 = 5;
@@ -2652,8 +2794,10 @@ fn main() -> ExitCode {
                         }
                         execute = true;
                     }
-                    "--agent" | "--caps" | "--wait-secs" | "--timeout-secs" => {
+                    "--agent" | "--caps" | "--wait-secs" | "--timeout-secs" | "--send-file"
+                    | "--file-inbox" | "--file-max-mib" => {
                         if seen.contains(&flag) {
+                            eprintln!("{flag} given twice");
                             return usage();
                         }
                         seen.push(flag);
@@ -2663,20 +2807,18 @@ fn main() -> ExitCode {
                         match flag {
                             "--agent" => agent_name = v,
                             "--caps" => {
-                                offered = 0;
-                                for name in v.split(',') {
-                                    offered |= match name {
-                                        "windows" => caps::WINDOWS,
-                                        "clipboard" => caps::CLIPBOARD,
-                                        "drag" => caps::DRAG_DROP,
-                                        "heartbeat" => caps::HEARTBEAT,
-                                        _ => return usage(),
-                                    };
-                                }
-                                if offered == 0 {
-                                    return usage();
+                                caps_given = true;
+                                match parse_caps_list(&v) {
+                                    Some(bits) => offered = bits,
+                                    None => return usage(),
                                 }
                             }
+                            "--send-file" => send_file = Some(PathBuf::from(v)),
+                            "--file-inbox" => file_inbox = Some(PathBuf::from(v)),
+                            "--file-max-mib" => match parse_file_max_mib(&v) {
+                                Some(n) => file_max_bytes = Some(n),
+                                None => return usage(),
+                            },
                             "--wait-secs" => {
                                 let Ok(n) = v.parse() else { return usage() };
                                 wait_secs = n;
@@ -2756,6 +2898,22 @@ fn main() -> ExitCode {
             if wait_secs > 3600 {
                 return usage();
             }
+            if file_max_bytes.is_some() && send_file.is_none() && file_inbox.is_none() {
+                eprintln!("--file-max-mib needs --send-file and/or --file-inbox");
+                return usage();
+            }
+            if (send_file.is_some() || file_inbox.is_some())
+                && caps_given
+                && offered & caps::FILE_TRANSFER == 0
+            {
+                eprintln!("--send-file/--file-inbox need the file cap in --caps");
+                return usage();
+            }
+            let file_options = ClientFileOptions {
+                send_file,
+                inbox: file_inbox,
+                max_file_bytes: file_max_bytes.unwrap_or(MAX_FILE_BYTES),
+            };
             if !execute {
                 // Dry run: validate hello + script under the
                 // assumption the host grants all offered caps
@@ -2787,19 +2945,34 @@ fn main() -> ExitCode {
                     }
                     println!("  -> {}", msg.describe());
                 }
+                if let Some(send) = &file_options.send_file {
+                    println!(
+                        "  -> file offer: {} (cap {} bytes; sent only after host accept)",
+                        send.display(),
+                        file_options.max_file_bytes
+                    );
+                }
+                if let Some(inbox) = &file_options.inbox {
+                    println!(
+                        "  <- file inbox: {} (host offers accepted up to {} bytes, never overwriting)",
+                        inbox.display(),
+                        file_options.max_file_bytes
+                    );
+                }
                 println!(
                     "ok: {} scripted message(s); host ack may narrow caps 0x{offered:08x} and the clipboard ceiling",
                     script.len()
                 );
                 return ExitCode::SUCCESS;
             }
-            match run_client(
+            match run_client_with_files(
                 std::path::Path::new(socket),
                 &agent_name,
                 offered,
                 &script,
                 Duration::from_secs(timeout_secs),
                 Duration::from_secs(wait_secs),
+                &file_options,
             ) {
                 Ok(report) => {
                     println!(
@@ -2812,10 +2985,26 @@ fn main() -> ExitCode {
                     for received in &report.received {
                         println!("  <- {received}");
                     }
+                    for name in &report.files_sent {
+                        println!("file sent: {name}");
+                    }
+                    for name in &report.files_received {
+                        println!("file received: {name}");
+                    }
+                    for (name, offset) in &report.files_sent_resumed_from {
+                        println!("file sent resumed from byte {offset}: {name}");
+                    }
+                    for (name, retained, size) in &report.files_retained_for_resume {
+                        println!(
+                            "file retained for resume, not stored: {name} ({retained} of {size} bytes)"
+                        );
+                    }
                     println!(
-                        "ok: {} sent, {} received",
+                        "ok: {} sent, {} received, {} file(s) sent, {} file(s) received",
                         report.sent.len(),
-                        report.received.len()
+                        report.received.len(),
+                        report.files_sent.len(),
+                        report.files_received.len()
                     );
                     ExitCode::SUCCESS
                 }
@@ -2918,7 +3107,11 @@ fn main() -> ExitCode {
             ));
             let mut session = AgentSession::new();
             for (i, msg) in messages.iter().enumerate() {
-                match session.accept(msg, &policy) {
+                match session.accept(
+                    msg,
+                    &policy,
+                    &crabby_compat::guest_agent::FileTransferPolicy::permissive(),
+                ) {
                     Ok(ack) => {
                         println!("{i}: {}", msg.describe());
                         if let Some(ack) = ack {

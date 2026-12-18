@@ -30,11 +30,12 @@
 use std::path::{Path, PathBuf};
 
 use crate::coverage::{plan_coverage, CoveragePlan, CoveragePoint, CoveragePolicy, LocationClass};
+use crate::daemon::{load_daemon_state, DAEMON_GRACE_SECS};
 use crate::diffplan::{
     diff_snapshots_detailed, dry_run_restore, RestoreDryRun, SnapshotDiffDetail,
 };
 use crate::drill::{drill_points_for_job, plan_drill, DrillPlan, DrillPolicy, DrillVerdict};
-use crate::integrity::verify_chain;
+use crate::integrity::{execute_repair, plan_repair, verify_chain, RepairPlan, RepairReport};
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
 use crate::verify_plan::{
@@ -152,6 +153,30 @@ pub struct HealthView {
     pub chain_warnings: usize,
 }
 
+/// Daemon/scheduling status for one job (Leap-18):
+/// schedule, due state, next run, and persisted failure
+/// backoff. Read-only; no paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonJobView {
+    pub job_id: String,
+    pub enabled: bool,
+    pub schedule_label: String,
+    pub due_state: String,
+    pub due_label: String,
+    pub missed_occurrences: u32,
+    pub next_run_unix: Option<u64>,
+    pub last_success_unix: Option<u64>,
+    pub consecutive_failures: u32,
+    pub last_failure_unix: Option<u64>,
+    pub next_retry_unix: Option<u64>,
+    /// True when the job is due but inside its backoff
+    /// window at the queried time.
+    pub backed_off: bool,
+    /// Malformed daemon state, when present (the daemon
+    /// fails that job closed until it is fixed/removed).
+    pub state_error: Option<String>,
+}
+
 /// Storage growth series plus quota forecast for one job
 /// (Leap-5 timeline wiring). Growth rows are the newest
 /// [`MAX_AGENT_LIST`] snapshots, oldest-first within the window.
@@ -232,10 +257,62 @@ struct PendingBundleImport {
     plan: BundleImportPlan,
 }
 
+/// Bounded view of a stored repair plan (Leap-17): exact
+/// totals, path lists capped at [`MAX_AGENT_LIST`]. The plan
+/// itself (donor paths/chunks) never leaves the facade, so an
+/// agent cannot fabricate donor bytes for `execute_repair`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepairPlanView {
+    pub job_id: String,
+    pub snapshot_id: String,
+    pub summary: String,
+    pub fully_repairable: bool,
+    pub repairable: Vec<String>,
+    pub repairable_total: usize,
+    pub unrecoverable: Vec<String>,
+    pub unrecoverable_total: usize,
+    pub extra_total: usize,
+    pub empty_dirs_to_recreate_total: usize,
+    pub symlinks_to_recreate_total: usize,
+}
+
+impl RepairPlanView {
+    fn of(job_id: &str, plan: &RepairPlan) -> Self {
+        let cap = |v: Vec<String>| {
+            let total = v.len();
+            let mut v = v;
+            v.truncate(MAX_AGENT_LIST);
+            (v, total)
+        };
+        let (repairable, repairable_total) =
+            cap(plan.actions.iter().map(|a| a.rel_path.clone()).collect());
+        let (unrecoverable, unrecoverable_total) = cap(plan.unrecoverable.clone());
+        Self {
+            job_id: job_id.to_string(),
+            snapshot_id: plan.snapshot_id.clone(),
+            summary: plan.summary(),
+            fully_repairable: plan.is_fully_repairable(),
+            repairable,
+            repairable_total,
+            unrecoverable,
+            unrecoverable_total,
+            extra_total: plan.extra.len(),
+            empty_dirs_to_recreate_total: plan.empty_dirs_to_recreate.len(),
+            symlinks_to_recreate_total: plan.symlinks_to_recreate.len(),
+        }
+    }
+}
+
+struct PendingRepair {
+    job_id: String,
+    plan: RepairPlan,
+}
+
 pub struct AgentApi {
     pub jobs: Vec<BackupJob>,
     pending_restore: Option<RestorePlan>,
     pending_bundle_import: Option<PendingBundleImport>,
+    pending_repair: Option<PendingRepair>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -246,6 +323,7 @@ impl AgentApi {
             jobs,
             pending_restore: None,
             pending_bundle_import: None,
+            pending_repair: None,
             permissions,
             audit: Vec::new(),
         }
@@ -407,6 +485,50 @@ impl AgentApi {
         for id in &ids {
             out.push(self.health(id, now)?);
         }
+        Ok(out)
+    }
+
+    /// Daemon/scheduling status for every job (bounded):
+    /// due state, next run, failure backoff. Read-only;
+    /// audited. Bus registration is chief-batch shared work.
+    pub fn daemon_status(&mut self, now: i64) -> Result<Vec<DaemonJobView>, String> {
+        self.read_gate("daemon_status", now)?;
+        let now_u = now.max(0) as u64;
+        let mut out = Vec::new();
+        for job in self.jobs.iter().take(MAX_AGENT_LIST) {
+            let history = load_history(&job.job_dir());
+            let last_success = last_success_from_history(&history, &job.id);
+            let due = assess_job(job, last_success, now_u, DAEMON_GRACE_SECS);
+            let (state, state_error) = match load_daemon_state(job) {
+                Ok(state) => (state, None),
+                Err(e) => (Default::default(), Some(e.to_string())),
+            };
+            let backed_off = state.consecutive_failures > 0
+                && state.next_retry_unix.is_some_and(|until| now_u < until);
+            out.push(DaemonJobView {
+                job_id: job.id.clone(),
+                enabled: job.enabled,
+                schedule_label: job.schedule.label(),
+                due_state: format!("{:?}", due.state),
+                due_label: due.label(),
+                missed_occurrences: due.missed_occurrences,
+                next_run_unix: due.next_run_unix,
+                last_success_unix: last_success,
+                consecutive_failures: state.consecutive_failures,
+                last_failure_unix: state.last_failure_unix,
+                next_retry_unix: state.next_retry_unix,
+                backed_off,
+                state_error,
+            });
+        }
+        let backed = out.iter().filter(|v| v.backed_off).count();
+        self.log(
+            now,
+            "daemon_status",
+            format!("{} job(s), {backed} backed off", out.len()),
+            true,
+            "no state changed",
+        );
         Ok(out)
     }
 
@@ -1389,6 +1511,120 @@ impl AgentApi {
             })
     }
 
+    /// Plan repairing one damaged snapshot from hash-verified
+    /// sibling donors (Leap-17; execution was Leap-16 CLI/
+    /// library only). Writes nothing and stores the plan for a
+    /// later confirmed `execute_repair`, exactly like restore
+    /// planning: the execute verb takes no arguments, so an
+    /// agent cannot hand the facade fabricated donor paths.
+    /// Planning again replaces any pending plan. Read-only;
+    /// audited.
+    pub fn plan_repair(
+        &mut self,
+        job_id: &str,
+        snapshot_id: &str,
+        now: i64,
+    ) -> Result<RepairPlanView, String> {
+        self.read_gate("plan_repair", now)?;
+        let job = match self.job(job_id) {
+            Ok(j) => j.clone(),
+            Err(e) => {
+                self.log(now, "plan_repair", e.clone(), false, "no state changed");
+                return Err(e);
+            }
+        };
+        match plan_repair(&job, snapshot_id) {
+            Ok(plan) => {
+                let view = RepairPlanView::of(job_id, &plan);
+                self.log(
+                    now,
+                    "plan_repair",
+                    format!("{job_id}/{}: {}", plan.snapshot_id, view.summary),
+                    true,
+                    "planning writes nothing; execute_repair is the writing step",
+                );
+                self.pending_repair = Some(PendingRepair {
+                    job_id: job_id.to_string(),
+                    plan,
+                });
+                Ok(view)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_repair",
+                    format!("{job_id}/{snapshot_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// The pending repair plan, if any, so an approver sees
+    /// exactly what `execute_repair` will run.
+    pub fn pending_repair_summary(&self) -> Option<RepairPlanView> {
+        self.pending_repair
+            .as_ref()
+            .map(|p| RepairPlanView::of(&p.job_id, &p.plan))
+    }
+
+    /// Execute the repair stored by `plan_repair`, exactly
+    /// once (Leap-17). Control + confirmation: it rewrites
+    /// damaged files inside the snapshot and restores chunks
+    /// into the job store. The engine re-plans fresh under the
+    /// job lock and runs only the intersection, re-hashes
+    /// donor bytes at copy time, never deletes unlisted
+    /// content, and re-verifies afterwards; the report says
+    /// plainly when repair was partial.
+    pub fn execute_repair(&mut self, confirmed: bool, now: i64) -> Result<RepairReport, String> {
+        self.gate("execute_repair", confirmed, now)?;
+        let Some(pending) = self.pending_repair.take() else {
+            self.log(
+                now,
+                "execute_repair",
+                "refused: no pending plan".into(),
+                false,
+                "no state changed",
+            );
+            return Err("no pending repair plan; call plan_repair first".into());
+        };
+        let job = match self.job(&pending.job_id) {
+            Ok(j) => j.clone(),
+            Err(e) => {
+                self.log(now, "execute_repair", e.clone(), false, "no state changed");
+                return Err(e);
+            }
+        };
+        match execute_repair(&job, &pending.plan) {
+            Ok(mut report) => {
+                let fully = report.is_fully_repaired();
+                self.log(
+                    now,
+                    "execute_repair",
+                    format!("{}: {}", pending.job_id, report.summary()),
+                    fully,
+                    "repaired bytes match the manifest hashes; unlisted content was not deleted",
+                );
+                report.still_unrecoverable.truncate(MAX_AGENT_LIST);
+                report.post_missing.truncate(MAX_AGENT_LIST);
+                report.post_corrupt.truncate(MAX_AGENT_LIST);
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "execute_repair",
+                    format!("{}/{}: {e}", pending.job_id, pending.plan.snapshot_id),
+                    false,
+                    "refusals write nothing; a mid-repair I/O error may leave earlier files repaired (all hash-verified)",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
     /// Re-hash a snapshot. Read-only, but touches every backed-up
     /// file, so it is audited.
     pub fn verify(
@@ -1582,6 +1818,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             mk(
+                "daemon_status",
+                "Schedule due state, next run and failure backoff for every job (bounded)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
                 "compare",
                 "Manifest diff of two snapshots (audited)",
                 self.permissions.can_read,
@@ -1726,7 +1969,14 @@ impl AgentApi {
                 "Plan a bundle import, writes nothing; stores the plan",
                 self.permissions.can_read,
                 false,
-                read_reason,
+                read_reason.clone(),
+            ),
+            mk(
+                "plan_repair",
+                "Plan snapshot repair from verified donors, writes nothing; stores the plan",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
             ),
             mk(
                 "run_backup",
@@ -1807,6 +2057,13 @@ impl AgentApi {
             mk(
                 "execute_bundle_import",
                 "Execute the pending bundle import plan (re-verified)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "execute_repair",
+                "Execute the pending repair plan (fresh-plan intersection, post-verify)",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
@@ -2311,6 +2568,66 @@ mod tests {
         assert!(api.execute_restore(true, 1_700_000_001).is_err());
         assert!(api.apply_retention(&id, true, 1_700_000_002).is_err());
         assert_eq!(api.audit().len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap17_repair_plan_and_execute_are_gated_two_step() {
+        let (root, job) = setup("leap17-repair");
+        std::fs::create_dir_all(root.join("src/empty")).unwrap();
+        let id = job.id.clone();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let snap = api.run_backup(&id, true, 1_700_000_000).unwrap();
+        // Damage: a recorded empty directory vanishes.
+        let empty = snap.snapshot_dir.join("files/0-src/empty");
+        assert!(empty.is_dir(), "{}", empty.display());
+        std::fs::remove_dir(&empty).unwrap();
+        // Plan is read-only, bounded, and stored.
+        let view = api
+            .plan_repair(&id, &snap.snapshot_id, 1_700_000_100)
+            .unwrap();
+        assert_eq!(view.empty_dirs_to_recreate_total, 1, "{}", view.summary);
+        assert!(view.fully_repairable);
+        assert!(!empty.exists(), "planning wrote nothing");
+        assert_eq!(
+            api.pending_repair_summary().unwrap().snapshot_id,
+            snap.snapshot_id
+        );
+        // Unconfirmed execute refuses and keeps the plan.
+        assert!(api.execute_repair(false, 1_700_000_101).is_err());
+        assert!(api.pending_repair_summary().is_some());
+        // Confirmed execute repairs and consumes the plan.
+        let report = api.execute_repair(true, 1_700_000_102).unwrap();
+        assert_eq!(report.empty_dirs_recreated, 1, "{}", report.summary());
+        assert!(report.is_fully_repaired(), "{}", report.summary());
+        assert!(empty.is_dir());
+        assert!(api.pending_repair_summary().is_none());
+        assert!(api.execute_repair(true, 1_700_000_103).is_err());
+        // Read-only facade: plan allowed, execute refused.
+        let mut ro = AgentApi::new(api.jobs.clone(), AgentPermissions::default());
+        assert!(ro.plan_repair(&id, &snap.snapshot_id, 1).is_ok());
+        assert!(ro.execute_repair(true, 2).is_err());
+        // Unknown job/snapshot refused; verbs advertised with
+        // the right gates; attempts audited.
+        assert!(api.plan_repair("nope", &snap.snapshot_id, 1).is_err());
+        assert!(api.plan_repair(&id, "nope", 1).is_err());
+        let actions = api.actions();
+        assert!(actions
+            .iter()
+            .any(|a| a.name == "plan_repair" && a.allowed && !a.requires_confirmation));
+        assert!(actions
+            .iter()
+            .any(|a| a.name == "execute_repair" && a.allowed && a.requires_confirmation));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|a| a.action == "execute_repair" && a.ok));
         let _ = std::fs::remove_dir_all(&root);
     }
 
