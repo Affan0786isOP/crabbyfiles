@@ -79,6 +79,7 @@ crabby-installer --install-manifest [--json]
 crabby-installer --preflight
 crabby-installer --probe-disks [--json]
 crabby-installer --probe-requirements
+crabby-installer --probe-hardware
 crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
 ```
@@ -233,7 +234,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 59 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size)
+- `cargo test -p crabby-installer` — 64 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,

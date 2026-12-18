@@ -1975,6 +1975,7 @@ struct Args {
     preflight: bool,
     probe_disks: bool,
     probe_requirements: bool,
+    probe_hardware: bool,
     help: bool,
 }
 
@@ -1995,6 +1996,7 @@ fn parse_args() -> Result<Args, String> {
         preflight: false,
         probe_disks: false,
         probe_requirements: false,
+        probe_hardware: false,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -2012,6 +2014,7 @@ fn parse_args() -> Result<Args, String> {
             "--preflight" => a.preflight = true,
             "--probe-disks" => a.probe_disks = true,
             "--probe-requirements" => a.probe_requirements = true,
+            "--probe-hardware" => a.probe_hardware = true,
             "--check-persistence" => {
                 // Optional file argument: peek by trying to read
                 // the next arg only if it does not look like a flag.
@@ -2066,6 +2069,7 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --preflight       (why real install refuses, gate by gate)
        crabby-installer --probe-disks [--json]  (read-only disk probe + target verdicts)
        crabby-installer --probe-requirements  (real RAM/firmware/network/power checks)
+       crabby-installer --probe-hardware  (PCI storage/network/display driver inventory)
 
 Steps: welcome location keyboard partitions users summary install finished
 First-boot steps: welcome appearance defaults privacy updates done
@@ -2344,6 +2348,11 @@ fn main() {
             "hard gates: {}",
             if req.hard_gates_ok() { "pass" } else { "FAIL" }
         );
+        return;
+    }
+    if args.probe_hardware {
+        let report = crabby_installer::hardware::probe_hardware();
+        print!("{}", crabby_installer::hardware::render_report(&report));
         return;
     }
     if args.first_boot_plan {
