@@ -1396,6 +1396,24 @@ impl SemanticApp for TextEditorApp {
             ]))),
             "trim_trailing_whitespace" => Some(control(schema(&[("tab", "integer", true)]))),
             "document_stats" => Some(sensitive_read(schema(&[("tab", "integer", true)]))),
+            // Leap-4: diff/spell are body reads (sensitive);
+            // fuzzy ranks titles only (sensitive like list_tabs
+            // titles); sort-by-mode mutates in memory.
+            "diff_tabs" => Some(sensitive_read(schema(&[
+                ("old_tab", "integer", true),
+                ("new_tab", "integer", true),
+            ]))),
+            "spell_check_tab" => Some(sensitive_read(schema(&[
+                ("tab", "integer", true),
+                ("extra_words", "array", false),
+            ]))),
+            "fuzzy_rank_tabs" => Some(sensitive_read(schema(&[("query", "string", true)]))),
+            "sort_lines_mode" => Some(control(schema(&[
+                ("tab", "integer", true),
+                ("mode", "string", true),
+                ("descending", "boolean", false),
+                ("unique", "boolean", false),
+            ]))),
             "rename_file" => Some(destructive(schema(&[
                 ("tab", "integer", true),
                 ("new_name", "string", true),
@@ -2009,6 +2027,134 @@ impl SemanticApp for TextEditorApp {
                     ("words", Json::Num(words as f64)),
                     ("indent", Json::s(indent)),
                 ])))
+            }
+            "diff_tabs" => {
+                let (stats, unified, truncated) = self
+                    .api
+                    .diff_tabs(
+                        arg_usize(args, "old_tab")?,
+                        arg_usize(args, "new_tab")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("equal", Json::Num(stats.equal as f64)),
+                    ("deleted", Json::Num(stats.deleted as f64)),
+                    ("inserted", Json::Num(stats.inserted as f64)),
+                    ("identical", Json::Bool(stats.is_identical())),
+                    ("unified", Json::s(unified)),
+                    ("truncated", Json::Bool(truncated)),
+                ])))
+            }
+            "spell_check_tab" => {
+                let extra_words: Vec<String> = match args.get("extra_words") {
+                    None => Vec::new(),
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .map(|i| {
+                            i.as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "extra_words must be an array of strings".into(),
+                                })
+                        })
+                        .collect::<Result<_, _>>()?,
+                    Some(_) => {
+                        return Err(BusError::InvalidInput {
+                            reason: "extra_words must be an array of strings".into(),
+                        })
+                    }
+                };
+                let report = self
+                    .api
+                    .spell_check_tab(arg_usize(args, "tab")?, &extra_words, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("words_checked", Json::Num(report.words_checked as f64)),
+                    ("truncated", Json::Bool(report.truncated)),
+                    (
+                        "misspellings",
+                        Json::Arr(
+                            report
+                                .misspellings
+                                .iter()
+                                .map(|m| {
+                                    Json::obj(vec![
+                                        ("word", Json::s(&m.word)),
+                                        ("offset", Json::Num(m.offset as f64)),
+                                        ("line", Json::Num(m.line as f64)),
+                                        ("col", Json::Num(m.col as f64)),
+                                        (
+                                            "suggestions",
+                                            Json::Arr(m.suggestions.iter().map(Json::s).collect()),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "fuzzy_rank_tabs" => {
+                let ranked = self
+                    .api
+                    .fuzzy_rank_tabs(arg_str(args, "query")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "tabs",
+                    Json::Arr(
+                        ranked
+                            .iter()
+                            .map(|(index, title, score)| {
+                                Json::obj(vec![
+                                    ("index", Json::Num(*index as f64)),
+                                    ("title", Json::s(title)),
+                                    ("score", Json::Num(*score as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )])))
+            }
+            "sort_lines_mode" => {
+                let tab = arg_usize(args, "tab")?;
+                let changed = self
+                    .api
+                    .sort_lines_mode(
+                        tab,
+                        arg_str(args, "mode")?,
+                        opt_bool(args, "descending", false),
+                        opt_bool(args, "unique", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                if !changed {
+                    return Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("changed", Json::Bool(false)),
+                        ]),
+                        None,
+                        Some("already sorted; nothing to undo".into()),
+                    ));
+                }
+                let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                undoable(
+                    Json::obj(vec![
+                        ("tab", Json::Num(tab as f64)),
+                        ("changed", Json::Bool(true)),
+                    ]),
+                    format!("Undo line sort in editor tab {tab}"),
+                    Json::obj(vec![
+                        ("op", Json::s("editor_undo")),
+                        ("tab", Json::Num(tab as f64)),
+                        (
+                            "expected_chars",
+                            expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
             }
             "rename_file" => {
                 let tab = arg_usize(args, "tab")?;

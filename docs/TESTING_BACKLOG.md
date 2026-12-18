@@ -1046,3 +1046,59 @@ app, the testing still owed before the app can be called done.
       wiring of the overlay model (open, type, filter chips,
       keyboard navigation, activate result) plus
       Light/Dark/Glass screenshots
+
+## Chief Leap-9/Leap-10 bundles + integration catalog wiring (2026-12-18, catalog 518 -> 574)
+- [ ] Explorer Leap-9 duplicate cleanup: plan/confirm UI
+      Light/Dark/Glass screenshots (keep-rule cycling, group
+      list, fingerprint-bound confirm, trash-only execution
+      result); real-input run on a real folder with duplicates
+      (incl. hidden/sensitive exclusions and a stale-plan
+      refusal after a file changes)
+- [ ] Browser Leap-9 site permissions: manager UI
+      Light/Dark/Glass screenshots (defaults, per-site rows,
+      block/ask/allow states, expiry); real-input tighten +
+      reset in the GUI and agent verbs against a live profile
+      (persist/reload round-trip, reset-refused-when-allow)
+- [ ] Mail/Calendar Leap-9 free/busy scheduling assistant:
+      GUI surface Light/Dark/Glass screenshots (attendee rows,
+      slot verdicts across timezones, tentative-hold states);
+      real VFREEBUSY import from another calendar client and
+      hold place/release real-input proof
+- [ ] Backup Leap-9 snapshot diff + KeepNewer dry-run: GUI
+      Light/Dark/Glass screenshots (moved/kind-change/largest
+      lists, dry-run kept-newer/blocked states); real-input
+      diff + dry-run on real snapshots/targets (no writes)
+- [ ] Shell/Settings Leap-9 privacy permission center:
+      Settings page Light/Dark/Glass screenshots (kind
+      overview, app matrix, prompt queue, recent-access log);
+      real-input revoke/default-policy changes and prompt
+      allow/deny flow on a live shell
+- [ ] Integration catalog wiring (574): agent-host GUI/MCP
+      discovery of the 18 Leap-9 verbs with real grants
+      (readonly excludes sensitive site-permission/calendar/
+      backup/privacy reads; unavailable
+      browser.set_default_permission never grantable);
+      confirmation-token flow for set/reset site permission,
+      hold place/release, revoke/default-policy on Win/Mac
+
+- [ ] Explorer storage analytics (Leap-10): Light/Dark/Glass
+  screenshots of the storage view; real-folder proof on a large
+  profile (hardlink dedupe, stale list, truncated flag).
+- [ ] Browser session snapshots/crash recovery (Leap-10):
+  Light/Dark/Glass screenshots; real profile proof that
+  restore.txt persists/seeds across restart and restore merges
+  deduped tabs without private/file/form state.
+- [ ] Mail filter rules (Leap-10): Light/Dark/Glass screenshots;
+  real-message dry-run/apply proof, body-condition grant refusal,
+  forward plan creates draft only and sends nothing.
+- [ ] Store update channels/rollback (Leap-10): Light/Dark/Glass
+  screenshots; signed-manifest proof for update_plan fingerprint,
+  channel-switch never-downgrade, rollback retention gates.
+- [ ] Shell workspace layouts (Leap-10): Light/Dark/Glass
+  screenshots; real restore/hotkey proof on live windows/monitors.
+- [ ] Clock planning verbs (Leap-4, wired 2026-12-18): GUI
+  Light/Dark/Glass + real-input check for parse/sleep/daylight/
+  DST/pace surfaces.
+- [ ] Text Editor diff/spell/fuzzy/sort-mode (Leap-4, wired
+  2026-12-18): Light/Dark/Glass screenshots; real-document proof,
+  body-grant refusal for diff/spell.

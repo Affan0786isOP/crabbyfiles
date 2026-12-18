@@ -335,6 +335,12 @@ pub fn register_live_suite(
             p1.allow_history,
         )
         .with_reading_list(profile.reading_list)
+        .with_site_permissions(profile.site_permissions)
+        .with_snapshot_store(
+            crabby_browser::SnapshotStore::load_from(&paths.browser_profile)
+                .map(|loaded| loaded.store)
+                .unwrap_or_else(|_| crabby_browser::SnapshotStore::new()),
+        )
         .with_profile_dir(paths.browser_profile.clone()),
     ));
 

@@ -89,6 +89,16 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // class as settings.search / search.query, never
                 // a readonly freebie.
                 | "search_overlay"
+                // Grant state + recent-access usage history:
+                // sensitive even without paths/content.
+                | "privacy_overview"
+                | "list_app_permissions"
+                | "recent_permission_access"
+                // Layout names/descriptions/app inventory and
+                // title matchers are user data.
+                | "list_workspace_layouts"
+                | "diff_workspace_layouts"
+                | "export_workspace_layouts"
         ) | ("notifications", "list" | "search")
             | ("wm", "list_windows")
             // search.query returns file names/paths and (when
@@ -224,6 +234,121 @@ fn strings(items: &[String]) -> Json {
 
 // ---------------------------------------------------------------- shell
 
+fn layout_view_json(v: &crabby_shell::agent::LayoutView) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(v.id as f64)),
+        ("name", Json::s(&v.name)),
+        ("description", Json::s(&v.description)),
+        ("placements", Json::Num(v.placements as f64)),
+        (
+            "hotkey",
+            v.hotkey.as_ref().map(Json::s).unwrap_or(Json::Null),
+        ),
+        ("restore_count", Json::Num(v.restore_count as f64)),
+        ("active", Json::Bool(v.active)),
+    ])
+}
+
+fn placement_json(pl: &crabby_shell::workspace_layouts::Placement) -> Json {
+    Json::obj(vec![
+        ("app_id", Json::s(&pl.app_id)),
+        (
+            "title_contains",
+            pl.title_contains
+                .as_ref()
+                .map(Json::s)
+                .unwrap_or(Json::Null),
+        ),
+        ("workspace", Json::Num(pl.workspace as f64)),
+        ("geometry", Json::s(pl.geometry.label())),
+        ("state", Json::s(pl.state.label())),
+        ("sticky", Json::Bool(pl.sticky)),
+        ("always_on_top", Json::Bool(pl.always_on_top)),
+        ("z_order", Json::Num(pl.z_order as f64)),
+        ("launch_if_missing", Json::Bool(pl.launch_if_missing)),
+        ("focus_after_restore", Json::Bool(pl.focus_after_restore)),
+    ])
+}
+
+fn placement_arg(row: &Json) -> Result<crabby_shell::workspace_layouts::Placement, BusError> {
+    use crabby_shell::workspace_layouts::{
+        LayoutWindowState, MonitorRef, Placement, PlacementGeometry, RelativeGeo,
+    };
+    let app_id =
+        row.get("app_id")
+            .and_then(Json::as_str)
+            .ok_or_else(|| BusError::InvalidInput {
+                reason: "each placement needs a string app_id".into(),
+            })?;
+    let workspace = opt_u64(row, "workspace").unwrap_or(0) as usize;
+    let geometry = match row.get("snap").and_then(Json::as_str) {
+        Some(zone_name) => {
+            let zone = crabby_wm::model::SnapZone::ALL
+                .into_iter()
+                .find(|z| {
+                    z.label().eq_ignore_ascii_case(zone_name)
+                        || format!("{z:?}").eq_ignore_ascii_case(zone_name)
+                })
+                .ok_or_else(|| BusError::InvalidInput {
+                    reason: format!("unknown snap zone {zone_name:?}"),
+                })?;
+            PlacementGeometry::Snap(zone)
+        }
+        None => PlacementGeometry::Relative(RelativeGeo::new(
+            opt_u64(row, "x_milli").unwrap_or(0) as u32,
+            opt_u64(row, "y_milli").unwrap_or(0) as u32,
+            opt_u64(row, "w_milli").unwrap_or(1000) as u32,
+            opt_u64(row, "h_milli").unwrap_or(1000) as u32,
+        )),
+    };
+    let mut pl = Placement::new(app_id, workspace, geometry);
+    pl.title_contains = opt_str(row, "title_contains").map(str::to_string);
+    if let Some(monitor) = opt_str(row, "monitor") {
+        pl.monitor = if monitor.eq_ignore_ascii_case("primary") {
+            MonitorRef::Primary
+        } else if let Some(idx) = monitor.strip_prefix("index:") {
+            MonitorRef::Index(idx.parse().map_err(|_| BusError::InvalidInput {
+                reason: format!("invalid monitor {monitor:?}"),
+            })?)
+        } else if let Some(name) = monitor.strip_prefix("name:") {
+            MonitorRef::Named(name.to_string())
+        } else {
+            return Err(BusError::InvalidInput {
+                reason: format!("monitor must be primary, index:N or name:NAME, got {monitor:?}"),
+            });
+        };
+    }
+    if let Some(state) = opt_str(row, "state") {
+        pl.state = match state.to_ascii_lowercase().as_str() {
+            "normal" => LayoutWindowState::Normal,
+            "minimized" => LayoutWindowState::Minimized,
+            "maximized" => LayoutWindowState::Maximized,
+            "fullscreen" => LayoutWindowState::Fullscreen,
+            _ => {
+                return Err(BusError::InvalidInput {
+                    reason: format!("unknown window state {state:?}"),
+                })
+            }
+        };
+    }
+    pl.sticky = opt_bool(row, "sticky", false);
+    pl.always_on_top = opt_bool(row, "always_on_top", false);
+    pl.z_order = row.get("z_order").and_then(Json::as_i64).unwrap_or(0) as i32;
+    pl.launch_if_missing = opt_bool(row, "launch_if_missing", true);
+    pl.focus_after_restore = opt_bool(row, "focus_after_restore", false);
+    Ok(pl)
+}
+
+fn geo_arg(row: &Json, key: &str) -> crabby_wm::model::Geo {
+    let g = row.get(key);
+    let get = |k: &str, d: i32| {
+        g.and_then(|v| v.get(k))
+            .and_then(Json::as_i64)
+            .unwrap_or(d as i64) as i32
+    };
+    crabby_wm::model::Geo::new(get("x", 0), get("y", 0), get("w", 1920), get("h", 1080))
+}
+
 pub struct ShellApp {
     api: crabby_shell::agent::AgentApi,
     undo_notifications: Vec<(u64, Vec<crabby_shell::Notification>)>,
@@ -302,6 +427,63 @@ impl SemanticApp for ShellApp {
                     ),
                     "clear_clipboard" | "request_screenshot" => (true, schema(&[])),
                     "launch_app" => (true, schema(&[("name", "string", true)])),
+                    // Leap-9 privacy: reads do not mutate;
+                    // revoke/set-default are tightening-only
+                    // control (confirmation from the facade).
+                    "privacy_overview" | "list_app_permissions" => (false, schema(&[])),
+                    "recent_permission_access" => (
+                        false,
+                        schema(&[("kind", "string", false), ("limit", "integer", false)]),
+                    ),
+                    "revoke_app_permission" => (
+                        true,
+                        schema(&[("app_id", "string", true), ("kind", "string", true)]),
+                    ),
+                    "set_default_permission_policy" => (
+                        true,
+                        schema(&[("kind", "string", true), ("policy", "string", true)]),
+                    ),
+                    // Leap-10 workspace layouts.
+                    "list_workspace_layouts" | "export_workspace_layouts" => (false, schema(&[])),
+                    "diff_workspace_layouts" => (
+                        false,
+                        schema(&[("a_name", "string", true), ("b_name", "string", true)]),
+                    ),
+                    "save_workspace_layout" => (
+                        true,
+                        schema(&[
+                            ("name", "string", true),
+                            ("description", "string", false),
+                            ("placements", "array", false),
+                        ]),
+                    ),
+                    "rename_workspace_layout" => (
+                        true,
+                        schema(&[("name", "string", true), ("new_name", "string", true)]),
+                    ),
+                    "duplicate_workspace_layout" => (
+                        true,
+                        schema(&[("name", "string", true), ("new_name", "string", false)]),
+                    ),
+                    "delete_workspace_layout" => (true, schema(&[("name", "string", true)])),
+                    "set_workspace_layout_hotkey" => (
+                        true,
+                        schema(&[("name", "string", true), ("hotkey", "string", false)]),
+                    ),
+                    "import_workspace_layouts" => (true, schema(&[("text", "string", true)])),
+                    "plan_workspace_layout_restore" => (
+                        true,
+                        schema(&[
+                            ("name", "string", true),
+                            ("current_windows", "array", false),
+                            ("monitors", "array", false),
+                            ("installed_apps", "array", false),
+                            ("missing", "string", false),
+                            ("resolve_overlaps", "boolean", false),
+                            ("snap_gap", "integer", false),
+                            ("workspace_count", "integer", false),
+                        ]),
+                    ),
                     _ => (true, schema(&[])),
                 };
                 facade_desc(
@@ -577,6 +759,403 @@ impl SemanticApp for ShellApp {
                     ),
                 ]))
             }
+            "privacy_overview" => {
+                let kinds = self.api.privacy_overview(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "kinds",
+                    Json::Arr(
+                        kinds
+                            .iter()
+                            .map(|k| {
+                                Json::obj(vec![
+                                    ("kind", Json::s(k.kind.key())),
+                                    ("global_on", Json::Bool(k.global_on)),
+                                    ("default_policy", Json::s(k.default_policy.key())),
+                                    ("allowed_apps", Json::Num(k.allowed_apps as f64)),
+                                    ("denied_apps", Json::Num(k.denied_apps as f64)),
+                                    ("ask_apps", Json::Num(k.ask_apps as f64)),
+                                    ("temp_grants", Json::Num(k.temp_grants as f64)),
+                                    ("pending_prompts", Json::Num(k.pending_prompts as f64)),
+                                    (
+                                        "last_access_unix",
+                                        k.last_access_unix
+                                            .map(|n| Json::Num(n as f64))
+                                            .unwrap_or(Json::Null),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "list_app_permissions" => {
+                let grants = self.api.list_app_permissions().map_err(err)?;
+                read(Json::obj(vec![(
+                    "grants",
+                    Json::Arr(
+                        grants
+                            .iter()
+                            .map(|g| {
+                                Json::obj(vec![
+                                    ("app_id", Json::s(&g.app_id)),
+                                    ("kind", Json::s(g.kind)),
+                                    ("decision", Json::s(g.decision)),
+                                    ("scope", g.scope.map(Json::s).unwrap_or(Json::Null)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "recent_permission_access" => {
+                let limit = match opt_u64(args, "limit") {
+                    Some(n) => n as usize,
+                    None => 50,
+                };
+                let entries = self
+                    .api
+                    .recent_permission_access(opt_str(args, "kind"), limit, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(
+                        entries
+                            .iter()
+                            .map(|e| {
+                                Json::obj(vec![
+                                    ("at_unix", Json::Num(e.at_unix as f64)),
+                                    ("app_id", Json::s(&e.app_id)),
+                                    ("kind", Json::s(e.kind)),
+                                    ("outcome", Json::s(e.outcome)),
+                                    ("area", e.area.as_ref().map(Json::s).unwrap_or(Json::Null)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "revoke_app_permission" => {
+                let removed = self
+                    .api
+                    .revoke_app_permission(
+                        arg_str(args, "app_id")?,
+                        arg_str(args, "kind")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("revoked", Json::Bool(removed))]),
+                    "re-grant in Settings > Privacy & security to undo (granting is user-only)",
+                )
+            }
+            "set_default_permission_policy" => {
+                self.api
+                    .set_default_permission_policy(
+                        arg_str(args, "kind")?,
+                        arg_str(args, "policy")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("kind", Json::s(arg_str(args, "kind")?)),
+                        ("policy", Json::s(arg_str(args, "policy")?)),
+                    ]),
+                    "change it back in Settings > Privacy & security (ask/deny only; allow is user-only)",
+                )
+            }
+            "list_workspace_layouts" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_workspace_layouts()
+                    .map_err(err)?
+                    .iter()
+                    .map(layout_view_json)
+                    .collect();
+                read(Json::obj(vec![("layouts", Json::Arr(items))]))
+            }
+            "export_workspace_layouts" => {
+                let text = self.api.export_workspace_layouts().map_err(err)?;
+                read(Json::obj(vec![("text", Json::s(text))]))
+            }
+            "diff_workspace_layouts" => {
+                let diff = self
+                    .api
+                    .diff_workspace_layouts(arg_str(args, "a_name")?, arg_str(args, "b_name")?)
+                    .map_err(err)?;
+                read(Json::obj(vec![
+                    ("summary", Json::s(diff.summary())),
+                    ("identical", Json::Bool(diff.is_empty())),
+                    (
+                        "added",
+                        Json::Arr(diff.added.iter().map(placement_json).collect()),
+                    ),
+                    (
+                        "removed",
+                        Json::Arr(diff.removed.iter().map(placement_json).collect()),
+                    ),
+                    (
+                        "changed",
+                        Json::Arr(
+                            diff.changed
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&c.app_id)),
+                                        (
+                                            "changes",
+                                            Json::Arr(c.changes.iter().map(Json::s).collect()),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("unchanged", Json::Num(diff.unchanged as f64)),
+                ]))
+            }
+            "save_workspace_layout" => {
+                let name = arg_str(args, "name")?.to_string();
+                let placements = match args.get("placements") {
+                    None => Vec::new(),
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(placement_arg)
+                        .collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => {
+                        return Err(BusError::InvalidInput {
+                            reason: "placements must be an array".into(),
+                        })
+                    }
+                };
+                let id = self
+                    .api
+                    .save_workspace_layout(
+                        &name,
+                        opt_str(args, "description").unwrap_or(""),
+                        placements,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                undoable(
+                    Json::obj(vec![("id", Json::Num(id as f64)), ("name", Json::s(&name))]),
+                    format!("Delete workspace layout {name}"),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_workspace_layout")),
+                        ("name", Json::s(name)),
+                    ]),
+                )
+            }
+            "rename_workspace_layout" => {
+                let name = arg_str(args, "name")?.to_string();
+                let new_name = arg_str(args, "new_name")?.to_string();
+                self.api
+                    .rename_workspace_layout(&name, &new_name, confirmed, now)
+                    .map_err(err)?;
+                undoable(
+                    Json::obj(vec![("name", Json::s(&new_name))]),
+                    format!("Rename workspace layout back to {name}"),
+                    Json::obj(vec![
+                        ("op", Json::s("rename_workspace_layout")),
+                        ("name", Json::s(new_name)),
+                        ("new_name", Json::s(name)),
+                    ]),
+                )
+            }
+            "duplicate_workspace_layout" => {
+                let id = self
+                    .api
+                    .duplicate_workspace_layout(
+                        arg_str(args, "name")?,
+                        opt_str(args, "new_name"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                let copy_name = self
+                    .api
+                    .list_workspace_layouts()
+                    .ok()
+                    .and_then(|items| items.into_iter().find(|v| v.id == id).map(|v| v.name));
+                match copy_name {
+                    Some(copy_name) => undoable(
+                        Json::obj(vec![
+                            ("id", Json::Num(id as f64)),
+                            ("name", Json::s(&copy_name)),
+                        ]),
+                        format!("Delete duplicated workspace layout {copy_name}"),
+                        Json::obj(vec![
+                            ("op", Json::s("delete_workspace_layout")),
+                            ("name", Json::s(copy_name)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        "delete the copy to undo",
+                    ),
+                }
+            }
+            "delete_workspace_layout" => {
+                let name = arg_str(args, "name")?.to_string();
+                self.api
+                    .delete_workspace_layout(&name, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("deleted", Json::s(name))]),
+                    "recreate or re-import the layout to undo",
+                )
+            }
+            "set_workspace_layout_hotkey" => {
+                let name = arg_str(args, "name")?.to_string();
+                let prior =
+                    self.api.list_workspace_layouts().ok().and_then(|items| {
+                        items.into_iter().find(|v| v.name == name).map(|v| v.hotkey)
+                    });
+                self.api
+                    .set_workspace_layout_hotkey(&name, opt_str(args, "hotkey"), confirmed, now)
+                    .map_err(err)?;
+                match prior {
+                    Some(prior) => undoable(
+                        Json::obj(vec![
+                            ("name", Json::s(&name)),
+                            (
+                                "hotkey",
+                                opt_str(args, "hotkey").map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ]),
+                        format!("Restore previous hotkey for layout {name}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_workspace_layout_hotkey")),
+                            ("name", Json::s(name)),
+                            ("hotkey", prior.as_ref().map(Json::s).unwrap_or(Json::Null)),
+                        ]),
+                    ),
+                    None => mutated(
+                        Json::obj(vec![("name", Json::s(name))]),
+                        "set the hotkey back to undo",
+                    ),
+                }
+            }
+            "import_workspace_layouts" => {
+                let summary = self
+                    .api
+                    .import_workspace_layouts(arg_str(args, "text")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("summary", Json::s(summary))]),
+                    "delete imported layouts to undo",
+                )
+            }
+            "plan_workspace_layout_restore" => {
+                use crabby_shell::workspace_layouts::{
+                    CurrentWindow, LayoutWindowState, MissingAppPolicy, MonitorProfile,
+                    RestoreOptions,
+                };
+                let mut current: Vec<CurrentWindow> = Vec::new();
+                if let Some(Json::Arr(rows)) = args.get("current_windows") {
+                    for row in rows {
+                        current.push(CurrentWindow {
+                            id: opt_u64(row, "id").unwrap_or(0),
+                            app_id: opt_str(row, "app_id").unwrap_or("").to_string(),
+                            title: opt_str(row, "title").unwrap_or("").to_string(),
+                            workspace: opt_u64(row, "workspace").unwrap_or(0) as usize,
+                            monitor_index: opt_u64(row, "monitor_index").unwrap_or(0) as usize,
+                            rect: geo_arg(row, "rect"),
+                            state: LayoutWindowState::Normal,
+                            sticky: opt_bool(row, "sticky", false),
+                            always_on_top: opt_bool(row, "always_on_top", false),
+                        });
+                    }
+                }
+                let mut monitors: Vec<MonitorProfile> = Vec::new();
+                if let Some(Json::Arr(rows)) = args.get("monitors") {
+                    for row in rows {
+                        monitors.push(MonitorProfile::new(
+                            opt_str(row, "name").unwrap_or("primary"),
+                            geo_arg(row, "work_area"),
+                            opt_bool(row, "primary", monitors.is_empty()),
+                        ));
+                    }
+                }
+                if monitors.is_empty() {
+                    monitors.push(MonitorProfile::new(
+                        "primary",
+                        crabby_wm::model::Geo::new(0, 0, 1920, 1080),
+                        true,
+                    ));
+                }
+                let installed: BTreeSet<String> = match args.get("installed_apps") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .filter_map(|i| i.as_str().map(str::to_string))
+                        .collect(),
+                    _ => BTreeSet::new(),
+                };
+                let mut options = RestoreOptions::default();
+                if let Some(missing) = opt_str(args, "missing") {
+                    options.missing = match missing {
+                        "launch_if_installed" => MissingAppPolicy::LaunchIfInstalled,
+                        "skip" => MissingAppPolicy::Skip,
+                        "report_only" => MissingAppPolicy::ReportOnly,
+                        _ => {
+                            return Err(BusError::InvalidInput {
+                                reason: format!("unknown missing policy {missing:?}"),
+                            })
+                        }
+                    };
+                }
+                options.resolve_overlaps = opt_bool(args, "resolve_overlaps", true);
+                if let Some(gap) = args.get("snap_gap").and_then(Json::as_i64) {
+                    options.snap_gap = gap as i32;
+                }
+                if let Some(count) = opt_u64(args, "workspace_count") {
+                    options.workspace_count = count as usize;
+                }
+                let plan = self
+                    .api
+                    .plan_workspace_layout_restore(
+                        arg_str(args, "name")?,
+                        &current,
+                        &monitors,
+                        &installed,
+                        options,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("layout_id", Json::Num(plan.layout_id as f64)),
+                        ("layout_name", Json::s(&plan.layout_name)),
+                        ("summary", Json::s(plan.summary())),
+                        ("moves", Json::Num(plan.moves() as f64)),
+                        ("launches", Json::Num(plan.launches() as f64)),
+                        ("skips", Json::Num(plan.skips() as f64)),
+                        (
+                            "steps",
+                            Json::Arr(
+                                plan.steps
+                                    .iter()
+                                    .map(|st| {
+                                        Json::obj(vec![
+                                            ("app_id", Json::s(st.app_id())),
+                                            ("label", Json::s(st.label())),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "warnings",
+                            Json::Arr(plan.warnings.iter().map(Json::s).collect()),
+                        ),
+                    ]),
+                    "plan only in the facade; the host executes steps, nothing moved or launched yet",
+                )
+            }
             "request_screenshot" => {
                 let grant = self.api.request_screenshot(confirmed, now).map_err(err)?;
                 mutated(
@@ -610,6 +1189,33 @@ impl SemanticApp for ShellApp {
                 let (_, items) = self.undo_notifications.remove(pos);
                 let restored = self.api.notifications.restore_items(items);
                 Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
+            }
+            Some("delete_workspace_layout") => {
+                let name = arg_str(&token.payload, "name")?.to_string();
+                self.api
+                    .delete_workspace_layout(&name, true, now)
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("deleted", Json::s(name))]))
+            }
+            Some("rename_workspace_layout") => {
+                let name = arg_str(&token.payload, "name")?.to_string();
+                let new_name = arg_str(&token.payload, "new_name")?.to_string();
+                self.api
+                    .rename_workspace_layout(&name, &new_name, true, now)
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("name", Json::s(new_name))]))
+            }
+            Some("set_workspace_layout_hotkey") => {
+                let name = arg_str(&token.payload, "name")?.to_string();
+                self.api
+                    .set_workspace_layout_hotkey(
+                        &name,
+                        opt_str(&token.payload, "hotkey"),
+                        true,
+                        now,
+                    )
+                    .map_err(err)?;
+                Ok(Json::obj(vec![("name", Json::s(name))]))
             }
             _ => Err(BusError::Failed {
                 reason: "unknown shell undo token".into(),
@@ -1918,6 +2524,18 @@ impl SemanticApp for QuickSettingsApp {
                     ),
                     "set_muted" => (true, schema(&[("muted", "boolean", true)])),
                     "set_power_profile" => (true, schema(&[("id", "string", true)])),
+                    // Quick Settings depth verbs (Remy 8006f73c).
+                    "tray_overflow" => (false, schema(&[("capacity", "integer", false)])),
+                    "set_tray_pinned" => (
+                        true,
+                        schema(&[
+                            ("service", "string", true),
+                            ("path", "string", true),
+                            ("pinned", "boolean", true),
+                        ]),
+                    ),
+                    "schedule_status" => (false, schema(&[("minute_of_day", "integer", true)])),
+                    "accessibility_tree" => (false, schema(&[])),
                     _ => (true, schema(&[])),
                 };
                 facade_desc(
@@ -2101,6 +2719,80 @@ impl SemanticApp for QuickSettingsApp {
                     ),
                 )]))
             }
+            "tray_overflow" => {
+                let capacity = opt_u64(args, "capacity").unwrap_or(4) as usize;
+                let (visible, overflow) = self.api.tray_overflow(capacity).map_err(err)?;
+                let item = |t: &crabby_quicksettings::tray::TrayItem| {
+                    Json::obj(vec![
+                        ("service", Json::s(&t.service)),
+                        ("path", Json::s(&t.path)),
+                        ("app_id", Json::s(&t.app_id)),
+                        ("title", Json::s(&t.title)),
+                        ("icon_name", Json::s(&t.icon_name)),
+                    ])
+                };
+                read(Json::obj(vec![
+                    ("visible", Json::Arr(visible.iter().map(item).collect())),
+                    ("overflow", Json::Arr(overflow.iter().map(item).collect())),
+                ]))
+            }
+            "set_tray_pinned" => {
+                let service = arg_str(args, "service")?.to_string();
+                let path = arg_str(args, "path")?.to_string();
+                let pinned = opt_bool(args, "pinned", false);
+                let message = self
+                    .api
+                    .set_tray_pinned(now, &service, &path, pinned)
+                    .map_err(err)?;
+                undoable(
+                    Json::obj(vec![("message", Json::s(message))]),
+                    format!("Restore tray pin {service}{path}={}", !pinned),
+                    Json::obj(vec![
+                        ("op", Json::s("set_tray_pinned")),
+                        ("service", Json::s(service)),
+                        ("path", Json::s(path)),
+                        ("pinned", Json::Bool(!pinned)),
+                    ]),
+                )
+            }
+            "schedule_status" => {
+                let minute = opt_u64(args, "minute_of_day").unwrap_or(0) as u32;
+                let status = self.api.schedule_status(minute).map_err(err)?;
+                let opt = |v: Option<bool>| v.map(Json::Bool).unwrap_or(Json::Null);
+                read(Json::obj(vec![
+                    ("night_light", opt(status.night_light)),
+                    ("dnd", opt(status.dnd)),
+                    (
+                        "next_change_in_min",
+                        status
+                            .next_change_in_min
+                            .map(|v| Json::Num(v as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                ]))
+            }
+            "accessibility_tree" => {
+                let nodes = self.api.accessibility_tree().map_err(err)?;
+                read(Json::obj(vec![(
+                    "nodes",
+                    Json::Arr(
+                        nodes
+                            .iter()
+                            .map(|n| {
+                                Json::obj(vec![
+                                    ("id", Json::s(&n.id)),
+                                    ("role", Json::s(format!("{:?}", n.role))),
+                                    ("label", Json::s(&n.label)),
+                                    ("value", Json::s(&n.value)),
+                                    ("detail", Json::s(&n.detail)),
+                                    ("enabled", Json::Bool(n.enabled)),
+                                    ("focusable", Json::Bool(n.focusable)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
             "undo" => {
                 let message = self.api.undo(now).map_err(err)?;
                 mutated(Json::obj(vec![("message", Json::s(message))]), "no redo")
@@ -2140,6 +2832,24 @@ impl SemanticApp for QuickSettingsApp {
                     .and_then(Json::as_bool)
                     .unwrap_or(false),
                 true,
+            ),
+            Some("set_tray_pinned") => self.api.set_tray_pinned(
+                now,
+                token
+                    .payload
+                    .get("service")
+                    .and_then(Json::as_str)
+                    .unwrap_or(""),
+                token
+                    .payload
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .unwrap_or(""),
+                token
+                    .payload
+                    .get("pinned")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
             ),
             Some("set_power_profile") => self.api.set_power_profile(
                 now,
