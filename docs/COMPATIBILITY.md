@@ -109,7 +109,21 @@ refuse to launch, and `assoc decide` stays decision-only.
   counted), saved atomically at 0600 with symlinked targets
   refused; list/show never create the file and remove
   unregisters only. A stored spec is not proof the disk or
-  guest was ever installed. Clipboard policy (direction + 1 MiB cap),
+  guest was ever installed. Opt-in UEFI firmware + TPM 2.0
+  wiring (`--firmware-code FILE --firmware-vars FILE
+  [--secure-boot]`, `--tpm-socket PATH` on `vm-plan`/`vm-run`/
+  `vm registry add`, persisted as named `firmware`/`tpm-socket`
+  registry lines): pflash code read-only + per-VM vars (never
+  shared between VMs), Secure Boot via SMM + the pflash secure
+  property with an explicit warning that a plan cannot verify
+  the OVMF build or enrolled keys, and a `tpm-tis` device over
+  a swtpm Unix socket — Windows 11's stated UEFI/Secure
+  Boot/TPM requirements, with a warning when a Windows spec
+  plans none of them. Paths are validated absolute/argv-safe;
+  `vm-run --execute` refuses TPM specs until a guarded swtpm
+  supervisor lands and refuses firmware specs whose code/vars
+  files do not both exist. Plan-level only: no QEMU, OVMF, or
+  swtpm on this VM, no guest boot verified. Clipboard policy (direction + 1 MiB cap),
   per-guest-window lifecycle, and snapshot/rollback gating on a
   stopped VM are modeled; enforcement lives in the guest agent.
 

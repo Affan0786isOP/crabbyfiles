@@ -582,6 +582,33 @@ printf 'wrong-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
 if grep -q 'fixture-pass' "$HARNESS_TMP/driver-ok.log"; then
   err "serial driver leaked passphrase into log"
 fi
+# Echoing guest: console echo of the typed passphrase must be
+# redacted from the log, not recorded verbatim.
+cat > "$HARNESS_TMP/echo-guest.sh" <<'ECHO'
+#!/bin/sh
+printf 'Please unlock disk sda1: '
+read -r pass
+printf '%s\nCRABBY_PERSIST_CHECK_OK\n' "$pass"
+ECHO
+printf 'fixture-pass\n' | python3 "$DISTRO/qemu-serial-driver.py" \
+    --log "$HARNESS_TMP/driver-echo.log" --timeout 30 \
+    --expect CRABBY_PERSIST_CHECK_OK --passphrase-fd 3 \
+    -- /bin/sh "$HARNESS_TMP/echo-guest.sh" 3<&0 >/dev/null \
+  || err "serial driver echoing-guest fixture failed"
+if grep -q 'fixture-pass' "$HARNESS_TMP/driver-echo.log"; then
+  err "serial driver leaked echoed passphrase into log"
+fi
+grep -q '\[redacted\]' "$HARNESS_TMP/driver-echo.log" \
+  || err "serial driver echo redaction missing from log"
+# Argument validation: fd 0/1/2, non-positive timeout/prompts.
+for bad in "--passphrase-fd 0" "--passphrase-fd 2" "--timeout -5" \
+           "--timeout inf" "--max-prompts 0"; do
+  # shellcheck disable=SC2086
+  python3 "$DISTRO/qemu-serial-driver.py" \
+      --log "$HARNESS_TMP/driver-bad.log" --expect X $bad \
+      -- true >/dev/null 2>&1
+  [ "$?" = "2" ] || err "serial driver bad args not rc2: $bad"
+done
 rm -rf "$HARNESS_TMP"
 echo "persistence harness: dry-run image ok, --luks refuses without ISO, serial driver fixture ok"
 
@@ -594,12 +621,28 @@ python3 "$DISTRO/check-install-plan.py" \
   "$DISTRO/fixtures/install/plan.conf" \
   "$DISTRO/fixtures/install/plan-luks.conf" >/dev/null \
   || err "install plan checker rejected good fixtures"
-for bad in device-target tiny-disk bad-layout bad-token unknown-key; do
+for bad in device-target tiny-disk bad-layout bad-token unknown-key negative-size path-name underscore-int; do
   if python3 "$DISTRO/check-install-plan.py" \
       "$DISTRO/fixtures/install/$bad.conf" >/dev/null 2>&1; then
     err "install plan checker accepted fixtures/install/$bad.conf"
   fi
 done
+# Oversized and huge-digit plans are listed problems, never a
+# full-file load or an int-conversion traceback.
+PLAN_TMP=$(mktemp -d)
+python3 -c 'import sys; sys.stdout.write("x" * 70000)' > "$PLAN_TMP/oversized.conf"
+sed "s/^disk_size_gib=.*/disk_size_gib=$(python3 -c 'print("9" * 5000)')/" \
+  "$DISTRO/fixtures/install/plan.conf" > "$PLAN_TMP/huge-digits.conf"
+for bad in oversized huge-digits; do
+  if python3 "$DISTRO/check-install-plan.py" \
+      "$PLAN_TMP/$bad.conf" >"$PLAN_TMP/$bad.log" 2>&1; then
+    err "install plan checker accepted $bad plan"
+  fi
+  if grep -q Traceback "$PLAN_TMP/$bad.log"; then
+    err "install plan checker tracebacked on $bad plan"
+  fi
+done
+rm -rf "$PLAN_TMP"
 INSTALL_TMP=$(mktemp -d)
 if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
     > "$INSTALL_TMP/dry-run.log" 2>&1; then
@@ -741,6 +784,60 @@ printf 'Types: deb\nURIs: http://example.invalid/debian\nSuites: trixie trixie-u
 if CRABBY_APT_SOURCES="$UC_TMP/foreign.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
   err "crabby-update-check --status accepted non-Debian URI"
 fi
+# An empty Signed-By value is not a signature: the bare field name
+# must not satisfy the check by itself.
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By:\n' > "$UC_TMP/empty-signed.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/empty-signed.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted empty Signed-By"
+fi
+# A disabled stanza configures nothing, however complete it looks.
+printf 'Types: deb\nEnabled: no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/disabled.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/disabled.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Enabled: no stanza"
+fi
+# Trusted: yes bypasses signature verification; refused by policy
+# even alongside a Signed-By.
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted: yes\n' > "$UC_TMP/trusted.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/trusted.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Trusted: yes"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: contrib\nSigned-By: /x.gpg\n' > "$UC_TMP/nomain.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/nomain.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted stanza without main"
+fi
+printf 'Types: deb\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/duplicate.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/duplicate.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted duplicate field"
+fi
+# Extra arguments are refused, never ignored: --status --apply must
+# not silently run as a plain status.
+if sh "$UPDATE_CHECK" --status --apply >/dev/null 2>&1; then
+  err "crabby-update-check accepted extra argument"
+fi
+# deb822 as apt parses it: field names are case-insensitive and a
+# continuation line extends the previous field.
+printf 'types: deb\nuris: http://deb.debian.org/debian\nsuites: trixie\n trixie-updates trixie-security\ncomponents: main\nsigned-by: /x.gpg\n' > "$UC_TMP/lowercase.sources"
+CRABBY_APT_SOURCES="$UC_TMP/lowercase.sources" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check --status rejected lowercase/continuation deb822"
+# Continuations apply to booleans too, garbage booleans fail
+# closed, and a whitespace-only line separates stanzas.
+printf 'Types: deb\nEnabled:\n no\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Enabled continuation no"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\nTrusted:\n yes\n' > "$UC_TMP/trusted-cont.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/trusted-cont.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted Trusted continuation yes"
+fi
+printf 'Types: deb\nEnabled: maybe\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/enabled-maybe.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/enabled-maybe.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted garbage Enabled value"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /x.gpg\n   \nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-updates trixie-security\nComponents: main\nSigned-By: /x.gpg\n' > "$UC_TMP/ws-sep.sources"
+CRABBY_APT_SOURCES="$UC_TMP/ws-sep.sources" sh "$UPDATE_CHECK" --status \
+  | grep -q 'debian base channel: configured' \
+  || err "crabby-update-check --status rejected whitespace-separated stanzas"
 rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 

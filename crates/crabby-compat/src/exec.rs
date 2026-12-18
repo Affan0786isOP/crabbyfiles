@@ -1679,6 +1679,7 @@ mod tests {
             host_cpus: 8,
             qemu_present: true,
             virtiofsd_present: false,
+            swtpm_present: false,
         };
         let vm_plan = build_vm_plan(&spec, &host, &fake_qemu.to_string_lossy()).unwrap();
         // Disk image missing: unavailable, harness invents nothing.
