@@ -36,6 +36,7 @@
 //! is supplied). No telemetry, argv only via the existing
 //! [`CommandRunner`] seam; tests inject [`MockRunner`].
 
+use crate::settings::{Settings, Snapshot};
 use crate::settings_backends::{execute_plan, ApplyOutcome, BackendPlan, CommandRunner};
 
 pub const MAX_STEPS: usize = 128;
@@ -598,6 +599,153 @@ impl ApplyJournal {
     }
 }
 
+// ---------- host wiring: profile apply + bundle import ----------
+
+/// Config-document key -> system-plan row id, for every key
+/// whose change has a backend plan. Keys not listed are
+/// stored preferences (theme, accent, ...) or handled by
+/// their own effect path (volume/brightness/radios); the
+/// batch engine must not claim them.
+pub fn row_id_for_config_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "power.sleep_min" => "power.sleep",
+        "power.screen_off_min" => "power.screen_off",
+        "time.language" => "time.language",
+        "time.keyboard_layout" => "time.keyboard_layout",
+        "display.night_light" => "display.night_light",
+        "sound.system_sounds" => "sound.system_sounds",
+        "network.metered" => "network.metered",
+        "power.battery_saver" => "power.battery_saver",
+        "bluetooth.discoverable" => "bluetooth.discoverable",
+        "printers.duplex" => "printers.duplex",
+        "printers.color" => "printers.color",
+        "power.lid_action" => "power.lid_action",
+        "accounts.lock_after_min" => "accounts.lock_after",
+        "accounts.require_password_on_wake" => "accounts.require_password_on_wake",
+        "privacy.location" => "privacy.location",
+        "accessibility.reduce_motion" => "accessibility.reduce_motion",
+        "accessibility.large_cursor" => "accessibility.large_cursor",
+        "accessibility.sticky_keys" => "accessibility.sticky_keys",
+        "accessibility.screen_reader" => "accessibility.screen_reader",
+        _ => return None,
+    })
+}
+
+/// Steps for a whole-document change (profile apply, bundle
+/// import): one step per changed key that has a backend
+/// plan, built from the NEW settings, with the inverse built
+/// from the OLD settings for rollback. Keys whose value
+/// cannot form a safe plan are returned in `unplannable`
+/// (id + reason) so the caller reports them stored-only
+/// instead of dropping them silently. Duplicate row ids
+/// (two keys mapping to one row) collapse to one step.
+pub fn steps_for_config_change(
+    snap: &Snapshot,
+    old: &Settings,
+    new: &Settings,
+    changed_keys: &[String],
+) -> (Vec<ApplyStep>, Vec<(&'static str, String)>) {
+    let mut steps: Vec<ApplyStep> = Vec::new();
+    let mut unplannable: Vec<(&'static str, String)> = Vec::new();
+    for key in changed_keys {
+        let Some(row_id) = row_id_for_config_key(key) else {
+            continue;
+        };
+        if steps.iter().any(|s| s.id() == row_id) || unplannable.iter().any(|(id, _)| *id == row_id)
+        {
+            continue;
+        }
+        match crate::settings::system_plan_for(snap, new, row_id) {
+            Ok(Some(mut plan)) => {
+                // Step identity is the row id, whatever the
+                // platform planner labelled its plan.
+                plan.id = row_id;
+                let inverse = crate::settings::system_plan_for(snap, old, row_id)
+                    .ok()
+                    .flatten()
+                    .map(|mut inv| {
+                        inv.id = row_id;
+                        inv
+                    });
+                let mut step = ApplyStep::new(plan);
+                if let Some(inv) = inverse {
+                    step = step.with_inverse(inv);
+                }
+                steps.push(step);
+            }
+            Ok(None) => {}
+            Err(reason) => unplannable.push((row_id, reason)),
+        }
+    }
+    (steps, unplannable)
+}
+
+/// Run the batch for a whole-document change and fold
+/// unplannable keys into the report as stored-only steps, so
+/// the summary the UI shows covers every system change the
+/// document asked for. Policy is the caller's: hosts that
+/// already committed the config document use BestEffort (a
+/// rollback would desync system from stored config); the
+/// dry-run preview uses the same steps with `dry_run`.
+pub fn run_config_change_batch(
+    runner: &dyn CommandRunner,
+    snap: &Snapshot,
+    old: &Settings,
+    new: &Settings,
+    changed_keys: &[String],
+    options: BatchOptions,
+) -> Result<BatchReport, BatchError> {
+    let (steps, unplannable) = steps_for_config_change(snap, old, new, changed_keys);
+    // No read-back verifier is wired for these rows yet;
+    // steps carry no verify_key, so nothing claims verified.
+    let mut report = run_batch(runner, &steps, options, &|_| Ok(()))?;
+    for (id, reason) in unplannable {
+        report.steps.push(StepReport {
+            id,
+            label: id.to_string(),
+            outcome: if options.dry_run {
+                StepOutcome::DryRun { gated: false }
+            } else {
+                StepOutcome::StoredOnly { reason }
+            },
+        });
+    }
+    Ok(report)
+}
+
+/// Where the apply journal persists beside the other shell
+/// state (ids + outcome codes only, never values).
+pub fn journal_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("settings-apply-journal.txt")
+}
+
+impl ApplyJournal {
+    pub fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .map(|t| ApplyJournal::from_text(&t))
+            .unwrap_or_default()
+    }
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("txt.tmp");
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(&tmp, path)
+    }
+    /// Record a report and persist; returns the journal
+    /// summary for the status line. A save failure is
+    /// reported in the summary, never hidden.
+    pub fn record_and_save(path: &std::path::Path, report: &BatchReport, at_unix: i64) -> String {
+        let mut journal = ApplyJournal::load_from(path);
+        journal.record(report, at_unix);
+        match journal.save_to(path) {
+            Ok(()) => journal.summary(),
+            Err(e) => format!("{} (journal save failed: {e})", journal.summary()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,5 +979,65 @@ mod tests {
         .unwrap();
         j.record(&dry, 1_700_000_100);
         assert_eq!(j.entries.len(), 1);
+    }
+    #[test]
+    fn config_key_mapping_covers_system_rows_only() {
+        assert_eq!(
+            row_id_for_config_key("power.sleep_min"),
+            Some("power.sleep")
+        );
+        assert_eq!(
+            row_id_for_config_key("accounts.lock_after_min"),
+            Some("accounts.lock_after")
+        );
+        assert_eq!(
+            row_id_for_config_key("display.night_light"),
+            Some("display.night_light")
+        );
+        // Stored-only / own-effect keys never enter the batch.
+        assert_eq!(row_id_for_config_key("personalization.theme"), None);
+        assert_eq!(row_id_for_config_key("sound.volume_pct"), None);
+        assert_eq!(row_id_for_config_key("network.wifi"), None);
+        assert_eq!(row_id_for_config_key("ext.anything"), None);
+    }
+
+    #[test]
+    fn config_change_batch_dry_run_and_journal() {
+        let snap = Snapshot::default();
+        let old = Settings::default();
+        let mut new = Settings::default();
+        new.night_light = !old.night_light;
+        new.sleep_min = if old.sleep_min == 10 { 30 } else { 10 };
+        let changed = vec![
+            "display.night_light".to_string(),
+            "power.sleep_min".to_string(),
+            "personalization.theme".to_string(),
+            // Duplicate mapping collapses to one step.
+            "power.sleep_min".to_string(),
+        ];
+        let (steps, unplannable) = steps_for_config_change(&snap, &old, &new, &changed);
+        assert_eq!(steps.len() + unplannable.len(), 2);
+        // Every step carries an inverse from the old settings.
+        assert!(steps.iter().all(|s| s.inverse.is_some()));
+        let runner = MockRunner::new();
+        let report = run_config_change_batch(
+            &runner,
+            &snap,
+            &old,
+            &new,
+            &changed,
+            BatchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.steps.len(), 2);
+        assert!(report.summary().contains("Dry run"));
+        assert!(runner.calls().is_empty(), "dry run executes nothing");
+        // Journal round-trips through disk shape.
+        let mut journal = ApplyJournal::default();
+        journal.record(&report, 100);
+        assert!(journal.entries.is_empty(), "dry runs are not history");
     }
 }

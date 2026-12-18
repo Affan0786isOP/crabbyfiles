@@ -152,6 +152,14 @@ pub use retention::{
     MAX_RETENTION_MESSAGES, MAX_RETENTION_POLICIES, MAX_RETENTION_SUBJECT_CHARS,
 };
 pub mod outbox_planner;
+pub mod quota;
+pub use quota::{
+    capabilities_offer_quota, parse_quota_response, parse_quota_responses,
+    parse_quotaroot_response, quota_resources_from_capabilities, storage_reclaim_bytes,
+    validate_setquota, MailboxQuota, QuotaBook, QuotaPressure, QuotaResource, QuotaRoot,
+    QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
+    QUOTA_STALE_AFTER_SECS,
+};
 pub use outbox_planner::{
     backoff_delay_secs, classify_smtp_reply, parse_enhanced_status, plan_outbox,
     plan_recipient_retry, snapshots_from_queue, DrainDecision, FailureClass, OutboxEntrySnapshot,
@@ -159,6 +167,19 @@ pub use outbox_planner::{
     RecipientRetryPlan, RetryVerdict, SendPriority, MAX_BACKOFF_SECS, MAX_DRAIN_BATCH,
     MAX_OUTBOX_AGE_SECS, MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ID_BYTES, MAX_OUTBOX_MESSAGE_BYTES,
     MAX_OUTBOX_PLAN_ENTRIES, MAX_OUTBOX_RECIPIENTS,
+};
+pub mod openpgp;
+pub use openpgp::{
+    assess_message, build_autocrypt_header, build_encrypted_mime, build_signed_mime, clearsign,
+    contains_armor, decrypt_encrypted_mime, decrypt_message, encrypt_symmetric, encrypt_to,
+    encrypt_to_bytes, export_public_key, export_secret_key, fingerprint_grouped, generate_key,
+    key_summary, parse_armor, parse_autocrypt_header, parse_keys, parse_packets, parse_pgp_mime,
+    protect_key, revoke_key, sign_detached, sign_inline, unlock_key, verify_clearsigned,
+    verify_detached, verify_signed_mime, AeadMode, ArmorBlock, ArmorKind, AutocryptHeader,
+    DecryptedMessage, EncryptOptions, ImportReport as PgpImportReport, KeyComponent, KeyStatus,
+    KeyTrust, Keyring, MessageSecurity, MessageSecurityKind, MimeSecurity, Packet, PgpCipher,
+    PgpError, PgpHash, PgpKey, PgpResult, PublicMaterial, SigVerdict, SigVerdictKind,
+    Signature as PgpSignature, Subkey, UserId,
 };
 pub mod safety;
 pub use safety::{
@@ -1461,6 +1482,10 @@ pub struct MailStore {
     /// Leap-7: stored vacation auto-reply configuration
     /// (disabled by default; trigger queues Outbox drafts).
     pub vacation: crate::sieve::VacationConfig,
+    /// Leap-15: last server-reported IMAP quota per account/root
+    /// (RFC 2087/9208), refreshed best-effort by the sync cycle.
+    /// Absent in older stores: quota unknown, never assumed ok.
+    pub quota: crate::quota::QuotaBook,
     /// Account shown on launch (multi-account switching).
     /// `None` in older stores: the GUI falls back to the first
     /// configured account, then the first account.
@@ -5066,6 +5091,7 @@ impl MailStore {
                 Json::Str(self.vacation_replies.serialize()),
             ),
             ("vacation".into(), Json::Str(self.vacation.serialize())),
+            ("quota".into(), Json::Str(self.quota.serialize())),
             (
                 "rules".into(),
                 Json::Arr(
@@ -5413,6 +5439,9 @@ impl MailStore {
         }
         if let Some(text) = j.get("vacation").and_then(Json::as_str) {
             store.vacation = crate::sieve::VacationConfig::deserialize(text);
+        }
+        if let Some(text) = j.get("quota").and_then(Json::as_str) {
+            store.quota = crate::quota::QuotaBook::deserialize(text);
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {
@@ -5795,6 +5824,10 @@ pub enum ViewChoice {
     /// Reading pane on a calendar-invite message with the
     /// RSVP card (render/demo surface).
     Invite,
+    /// Reading pane on an OpenPGP-signed message with the
+    /// verification banner (render/demo surface; demo key
+    /// generated in memory, nothing contacted).
+    Pgp,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5867,6 +5900,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
                     _ => {
                         return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
@@ -5899,6 +5933,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "foldercounts" => ViewChoice::FolderCounts,
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
+                    "pgp" => ViewChoice::Pgp,
                     _ => {
                         return Err(format!(
                         "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
@@ -5928,6 +5963,14 @@ Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
                    unsupported tags error; env CRABBY_LOCALE /
                    LC_ALL / LANG stay lenient)
   --once           Print a one-shot mailbox summary and exit
+  --pgp-list       List OpenPGP keys in the keyring and exit
+  --pgp-generate 'Name' you@example.com
+                   Generate an own OpenPGP key (passphrase
+                   from CRABBY_PGP_PASSPHRASE, required)
+  --pgp-import <file.asc>   Import a public/secret key block
+  --pgp-export <fingerprint-or-email>  Print a public key
+  --pgp-trust <fingerprint> verified|unverified|revoked
+  --pgp-remove <fingerprint>
   --version, -V    Print version and exit
   --help           This text
 

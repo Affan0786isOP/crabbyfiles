@@ -28,7 +28,7 @@ history, `--timeline-at` point-in-time + restore-to-time plan
 vs latest, `--timeline-quota` forecast, bounded rows), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
-editor, progress/cancel, en/es/fr/de chrome (188 labels),
+editor, progress/cancel, en/es/fr/de chrome (195 labels),
 strict `--locale`, `--version`, diff detail with moved-file/
 kind-change detection plus the `KeepNewer` conflict policy and
 restore dry-run report (Leap-9: `--diff`, `--restore-plan
@@ -52,7 +52,14 @@ missing/corrupt chunks into the job chunk store from verified
 donor bytes (healing every snapshot sharing the chunk),
 empty dirs/symlinks recreated (Unix), unlisted content never
 deleted, post-repair verify in the report; exit 1 when not
-fully repaired. GUI/agent wiring still owed.
+fully repaired. Leap-17 wired it: GUI Repair button
+(two-step plan -> Confirm repair, plan bound to the
+selected job, healthy/unrecoverable-only snapshots store no
+plan) and agent facade verbs `plan_repair` (read-only,
+bounded view, stores the plan) / `execute_repair` (control +
+confirmation, runs the stored plan once, bounded report);
+bus registration in crabby-agent is still chief-batch
+shared work.
 
 Honest limits / not yet:
 
@@ -76,7 +83,16 @@ Honest limits / not yet:
   `.crabenc` export layer only (PBKDF2-HMAC-SHA256, not
   memory-hard; no recovery key).
 - **Dedup is per job.** Two jobs backing up the same content
-  each keep their own chunk store. Chunk existence is trusted
+  each keep their own chunk store. `src/shared_store.rs`
+  (BOS refill 2026-12-18) is the pure cross-job planner for
+  that gap: per-job inventories (adapted from manifests),
+  exact union/saving/reclaim attribution, corrupt-chunk
+  (same hash, two lengths) and malformed-input blockers,
+  legacy unchunked bytes excluded from the saving, a
+  saving-floor verdict, and ordered verify/copy/verify/
+  repoint/retire-last steps with a confirmation fingerprint.
+  It copies and deletes nothing; executing a migration, GUI
+  wiring and bus registration are still owed. Chunk existence is trusted
   by size at ingest; Verify re-hashes every chunk, which is
   where store bit-rot is caught. GC execute is CLI/GUI only,
   deliberately not an agent verb.

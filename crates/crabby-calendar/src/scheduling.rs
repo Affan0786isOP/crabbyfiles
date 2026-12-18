@@ -1991,7 +1991,10 @@ mod tests {
             dt(2026, 12, 20, 9, 0),
             dt(2026, 12, 21, 9, 0),
         );
-        assert!(clash.unwrap_err().to_ascii_lowercase().contains("alice@example.com"));
+        assert!(clash
+            .unwrap_err()
+            .to_ascii_lowercase()
+            .contains("alice@example.com"));
         // Active hold reads tentative; confirmed reads busy.
         assert_eq!(
             book.busy_periods_for("alice@example.com")[0].fbtype,

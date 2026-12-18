@@ -443,6 +443,21 @@ impl App {
         }
     }
 
+    /// Status line for a truncated session save. The drop
+    /// policy is first-wins per section (queue in play
+    /// order, playlists/bookmarks in stored order, recent
+    /// most-recent-first), so over-cap tail entries are
+    /// dropped on every save while the state stays over
+    /// the cap — there is no rotation that would let them
+    /// in later. Say exactly that instead of implying
+    /// oldest-first eviction across the board.
+    fn truncation_status(dropped: usize) -> String {
+        format!(
+            "Session saved with {dropped} entries dropped to fit the state size cap \
+             (first entries kept; entries past the cap are dropped on every save)"
+        )
+    }
+
     fn save_state_now(&mut self) {
         self.state_dirty_since = None;
         if let Some(path) = &self.state_path {
@@ -458,15 +473,15 @@ impl App {
                 Ok((persist::SaveOutcome::Saved, report)) => {
                     // Honest truncation notice, once per
                     // changed count: the state cap dropped
-                    // entries (oldest/last first) rather than
-                    // writing a file the next launch refuses.
+                    // entries rather than writing a file
+                    // the next launch refuses. Wording
+                    // states the first-wins policy exactly
+                    // (see `truncation_status`).
                     let dropped = report.dropped_total();
                     if dropped != self.state_truncation_reported {
                         self.state_truncation_reported = dropped;
                         if dropped > 0 {
-                            self.status = format!(
-                                "Session saved with {dropped} entries dropped to fit the state size cap (oldest/last entries first)"
-                            );
+                            self.status = Self::truncation_status(dropped);
                         }
                     }
                 }
@@ -4128,5 +4143,17 @@ mod tests {
         assert_ne!(app.player.repeat, repeat);
         handle_key(&mut app, Key::Char('+'), false);
         assert!(app.player.volume > volume);
+    }
+    #[test]
+    fn truncation_status_states_first_wins_policy() {
+        let status = App::truncation_status(42);
+        assert!(status.contains("42 entries dropped"), "{status}");
+        assert!(status.contains("first entries kept"), "{status}");
+        assert!(status.contains("dropped on every save"), "{status}");
+        // No wording implying rotation or blanket
+        // oldest-first eviction: only recent (MRU-first)
+        // drops its oldest entries.
+        assert!(!status.contains("oldest"), "{status}");
+        assert!(!status.contains("rotat"), "{status}");
     }
 }

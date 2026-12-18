@@ -136,6 +136,7 @@ pub use channels::{
 };
 pub mod txn;
 pub mod update_plan;
+pub mod version_range;
 pub use library::{
     audit_library, reclaim_library, ArtifactLocation, ArtifactRole, Integrity, LibraryAudit,
     LibraryFinding, ReclaimReport,
@@ -145,8 +146,8 @@ pub use state::{
     JournalEntry, JournalKind, StoreState, MAX_JOURNAL_ENTRIES, STATE_FILE,
 };
 pub use txn::{
-    begin_install, commit_install, pending_txn, recover_installs, txn_path, InstallTxn,
-    RecoveryOutcome, RecoveryReport, TXN_FILE,
+    abort_install, begin_install, commit_install, pending_txn, recover_installs, txn_path,
+    InstallTxn, RecoveryOutcome, RecoveryReport, TXN_FILE,
 };
 pub use update_plan::{
     assess_migration, build_update_plan, channel_switch_report, compare_versions, downgrade_guard,
@@ -155,6 +156,11 @@ pub use update_plan::{
     DetailedRollbackRefusal, DowngradeGuard, GuardedEntry, MigrationAssessment, MigrationFlags,
     MigrationLevel, RetentionDecision, RetentionPlan, RetentionPolicy, RollbackRequest,
     RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep, VersionRelation, VersionStep,
+};
+pub use version_range::{
+    plan_optional, IncludedApp, InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy,
+    RangedRelation, RelationKind, SkippedApp, VersionRange, MAX_OPTIONAL_APPS,
+    MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};

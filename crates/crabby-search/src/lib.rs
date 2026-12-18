@@ -14,8 +14,11 @@
 //! instead of pretending, files are a bounded live scan of a home subset
 //! by default or the persistent CrabbyFiles index with
 //! operator/content search when opted in (`file_search`,
-//! `--index`/`--index-cache`; synchronous at open, no watcher
-//! yet), clipboard reads the real Crabby Clipboard store
+//! `--index`/`--index-cache`; synchronous at open), index
+//! maintenance executes through `index_executor::IndexHost`
+//! (polling watcher + armed next-run timer, ticked by the
+//! overlay loop; `--index-maintain` one-shot), clipboard
+//! reads the real Crabby Clipboard store
 //! when one is supplied (`--clipboard-store`, loaded once
 //! read-only, sensitive entries excluded) and is honestly
 //! not wired otherwise, the global-hotkey chord/overlay model

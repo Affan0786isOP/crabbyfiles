@@ -21,10 +21,16 @@
 //! hostile guest cannot smuggle terminal escapes into host logs
 //! or window titles. Clipboard payloads are raw bytes bounded by
 //! [`ClipboardPolicy`]; drag-and-drop carries file *names* only,
-//! never host paths.
+//! never host paths. File-content transfer (kinds 12-17) is a
+//! separate negotiated capability: an offer names one base name,
+//! its exact size, and its SHA-256; the receiver accepts or
+//! aborts before any content flows, chunks arrive strictly in
+//! order, and the receiver confirms storage only after the size
+//! and digest verify — contents are never printed by
+//! [`AgentMessage::describe`].
 
 use crate::vm::ClipboardPolicy;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Hard frame cap regardless of policy: kind byte + body.
@@ -36,6 +42,15 @@ pub const MAX_WINDOWS: usize = 256;
 pub const MAX_TITLE_BYTES: usize = 512;
 pub const MAX_NAME_BYTES: usize = 128;
 pub const MAX_DRAG_FILES: usize = 64;
+/// Hard protocol ceiling on one transferred file, regardless of
+/// policy. A receiver's policy cap may be lower, never higher.
+pub const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Ceiling on one file chunk's payload. Well under the frame
+/// cap so a chunk frame never crowds out control messages.
+pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
+/// Hard ceiling on simultaneous transfers in one session
+/// (both directions combined); policy may lower it.
+pub const MAX_CONCURRENT_TRANSFERS: usize = 4;
 
 /// Capability bits negotiated in the hello handshake. Unknown
 /// bits from a newer agent are masked off, not fatal; the
@@ -45,7 +60,60 @@ pub mod caps {
     pub const CLIPBOARD: u32 = 1 << 1;
     pub const DRAG_DROP: u32 = 1 << 2;
     pub const HEARTBEAT: u32 = 1 << 3;
-    pub const KNOWN: u32 = WINDOWS | CLIPBOARD | DRAG_DROP | HEARTBEAT;
+    pub const FILE_TRANSFER: u32 = 1 << 4;
+    pub const KNOWN: u32 = WINDOWS | CLIPBOARD | DRAG_DROP | HEARTBEAT | FILE_TRANSFER;
+}
+
+/// Receiver-side file-transfer policy, mirroring
+/// [`ClipboardPolicy`]'s shape. Disabled by default: file
+/// content crossing the boundary is opt-in per direction, and
+/// an offer over `max_file_bytes` (or over the protocol hard
+/// cap, whichever is lower) is refused before any chunk flows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileTransferPolicy {
+    pub enabled: bool,
+    pub host_to_guest: bool,
+    pub guest_to_host: bool,
+    pub max_file_bytes: u64,
+    pub max_concurrent: usize,
+}
+
+impl FileTransferPolicy {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            host_to_guest: false,
+            guest_to_host: false,
+            max_file_bytes: 0,
+            max_concurrent: 0,
+        }
+    }
+
+    /// Both directions at the protocol ceilings. Callers that
+    /// configure a real inbox/outbox narrow this as needed.
+    pub fn permissive() -> Self {
+        Self {
+            enabled: true,
+            host_to_guest: true,
+            guest_to_host: true,
+            max_file_bytes: MAX_FILE_BYTES,
+            max_concurrent: MAX_CONCURRENT_TRANSFERS,
+        }
+    }
+
+    fn effective_max_file_bytes(&self) -> u64 {
+        self.max_file_bytes.min(MAX_FILE_BYTES)
+    }
+
+    fn effective_max_concurrent(&self) -> usize {
+        self.max_concurrent.min(MAX_CONCURRENT_TRANSFERS)
+    }
+}
+
+impl Default for FileTransferPolicy {
+    fn default() -> Self {
+        Self::disabled()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +205,52 @@ pub enum AgentMessage {
         code: u16,
         message: String,
     },
+    /// File-content transfer offer (sender -> receiver). One
+    /// base name (same rule as drag-drop), the exact size, and
+    /// the SHA-256 of the contents. No chunk may flow until
+    /// the receiver answers [`AgentMessage::FileAccept`]; the
+    /// receiver may instead answer [`AgentMessage::FileAbort`].
+    /// Transfer ids are unique across both directions for the
+    /// life of a transfer.
+    FileOffer {
+        transfer_id: u32,
+        guest_to_host: bool,
+        name: String,
+        size: u64,
+        sha256: [u8; 32],
+    },
+    /// Receiver -> sender: the offer is accepted, send chunks.
+    FileAccept {
+        transfer_id: u32,
+    },
+    /// Sender -> receiver: the next bytes, strictly in order.
+    /// `offset` must equal the bytes already received; there
+    /// is no seeking or retransmission in this protocol.
+    FileChunk {
+        transfer_id: u32,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    /// Sender -> receiver: all `size` bytes have been sent.
+    /// Not a success claim — the receiver verifies size and
+    /// digest, then answers [`AgentMessage::FileStored`] or
+    /// [`AgentMessage::FileAbort`].
+    FileComplete {
+        transfer_id: u32,
+    },
+    /// Either side: the transfer is dead. From the receiver
+    /// after [`AgentMessage::FileComplete`] it means the file
+    /// was rejected (digest, overwrite, or storage failure)
+    /// and nothing was stored under the offered name.
+    FileAbort {
+        transfer_id: u32,
+        reason: String,
+    },
+    /// Receiver -> sender: the file verified and is stored
+    /// under the offered base name in the receiver's inbox.
+    FileStored {
+        transfer_id: u32,
+    },
 }
 
 impl AgentMessage {
@@ -153,6 +267,12 @@ impl AgentMessage {
             Self::Shutdown { .. } => 9,
             Self::Error { .. } => 10,
             Self::WindowFocusCleared => 11,
+            Self::FileOffer { .. } => 12,
+            Self::FileAccept { .. } => 13,
+            Self::FileChunk { .. } => 14,
+            Self::FileComplete { .. } => 15,
+            Self::FileAbort { .. } => 16,
+            Self::FileStored { .. } => 17,
         }
     }
 
@@ -203,6 +323,40 @@ impl AgentMessage {
             Self::Heartbeat { seq } => format!("heartbeat seq={seq}"),
             Self::Shutdown { reason } => format!("shutdown reason={reason:?}"),
             Self::Error { code, message } => format!("error code={code} message={message:?}"),
+            Self::FileOffer {
+                transfer_id,
+                guest_to_host,
+                name,
+                size,
+                sha256,
+            } => format!(
+                "file-offer {} id={transfer_id} name={name:?} size={size} sha256={:02x}{:02x}{:02x}{:02x}...",
+                if *guest_to_host {
+                    "guest->host"
+                } else {
+                    "host->guest"
+                },
+                sha256[0],
+                sha256[1],
+                sha256[2],
+                sha256[3]
+            ),
+            Self::FileAccept { transfer_id } => format!("file-accept id={transfer_id}"),
+            // Chunk contents are never described, only counted.
+            Self::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            } => format!(
+                "file-chunk id={transfer_id} offset={offset} {} bytes",
+                data.len()
+            ),
+            Self::FileComplete { transfer_id } => format!("file-complete id={transfer_id}"),
+            Self::FileAbort {
+                transfer_id,
+                reason,
+            } => format!("file-abort id={transfer_id} reason={reason:?}"),
+            Self::FileStored { transfer_id } => format!("file-stored id={transfer_id}"),
         }
     }
 }
@@ -353,6 +507,27 @@ pub(crate) fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> R
     }
 }
 
+/// Structural chunk rule shared by encode and decode: a chunk
+/// carries 1..=[`MAX_CHUNK_BYTES`] bytes and ends within the
+/// protocol file-size cap. (A zero-length file is offered with
+/// size 0 and completes with no chunks at all.)
+fn check_chunk(offset: u64, len: usize) -> Result<(), String> {
+    if len == 0 {
+        return Err("file chunk carries no bytes".into());
+    }
+    if len > MAX_CHUNK_BYTES {
+        return Err(format!(
+            "file chunk is {len} bytes, over the {MAX_CHUNK_BYTES}-byte cap"
+        ));
+    }
+    match offset.checked_add(len as u64) {
+        Some(end) if end <= MAX_FILE_BYTES => Ok(()),
+        _ => Err(format!(
+            "file chunk at offset {offset} ends past the {MAX_FILE_BYTES}-byte protocol cap"
+        )),
+    }
+}
+
 fn put_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u16).to_le_bytes());
     out.extend_from_slice(value.as_bytes());
@@ -428,6 +603,48 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             check_text("error message", message, MAX_TITLE_BYTES)?;
             body.extend_from_slice(&code.to_le_bytes());
             put_str(&mut body, message);
+        }
+        AgentMessage::FileOffer {
+            transfer_id,
+            guest_to_host,
+            name,
+            size,
+            sha256,
+        } => {
+            check_drag_name(name)?;
+            if *size > MAX_FILE_BYTES {
+                return Err(format!(
+                    "file offer size {size} is over the {MAX_FILE_BYTES}-byte protocol cap"
+                ));
+            }
+            body.extend_from_slice(&transfer_id.to_le_bytes());
+            body.push(u8::from(*guest_to_host));
+            body.extend_from_slice(&size.to_le_bytes());
+            body.extend_from_slice(sha256);
+            put_str(&mut body, name);
+        }
+        AgentMessage::FileAccept { transfer_id }
+        | AgentMessage::FileComplete { transfer_id }
+        | AgentMessage::FileStored { transfer_id } => {
+            body.extend_from_slice(&transfer_id.to_le_bytes());
+        }
+        AgentMessage::FileChunk {
+            transfer_id,
+            offset,
+            data,
+        } => {
+            check_chunk(*offset, data.len())?;
+            body.extend_from_slice(&transfer_id.to_le_bytes());
+            body.extend_from_slice(&offset.to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        AgentMessage::FileAbort {
+            transfer_id,
+            reason,
+        } => {
+            check_text("file abort reason", reason, MAX_TITLE_BYTES)?;
+            body.extend_from_slice(&transfer_id.to_le_bytes());
+            put_str(&mut body, reason);
         }
     }
     if body.len() > MAX_FRAME_BYTES {
@@ -582,6 +799,55 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
             code: r.u16()?,
             message: r.text("error message", MAX_TITLE_BYTES)?,
         },
+        12 => {
+            let transfer_id = r.u32()?;
+            let direction = r.u8()?;
+            let size = r.u64()?;
+            if size > MAX_FILE_BYTES {
+                return Err(format!(
+                    "file offer size {size} is over the {MAX_FILE_BYTES}-byte protocol cap"
+                ));
+            }
+            let mut sha256 = [0u8; 32];
+            sha256.copy_from_slice(r.take(32)?);
+            let name = r.text("file name", MAX_NAME_BYTES)?;
+            check_drag_name(&name)?;
+            AgentMessage::FileOffer {
+                transfer_id,
+                guest_to_host: match direction {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("invalid file-offer direction byte {other}")),
+                },
+                name,
+                size,
+                sha256,
+            }
+        }
+        13 => AgentMessage::FileAccept {
+            transfer_id: r.u32()?,
+        },
+        14 => {
+            let transfer_id = r.u32()?;
+            let offset = r.u64()?;
+            let data = r.take(r.buf.len() - r.pos)?.to_vec();
+            check_chunk(offset, data.len())?;
+            AgentMessage::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            }
+        }
+        15 => AgentMessage::FileComplete {
+            transfer_id: r.u32()?,
+        },
+        16 => AgentMessage::FileAbort {
+            transfer_id: r.u32()?,
+            reason: r.text("file abort reason", MAX_TITLE_BYTES)?,
+        },
+        17 => AgentMessage::FileStored {
+            transfer_id: r.u32()?,
+        },
         other => return Err(format!("unknown message kind {other}")),
     };
     r.done()?;
@@ -624,6 +890,18 @@ pub enum SessionState {
 /// that connection must pass — hello first, version pinned,
 /// capabilities intersected, then every message held to the
 /// negotiated caps and the clipboard policy.
+/// One in-flight transfer as the session validator tracks it.
+/// `received` is bytes validated so far (inbound) or the size
+/// the host declared (outbound, where `received` counts bytes
+/// the host driver reports sent via the note methods).
+#[derive(Debug)]
+struct TransferState {
+    size: u64,
+    received: u64,
+    accepted: bool,
+    completed: bool,
+}
+
 #[derive(Debug)]
 pub struct AgentSession {
     state: SessionState,
@@ -631,6 +909,11 @@ pub struct AgentSession {
     windows: BTreeSet<u32>,
     focused: Option<u32>,
     last_heartbeat: Option<u64>,
+    /// Guest -> host transfers the guest offered.
+    inbound_transfers: BTreeMap<u32, TransferState>,
+    /// Host -> guest transfers the host driver offered via
+    /// [`AgentSession::note_file_offer_sent`].
+    outbound_transfers: BTreeMap<u32, TransferState>,
 }
 
 impl Default for AgentSession {
@@ -647,7 +930,129 @@ impl AgentSession {
             windows: BTreeSet::new(),
             focused: None,
             last_heartbeat: None,
+            inbound_transfers: BTreeMap::new(),
+            outbound_transfers: BTreeMap::new(),
         }
+    }
+
+    /// Transfers currently in flight, both directions.
+    pub fn active_transfers(&self) -> usize {
+        self.inbound_transfers.len() + self.outbound_transfers.len()
+    }
+
+    /// Host decision: accept a guest's file offer. Chunks for
+    /// the transfer are refused until this is called; the
+    /// driver sends the `FileAccept` frame itself.
+    pub fn accept_file_transfer(&mut self, transfer_id: u32) -> Result<(), String> {
+        match self.inbound_transfers.get_mut(&transfer_id) {
+            Some(state) if !state.accepted => {
+                state.accepted = true;
+                Ok(())
+            }
+            Some(_) => Err(format!("file transfer {transfer_id} already accepted")),
+            None => Err(format!("accept for unknown file transfer {transfer_id}")),
+        }
+    }
+
+    /// Host-side local abort (receiver storage failure, policy
+    /// change): forget an inbound transfer so later chunks for
+    /// it are refused. Returns whether one was active. The
+    /// driver sends the `FileAbort` frame itself.
+    pub fn abort_file_transfer(&mut self, transfer_id: u32) -> bool {
+        self.inbound_transfers.remove(&transfer_id).is_some()
+    }
+
+    /// Record a host -> guest offer the driver is about to
+    /// send, so the guest's accept/stored/abort replies can be
+    /// validated against it. Ids must not collide with any
+    /// active transfer in either direction.
+    pub fn note_file_offer_sent(
+        &mut self,
+        transfer_id: u32,
+        size: u64,
+        policy: &FileTransferPolicy,
+    ) -> Result<(), String> {
+        self.require_cap(caps::FILE_TRANSFER, "file-offer")?;
+        if !policy.enabled || !policy.host_to_guest {
+            return Err("host->guest file transfer disabled by policy".into());
+        }
+        if size > policy.effective_max_file_bytes() {
+            return Err(format!(
+                "file offer size {size} over the {}-byte policy cap",
+                policy.effective_max_file_bytes()
+            ));
+        }
+        if self.inbound_transfers.contains_key(&transfer_id)
+            || self.outbound_transfers.contains_key(&transfer_id)
+        {
+            return Err(format!("file transfer id {transfer_id} already in use"));
+        }
+        if self.active_transfers() >= policy.effective_max_concurrent() {
+            return Err(format!(
+                "over the {} concurrent-transfer cap",
+                policy.effective_max_concurrent()
+            ));
+        }
+        self.outbound_transfers.insert(
+            transfer_id,
+            TransferState {
+                size,
+                received: 0,
+                accepted: false,
+                completed: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Record that the driver sent `len` chunk bytes for an
+    /// accepted outbound transfer (offset bookkeeping for the
+    /// stored/abort validation).
+    pub fn note_file_chunk_sent(&mut self, transfer_id: u32, len: u64) -> Result<(), String> {
+        match self.outbound_transfers.get_mut(&transfer_id) {
+            Some(state) if state.accepted && !state.completed => {
+                state.received = state
+                    .received
+                    .checked_add(len)
+                    .filter(|sent| *sent <= state.size)
+                    .ok_or_else(|| {
+                        format!("outbound file transfer {transfer_id} sent past its size")
+                    })?;
+                Ok(())
+            }
+            Some(_) => Err(format!(
+                "chunk for outbound file transfer {transfer_id} before accept or after complete"
+            )),
+            None => Err(format!(
+                "chunk for unknown outbound file transfer {transfer_id}"
+            )),
+        }
+    }
+
+    /// Record that the driver sent `FileComplete` for an
+    /// outbound transfer; only then is a guest `FileStored`
+    /// reply legitimate.
+    pub fn note_file_complete_sent(&mut self, transfer_id: u32) -> Result<(), String> {
+        match self.outbound_transfers.get_mut(&transfer_id) {
+            Some(state) if state.accepted && state.received == state.size => {
+                state.completed = true;
+                Ok(())
+            }
+            Some(state) => Err(format!(
+                "complete for outbound file transfer {transfer_id} with {} of {} bytes sent",
+                state.received, state.size
+            )),
+            None => Err(format!(
+                "complete for unknown outbound file transfer {transfer_id}"
+            )),
+        }
+    }
+
+    /// Forget an outbound transfer the driver is abandoning
+    /// locally (its own `FileAbort`); later guest replies for
+    /// the id are refused as unknown.
+    pub fn forget_outbound_transfer(&mut self, transfer_id: u32) -> bool {
+        self.outbound_transfers.remove(&transfer_id).is_some()
     }
 
     pub fn state(&self) -> SessionState {
@@ -681,10 +1086,14 @@ impl AgentSession {
     /// Validate one inbound (guest -> host) message, returning
     /// the ack to send for a hello. Host-originated kinds
     /// (`HelloAck`, host->guest clipboard) are refused inbound.
+    /// File-transfer replies (`FileAccept`/`FileStored`/
+    /// `FileAbort`) are validated against outbound transfers
+    /// recorded with the `note_file_*` methods.
     pub fn accept(
         &mut self,
         msg: &AgentMessage,
         policy: &ClipboardPolicy,
+        file_policy: &FileTransferPolicy,
     ) -> Result<Option<AgentMessage>, String> {
         match self.state {
             SessionState::Closed => return Err("message after session closed".into()),
@@ -798,10 +1207,156 @@ impl AgentSession {
                         }
                         self.last_heartbeat = Some(*seq);
                     }
+                    AgentMessage::FileOffer {
+                        transfer_id,
+                        guest_to_host,
+                        size,
+                        ..
+                    } => {
+                        self.require_cap(caps::FILE_TRANSFER, "file-offer")?;
+                        if !guest_to_host {
+                            return Err(
+                                "host->guest file offer is host-originated, refused inbound".into(),
+                            );
+                        }
+                        if !file_policy.enabled || !file_policy.guest_to_host {
+                            return Err("guest->host file transfer disabled by policy".into());
+                        }
+                        if *size > file_policy.effective_max_file_bytes() {
+                            return Err(format!(
+                                "file offer size {size} over the {}-byte policy cap",
+                                file_policy.effective_max_file_bytes()
+                            ));
+                        }
+                        if self.inbound_transfers.contains_key(transfer_id)
+                            || self.outbound_transfers.contains_key(transfer_id)
+                        {
+                            return Err(format!("file transfer id {transfer_id} already in use"));
+                        }
+                        if self.active_transfers() >= file_policy.effective_max_concurrent() {
+                            return Err(format!(
+                                "over the {} concurrent-transfer cap",
+                                file_policy.effective_max_concurrent()
+                            ));
+                        }
+                        self.inbound_transfers.insert(
+                            *transfer_id,
+                            TransferState {
+                                size: *size,
+                                received: 0,
+                                accepted: false,
+                                completed: false,
+                            },
+                        );
+                    }
+                    AgentMessage::FileAccept { transfer_id } => {
+                        self.require_cap(caps::FILE_TRANSFER, "file-accept")?;
+                        match self.outbound_transfers.get_mut(transfer_id) {
+                            Some(state) if !state.accepted => state.accepted = true,
+                            Some(_) => {
+                                return Err(format!("file transfer {transfer_id} accepted twice"))
+                            }
+                            None => {
+                                return Err(format!(
+                                    "file-accept for unknown transfer {transfer_id}"
+                                ))
+                            }
+                        }
+                    }
+                    AgentMessage::FileChunk {
+                        transfer_id,
+                        offset,
+                        data,
+                    } => {
+                        self.require_cap(caps::FILE_TRANSFER, "file-chunk")?;
+                        match self.inbound_transfers.get_mut(transfer_id) {
+                            Some(state) => {
+                                if !state.accepted {
+                                    return Err(format!(
+                                        "file chunk for transfer {transfer_id} before host accept"
+                                    ));
+                                }
+                                if *offset != state.received {
+                                    return Err(format!(
+                                        "file chunk offset {offset} does not continue \
+                                         transfer {transfer_id} at {}",
+                                        state.received
+                                    ));
+                                }
+                                let end = state
+                                    .received
+                                    .checked_add(data.len() as u64)
+                                    .filter(|end| *end <= state.size)
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "file chunk ends past transfer {transfer_id} size {}",
+                                            state.size
+                                        )
+                                    })?;
+                                state.received = end;
+                            }
+                            None => {
+                                return Err(format!(
+                                    "file chunk for unknown transfer {transfer_id}"
+                                ))
+                            }
+                        }
+                    }
+                    AgentMessage::FileComplete { transfer_id } => {
+                        self.require_cap(caps::FILE_TRANSFER, "file-complete")?;
+                        match self.inbound_transfers.get(transfer_id) {
+                            Some(state) if state.accepted && state.received == state.size => {
+                                self.inbound_transfers.remove(transfer_id);
+                            }
+                            Some(state) => {
+                                return Err(format!(
+                                    "file complete for transfer {transfer_id} with {} of \
+                                     {} bytes received",
+                                    state.received, state.size
+                                ))
+                            }
+                            None => {
+                                return Err(format!(
+                                    "file complete for unknown transfer {transfer_id}"
+                                ))
+                            }
+                        }
+                    }
+                    AgentMessage::FileAbort { transfer_id, .. } => {
+                        self.require_cap(caps::FILE_TRANSFER, "file-abort")?;
+                        // An abort may kill either direction's
+                        // transfer; an id active in neither is
+                        // a protocol error, not a no-op.
+                        if self.inbound_transfers.remove(transfer_id).is_none()
+                            && self.outbound_transfers.remove(transfer_id).is_none()
+                        {
+                            return Err(format!("file abort for unknown transfer {transfer_id}"));
+                        }
+                    }
+                    AgentMessage::FileStored { transfer_id } => {
+                        self.require_cap(caps::FILE_TRANSFER, "file-stored")?;
+                        match self.outbound_transfers.get(transfer_id) {
+                            Some(state) if state.completed => {
+                                self.outbound_transfers.remove(transfer_id);
+                            }
+                            Some(_) => {
+                                return Err(format!(
+                                    "file stored for transfer {transfer_id} before complete"
+                                ))
+                            }
+                            None => {
+                                return Err(format!(
+                                    "file stored for unknown transfer {transfer_id}"
+                                ))
+                            }
+                        }
+                    }
                     AgentMessage::Shutdown { .. } => {
                         self.state = SessionState::Closed;
                         self.windows.clear();
                         self.focused = None;
+                        self.inbound_transfers.clear();
+                        self.outbound_transfers.clear();
                     }
                     AgentMessage::Error { .. } => {}
                 }
@@ -865,6 +1420,25 @@ mod tests {
                 code: 3,
                 message: "vdagent missing".into(),
             },
+            AgentMessage::FileOffer {
+                transfer_id: 9,
+                guest_to_host: true,
+                name: "report.pdf".into(),
+                size: 5,
+                sha256: [7u8; 32],
+            },
+            AgentMessage::FileAccept { transfer_id: 9 },
+            AgentMessage::FileChunk {
+                transfer_id: 9,
+                offset: 0,
+                data: b"hello".to_vec(),
+            },
+            AgentMessage::FileComplete { transfer_id: 9 },
+            AgentMessage::FileAbort {
+                transfer_id: 10,
+                reason: "inbox full".into(),
+            },
+            AgentMessage::FileStored { transfer_id: 9 },
         ];
         let mut stream = Vec::new();
         for msg in &messages {
@@ -918,17 +1492,27 @@ mod tests {
         let mut session = AgentSession::new();
         // Anything before hello is refused.
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 1 }, &policy())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err());
         // Wrong version refused.
         let mut wrong = hello(caps::KNOWN);
         if let AgentMessage::Hello { version, .. } = &mut wrong {
             *version = 99;
         }
-        assert!(session.accept(&wrong, &policy()).is_err());
+        assert!(session
+            .accept(&wrong, &policy(), &FileTransferPolicy::disabled())
+            .is_err());
         // Unknown cap bits masked; ack carries the intersection.
         let ack = session
-            .accept(&hello(caps::KNOWN | (1 << 30)), &policy())
+            .accept(
+                &hello(caps::KNOWN | (1 << 30)),
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -941,20 +1525,30 @@ mod tests {
         );
         assert_eq!(session.state(), SessionState::Ready);
         // Duplicate hello refused.
-        assert!(session.accept(&hello(caps::KNOWN), &policy()).is_err());
+        assert!(session
+            .accept(
+                &hello(caps::KNOWN),
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
+            .is_err());
         // Clipboard over the policy cap refused; within cap ok.
         let big = AgentMessage::Clipboard {
             guest_to_host: true,
             format: ClipboardFormat::Text,
             data: vec![b'x'; 1025],
         };
-        assert!(session.accept(&big, &policy()).is_err());
+        assert!(session
+            .accept(&big, &policy(), &FileTransferPolicy::disabled())
+            .is_err());
         let small = AgentMessage::Clipboard {
             guest_to_host: true,
             format: ClipboardFormat::Text,
             data: b"ok".to_vec(),
         };
-        assert!(session.accept(&small, &policy()).is_ok());
+        assert!(session
+            .accept(&small, &policy(), &FileTransferPolicy::disabled())
+            .is_ok());
         // Policy-disabled clipboard refused even when negotiated.
         let off = ClipboardPolicy {
             enabled: false,
@@ -962,13 +1556,23 @@ mod tests {
             guest_to_host: false,
             max_bytes: 0,
         };
-        assert!(session.accept(&small, &off).is_err());
+        assert!(session
+            .accept(&small, &off, &FileTransferPolicy::disabled())
+            .is_err());
         // Heartbeat must advance.
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 5 }, &policy())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 5 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_ok());
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 5 }, &policy())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 5 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err());
         // Shutdown closes; later messages refused.
         assert!(session
@@ -976,46 +1580,83 @@ mod tests {
                 &AgentMessage::Shutdown {
                     reason: "done".into()
                 },
-                &policy()
+                &policy(),
+                &FileTransferPolicy::disabled()
             )
             .is_ok());
         assert_eq!(session.state(), SessionState::Closed);
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 6 }, &policy())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 6 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err());
     }
 
     #[test]
     fn session_window_lifecycle_and_caps() {
         let mut session = AgentSession::new();
-        session.accept(&hello(caps::WINDOWS), &policy()).unwrap();
+        session
+            .accept(
+                &hello(caps::WINDOWS),
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
+            .unwrap();
         // Unnegotiated capability refused.
         assert!(session
-            .accept(&AgentMessage::Heartbeat { seq: 1 }, &policy())
+            .accept(
+                &AgentMessage::Heartbeat { seq: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .unwrap_err()
             .contains("not negotiated"));
         let open = AgentMessage::WindowOpened {
             id: 1,
             title: "App".into(),
         };
-        assert!(session.accept(&open, &policy()).is_ok());
-        assert!(session.accept(&open, &policy()).is_err()); // dup id
         assert!(session
-            .accept(&AgentMessage::WindowFocused { id: 2 }, &policy())
+            .accept(&open, &policy(), &FileTransferPolicy::disabled())
+            .is_ok());
+        assert!(session
+            .accept(&open, &policy(), &FileTransferPolicy::disabled())
+            .is_err()); // dup id
+        assert!(session
+            .accept(
+                &AgentMessage::WindowFocused { id: 2 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err()); // unknown id
         assert!(session
-            .accept(&AgentMessage::WindowClosed { id: 1 }, &policy())
+            .accept(
+                &AgentMessage::WindowClosed { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_ok());
         assert_eq!(session.open_windows(), 0);
         assert!(session
-            .accept(&AgentMessage::WindowClosed { id: 1 }, &policy())
+            .accept(
+                &AgentMessage::WindowClosed { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .is_err()); // double close
     }
 
     #[test]
     fn session_focus_tracking_and_clear() {
         let mut session = AgentSession::new();
-        session.accept(&hello(caps::WINDOWS), &policy()).unwrap();
+        session
+            .accept(
+                &hello(caps::WINDOWS),
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
+            .unwrap();
         for id in [1, 2] {
             session
                 .accept(
@@ -1024,40 +1665,74 @@ mod tests {
                         title: format!("W{id}"),
                     },
                     &policy(),
+                    &FileTransferPolicy::disabled(),
                 )
                 .unwrap();
         }
         assert_eq!(session.focused_window(), None);
         // Clearing with nothing focused is an accepted no-op.
         session
-            .accept(&AgentMessage::WindowFocusCleared, &policy())
+            .accept(
+                &AgentMessage::WindowFocusCleared,
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         session
-            .accept(&AgentMessage::WindowFocused { id: 1 }, &policy())
+            .accept(
+                &AgentMessage::WindowFocused { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         assert_eq!(session.focused_window(), Some(1));
         // Focus moves, then clears while the window stays open.
         session
-            .accept(&AgentMessage::WindowFocused { id: 2 }, &policy())
+            .accept(
+                &AgentMessage::WindowFocused { id: 2 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         session
-            .accept(&AgentMessage::WindowFocusCleared, &policy())
+            .accept(
+                &AgentMessage::WindowFocusCleared,
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         assert_eq!(session.focused_window(), None);
         assert_eq!(session.open_windows(), 2);
         // Closing the focused window clears focus too.
         session
-            .accept(&AgentMessage::WindowFocused { id: 1 }, &policy())
+            .accept(
+                &AgentMessage::WindowFocused { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         session
-            .accept(&AgentMessage::WindowClosed { id: 1 }, &policy())
+            .accept(
+                &AgentMessage::WindowClosed { id: 1 },
+                &policy(),
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap();
         assert_eq!(session.focused_window(), None);
         // Without the WINDOWS cap, focus-clear is refused.
         let mut bare = AgentSession::new();
-        bare.accept(&hello(caps::HEARTBEAT), &policy()).unwrap();
+        bare.accept(
+            &hello(caps::HEARTBEAT),
+            &policy(),
+            &FileTransferPolicy::disabled(),
+        )
+        .unwrap();
         assert!(bare
-            .accept(&AgentMessage::WindowFocusCleared, &policy())
+            .accept(
+                &AgentMessage::WindowFocusCleared,
+                &policy(),
+                &FileTransferPolicy::disabled()
+            )
             .unwrap_err()
             .contains("not negotiated"));
     }
@@ -1121,7 +1796,11 @@ mod tests {
         let mut pol = policy();
         pol.guest_to_host = false;
         let ack = session
-            .accept(&hello(caps::CLIPBOARD), &pol)
+            .accept(
+                &hello(caps::CLIPBOARD),
+                &pol,
+                &FileTransferPolicy::disabled(),
+            )
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -1131,5 +1810,191 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn offer(id: u32, size: u64) -> AgentMessage {
+        AgentMessage::FileOffer {
+            transfer_id: id,
+            guest_to_host: true,
+            name: "a.bin".into(),
+            size,
+            sha256: [1u8; 32],
+        }
+    }
+
+    #[test]
+    fn file_offer_hostile_forms_refused_at_codec() {
+        // Path instead of a base name, oversize, empty chunk,
+        // oversize chunk, chunk ending past the protocol cap.
+        let mut bad = offer(1, 5);
+        if let AgentMessage::FileOffer { name, .. } = &mut bad {
+            *name = "../evil".into();
+        }
+        assert!(encode_message(&bad).is_err());
+        assert!(encode_message(&offer(1, MAX_FILE_BYTES + 1)).is_err());
+        assert!(encode_message(&AgentMessage::FileChunk {
+            transfer_id: 1,
+            offset: 0,
+            data: Vec::new(),
+        })
+        .is_err());
+        assert!(encode_message(&AgentMessage::FileChunk {
+            transfer_id: 1,
+            offset: 0,
+            data: vec![0u8; MAX_CHUNK_BYTES + 1],
+        })
+        .is_err());
+        assert!(encode_message(&AgentMessage::FileChunk {
+            transfer_id: 1,
+            offset: MAX_FILE_BYTES,
+            data: vec![0u8; 1],
+        })
+        .is_err());
+        // Hostile wire form: offer size over the cap on decode.
+        let mut body = vec![12u8];
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.push(1);
+        body.extend_from_slice(&(MAX_FILE_BYTES + 1).to_le_bytes());
+        body.extend_from_slice(&[0u8; 32]);
+        body.extend_from_slice(&5u16.to_le_bytes());
+        body.extend_from_slice(b"a.bin");
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        assert!(decode_frame(&frame).unwrap_err().contains("protocol cap"));
+    }
+
+    #[test]
+    fn session_file_transfer_lifecycle() {
+        let pol = policy();
+        let files = FileTransferPolicy::permissive();
+        let mut session = AgentSession::new();
+        session
+            .accept(&hello(caps::FILE_TRANSFER), &pol, &files)
+            .unwrap();
+        // Chunk before offer, and before host accept: refused.
+        let chunk = |offset: u64, data: &[u8]| AgentMessage::FileChunk {
+            transfer_id: 1,
+            offset,
+            data: data.to_vec(),
+        };
+        assert!(session.accept(&chunk(0, b"hi"), &pol, &files).is_err());
+        session.accept(&offer(1, 5), &pol, &files).unwrap();
+        assert!(session.accept(&chunk(0, b"hi"), &pol, &files).is_err());
+        // Duplicate id refused while active.
+        assert!(session.accept(&offer(1, 5), &pol, &files).is_err());
+        session.accept_file_transfer(1).unwrap();
+        assert!(session.accept_file_transfer(1).is_err());
+        // Out-of-order and overrun chunks refused; in-order ok.
+        assert!(session.accept(&chunk(2, b"llo"), &pol, &files).is_err());
+        session.accept(&chunk(0, b"he"), &pol, &files).unwrap();
+        assert!(session.accept(&chunk(2, b"llo!"), &pol, &files).is_err());
+        // Complete before all bytes: refused, transfer survives.
+        assert!(session
+            .accept(&AgentMessage::FileComplete { transfer_id: 1 }, &pol, &files)
+            .is_err());
+        session.accept(&chunk(2, b"llo"), &pol, &files).unwrap();
+        session
+            .accept(&AgentMessage::FileComplete { transfer_id: 1 }, &pol, &files)
+            .unwrap();
+        assert_eq!(session.active_transfers(), 0);
+        // Abort of an unknown id is a protocol error.
+        assert!(session
+            .accept(
+                &AgentMessage::FileAbort {
+                    transfer_id: 99,
+                    reason: "x".into()
+                },
+                &pol,
+                &files
+            )
+            .is_err());
+        // Zero-length file: offer, accept, complete, no chunks.
+        session.accept(&offer(2, 0), &pol, &files).unwrap();
+        session.accept_file_transfer(2).unwrap();
+        session
+            .accept(&AgentMessage::FileComplete { transfer_id: 2 }, &pol, &files)
+            .unwrap();
+    }
+
+    #[test]
+    fn session_file_policy_and_outbound_replies() {
+        let pol = policy();
+        // Cap not negotiated.
+        let mut session = AgentSession::new();
+        session
+            .accept(
+                &hello(caps::HEARTBEAT),
+                &pol,
+                &FileTransferPolicy::permissive(),
+            )
+            .unwrap();
+        assert!(session
+            .accept(&offer(1, 5), &pol, &FileTransferPolicy::permissive())
+            .unwrap_err()
+            .contains("not negotiated"));
+        // Policy disabled / direction off / oversize / concurrent.
+        let mut session = AgentSession::new();
+        session
+            .accept(
+                &hello(caps::FILE_TRANSFER),
+                &pol,
+                &FileTransferPolicy::disabled(),
+            )
+            .unwrap();
+        assert!(session
+            .accept(&offer(1, 5), &pol, &FileTransferPolicy::disabled())
+            .unwrap_err()
+            .contains("disabled by policy"));
+        let mut narrow = FileTransferPolicy::permissive();
+        narrow.max_file_bytes = 4;
+        narrow.max_concurrent = 1;
+        assert!(session.accept(&offer(1, 5), &pol, &narrow).is_err());
+        session.accept(&offer(1, 4), &pol, &narrow).unwrap();
+        assert!(session
+            .accept(&offer(2, 4), &pol, &narrow)
+            .unwrap_err()
+            .contains("concurrent"));
+        // Host->guest offer arriving inbound is host-originated.
+        let mut host_offer = offer(3, 4);
+        if let AgentMessage::FileOffer { guest_to_host, .. } = &mut host_offer {
+            *guest_to_host = false;
+        }
+        session.abort_file_transfer(1);
+        assert!(session.accept(&host_offer, &pol, &narrow).is_err());
+
+        // Outbound (host -> guest) reply validation.
+        let files = FileTransferPolicy::permissive();
+        session.note_file_offer_sent(7, 3, &files).unwrap();
+        // Id collision with the outbound transfer.
+        assert!(session.accept(&offer(7, 3), &pol, &files).is_err());
+        // Stored before accept/complete refused.
+        assert!(session
+            .accept(&AgentMessage::FileStored { transfer_id: 7 }, &pol, &files)
+            .is_err());
+        session
+            .accept(&AgentMessage::FileAccept { transfer_id: 7 }, &pol, &files)
+            .unwrap();
+        assert!(session
+            .accept(&AgentMessage::FileAccept { transfer_id: 7 }, &pol, &files)
+            .is_err());
+        session.note_file_chunk_sent(7, 3).unwrap();
+        session.note_file_complete_sent(7).unwrap();
+        session
+            .accept(&AgentMessage::FileStored { transfer_id: 7 }, &pol, &files)
+            .unwrap();
+        assert_eq!(session.active_transfers(), 0);
+        // Guest abort kills an outbound transfer.
+        session.note_file_offer_sent(8, 3, &files).unwrap();
+        session
+            .accept(
+                &AgentMessage::FileAbort {
+                    transfer_id: 8,
+                    reason: "no room".into(),
+                },
+                &pol,
+                &files,
+            )
+            .unwrap();
+        assert_eq!(session.active_transfers(), 0);
     }
 }

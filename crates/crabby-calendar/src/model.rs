@@ -791,6 +791,12 @@ pub struct Event {
     pub reminders: Vec<Reminder>,
     pub status: EventStatus,
     pub attendees: Vec<String>,
+    /// RSVP state per attendee address (RFC 5545 `PARTSTAT`
+    /// name), Leap-15: attendee replies used to be lost
+    /// because only bare addresses were stored. Entries are
+    /// (address, partstat) with the address matching an entry
+    /// in `attendees` case-insensitively; absent = NEEDS-ACTION.
+    pub attendee_partstats: Vec<(String, String)>,
     /// `ORGANIZER` (display name or mailto address, as imported).
     pub organizer: String,
     /// `CATEGORIES` tags.
@@ -832,6 +838,7 @@ impl Event {
             reminders: Vec::new(),
             status: EventStatus::Confirmed,
             attendees: Vec::new(),
+            attendee_partstats: Vec::new(),
             organizer: String::new(),
             categories: Vec::new(),
             url: String::new(),

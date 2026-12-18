@@ -159,6 +159,11 @@ pub struct StoreMeta {
     /// Serialized `ReminderEngine` state.
     pub reminder_state: String,
     pub caldav: Option<CalDavMeta>,
+    /// Leap-15: serialized `VAVAILABILITY` documents (RFC 7953
+    /// ICS text via `write_vavailability_ics`); empty when the
+    /// user has none. Stored as ICS so the store and the wire
+    /// format cannot drift.
+    pub availability_ics: String,
 }
 
 impl Default for StoreMeta {
@@ -167,6 +172,7 @@ impl Default for StoreMeta {
             week_start: Weekday::Mon,
             reminder_state: String::new(),
             caldav: None,
+            availability_ics: String::new(),
         }
     }
 }
@@ -227,6 +233,12 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
         "meta-week-start\t{}\n",
         weekday_name(meta.week_start)
     ));
+    if !meta.availability_ics.is_empty() {
+        out.push_str(&format!(
+            "meta-availability\t{}\n",
+            escape(&meta.availability_ics)
+        ));
+    }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
             "meta-reminders\t{}\n",
@@ -423,6 +435,14 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
                 escape(attendee)
             ));
         }
+        for (address, partstat) in &event.attendee_partstats {
+            out.push_str(&format!(
+                "attendee-state\t{}\t{}\t{}\n",
+                escape(&event.id),
+                escape(address),
+                escape(partstat)
+            ));
+        }
     }
     out
 }
@@ -525,6 +545,9 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             "meta-week-start" if fields.len() == 2 => {
                 meta.week_start = parse_weekday(fields[1])
                     .ok_or_else(|| at(fmt_err(format!("bad week start {:?}", fields[1]))))?;
+            }
+            "meta-availability" if fields.len() == 2 => {
+                meta.availability_ics = unescape(fields[1]).map_err(&at)?;
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -647,6 +670,7 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     rdates: Vec::new(),
                     reminders: Vec::new(),
                     attendees: Vec::new(),
+                    attendee_partstats: Vec::new(),
                     uid: id.clone(),
                     recurrence_id: None,
                     recurrence_id_timezone: TimeZone::floating(),
@@ -823,6 +847,15 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                     .unwrap()
                     .attendees
                     .push(attendee);
+            }
+            "attendee-state" if fields.len() == 4 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let address = unescape(fields[2]).map_err(&at)?;
+                let partstat = unescape(fields[3]).map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if event.attendee_partstats.len() < 5_000 {
+                    event.attendee_partstats.push((address, partstat));
+                }
             }
             other => {
                 return Err(at(fmt_err(format!(
@@ -1496,6 +1529,7 @@ mod tests {
                 last_error: String::new(),
                 sync_session: "crabby-caldav-sync\tv1\nfailures\t0\n".into(),
             }),
+            availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

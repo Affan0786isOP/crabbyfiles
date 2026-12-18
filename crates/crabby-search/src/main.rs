@@ -6,6 +6,12 @@
 //!   crabby-search [--theme light|dark|glass] [--demo]
 //!                 [--query TEXT] [--select N] [--store PATH]
 //!                 [--scan-root PATH] [--clipboard-store PATH]
+//!                 [--index-maintain] [--index-state PATH]
+//!   --index-maintain runs one index-maintenance pass over
+//!   the scan roots (executor + planner), prints the plan,
+//!   per-root results and the armed next run, then exits.
+//!   In the overlay, the same host ticks on the event loop:
+//!   polling watcher + next_run_at arming (see index_executor).
 //!   crabby-search --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_SEARCH_THEME / _RENDER / _QUERY.
 //!
@@ -22,6 +28,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_search::index_executor::{manifest_path_for, HostTick, IndexHost, ManagedRoot};
+use crabby_search::index_maintenance::{MaintenanceConditions, MaintenancePolicy, RootKind};
 use crabby_search::model::{relative_time, Category, Engine, History, ScoredItem, SourceStatus};
 use crabby_search::{
     demo_history, demo_providers, encode_png_argb, live_providers_indexed_with_clipboard,
@@ -60,6 +68,9 @@ struct App {
     can_undo: bool,
     store_path: Option<PathBuf>,
     close_requested: bool,
+    /// Index maintenance host (watcher + armed timer), live
+    /// mode with a scan root / index only; demo never ticks.
+    index_host: Option<IndexHost>,
 }
 
 impl App {
@@ -137,6 +148,7 @@ impl App {
             can_undo: false,
             store_path,
             close_requested: false,
+            index_host: None,
         }
     }
 
@@ -970,6 +982,78 @@ fn draw_preview(
     }
 }
 
+/// Build the index host for the overlay / --index-maintain:
+/// scan root (or the home document roots), manifests under
+/// the state dir, privacy exclusions on by default.
+fn build_index_host(scan_root: Option<PathBuf>, state_dir: PathBuf) -> IndexHost {
+    let roots: Vec<PathBuf> = match scan_root {
+        Some(root) => vec![root],
+        None => crabby_search::providers::home_document_roots(),
+    };
+    let managed: Vec<ManagedRoot> = roots
+        .into_iter()
+        .map(|root| {
+            let label = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "root".into());
+            let manifest = manifest_path_for(&state_dir, &label);
+            ManagedRoot::open(&label, RootKind::Documents, root, manifest)
+        })
+        .collect();
+    let policy = MaintenancePolicy {
+        exclusion_patterns: vec![
+            ".git".into(),
+            "node_modules".into(),
+            "target".into(),
+            "*.key".into(),
+            "*.pem".into(),
+        ],
+        ..MaintenancePolicy::default()
+    };
+    IndexHost::new(managed, policy)
+}
+
+/// Default index state dir: $XDG_DATA_HOME/crabby-search or
+/// ~/.local/share/crabby-search (manifests only).
+fn default_index_state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CRABBY_SEARCH_INDEX_STATE") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("crabby-search");
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".local/share/crabby-search")
+}
+
+/// Battery discharging, from /sys where present. Unknown
+/// (no battery / unreadable) is false: maintenance may run,
+/// and the planner's other guards still apply.
+fn on_battery() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with("BAT")
+            && std::fs::read_to_string(entry.path().join("status"))
+                .map(|s| s.trim() == "Discharging")
+                .unwrap_or(false)
+    })
+}
+
+fn index_conditions(now: i64) -> MaintenanceConditions {
+    MaintenanceConditions {
+        now,
+        on_battery: on_battery(),
+        user_active: false,
+        ..MaintenanceConditions::default()
+    }
+}
+
 // ---------- args + main ----------
 
 struct Args {
@@ -984,6 +1068,8 @@ struct Args {
     scan_root: Option<PathBuf>,
     index: bool,
     index_cache: Option<PathBuf>,
+    index_maintain: bool,
+    index_state: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -999,6 +1085,8 @@ fn parse_args() -> Result<Args, String> {
         scan_root: None,
         index: false,
         index_cache: None,
+        index_maintain: false,
+        index_state: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1039,6 +1127,10 @@ fn parse_args() -> Result<Args, String> {
             "--index-cache" => {
                 a.index_cache = Some(PathBuf::from(value(&mut it, "--index-cache")?))
             }
+            "--index-maintain" => a.index_maintain = true,
+            "--index-state" => {
+                a.index_state = Some(PathBuf::from(value(&mut it, "--index-state")?))
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1053,6 +1145,7 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
                      [--store PATH] [--scan-root PATH]
                      [--clipboard-store PATH]
                      [--index | --index-cache PATH]
+                     [--index-maintain] [--index-state PATH]
                      [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -1074,6 +1167,11 @@ Usage: crabby-search [--theme light|dark|glass] [--demo]
                    kind: content:) instead of the bounded scan
   --index-cache <p> Like --index, persisted at <p> and
                    incrementally updated on later runs
+  --index-maintain Run one index-maintenance pass over the
+                   scan roots, print plan/results/next run,
+                   and exit (no window)
+  --index-state <p> Directory for index manifests (default:
+                   $XDG_DATA_HOME/crabby-search)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_SEARCH_RENDER works too)
   --help           This text
@@ -1087,7 +1185,10 @@ Honest limits: apps/settings/system actions are catalogs
 until Crabby Shell integration lands (Enter explains, never
 pretends); files are a bounded live scan of home folders by
 default, or the persistent index with --index/--index-cache
-(synchronous at startup, capped, no watcher yet); clipboard
+(synchronous at startup, capped); index maintenance runs on
+the overlay loop with a polling watcher and an armed
+next-run timer (--index-maintain for a one-shot pass);
+clipboard
 entries come from --clipboard-store, loaded once at startup
 (restart to refresh), with sensitive entries always hidden.
 ";
@@ -1138,6 +1239,37 @@ fn main() {
     } else {
         None
     };
+    if args.index_maintain {
+        let state_dir = args
+            .index_state
+            .clone()
+            .unwrap_or_else(default_index_state_dir);
+        let mut host = build_index_host(args.scan_root.clone(), state_dir);
+        let now = crabby_search::now_unix();
+        // First tick is due immediately and runs the pass.
+        match host.tick(now, index_conditions(now)) {
+            HostTick::Ran {
+                summary,
+                next_run_at,
+            } => {
+                println!("{summary}");
+                for root in &host.roots {
+                    println!(
+                        "  {}: {} entries indexed",
+                        root.label,
+                        root.manifest.entries.len()
+                    );
+                }
+                match next_run_at {
+                    Some(at) => println!("next run armed at {at} (in {}s)", (at - now).max(0)),
+                    None => println!("no next run armed"),
+                }
+                println!("{}", host.status_line(now));
+            }
+            other => println!("index maintenance: {other:?}"),
+        }
+        return;
+    }
     let mut app = App::new(
         kind,
         demo,
@@ -1148,6 +1280,13 @@ fn main() {
         query,
         args.select,
     );
+    if !demo && (args.scan_root.is_some() || args.index || args.index_cache.is_some()) {
+        let state_dir = args
+            .index_state
+            .clone()
+            .unwrap_or_else(default_index_state_dir);
+        app.index_host = Some(build_index_host(args.scan_root.clone(), state_dir));
+    }
     let text = Text::load();
 
     if let Some(path) = render {
@@ -1281,6 +1420,19 @@ fn main() {
         }
         if app.close_requested {
             break;
+        }
+        // Index host tick on the existing 100ms loop timeout:
+        // polls the watcher, runs maintenance when the armed
+        // time passes or a change settles, re-arms itself.
+        if let Some(host) = &mut app.index_host {
+            let now = crabby_search::now_unix();
+            match host.tick(now, index_conditions(now)) {
+                HostTick::Ran { .. } | HostTick::ChangeDetected { .. } => {
+                    app.status = host.status_line(now);
+                    dirty = true;
+                }
+                HostTick::Armed { .. } => {}
+            }
         }
         if let Some(copy) = app.pending_copy.take() {
             window.set_clipboard_text(copy);

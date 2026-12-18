@@ -47,6 +47,12 @@
 //! countdown/anniversary milestones — read-gated through
 //! the agent facade where they apply.
 //!
+//! Leap-7 adds `leap7`: sidereal time and the equation of
+//! time, RFC 3339/2822 and ISO-duration interchange, cron
+//! expressions with next-fire search, jet-lag/circadian
+//! planning and roster expansion, TAI/GPS/NTP and other
+//! alternative time scales, and harmonic tide prediction.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -57,6 +63,7 @@ pub mod agent;
 pub mod analytics;
 pub mod dst;
 pub mod leap6;
+pub mod leap7;
 pub mod model;
 pub mod persist;
 pub mod planner;
@@ -145,3 +152,21 @@ pub fn now_unix_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
+
+pub use leap7::{
+    analemma_point, apparent_solar_minutes, binary_clock_columns, binary_day_fraction,
+    chronotype_from_mid_sleep, cron_next_after, decimal_time, decimal_to_standard,
+    equation_of_time_at, equation_of_time_min, expand_roster, folded_offset_shift_min,
+    format_iso_duration, format_ordinal_date, format_rfc2822, format_rfc3339, format_week_date,
+    fuzzy_time, gmst_deg, gmst_hms, gps_minus_utc_secs, gps_to_unix, gps_week_broadcast,
+    hexadecimal_time, jetlag_plan, julian_date, lmst_deg, mid_sleep_min, min_rest_between_shifts,
+    ntp_to_unix, parse_cron, parse_iso_duration, parse_rfc2822, parse_rfc3339, roster_work_minutes,
+    sleep_debt_min, social_jetlag_min, solar_declination_deg, spring_neap_period_days,
+    swatch_beat_start_unix, swatch_beats, tai_minus_utc_secs, tai_to_unix, tide_constituent_period,
+    tide_extrema, tide_height, tide_range, unix_to_gps, unix_to_ntp, unix_to_tai, Chronotype,
+    CronExpr, IsoDuration, JetlagDay, JetlagPlan, Rfc3339, RosterDay, TideConstituent, TideExtreme,
+    TideKind, TravelDirection, GPS_EPOCH_UNIX, MAX_CRON_OCCURRENCES, MAX_CRON_SEARCH_MINUTES,
+    MAX_JETLAG_DAYS, MAX_ROSTER_DAYS, MAX_TIDE_CONSTITUENTS, MAX_TIDE_EXTREMA, MAX_TIMESTAMP_CHARS,
+    SIDEREAL_DAY_SECS, SIDEREAL_YEAR_DAYS, TAI_MINUS_GPS_SECS, TIDE_CONSTITUENT_PERIODS,
+    TROPICAL_YEAR_DAYS,
+};

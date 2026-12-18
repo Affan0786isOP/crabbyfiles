@@ -108,6 +108,7 @@ pub mod dup_detect;
 pub mod dup_plan;
 pub mod duplicates;
 pub mod entry;
+pub mod folder_compare;
 pub mod grouping;
 pub mod index;
 pub mod library;
@@ -326,6 +327,14 @@ pub use checksum::{
 pub use namecheck::{
     audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,
     NameAuditOptions, NameIssue, NameIssueKind, MAX_COMPONENT, MAX_PATH_CHARS,
+};
+pub use folder_compare::{
+    apply_folder_sync_plan, compare_folders, format_folder_compare_report, plan_folder_sync,
+    sync_folders, FolderCompareEntry, FolderCompareFailure, FolderCompareKind,
+    FolderCompareOptions, FolderCompareReport, FolderCompareStatus, FolderCompareSummary,
+    FolderHashMode, FolderSideInfo, FolderSyncAction, FolderSyncActionKind, FolderSyncApplyOptions,
+    FolderSyncApplyReport, FolderSyncMode, FolderSyncPlan, FolderSyncSummary,
+    DEFAULT_COMPARE_MAX_DEPTH, DEFAULT_COMPARE_MAX_ENTRIES, MAX_COMPARE_FAILURES,
 };
 pub use xz::{decode_xz, encode_xz, is_xz};
 pub use zstd::{decode_zstd, is_zstd};

@@ -36,7 +36,10 @@ use std::path::Path;
 
 use crabby_core::archive::{list_zip, read_zip_entry, ArchiveError, ZipEntry};
 
-use crate::sheet::{format_number, AutoFilter, Cell, CellAddr, CellFormat, NumFmt, Sheet};
+use crate::sheet::{
+    format_number, AutoFilter, Cell, CellAddr, CellFormat, ColumnFilter, CustomCriterion, FilterOp,
+    NumFmt, Sheet,
+};
 use crate::slides::{Deck, Layout, Shape, ShapeKind, Slide, TextAlign, CANVAS_H, CANVAS_W};
 use crate::writer::{
     Align, Block, CharStyle, Document, ListKind, ParaStyle, Paragraph, Run, Table,
@@ -2359,8 +2362,9 @@ fn xlsx_sheet(
             }
         }
     }
-    // AutoFilter: checkbox criteria only; custom/top10/dynamic
-    // filters are reported, not faked.
+    // AutoFilter: checkbox criteria and comparison/custom
+    // criteria (Leap-17); top10/dynamic/colour filters are
+    // reported, not faked.
     if let Some(af) = root.child("autoFilter") {
         let range = af.attr("ref").and_then(|r| {
             let (a, b) = r.split_once(':')?;
@@ -2380,12 +2384,30 @@ fn xlsx_sheet(
                     unsupported = true;
                     continue;
                 };
-                if fc.child("customFilters").is_some()
-                    || fc.child("top10").is_some()
+                if fc.child("top10").is_some()
                     || fc.child("dynamicFilter").is_some()
                     || fc.child("colorFilter").is_some()
                 {
                     unsupported = true;
+                    continue;
+                }
+                if let Some(custom) = fc.child("customFilters") {
+                    let mut criteria = Vec::new();
+                    for c in custom.children_named("customFilter").take(8) {
+                        match (c.attr("operator"), c.attr("val")) {
+                            (Some(op), Some(val)) => match CustomCriterion::from_xlsx(op, val) {
+                                Some(crit) => criteria.push(crit),
+                                None => unsupported = true,
+                            },
+                            _ => unsupported = true,
+                        }
+                    }
+                    if !criteria.is_empty() {
+                        let and = custom.attr("and") == Some("1");
+                        filter
+                            .criteria
+                            .insert(lo.col + col_id, ColumnFilter::custom(criteria, and));
+                    }
                     continue;
                 }
                 if let Some(filters) = fc.child("filters") {
@@ -2395,11 +2417,13 @@ fn xlsx_sheet(
                         .take(10_000)
                         .collect();
                     let blanks = filters.attr("blank") == Some("1");
-                    filter.criteria.insert(lo.col + col_id, (allowed, blanks));
+                    filter
+                        .criteria
+                        .insert(lo.col + col_id, ColumnFilter::values(allowed, blanks));
                 }
             }
             if unsupported {
-                w.push("some AutoFilter criteria (custom/top-10/dynamic) were not imported");
+                w.push("some AutoFilter criteria (top-10/dynamic/colour) were not imported");
             }
             sheet.set_filter(filter);
         }
@@ -2483,6 +2507,13 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "VAR.S",
                     "VAR.P",
                     "FORECAST.LINEAR",
+                    "SWITCH",
+                    "XOR",
+                    "CEILING.MATH",
+                    "FLOOR.MATH",
+                    "ISFORMULA",
+                    "FORMULATEXT",
+                    "CONCAT",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -3616,6 +3647,78 @@ fn odf_error_code(text: &str) -> &'static str {
     }
 }
 
+/// One ODF `table:filter-condition` as a custom criterion
+/// (Leap-17). `match`/`not-match` carry regular expressions;
+/// only the anchored shapes the exporter writes (and
+/// LibreOffice's contains/begins/ends forms) decode back to
+/// text tests, with regex escapes undone. Anything else is
+/// `None` (reported, not faked).
+fn ods_filter_criterion(cond: &Xml) -> Option<CustomCriterion> {
+    let value = cond.attr("value").unwrap_or("");
+    let regex_unesc = |v: &str| -> String {
+        let mut out = String::new();
+        let mut chars = v.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    // A decoded literal must not still contain unescaped
+    // regex metacharacters (that would be a real pattern we
+    // cannot represent as a text test).
+    let literal = |v: &str| -> Option<String> {
+        let mut chars = v.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+                    return None
+                }
+                _ => {}
+            }
+        }
+        Some(regex_unesc(v))
+    };
+    Some(match cond.attr("operator")? {
+        "=" => CustomCriterion::new(FilterOp::Equal, value),
+        "!=" | "<>" => CustomCriterion::new(FilterOp::NotEqual, value),
+        ">" => CustomCriterion::new(FilterOp::GreaterThan, value),
+        ">=" => CustomCriterion::new(FilterOp::GreaterOrEqual, value),
+        "<" => CustomCriterion::new(FilterOp::LessThan, value),
+        "<=" => CustomCriterion::new(FilterOp::LessOrEqual, value),
+        "match" | "not-match" => {
+            let not = cond.attr("operator") == Some("not-match");
+            if let Some(mid) = value.strip_prefix(".*").and_then(|v| v.strip_suffix(".*")) {
+                CustomCriterion::new(
+                    if not {
+                        FilterOp::NotContains
+                    } else {
+                        FilterOp::Contains
+                    },
+                    literal(mid)?,
+                )
+            } else if not {
+                return None;
+            } else if let Some(rest) = value.strip_suffix(".*") {
+                CustomCriterion::new(FilterOp::BeginsWith, literal(rest)?)
+            } else if let Some(rest) = value.strip_prefix(".*") {
+                CustomCriterion::new(FilterOp::EndsWith, literal(rest)?)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    })
+}
+
 fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
     let content = pkg.xml_required("content.xml")?;
     let styles = odf_styles(pkg, &content)?;
@@ -3781,11 +3884,12 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
         sheet.dirty = false;
         sheets.push(sheet);
     }
-    // AutoFilter database ranges (Leap-16): checkbox criteria
-    // as filter-and of per-column filter-or equality/empty
-    // conditions. Other operators are reported, not faked.
-    // (ODS freeze panes live in settings.xml view config and
-    // are not imported yet.)
+    // AutoFilter database ranges (Leap-16 checkbox, Leap-17
+    // comparison/custom): filter-and of per-column groups.
+    // A group of `=`/`empty` conditions is the checkbox form;
+    // comparison operators and match/not-match text tests
+    // become custom criteria joined by the group's and/or.
+    // Other operators are reported, not faked.
     if let Some(ranges) = body.child("database-ranges") {
         for range in ranges.children_named("database-range") {
             let Some(target) = range.attr("target-range-address") else {
@@ -3814,6 +3918,10 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                 criteria: std::collections::BTreeMap::new(),
             };
             let mut unsupported = false;
+            // (join-with-and, conditions) groups: children of a
+            // top filter-and are groups; a bare condition under
+            // it is its own AND group; a top filter-or is one
+            // OR group (single-column custom/checkbox form).
             fn collect_conditions<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
                 for child in el.elements() {
                     if child.local() == "filter-condition" {
@@ -3823,31 +3931,104 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
                     }
                 }
             }
+            let mut groups: Vec<(bool, Vec<&Xml>)> = Vec::new();
             if let Some(f) = range.child("filter") {
-                let mut conds = Vec::new();
-                collect_conditions(f, &mut conds);
-                for cond in conds {
-                    let field = cond
-                        .attr("field-number")
-                        .and_then(|v| v.parse::<u32>().ok());
-                    let (Some(field), Some(op)) = (field, cond.attr("operator")) else {
-                        unsupported = true;
-                        continue;
-                    };
-                    let entry = filter
-                        .criteria
-                        .entry(lo.col + field)
-                        .or_insert_with(|| (Vec::new(), false));
-                    match op {
-                        "=" => {
-                            if let Some(v) = cond.attr("value") {
-                                if entry.0.len() < 10_000 {
-                                    entry.0.push(v.to_string());
+                for child in f.elements() {
+                    match child.local() {
+                        "filter-and" => {
+                            for sub in child.elements() {
+                                match sub.local() {
+                                    "filter-or" | "filter-and" => {
+                                        let mut conds = Vec::new();
+                                        collect_conditions(sub, &mut conds);
+                                        groups.push((sub.local() == "filter-and", conds));
+                                    }
+                                    "filter-condition" => {
+                                        groups.push((true, vec![sub]));
+                                    }
+                                    _ => unsupported = true,
                                 }
                             }
                         }
-                        "empty" => entry.1 = true,
+                        "filter-or" => {
+                            let mut conds = Vec::new();
+                            collect_conditions(child, &mut conds);
+                            groups.push((false, conds));
+                        }
+                        "filter-condition" => groups.push((true, vec![child])),
                         _ => unsupported = true,
+                    }
+                }
+            }
+            // Merge groups per column: checkbox groups union
+            // their values; custom groups append criteria.
+            for (and, conds) in groups {
+                // Group conditions by field first.
+                let mut by_field: std::collections::BTreeMap<u32, Vec<&Xml>> =
+                    std::collections::BTreeMap::new();
+                for cond in conds {
+                    match cond
+                        .attr("field-number")
+                        .and_then(|v| v.parse::<u32>().ok())
+                    {
+                        Some(field) => by_field.entry(field).or_default().push(cond),
+                        None => unsupported = true,
+                    }
+                }
+                for (field, conds) in by_field {
+                    let col = lo.col + field;
+                    let checkbox = conds
+                        .iter()
+                        .all(|c| matches!(c.attr("operator"), Some("=") | Some("empty")));
+                    if checkbox {
+                        let entry = filter
+                            .criteria
+                            .entry(col)
+                            .or_insert_with(|| ColumnFilter::values(Vec::new(), false));
+                        if entry.is_custom() {
+                            unsupported = true;
+                            continue;
+                        }
+                        for cond in conds {
+                            match cond.attr("operator") {
+                                Some("=") => {
+                                    if let Some(v) = cond.attr("value") {
+                                        if entry.allowed.len() < 10_000 {
+                                            entry.allowed.push(v.to_string());
+                                        }
+                                    }
+                                }
+                                Some("empty") => entry.include_blanks = true,
+                                _ => unsupported = true,
+                            }
+                        }
+                    } else {
+                        let mut criteria = Vec::new();
+                        for cond in conds {
+                            match ods_filter_criterion(cond) {
+                                Some(crit) => criteria.push(crit),
+                                None => unsupported = true,
+                            }
+                        }
+                        if criteria.is_empty() {
+                            continue;
+                        }
+                        match filter.criteria.get_mut(&col) {
+                            Some(entry) if entry.is_custom() => {
+                                if entry.custom.len() + criteria.len() <= 8 {
+                                    entry.custom.extend(criteria);
+                                    entry.custom_and = and;
+                                } else {
+                                    unsupported = true;
+                                }
+                            }
+                            Some(_) => unsupported = true,
+                            None => {
+                                filter
+                                    .criteria
+                                    .insert(col, ColumnFilter::custom(criteria, and));
+                            }
+                        }
                     }
                 }
             }
@@ -3856,6 +4037,63 @@ fn import_ods(pkg: &Package, w: &mut Warnings) -> Result<Vec<Sheet>> {
             }
             sheet.set_filter(filter);
             sheet.dirty = false;
+        }
+    }
+    // Frozen panes (Leap-17): settings.xml view config, the
+    // LibreOffice split form the exporter writes. Mode 2 is
+    // frozen; mode 1 (movable split) is not a freeze and is
+    // reported rather than approximated.
+    if let Ok(Some(settings)) = pkg.xml("settings.xml") {
+        fn find_tables<'a>(el: &'a Xml, out: &mut Vec<&'a Xml>) {
+            for child in el.elements() {
+                if child.local() == "config-item-map-named" && child.attr("name") == Some("Tables")
+                {
+                    out.push(child);
+                } else {
+                    find_tables(child, out);
+                }
+            }
+        }
+        let mut tables = Vec::new();
+        find_tables(&settings, &mut tables);
+        for tables in tables {
+            for entry in tables.children_named("config-item-map-entry") {
+                let Some(name) = entry.attr("name") else {
+                    continue;
+                };
+                let item = |key: &str| -> Option<i64> {
+                    entry
+                        .children_named("config-item")
+                        .find(|i| i.attr("name") == Some(key))
+                        .and_then(|i| i.text_all().trim().parse::<i64>().ok())
+                };
+                let h_mode = item("HorizontalSplitMode").unwrap_or(0);
+                let v_mode = item("VerticalSplitMode").unwrap_or(0);
+                if h_mode == 1 || v_mode == 1 {
+                    w.push("movable split panes were not imported as frozen panes");
+                    continue;
+                }
+                let fc = if h_mode == 2 {
+                    item("HorizontalSplitPosition").unwrap_or(0)
+                } else {
+                    0
+                };
+                let fr = if v_mode == 2 {
+                    item("VerticalSplitPosition").unwrap_or(0)
+                } else {
+                    0
+                };
+                if fc < 0 || fr < 0 || fc > 16_384 || fr > 1_048_576 {
+                    w.push("out-of-range frozen pane position was not imported");
+                    continue;
+                }
+                if fc > 0 || fr > 0 {
+                    if let Some(sheet) = sheets.iter_mut().find(|sh| sh.name == name) {
+                        sheet.set_freeze(fc as u32, fr as u32);
+                        sheet.dirty = false;
+                    }
+                }
+            }
         }
     }
     if sheets.is_empty() {

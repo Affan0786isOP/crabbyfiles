@@ -325,3 +325,25 @@ with cancelled-event suppression. Honest limits: planning and
 building only — nothing sends mail, posts to an outbox, or plays
 a sound; no real CalDAV scheduling server proof, no GUI surface
 yet, VALARM detail is not yet persisted in the store file.
+## Leap-15: VAVAILABILITY (2026-12-18)
+
+`src/vavailability.rs`: RFC 7953 availability documents.
+Bounded parse/write of `VAVAILABILITY` with nested
+`AVAILABLE` periods (`BUSYTYPE`, `PRIORITY`, organizer,
+categories, TZID preserved as written, unknown properties
+verbatim in `extra`), recurrence on periods through the
+same RRULE text/expansion as events (EXDATE/RDATE applied),
+merged free-span expansion clipped to the document window,
+busy complement, `is_available_at` / next-available, and
+validation diagnostics (inverted/overlapping/out-of-window
+periods). A document with no periods means available for
+its whole window; with neither, expansion is empty, never
+invented. `parse_ics` surfaces documents on
+`IcsImport::availability` instead of skipping them, the
+`--ics` import persists them in the store file
+(`meta-availability` record, dedupe by UID), and agent verb
+`preview_availability` previews ICS text statelessly (bus
+catalog wiring owed outside this crate). Honest limits:
+wall-clock frame as written (TZID not converted, like
+tasks/journal), no GUI surface, no CalDAV
+availability-collection wiring, no real-server proof.

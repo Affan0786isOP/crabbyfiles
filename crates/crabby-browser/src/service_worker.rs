@@ -22,19 +22,29 @@
 //! registry (open/navigate/close/focus, in-memory only --
 //! clients do not survive a restart, per spec),
 //! `clients.matchAll/get/claim`, `postMessage` both ways over
-//! a bounded per-client mailbox (structured-clone subset:
-//! JSON-shaped data), `controllerchange`/`updatefound`
-//! queueing, background-sync tags (persisted, dispatched on
-//! the next online opportunity in this synchronous subset),
-//! and navigation preload (persisted per registration; the
-//! preload fetch runs before dispatch and its response is
-//! used when the worker does not `respondWith`).
+//! a bounded per-client mailbox, `controllerchange`/
+//! `updatefound` queueing, background-sync tags (persisted,
+//! dispatched on the next online opportunity in this
+//! synchronous subset), and navigation preload (persisted
+//! per registration; the preload fetch runs before dispatch
+//! and its response is used when the worker does not
+//! `respondWith`).
+//!
+//! Leap-19: mailbox payloads are the structured-clone graph
+//! from [`crate::message_clone`] (owned, `Send`, cycles and
+//! `undefined`/`NaN`/`Map`/`Set`/`Date`/`RegExp` preserved,
+//! transferred `MessagePort` endpoint ids carried alongside)
+//! instead of JSON-shaped data, and worker/registration
+//! `statechange`/`updatefound` listeners fire from the JS
+//! layer over identity-cached facades.
 //!
 //! Honest limits: dispatch is synchronous on the calling
 //! (navigation) thread -- the engine fetch is synchronous and
 //! the JS interpreter's values are `Rc`-based, so a worker
-//! thread needs a `Send` value model first; that is labeled,
-//! not faked. A worker realm is retained per scope on the
+//! thread needs a `Send` value model first. Leap-19 lands
+//! the payload half of that prerequisite (the clone graph is
+//! `Send`); the interpreter value model itself is not, and
+//! no worker thread is claimed. A worker realm is retained per scope on the
 //! dispatching thread (top-level state survives between
 //! events) but is killable: script updates, unregister,
 //! clear-data and a bounded retained-realm cache evict it,
@@ -182,6 +192,20 @@ pub enum WorkerState {
     Activating,
     Activated,
     Redundant,
+}
+
+impl WorkerState {
+    /// The `ServiceWorker.state` string pages observe
+    /// (`Waiting` reads as `"installed"` per spec).
+    pub fn js_name(self) -> &'static str {
+        match self {
+            WorkerState::Installing => "installing",
+            WorkerState::Waiting => "installed",
+            WorkerState::Activating => "activating",
+            WorkerState::Activated => "activated",
+            WorkerState::Redundant => "redundant",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -687,7 +711,7 @@ pub const MAX_CLIENTS: usize = 512;
 /// Per-client queued worker->page messages bound; oldest
 /// drops first (a page that never drains cannot grow memory).
 pub const MAX_QUEUED_MESSAGES_PER_CLIENT: usize = 256;
-/// One postMessage payload bound (JSON-shaped clone subset).
+/// One postMessage payload bound (clone-graph byte estimate).
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// Background-sync tags per registration bound.
 pub const MAX_SYNC_TAGS: usize = 64;
@@ -713,16 +737,20 @@ pub struct ClientRecord {
     pub focused: bool,
 }
 
-/// One queued worker->page delivery (Leap-18 mailbox).
-/// `kind` is `message`, `controllerchange` or `updatefound`;
-/// `data_json` is the structured-clone-subset payload for
-/// `message`, empty otherwise.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One queued worker->page delivery (Leap-18 mailbox,
+/// Leap-19 payload). `kind` is `message` or
+/// `controllerchange`; `data` is the structured-clone graph
+/// for `message` (`undefined` otherwise) and `ports` the
+/// transferred `MessagePort` endpoint ids the JS layer
+/// materializes as `event.ports`. The graph is `Send`, so
+/// the mailbox no longer forces payloads through JSON.
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueuedMessage {
     pub client_id: String,
     pub scope: String,
     pub kind: String,
-    pub data_json: String,
+    pub data: crate::message_clone::CloneGraph,
+    pub ports: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -1200,7 +1228,14 @@ pub fn sw_claim(scope: &str) {
         .map(|c| c.id.clone())
         .collect();
     for client_id in client_ids {
-        queue_message_locked(&mut store, &client_id, scope, "controllerchange", "");
+        queue_message_locked(
+            &mut store,
+            &client_id,
+            scope,
+            "controllerchange",
+            crate::message_clone::CloneGraph::undefined(),
+            Vec::new(),
+        );
     }
 }
 
@@ -1410,7 +1445,8 @@ fn queue_message_locked(
     client_id: &str,
     scope: &str,
     kind: &str,
-    data_json: &str,
+    data: crate::message_clone::CloneGraph,
+    ports: Vec<u64>,
 ) {
     // Bound per client: oldest drops first.
     while store
@@ -1430,7 +1466,8 @@ fn queue_message_locked(
         client_id: client_id.to_string(),
         scope: scope.to_string(),
         kind: kind.to_string(),
-        data_json: data_json.to_string(),
+        data,
+        ports,
     });
 }
 
@@ -1560,9 +1597,10 @@ pub fn sw_queue_message(
     client_id: &str,
     scope: &str,
     kind: &str,
-    data_json: &str,
+    data: crate::message_clone::CloneGraph,
+    ports: Vec<u64>,
 ) -> Result<(), String> {
-    if data_json.len() > MAX_MESSAGE_BYTES {
+    if data.byte_size() > MAX_MESSAGE_BYTES {
         return Err(format!(
             "postMessage payload exceeds the {MAX_MESSAGE_BYTES}-byte bound"
         ));
@@ -1571,7 +1609,7 @@ pub fn sw_queue_message(
     if !store.clients.iter().any(|c| c.id == client_id) {
         return Err("postMessage target client is closed".into());
     }
-    queue_message_locked(&mut store, client_id, scope, kind, data_json);
+    queue_message_locked(&mut store, client_id, scope, kind, data, ports);
     Ok(())
 }
 
@@ -1585,21 +1623,6 @@ pub fn sw_take_messages(client_id: &str) -> Vec<QueuedMessage> {
         .partition(|m| m.client_id == client_id);
     store.messages = kept;
     taken
-}
-
-/// Queue `updatefound` for clients under a scope (a new
-/// worker started installing over an active one).
-pub fn sw_queue_updatefound(scope: &str) {
-    let mut store = lock_sw();
-    let client_ids: Vec<String> = store
-        .clients
-        .iter()
-        .filter(|c| url_under_scope(&c.url, scope))
-        .map(|c| c.id.clone())
-        .collect();
-    for client_id in client_ids {
-        queue_message_locked(&mut store, &client_id, scope, "updatefound", "");
-    }
 }
 
 pub fn sw_registration_by_scope(scope: &str) -> Option<Registration> {
@@ -2120,16 +2143,27 @@ mod tests {
         assert_eq!(drained[0].kind, "controllerchange");
         assert!(sw_take_messages(&b).is_empty());
         // Mailbox bound + closed-client refusal.
-        sw_queue_message(&a, &request.scope, "message", "{\"n\":1}").unwrap();
-        assert_eq!(sw_take_messages(&a)[0].data_json, "{\"n\":1}");
-        assert!(sw_queue_message("nope", &request.scope, "message", "1").is_err());
+        let graph = crate::message_clone::CloneGraph {
+            root: crate::message_clone::CloneData::Str("n=1".into()),
+            nodes: Vec::new(),
+        };
+        sw_queue_message(&a, &request.scope, "message", graph.clone(), vec![7]).unwrap();
+        let taken = sw_take_messages(&a);
+        assert_eq!(taken[0].data, graph);
+        assert_eq!(taken[0].ports, vec![7]);
         assert!(sw_queue_message(
-            &a,
+            "nope",
             &request.scope,
             "message",
-            &"x".repeat(MAX_MESSAGE_BYTES + 1)
+            crate::message_clone::CloneGraph::null(),
+            Vec::new()
         )
         .is_err());
+        let huge = crate::message_clone::CloneGraph {
+            root: crate::message_clone::CloneData::Str("x".repeat(MAX_MESSAGE_BYTES + 1)),
+            nodes: Vec::new(),
+        };
+        assert!(sw_queue_message(&a, &request.scope, "message", huge, Vec::new()).is_err());
         // Navigate away: no longer under scope.
         assert!(sw_client_navigate(&a, "https://clients.example/away.html"));
         assert!(!sw_has_clients(&request.scope));
