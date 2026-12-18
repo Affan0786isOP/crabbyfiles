@@ -147,6 +147,15 @@ sample instead of the plain one;
 
 ## Honest limits
 
+- Hardening caps: embedded files 64 MiB each / 128 MiB
+  aggregate retained, content-stream decode 64 MiB,
+  search hits/rects 10,000 (truncation signalled), scanned
+  pages 100,000 (honest `scan.error`), annotations
+  10,000 items / 1,000 rects each with finite geometry.
+  A corrupt annotations sidecar is backed up
+  byte-identical (`.corrupt-<unix>`) before overwrite;
+  atomic writes are 0600 on Unix.
+
 - Outline/metadata/text/form scanning resolves xref tables and
   xref streams (`/W`, entry types 0/1/2, `/Index`, `/Prev`,
   hybrid `/XRefStm`) plus FlateDecode object streams (PNG/TIFF

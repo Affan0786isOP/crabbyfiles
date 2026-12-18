@@ -1483,7 +1483,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<MatroskaSubtitleExtraction> 
     for track in &mut extraction.tracks {
         track
             .cues
-            .sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+            .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
     }
     Ok(extraction)
 }

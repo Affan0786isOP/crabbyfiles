@@ -7,6 +7,14 @@
 //! fonts); phrases split across adjacent same-line runs get
 //! one rectangle per run portion.
 
+/// Hard caps so a one-letter query over a huge/hostile
+/// document cannot materialise unbounded hits or rectangles.
+/// Reaching a cap is signalled (`truncated`), never silent:
+/// see [`find_all_capped`] / [`match_rects_capped`] and
+/// [`SearchSession::status_label`].
+pub const MAX_SEARCH_HITS: usize = 10_000;
+pub const MAX_MATCH_RECTS: usize = 10_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SearchOptions {
     pub case_sensitive: bool,
@@ -40,13 +48,18 @@ pub struct SearchSession {
     pub hits: Vec<SearchHit>,
     /// Index into `hits` of the current match.
     pub current: Option<usize>,
+    /// True when more matches exist past [`MAX_SEARCH_HITS`]
+    /// and `hits` holds only the first cap-many.
+    pub truncated: bool,
 }
 
 impl SearchSession {
     pub fn run(&mut self, page_texts: &[String], query: &str, options: SearchOptions) {
         self.query = query.to_string();
         self.options = options;
-        self.hits = find_all(page_texts, query, options);
+        let (hits, truncated) = find_all_capped(page_texts, query, options);
+        self.hits = hits;
+        self.truncated = truncated;
         self.current = if self.hits.is_empty() { None } else { Some(0) };
     }
 
@@ -54,6 +67,7 @@ impl SearchSession {
         self.query.clear();
         self.hits.clear();
         self.current = None;
+        self.truncated = false;
     }
 
     pub fn current_hit(&self) -> Option<&SearchHit> {
@@ -91,6 +105,12 @@ impl SearchSession {
             String::new()
         } else if self.hits.is_empty() {
             "No results".into()
+        } else if self.truncated {
+            format!(
+                "{} of {}+ (capped)",
+                self.current.map(|i| i + 1).unwrap_or(0),
+                self.hits.len()
+            )
         } else {
             format!(
                 "{} of {}",
@@ -101,10 +121,23 @@ impl SearchSession {
     }
 }
 
+/// First [`MAX_SEARCH_HITS`] hits; use [`find_all_capped`]
+/// when the caller must know whether more exist.
 pub fn find_all(page_texts: &[String], query: &str, options: SearchOptions) -> Vec<SearchHit> {
+    find_all_capped(page_texts, query, options).0
+}
+
+/// [`find_all`] plus a truncation flag: `true` when a
+/// (cap + 1)-th match exists and was not returned. Scanning
+/// stops at that match, so a flood query stays bounded.
+pub fn find_all_capped(
+    page_texts: &[String],
+    query: &str,
+    options: SearchOptions,
+) -> (Vec<SearchHit>, bool) {
     let query = query.trim();
     if query.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let needle: Vec<char> = normalize(query, options).chars().collect();
     let mut hits = Vec::new();
@@ -118,6 +151,9 @@ pub fn find_all(page_texts: &[String], query: &str, options: SearchOptions) -> V
         while i + needle.len() <= hay.len() {
             if hay[i..i + needle.len()] == needle[..] {
                 if !options.whole_word || is_whole_word(&hay, i, needle.len()) {
+                    if hits.len() >= MAX_SEARCH_HITS {
+                        return (hits, true);
+                    }
                     hits.push(SearchHit {
                         page,
                         offset: i,
@@ -131,7 +167,7 @@ pub fn find_all(page_texts: &[String], query: &str, options: SearchOptions) -> V
             i += 1;
         }
     }
-    hits
+    (hits, false)
 }
 
 /// On-page rectangle for one search match, in page points
@@ -163,33 +199,45 @@ fn char_weight(c: char) -> f32 {
         _ => 1.0,
     }
 }
-/// Weighted x offset/width of chars [start,start+len) in a run,
-/// scaled so weights sum to the run's measured width. Closer
-/// than uniform char width on proportional fonts.
-fn weighted_span(text: &[char], run_w: f32, start: usize, len: usize) -> (f32, f32) {
-    let total: f32 = text.iter().map(|&c| char_weight(c)).sum();
-    if total <= 0.0 {
-        return (0.0, 0.0);
+/// Clamp a rect component to a finite, sane page-point range.
+/// Hostile run geometry (huge/negative font size or width,
+/// coordinates near f32::MAX) must never yield a non-finite
+/// or absurd rectangle for the painter.
+fn clamp_component(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_nan() {
+        0.0_f32.clamp(lo, hi)
+    } else if v == f32::INFINITY {
+        hi
+    } else if v == f32::NEG_INFINITY {
+        lo
+    } else {
+        v.clamp(lo, hi)
     }
-    let unit = run_w / total;
-    let x: f32 = text[..start].iter().map(|&c| char_weight(c)).sum::<f32>() * unit;
-    let w: f32 = text[start..start + len]
-        .iter()
-        .map(|&c| char_weight(c))
-        .sum::<f32>()
-        * unit;
-    (x, w)
 }
 
+/// First [`MAX_MATCH_RECTS`] rectangles; use
+/// [`match_rects_capped`] when the caller must know whether
+/// more exist.
 pub fn match_rects(
     page_runs: &[Vec<crate::extract::TextRun>],
     page_heights: &[f32],
     query: &str,
     options: SearchOptions,
 ) -> Vec<MatchRect> {
+    match_rects_capped(page_runs, page_heights, query, options).0
+}
+
+/// [`match_rects`] plus a truncation flag: `true` when a
+/// (cap + 1)-th rectangle exists and was not returned.
+pub fn match_rects_capped(
+    page_runs: &[Vec<crate::extract::TextRun>],
+    page_heights: &[f32],
+    query: &str,
+    options: SearchOptions,
+) -> (Vec<MatchRect>, bool) {
     let query = query.trim();
     if query.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let needle: Vec<char> = normalize(query, options).chars().collect();
     let mut out = Vec::new();
@@ -200,6 +248,12 @@ pub fn match_rects(
         if !page_h.is_finite() {
             continue;
         }
+        // Per-run char/prefix-weight cache (glyph-weighted
+        // spans scaled to each run's measured width): a flood
+        // query over one huge run must not rescan the run for
+        // every rectangle.
+        let mut run_cache: std::collections::HashMap<usize, (Vec<char>, Vec<f32>)> =
+            std::collections::HashMap::new();
         // Group adjacent same-line runs so phrases split across
         // runs still get rectangles (one per run portion).
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -265,25 +319,58 @@ pub fn match_rects(
                         if ![run.x, run.y, run.width, run.font_size]
                             .iter()
                             .all(|v| v.is_finite())
+                            || run.font_size <= 0.0
                         {
                             j = k;
                             continue;
                         }
-                        let run_chars: Vec<char> = run.text.chars().collect();
+                        let (run_chars, prefix) = run_cache.entry(ri).or_insert_with(|| {
+                            let chars: Vec<char> = run.text.chars().collect();
+                            let mut prefix = Vec::with_capacity(chars.len() + 1);
+                            prefix.push(0.0f32);
+                            for c in &chars {
+                                prefix.push(prefix.last().unwrap() + char_weight(*c));
+                            }
+                            (chars, prefix)
+                        });
+                        // Effective geometry is clamped before
+                        // any arithmetic: a font size of 1e38 is
+                        // finite yet every product overflows.
+                        let font_size = clamp_component(run.font_size, 0.0, 10_000.0);
                         let run_w = if run.width > 0.0 {
-                            run.width
+                            clamp_component(run.width, 0.0, 1_000_000.0)
                         } else {
-                            run.font_size * 0.5 * run_chars.len() as f32
+                            clamp_component(
+                                font_size * 0.5 * run_chars.len() as f32,
+                                0.0,
+                                1_000_000.0,
+                            )
                         };
                         let local_len = (k - j).min(run_chars.len().saturating_sub(li));
                         if local_len > 0 {
-                            let (dx, w) = weighted_span(&run_chars, run_w, li, local_len);
+                            if out.len() >= MAX_MATCH_RECTS {
+                                return (out, true);
+                            }
+                            let total = *prefix.last().unwrap_or(&0.0);
+                            let (dx, w) = if total > 0.0 {
+                                let unit = run_w / total;
+                                (
+                                    prefix[li] * unit,
+                                    (prefix[li + local_len] - prefix[li]) * unit,
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
                             out.push(MatchRect {
                                 page,
-                                x: run.x + dx,
-                                y: page_h - run.y - run.font_size * 0.85,
-                                w,
-                                h: run.font_size * 1.15,
+                                x: clamp_component(run.x + dx, -1_000_000.0, 1_000_000.0),
+                                y: clamp_component(
+                                    page_h - run.y - font_size * 0.85,
+                                    -1_000_000.0,
+                                    1_000_000.0,
+                                ),
+                                w: clamp_component(w, 0.0, 1_000_000.0),
+                                h: clamp_component(font_size * 1.15, 0.0, 1_000_000.0),
                             });
                         }
                         j = k;
@@ -295,7 +382,7 @@ pub fn match_rects(
             }
         }
     }
-    out
+    (out, false)
 }
 
 fn normalize(s: &str, options: SearchOptions) -> String {
@@ -501,5 +588,84 @@ mod tests {
             font_size: 10.0,
         }]];
         assert!(match_rects(&runs, &[f32::NAN], "hello", SearchOptions::default()).is_empty());
+    }
+
+    #[test]
+    fn flood_query_capped_and_signalled() {
+        let pages = vec!["a ".repeat(MAX_SEARCH_HITS + 500)];
+        let (hits, truncated) = find_all_capped(&pages, "a", SearchOptions::default());
+        assert_eq!(hits.len(), MAX_SEARCH_HITS);
+        assert!(truncated);
+        assert_eq!(
+            find_all(&pages, "a", SearchOptions::default()).len(),
+            MAX_SEARCH_HITS
+        );
+        // Exactly at the cap is not truncation.
+        let pages = vec!["a ".repeat(MAX_SEARCH_HITS)];
+        let (hits, truncated) = find_all_capped(&pages, "a", SearchOptions::default());
+        assert_eq!(hits.len(), MAX_SEARCH_HITS);
+        assert!(!truncated);
+        // Session surfaces the cap in its status label.
+        let pages = vec!["a ".repeat(MAX_SEARCH_HITS + 1)];
+        let mut session = SearchSession::default();
+        session.run(&pages, "a", SearchOptions::default());
+        assert!(session.truncated);
+        assert_eq!(
+            session.status_label(),
+            format!("1 of {MAX_SEARCH_HITS}+ (capped)")
+        );
+        session.clear();
+        assert!(!session.truncated);
+    }
+
+    #[test]
+    fn match_rect_flood_capped_and_signalled() {
+        let runs = vec![vec![crate::extract::TextRun {
+            text: "a ".repeat(MAX_MATCH_RECTS + 100),
+            x: 0.0,
+            y: 700.0,
+            width: 100_000.0,
+            font_size: 10.0,
+        }]];
+        let (rects, truncated) = match_rects_capped(&runs, &[792.0], "a", SearchOptions::default());
+        assert_eq!(rects.len(), MAX_MATCH_RECTS);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn huge_and_negative_geometry_never_non_finite() {
+        let mk = |x: f32, y: f32, width: f32, font_size: f32| {
+            vec![vec![crate::extract::TextRun {
+                text: "hello world".into(),
+                x,
+                y,
+                width,
+                font_size,
+            }]]
+        };
+        // Huge-but-finite geometry: rects stay finite and bounded.
+        for runs in [
+            mk(3.0e38, -3.0e38, 3.0e38, 3.0e38),
+            mk(-3.0e38, 3.0e38, -50.0, 1.0e30),
+            mk(0.0, 0.0, 0.0, f32::MAX),
+        ] {
+            let rects = match_rects(&runs, &[3.0e38], "hello", SearchOptions::default());
+            assert_eq!(rects.len(), 1, "{rects:?}");
+            let r = rects[0];
+            assert!([r.x, r.y, r.w, r.h].iter().all(|v| v.is_finite()), "{r:?}");
+            assert!(r.w >= 0.0 && r.h > 0.0, "{r:?}");
+            assert!(
+                r.x.abs() <= 1_000_000.0 && r.y.abs() <= 1_000_000.0,
+                "{r:?}"
+            );
+        }
+        // Non-positive font size: no rect at all.
+        for font_size in [0.0, -12.0] {
+            let runs = mk(10.0, 700.0, 100.0, font_size);
+            assert!(
+                match_rects(&runs, &[792.0], "hello", SearchOptions::default()).is_empty(),
+                "font_size {font_size}"
+            );
+        }
     }
 }

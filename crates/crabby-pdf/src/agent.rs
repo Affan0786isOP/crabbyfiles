@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 use crate::annotations::{AnnotationStore, HighlightColor, PageRect};
 use crate::document::Document;
-use crate::search::{find_all, SearchHit, SearchOptions};
+use crate::search::{find_all_capped, SearchHit, SearchOptions};
 use crate::view::ViewState;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,15 +163,17 @@ impl AgentApi {
             );
             return Err("query must be 1..=200 chars".into());
         }
-        let mut hits = find_all(self.document.page_texts(), query, SearchOptions::default());
+        let (mut hits, truncated) =
+            find_all_capped(self.document.page_texts(), query, SearchOptions::default());
         let total = hits.len();
         hits.truncate(200);
         self.log(
             now,
             "search",
             format!(
-                "query {} chars, {total} hits ({} returned)",
+                "query {} chars, {total}{} hits ({} returned)",
                 query.chars().count(),
+                if truncated { "+" } else { "" },
                 hits.len()
             ),
             true,

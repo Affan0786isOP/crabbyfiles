@@ -7,6 +7,31 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Media/PDF hardening bundle (2026-12-17)
+- **Media**: subtitle NaN/inf/negative timestamps rejected
+  (SRT/VTT/ASS, `total_cmp` sorts — hostile sidecar no longer
+  panics); state save is atomic `create_new` 0600 + fsync
+  (planted tmp/dest symlinks not followed) and a corrupt
+  state file is never clobbered (saving disabled for the
+  session, status says so); state load capped 4 MiB with
+  playlist/track/queue/recent entry caps and finite
+  volume/position; whole-file reads bounded with honest
+  too-large errors (audio 1 GiB, video 4 GiB, subtitle
+  sidecar 16 MiB, cover art capped; WAV streams in-file,
+  uncapped). Caps are refusals, not streaming decode.
+- **PDF**: corrupt annotations sidecar backed up
+  byte-identical to `.corrupt-<unix>` before any overwrite
+  (save refused if backup fails); annotation rects must be
+  finite, item/rect count caps, JSON never writes literal
+  inf/NaN; embedded files capped 64 MiB each and 128 MiB
+  aggregate, content-stream decode capped 64 MiB (bomb
+  refused during inflate on the strict path); search
+  hits/rects capped at 10,000 with truncation signalled,
+  rect geometry finite-clamped; FDF button state name-
+  escaped, markdown export newline-flattened, atomic writes
+  0600 + parent-dir sync; scanned pages capped at 100,000
+  with honest `scan.error`.
+
 ### Tasks / export hardening (2026-12-17)
 - **Startup scans bounded**: XDG/LaunchAgent/Windows folder
   scans cap entries per folder (1024) and items examined,
