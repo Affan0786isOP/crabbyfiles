@@ -74,8 +74,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::core::{
-    approvals_path, ApprovalDecision, ApprovalInbox, ApprovalRequest, ApprovalRisk, Panel,
-    PanelState, ShellLocale,
+    approvals_path, launch_history_path, shortcuts_path, ApprovalDecision, ApprovalInbox,
+    ApprovalRequest, ApprovalRisk, Chord, LaunchHistory, Panel, PanelState, ShellAction,
+    ShellLocale, ShortcutRegistry,
 };
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
 use crabby_shell::layer_taskbar::{
@@ -274,6 +275,14 @@ struct Shell {
     /// open surface for exclusivity/modal/a11y decisions.
     panels: PanelState,
     locale: ShellLocale,
+    /// Persisted launch frecency (core::LaunchHistory) feeding
+    /// Start's Recommended pane across sessions.
+    launch_history: LaunchHistory,
+    /// Chord -> action map (core::ShortcutRegistry); defaults
+    /// mirror the key handler, persisted overrides load here.
+    shortcuts: ShortcutRegistry,
+    /// Settings back/forward page history (Alt+Left/Right).
+    settings_nav: crabby_shell::settings_core::SettingsNavHistory,
     cal_year: i64,
     cal_month: u32,
     cal_day: u32,
@@ -406,6 +415,9 @@ impl Shell {
             approvals: ApprovalInbox::load_from(&approvals_path(&data_dir())),
             panels: PanelState::new(),
             locale: ShellLocale::from_env(),
+            launch_history: LaunchHistory::load_from(&launch_history_path(&data_dir())),
+            shortcuts: ShortcutRegistry::load_from(&shortcuts_path(&data_dir())),
+            settings_nav: crabby_shell::settings_core::SettingsNavHistory::new(),
             cal_year: 2026,
             cal_month: 1,
             cal_day: 1,
@@ -708,6 +720,11 @@ impl Shell {
         self.launch_inner(name, exec, fallback);
     }
     fn launch_inner(&mut self, name: &str, exec: &str, fallback: Option<&str>) {
+        if !exec.starts_with("@screenshot") && self.launch_history.record(exec, unix_now()) {
+            let _ = self
+                .launch_history
+                .save_to(&launch_history_path(&data_dir()));
+        }
         match exec {
             "@tasks" => {
                 self.view = View::Tasks;
@@ -3333,6 +3350,19 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
             out.push(app.clone());
         }
     };
+    // Persisted frecency first (exec-keyed, survives restarts),
+    // then this session's launches, then the everyday picks.
+    let pinned: Vec<&str> = shell
+        .config
+        .pinned
+        .iter()
+        .map(|(_, e)| e.as_str())
+        .collect();
+    for record in shell.launch_history.ranked(unix_now(), 6, &pinned) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == record.exec) {
+            push(app, &mut out);
+        }
+    }
     for name in &shell.launched {
         if let Some(app) = shell.apps.iter().find(|a| &a.name == name) {
             push(app, &mut out);
@@ -5032,25 +5062,36 @@ fn settings_rows(shell: &Shell) -> Vec<settings::Row> {
         // Core pages first: searching "firewall" or "sistema"
         // lands on the page (with its honest backend status),
         // then ranked row hits below it.
-        let mut rows: Vec<settings::Row> =
-            crabby_shell::settings_core::search_pages(&shell.settings_query)
-                .into_iter()
-                .take(6)
-                .map(|page| settings::Row {
-                    id: format!("page.{}", page.id),
-                    label: page.title.to_string(),
-                    desc: format!(
-                        "{} - {}",
-                        page.bundle
-                            .label_lang(Lang::from_id(&shell.settings.language)),
-                        page.status.label()
-                    ),
-                    kind: settings::RowKind::Button {
-                        label: "Open".into(),
-                        danger: false,
+        let exact = crabby_shell::settings_core::search_pages(&shell.settings_query);
+        let typo = exact.is_empty();
+        let pages = if typo {
+            crabby_shell::settings_core::search_pages_typo(&shell.settings_query)
+        } else {
+            exact
+        };
+        let mut rows: Vec<settings::Row> = pages
+            .into_iter()
+            .take(6)
+            .map(|page| settings::Row {
+                id: format!("page.{}", page.id),
+                label: page.title.to_string(),
+                desc: format!(
+                    "{}{} - {}",
+                    if typo {
+                        format!("{}: ", shell.locale.t("did_you_mean"))
+                    } else {
+                        String::new()
                     },
-                })
-                .collect();
+                    page.bundle
+                        .label_lang(Lang::from_id(&shell.settings.language)),
+                    page.status.label()
+                ),
+                kind: settings::RowKind::Button {
+                    label: "Open".into(),
+                    danger: false,
+                },
+            })
+            .collect();
         rows.extend(settings_search_hits(shell).into_iter().map(|hit| {
             let mut row = hit.row;
             row.desc = format!("{} - {}", hit.category.label(), row.desc);
@@ -6410,6 +6451,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 }
                 if let Some(page_id) = row.id.strip_prefix("page.") {
                     if let Some(page) = crabby_shell::settings_core::page_by_id(page_id) {
+                        shell.settings_nav.visit(page.id);
                         let link = crabby_shell::settings_core::deep_link(page);
                         shell.open_settings_link(&link);
                     }
@@ -7488,15 +7530,83 @@ fn main() {
                     }
                 }
                 Key::Escape if shell.alt_tab.is_some() => shell.alt_tab = None,
-                Key::Left if modifiers.ctrl && modifiers.alt => {
+                Key::Left
+                    if modifiers.alt
+                        && !modifiers.ctrl
+                        && shell.view == View::Control
+                        && shell.settings_nav.can_back() =>
+                {
+                    if let Some(page) = shell.settings_nav.back() {
+                        shell.status = format!(
+                            "{}: {}",
+                            shell.locale.t("back"),
+                            shell.settings_nav.breadcrumb().unwrap_or_default()
+                        );
+                        let link = crabby_shell::settings_core::deep_link(page);
+                        shell.open_settings_link(&link);
+                    }
+                }
+                Key::Right
+                    if modifiers.alt
+                        && !modifiers.ctrl
+                        && shell.view == View::Control
+                        && shell.settings_nav.can_forward() =>
+                {
+                    if let Some(page) = shell.settings_nav.forward() {
+                        shell.status = format!(
+                            "{}: {}",
+                            shell.locale.t("forward"),
+                            shell.settings_nav.breadcrumb().unwrap_or_default()
+                        );
+                        let link = crabby_shell::settings_core::deep_link(page);
+                        shell.open_settings_link(&link);
+                    }
+                }
+                Key::Left
+                    if shell.shortcuts.action_for(
+                        &Chord::new(
+                            modifiers.ctrl,
+                            modifiers.alt,
+                            modifiers.shift,
+                            modifiers.meta,
+                            "left",
+                        )
+                        .unwrap(),
+                    ) == Some(ShellAction::WorkspacePrev) =>
+                {
                     shell.workspaces.switch_relative(-1);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
-                Key::Right if modifiers.ctrl && modifiers.alt => {
+                Key::Right
+                    if shell.shortcuts.action_for(
+                        &Chord::new(
+                            modifiers.ctrl,
+                            modifiers.alt,
+                            modifiers.shift,
+                            modifiers.meta,
+                            "right",
+                        )
+                        .unwrap(),
+                    ) == Some(ShellAction::WorkspaceNext) =>
+                {
                     shell.workspaces.switch_relative(1);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
-                Key::Char(c @ '1'..='9') if modifiers.ctrl && modifiers.alt => {
+                Key::Char(c @ '1'..='9')
+                    if matches!(
+                        shell.shortcuts.action_for(
+                            &Chord::new(
+                                modifiers.ctrl,
+                                modifiers.alt,
+                                modifiers.shift,
+                                modifiers.meta,
+                                &c.to_string(),
+                            )
+                            .unwrap(),
+                        ),
+                        Some(ShellAction::Workspace(_))
+                    ) =>
+                {
                     shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }

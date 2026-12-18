@@ -31,6 +31,11 @@ pub mod model;
 pub mod persist;
 pub mod reminders;
 pub mod sync_session;
+pub mod tasks;
+pub use tasks::{
+    busy_minutes_in_working_hours, find_free_slots, overdue_tasks, parse_tasks, sorted_tasks,
+    tasks_due_between, tasks_due_on, write_tasks_ics, FreeSlot, Task, TaskStatus, WorkingHours,
+};
 pub mod tz;
 pub mod vtimezone;
 pub use crabby_suite_ui::png;

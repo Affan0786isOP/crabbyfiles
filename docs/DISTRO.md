@@ -90,7 +90,9 @@ session desktop; Openbox remains only the WM.)
   branding (hostname `crabby`, os-release overlay hook).
 - Boot: BIOS + UEFI (live-build default), live user `crabby`
   autologin; isolinux splash + GRUB theme wired by the guarded
-  0910 hook, which also derives the opt-in persistent entry.
+  0910 hook, which also derives the opt-in persistent entry
+  and a prototype recovery entry (`crabby.recovery=1`, never
+  persistence params; recovery session tooling still owed).
 - Installer: `crabby-installer`, Calamares-style and dry-run
   only (not Calamares itself; see `docs/DISTRO_INSTALLER.md`
   for why). Real install is gated on the helper/QEMU/hardware
@@ -291,6 +293,13 @@ run.
   boot + serial log) and asserts `CRABBY_BOOT_OK` from
   `crabby-boot-smoke.service`, which runs only under
   `crabby.smoke=1`. Menu rendering/LightDM login still manual.
+  The same script carries a fail-closed guest install probe
+  (`crabby.installprobe=verify` + install token: refuses
+  live/persistence boots and overlay/loop roots, checks fstab
+  root UUID, token marker, and suite binaries, emits
+  `CRABBY_INSTALL_OK`/`CRABBY_INSTALL_FAIL`) for the QEMU
+  install harness; fixture-tested in the validator, green
+  install-to-disk run still owed (no real install yet).
 - **GRUB theme**: `includes.binary/boot/grub/themes/crabby/`
   (background + menu colours, no custom fonts), wired by the
   guarded/idempotent 0910 hook only when present in the tree;
@@ -337,6 +346,13 @@ setup (no `--yes`); the Rust conf checker twins
 (`crabby-installer --first-boot`: appearance, defaults, privacy
 with telemetry locked off and agent access deny-by-default,
 updates), preferred by the `crabby-first-boot` hook with the
-CrabbyFiles wizard as fallback, once per home as before.
+CrabbyFiles wizard as fallback, once per home as before. The
+hook skips recovery/smoke boots without consuming the marker,
+holds its lock for the whole wizard run, and writes the done
+marker only after the wizard exits successfully, so a crash
+retries on the next login. Branding hook also writes
+`/etc/hostname`, `/etc/issue.net`, and `/etc/motd` alongside
+os-release and LightDM autologin (no greeter theme yet: no
+greeter package is pinned, autologin only).
 Detail, screenshots, tests and real-install gates:
 `docs/DISTRO_INSTALLER.md`.

@@ -218,6 +218,8 @@ enum Expr {
     Bool(bool),
     Ref(CellAddr),
     Range(CellAddr, CellAddr),
+    /// Defined name (named range), resolved against the sheet.
+    Name(String),
     Neg(Box<Expr>),
     Percent(Box<Expr>),
     Bin(Box<Expr>, BinOp, Box<Expr>),
@@ -530,7 +532,15 @@ impl Parser {
                 if name.eq_ignore_ascii_case("false") {
                     return Ok(Expr::Bool(false));
                 }
-                let addr = CellAddr::parse(&name).ok_or_else(|| "#NAME?".to_string())?;
+                let Some(addr) = CellAddr::parse(&name) else {
+                    // Not a cell ref: a defined name. Resolution
+                    // (and #NAME? for an unknown one) happens at
+                    // evaluation, against the sheet's names.
+                    if self.peek() == Some(&Tok::Colon) {
+                        return Err("#REF!".into());
+                    }
+                    return Ok(Expr::Name(name));
+                };
                 if self.peek() == Some(&Tok::Colon) {
                     self.next();
                     match self.next() {
@@ -563,7 +573,7 @@ fn parse_formula(src: &str) -> Result<Expr, String> {
 }
 
 /// Cell refs a formula depends on (ranges expanded, capped).
-fn dependencies(e: &Expr, out: &mut Vec<CellAddr>) {
+fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<CellAddr>) {
     match e {
         Expr::Ref(a) => out.push(*a),
         Expr::Range(a, b) => {
@@ -576,14 +586,19 @@ fn dependencies(e: &Expr, out: &mut Vec<CellAddr>) {
                 }
             }
         }
-        Expr::Neg(x) | Expr::Percent(x) => dependencies(x, out),
+        Expr::Name(name) => {
+            if let Some(named) = names.get(&name.to_ascii_uppercase()) {
+                dependencies(&Expr::Range(named.lo, named.hi), names, out);
+            }
+        }
+        Expr::Neg(x) | Expr::Percent(x) => dependencies(x, names, out),
         Expr::Bin(a, _, b) => {
-            dependencies(a, out);
-            dependencies(b, out);
+            dependencies(a, names, out);
+            dependencies(b, names, out);
         }
         Expr::Call(_, args) => {
             for a in args {
-                dependencies(a, out);
+                dependencies(a, names, out);
             }
         }
         _ => {}
@@ -595,7 +610,11 @@ fn dependencies(e: &Expr, out: &mut Vec<CellAddr>) {
 const UNDO_CAP: usize = 100;
 
 /// Undo/redo snapshot: cells plus merged ranges.
-type SheetSnapshot = (BTreeMap<CellAddr, Cell>, Vec<(CellAddr, CellAddr)>);
+type SheetSnapshot = (
+    BTreeMap<CellAddr, Cell>,
+    Vec<(CellAddr, CellAddr)>,
+    BTreeMap<String, NamedRange>,
+);
 
 /// Largest rectangle copy/paste/fill will move, matching the
 /// formula range-expansion cap.
@@ -631,6 +650,64 @@ impl SheetClipboard {
     }
 }
 
+/// One defined name: a display name bound to a normalized
+/// inclusive range on its sheet (Leap-3 named ranges).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedRange {
+    pub name: String,
+    pub lo: CellAddr,
+    pub hi: CellAddr,
+}
+
+impl NamedRange {
+    /// `A1` for a single cell, `A1:B9` for a range.
+    pub fn reference(&self) -> String {
+        if self.lo == self.hi {
+            self.lo.name()
+        } else {
+            format!("{}:{}", self.lo.name(), self.hi.name())
+        }
+    }
+}
+
+/// Excel-style defined-name validity: starts with a letter,
+/// `_` or `\`, then letters/digits/`_`/`.`; never a cell
+/// reference (`AB12`, `Tax2024` parse as refs), never
+/// TRUE/FALSE, never R1C1-style (`R1C1`, bare `R`/`C`).
+pub fn valid_defined_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '\\' => {}
+        _ => return false,
+    }
+    if name.len() > 255
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '\\'))
+        || name.eq_ignore_ascii_case("true")
+        || name.eq_ignore_ascii_case("false")
+        || name.eq_ignore_ascii_case("r")
+        || name.eq_ignore_ascii_case("c")
+        || CellAddr::parse(name).is_some()
+    {
+        return false;
+    }
+    // R1C1 shape: R<digits>C<digits> (case-insensitive).
+    let upper = name.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix('R') {
+        if let Some((rows, cols)) = rest.split_once('C') {
+            if !rows.is_empty()
+                && !cols.is_empty()
+                && rows.bytes().all(|b| b.is_ascii_digit())
+                && cols.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[derive(Clone, Debug)]
 pub struct Sheet {
     pub name: String,
@@ -640,6 +717,9 @@ pub struct Sheet {
     /// Only the top-left anchor holds a value.
     pub merges: Vec<(CellAddr, CellAddr)>,
     pub col_widths: BTreeMap<u32, f32>,
+    /// Defined names keyed by upper-cased name (lookup is
+    /// case-insensitive, display case preserved in the value).
+    pub names: BTreeMap<String, NamedRange>,
     pub selected: CellAddr,
     pub dirty: bool,
     cache: HashMap<CellAddr, CellValue>,
@@ -660,6 +740,7 @@ impl Sheet {
             cells: BTreeMap::new(),
             merges: Vec::new(),
             col_widths: BTreeMap::new(),
+            names: BTreeMap::new(),
             selected: CellAddr::new(0, 0),
             dirty: false,
             cache: HashMap::new(),
@@ -669,7 +750,8 @@ impl Sheet {
     }
 
     fn checkpoint(&mut self) {
-        self.undo.push((self.cells.clone(), self.merges.clone()));
+        self.undo
+            .push((self.cells.clone(), self.merges.clone(), self.names.clone()));
         if self.undo.len() > UNDO_CAP {
             self.undo.remove(0);
         }
@@ -681,10 +763,11 @@ impl Sheet {
     }
     pub fn undo(&mut self) -> bool {
         match self.undo.pop() {
-            Some((prev_cells, prev_merges)) => {
+            Some((prev_cells, prev_merges, prev_names)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, prev_cells),
                     std::mem::replace(&mut self.merges, prev_merges),
+                    std::mem::replace(&mut self.names, prev_names),
                 );
                 self.redo.push(cur);
                 self.recalc();
@@ -695,10 +778,11 @@ impl Sheet {
     }
     pub fn redo(&mut self) -> bool {
         match self.redo.pop() {
-            Some((next_cells, next_merges)) => {
+            Some((next_cells, next_merges, next_names)) => {
                 let cur = (
                     std::mem::replace(&mut self.cells, next_cells),
                     std::mem::replace(&mut self.merges, next_merges),
+                    std::mem::replace(&mut self.names, next_names),
                 );
                 self.undo.push(cur);
                 self.recalc();
@@ -827,6 +911,98 @@ impl Sheet {
         self.merges.retain(|m| *m != range);
         true
     }
+    /// Define (or redefine) a named range. One undo step;
+    /// formulas using the name recalculate. Errors name the
+    /// problem (invalid name shape) instead of guessing.
+    pub fn define_name(&mut self, name: &str, a: CellAddr, b: CellAddr) -> Result<(), String> {
+        if !valid_defined_name(name) {
+            return Err(format!("{name:?} is not a valid defined name"));
+        }
+        self.checkpoint();
+        self.add_name(name, a, b);
+        self.recalc();
+        Ok(())
+    }
+    /// Record a name without undo (import / own-format load).
+    /// Returns false for an invalid name.
+    pub(crate) fn add_name(&mut self, name: &str, a: CellAddr, b: CellAddr) -> bool {
+        if !valid_defined_name(name) {
+            return false;
+        }
+        let (lo, hi) = (
+            CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+            CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+        );
+        self.names.insert(
+            name.to_ascii_uppercase(),
+            NamedRange {
+                name: name.to_string(),
+                lo,
+                hi,
+            },
+        );
+        true
+    }
+    /// The named range for `name` (case-insensitive), if any.
+    pub fn named_range(&self, name: &str) -> Option<&NamedRange> {
+        self.names.get(&name.to_ascii_uppercase())
+    }
+    /// All defined names, sorted by name.
+    pub fn defined_names(&self) -> Vec<&NamedRange> {
+        self.names.values().collect()
+    }
+    /// Delete a defined name; formulas using it become
+    /// `#NAME?` (honest, as in Excel). One undo step.
+    pub fn delete_name(&mut self, name: &str) -> bool {
+        if !self.names.contains_key(&name.to_ascii_uppercase()) {
+            return false;
+        }
+        self.checkpoint();
+        self.names.remove(&name.to_ascii_uppercase());
+        self.recalc();
+        true
+    }
+    /// Rename a defined name, rewriting formula references
+    /// (outside string literals) to the new name. One undo step.
+    pub fn rename_name(&mut self, old: &str, new: &str) -> Result<(), String> {
+        if !valid_defined_name(new) {
+            return Err(format!("{new:?} is not a valid defined name"));
+        }
+        let Some(mut named) = self.names.get(&old.to_ascii_uppercase()).cloned() else {
+            return Err(format!("no defined name {old:?}"));
+        };
+        if self.names.contains_key(&new.to_ascii_uppercase()) && !old.eq_ignore_ascii_case(new) {
+            return Err(format!("defined name {new:?} already exists"));
+        }
+        self.checkpoint();
+        self.names.remove(&old.to_ascii_uppercase());
+        named.name = new.to_string();
+        self.names.insert(new.to_ascii_uppercase(), named);
+        for cell in self.cells.values_mut() {
+            if cell.is_formula() {
+                cell.input = rename_in_formula(&cell.input, old, new);
+            }
+        }
+        self.recalc();
+        Ok(())
+    }
+    /// Resolve an expression to a range: a literal range, or a
+    /// defined name. `Ok(None)` = scalar expression,
+    /// `Err("#NAME?")` = unknown defined name.
+    fn resolve_range(&self, e: &Expr) -> Result<Option<(CellAddr, CellAddr)>, String> {
+        match e {
+            Expr::Range(a, b) => Ok(Some((
+                CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+                CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+            ))),
+            Expr::Name(name) => match self.named_range(name) {
+                Some(named) => Ok(Some((named.lo, named.hi))),
+                None => Err("#NAME?".into()),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// Sum / count / average of numeric cells in a rectangle
     /// (status-bar selection stats).
     pub fn range_stats(&self, a: CellAddr, b: CellAddr) -> (f64, usize, Option<f64>) {
@@ -1060,6 +1236,14 @@ impl Sheet {
                 b.row += 1;
             }
         }
+        for named in self.names.values_mut() {
+            if named.lo.row >= at {
+                named.lo.row += 1;
+            }
+            if named.hi.row >= at {
+                named.hi.row += 1;
+            }
+        }
         self.recalc();
     }
     /// Delete row `at`, shifting cells up. Formula refs below the
@@ -1103,6 +1287,18 @@ impl Sheet {
                 b.row -= 1;
             }
             *a != *b
+        });
+        self.names.retain(|_, named| {
+            if named.lo.row == at && named.hi.row == at {
+                return false; // whole named range deleted
+            }
+            if named.lo.row > at {
+                named.lo.row -= 1;
+            }
+            if named.hi.row >= at && named.hi.row > named.lo.row {
+                named.hi.row -= 1;
+            }
+            true
         });
         if self.selected.row > at {
             self.selected.row -= 1;
@@ -1148,6 +1344,18 @@ impl Sheet {
                 b.col -= 1;
             }
             *a != *b
+        });
+        self.names.retain(|_, named| {
+            if named.lo.col == at && named.hi.col == at {
+                return false;
+            }
+            if named.lo.col > at {
+                named.lo.col -= 1;
+            }
+            if named.hi.col >= at && named.hi.col > named.lo.col {
+                named.hi.col -= 1;
+            }
+            true
         });
         self.col_widths.remove(&at);
         if self.selected.col > at {
@@ -1253,6 +1461,14 @@ impl Sheet {
             Expr::Bool(b) => Ok(CellValue::Bool(*b)),
             Expr::Ref(a) => Ok(self.eval_cell(*a, visiting)),
             Expr::Range(..) => Err("#VALUE!".into()),
+            Expr::Name(name) => match self.named_range(name) {
+                // A name for one cell is that cell's value; a
+                // multi-cell name in scalar context is #VALUE!
+                // (no implicit intersection / spill model).
+                Some(named) if named.lo == named.hi => Ok(self.eval_cell(named.lo, visiting)),
+                Some(_) => Err("#VALUE!".into()),
+                None => Err("#NAME?".into()),
+            },
             Expr::Neg(x) => Ok(CellValue::Number(-self.eval(x, visiting)?.as_number()?)),
             Expr::Percent(x) => Ok(CellValue::Number(
                 self.eval(x, visiting)?.as_number()? / 100.0,
@@ -1325,11 +1541,11 @@ impl Sheet {
         e: &Expr,
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<Vec<CellValue>, String> {
-        match e {
-            Expr::Range(a, b) => {
+        match self.resolve_range(e)? {
+            Some((lo, hi)) => {
                 let mut out = Vec::new();
-                for row in a.row.min(b.row)..=a.row.max(b.row) {
-                    for col in a.col.min(b.col)..=a.col.max(b.col) {
+                for row in lo.row..=hi.row {
+                    for col in lo.col..=hi.col {
                         out.push(self.eval_cell(CellAddr::new(col, row), visiting));
                         if out.len() > 100_000 {
                             return Err("#VALUE!".into());
@@ -1338,7 +1554,7 @@ impl Sheet {
                 }
                 Ok(out)
             }
-            _ => Ok(vec![self.eval(e, visiting)?]),
+            None => Ok(vec![self.eval(e, visiting)?]),
         }
     }
 
@@ -1351,10 +1567,10 @@ impl Sheet {
         e: &Expr,
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<Vec<CellValue>, String> {
-        match e {
-            Expr::Range(a, b) => {
-                let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
-                let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
+        match self.resolve_range(e)? {
+            Some((lo, hi)) => {
+                let (c0, c1) = (lo.col, hi.col);
+                let (r0, r1) = (lo.row, hi.row);
                 if c0 != c1 && r0 != r1 {
                     return Err("#VALUE!".into());
                 }
@@ -1369,7 +1585,7 @@ impl Sheet {
                 }
                 Ok(out)
             }
-            _ => Ok(vec![self.eval(e, visiting)?]),
+            None => Ok(vec![self.eval(e, visiting)?]),
         }
     }
 
@@ -1498,17 +1714,16 @@ impl Sheet {
                 if args.len() == 4 && self.eval(&args[3], visiting)?.as_number()? as i64 != 1 {
                     return Err("#REF!".into());
                 }
-                let (origin, rows, cols) = match &args[0] {
-                    Expr::Range(a, b) => {
-                        let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
-                        let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
-                        let (rows, cols) = ((r1 - r0 + 1) as i64, (c1 - c0 + 1) as i64);
+                let (origin, rows, cols) = match self.resolve_range(&args[0])? {
+                    Some((lo, hi)) => {
+                        let (rows, cols) =
+                            ((hi.row - lo.row + 1) as i64, (hi.col - lo.col + 1) as i64);
                         if rows as u64 * cols as u64 > 100_000 {
                             return Err("#VALUE!".into());
                         }
-                        (Some(CellAddr::new(c0, r0)), rows, cols)
+                        (Some(lo), rows, cols)
                     }
-                    _ => (None, 1, 1),
+                    None => (None, 1, 1),
                 };
                 let first = self.eval(&args[1], visiting)?.as_number()? as i64;
                 let (row, col) = match args.get(2) {
@@ -1678,11 +1893,13 @@ impl Sheet {
                 if pairs > 127 {
                     return Err("#VALUE!".into());
                 }
-                let shape = |e: &Expr| match e {
-                    Expr::Range(a, b) => (a.col.abs_diff(b.col) + 1, a.row.abs_diff(b.row) + 1),
-                    _ => (1, 1),
+                let shape = |e: &Expr| -> Result<(u32, u32), String> {
+                    Ok(match self.resolve_range(e)? {
+                        Some((lo, hi)) => (hi.col - lo.col + 1, hi.row - lo.row + 1),
+                        None => (1, 1),
+                    })
                 };
-                let want = shape(&args[0]);
+                let want = shape(&args[0])?;
                 // Bound total expansion across pairs (each range
                 // is already capped by arg_values).
                 if want.0 as u64 * want.1 as u64 * pairs as u64 > 1_000_000 {
@@ -1697,7 +1914,7 @@ impl Sheet {
                 let mut criteria: Vec<CellValue> = Vec::with_capacity(pairs);
                 for p in 0..pairs {
                     let range = &args[first_pair + p * 2];
-                    if shape(range) != want {
+                    if shape(range)? != want {
                         return Err("#VALUE!".into());
                     }
                     tested.push(self.arg_values(range, visiting)?);
@@ -1752,11 +1969,11 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let lookup = self.eval(&args[0], visiting)?;
-                let Expr::Range(a, b) = &args[1] else {
+                let Some((lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
                 };
-                let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
-                let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
+                let (c0, c1) = (lo.col, hi.col);
+                let (r0, r1) = (lo.row, hi.row);
                 let col_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
                 if col_idx < 1 || c0 + (col_idx as u32) - 1 > c1 {
                     return Err("#REF!".into());
@@ -1797,11 +2014,11 @@ impl Sheet {
                 if let CellValue::Error(e) = &lookup {
                     return Err(e.clone());
                 }
-                let Expr::Range(a, b) = &args[1] else {
+                let Some((lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
                 };
-                let (c0, c1) = (a.col.min(b.col), a.col.max(b.col));
-                let (r0, r1) = (a.row.min(b.row), a.row.max(b.row));
+                let (c0, c1) = (lo.col, hi.col);
+                let (r0, r1) = (lo.row, hi.row);
                 let row_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
                 if row_idx < 1 || r0 + (row_idx as u32) - 1 > r1 {
                     return Err("#REF!".into());
@@ -2426,7 +2643,7 @@ impl Sheet {
         match parse_formula(&cell.input[1..]) {
             Ok(expr) => {
                 let mut out = Vec::new();
-                dependencies(&expr, &mut out);
+                dependencies(&expr, &self.names, &mut out);
                 out.sort();
                 out.dedup();
                 out.iter().map(|a| a.name()).collect()
@@ -2494,6 +2711,16 @@ impl Sheet {
         for (a, b) in &self.merges {
             out.push_str(&format!("merge|{}|{}|{}|{}\n", a.col, a.row, b.col, b.row));
         }
+        for named in self.names.values() {
+            out.push_str(&format!(
+                "defined|{}|{}|{}|{}|{}\n",
+                esc(&named.name),
+                named.lo.col,
+                named.lo.row,
+                named.hi.col,
+                named.hi.row
+            ));
+        }
         out
     }
     pub fn from_own_format(s: &str) -> Result<Self, String> {
@@ -2545,6 +2772,14 @@ impl Sheet {
                     let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
                     if let (Some(c1), Some(r1), Some(c2), Some(r2)) = (n(1), n(2), n(3), n(4)) {
                         sheet.add_merge(CellAddr::new(c1, r1), CellAddr::new(c2, r2));
+                    }
+                }
+                Some("defined") => {
+                    let n = |i: usize| f.get(i).and_then(|v| v.parse::<u32>().ok());
+                    if let (Some(name), Some(c1), Some(r1), Some(c2), Some(r2)) =
+                        (f.get(1), n(2), n(3), n(4), n(5))
+                    {
+                        sheet.add_name(name, CellAddr::new(c1, r1), CellAddr::new(c2, r2));
                     }
                 }
                 Some("colw") => {
@@ -2800,6 +3035,18 @@ impl Sheet {
                 align_right: true,
                 ..Default::default()
             },
+        );
+        // Defined names (Leap-3): the inspector lists them and
+        // formulas may use them, e.g. =SUM(LineTotals).
+        s.add_name(
+            "LineTotals",
+            CellAddr::parse("D2").unwrap(),
+            CellAddr::parse("D7").unwrap(),
+        );
+        s.add_name(
+            "GrandTotal",
+            CellAddr::parse("D8").unwrap(),
+            CellAddr::parse("D8").unwrap(),
         );
         s.col_widths.insert(0, 190.0);
         s.col_widths.insert(1, 84.0);
@@ -3226,6 +3473,53 @@ fn compare(l: &CellValue, r: &CellValue) -> Result<std::cmp::Ordering, String> {
         }
         _ => Ok(l.display().to_lowercase().cmp(&r.display().to_lowercase())),
     }
+}
+
+/// Rewrite defined-name references in a formula (rename):
+/// whole identifier tokens matching `old` case-insensitively,
+/// outside string literals and not function calls, become
+/// `new`. Cell refs never match (a valid name is never a ref).
+fn rename_in_formula(formula: &str, old: &str, new: &str) -> String {
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '"' {
+                    i += 1;
+                    if chars.get(i) == Some(&'"') {
+                        out.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else if c.is_ascii_alphabetic() || c == '_' || c == '\\' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.' | '\\'))
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.eq_ignore_ascii_case(old) && chars.get(i) != Some(&'(') {
+                out.push_str(new);
+            } else {
+                out.push_str(&word);
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Translate a formula for copy/paste/fill: relative axes of
@@ -4435,5 +4729,72 @@ mod tests {
         assert_eq!(s.merges, vec![(CellAddr::new(0, 1), CellAddr::new(2, 1))]);
         s.delete_row(1);
         assert!(s.merges.is_empty(), "merge on deleted row dropped");
+    }
+
+    #[test]
+    fn named_ranges_evaluate_and_persist() {
+        let mut s = Sheet::new("Budget");
+        s.set(CellAddr::parse("A1").unwrap(), "10");
+        s.set(CellAddr::parse("A2").unwrap(), "20");
+        s.set(CellAddr::parse("A3").unwrap(), "30");
+        s.define_name(
+            "Amounts",
+            CellAddr::parse("A1").unwrap(),
+            CellAddr::parse("A3").unwrap(),
+        )
+        .unwrap();
+        s.define_name(
+            "Rate",
+            CellAddr::parse("A1").unwrap(),
+            CellAddr::parse("A1").unwrap(),
+        )
+        .unwrap();
+        s.set(CellAddr::parse("B1").unwrap(), "=SUM(amounts)");
+        s.set(CellAddr::parse("B2").unwrap(), "=Rate*2");
+        s.set(CellAddr::parse("B3").unwrap(), "=INDEX(Amounts,2)");
+        s.set(CellAddr::parse("B4").unwrap(), "=Amounts");
+        s.set(CellAddr::parse("B5").unwrap(), "=NoSuchName");
+        s.set(CellAddr::parse("B6").unwrap(), "=COUNTIF(Amounts,\">15\")");
+        fn v(s: &Sheet, a: &str) -> CellValue {
+            s.value(CellAddr::parse(a).unwrap())
+        }
+        assert_eq!(v(&s, "B1"), CellValue::Number(60.0));
+        assert_eq!(v(&s, "B2"), CellValue::Number(20.0));
+        assert_eq!(v(&s, "B3"), CellValue::Number(20.0));
+        assert_eq!(v(&s, "B4"), CellValue::Error("#VALUE!".into()));
+        assert_eq!(v(&s, "B5"), CellValue::Error("#NAME?".into()));
+        assert_eq!(v(&s, "B6"), CellValue::Number(2.0));
+        assert_eq!(s.named_range("AMOUNTS").unwrap().reference(), "A1:A3");
+        assert!(s
+            .precedents(CellAddr::parse("B1").unwrap())
+            .contains(&"A2".to_string()));
+        // Invalid names refused: cell refs, booleans, R1C1.
+        for bad in ["A1", "Tax2024", "TRUE", "R1C1", "R", "1Rate", "has space"] {
+            assert!(
+                s.define_name(bad, CellAddr::new(0, 0), CellAddr::new(0, 0))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // Own format round-trips names; rename rewrites formulas;
+        // delete makes uses #NAME?; undo restores.
+        let back = Sheet::from_own_format(&s.to_own_format()).unwrap();
+        assert_eq!(back.defined_names().len(), 2);
+        assert_eq!(
+            back.value(CellAddr::parse("B1").unwrap()),
+            CellValue::Number(60.0)
+        );
+        s.rename_name("Amounts", "Values").unwrap();
+        assert_eq!(s.input(CellAddr::parse("B1").unwrap()), "=SUM(Values)");
+        assert_eq!(v(&s, "B1"), CellValue::Number(60.0));
+        assert!(s.delete_name("Values"));
+        assert_eq!(v(&s, "B1"), CellValue::Error("#NAME?".into()));
+        assert!(s.undo());
+        assert_eq!(v(&s, "B1"), CellValue::Number(60.0));
+        // Insert/delete rows shift/shrink named ranges.
+        s.insert_row(0);
+        assert_eq!(s.named_range("Values").unwrap().reference(), "A2:A4");
+        s.delete_row(1);
+        assert_eq!(s.named_range("Values").unwrap().reference(), "A2:A3");
     }
 }

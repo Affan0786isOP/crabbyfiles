@@ -280,7 +280,40 @@ rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
 HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_FIRST_BOOT=0 sh "$FB"
 sleep 1
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "CRABBY_FIRST_BOOT=0 opt-out ignored"
-echo "first-boot: once per home, installer wizard preferred, fallback + opt-out honored"
+# Recovery/smoke boots skip OOBE and must not consume the marker.
+rm -rf "$STAGE_TMP/home/.config"
+printf 'boot=live crabby.recovery=1 quiet\n' > "$STAGE_TMP/cmdline"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE="$STAGE_TMP/cmdline" sh "$FB"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "recovery boot ran first-boot wizard"
+[ ! -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "recovery boot consumed first-boot marker"
+# A failing wizard writes no done marker and retries next login.
+cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
+#!/bin/sh
+echo "installer $*" >> "$HOME/first-boot-runs"
+exit 1
+EOS
+chmod 755 "$STAGE_TMP/stubbin/crabby-installer"
+if HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"; then
+  err "first-boot hook swallowed wizard failure"
+fi
+[ ! -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "failed wizard still marked first-boot done"
+cat > "$STAGE_TMP/stubbin/crabby-installer" <<'EOS'
+#!/bin/sh
+echo "installer $*" >> "$HOME/first-boot-runs"
+EOS
+chmod 755 "$STAGE_TMP/stubbin/crabby-installer"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB" \
+  || err "first-boot retry after failure did not succeed"
+[ -e "$STAGE_TMP/home/.config/crabby/first-boot-done" ] || err "successful retry did not mark first-boot done"
+RUNS=$(wc -l < "$STAGE_TMP/home/first-boot-runs" 2>/dev/null || echo 0)
+[ "$RUNS" = "2" ] || err "first-boot failure+retry ran $RUNS times, want 2"
+echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry honored"
+# Branding hook: hostname/banners alongside os-release + autologin.
+for needle in '/etc/hostname' '/etc/issue.net' '/etc/motd'; do
+  grep -q "$needle" "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
+    || err "branding hook missing $needle"
+done
+echo "branding: os-release, hostname, issue/issue.net, motd, autologin wired"
 
 # --- GRUB theme + boot-menu hook (fixture, idempotent) ---
 python3 - "$CFG/includes.binary/boot/grub/themes/crabby" <<'PYEOF' || FAIL=1
@@ -327,6 +360,24 @@ grep -qx 'label crabby-persistent' "$GRUB_TMP/isolinux/live.cfg" \
   || err "boot-menu hook did not add the persistent isolinux label"
 [ "$(grep -c 'label crabby-persistent' "$GRUB_TMP/isolinux/live.cfg")" = "1" ] \
   || err "persistent isolinux label duplicated (hook not idempotent)"
+# Recovery entry: exactly one per bootloader, crabby.recovery=1,
+# and never any persistent-storage params on the rescue line.
+grep -qx 'menuentry "Crabby Linux (recovery, prototype)" {' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "boot-menu hook did not add the recovery GRUB entry"
+[ "$(grep -c 'Crabby Linux (recovery' "$GRUB_TMP/boot/grub/grub.cfg")" = "1" ] \
+  || err "recovery GRUB entry duplicated (hook not idempotent)"
+grep -q 'crabby.recovery=1' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "recovery GRUB entry lacks crabby.recovery=1"
+if grep 'crabby.recovery=1' "$GRUB_TMP/boot/grub/grub.cfg" | grep -q 'persistence'; then
+  err "recovery GRUB entry carries persistence params (rescue must not mount persistent volume)"
+fi
+grep -qx 'label crabby-recovery' "$GRUB_TMP/isolinux/live.cfg" \
+  || err "boot-menu hook did not add the recovery isolinux label"
+[ "$(grep -c 'label crabby-recovery' "$GRUB_TMP/isolinux/live.cfg")" = "1" ] \
+  || err "recovery isolinux label duplicated (hook not idempotent)"
+if grep 'crabby.recovery=1' "$GRUB_TMP/isolinux/live.cfg" | grep -q 'persistence'; then
+  err "recovery isolinux label carries persistence params"
+fi
 # Without the theme file the hook must be a harmless no-op.
 rm -rf "$GRUB_TMP/boot/grub/themes"
 printf 'menuentry "Debian GNU/Linux live" { }\n' > "$GRUB_TMP/boot/grub/grub.cfg"
@@ -338,7 +389,7 @@ if grep -q 'persistent' "$GRUB_TMP/boot/grub/grub.cfg"; then
   err "boot-menu hook added persistence without a live entry to derive from"
 fi
 rm -rf "$GRUB_TMP"
-echo "grub hook: wires theme once, rebrands, opt-in persistent entry once, no-op without theme/live entry"
+echo "grub hook: wires theme once, rebrands, opt-in persistent + recovery entries once, no-op without theme/live entry"
 
 # --- boot smoke: gated, wired, never on the normal boot line ---
 grep -qx 'ConditionKernelCommandLine=crabby.smoke=1' \
@@ -451,6 +502,125 @@ if sh "$DISTRO/qemu-persistence-test.sh" --luks >/dev/null 2>&1; then
 fi
 rm -rf "$HARNESS_TMP"
 echo "persistence harness: dry-run image ok, --luks refuses (not implemented)"
+
+# --- QEMU install harness groundwork + LUKS dry-run plan ---
+# Plan checker over good/bad fixtures, dry-run virtual-disk
+# construction, clear refusal without ISO/qemu/guest-probe ack,
+# LUKS plan-only dry-run. None of this proves an install or an
+# encrypted boot; green ISO runs stay owed (TESTING_BACKLOG).
+python3 "$DISTRO/check-install-plan.py" \
+  "$DISTRO/fixtures/install/plan.conf" \
+  "$DISTRO/fixtures/install/plan-luks.conf" >/dev/null \
+  || err "install plan checker rejected good fixtures"
+for bad in device-target tiny-disk bad-layout bad-token unknown-key; do
+  if python3 "$DISTRO/check-install-plan.py" \
+      "$DISTRO/fixtures/install/$bad.conf" >/dev/null 2>&1; then
+    err "install plan checker accepted fixtures/install/$bad.conf"
+  fi
+done
+INSTALL_TMP=$(mktemp -d)
+if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
+    > "$INSTALL_TMP/dry-run.log" 2>&1; then
+  grep -q 'DRY-RUN OK' "$INSTALL_TMP/dry-run.log" \
+    || err "install harness dry-run did not report DRY-RUN OK"
+  [ -f "$INSTALL_TMP/install-disk.img" ] \
+    || err "install harness dry-run built no virtual disk"
+  grep -q 'guest_probe=verify-mode' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state guest probe verify mode"
+  grep -q 'token_marker=/var/lib/crabby/install-probe-token' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state token marker path"
+  grep -q 'execute_real=owed' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state execute_real owed"
+else
+  err "install harness --dry-run failed: $(cat "$INSTALL_TMP/dry-run.log")"
+fi
+if sh "$DISTRO/qemu-install-test.sh" "$INSTALL_TMP/no.iso" >/dev/null 2>&1; then
+  err "install harness accepted a missing ISO"
+fi
+# Fixture-verify: probe/token contract offline. Before the guest
+# probe lands in-tree it must refuse (exit 2), never fake green;
+# once present it must report FIXTURE-VERIFY OK on the fixture.
+if grep -q 'crabby.installprobe' \
+    "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null; then
+  sh "$DISTRO/qemu-install-test.sh" --fixture-verify "$INSTALL_TMP/fx" \
+      > "$INSTALL_TMP/fx.log" 2>&1 \
+    || err "fixture-verify failed: $(cat "$INSTALL_TMP/fx.log")"
+  grep -q 'FIXTURE-VERIFY OK' "$INSTALL_TMP/fx.log" \
+    || err "fixture-verify did not report FIXTURE-VERIFY OK"
+else
+  if sh "$DISTRO/qemu-install-test.sh" --fixture-verify "$INSTALL_TMP/fx" \
+      > "$INSTALL_TMP/fx.log" 2>&1; then
+    err "fixture-verify claimed green without guest probe in tree"
+  fi
+  grep -q 'not in this tree yet' "$INSTALL_TMP/fx.log" \
+    || err "fixture-verify refusal does not state probe owed"
+fi
+if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
+    > "$INSTALL_TMP/luks.log" 2>&1; then
+  grep -q 'LUKS DRY-RUN OK' "$INSTALL_TMP/luks.log" \
+    || err "LUKS dry-run did not report LUKS DRY-RUN OK"
+  grep -q 'not implemented' "$INSTALL_TMP/luks/luks-plan.txt" \
+    || err "LUKS plan does not state not implemented"
+else
+  err "LUKS --luks-dry-run failed: $(cat "$INSTALL_TMP/luks.log")"
+fi
+rm -rf "$INSTALL_TMP"
+echo "install harness: plan fixtures ok, dry-run disk ok, missing ISO refused; LUKS dry-run plan ok"
+# --- guest install probe (fixture installed root, no poweroff) ---
+# Fail-closed: only a non-live boot whose root UUID matches
+# fstab, with the harness token marker and suite binaries,
+# reports CRABBY_INSTALL_OK. Live params, overlay root, UUID
+# mismatch, and wrong token must all fail.
+IP_TMP=$(mktemp -d)
+mkdir -p "$IP_TMP/root/etc" "$IP_TMP/root/var/lib/crabby" \
+  "$IP_TMP/root/usr/local/bin"
+printf 'ID=crabby\n' > "$IP_TMP/root/etc/os-release"
+printf 'UUID=1111-2222 / ext4 defaults 0 1\n' > "$IP_TMP/root/etc/fstab"
+printf 'tok-9\n' > "$IP_TMP/root/var/lib/crabby/install-probe-token"
+for b in crabbyfiles crabby-shell; do
+  printf '#!/bin/sh\n' > "$IP_TMP/root/usr/local/bin/$b"
+  chmod +x "$IP_TMP/root/usr/local/bin/$b"
+done
+printf '/dev/vda2 / ext4 rw 0 0\n' > "$IP_TMP/mounts"
+iprobe() { # cmdline [mounts] -> stdout marker
+  printf '%s\n' "$1" > "$IP_TMP/cmdline"
+  CRABBY_SMOKE_CMDLINE_FILE="$IP_TMP/cmdline" \
+  CRABBY_INSTALL_ROOT="$IP_TMP/root" \
+  CRABBY_SMOKE_MOUNTS_FILE="${2:-$IP_TMP/mounts}" \
+  CRABBY_SMOKE_SERIAL="$IP_TMP/serial" \
+  CRABBY_SMOKE_NO_POWEROFF=1 \
+    sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null
+}
+IBASE="root=UUID=1111-2222 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9"
+[ "$(iprobe "$IBASE")" = "CRABBY_INSTALL_OK" ] \
+  || err "install probe on good fixture did not report INSTALL_OK"
+case "$(iprobe "boot=live $IBASE")" in
+  CRABBY_INSTALL_FAIL:*live-boot-param*) ;;
+  *) err "install probe accepted a live boot" ;;
+esac
+case "$(iprobe "$IBASE persistence")" in
+  CRABBY_INSTALL_FAIL:*persistence-param*) ;;
+  *) err "install probe accepted the persistence param" ;;
+esac
+printf 'overlay / overlay rw 0 0\n' > "$IP_TMP/mounts-overlay"
+case "$(iprobe "$IBASE" "$IP_TMP/mounts-overlay")" in
+  CRABBY_INSTALL_FAIL:*root-fs:overlay*) ;;
+  *) err "install probe accepted an overlay root" ;;
+esac
+case "$(iprobe "root=UUID=9999-0000 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9")" in
+  CRABBY_INSTALL_FAIL:*fstab-root-uuid-mismatch*) ;;
+  *) err "install probe accepted a fstab/root UUID mismatch" ;;
+esac
+case "$(iprobe "root=UUID=1111-2222 ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=wrong")" in
+  CRABBY_INSTALL_FAIL:*install-token-marker-mismatch*) ;;
+  *) err "install probe accepted a wrong install token" ;;
+esac
+case "$(iprobe "ro crabby.smoke=1 crabby.installprobe=verify crabby.installtoken=tok-9")" in
+  CRABBY_INSTALL_FAIL:*bad-or-missing-root-uuid*) ;;
+  *) err "install probe accepted a boot without root=UUID" ;;
+esac
+rm -rf "$IP_TMP"
+echo "install probe: good fixture ok, live/persistence/overlay/uuid/token refusals fail closed"
 
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1

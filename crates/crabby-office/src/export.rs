@@ -1036,7 +1036,38 @@ pub fn export_xlsx(sheets: &[Sheet], active: usize) -> Vec<u8> {
             i + 1
         ));
     }
-    workbook.push_str("</sheets><calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>");
+    workbook.push_str("</sheets>");
+    // Defined names (Leap-3), sheet-local scope so two sheets
+    // may reuse a name; absolute refs, quoted sheet name.
+    let mut defined = String::new();
+    for (i, sheet) in sheets.iter().enumerate() {
+        for named in sheet.defined_names() {
+            let abs = |a: crate::sheet::CellAddr| {
+                format!(
+                    "${}${}",
+                    crate::sheet::CellAddr::col_letters(a.col),
+                    a.row + 1
+                )
+            };
+            let range = if named.lo == named.hi {
+                abs(named.lo)
+            } else {
+                format!("{}:{}", abs(named.lo), abs(named.hi))
+            };
+            let quoted = format!("'{}'", names[i].replace('\'', "''"));
+            defined.push_str(&format!(
+                "<definedName name=\"{}\" localSheetId=\"{i}\">{}\u{21}{range}</definedName>",
+                esc_attr(&named.name),
+                esc_text(&quoted),
+            ));
+        }
+    }
+    if !defined.is_empty() {
+        workbook.push_str("<definedNames>");
+        workbook.push_str(&defined);
+        workbook.push_str("</definedNames>");
+    }
+    workbook.push_str("<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>");
 
     let mut workbook_rels = format!("{XML_DECL}<Relationships xmlns=\"{REL_NS}\">");
     for i in 0..sheets.len() {
@@ -4556,6 +4587,32 @@ mod tests {
             CellValue::Text("Quarterly report".into())
         );
         assert_eq!(back[0].format(CellAddr::new(3, 2)).fill, Some(0xFFF2CC));
+    }
+
+    #[test]
+    fn xlsx_defined_names_round_trip() {
+        let mut sheet = Sheet::new("My Budget");
+        sheet.set(CellAddr::new(0, 0), "10");
+        sheet.set(CellAddr::new(0, 1), "20");
+        sheet
+            .define_name("Amounts", CellAddr::new(0, 0), CellAddr::new(0, 1))
+            .unwrap();
+        sheet.set(CellAddr::new(1, 0), "=SUM(Amounts)");
+        let bytes = export_xlsx(&[sheet], 0);
+        let workbook = part(&bytes, "xl/workbook.xml");
+        assert!(
+            workbook.contains(
+                "<definedName name=\"Amounts\" localSheetId=\"0\">'My Budget'!$A$1:$A$2</definedName>"
+            ),
+            "{workbook}"
+        );
+        let (back, report) = import_xlsx_bytes(&bytes).expect("reimport defined names");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(
+            back[0].named_range("Amounts").map(|n| n.reference()),
+            Some("A1:A2".to_string())
+        );
+        assert_eq!(back[0].value(CellAddr::new(1, 0)), CellValue::Number(30.0));
     }
 
     #[test]

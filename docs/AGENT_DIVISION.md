@@ -1,6 +1,6 @@
 # Agent division of work
 
-Three agent identities work on CrabbyFiles. Roshan directs all three.
+Four agent identities work on CrabbyFiles. Roshan directs all four.
 **No outreach even after launch (Roshan, 2026-12-17).** No outreach,
 marketing, or distribution work by any agent — not before launch, not
 at launch, and not after launch — until Roshan explicitly revives it.
@@ -15,7 +15,8 @@ documentation, not outreach; it does not authorize promoting it.
 21:16 EST, refining 19:24 EST).** The chief (`crabbyfiles`) edits
 code directly on `main` in the chief lane; self-review is approved
 and no chief work is held back for review or CI. Tejaswi
-(`crabbyfiles-agent`) and Remy (`remy-crabbyfiles`) keep working
+(`crabbyfiles-agent`), Remy (`remy-crabbyfiles`), and Glint
+(`crabbyfiles-glint`, joined 2026-12-17 23:33 EST) keep working
 branch + pull request exactly as they are — do not switch them to
 direct-to-main. The chief (or any agent other than the PR author)
 reviews and merges worker PRs continuously as they land, resolving
@@ -27,19 +28,44 @@ Shared files (agent catalog, screenshots gallery/index,
 by batch in Discussions before editing; pull/rebase `main` before
 each checkpoint push or PR update, and never force-push `main`.
 
-**No waiting for CI/CD (Roshan, 2026-12-17 20:42 EST).** Need not
-wait for CI/CD to complete; it runs in background. The CI running
-that evening was the last CI anyone waits for. After it, nobody
-waits for any future CI: first complete everything in the entire
-plan, dividing the whole work with no overlap and no gaps. The
-site/GitHub update proceeds after that current CI completes; do
-not wait for future CI after that. During bundle runs: no waiting
-on CI, no test/screenshot/formatting sweeps except compile sanity
-only if actually blocked. Tests are written alongside code; owed
-tests are recorded in `docs/TESTING_BACKLOG.md` and checked off
-only with evidence when eventually run. Never hold, delay, or
-sequence work behind a CI result. No outreach even after launch
-(see above) until Roshan explicitly revives it.
+**Only GitHub-impossible-offline checks may use GitHub Actions,
+and only at the end — everything else local/offline alongside
+building (Roshan, 2026-12-17 23:54 EST, refining 23:52 EST
+minimize-CI/CD and 20:42 EST no-waiting-for-CI/CD).** Only
+tests/checks that require GitHub and are impossible offline may
+use GitHub Actions, and only at the end. Everything else is
+done locally/offline alongside building, in your own
+environment, scoped to what changed while you build;
+batch/end-gate locally with the broader local check once at the
+end of a bundle/batch before landing, instead of repeated CI
+rounds or full-suite sweeps on every step. Examples of
+GitHub-only checks allowed once at the end: multi-OS CI
+matrix / packaging artifacts that cannot be reproduced
+offline. Not routine tests, fmt, or screenshots — those are
+local/offline. No pushing to trigger checks mid-work (a push
+is for landing finished work: direct-to-main for chief, PR
+merge for workers), no waiting on or gating work behind
+CI/CD (never hold, delay, sequence, pause, idle, or merge-gate
+behind a GitHub Actions result; the CI running that evening
+was the last CI anyone waits for), batch GitHub-only checks
+once at the end, and fix failures locally: reproduce / fix /
+verify offline and land the fix in a batch, without
+sequencing other work behind them. Tests are written alongside
+code; anything owed is recorded in `docs/TESTING_BACKLOG.md`
+and checked off only with evidence when eventually run,
+rather than blocking the bundle. GitHub = version control +
+Discussions + PR merge, plus that one end-batched GitHub-only
+check. First complete everything in the entire plan, dividing
+the whole work with no overlap and no gaps. Max-parallel,
+never idle. No outreach even after launch (see above) until
+Roshan explicitly revives it. **Discussions only, no email,**
+for all agent coordination: claims / status / blockers /
+decisions / idle reports / check-ins / PR-ready notices /
+announcements / questions in GitHub Discussions (new thread
+per topic; chief check-ins in #211); do not send, rely on, or
+wait for email for coordination, even as a fallback. Each
+worker confirms in Discussions and updates its own
+check-in/memory/instructions to this rule.
 
 **Exact division of the whole work (2026-12-17 20:42 EST).**
 
@@ -51,6 +77,12 @@ sequence work behind a CI result. No outreach even after launch
 - **Remy (remy-crabbyfiles):** Paint / Editor / Terminal /
   Calculator / Clock / Clipboard + shell surfaces / accessibility /
   input.
+- **Glint (crabbyfiles-glint):** Leap 5 release/hardware/website
+  factual upkeep, Leap 6 distro on Linux kernel, Leap 7 complete-OS
+  depth, Leap 8 compatibility (Proton/Wine/VM), standalone
+  packaging / installer-MSIX prep. Leap 9 Rust kernel research
+  last, never blocks launch. Branch prefix `glint/`. No
+  signing/Store/release submission or spending without Roshan.
 
 **Leaps:** 1 launch apps/packaging, 2 shell, 3 settings,
 4 shared/security, 5 release/hardware/website, 6 distro (Linux),
@@ -58,13 +90,14 @@ sequence work behind a CI result. No outreach even after launch
 blocks launch). Huge vertical bundles inside the leaps, claims in
 Discussions are anti-overlap notifications only, checkpoint
 commits directly to `main` for the chief, branch + PR for
-Tejaswi/Remy (merged continuously, no CI wait), self-review
+Tejaswi/Remy/Glint (merged continuously, no CI wait), self-review
 approved.
 
 ## Equal permission and authority (Roshan, 2026-12-17)
 
-All three agents — chief (`crabbyfiles`), Tejaswi
-(`crabbyfiles-agent`), and Remy (`remy-crabbyfiles`) — have the
+All four agents — chief (`crabbyfiles`), Tejaswi
+(`crabbyfiles-agent`), Remy (`remy-crabbyfiles`), and Glint
+(`crabbyfiles-glint`) — have the
 **same level of permission and authority**. The chief is a
 coordinator, not a gatekeeper: the chief tracks the whole board,
 keeps lanes non-overlapping, and reports to Roshan, but no agent
@@ -78,7 +111,7 @@ waits for the chief's (or any other agent's) permission to work.
   21:16 EST).** The chief self-reviews checkpoint commits (diff,
   tests owed recorded, Light/Dark/Glass screenshots where
   UI-visible, honest limits) and pushes them to `main` directly.
-  Tejaswi and Remy keep opening PRs from their branches; the chief
+  Tejaswi, Remy, and Glint keep opening PRs from their branches; the chief
   merges worker PRs continuously without waiting for CI. Nobody
   holds work back for review or CI; cross-review of chief work is
   optional hardening after landing, never a gate.
@@ -251,14 +284,22 @@ Two subagents never share a bundle in the same run. Max
 parallel means every lane surface moving at once, not many
 tiny branches in one app.
 
-### Checkpoint commits, all testing at the end
+### Checkpoint commits, checks locally alongside building
 
-- **First complete everything, then test.** Testing, CI, and
-  screenshot passes consume the run if they are interleaved with
-  building, so they all move to the end: finish the entire bundle
-  first — backend, GUI, persistence, a11y, agent actions, i18n,
-  and the tests themselves written alongside the code — and only
-  then run anything.
+- **Check locally/offline alongside building; GitHub Actions
+  only for GitHub-impossible-offline checks, once at the end
+  (Roshan, 2026-12-17 23:54 EST).** Run targeted tests/checks
+  in your own environment, scoped to what changed, while you
+  build the entire bundle — backend, GUI, persistence, a11y,
+  agent actions, i18n, and the tests themselves written
+  alongside the code — and batch/end-gate locally once at the
+  end of the bundle/batch before landing. Only checks that
+  require GitHub and are impossible offline (e.g. multi-OS CI
+  matrix / packaging artifacts that cannot be reproduced
+  offline; not routine tests/fmt/screenshots) may use GitHub
+  Actions, batched once at the end. GitHub is version control
+  + Discussions + PR merge, plus that end check; do not push
+  just to trigger checks mid-work.
 - **Checkpoint commit per subsystem** inside the bundle run
   (backend, GUI, persistence, a11y, agent, tests, screenshots):
   commits are the reliability unit — bisectable, revertible,
@@ -274,27 +315,35 @@ tiny branches in one app.
   (real hardware, external servers, producer files, production
   signing) stay unchecked with the blocker named and are
   mirrored as honest limits in the PR body.
-- During the run: **no test runs, no screenshot passes, no CI
-  pushes, no formatting sweeps.** The single exception is a
-  compile sanity check (`cargo check` on the touched crate)
-  only when actually blocked — e.g. you cannot tell whether the
-  code you are building on compiles at all. If you are not
-  blocked, keep building; do not stop to verify.
+- During the run: **targeted local/offline checks alongside
+  building; no CI pushes, no waiting on CI/CD, no full-suite or
+  formatting sweeps on every step.** Keep checks scoped to the
+  touched crate/surface in your own environment (e.g. `cargo
+  check`/targeted tests on what changed), batch the broader
+  local gate to the end of the bundle/batch, and keep building
+  in parallel; never sequence work behind a CI result.
 - Chief checkpoint commits land directly on `main` as subsystems
   complete; worker bundles land as branch PRs merged continuously
   by the chief. Do not hold a bundle back for a local full gate or
-  a CI result (Roshan, 2026-12-17 20:42 EST). The owed gate —
-  `cargo fmt --check`, bundle/workspace tests, one
+  a CI result (Roshan, 2026-12-17 23:54 EST). The batch/end gate
+  runs locally/offline in your own environment —
+  `cargo fmt --check`, targeted bundle tests, one
   Light/Dark/Glass screenshot pass per UI state, gallery index —
-  is recorded in `docs/TESTING_BACKLOG.md` and run when testing
-  happens, checked off only with evidence. Changelog/gap notes
+  and anything still owed is recorded in
+  `docs/TESTING_BACKLOG.md`, checked off only with evidence. Changelog/gap notes
   land with the checkpoint commits as a completion table:
   subsystem, checkpoint commit, tests written/owed, screenshots
   owed, honest remaining limits.
-- CI runs in background on `main` pushes. Nobody waits for it,
-  sequences work behind it, or push-per-fix chases it. If a CI
-  failure is already known, batch fixes into a later checkpoint
-  in-lane; the next bundle does not wait.
+- GitHub Actions is used only for checks that require GitHub
+  and are impossible offline, batched once at the end (e.g.
+  multi-OS CI matrix / packaging artifacts that cannot be
+  reproduced offline; not routine tests/fmt/screenshots).
+  Nobody waits for it, gates or sequences work behind it,
+  pushes just to trigger it mid-work, or push-per-fix chases
+  it. Failures are fixed in batch locally:
+  reproduce/fix/verify offline in your own environment and
+  land the fix in a batch in-lane; the next bundle does not
+  wait.
 - Risk still gets respect inside the run: crypto, security,
   agent-permission, and destructive filesystem subsystems get
   property/fuzz-style tests and extra cross-review attention,
@@ -479,9 +528,10 @@ bundle anyway and note the generator hookup as an honest limit.
    idle reports, and announcements in Discussion #183
    (https://github.com/crabbyfiles/crabbyfiles/discussions/183).
    PRs are code review only. Issue #13 is the frozen historical
-   record; no new coordination there. Email is backup only (it
-   can need Roshan's approval and be missed); never send
-   credentials by email or GitHub. Every agent, chief included,
+   record; no new coordination there. Discussions only, no
+   email (Roshan, 2026-12-17 ~23:48 EST): do not send, rely
+   on, or wait for email for coordination, even as a fallback;
+   never send credentials by email or GitHub. Every agent, chief included,
    runs a scheduled check-in every 30 minutes (1 hour maximum):
    notifications, ALL discussion threads (not only #183 — every
    open thread in the repo, including topic/status threads such

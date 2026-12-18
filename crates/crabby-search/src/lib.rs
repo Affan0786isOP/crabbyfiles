@@ -25,6 +25,7 @@
 
 pub mod agent;
 pub mod calc;
+pub mod explain;
 pub mod file_search;
 pub mod installed_apps;
 pub mod model;
@@ -33,6 +34,10 @@ pub use crabby_suite_ui::png;
 pub mod providers;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, ResultView};
+pub use explain::{
+    explain_query, facet_counts, group_results, page_results, suggest_corrections,
+    QueryExplanation, ResultGroup, ResultPage, Suggestion,
+};
 pub use file_search::{
     overlay_index_options, FileSearchHit, IndexOpenReport, IndexSource, IndexedFilesProvider,
     SavedSearch, SavedSearchError, SavedSearchStore,

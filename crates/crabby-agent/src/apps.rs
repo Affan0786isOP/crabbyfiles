@@ -737,6 +737,34 @@ impl SemanticApp for CalculatorApp {
             ),
             desc(
                 "calculator",
+                "factor",
+                "Prime factorisation of an exact integer in 2..=2^53",
+                false,
+                false,
+                schema(&[("n", "integer", true)]),
+            ),
+            desc(
+                "calculator",
+                "anova",
+                "One-way ANOVA over groups separated by ';' (F, df, p, eta-squared)",
+                false,
+                false,
+                schema(&[("groups", "string", true)]),
+            ),
+            desc(
+                "calculator",
+                "quadratic",
+                "Roots of a*x^2 + b*x + c = 0 (real, double, complex, linear, none, identity)",
+                false,
+                false,
+                schema(&[
+                    ("a", "number", true),
+                    ("b", "number", true),
+                    ("c", "number", true),
+                ]),
+            ),
+            desc(
+                "calculator",
                 "clear_history",
                 "Clear the history tape (not undoable)",
                 true,
@@ -994,6 +1022,72 @@ impl SemanticApp for CalculatorApp {
                     ("can_control", Json::Bool(h.can_control)),
                     ("require_confirmation", Json::Bool(h.require_confirmation)),
                 ])))
+            }
+            "factor" => {
+                let factors = self.api.factor(arg_u64(args, "n")?, now).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "factors",
+                    Json::Arr(
+                        factors
+                            .iter()
+                            .map(|(prime, exponent)| {
+                                Json::obj(vec![
+                                    ("prime", Json::s(prime.to_string())),
+                                    ("exponent", Json::Num(*exponent as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )])))
+            }
+            "anova" => {
+                let a = self
+                    .api
+                    .anova(arg_str(args, "groups")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("f_statistic", Json::Num(a.f_statistic)),
+                    ("df_between", Json::Num(a.df_between)),
+                    ("df_within", Json::Num(a.df_within)),
+                    ("p_value", Json::Num(a.p_value)),
+                    ("eta_squared", Json::Num(a.eta_squared)),
+                ])))
+            }
+            "quadratic" => {
+                use crabby_calculator::analysis::QuadraticRoots;
+                let roots = self
+                    .api
+                    .quadratic(
+                        arg_f64(args, "a")?,
+                        arg_f64(args, "b")?,
+                        arg_f64(args, "c")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let body = match roots {
+                    QuadraticRoots::TwoReal(x, y) => Json::obj(vec![
+                        ("kind", Json::s("two_real")),
+                        ("roots", Json::Arr(vec![Json::Num(x), Json::Num(y)])),
+                    ]),
+                    QuadraticRoots::Double(x) => Json::obj(vec![
+                        ("kind", Json::s("double")),
+                        ("roots", Json::Arr(vec![Json::Num(x)])),
+                    ]),
+                    QuadraticRoots::Complex { re, im } => Json::obj(vec![
+                        ("kind", Json::s("complex")),
+                        ("re", Json::Num(re)),
+                        ("im", Json::Num(im)),
+                    ]),
+                    QuadraticRoots::Linear(x) => Json::obj(vec![
+                        ("kind", Json::s("linear")),
+                        ("roots", Json::Arr(vec![Json::Num(x)])),
+                    ]),
+                    QuadraticRoots::NoSolution => {
+                        Json::obj(vec![("kind", Json::s("no_solution"))])
+                    }
+                    QuadraticRoots::Identity => Json::obj(vec![("kind", Json::s("identity"))]),
+                };
+                Ok(CallOutcome::read(body))
             }
             "clear_history" => {
                 let snapshot: Vec<Json> = self

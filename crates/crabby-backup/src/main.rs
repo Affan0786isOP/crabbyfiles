@@ -3931,6 +3931,68 @@ fn main() {
             return;
         }
     }
+    if args.export_bundle.is_some() || args.inspect_bundle.is_some() || args.import_bundle.is_some()
+    {
+        // Self-contained snapshot bundles (Leap-3): export /
+        // inspect / import, plan printed before import lands.
+        let fail = |e: BackupError| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(1);
+        };
+        if let Some(snapshot_dir) = &args.export_bundle {
+            let Some(bundle_file) = &args.bundle_file else {
+                eprintln!("crabby-backup: --export-bundle needs --bundle-file <path>");
+                std::process::exit(2);
+            };
+            match export_bundle(
+                std::path::Path::new(snapshot_dir),
+                std::path::Path::new(bundle_file),
+            ) {
+                Ok(info) => println!(
+                    "{}: {} -> {}",
+                    tr(&locale, "bundle.export", &[]),
+                    info.summary(),
+                    bundle_file
+                ),
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if let Some(bundle) = &args.inspect_bundle {
+            match inspect_bundle(std::path::Path::new(bundle)) {
+                Ok((_manifest, info)) => {
+                    println!("{}: {}", tr(&locale, "bundle.inspect", &[]), info.summary())
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if let Some(bundle) = &args.import_bundle {
+            let Some(destination) = &args.destination else {
+                eprintln!("crabby-backup: --import-bundle needs --destination <dir>");
+                std::process::exit(2);
+            };
+            let bundle = std::path::Path::new(bundle);
+            let destination = std::path::Path::new(destination);
+            match plan_bundle_import(bundle, destination) {
+                Ok(plan) => {
+                    println!("{}: {}", tr(&locale, "bundle.import", &[]), plan.summary());
+                    match execute_bundle_import(bundle, destination) {
+                        Ok(report) => println!(
+                            "imported snapshot {} ({} new chunk(s), {} reused, {} legacy file(s))",
+                            report.snapshot_id,
+                            report.new_chunks,
+                            report.reused_chunks,
+                            report.legacy_files
+                        ),
+                        Err(e) => fail(e),
+                    }
+                }
+                Err(e) => fail(e),
+            }
+            return;
+        }
+    }
     if args.once {
         print_once(jobs_path);
         return;

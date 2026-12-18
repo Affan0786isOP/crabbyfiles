@@ -85,4 +85,47 @@ for cfg in isolinux/live.cfg isolinux/isolinux.cfg; do
     echo "$append_line persistence persistence-encryption=luks"
   } >> "$cfg" 2>/dev/null || true
 done
+
+# Recovery boot entry (Leap 6): a separate live entry carrying
+# crabby.recovery=1 and explicitly NO persistent-storage params,
+# so a rescue boot can never mount or mutate the persistent
+# volume by accident. Derived from the first live entry like the
+# persistent entry above; guarded and idempotent. Honest scope:
+# this is the boot entry only -- the recovery session tooling
+# that consumes crabby.recovery=1 is still owed, and the entry
+# is labelled prototype accordingly.
+for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
+  [ -f "$grub_cfg" ] || continue
+  grep -q 'Crabby Linux (recovery' "$grub_cfg" 2>/dev/null && continue
+  linux_line=$(grep -m1 -E '^[[:space:]]*linux[[:space:]]' "$grub_cfg" 2>/dev/null) || continue
+  [ -n "$linux_line" ] || continue
+  case "$linux_line" in *boot=live*) ;; *) continue ;; esac
+  case "$linux_line" in *crabby.recovery*) continue ;; esac
+  initrd_line=$(grep -m1 -E '^[[:space:]]*initrd[[:space:]]' "$grub_cfg" 2>/dev/null) || initrd_line=""
+  {
+    echo ''
+    echo '# Crabby recovery (0910-crabby-boot-menu hook, prototype)'
+    echo 'menuentry "Crabby Linux (recovery, prototype)" {'
+    echo "$linux_line crabby.recovery=1"
+    [ -n "$initrd_line" ] && echo "$initrd_line"
+    echo '}'
+  } >> "$grub_cfg" 2>/dev/null || true
+done
+
+for cfg in isolinux/live.cfg isolinux/isolinux.cfg; do
+  [ -f "$cfg" ] || continue
+  grep -q 'label crabby-recovery' "$cfg" 2>/dev/null && continue
+  kernel_line=$(grep -m1 -E '^[[:space:]]*kernel[[:space:]]' "$cfg" 2>/dev/null) || continue
+  append_line=$(grep -m1 -E '^[[:space:]]*append[[:space:]]' "$cfg" 2>/dev/null) || continue
+  [ -n "$kernel_line" ] && [ -n "$append_line" ] || continue
+  case "$append_line" in *boot=live*) ;; *) continue ;; esac
+  case "$append_line" in *crabby.recovery*) continue ;; esac
+  {
+    echo ''
+    echo 'label crabby-recovery'
+    echo '  menu label Crabby Linux (recovery, prototype)'
+    echo "$kernel_line"
+    echo "$append_line crabby.recovery=1"
+  } >> "$cfg" 2>/dev/null || true
+done
 exit 0

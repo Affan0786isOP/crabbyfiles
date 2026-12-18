@@ -144,6 +144,27 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ),
     ("words", "{0} words", "{0} palabras", "{0} Wörter", "{0} mots"),
     (
+        "sheets.defined_names",
+        "Defined names",
+        "Nombres definidos",
+        "Definierte Namen",
+        "Noms définis",
+    ),
+    (
+        "sheets.no_defined_names",
+        "None yet. Formulas can use names like =SUM(LineTotals).",
+        "Ninguno aún. Las fórmulas pueden usar nombres como =SUM(LineTotals).",
+        "Noch keine. Formeln können Namen wie =SUM(LineTotals) nutzen.",
+        "Aucun pour le moment. Les formules peuvent utiliser des noms comme =SUM(LineTotals).",
+    ),
+    (
+        "sheets.name_selected",
+        "{0} = {1}. Click again in a formula to insert it.",
+        "{0} = {1}. Haz clic en una fórmula para insertarlo.",
+        "{0} = {1}. In einer Formel klicken, um ihn einzufügen.",
+        "{0} = {1}. Cliquez dans une formule pour l'insérer.",
+    ),
+    (
         "unsaved",
         "Unsaved",
         "Sin guardar",

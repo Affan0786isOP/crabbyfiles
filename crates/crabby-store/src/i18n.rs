@@ -620,6 +620,19 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "Pas encore de clé de signature de production",
         "Noch kein Produktions-Signaturschlüssel",
     ),
+    ("journal_title", "Activity history", "Historial de actividad", "Historique d'activité", "Aktivitätsverlauf"),
+    ("journal_empty", "No recorded store activity yet.", "Aún no hay actividad registrada.", "Aucune activité enregistrée pour le moment.", "Noch keine aufgezeichnete Aktivität."),
+    ("journal_installed", "Installed", "Instalado", "Installé", "Installiert"),
+    ("journal_updated", "Updated", "Actualizado", "Mis à jour", "Aktualisiert"),
+    ("journal_rolled_back", "Rolled back", "Revertido", "Rétrogradé", "Zurückgesetzt"),
+    ("journal_uninstalled", "Uninstalled", "Desinstalado", "Désinstallé", "Deinstalliert"),
+    ("journal_pinned", "Pinned", "Fijado", "Épinglé", "Angeheftet"),
+    ("journal_unpinned", "Unpinned", "Desfijado", "Désépinglé", "Losgelöst"),
+    ("journal_skipped", "Skipped", "Omitido", "Ignoré", "Übersprungen"),
+    ("journal_skip_cleared", "Skip cleared", "Omisión eliminada", "Ignoré annulé", "Überspringen aufgehoben"),
+    ("journal_hold_set", "Updates held", "Actualizaciones en espera", "Mises à jour suspendues", "Updates angehalten"),
+    ("journal_hold_cleared", "Hold cleared", "Espera eliminada", "Suspension levée", "Anhalten aufgehoben"),
+    ("journal_policy_cleared", "Update policy cleared", "Política de actualización eliminada", "Politique de mise à jour effacée", "Update-Richtlinie gelöscht"),
 ];
 
 /// Translate a catalog key. Unknown keys return the key itself

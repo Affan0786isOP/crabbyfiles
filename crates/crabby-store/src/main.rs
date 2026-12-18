@@ -502,10 +502,10 @@ impl App {
             return;
         };
         if self.state.pinned.get(&id) == Some(&installed) {
-            self.state.clear_pin(&id);
+            self.state.clear_pin_at(&id, now_unix());
             self.policy_changed(format!("Pin removed for {id}; updates offered normally"));
         } else {
-            self.state.set_pin(&id, installed.clone());
+            self.state.set_pin_at(&id, installed.clone(), now_unix());
             self.policy_changed(format!(
                 "Pinned {id} at v{installed}; offers beyond the pin will be held"
             ));
@@ -538,10 +538,11 @@ impl App {
             return;
         };
         if self.state.skipped.get(&id) == Some(&available) {
-            self.state.clear_skip(&id);
+            self.state.clear_skip_at(&id, now_unix());
             self.policy_changed(format!("Skip removed for {id} v{available}"));
         } else {
-            self.state.skip_version(&id, available.clone());
+            self.state
+                .skip_version_at(&id, available.clone(), now_unix());
             self.policy_changed(format!(
                 "Skipped {id} v{available}; a later version will be offered normally"
             ));
@@ -555,7 +556,7 @@ impl App {
         }
         let now = now_unix();
         if self.state.hold_active(now) {
-            self.state.clear_hold();
+            self.state.clear_hold_at(now);
             self.policy_changed("Update hold cleared; offers evaluated normally".into());
         } else {
             self.state.hold_updates(now, 7);
@@ -570,7 +571,7 @@ impl App {
         if !self.policy_guard() {
             return;
         }
-        let n = self.state.clear_update_policy();
+        let n = self.state.clear_update_policy_at(now_unix());
         if n == 0 {
             self.status = "No pin, skip, or hold to clear".into();
         } else {
@@ -2408,13 +2409,13 @@ impl App {
                 .map(|v| uninstall_artifact(&self.home.join("install"), app_id, v));
             match removed {
                 Some(Ok(true)) => {
-                    self.state.record_uninstall(app_id);
+                    self.state.record_uninstall_at(app_id, now_unix());
                     self.persist();
                     self.status = format!("Uninstalled {name} (verified artifact removed)");
                 }
                 Some(Ok(false)) | None => {
                     if self.state.installed.contains_key(app_id) {
-                        self.state.record_uninstall(app_id);
+                        self.state.record_uninstall_at(app_id, now_unix());
                         self.persist();
                         self.status =
                             format!("Uninstalled {name} (record removed; no artifact was on disk)");
@@ -4150,6 +4151,10 @@ Usage:
   crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
+  crabby-store --history [--home <dir>] [--app-id <id>]
+               (local activity journal: recorded installs,
+               updates, rollbacks, uninstalls and policy
+               changes from the persisted state; read-only)
   crabby-store --audit-library [--home <dir>] [--reclaim]
                [--manifest-file <signed manifest> --pubkey <64 hex>]
                (re-hash installed/staged artifacts, classify vs
@@ -4446,6 +4451,32 @@ fn run_cli(args: &[String]) -> Option<i32> {
             if args.iter().filter(|a| *a == flag).count() > 1 {
                 return Err(format!("{flag} given more than once"));
             }
+        }
+        if has("--history") {
+            // Local activity journal from the persisted state
+            // (real mutations only; preview never journals).
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let state = load_state(&home)?.unwrap_or_default();
+            let app_filter = arg_value(args, "--app-id");
+            let mut shown = 0usize;
+            for entry in &state.journal {
+                if app_filter.is_some_and(|id| entry.app_id != id) {
+                    continue;
+                }
+                println!("{}", entry.label());
+                shown += 1;
+            }
+            println!(
+                "store history: {} ({} shown{})",
+                state.journal_summary(),
+                shown,
+                app_filter
+                    .map(|id| format!(" for {id}"))
+                    .unwrap_or_default()
+            );
+            return Ok(());
         }
         if has("--audit-library") {
             let home = arg_value(args, "--home")
@@ -4950,6 +4981,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--make-delta",
         "--apply-delta",
         "--audit-library",
+        "--history",
     ]
     .iter()
     .any(|f| has(f));

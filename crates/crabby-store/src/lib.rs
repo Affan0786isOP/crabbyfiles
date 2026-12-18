@@ -58,6 +58,11 @@
 //!   the floor, and [`revoked_installed`] names it even when no
 //!   replacement exists yet. Unlike the floor (a range), this
 //!   targets exact versions, so older good builds stay valid.
+//! - Local activity journal ([`JournalEntry`] in [`state`]):
+//!   real persisted mutations (install/update/rollback/
+//!   uninstall/pin/skip/hold) recorded with timestamps in the
+//!   state file, bounded, shown by `--history`; preview/
+//!   simulated lifecycle never journals, nothing is transmitted.
 //! - Download progress modeling ([`DownloadProgress`]: percent,
 //!   throughput, ETA), update checking against a local manifest
 //!   file ([`check_updates`], [`load_signed_manifest_file`]), and
@@ -107,7 +112,7 @@ pub use library::{
 };
 pub use state::{
     generate_device_id, load_state, save_state, state_path, valid_app_id, valid_device_id,
-    StoreState, STATE_FILE,
+    JournalEntry, JournalKind, StoreState, MAX_JOURNAL_ENTRIES, STATE_FILE,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};

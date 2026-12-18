@@ -138,7 +138,12 @@ explicit tool, not a first-boot side effect:
    non-persistent session with a clear message, never a
    half-mounted home. It needs interactive passphrase entry
    on the guest console, so `qemu-persistence-test.sh
-   --luks` refuses instead of faking a pass.
+   --luks` refuses instead of faking a pass. Groundwork:
+   `--luks-dry-run` validates the fixture, builds the plain
+   labelled image, and writes the exact LUKS plan (regular
+   file only, passphrase from guest console only, never
+   argv/env/cmdline); cryptsetup is not run and nothing is
+   encrypted.
 4. Real USB stick on real hardware, BIOS + UEFI, including
    unclean-shutdown recovery (ext4 journal replay) before any
    public claim.

@@ -209,3 +209,30 @@ Related reliability pieces, documented here because they share the
   previous exit was unclean (crash/kill/power loss), startup
   offers "Restore previous session?" instead of silently losing
   the tabs.
+
+## Distro update channel (Leap 6 design, not implemented)
+
+The installed Crabby Linux system needs two channels, kept
+separate so neither can impersonate the other:
+
+1. **Debian base**: stock Debian trixie security/updates suites
+   only, verified by Debian's archive keyring already in the
+   image. Crabby never re-signs or mirrors Debian packages.
+2. **Crabby suite**: a Crabby apt repository carrying only
+   `crabby-*` packages, signed by a dedicated offline key whose
+   public half is pinned in the image at build time. No key
+   exists yet; creating one, hosting the repo, and any spending
+   are Roshan-gated (signing/release hard gate). Until then the
+   image must state "no Crabby update channel" honestly instead
+   of pointing at an unsigned or placeholder repo.
+
+Rules: updates are user-initiated (check/download/apply are
+separate explicit steps, mirroring the app updater above); a
+failed signature, hash, or downgrade check refuses the whole
+transaction; kernel/initrd updates keep the previous boot entry
+until the new one boots successfully once; home-only persistence
+is never touched by system updates; live-ISO users update by
+replacing the ISO, keeping the persistence partition. Rollback
+story (apt snapshot vs. reinstall) and repo hosting are open
+decisions for Roshan/Chief, recorded here so the gate in
+DISTRO_INSTALLER.md (item 6) has a concrete design to review.

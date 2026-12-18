@@ -1,8 +1,10 @@
 # Crabby Linux installer, persistence enable, first-boot wizard
 
 Status: **prototype, dry-run only** (2026-12-16). Nothing here
-installs, partitions, formats or writes a disk. Demo disks and
-requirement values are labelled as demo data in the UI. Gates
+installs, partitions, formats or writes a disk. The GUI probes
+disks/requirements/hardware read-only by default and labels the
+data source in the UI; demo data is the labelled fallback
+(`--demo`, and screenshot renders unless `--probed`). Gates
 before any real install are at the bottom; until they pass,
 `execute_real` refuses in code, not just in prose.
 
@@ -77,6 +79,11 @@ crabby-installer --first-boot-plan
 crabby-installer --config-bundle
 crabby-installer --install-manifest [--json]
 crabby-installer --preflight
+crabby-installer --probe-disks [--json]
+crabby-installer --probe-requirements
+crabby-installer --probe-hardware
+crabby-installer --sandbox-image IMG --sandbox-digest HEX
+crabby-installer --demo|--probed   (wizard data source; GUI default probed)
 crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
 ```
@@ -231,8 +238,7 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 48 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation
-- `cargo test -p crabby-installer` — 48 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation
+- `cargo test -p crabby-installer` — 80 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts, probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
@@ -252,15 +258,42 @@ Light/Dark/Glass for partitions and Light for every step:
 ## Gates before a real install
 
 1. Privileged helper design (polkit-style split: GUI unprivileged,
-   helper executes a signed-off plan; no shell string building).
-2. Real disk probing (lsblk/udev) replacing demo disks;
-   requirements from the actual machine.
+   helper executes a signed-off plan; no shell string building):
+   design written in `docs/DISTRO_HELPER.md` (authorisation,
+   IPC surface, helper-side plan validation + target re-probing,
+   audit log) and the file-backed-image sandbox executor landed
+   (`sandbox.rs`, `--sandbox-image`; inert layout metadata into
+   a regular file only). The helper itself is **not implemented
+   or shipped**; this gate stays open until it exists and is
+   reviewed.
+2. Real disk probing replacing demo disks: read-only probe
+   landed (`probe.rs`, `--probe-disks`/`--probe-requirements`:
+   /proc/mounts + /sys/block classification with boot-medium/
+   running-root/mounted/virtual refusals, real RAM/firmware/
+   network/power checks) and wizard wiring landed (probed
+   disks/requirements/hardware verdicts in Welcome/Partitions,
+   refused targets listed with reasons and blocked in step
+   validation, labelled demo fallback) and per-partition
+   probing (sysfs sizes, mounted fs, /dev/disk/by-label/
+   by-uuid/by-partlabel identity, read-only header magic;
+   unreadable stays honestly unknown). Still owed: proof on
+   real hardware.
 3. QEMU install test: install to a virtual disk from the ISO,
    boot the installed system, first-boot wizard runs once.
+   Groundwork landed: `qemu-install-test.sh` + strict plan
+   checker/fixtures (`fixtures/install/`), dry-run virtual-disk
+   + manifest, install/verify boot lines asserting
+   CRABBY_INSTALL_OK / CRABBY_INSTALLED_BOOT_OK, clear refusal
+   without qemu/xorriso/ISO or execute-real ack. Harness wired
+   to the guest probe verify mode + token marker contract
+   (`--fixture-verify` offline contract check, refuses until
+   the probe is in-tree; verify boot requires the installed
+   root UUID). execute_real and green ISO run still owed.
 4. Persistence QEMU three-boot run green against a built ISO
    (`qemu-persistence-test.sh`; harness implemented, run still
    owed), then the LUKS wrong-passphrase variant (not
-   implemented; `--luks` refuses), then real USB on real
+   implemented; `--luks` refuses, `--luks-dry-run` is plan-only
+   groundwork), then real USB on real
    hardware (PERSISTENCE.md test plan).
 5. Real-hardware install (BIOS + UEFI), dual-boot alongside
    shrink against a real Windows partition, Secure Boot story.

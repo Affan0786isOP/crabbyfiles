@@ -7,10 +7,13 @@ chunk deduplication, plain-text digest-chained manifests,
 symlink/hard-link/empty-dir/dir-metadata preservation, verify
 (re-hash), plan-first restore with conflict policies and
 manifest cross-checked execution, selective restore, compare,
-GFS retention planning, plan-first chunk GC, scheduling due
+GFS retention planning, plan-first chunk GC, self-contained
+snapshot bundles (`.crabbundle`: manifest + every referenced
+chunk/legacy file, hash-verified export/inspect/import,
+plan-first, lock-serialized; Leap-3), scheduling due
 assessment, daemon tick, per-job inter-process lock with
 plan/confirm break, encrypted `.crabenc` exports, in-window job
-editor, progress/cancel, en/es/fr/de chrome (181 labels),
+editor, progress/cancel, en/es/fr/de chrome (185 labels),
 strict `--locale`, `--version`, and confirmation-gated agent
 verbs (`backup.*`, 17 on the bus) with separate overwrite /
 prune / job-management grants.
@@ -20,7 +23,10 @@ Honest limits / not yet:
 - **Local only.** No hosted/cloud backup service, no network
   destinations, no compression. A snapshot folder alone is not
   self-contained: move the whole `<job-id>/` folder including
-  `chunks/`, or chunked files verify as missing.
+  `chunks/`, or export a `.crabbundle` (one snapshot, not
+  encrypted/signed/compressed; parent chain link stays a
+  digest reference). Bundle GUI buttons and agent verbs are
+  not wired yet (CLI + library only).
 - **No installed scheduler/service.** A host (shell service,
   cron, Task Scheduler) must call `--daemon-once` periodically.
   Schedule times are UTC. No OS scheduler registration.

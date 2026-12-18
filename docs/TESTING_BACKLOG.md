@@ -924,3 +924,51 @@ app, the testing still owed before the app can be called done.
 - [ ] Gallery 1,967 refs == disk verified by script at
       landing; visual Light/Dark/Glass inspection of the 39
       newly indexed Leap-2 shots still owed
+
+## Chief Leap-3 bundles (2026-12-17 23:11 EST cycle)
+- [ ] Shell/Settings Leap-3 (`1e9a82f6`, 448 lib + 5 bin tests):
+      Settings UI to edit shortcuts / clear launch history;
+      Alt+Tab/F5 arms resolve through ShortcutRegistry;
+      nav-history persistence; Light/Dark/Glass screenshots
+      (Recommended frecency, Did-you-mean); real-keyboard
+      Alt+Left/Right + rebound-chord verification
+- [ ] Mail/Calendar Leap-3 (`f1010d47`, mail 170 + calendar 150
+      lib tests): GUI surfaces (send-later picker, follow-up/
+      block/duplicate panels, tasks view, free-slot dialog) +
+      Light/Dark/Glass screenshots; scheduled-send drain in
+      main loop tick; follow-up auto-arm on send; VTODO in
+      persist format + CalDAV sync; agent verbs for
+      scheduled-send/follow-up/tasks/free-slots
+- [ ] Calculator Leap-3 agent wiring: catalog 449 pins updated
+      by chief; bus-reachability test for
+      calculator.factor/anova/quadratic at integration batch
+
+## Leap 6 distro / installer (2026-12-17, glint)
+- [x] Read-only probing landed + tested (#286): disk
+      classification refusals (boot medium, running root,
+      mounted, virtual, unknown size), requirements checks,
+      PCI driver inventory, per-partition identity fixtures;
+      wizard wiring with refused-target blocking and labelled
+      demo fallback; partitions Light/Dark/Glass shots indexed
+- [x] Helper design doc (`docs/DISTRO_HELPER.md`) + sandbox
+      executor refusal/success tests (76 lib + 5 e2e installer
+      tests, `validate-distro.sh` OK); sandbox is image-file
+      only, inert metadata, no device/mount/format
+- [ ] QEMU install harness (gate 3): install plan -> virtual
+      disk -> boot installed system -> first-boot wizard runs
+      once; needs qemu + built ISO (local VM has no qemu)
+- [ ] Persistence: green three-boot QEMU run against a built
+      ISO, then LUKS variant (wrong-passphrase refusal;
+      `--luks` currently refuses), then real USB proof
+- [ ] Privileged helper implementation (gate 1): polkit
+      policy, IPC, helper-side re-probing/validation, audit
+      log, security review; `execute_real` stays refused
+      until gates 1/3/5 pass
+- [ ] Real-hardware proof (gate 5): BIOS + UEFI install,
+      dual-boot alongside shrink vs real Windows partition,
+      Secure Boot story, driver/firmware verdicts on real
+      PCI hardware (current evidence is VM + fixtures only)
+- [ ] Update channel design + proof (gate 6): Debian +
+      Crabby repo; signing/spending need Roshan
+- [ ] Screen-reader/keyboard pass over installer wizard steps
+      with probed (non-demo) data states

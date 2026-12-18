@@ -102,6 +102,40 @@ boot_cmdline() { # mode token [persistence-params]
 }
 
 case "${1:-}" in
+  --luks-dry-run)
+    # Groundwork only: validate the fixture conf, build the plain
+    # labelled image, and print the exact LUKS plan that a future
+    # run would execute against that regular file. cryptsetup is
+    # never run here, no passphrase exists, nothing is encrypted,
+    # and no device path is ever accepted. The real variant still
+    # needs guest-console passphrase entry (wrong-passphrase boot
+    # included) and stays not implemented.
+    WORK="${2:-$(mktemp -d)}"
+    mkdir -p "$WORK"
+    case "$WORK" in
+      /dev/*|/proc/*|/sys/*) die "refusing system path for LUKS dry-run: $WORK" ;;
+    esac
+    make_image "$WORK/persistence.img"
+    [ -f "$WORK/persistence.img" ] && [ ! -L "$WORK/persistence.img" ] \
+      || die "LUKS dry-run target is not a regular file"
+    TOKEN="${PERSIST_TOKEN:-dry-run-token}"
+    {
+      echo "target=$WORK/persistence.img (regular file only, never a device)"
+      echo "label=persistence"
+      echo "conf=/home/crabby union"
+      echo "encryption=luks"
+      echo "passphrase_source=guest console prompt only; never argv, env, cmdline, or fixture"
+      echo "planned_steps=cryptsetup luksFormat --type luks2 <file>; cryptsetup open <file> crabby-persistence; mke2fs -t ext4 -L persistence /dev/mapper/crabby-persistence; install persistence.conf; cryptsetup close"
+      echo "boots=write/check with 'persistence persistence-encryption=luks', wrong-passphrase boot must fail closed, absent boot unchanged"
+      echo "status=plan only; cryptsetup not run; LUKS QEMU variant not implemented"
+    } > "$WORK/luks-plan.txt"
+    echo "luks dry-run: plan written to $WORK/luks-plan.txt"
+    echo "  write:  $(boot_cmdline write "$TOKEN" ' persistence persistence-encryption=luks')"
+    echo "  check:  $(boot_cmdline check "$TOKEN" ' persistence persistence-encryption=luks')"
+    echo "  wrong-passphrase: guest console entry must fail closed (no marker)"
+    echo "qemu-persistence-test: LUKS DRY-RUN OK (plan + fixture only; not implemented, nothing encrypted)"
+    exit 0
+    ;;
   --luks)
     echo "FAIL: LUKS persistence QEMU test is not implemented" >&2
     echo "It needs interactive passphrase entry on the guest console" >&2
