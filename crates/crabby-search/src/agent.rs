@@ -24,6 +24,10 @@ use crate::federation::{
     candidates_from_search_items, plan_federation, plan_forget, sanitize_query, Caps, ForgetScope,
     PrivacyPolicy, Source,
 };
+use crate::index_maintenance::{
+    assess_index_health, plan_index_maintenance, MaintenanceConditions, MaintenancePolicy,
+    RootState,
+};
 use crate::model::{Category, Engine, ItemAction, ScoredItem, SourceStatus};
 
 /// Bounds enforced regardless of host configuration.
@@ -140,6 +144,34 @@ pub struct ForgetPlanView {
     pub local_only: bool,
     pub history_entries: usize,
     pub reason: String,
+}
+
+/// Leap-13 index-maintenance plan as an agent may see it:
+/// per-root action/reason/estimates over caller-supplied
+/// root statistics. The facade walks no filesystem, opens
+/// no index, and deletes nothing; labels are the caller's
+/// own root labels echoed back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RootPlanView {
+    pub label: String,
+    pub kind: String,
+    pub action: String,
+    pub priority: i64,
+    pub estimated_files: u64,
+    pub estimated_ms: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexMaintenanceView {
+    pub roots: Vec<RootPlanView>,
+    pub health_score: u32,
+    pub health_grade: String,
+    pub health_notes: Vec<String>,
+    pub warnings: Vec<String>,
+    pub planned_files: u64,
+    pub planned_estimated_ms: u64,
+    pub next_run_at: Option<i64>,
 }
 
 enum Undo {
@@ -340,6 +372,28 @@ impl AgentApi {
                     "permission denied".into()
                 },
             },
+            ActionInfo {
+                name: "plan_index_maintenance",
+                description: "Leap-13 index maintenance plan over caller-supplied root statistics: staleness/health scoring, incremental vs full-rebuild, privacy-exclusion purge first, battery/disk/budget deferrals (plans only, walks and deletes nothing)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
+                name: "assess_index_health",
+                description: "Leap-13 index health score/grade over caller-supplied root statistics (counts only)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
         ]
     }
 
@@ -458,6 +512,61 @@ impl AgentApi {
             history_entries: self.engine.history.entries.len(),
             reason: plan.reason.to_string(),
         })
+    }
+
+    /// Leap-13 index maintenance plan over caller-supplied
+    /// root statistics. Read-only planning: walks nothing,
+    /// opens no index, deletes nothing (a planned privacy
+    /// purge is a step for the host, not an executed one).
+    pub fn plan_index_maintenance(
+        &mut self,
+        roots: &[RootState],
+        conditions: &MaintenanceConditions,
+        policy: &MaintenancePolicy,
+        now: i64,
+    ) -> Result<IndexMaintenanceView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        let plan = plan_index_maintenance(roots, conditions, policy);
+        Ok(IndexMaintenanceView {
+            roots: plan
+                .roots
+                .iter()
+                .map(|r| RootPlanView {
+                    label: r.label.clone(),
+                    kind: r.kind.id().to_string(),
+                    action: r.action.id().to_string(),
+                    priority: r.priority,
+                    estimated_files: r.estimated_files,
+                    estimated_ms: r.estimated_ms,
+                    reason: r.reason.clone(),
+                })
+                .collect(),
+            health_score: plan.health.score,
+            health_grade: plan.health.grade.label().to_string(),
+            health_notes: plan.health.notes.clone(),
+            warnings: plan.warnings.clone(),
+            planned_files: plan.planned_files,
+            planned_estimated_ms: plan.planned_estimated_ms,
+            next_run_at: plan.next_run_at,
+        })
+    }
+
+    /// Leap-13 index health only (score/grade/notes).
+    pub fn assess_index_health(
+        &mut self,
+        roots: &[RootState],
+        policy: &MaintenancePolicy,
+        now: i64,
+    ) -> Result<(u32, String, Vec<String>), String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        let health = assess_index_health(roots, policy, now);
+        Ok((health.score, health.grade.label().to_string(), health.notes))
     }
 
     /// Execute a result by id. Records history (frecency) for
@@ -691,6 +800,43 @@ mod tests {
 
     fn api(perms: AgentPermissions) -> AgentApi {
         AgentApi::new(Engine::new(demo_providers(NOW)), perms)
+    }
+
+    #[test]
+    fn index_maintenance_verbs_are_read_gated_plans() {
+        use crate::index_maintenance::RootKind;
+        let mut root = RootState::new("Documents", RootKind::Documents);
+        root.indexed_files = 1000;
+        root.changed_files = 10;
+        root.excluded_indexed_files = 2;
+        root.last_indexed_at = Some(NOW - 60);
+        root.schema_version = 1;
+        let conditions = MaintenanceConditions {
+            now: NOW,
+            ..MaintenanceConditions::default()
+        };
+        let policy = MaintenancePolicy::default();
+        let mut facade = api(AgentPermissions::default());
+        let view = facade
+            .plan_index_maintenance(&[root.clone()], &conditions, &policy, NOW)
+            .unwrap();
+        assert_eq!(view.roots[0].action, "purge-excluded");
+        assert!(view.health_score < 100);
+        let (score, grade, _) = facade.assess_index_health(&[root], &policy, NOW).unwrap();
+        assert_eq!(score, view.health_score);
+        assert!(!grade.is_empty());
+        assert!(facade
+            .actions()
+            .iter()
+            .any(|a| a.name == "plan_index_maintenance" && a.allowed));
+        // No query permission: refused.
+        let mut denied = api(AgentPermissions {
+            can_query: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied
+            .plan_index_maintenance(&[], &conditions, &policy, NOW)
+            .is_err());
     }
 
     #[test]
