@@ -984,6 +984,13 @@ app, the testing still owed before the app can be called done.
       private socket dir, secret pipe fd, strict event
       parse; installer 122 tests + 3 client e2e vs real
       helper binary, offline (no real polkit daemon run)
+- [x] Wizard-to-helper run bridge (2026-12-18, glint):
+      WizardRun state machine (seal -> typed/digest confirm
+      binding via helper parser -> validate/execute dispatch
+      -> event stream mapped to Install progress, refusal
+      explanations, cancel only before dispatch, secret
+      never stored/rendered); installer 133 tests + 2
+      wizard e2e vs real helper binary, offline
 - [ ] Helper real execution backend + security review;
       `execute_real` stays refused until gates 3/5 pass
 - [ ] Real-hardware proof (gate 5): BIOS + UEFI install,

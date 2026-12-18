@@ -2428,6 +2428,12 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
                         [--timeout-secs N] [--no-pkexec] [--dry-run]
                         (GUI-side gate-1 helper invocation via polkit;
                         secret only on inherited fd, never argv)
+       crabby-installer --wizard-run validate|execute
+                        --typed-device DEV --approved-digest HEX
+                        [--helper PATH] [--no-pkexec] [--dry-run]
+                        (wizard-to-helper bridge over the labelled
+                        demo state: seal, confirm binding, invoke;
+                        --dry-run prints the plan and spawns nothing)
        crabby-installer --demo            (labelled demo disks/requirements; default GUI probes this machine read-only, screenshots render demo unless --probed)
        crabby-installer --probed          (force probed state even when rendering)
 
@@ -2872,6 +2878,120 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Wizard-to-helper bridge (`wizard_run`) over the labelled
+/// demo state: seal the plan, bind the typed-device +
+/// approved-digest confirmation through the helper's own
+/// parser, then validate/execute via the pkexec transport.
+/// Exit codes: 0 validated/finished (or dry-run plan), 1
+/// refused/failed, 2 usage error. `--dry-run` spawns
+/// nothing. Demo state is unprobed, so a real helper run
+/// refuses honestly; nothing here writes a disk.
+fn run_wizard_run_cli(args: &[String]) -> i32 {
+    use crabby_installer::helper_client::{default_helper_path, HelperMode};
+    use crabby_installer::model::InstallerState;
+    use crabby_installer::wizard_run::{PkexecTransport, RunPhase, WizardRun};
+    let usage = "usage: crabby-installer --wizard-run validate|execute \
+                 --typed-device DEV --approved-digest HEX \
+                 [--helper PATH] [--no-pkexec] [--dry-run]";
+    let mode = match args.get(1).map(|a| a.as_str()) {
+        Some("validate") => HelperMode::Validate,
+        Some("execute") => HelperMode::Execute,
+        _ => {
+            eprintln!("crabby-installer: {usage}");
+            return 2;
+        }
+    };
+    let mut typed_device: Option<String> = None;
+    let mut approved_digest: Option<String> = None;
+    let mut helper: Option<PathBuf> = None;
+    let mut no_pkexec = false;
+    let mut dry_run = false;
+    let mut it = args.iter().skip(2);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| -> Result<String, i32> {
+            match it.next() {
+                Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v.clone()),
+                _ => {
+                    eprintln!("crabby-installer: {name} needs a value");
+                    Err(2)
+                }
+            }
+        };
+        macro_rules! slot {
+            ($slot:expr, $name:expr, $convert:expr) => {{
+                if $slot.is_some() {
+                    eprintln!("crabby-installer: repeated argument {} (try --help)", $name);
+                    return 2;
+                }
+                match value($name) {
+                    Ok(v) => $slot = Some($convert(v)),
+                    Err(code) => return code,
+                }
+            }};
+        }
+        match arg.as_str() {
+            "--typed-device" => slot!(typed_device, "--typed-device", |v| v),
+            "--approved-digest" => slot!(approved_digest, "--approved-digest", |v| v),
+            "--helper" => slot!(helper, "--helper", PathBuf::from),
+            "--no-pkexec" if !no_pkexec => no_pkexec = true,
+            "--dry-run" if !dry_run => dry_run = true,
+            other => {
+                eprintln!("crabby-installer: unknown argument {other:?} (try --help)");
+                return 2;
+            }
+        }
+    }
+    let (Some(typed_device), Some(approved_digest)) = (typed_device, approved_digest) else {
+        eprintln!("crabby-installer: {usage}");
+        return 2;
+    };
+    let mut state = InstallerState::demo();
+    state.erase_acknowledged = true;
+    let mut run = match WizardRun::prepare(&state) {
+        Ok(run) => run,
+        Err(errors) => {
+            eprintln!("crabby-installer: plan invalid: {}", errors.join("; "));
+            return 1;
+        }
+    };
+    println!("wizard run over labelled demo state (unprobed; helper refuses honestly)");
+    if let Err(refusals) = run.confirm(&typed_device, &approved_digest) {
+        for r in &refusals {
+            println!("refused [{}] {}", r.code, r.message);
+        }
+        return 1;
+    }
+    for line in run.summary_lines() {
+        println!("{line}");
+    }
+    if dry_run {
+        println!(
+            "dry run: would invoke helper {} ({}){}; nothing spawned",
+            helper.clone().unwrap_or_else(default_helper_path).display(),
+            mode.flag(),
+            if no_pkexec { "" } else { " via pkexec" }
+        );
+        return 0;
+    }
+    let mut transport = PkexecTransport::new(helper.unwrap_or_else(default_helper_path));
+    transport.use_pkexec = !no_pkexec;
+    let result = match mode {
+        HelperMode::Validate => run.run_validate(&mut transport),
+        HelperMode::Execute => run.run_execute(&mut transport, None),
+    };
+    for line in run.log() {
+        println!("{line}");
+    }
+    for line in run.summary_lines() {
+        println!("{line}");
+    }
+    match (result, run.phase()) {
+        (Ok(()), RunPhase::Ready { validated: true }) => 0,
+        (Ok(()), RunPhase::Finished { .. }) => 0,
+        _ => 1,
+    }
+}
+
 fn main() {
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -2888,6 +3008,9 @@ fn main() {
     }
     if raw.first().map(|a| a.as_str()) == Some("--invoke-helper") {
         std::process::exit(run_invoke_helper_cli(&raw));
+    }
+    if raw.first().map(|a| a.as_str()) == Some("--wizard-run") {
+        std::process::exit(run_wizard_run_cli(&raw));
     }
     platform::enable_dpi_awareness();
     let args = match parse_args() {
