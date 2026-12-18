@@ -21,17 +21,57 @@ This validates assets only; it does not submit anything and
 does not prove the privacy URL is live (check that by hand
 before submitting: see docs/PRIVACY_STORE.md).
 """
+import os
+import stat
 import json
 import struct
 import sys
 from pathlib import Path
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 
 
 def png_size(path):
-    data = Path(path).read_bytes()[:24]
+    data = read_head_bounded(Path(path), 24)
     if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return None
     return struct.unpack(">II", data[16:24])
@@ -125,7 +165,7 @@ def main(argv):
         return 2
     path = Path(args[0]) if args else HERE / "listing.json"
     try:
-        listing = json.loads(path.read_text())
+        listing = json.loads(read_text_bounded(path))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         print(f"Store listing NOT submittable: cannot read "
               f"{path}: {e}")
@@ -142,4 +182,8 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    try:
+        sys.exit(main(sys.argv))
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)

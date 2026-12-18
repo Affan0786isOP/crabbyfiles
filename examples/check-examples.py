@@ -12,6 +12,8 @@ Static only: no wasm32 target or host run is needed. Building the
 example and loading it in the app remain manual/CI-owed.
 """
 
+import os
+import stat
 import argparse
 import re
 import sys
@@ -19,13 +21,51 @@ import tomllib
 from pathlib import Path
 
 
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
+
+
 def host_imports(root: Path) -> set[str]:
-    src = (root / "crates/ui/src/plugin_wasm.rs").read_text()
+    src = read_text_bounded((root / "crates/ui/src/plugin_wasm.rs"))
     return set(re.findall(r'\badd\(\s*"([a-z_]+)",', src))
 
 
 def capabilities(root: Path) -> set[str]:
-    src = (root / "crates/ui/src/plugin.rs").read_text()
+    src = read_text_bounded((root / "crates/ui/src/plugin.rs"))
     block = re.search(r"pub fn as_str.*?\n    \}", src, re.S)
     if not block:
         return set()
@@ -42,7 +82,7 @@ def problems(root: Path) -> list[str]:
         out.append(f"capability extraction found only {sorted(caps)}")
 
     ex = root / "examples/hello-plugin"
-    manifest = tomllib.loads((ex / "plugin.toml").read_text())
+    manifest = tomllib.loads(read_text_bounded((ex / "plugin.toml")))
     plugin = manifest.get("plugin", {})
     for field in ("id", "name", "version", "entry"):
         if not plugin.get(field):
@@ -54,7 +94,7 @@ def problems(root: Path) -> list[str]:
     if unknown:
         out.append(f"plugin.toml permissions not real capabilities: {sorted(unknown)}")
 
-    lib = (ex / "src/lib.rs").read_text()
+    lib = read_text_bounded((ex / "src/lib.rs"))
     extern = re.search(r'extern "C" \{(.*?)\n\}', lib, re.S)
     imports = set(re.findall(r"fn ([a-z_]+)\(", extern.group(1))) if extern else set()
     if not imports:
@@ -87,14 +127,14 @@ def problems(root: Path) -> list[str]:
     if exports - declared:
         out.append(f"lib.rs exports undeclared commands: {sorted(exports - declared)}")
 
-    readme = (ex / "README.md").read_text()
+    readme = read_text_bounded((ex / "README.md"))
     entry = plugin.get("entry", "")
     if entry and f"-o {entry}" not in readme:
         out.append(f"README build command does not produce entry {entry!r}")
     if "docs/PLUGINS.md" not in readme:
         out.append("README does not point at docs/PLUGINS.md")
 
-    doc = (root / "docs/PLUGINS.md").read_text()
+    doc = read_text_bounded((root / "docs/PLUGINS.md"))
     documented = set(re.findall(r"^\| `([a-z_]+)\(", doc, re.M))
     if documented != host:
         out.append(
@@ -125,4 +165,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        raise SystemExit(1)

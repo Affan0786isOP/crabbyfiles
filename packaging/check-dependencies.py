@@ -18,10 +18,50 @@ Honest limit: parity only. Whether a crate *should* be allowed
 (pure Rust, audited, justified) stays ADR 0002 review, and
 advisory status stays with CI `cargo audit`.
 """
+import os
+import stat
 import re
 import sys
 import tomllib
 from pathlib import Path
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 LOCKS = ("Cargo.lock", "crates/tls-rustls/Cargo.lock")
 
@@ -31,7 +71,7 @@ def lock_sets(root, rel):
     if not path.is_file():
         return None, [f"{rel}: missing"]
     try:
-        packages = tomllib.loads(path.read_text())["package"]
+        packages = tomllib.loads(read_text_bounded(path))["package"]
     except Exception as exc:  # malformed lockfile is a problem, not a crash
         return None, [f"{rel}: unparseable ({exc})"]
     external = {(p["name"], p["version"]) for p in packages if "source" in p}
@@ -42,7 +82,7 @@ def allow_blocks(root):
     ci = root / ".github/workflows/ci.yml"
     if not ci.is_file():
         return [], [".github/workflows/ci.yml: missing"]
-    blocks = re.findall(r"allow = \{(.*?)\n\s*\}", ci.read_text(), re.S)
+    blocks = re.findall(r"allow = \{(.*?)\n\s*\}", read_text_bounded(ci), re.S)
     return [re.findall(r'\("([^"]+)", "([^"]+)"\)', b) for b in blocks], []
 
 
@@ -50,7 +90,7 @@ def audit_counts(root):
     doc = root / "docs/DEPENDENCY_AUDIT.md"
     if not doc.is_file():
         return None, ["docs/DEPENDENCY_AUDIT.md: missing"]
-    text = doc.read_text()
+    text = read_text_bounded(doc)
     shipped = re.search(
         r"\*\*(\d+) external crates\*\* in `Cargo\.lock` "
         r"\((\d+) packages total, (\d+)\s+workspace crates\)", text)
@@ -122,4 +162,8 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)
