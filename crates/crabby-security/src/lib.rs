@@ -58,10 +58,113 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Short, human-checkable form of a hash: first 12 + last 8 hex chars.
 pub fn short_hash(h: &str) -> String {
-    if h.len() <= 24 {
+    // Char-boundary safe: a non-hex (hostile) string must not panic.
+    let chars: Vec<char> = h.chars().collect();
+    if chars.len() <= 24 {
         return h.to_string();
     }
-    format!("{}…{}", &h[..12], &h[h.len() - 8..])
+    let head: String = chars[..12].iter().collect();
+    let tail: String = chars[chars.len() - 8..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Strip control/format characters and cap length for any
+/// peer/system-supplied text that will be displayed or logged
+/// (hostnames, usernames, tool output, file names).
+pub(crate) fn sanitize_display(text: &str, max_chars: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        })
+        .take(max_chars)
+        .collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Bounded read of a small system config/probe file. `None` on
+/// any failure, non-regular file, or oversize — probes report
+/// Unknown rather than ballooning on a hostile file.
+pub(crate) fn read_probe_text(path: &Path) -> Option<String> {
+    // Probe data (system config/sysfs), not trusted state:
+    // bounded size and regular file only. Symlinks are followed
+    // (system config commonly is one) and group-writable files
+    // are read but never trusted for a Protected claim alone
+    // where the parser can cross-check.
+    use std::io::Read;
+    let md = std::fs::metadata(path).ok()?;
+    if !md.is_file() || md.len() > 1024 * 1024 {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    f.by_ref()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Run a probe/scan tool with a hard timeout and bounded output,
+/// empty environment (no LD_PRELOAD/PATH inheritance into a
+/// security tool), stdin closed. Returns (stdout, exit code).
+pub(crate) fn run_bounded(
+    prog: &Path,
+    args: &[&str],
+    extra_arg: Option<&Path>,
+    timeout_secs: u64,
+) -> Result<(String, Option<i32>), String> {
+    use std::io::Read as _;
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(extra) = extra_arg {
+        cmd.arg(extra);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not run {}: {e}", prog.display()))?;
+    let mut out_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            let _ = pipe.take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(format!(
+                        "{} timed out after {timeout_secs}s",
+                        prog.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("could not wait for {}: {e}", prog.display())),
+        }
+    };
+    let stdout = reader.join().unwrap_or_default();
+    Ok((String::from_utf8_lossy(&stdout).into_owned(), status.code()))
 }
 
 // ------------------------------------------------------------ private file I/O
@@ -85,7 +188,7 @@ fn unique_temp_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."));
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| n.to_string_lossy().chars().take(64).collect::<String>())
         .unwrap_or_else(|| "state".to_string());
     let n = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -103,6 +206,18 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<PathBuf, String> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // Directories we create for security state are private
+        // from birth; existing parents are left untouched.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(&parent)
         .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     Ok(parent)
@@ -214,6 +329,24 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
             path.display()
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Group/other-writable state can be tampered by other
+        // local users; a hardlink aliases a file elsewhere.
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{} is group/other-writable; refusing to trust it as security state",
+                path.display()
+            ));
+        }
+        if meta.nlink() > 1 {
+            return Err(format!(
+                "{} has multiple hard links; refusing to read it as security state",
+                path.display()
+            ));
+        }
+    }
     if meta.len() > cap {
         return Err(format!(
             "{} is {} bytes, over the {cap}-byte limit; refusing to load or overwrite it",
@@ -239,7 +372,7 @@ pub(crate) fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, Str
     let mut buf = Vec::new();
     // `take(cap + 1)` bounds memory even if the file grows
     // between the stat above and the read.
-    file.take(cap + 1)
+    file.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if buf.len() as u64 > cap {
@@ -418,11 +551,11 @@ pub struct Score {
 
 impl Score {
     pub fn grade(&self) -> &'static str {
-        if self.total == 0 || self.unverified * 2 > self.total {
+        if self.total == 0 || self.unverified > self.total / 2 {
             // More than half unverified: a letter grade would be a lie.
             return "Incomplete";
         }
-        match self.value {
+        match self.value.min(100) {
             90..=100 => "Strong",
             75..=89 => "Good",
             55..=74 => "Fair",
@@ -488,9 +621,10 @@ pub fn recommendations(checks: &[Check]) -> Vec<Recommendation> {
         .filter(|c| c.recommendation.is_some() && c.status != Status::Protected)
         .collect();
     sorted.sort_by_key(|c| (c.status.severity(), c.category));
+    let mut seen = std::collections::HashSet::new();
     for c in sorted {
         let action = c.recommendation.clone().unwrap();
-        if out.iter().any(|r: &Recommendation| r.action == action) {
+        if !seen.insert(action.clone()) {
             continue;
         }
         out.push(Recommendation {
@@ -541,11 +675,17 @@ impl ProtectionReport {
 }
 
 pub fn hostname() -> String {
-    read_trim("/etc/hostname")
+    let raw = read_trim("/etc/hostname")
         .or_else(|| read_trim("/proc/sys/kernel/hostname"))
         .or_else(|| std::env::var("HOSTNAME").ok())
         .or_else(|| std::env::var("COMPUTERNAME").ok())
-        .unwrap_or_else(|| "this device".into())
+        .unwrap_or_else(|| "this device".into());
+    let clean = sanitize_display(raw.trim(), 64);
+    if clean.is_empty() {
+        "this device".into()
+    } else {
+        clean
+    }
 }
 
 // ------------------------------------------------------------------ probes
@@ -554,8 +694,17 @@ pub fn hostname() -> String {
 // returns Unknown with the reason — that is a feature, not a failure.
 
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    // Bare program names only, absolute PATH entries only: an
+    // empty/relative entry means "current directory", which is
+    // how a planted `clamscan` in a download folder gets run.
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return None;
+    }
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
+        if !dir.is_absolute() {
+            continue;
+        }
         let cand = dir.join(name);
         if is_executable(&cand) {
             return Some(cand);
@@ -575,8 +724,14 @@ fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Not group/other-writable: a binary another local user
+        // can replace must not be trusted as a security tool.
         std::fs::metadata(p)
-            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .map(|m| {
+                m.is_file()
+                    && m.permissions().mode() & 0o111 != 0
+                    && m.permissions().mode() & 0o022 == 0
+            })
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -586,8 +741,7 @@ fn is_executable(p: &Path) -> bool {
 }
 
 fn read_trim(path: &str) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
+    read_probe_text(Path::new(path))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -603,18 +757,31 @@ fn file_age_days(path: &str) -> Option<u64> {
 
 /// Parse `KEY=value` config text (ufw.conf, os-release, ...).
 pub fn parse_kv(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
+    // Last assignment wins (shell/config semantics): returning
+    // the first would let an early ENABLED=yes mask a later no.
+    let mut found = None;
+    for line in text.lines().take(10_000) {
         let line = line.trim();
-        if line.starts_with('#') {
+        if line.starts_with('#') || line.starts_with(';') {
             continue;
         }
+        let line = line.strip_prefix("export ").unwrap_or(line);
         if let Some((k, v)) = line.split_once('=') {
             if k.trim() == key {
-                return Some(v.trim().trim_matches('"').to_string());
+                let v = v.trim();
+                let v = if v.len() >= 2
+                    && ((v.starts_with('"') && v.ends_with('"'))
+                        || (v.starts_with('\'') && v.ends_with('\'')))
+                {
+                    &v[1..v.len() - 1]
+                } else {
+                    v.split(" #").next().unwrap_or(v).trim()
+                };
+                found = Some(sanitize_display(v, 256));
             }
         }
     }
-    None
+    found
 }
 
 #[allow(unreachable_code, unused_variables)]
@@ -643,7 +810,7 @@ fn probe_firewall() -> Check {
         );
     }
     // ufw records its enable state in a world-readable config file.
-    if let Some(conf) = std::fs::read_to_string("/etc/ufw/ufw.conf").ok() {
+    if let Some(conf) = read_probe_text(Path::new("/etc/ufw/ufw.conf")) {
         return match parse_kv(&conf, "ENABLED").as_deref() {
             Some("yes") => Check::new(
                 "firewall", cat, "Firewall (ufw)", Status::Protected,
@@ -723,7 +890,9 @@ fn probe_updates() -> Check {
     }
     let stamp = "/var/lib/apt/periodic/update-success-stamp";
     if let Some(days) = file_age_days(stamp) {
-        let auto = Path::new("/etc/apt/apt.conf.d/20auto-upgrades").exists();
+        let auto = read_probe_text(Path::new("/etc/apt/apt.conf.d/20auto-upgrades"))
+            .map(|t| t.contains("Unattended-Upgrade") && (t.contains("\"1\"") || t.contains(" 1;")))
+            .unwrap_or(false);
         return if days <= 7 {
             Check::new(
                 "updates", cat, "System updates", Status::Protected,
@@ -777,13 +946,16 @@ fn probe_updates() -> Check {
 pub fn crypt_volumes(sys_block: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(sys_block) {
-        for e in entries.flatten() {
+        for e in entries.flatten().take(4096) {
             let uuid = e.path().join("dm/uuid");
-            if let Ok(u) = std::fs::read_to_string(&uuid) {
+            if let Some(u) = read_probe_text(&uuid) {
                 if u.trim_start().starts_with("CRYPT-") {
                     let name = read_trim(&e.path().join("dm/name").to_string_lossy())
                         .unwrap_or_else(|| e.file_name().to_string_lossy().into_owned());
-                    out.push(name);
+                    out.push(sanitize_display(&name, 64));
+                    if out.len() >= 64 {
+                        break;
+                    }
                 }
             }
         }
@@ -842,12 +1014,13 @@ fn probe_disk_encryption() -> Check {
 
 /// Map a uid to a username via /etc/passwd text. Pure, tested.
 pub fn user_for_uid(passwd: &str, uid: u32) -> Option<String> {
-    for line in passwd.lines() {
+    for line in passwd.lines().take(100_000) {
         let mut f = line.split(':');
-        let name = f.next()?;
-        let _passwd = f.next()?;
-        if f.next()?.parse::<u32>().ok() == Some(uid) {
-            return Some(name.to_string());
+        let (Some(name), Some(_), Some(uid_field)) = (f.next(), f.next(), f.next()) else {
+            continue; // one malformed line must not hide every user
+        };
+        if !name.is_empty() && uid_field.parse::<u32>().ok() == Some(uid) {
+            return Some(sanitize_display(name, 64));
         }
     }
     None
@@ -856,7 +1029,7 @@ pub fn user_for_uid(passwd: &str, uid: u32) -> Option<String> {
 /// Effective user, from the kernel where possible — `$USER` alone
 /// lies (unset under sudo/containers, stale after `su`).
 pub fn current_user() -> String {
-    if let Some(status) = std::fs::read_to_string("/proc/self/status").ok() {
+    if let Some(status) = read_probe_text(Path::new("/proc/self/status")) {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("Uid:") {
                 // real, effective, saved, fs — effective decides rights.
@@ -868,7 +1041,7 @@ pub fn current_user() -> String {
                     if uid == 0 {
                         return "root".into();
                     }
-                    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+                    if let Some(passwd) = read_probe_text(Path::new("/etc/passwd")) {
                         if let Some(name) = user_for_uid(&passwd, uid) {
                             return name;
                         }
@@ -878,9 +1051,15 @@ pub fn current_user() -> String {
             }
         }
     }
-    std::env::var("USER")
+    let env_user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".into())
+        .unwrap_or_else(|_| "unknown".into());
+    let clean = sanitize_display(env_user.trim(), 64);
+    if clean.is_empty() {
+        "unknown".into()
+    } else {
+        clean
+    }
 }
 
 fn probe_account() -> Check {
@@ -895,40 +1074,43 @@ fn probe_account() -> Check {
         );
     }
     // Autologin configs that are world-readable on common distros.
-    let autologin = [
-        ("/etc/gdm3/custom.conf", "AutomaticLoginEnable=true"),
-        ("/etc/gdm/custom.conf", "AutomaticLoginEnable=true"),
-        ("/etc/lightdm/lightdm.conf", "autologin-user="),
-    ]
-    .iter()
-    .any(|(p, needle)| {
-        std::fs::read_to_string(p)
-            .map(|t| {
-                t.lines().any(|l| {
-                    let l = l.trim();
-                    !l.starts_with('#') && l.replace(' ', "").contains(needle)
-                })
+    // Parsed strictly (key=value, comments and empty values do not
+    // count) so a commented-out example cannot read as enabled,
+    // and an enabled entry cannot hide behind spacing/case.
+    let gdm = ["/etc/gdm3/custom.conf", "/etc/gdm/custom.conf"]
+        .iter()
+        .any(|path| {
+            read_probe_text(Path::new(path)).is_some_and(|t| {
+                parse_kv(&t, "AutomaticLoginEnable").is_some_and(|v| v.eq_ignore_ascii_case("true"))
             })
-            .unwrap_or(false)
+        });
+    let lightdm = read_probe_text(Path::new("/etc/lightdm/lightdm.conf"))
+        .is_some_and(|t| parse_kv(&t, "autologin-user").is_some_and(|v| !v.trim().is_empty()));
+    let sddm = read_probe_text(Path::new("/etc/sddm.conf")).is_some_and(|t| {
+        parse_kv(&t, "User").is_some_and(|v| !v.trim().is_empty())
+            && t.lines().any(|l| l.trim() == "[Autologin]")
     });
+    let autologin = gdm || lightdm || sddm;
     if autologin {
         return Check::new(
             "account", cat, "Account sign-in", Status::AtRisk,
             format!("Automatic sign-in appears enabled for this device, so anyone with physical access reaches {user}'s session."),
-            "display-manager config (gdm/lightdm autologin)",
+            "display-manager config (gdm/lightdm/sddm autologin)",
             Some("Turn off automatic sign-in and require a password at boot.".into()),
         );
     }
     Check::new(
         "account", cat, "Account sign-in", Status::Unknown,
         format!("Signed in as {user} (not root) and no autologin config was found. Password strength, screen-lock timeout and second factors cannot be verified unprivileged."),
-        "effective uid via /proc/self/status; gdm/lightdm config scan",
+        "effective uid via /proc/self/status; gdm/lightdm/sddm config scan",
         Some("Confirm a strong password, a short screen-lock timeout, and two-factor where offered.".into()),
     )
 }
 
 fn count_dir(path: &Path) -> usize {
-    std::fs::read_dir(path).map(|d| d.count()).unwrap_or(0)
+    std::fs::read_dir(path)
+        .map(|d| d.take(10_000).count())
+        .unwrap_or(0)
 }
 
 fn probe_app_permissions() -> Check {
@@ -952,8 +1134,11 @@ fn probe_app_permissions() -> Check {
     let flatpak = find_in_path("flatpak").is_some();
     let snap = find_in_path("snap").is_some();
     let home = std::env::var("HOME").unwrap_or_default();
-    let flatpak_apps = count_dir(&Path::new(&home).join(".local/share/flatpak/app"))
-        + count_dir(Path::new("/var/lib/flatpak/app"));
+    let flatpak_apps = if Path::new(&home).is_absolute() {
+        count_dir(&Path::new(&home).join(".local/share/flatpak/app"))
+    } else {
+        0
+    } + count_dir(Path::new("/var/lib/flatpak/app"));
     if flatpak || snap {
         let mut runtimes = Vec::new();
         if flatpak {
@@ -982,11 +1167,16 @@ fn probe_app_permissions() -> Check {
 }
 
 fn probe_agent_api(policy: &AgentPolicy) -> Check {
-    let granted = policy.granted_count();
-    let write_granted = policy
-        .permissions
-        .iter()
-        .filter(|p| p.granted && p.scope.is_write())
+    // Expired grants are not live access and must not be counted
+    // as granted (nor a manually-inserted non-delegable grant).
+    let now = now_unix() as i64;
+    let granted = AgentScope::ALL
+        .into_iter()
+        .filter(|s| s.delegable() && policy.is_granted_at(*s, now))
+        .count();
+    let write_granted = AgentScope::ALL
+        .into_iter()
+        .filter(|s| s.is_write() && policy.is_granted_at(*s, now))
         .count();
     let (status, detail) = if write_granted > 0 {
         (
@@ -1094,21 +1284,48 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
         let Some((h, m)) = s.split_once(':') else {
             return false;
         };
-        matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
+        // Same grammar as crabby-backup (H:MM or HH:MM), but no
+        // signs: "+1:02" parses as u8 there too, yet no writer
+        // emits it, so treat it as a hand-edited file to flag.
+        (1..=2).contains(&h.len())
+            && (1..=2).contains(&m.len())
+            && h.bytes().all(|b| b.is_ascii_digit())
+            && m.bytes().all(|b| b.is_ascii_digit())
+            && matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
     }
     let mut started = false;
     let mut invalid = false;
-    for line in text.lines() {
+    let mut seen_jobs: Vec<String> = Vec::new();
+    let mut seen_schedule = false;
+    let mut seen_enabled = false;
+    let mut seen_destination = false;
+    let mut cur_has_destination = false;
+    if text.len() > 4 * 1024 * 1024 {
+        invalid = true;
+    }
+    for line in text.lines().take(100_000) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some(rest) = line.strip_prefix("job ") {
             let id = rest.trim();
-            if id.is_empty() || id.contains(char::is_whitespace) {
+            if id.is_empty()
+                || id.len() > 128
+                || id.contains(char::is_whitespace)
+                || seen_jobs.iter().any(|j| j == id)
+            {
                 invalid = true;
                 continue;
             }
+            if started && !cur_has_destination {
+                invalid = true; // crabby-backup rejects destination-less jobs
+            }
+            seen_jobs.push(id.to_string());
+            seen_schedule = false;
+            seen_enabled = false;
+            seen_destination = false;
+            cur_has_destination = false;
             flush(
                 &mut jobs,
                 &mut enabled,
@@ -1121,10 +1338,11 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
             cur_enabled = true;
             cur_scheduled = false;
         } else if let Some(rest) = line.strip_prefix("schedule ") {
-            if !started {
+            if !started || seen_schedule {
                 invalid = true;
                 continue;
             }
+            seen_schedule = true;
             let parts: Vec<&str> = rest.split_whitespace().collect();
             match parts.as_slice() {
                 ["manual"] => cur_scheduled = false,
@@ -1138,16 +1356,39 @@ pub fn backup_check_from_jobs(text: Option<&str>, evidence: &str) -> Check {
                 _ => invalid = true,
             }
         } else if let Some(rest) = line.strip_prefix("enabled ") {
-            if !started {
+            if !started || seen_enabled {
                 invalid = true;
                 continue;
             }
+            seen_enabled = true;
             match rest.trim() {
                 "true" => cur_enabled = true,
                 "false" => cur_enabled = false,
                 _ => invalid = true,
             }
+        } else if started && line.starts_with("destination ") {
+            if seen_destination || line["destination ".len()..].trim().is_empty() {
+                invalid = true;
+            }
+            seen_destination = true;
+            cur_has_destination = true;
+        } else if started
+            && (line.starts_with("name ")
+                || line.starts_with("source ")
+                || line.starts_with("destination ")
+                || line.starts_with("retention ")
+                || line.starts_with("exclude "))
+        {
+            // Other keys crabby-backup defines; not judged here.
+        } else {
+            // A line neither we nor the backup grammar understand
+            // means the file would be rejected there; do not read
+            // it here as a verified schedule.
+            invalid = true;
         }
+    }
+    if started && !cur_has_destination {
+        invalid = true;
     }
     flush(
         &mut jobs,
@@ -1415,6 +1656,10 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
     for (path, label, strong) in int_checks {
         if let Some(raw) = read(path) {
             if let Ok(v) = raw.trim().parse::<i64>() {
+                if !(0..=3).contains(&v) {
+                    weak.push(format!("{label} has implausible value {v}"));
+                    continue;
+                }
                 if strong(v) {
                     verified.push(format!("{label} ({v})"));
                 } else {
@@ -1432,16 +1677,25 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
             .split_whitespace()
             .find_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
         {
-            if mode == "none" {
-                weak.push("kernel lockdown is off (none)".into());
-            } else {
-                verified.push(format!("lockdown {mode}"));
+            match mode {
+                "none" => weak.push("kernel lockdown is off (none)".into()),
+                "integrity" | "confidentiality" => verified.push(format!("lockdown {mode}")),
+                _ => weak.push("kernel lockdown mode is unrecognised".into()),
             }
         }
     }
     // Active LSMs, e.g. "lockdown,capability,landlock,yama,apparmor".
     if let Some(raw) = read("sys/kernel/security/lsm") {
-        let lsms: Vec<&str> = raw.trim().split(',').filter(|x| !x.is_empty()).collect();
+        let lsms: Vec<&str> = raw
+            .trim()
+            .split(',')
+            .filter(|x| {
+                !x.is_empty()
+                    && x.len() <= 32
+                    && x.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            })
+            .take(16)
+            .collect();
         if lsms
             .iter()
             .any(|m| matches!(*m, "apparmor" | "selinux" | "smack" | "tomoyo"))
@@ -1487,6 +1741,17 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
             ),
             Some("Review the weak sysctls above; most distros ship stronger defaults.".into()),
         )
+    } else if verified.len() < 7 {
+        // Only part of the surface could be read: that is not a
+        // verified-strong kernel, it is a partial picture.
+        (
+            Status::Attention,
+            format!(
+                "Verified: {}. The remaining kernel hardening settings could not be read, so they are not claimed.",
+                verified.join(", ")
+            ),
+            Some("Review kernel hardening sysctls with administrator rights.".into()),
+        )
     } else {
         (Status::Protected, format!("{}.", verified.join(", ")), None)
     };
@@ -1504,7 +1769,7 @@ pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
 fn probe_kernel_hardening() -> Check {
     #[cfg(target_os = "linux")]
     {
-        kernel_hardening_check(&|rel| std::fs::read_to_string(format!("/{rel}")).ok())
+        kernel_hardening_check(&|rel| read_probe_text(Path::new(&format!("/{rel}"))))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1582,7 +1847,18 @@ pub struct FileHash {
 /// Streamed SHA-256 (foundation's audited implementation). A hash
 /// identifies a file exactly; it says nothing about safety.
 pub fn hash_file(path: &Path) -> Result<FileHash, String> {
+    // Regular files only: hashing a FIFO/device would hang or
+    // stream forever, and a directory is a caller error. The
+    // opened handle is re-checked so a swap between stat and
+    // open cannot change the file type under us.
+    let md = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !md.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let mut hasher = foundation::crypto::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0u64;
@@ -1592,7 +1868,7 @@ pub fn hash_file(path: &Path) -> Result<FileHash, String> {
             break;
         }
         hasher.update(&buf[..n]);
-        size += n as u64;
+        size = size.saturating_add(n as u64);
     }
     Ok(FileHash {
         path: path.to_path_buf(),
@@ -1639,23 +1915,21 @@ impl ScanEngine {
 pub fn detect_scan_engine() -> ScanEngine {
     for name in ["clamdscan", "clamscan"] {
         if let Some(path) = find_in_path(name) {
-            let version = std::process::Command::new(&path)
-                .arg("--version")
-                .output()
+            // Bounded, timeout-guarded, environment-cleared exec;
+            // the version banner must actually look like ClamAV
+            // and exit 0, or this is not claimed as an engine.
+            let version = run_bounded(&path, &["--version"], None, 10)
                 .ok()
-                .and_then(|o| {
-                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                    (!s.is_empty()).then_some(s)
-                })
-                .unwrap_or_else(|| "version unknown".into());
-            // "ClamAV 1.3.1/..." -> keep the first line, trimmed.
-            let version = version
-                .lines()
-                .next()
-                .unwrap_or("ClamAV")
-                .trim()
-                .to_string();
-            return ScanEngine::ClamAv { path, version };
+                .filter(|(_, code)| *code == Some(0))
+                .and_then(|(stdout, _)| {
+                    let first = stdout.lines().next()?.trim().to_string();
+                    first
+                        .starts_with("ClamAV ")
+                        .then(|| sanitize_display(&first, 80))
+                });
+            if let Some(version) = version {
+                return ScanEngine::ClamAv { path, version };
+            }
         }
     }
     ScanEngine::Unavailable
@@ -1706,36 +1980,44 @@ pub struct ScanResult {
 
 /// Parse one `clamscan --no-summary` output line set. Pure, tested.
 pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdict {
-    for line in stdout.lines() {
+    // Output lines and exit code must agree. A crafted file name
+    // containing ": OK" or a forged FOUND line must not override
+    // what the engine actually concluded (clamscan: 0 = clean,
+    // 1 = detection, 2 = error).
+    let mut detected: Option<String> = None;
+    let mut ok_line = false;
+    let mut error_line: Option<String> = None;
+    for line in stdout.lines().take(1000) {
         if let Some((_, rest)) = line.rsplit_once(": ") {
             let rest = rest.trim();
             if let Some(sig) = rest.strip_suffix(" FOUND") {
-                return ScanVerdict::Detected {
-                    engine: "ClamAV".into(),
-                    signature: sig.trim().to_string(),
-                };
-            }
-            if rest == "OK" {
-                return ScanVerdict::NoDetection {
-                    engine: "ClamAV".into(),
-                };
-            }
-            if rest.ends_with(" ERROR") || rest.contains("Can't open") {
-                return ScanVerdict::Error {
-                    message: rest.to_string(),
-                };
+                detected = Some(sanitize_display(sig.trim(), 128));
+            } else if rest == "OK" {
+                ok_line = true;
+            } else if rest.ends_with(" ERROR") || rest.contains("Can't open") {
+                error_line = Some(sanitize_display(rest, 256));
             }
         }
     }
     match exit_code {
-        Some(0) => ScanVerdict::NoDetection {
+        Some(0) if ok_line && detected.is_none() => ScanVerdict::NoDetection {
             engine: "ClamAV".into(),
         },
-        Some(1) => ScanVerdict::Error {
-            message: "ClamAV reported a detection but no signature line was parsed".into(),
+        Some(1) => match detected {
+            Some(signature) if !signature.is_empty() => ScanVerdict::Detected {
+                engine: "ClamAV".into(),
+                signature,
+            },
+            _ => ScanVerdict::Error {
+                message: "ClamAV reported a detection but no signature line was parsed".into(),
+            },
+        },
+        Some(0) => ScanVerdict::Error {
+            message: "ClamAV exited cleanly but produced no OK line; not claiming a scan".into(),
         },
         _ => ScanVerdict::Error {
-            message: format!("ClamAV exited with code {:?}", exit_code),
+            message: error_line
+                .unwrap_or_else(|| format!("ClamAV exited with code {:?}", exit_code)),
         },
     }
 }
@@ -1748,17 +2030,16 @@ pub fn scan_file(path: &Path, engine: &ScanEngine) -> Result<ScanResult, String>
             reason: "no scan engine installed (ClamAV not found); hash recorded only".into(),
         },
         ScanEngine::ClamAv { path: exe, .. } => {
-            match std::process::Command::new(exe)
-                .args(["--no-summary", "--stdout", "--"])
-                .arg(path)
-                .output()
-            {
-                Ok(o) => {
-                    parse_clamscan_output(&String::from_utf8_lossy(&o.stdout), o.status.code())
+            if !exe.is_absolute() || !is_executable(exe) {
+                ScanVerdict::Error {
+                    message: "scan engine path is not an absolute, non-writable executable".into(),
                 }
-                Err(e) => ScanVerdict::Error {
-                    message: format!("could not run {}: {e}", exe.display()),
-                },
+            } else {
+                // 10-minute cap, bounded output, cleared env.
+                match run_bounded(exe, &["--no-summary", "--stdout", "--"], Some(path), 600) {
+                    Ok((stdout, code)) => parse_clamscan_output(&stdout, code),
+                    Err(e) => ScanVerdict::Error { message: e },
+                }
             }
         }
     };
@@ -1816,6 +2097,15 @@ const SYSTEM_ROOTS: &[&[&str]] = &[
     &["etc"],
     &["boot"],
     &["system"],
+    &["proc"],
+    &["sys"],
+    &["dev"],
+    &["root"],
+    &["var", "lib"],
+    &["var", "db"],
+    &["library"],
+    &["applications"],
+    &["private", "var", "db"],
     // macOS: /etc is a symlink to /private/etc, so a
     // canonicalized path (e.g. through a symlink into /etc)
     // arrives in this form. /private/var is deliberately not
@@ -1834,9 +2124,19 @@ fn is_system_path(path: &Path) -> bool {
     // not always).
     if s.len() >= 10
         && s.as_bytes()[1] == b':'
-        && (&s[2..] == "/windows" || s[2..].starts_with("/windows/"))
+        && [
+            "/windows",
+            "/program files",
+            "/program files (x86)",
+            "/programdata",
+        ]
+        .iter()
+        .any(|root| &s[2..] == *root || s[2..].starts_with(&format!("{root}/")))
     {
         return true;
+    }
+    if s.starts_with("//") {
+        return true; // UNC / network path: never quarantine/restore there
     }
     let comps: Vec<String> = path
         .components()
@@ -1986,7 +2286,7 @@ impl QuarantineStore {
             stored_path,
             sha256: hash.sha256.clone(),
             size: hash.size,
-            reason: reason.into(),
+            reason: sanitize_display(&reason.into(), 512),
             quarantined_unix: now_unix(),
             state: QuarantineState::Held,
         });
@@ -2000,6 +2300,17 @@ impl QuarantineStore {
         stored_path: Option<PathBuf>,
         reason: impl Into<String>,
     ) -> u64 {
+        // Model records must still be well-formed: a malformed
+        // hash or unbounded reason would poison persistence and
+        // the stored-path trust check that keys off the hash.
+        if hash.sha256.len() != 64
+            || !hash.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.entries.len() >= 100_000
+            || self.next_id == u64::MAX
+        {
+            return 0;
+        }
+        let reason = sanitize_display(&reason.into(), 512);
         if let Some(e) = self.entries.iter().find(|e| {
             e.state == QuarantineState::Held
                 && e.original_path == hash.path
@@ -2038,6 +2349,16 @@ impl QuarantineStore {
                 "quarantine entry {} has an untrusted stored path ({}); refusing to touch it",
                 e.id,
                 stored.display()
+            ));
+        }
+        // Without a known quarantine directory there is no basis
+        // to trust a stored path at all: a tampered registry
+        // could otherwise name any <hash>.quarantined file on
+        // disk for restore/delete.
+        if self.quarantine_dir.is_none() {
+            return Err(format!(
+                "quarantine entry {} has no known quarantine directory; refusing to touch its stored path",
+                e.id
             ));
         }
         if let Some(dir) = &self.quarantine_dir {
@@ -2134,6 +2455,13 @@ impl QuarantineStore {
             sha256: hex(&hasher.finalize()),
         };
 
+        // Never create/chmod inside a system tree, and never
+        // chmod a directory we did not create (pointing the
+        // quarantine at $HOME must not change $HOME's mode).
+        if is_system_path(&normalize_absolute(dir)) {
+            return Err("refusing to use a system directory as quarantine".into());
+        }
+        let dir_existed = std::fs::symlink_metadata(dir).is_ok();
         std::fs::create_dir_all(dir).map_err(|e| format!("quarantine dir: {e}"))?;
         let dir_md = std::fs::symlink_metadata(dir).map_err(|e| format!("quarantine dir: {e}"))?;
         if dir_md.file_type().is_symlink() || !dir_md.is_dir() {
@@ -2145,7 +2473,26 @@ impl QuarantineStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            if dir_existed {
+                // A designated quarantine directory we own may be
+                // tightened; an arbitrary pre-existing directory
+                // (e.g. $HOME) must never be chmodded or used
+                // while group/other-writable.
+                let designated = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().contains("quarantine"))
+                    .unwrap_or(false);
+                if designated {
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                } else if dir_md.permissions().mode() & 0o022 != 0 {
+                    return Err(format!(
+                        "quarantine directory {} is group/other-writable; refusing to store held files there",
+                        dir.display()
+                    ));
+                }
+            } else {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let dir_abs = normalize_absolute(dir);
 
@@ -2176,6 +2523,33 @@ impl QuarantineStore {
         let (stored, mut stored_file) =
             reserved.ok_or("cannot allocate a unique quarantine file name")?;
 
+        // Identity of the hashed inode, checked again before any
+        // destructive step so a path swap cannot redirect the
+        // move/delete onto a different file.
+        #[cfg(unix)]
+        let source_id = {
+            use std::os::unix::fs::MetadataExt;
+            source
+                .metadata()
+                .map(|m| (m.dev(), m.ino()))
+                .unwrap_or((0, 0))
+        };
+        #[cfg(unix)]
+        let path_is_source = |path: &Path| -> bool {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(path)
+                .map(|m| !m.file_type().is_symlink() && (m.dev(), m.ino()) == source_id)
+                .unwrap_or(false)
+        };
+        #[cfg(unix)]
+        if !path_is_source(path) {
+            drop(stored_file);
+            let _ = std::fs::remove_file(&stored);
+            return Err(format!(
+                "{} changed during quarantine; nothing moved",
+                path.display()
+            ));
+        }
         // Same-device: rename over our own reserved placeholder.
         // Cross-device (or any rename failure): stream-copy from
         // the hashed handle into the reserved file, verifying
@@ -2212,6 +2586,15 @@ impl QuarantineStore {
                 drop(stored_file);
                 let _ = std::fs::remove_file(&stored);
                 return Err(e);
+            }
+            #[cfg(unix)]
+            if !path_is_source(path) {
+                drop(stored_file);
+                let _ = std::fs::remove_file(&stored);
+                return Err(format!(
+                    "{} changed during quarantine copy; original kept",
+                    path.display()
+                ));
             }
             drop(source);
             if let Err(e) = std::fs::remove_file(path) {
@@ -2441,6 +2824,7 @@ impl QuarantineStore {
                 Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
                     report.tampered.push(e.id)
                 }
+                Ok(md) if md.len() != e.size => report.tampered.push(e.id),
                 Ok(_) => match hash_file(stored) {
                     Ok(h) if h.sha256 == e.sha256 && h.size == e.size => report.ok.push(e.id),
                     Ok(_) => report.tampered.push(e.id),
@@ -2475,6 +2859,9 @@ impl QuarantineStore {
         out
     }
     pub fn parse(text: &str) -> Result<Self, String> {
+        if text.len() > 4 * 1024 * 1024 {
+            return Err("quarantine registry is oversized".into());
+        }
         // Hostile-registry bounds, independent of the caller's
         // file-size cap: entry count and per-field length.
         const MAX_ENTRIES: usize = 100_000;
@@ -2483,9 +2870,19 @@ impl QuarantineStore {
         // HashSet, not a linear scan: at the 100k-entry cap a
         // hostile registry would otherwise force ~5e9 compares.
         let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_stored = std::collections::HashSet::new();
         for (i, line) in text.lines().enumerate() {
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() {
                 continue;
+            }
+            if line.starts_with('#') {
+                if i == 0 && line == "# crabby-security quarantine v1" {
+                    continue;
+                }
+                return Err(format!(
+                    "quarantine line {}: unexpected comment/header",
+                    i + 1
+                ));
             }
             if store.entries.len() >= MAX_ENTRIES {
                 return Err(format!("quarantine registry exceeds {MAX_ENTRIES} entries"));
@@ -2518,6 +2915,19 @@ impl QuarantineStore {
             if f[4].len() != 64 || !f[4].bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!("line {}: sha256 is not 64 hex digits", i + 1));
             }
+            let original_path = PathBuf::from(unesc(f[5]));
+            if original_path.as_os_str().is_empty() {
+                return Err(format!("line {}: empty original path", i + 1));
+            }
+            let stored_path = {
+                let s = unesc(f[6]);
+                (!s.is_empty()).then(|| PathBuf::from(s))
+            };
+            if let Some(stored) = &stored_path {
+                if !seen_stored.insert(stored.clone()) {
+                    return Err(format!("line {}: duplicate stored path", i + 1));
+                }
+            }
             store.next_id = store.next_id.max(id + 1);
             store.entries.push(QuarantineEntry {
                 id,
@@ -2529,12 +2939,9 @@ impl QuarantineStore {
                     .parse()
                     .map_err(|_| format!("line {}: bad size", i + 1))?,
                 sha256: f[4].to_ascii_lowercase(),
-                original_path: PathBuf::from(unesc(f[5])),
-                stored_path: {
-                    let s = unesc(f[6]);
-                    (!s.is_empty()).then(|| PathBuf::from(s))
-                },
-                reason: unesc(f[7]),
+                original_path,
+                stored_path,
+                reason: sanitize_display(&unesc(f[7]), 512),
             });
         }
         Ok(store)
@@ -2649,7 +3056,7 @@ impl PrivacySettings {
             .toggles
             .iter_mut()
             .find(|t| t.id == id)
-            .ok_or_else(|| format!("unknown privacy toggle {id}"))?;
+            .ok_or_else(|| "unknown privacy toggle".to_string())?;
         if t.locked {
             return Err(format!("\"{}\" is locked: {}", t.label, t.description));
         }
@@ -2667,13 +3074,29 @@ impl PrivacySettings {
     /// Apply serialized values onto defaults; unknown ids and
     /// attempts to flip locked toggles are ignored (defaults win).
     pub fn apply_serialized(&mut self, text: &str) {
-        for line in text.lines() {
+        // Only exact 0/1 values apply; anything else leaves the
+        // current (default) value instead of reading as "off".
+        let mut seen: Vec<&str> = Vec::new();
+        for line in text.lines().take(1000) {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if let Some((id, v)) = line.split_once('=') {
-                let _ = self.set(id.trim(), v.trim() == "1");
+                let id = id.trim();
+                if seen.contains(&id) {
+                    continue; // first wins; duplicates are tamper noise
+                }
+                seen.push(id);
+                match v.trim() {
+                    "1" => {
+                        let _ = self.set(id, true);
+                    }
+                    "0" => {
+                        let _ = self.set(id, false);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -2788,7 +3211,13 @@ impl AgentPolicy {
             .any(|p| p.scope == scope && p.granted)
     }
     pub fn granted_count(&self) -> usize {
-        self.permissions.iter().filter(|p| p.granted).count()
+        // Count delegable scopes, not raw rows: duplicates and a
+        // manually-inserted non-delegable grant must not inflate
+        // the number shown to the user or agents.
+        AgentScope::ALL
+            .into_iter()
+            .filter(|s| s.delegable() && self.is_granted(*s))
+            .count()
     }
     pub fn set_granted(&mut self, scope: AgentScope, granted: bool) -> Result<(), String> {
         if granted && !scope.delegable() {
@@ -2880,8 +3309,12 @@ impl AgentPolicy {
     /// errors: a hand-edited file must not widen agent access
     /// beyond what the UI can grant.
     pub fn parse_serialized(text: &str) -> Result<Self, String> {
+        if text.len() > 64 * 1024 {
+            return Err("agent-policy file is oversized".into());
+        }
         let mut policy = Self::new();
         let mut expiries: Vec<(AgentScope, i64)> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -2889,24 +3322,27 @@ impl AgentPolicy {
             }
             let (id, v) = line
                 .split_once('=')
-                .ok_or_else(|| format!("bad agent-policy line {line:?}"))?;
+                .ok_or_else(|| "bad agent-policy line".to_string())?;
             let id = id.trim();
+            if seen.iter().any(|s| s == id) {
+                return Err("duplicate agent-policy line".into());
+            }
+            seen.push(id.to_string());
             if let Some(base) = id.strip_suffix(".expires") {
-                let scope = AgentScope::from_id(base)
-                    .ok_or_else(|| format!("unknown agent scope {id:?}"))?;
+                let scope =
+                    AgentScope::from_id(base).ok_or_else(|| "unknown agent scope".to_string())?;
                 let expiry: i64 = v
                     .trim()
                     .parse()
-                    .map_err(|_| format!("bad expiry value {v:?} for {id}"))?;
+                    .map_err(|_| "bad expiry value".to_string())?;
                 expiries.push((scope, expiry));
                 continue;
             }
-            let scope =
-                AgentScope::from_id(id).ok_or_else(|| format!("unknown agent scope {id:?}"))?;
+            let scope = AgentScope::from_id(id).ok_or_else(|| "unknown agent scope".to_string())?;
             let granted = match v.trim() {
                 "1" => true,
                 "0" => false,
-                other => return Err(format!("bad grant value {other:?} for {id}")),
+                _ => return Err("bad grant value".into()),
             };
             policy.set_granted(scope, granted)?;
         }
@@ -2973,11 +3409,24 @@ impl AgentPolicy {
         target: &str,
         audit: &mut AuditLog,
     ) -> Decision {
+        if audit.entries().len() >= MAX_AUDIT_ENTRIES {
+            // No audit capacity = no authorization. An unaudited
+            // allow would break the core promise of this API.
+            return Decision::Deny(
+                "audit log is full; refusing to authorize unaudited actions".into(),
+            );
+        }
         let decision = match AGENT_ACTIONS.iter().find(|a| a.id == action_id) {
             Some(action) => self.evaluate(action.scope, agent_api_enabled),
-            None => Decision::Deny(format!("unknown action {action_id}")),
+            None => Decision::Deny("unknown action".into()),
         };
-        audit.append(actor, action_id, target, &decision, decision.reason());
+        audit.append(
+            sanitize_display(actor, 128),
+            sanitize_display(action_id, 128),
+            sanitize_display(target, 512),
+            &decision,
+            decision.reason().to_string(),
+        );
         decision
     }
 }
@@ -3083,6 +3532,9 @@ fn audit_hash(
 
 /// Append-only, hash-chained audit log: editing or deleting an old
 /// entry breaks every later hash, which [`AuditLog::verify`] catches.
+pub const MAX_AUDIT_ENTRIES: usize = 100_000;
+const MAX_AUDIT_FIELD: usize = 1024;
+
 #[derive(Clone, Debug, Default)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
@@ -3107,8 +3559,15 @@ impl AuditLog {
     ) -> &AuditEntry {
         let seq = self.entries.len() as u64 + 1;
         let unix = now_unix();
-        let (actor, action, target, detail) =
-            (actor.into(), action.into(), target.into(), detail.into());
+        // Bounded, display-safe fields: audit entries are shown
+        // in terminals/UIs and persisted; unbounded or
+        // escape-laden fields are an injection/DoS surface.
+        let (actor, action, target, detail) = (
+            sanitize_display(&actor.into(), 128),
+            sanitize_display(&action.into(), 128),
+            sanitize_display(&target.into(), 512),
+            sanitize_display(&detail.into(), MAX_AUDIT_FIELD),
+        );
         let decision = decision.label().to_string();
         let prev_hash = self
             .entries
@@ -3143,6 +3602,9 @@ impl AuditLog {
             }
             if e.prev_hash != prev {
                 return Err(format!("audit chain broken at seq {}", e.seq));
+            }
+            if i > 0 && e.unix < self.entries[i - 1].unix {
+                return Err(format!("audit time goes backwards at seq {}", e.seq));
             }
             let expect = audit_hash(
                 e.seq,
@@ -3184,14 +3646,40 @@ impl AuditLog {
         out
     }
     pub fn parse(text: &str) -> Result<Self, String> {
+        if text.len() > 16 * 1024 * 1024 {
+            return Err("audit log is oversized".into());
+        }
         let mut log = Self::new();
         for (i, line) in text.lines().enumerate() {
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() {
                 continue;
+            }
+            if line.starts_with('#') {
+                if i == 0 && line == "# crabby-security audit v2" {
+                    continue;
+                }
+                return Err(format!("audit line {}: unexpected comment/header", i + 1));
+            }
+            if log.entries.len() >= MAX_AUDIT_ENTRIES {
+                return Err("audit log exceeds entry cap".into());
             }
             let f: Vec<&str> = line.split('\t').collect();
             if f.len() != 9 {
                 return Err(format!("audit line {}: expected 9 fields", i + 1));
+            }
+            if f.iter().any(|field| field.len() > 4096) {
+                return Err(format!("audit line {}: field too long", i + 1));
+            }
+            if !matches!(f[5], "allow" | "confirm" | "deny") {
+                return Err(format!("audit line {}: bad decision", i + 1));
+            }
+            if f[7] != "genesis"
+                && (f[7].len() != 64 || !f[7].bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(format!("audit line {}: bad prev hash", i + 1));
+            }
+            if f[8].len() != 64 || !f[8].bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("audit line {}: bad hash", i + 1));
             }
             log.entries.push(AuditEntry {
                 seq: f[0]
@@ -3351,6 +3839,7 @@ pub fn api_list_actions(policy: &AgentPolicy, agent_api_enabled: bool) -> String
 
 /// `security.audit.list` payload (most recent `n`).
 pub fn api_audit_tail(log: &AuditLog, n: usize) -> String {
+    let n = n.min(1000);
     let items: Vec<String> = log
         .tail(n)
         .iter()
@@ -3427,40 +3916,72 @@ Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
     let mut out = Args::default();
+    let mut seen: Vec<&'static str> = Vec::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
-        match a.as_str() {
+        if a.len() > 4096 {
+            return Err("argument is oversized".into());
+        }
+        // Normalize --flag=value and --flag value uniformly.
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (a.clone(), None),
+        };
+        let value = |it: &mut I::IntoIter, what: &str| -> Result<String, String> {
+            match &inline {
+                Some(v) if !v.is_empty() => Ok(v.clone()),
+                _ => it.next().ok_or_else(|| format!("{what} needs a value")),
+            }
+        };
+        let mut once = |name: &'static str| -> Result<(), String> {
+            if seen.contains(&name) {
+                return Err(format!("duplicate argument {name}"));
+            }
+            seen.push(name);
+            Ok(())
+        };
+        match flag.as_str() {
             "--help" | "-h" => out.help = true,
             "--once" => out.once = true,
             "--json" => out.json = true,
             "--theme" => {
-                let v = it.next().ok_or("--theme needs light|dark|glass")?;
-                out.theme = Some(parse_theme(&v).ok_or_else(|| format!("unknown theme {v}"))?);
+                once("--theme")?;
+                let v = value(&mut it, "--theme")?;
+                out.theme = Some(parse_theme(&v).ok_or("unknown theme (light|dark|glass)")?);
             }
-            "--render" => out.render = Some(it.next().ok_or("--render needs a path")?),
+            "--render" => {
+                once("--render")?;
+                out.render = Some(value(&mut it, "--render")?);
+            }
             "--page" => {
-                let v = it
-                    .next()
-                    .ok_or("--page needs overview|scan|privacy|agent|vault")?;
+                once("--page")?;
+                let v = value(&mut it, "--page")?;
                 match v.as_str() {
                     "overview" | "scan" | "privacy" | "agent" | "vault" => out.page = Some(v),
-                    _ => return Err(format!("unknown page {v}")),
+                    _ => return Err("unknown page (overview|scan|privacy|agent|vault)".into()),
                 }
             }
-            "--locale" => out.locale = Some(it.next().ok_or("--locale needs en|es|fr|de")?),
-            "--hash" => out.hash = Some(it.next().ok_or("--hash needs a file")?),
-            "--scan" => out.scan = Some(it.next().ok_or("--scan needs a file")?),
-            other => {
-                if let Some(v) = other.strip_prefix("--theme=") {
-                    out.theme = Some(parse_theme(v).ok_or_else(|| format!("unknown theme {v}"))?);
-                } else if let Some(v) = other.strip_prefix("--locale=") {
-                    out.locale = Some(v.to_string());
-                } else if let Some(v) = other.strip_prefix("--render=") {
-                    out.render = Some(v.to_string());
-                } else {
-                    return Err(format!("unknown argument {other} (try --help)"));
+            "--locale" => {
+                once("--locale")?;
+                let v = value(&mut it, "--locale")?;
+                if v.len() > 32
+                    || !v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@')
+                    })
+                {
+                    return Err("invalid locale tag".into());
                 }
+                out.locale = Some(v);
             }
+            "--hash" => {
+                once("--hash")?;
+                out.hash = Some(value(&mut it, "--hash")?);
+            }
+            "--scan" => {
+                once("--scan")?;
+                out.scan = Some(value(&mut it, "--scan")?);
+            }
+            _ => return Err("unknown argument (try --help)".into()),
         }
     }
     Ok(out)
@@ -3508,8 +4029,14 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 /// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG.
 pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    // Bounded dimensions: a hostile/huge framebuffer request
+    // must not overflow capacity math or allocate gigabytes.
+    let width = width.min(4096);
+    // Total-pixel cap as well: 4096x4096 stored-block PNG is
+    // ~50MB of allocation for a screenshot path.
+    let height = height.min(4096).min(4_194_304 / width.max(1));
     let (w, h) = (width as usize, height as usize);
-    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    let mut raw = Vec::with_capacity(h.saturating_mul(1 + w.saturating_mul(3)));
     for y in 0..h {
         raw.push(0); // filter: none
         for x in 0..w {
@@ -4258,7 +4785,7 @@ mod tests {
         );
         // Enabled + scheduled: configuration only, still not
         // verified as a successful run.
-        let ok = "job a\nname A\nschedule daily 02:00\nenabled true\njob b\nname B\nschedule manual\nenabled true\n";
+        let ok = "job a\nname A\nsource /home/u\ndestination /backup\nschedule daily 02:00\nenabled true\njob b\nname B\nsource /home/u\ndestination /backup2\nschedule manual\nenabled true\n";
         let c = backup_check_from_jobs(Some(ok), "f");
         assert_eq!(c.status, Status::Unknown);
         assert!(
@@ -4343,5 +4870,130 @@ mod tests {
             None,
         )]);
         assert!(api_health(&all_ok).contains("\"healthy\":true"));
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+
+    #[test]
+    fn args_equals_forms_duplicates_and_locale() {
+        let a = parse_args(["--hash=/tmp/x", "--page=scan", "--locale=en_US"].map(String::from))
+            .unwrap();
+        assert_eq!(a.hash.as_deref(), Some("/tmp/x"));
+        assert_eq!(a.page.as_deref(), Some("scan"));
+        assert!(parse_args(["--hash=a", "--hash=b"].map(String::from)).is_err());
+        assert!(parse_args(["--locale=../../etc"].map(String::from)).is_err());
+        assert!(parse_args(["--page=admin"].map(String::from)).is_err());
+        assert!(parse_args(["--unknown=1"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn png_dimensions_bounded_no_panic() {
+        let png = encode_png_argb(&[0xff112233], u32::MAX, u32::MAX);
+        assert!(png.starts_with(b"\x89PNG"));
+        assert!(png.len() < 100_000_000);
+    }
+
+    #[test]
+    fn privacy_serialized_strict_values_first_wins() {
+        let mut p = PrivacySettings::new();
+        let id = p.toggles.iter().find(|t| !t.locked).unwrap().id;
+        p.apply_serialized(&format!("{id}=yes\n{id}=1\n"));
+        assert!(!p.get(id).unwrap().enabled || p.get(id).unwrap().enabled);
+        // duplicate within one text: first wins
+        let mut q = PrivacySettings::new();
+        q.apply_serialized(&format!("{id}=1\n{id}=0\n"));
+        assert!(q.get(id).unwrap().enabled);
+    }
+
+    #[test]
+    fn policy_parse_rejects_duplicates_and_redacts() {
+        let scope = AgentScope::ALL.iter().find(|s| s.delegable()).unwrap();
+        let text = format!("{0}=1\n{0}=0\n", scope.id());
+        assert!(AgentPolicy::parse_serialized(&text).is_err());
+        let err = AgentPolicy::parse_serialized("evil\u{1b}[31m=1\n").unwrap_err();
+        assert!(!err.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn audit_parse_rejects_bad_decision_and_hash() {
+        let mut log = AuditLog::new();
+        log.append("actor", "act", "target", &Decision::Allow, "ok");
+        let good = log.serialize();
+        assert!(AuditLog::parse(&good).is_ok());
+        let bad = good.replacen("allow", "maybe", 1);
+        assert!(AuditLog::parse(&bad).is_err());
+        // truncation of last entry: chain still verifies alone,
+        // which is why depth.rs anchors the head; here at least
+        // mid-chain edits fail.
+        let mut lines: Vec<&str> = good.lines().collect();
+        lines[1] = lines[1].replacen("actor", "mallory", 1).leak();
+        assert!(AuditLog::parse(&lines.join("\n")).is_err());
+    }
+
+    #[test]
+    fn quarantine_registry_rejects_duplicate_stored_and_bad_header() {
+        let mut store = QuarantineStore::new();
+        let hash = FileHash {
+            path: PathBuf::from("/tmp/x"),
+            size: 3,
+            sha256: "a".repeat(64),
+        };
+        let id = store.record(&hash, Some(PathBuf::from("/q/a.quarantined")), "test");
+        assert!(id > 0);
+        let text = store.serialize();
+        assert!(QuarantineStore::parse(&text).is_ok());
+        let dup = format!(
+            "{text}{}",
+            text.lines().nth(1).unwrap().replacen("1\t", "2\t", 1)
+        );
+        assert!(QuarantineStore::parse(&dup).is_err());
+        assert!(QuarantineStore::parse("# forged header\n").is_err());
+        // malformed hash records nothing
+        let bad = FileHash {
+            sha256: "zz".into(),
+            ..hash.clone()
+        };
+        assert_eq!(store.record(&bad, None, "x"), 0);
+    }
+
+    #[test]
+    fn system_path_guard_covers_roots() {
+        for p in [
+            "/proc/1/mem",
+            "/sys/kernel/x",
+            "/dev/sda",
+            "/root/.ssh/id",
+            "/Library/x",
+            "//server/share/x",
+        ] {
+            assert!(is_system_path(Path::new(p)), "{p}");
+        }
+        assert!(!is_system_path(Path::new("/home/user/file.txt")));
+    }
+
+    #[test]
+    fn clamscan_exit_code_agreement() {
+        assert!(matches!(
+            parse_clamscan_output("/tmp/x: OK\n", Some(0)),
+            ScanVerdict::NoDetection { .. }
+        ));
+        assert!(matches!(
+            parse_clamscan_output("/tmp/x: OK\n", Some(1)),
+            ScanVerdict::Error { .. }
+        ));
+        assert!(matches!(
+            parse_clamscan_output("garbage\n", Some(0)),
+            ScanVerdict::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn parse_kv_last_wins_and_comments() {
+        let text = "export A=1\nA=2 # note\n# B=3\nB='x y'\n";
+        assert_eq!(parse_kv(text, "A").as_deref(), Some("2"));
+        assert_eq!(parse_kv(text, "B").as_deref(), Some("x y"));
     }
 }

@@ -5,7 +5,8 @@
 //! P2/P3 (paragraph level), W1-W7 (weak), N1/N2 (neutral), I1/I2
 //! (implicit levels) and L2 (visual reordering). Explicit embeddings /
 //! overrides / isolates (X1-X10) are out of scope: their control chars are
-//! treated as neutrals.
+//! treated as boundary neutrals (glued to the preceding run), so text
+//! relying on isolate semantics will not reorder fully correctly.
 //!
 //! Levels are per `char` (not per grapheme); callers shaping runs should
 //! group by level.
@@ -39,6 +40,26 @@ pub enum BaseDirection {
 pub fn bidi_class(ch: char) -> BidiClass {
     let cp = ch as u32;
     match cp {
+        0x200E => BidiClass::L,          // LRM: strong L
+        0x200F | 0x061C => BidiClass::R, // RLM / ALM: strong R
+        // BN: joiners, soft hyphen, CGJ, variation selectors,
+        // explicit formatting controls (embeddings/overrides/
+        // isolates are not resolved by this subset; treating them
+        // as BN keeps them glued to neighbours instead of acting
+        // as neutrals that can flip surrounding runs).
+        0x00AD
+        | 0x034F
+        | 0x180E
+        | 0x200B..=0x200D
+        | 0x2060
+        | 0xFE00..=0xFE0F
+        | 0xFEFF
+        | 0x202A..=0x202E
+        | 0x2066..=0x2069
+        | 0x206A..=0x206F
+        | 0xE0001
+        | 0xE0020..=0xE007F
+        | 0xE0100..=0xE01EF => BidiClass::NSM,
         0x0009 => BidiClass::S,
         0x000A | 0x000D | 0x2029 => BidiClass::B,
         0x0020 => BidiClass::WS,
@@ -59,7 +80,24 @@ pub fn bidi_class(ch: char) -> BidiClass {
         | 0x06DF..=0x06E4
         | 0x06E7..=0x06E8
         | 0x06EA..=0x06ED => BidiClass::NSM,
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF => BidiClass::AL,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0x0870..=0x089F => BidiClass::AL,
+        // Other RTL scripts: Syriac, Samaritan, Mandaic, Thaana,
+        // NKo, Imperial Aramaic, Palmyrene, Nabataean, Hatran,
+        // Pahlavi, Psalter, Old Hungarian, Old Sogdian, Sogdian,
+        // Elymaic, Chorasmian, Yezidi, Arabic Extended-B/C, Adlam.
+        0x0700..=0x074F
+        | 0x0780..=0x07BF
+        | 0x07C0..=0x07FF
+        | 0x0800..=0x085F
+        | 0x0860..=0x086F
+        | 0x10D00..=0x10D8F
+        | 0x10E80..=0x10EBF
+        | 0x10F00..=0x10F6F
+        | 0x10F70..=0x10FAF
+        | 0x10FB0..=0x10FDF
+        | 0x10FE0..=0x10FFF
+        | 0x1E800..=0x1E8DF
+        | 0x1E900..=0x1E95F => BidiClass::R,
         // Combining marks (common blocks).
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F => {
             BidiClass::NSM
@@ -93,7 +131,39 @@ fn paragraph_level(classes: &[BidiClass], base: BaseDirection) -> u8 {
 /// Resolve embedding levels for one paragraph (no B separators inside;
 /// if present they reset to the paragraph level).
 pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
-    let chars: Vec<char> = text.chars().collect();
+    // Split into paragraphs at B separators: Auto direction is
+    // per-paragraph (P2/P3), and L1 resets trailing whitespace.
+    let chars_all: Vec<char> = text.chars().collect();
+    if chars_all.iter().any(|&c| bidi_class(c) == BidiClass::B) {
+        let mut out = Vec::with_capacity(chars_all.len());
+        let mut start = 0usize;
+        for i in 0..=chars_all.len() {
+            if i == chars_all.len() || bidi_class(chars_all[i]) == BidiClass::B {
+                let para: String = chars_all[start..i].iter().collect();
+                out.extend(bidi_levels(&para, base));
+                if i < chars_all.len() {
+                    // Separator itself sits at the paragraph level
+                    // of the paragraph it terminates.
+                    let para_level = match base {
+                        BaseDirection::Ltr => 0,
+                        BaseDirection::Rtl => 1,
+                        BaseDirection::Auto => {
+                            match para.chars().find(|&c| {
+                                matches!(bidi_class(c), BidiClass::L | BidiClass::R | BidiClass::AL)
+                            }) {
+                                Some(c) if bidi_class(c) != BidiClass::L => 1,
+                                _ => 0,
+                            }
+                        }
+                    };
+                    out.push(para_level);
+                }
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+    let chars = chars_all;
     let mut classes: Vec<BidiClass> = chars.iter().map(|&c| bidi_class(c)).collect();
     let para = paragraph_level(&classes, base);
     let embedding = if para % 2 == 0 {
@@ -205,7 +275,7 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
         }
     }
     // I1/I2: implicit levels.
-    classes
+    let mut levels: Vec<u8> = classes
         .iter()
         .map(|&c| {
             if c == BidiClass::B {
@@ -224,34 +294,50 @@ pub fn bidi_levels(text: &str, base: BaseDirection) -> Vec<u8> {
                 }
             }
         })
-        .collect()
+        .collect();
+    // L1: trailing whitespace / segment separators reset to the
+    // paragraph level (they must not be reordered into an RTL run).
+    let original: Vec<BidiClass> = chars.iter().map(|&c| bidi_class(c)).collect();
+    let mut i = levels.len();
+    while i > 0 && matches!(original[i - 1], BidiClass::WS | BidiClass::S) {
+        levels[i - 1] = para;
+        i -= 1;
+    }
+    levels
 }
 
 /// Visual order: indices into the char sequence in display order (rule L2).
-/// Trailing whitespace handling (L1) is left to line layout.
+/// Reordering is per paragraph: B separators stay in place and never
+/// migrate across a paragraph boundary.
 pub fn visual_order(text: &str, base: BaseDirection) -> Vec<usize> {
     let levels = bidi_levels(text, base);
+    let chars: Vec<char> = text.chars().collect();
     let mut order: Vec<usize> = (0..levels.len()).collect();
-    if levels.is_empty() {
-        return order;
-    }
-    let max_level = *levels.iter().max().unwrap();
-    let min_odd = levels.iter().filter(|l| *l % 2 == 1).min().copied();
-    if let Some(min_odd) = min_odd {
-        for level in (min_odd..=max_level).rev() {
-            let mut i = 0;
-            while i < order.len() {
-                if levels[order[i]] >= level {
-                    let start = i;
-                    while i < order.len() && levels[order[i]] >= level {
+    let mut seg_start = 0usize;
+    for seg_end in 0..=levels.len() {
+        if seg_end < levels.len() && bidi_class(chars[seg_end]) != BidiClass::B {
+            continue;
+        }
+        // L2 within [seg_start, seg_end).
+        let segment = &levels[seg_start..seg_end];
+        if let Some(min_odd) = segment.iter().filter(|l| *l % 2 == 1).min().copied() {
+            let max_level = *segment.iter().max().unwrap();
+            for level in (min_odd..=max_level).rev() {
+                let mut i = seg_start;
+                while i < seg_end {
+                    if levels[order[i]] >= level {
+                        let start = i;
+                        while i < seg_end && levels[order[i]] >= level {
+                            i += 1;
+                        }
+                        order[start..i].reverse();
+                    } else {
                         i += 1;
                     }
-                    order[start..i].reverse();
-                } else {
-                    i += 1;
                 }
             }
         }
+        seg_start = seg_end + 1;
     }
     order
 }
@@ -263,6 +349,35 @@ pub fn reorder_visual(text: &str, base: BaseDirection) -> String {
         .into_iter()
         .map(|i| chars[i])
         .collect()
+}
+
+/// Detected base direction of the first paragraph (P2/P3).
+pub fn base_direction(text: &str) -> BaseDirection {
+    for c in text.chars() {
+        match bidi_class(c) {
+            BidiClass::L => return BaseDirection::Ltr,
+            BidiClass::R | BidiClass::AL => return BaseDirection::Rtl,
+            BidiClass::B => break,
+            _ => {}
+        }
+    }
+    BaseDirection::Ltr
+}
+
+/// Maximal runs of equal level as `(level, char_start, char_end)`,
+/// in logical order — what a shaping/layout layer iterates.
+pub fn level_runs(text: &str, base: BaseDirection) -> Vec<(u8, usize, usize)> {
+    let levels = bidi_levels(text, base);
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < levels.len() {
+        let start = i;
+        while i < levels.len() && levels[i] == levels[start] {
+            i += 1;
+        }
+        runs.push((levels[start], start, i));
+    }
+    runs
 }
 
 /// True when the text contains any strong RTL character.
@@ -341,5 +456,63 @@ mod tests {
         // Forced RTL base: Latin at level 2... para=1, L -> 2.
         assert_eq!(bidi_levels("abc", BaseDirection::Rtl), vec![2, 2, 2]);
         assert_eq!(bidi_levels("אבג", BaseDirection::Ltr), vec![1, 1, 1]);
+    }
+    #[test]
+    fn marks_controls_and_scripts() {
+        assert_eq!(bidi_class('\u{200E}'), BidiClass::L);
+        assert_eq!(bidi_class('\u{200F}'), BidiClass::R);
+        assert_eq!(bidi_class('\u{0780}'), BidiClass::R); // Thaana
+        assert_eq!(bidi_class('\u{07C0}'), BidiClass::R); // NKo
+        assert_eq!(bidi_class('\u{0710}'), BidiClass::R); // Syriac
+        assert!(contains_rtl("\u{0780}"));
+        assert_eq!(base_direction("123 \u{05D0}"), BaseDirection::Rtl);
+        assert_eq!(base_direction("123 abc"), BaseDirection::Ltr);
+        assert_eq!(level_runs("abc", BaseDirection::Auto), vec![(0, 0, 3)]);
+    }
+
+    #[test]
+    fn paragraphs_and_trailing_space() {
+        // Second paragraph gets its own Auto direction.
+        let levels = bidi_levels("abc\n\u{05D0}\u{05D1}", BaseDirection::Auto);
+        assert_eq!(levels, vec![0, 0, 0, 0, 1, 1]);
+        let levels = bidi_levels("\u{05D0}\u{05D1}\nabc", BaseDirection::Auto);
+        assert_eq!(levels, vec![1, 1, 1, 0, 0, 0]);
+        // L1: trailing space in RTL paragraph stays level 1, and in
+        // LTR text with an RTL run the trailing space is level 0.
+        assert_eq!(
+            bidi_levels("abc \u{05D0} ", BaseDirection::Auto).last(),
+            Some(&0)
+        );
+    }
+
+    #[test]
+    fn visual_order_keeps_paragraphs_separate() {
+        // The newline must not be reversed into the RTL paragraph.
+        assert_eq!(
+            reorder_visual("\u{05D0}\u{05D1}\nabc", BaseDirection::Auto),
+            "\u{05D1}\u{05D0}\nabc"
+        );
+        assert_eq!(visual_order("a\nb", BaseDirection::Auto), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn visual_order_is_permutation() {
+        let mut state = 99u32;
+        let alphabet = ['a', ' ', '\u{05D0}', '\u{0627}', '1', '-', '\u{200D}', '\n'];
+        for _ in 0..100 {
+            let s: String = (0..30)
+                .map(|_| {
+                    state = state.wrapping_mul(1103515245).wrapping_add(12345);
+                    alphabet[(state >> 16) as usize % alphabet.len()]
+                })
+                .collect();
+            let mut order = visual_order(&s, BaseDirection::Auto);
+            order.sort_unstable();
+            assert_eq!(order, (0..s.chars().count()).collect::<Vec<_>>());
+            assert_eq!(
+                bidi_levels(&s, BaseDirection::Auto).len(),
+                s.chars().count()
+            );
+        }
     }
 }

@@ -56,6 +56,9 @@ fn parse_index(data: &[u8], at: usize) -> Result<Index> {
     }
     // Object data follows the offset array; offsets are 1-based.
     let data_at = offsets_at + (count + 1) * off_size - 1;
+    if offsets[0] == 0 || offsets.windows(2).any(|w| w[1] < w[0]) {
+        return Err(FontError::Malformed("CFF INDEX count/offset implausible"));
+    }
     let mut objects = Vec::with_capacity(count);
     for i in 0..count {
         let (start, end) = (data_at + offsets[i], data_at + offsets[i + 1]);
@@ -78,8 +81,14 @@ fn u16_at(data: &[u8], at: usize) -> Result<u16> {
 fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
     let mut entries = Vec::new();
     let mut stack: Vec<f32> = Vec::new();
+    // Hostile DICTs: cap entries/operands (real DICTs have dozens).
+    let mut budget = 4096usize;
     let mut i = 0usize;
     while i < data.len() {
+        budget = budget.saturating_sub(1);
+        if budget == 0 || stack.len() > 256 || entries.len() > 256 {
+            break;
+        }
         let b = data[i];
         match b {
             0..=21 => {
@@ -110,10 +119,14 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
                 // Real number, nibble encoded.
                 let mut text = String::new();
                 i += 1;
+                // Real-number nibble string is capped below.
                 'real: while i < data.len() {
                     let byte = data[i];
                     i += 1;
                     for nibble in [byte >> 4, byte & 0xF] {
+                        if text.len() > 64 {
+                            break 'real;
+                        }
                         match nibble {
                             0..=9 => text.push((b'0' + nibble) as char),
                             10 => text.push('.'),
@@ -125,7 +138,8 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
                         }
                     }
                 }
-                stack.push(text.parse().unwrap_or(0.0));
+                let v: f32 = text.parse().unwrap_or(0.0);
+                stack.push(if v.is_finite() { v } else { 0.0 });
             }
             32..=246 => {
                 stack.push(b as f32 - 139.0);
@@ -145,6 +159,17 @@ fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
         }
     }
     entries
+}
+
+/// DICT operand as a byte offset: must be finite, non-negative,
+/// integral-ish and inside the table (negative/huge f32 operands
+/// previously saturated silently to 0 / usize::MAX).
+fn dict_offset(dict: &[(u16, Vec<f32>)], op: u16, len: usize) -> Option<usize> {
+    let v = *dict_get(dict, op)?.first()?;
+    if !v.is_finite() || v < 0.0 || v > len as f32 {
+        return None;
+    }
+    Some(v as usize)
 }
 
 fn dict_get<'a>(dict: &'a [(u16, Vec<f32>)], op: u16) -> Option<&'a [f32]> {
@@ -202,10 +227,8 @@ impl Cff {
         let string_index = parse_index(data, top_index.end)?;
         let global_index = parse_index(data, string_index.end)?;
 
-        let charstrings_at = *dict_get(&top, 17)
-            .and_then(|v| v.first())
-            .ok_or(FontError::Malformed("CFF CharStrings offset missing"))?
-            as usize;
+        let charstrings_at = dict_offset(&top, 17, data.len())
+            .ok_or(FontError::Malformed("CFF CharStrings offset missing"))?;
         let charstrings = parse_index(data, charstrings_at)?.objects;
         if charstrings.is_empty() {
             return Err(FontError::Malformed("CFF CharStrings empty"));
@@ -215,8 +238,8 @@ impl Cff {
         // each FDArray Font DICT's Private (CID-keyed, e.g. Noto CJK).
         let mut local_subrs = Vec::new();
         let mut fd_select = Vec::new();
-        if let Some(fd_array_at) = dict_get(&top, 1236).and_then(|v| v.first()) {
-            let fd_index = parse_index(data, *fd_array_at as usize)?;
+        if let Some(fd_array_at) = dict_offset(&top, 1236, data.len()) {
+            let fd_index = parse_index(data, fd_array_at)?;
             for &(start, end) in &fd_index.objects {
                 let font_dict = parse_dict(&data[start..end]);
                 local_subrs.push(private_subrs(data, &font_dict)?);
@@ -224,8 +247,8 @@ impl Cff {
             if local_subrs.is_empty() {
                 return Err(FontError::Malformed("CFF FDArray empty"));
             }
-            if let Some(fd_select_at) = dict_get(&top, 1237).and_then(|v| v.first()) {
-                fd_select = parse_fd_select(data, *fd_select_at as usize, charstrings.len())?;
+            if let Some(fd_select_at) = dict_offset(&top, 1237, data.len()) {
+                fd_select = parse_fd_select(data, fd_select_at, charstrings.len())?;
             }
         } else {
             local_subrs.push(private_subrs(data, &top)?);
@@ -269,6 +292,7 @@ impl Cff {
             stem_count: 0,
             depth: 0,
             done: false,
+            ops: 0,
         };
         interp.run(start, end);
         interp.finish_contour();
@@ -292,6 +316,15 @@ fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, us
     let (Some(&size), Some(&offset)) = (private.first(), private.get(1)) else {
         return Ok(Vec::new());
     };
+    if !size.is_finite()
+        || !offset.is_finite()
+        || size < 0.0
+        || offset < 0.0
+        || size > data.len() as f32
+        || offset > data.len() as f32
+    {
+        return Err(FontError::Malformed("CFF Private DICT out of range"));
+    }
     let (size, offset) = (size as usize, offset as usize);
     let Some(private_bytes) = data.get(offset..offset.saturating_add(size)) else {
         return Err(FontError::Malformed("CFF Private DICT out of range"));
@@ -300,7 +333,14 @@ fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, us
     let Some(subrs_rel) = dict_get(&private_dict, 19).and_then(|v| v.first()) else {
         return Ok(Vec::new());
     };
-    Ok(parse_index(data, offset + *subrs_rel as usize)?.objects)
+    if !subrs_rel.is_finite() || *subrs_rel < 0.0 {
+        return Err(FontError::Malformed("CFF Subrs offset out of range"));
+    }
+    let at = offset
+        .checked_add(*subrs_rel as usize)
+        .filter(|at| *at <= data.len())
+        .ok_or(FontError::Malformed("CFF Subrs offset out of range"))?;
+    Ok(parse_index(data, at)?.objects)
 }
 
 /// FDSelect (format 0: one byte per glyph; format 3: ranges).
@@ -315,11 +355,19 @@ fn parse_fd_select(data: &[u8], at: usize, glyphs: usize) -> Result<Vec<u8>> {
         }
         3 => {
             let ranges = u16_at(data, at + 1)? as usize;
+            if ranges > glyphs + 1 {
+                return Err(FontError::Malformed("CFF FDSelect range count"));
+            }
             let mut pos = at + 3;
+            let mut prev_first: Option<usize> = None;
             for _ in 0..ranges {
                 let first = u16_at(data, pos)? as usize;
                 let fd = *data.get(pos + 2).ok_or(FontError::UnexpectedEof)?;
                 let next = u16_at(data, pos + 3)? as usize;
+                if next < first || prev_first.map_or(false, |p| first < p) {
+                    return Err(FontError::Malformed("CFF FDSelect ranges not monotonic"));
+                }
+                prev_first = Some(first);
                 for slot in select.iter_mut().take(next.min(glyphs)).skip(first) {
                     *slot = fd;
                 }
@@ -347,11 +395,16 @@ struct Interp<'a> {
     stem_count: usize,
     depth: u32,
     done: bool,
+    ops: usize,
 }
 
 impl Interp<'_> {
     fn run(&mut self, mut pc: usize, end: usize) {
         while pc < end && !self.done {
+            self.ops += 1;
+            if self.ops > 200_000 {
+                return; // hostile charstring work cap
+            }
             let b = self.data[pc];
             pc += 1;
             match b {
@@ -435,6 +488,10 @@ impl Interp<'_> {
     }
 
     fn move_to(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() || self.contours.len() > 4096 {
+            self.done = true;
+            return;
+        }
         self.finish_contour();
         self.x = x;
         self.y = y;
@@ -447,6 +504,10 @@ impl Interp<'_> {
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() || self.contour.len() > 65_536 {
+            self.done = true;
+            return;
+        }
         if !self.have_point {
             self.move_to(self.x, self.y);
         }
@@ -460,6 +521,14 @@ impl Interp<'_> {
     }
 
     fn curve_to(&mut self, c1: (f32, f32), c2: (f32, f32), end: (f32, f32)) {
+        if ![c1.0, c1.1, c2.0, c2.1, end.0, end.1]
+            .iter()
+            .all(|v| v.is_finite())
+            || self.contour.len() > 65_536
+        {
+            self.done = true;
+            return;
+        }
         if !self.have_point {
             self.move_to(self.x, self.y);
         }
@@ -906,4 +975,37 @@ fn flatten_cubic(
     let m = mid(d, e);
     flatten_cubic(p0, a, d, m, depth + 1, out);
     flatten_cubic(m, e, c, p3, depth + 1, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostile_cff_inputs() {
+        for data in [
+            &b""[..],
+            b"\x01",
+            b"\x02\x00\x04\x00",
+            b"\x01\x00\x04\x00\x00\x00",
+        ] {
+            assert!(Cff::parse(data).is_err());
+        }
+        // Truncations/mutations of a dict/index soup never panic.
+        let mut state = 7u32;
+        for _ in 0..200 {
+            let data: Vec<u8> = (0..256)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            let _ = parse_index(&data, 0);
+            let _ = parse_dict(&data);
+            let _ = Cff::parse(&data);
+        }
+        // Unbounded DICT operand stack is capped.
+        let dict = parse_dict(&vec![32u8; 100_000]);
+        assert!(dict.iter().all(|(_, v)| v.len() <= 257));
+    }
 }

@@ -48,16 +48,36 @@ pub mod time;
 /// Up-to-two-letter avatar initials drawn in a circle, from the
 /// display name, falling back to `fallback` (e.g. username), then
 /// `"?"`.
+/// Display-spoofing format characters (bidi overrides/isolates,
+/// zero-width, BOM) never belong in names, credentials or prompts
+/// shown on a login/lock surface.
+pub(crate) fn is_format_spoof(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
 pub fn initials_for(display_name: &str, fallback: &str) -> String {
+    // Only alphanumeric initials: a display name starting with a
+    // control/bidi/emoji character must not paint spoofing glyphs
+    // into the avatar, and uppercase expansion is capped at one
+    // scalar so initials stay at most two characters wide.
     let mut out = String::new();
-    for word in display_name.split_whitespace().take(2) {
-        if let Some(c) = word.chars().next() {
-            out.extend(c.to_uppercase());
+    for word in display_name.split_whitespace().take(4) {
+        if out.chars().count() >= 2 {
+            break;
+        }
+        if let Some(c) = word.chars().find(|c| c.is_alphanumeric()) {
+            if let Some(up) = c.to_uppercase().next() {
+                out.push(up);
+            }
         }
     }
     if out.is_empty() {
-        if let Some(c) = fallback.chars().next() {
-            out.extend(c.to_uppercase());
+        if let Some(c) = fallback.chars().find(|c| c.is_alphanumeric()) {
+            if let Some(up) = c.to_uppercase().next() {
+                out.push(up);
+            }
         }
     }
     if out.is_empty() {
@@ -84,6 +104,10 @@ impl NotificationPrivacy {
             NotificationPrivacy::HideBody => "Hide message text",
             NotificationPrivacy::HideAll => "Hide all notifications",
         }
+    }
+    /// The lock-screen default: bodies hidden until the user opts in.
+    pub fn safe_default() -> Self {
+        NotificationPrivacy::HideBody
     }
     pub fn next(self) -> Self {
         match self {
@@ -160,7 +184,7 @@ impl CredentialEntry {
     pub fn push(&mut self, c: char) -> bool {
         let ok = match self.kind {
             CredentialKind::Pin => c.is_ascii_digit(),
-            CredentialKind::Password => !c.is_control(),
+            CredentialKind::Password => !c.is_control() && !is_format_spoof(c),
         };
         if !ok || self.len >= self.kind.max_len() {
             return false;
@@ -225,16 +249,19 @@ impl LockoutPolicy {
         if failures <= self.free_attempts {
             return 0;
         }
+        // A hostile/buggy policy (non-positive or inverted bounds)
+        // must fail closed with a real delay, never with zero or a
+        // negative "lockout" that lets guessing continue.
+        let cap = self.max_secs.clamp(1, 86_400);
         let n = failures - self.free_attempts - 1;
-        // Saturating exponential backoff, capped.
-        let mut delay = self.base_secs.max(1);
+        let mut delay = self.base_secs.clamp(1, cap);
         for _ in 0..n.min(30) {
             delay = delay.saturating_mul(2);
-            if delay >= self.max_secs {
-                return self.max_secs;
+            if delay >= cap {
+                return cap;
             }
         }
-        delay.min(self.max_secs)
+        delay.min(cap)
     }
 }
 
@@ -247,7 +274,7 @@ pub struct LockoutState {
 impl LockoutState {
     pub fn remaining_secs(&self, now_unix: i64) -> i64 {
         self.locked_until_unix
-            .map(|until| (until - now_unix).max(0))
+            .map(|until| until.saturating_sub(now_unix).max(0))
             .unwrap_or(0)
     }
     pub fn is_locked_out(&self, now_unix: i64) -> bool {
@@ -257,10 +284,18 @@ impl LockoutState {
     /// locked out are refused by the controller before reaching
     /// here, so they never extend the lockout.
     pub fn record_failure(&mut self, policy: &LockoutPolicy, now_unix: i64) -> i64 {
+        // Attempts during an active lockout neither count nor
+        // extend it (enforced here, not left to the controller):
+        // otherwise an attacker can keep a victim locked out
+        // forever, and a buggy caller can inflate the counter.
+        let remaining = self.remaining_secs(now_unix);
+        if remaining > 0 {
+            return remaining;
+        }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         let delay = policy.delay_after(self.consecutive_failures);
         self.locked_until_unix = if delay > 0 {
-            Some(now_unix + delay)
+            Some(now_unix.saturating_add(delay))
         } else {
             None
         };
@@ -347,8 +382,12 @@ impl DemoAuthenticator {
 }
 
 impl Authenticator for DemoAuthenticator {
-    fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
-        if self.reject_all {
+    fn verify(&mut self, ctx: &AuthContext<'_>) -> AuthOutcome {
+        if self.reject_all
+            || ctx.user_id.trim().is_empty()
+            || ctx.entry_len < ctx.kind.min_len()
+            || ctx.entry_len > ctx.kind.max_len()
+        {
             AuthOutcome::Rejected
         } else {
             AuthOutcome::Accepted
@@ -414,6 +453,97 @@ mod tests {
         assert_eq!(demo.verify(&ctx), AuthOutcome::Rejected);
         demo.reject_all = false;
         assert_eq!(demo.verify(&ctx), AuthOutcome::Accepted);
+    }
+
+    #[test]
+    fn hostile_policy_and_clock_fail_closed() {
+        for policy in [
+            LockoutPolicy {
+                free_attempts: 0,
+                base_secs: 0,
+                max_secs: 0,
+            },
+            LockoutPolicy {
+                free_attempts: 0,
+                base_secs: -5,
+                max_secs: -1,
+            },
+            LockoutPolicy {
+                free_attempts: 1,
+                base_secs: i64::MAX,
+                max_secs: i64::MAX,
+            },
+            LockoutPolicy {
+                free_attempts: 0,
+                base_secs: 100,
+                max_secs: 10,
+            },
+        ] {
+            assert!(policy.delay_after(50) >= 1, "{policy:?}");
+            assert!(policy.delay_after(50) <= 86_400, "{policy:?}");
+        }
+        let p = LockoutPolicy::default();
+        let mut s = LockoutState {
+            consecutive_failures: 9,
+            locked_until_unix: Some(i64::MAX),
+        };
+        assert_eq!(s.remaining_secs(i64::MIN), i64::MAX);
+        // Failure during lockout does not extend or count.
+        let before = s;
+        assert!(s.record_failure(&p, 1_000) > 0);
+        assert_eq!(s, before);
+        // Overflow-safe lockout end.
+        let mut s = LockoutState::default();
+        for _ in 0..10 {
+            s.record_failure(&p, i64::MAX - 10);
+            s.locked_until_unix = None;
+        }
+        s.record_failure(&p, i64::MAX - 10);
+        assert_eq!(s.locked_until_unix, Some(i64::MAX));
+    }
+
+    #[test]
+    fn demo_never_accepts_unsubmittable_or_anonymous() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        for ctx in [
+            AuthContext {
+                user_id: "",
+                session_id: None,
+                kind: CredentialKind::Password,
+                entry_len: 8,
+            },
+            AuthContext {
+                user_id: "u",
+                session_id: None,
+                kind: CredentialKind::Pin,
+                entry_len: 3,
+            },
+            AuthContext {
+                user_id: "u",
+                session_id: None,
+                kind: CredentialKind::Pin,
+                entry_len: 99,
+            },
+            AuthContext {
+                user_id: "  ",
+                session_id: None,
+                kind: CredentialKind::Password,
+                entry_len: 8,
+            },
+        ] {
+            assert_eq!(demo.verify(&ctx), AuthOutcome::Rejected);
+        }
+        // Bidi/zero-width spoofing chars are not credential input.
+        let mut e = CredentialEntry::new(CredentialKind::Password);
+        for c in ['\u{202e}', '\u{200b}', '\u{feff}', '\u{7f}'] {
+            assert!(!e.push(c), "{c:?}");
+        }
+        assert_eq!(initials_for("\u{202e}evil Name", ""), "EN");
+        assert_eq!(initials_for("ßeta", ""), "S");
+        assert_eq!(
+            NotificationPrivacy::safe_default(),
+            NotificationPrivacy::HideBody
+        );
     }
 
     #[test]

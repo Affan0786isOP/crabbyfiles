@@ -38,6 +38,16 @@
 pub const MIN_CHALLENGE_LEN: usize = 16;
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
+/// Bounds for every caller/peer-supplied collection and string.
+/// WebAuthn objects are small; anything larger is hostile or a bug
+/// and must not drive unbounded allocation on a login surface.
+pub const MAX_CHALLENGE_LEN: usize = 256;
+pub const MAX_CREDENTIAL_ID_LEN: usize = 1023;
+pub const MAX_CREDENTIALS: usize = 256;
+pub const MAX_AUTHENTICATOR_DATA_LEN: usize = 64 * 1024;
+pub const MAX_CLIENT_DATA_LEN: usize = 16 * 1024;
+pub const MAX_BASE64URL_LEN: usize = 16 * 1024;
+pub const MAX_NAME_LEN: usize = 256;
 
 // ------------------------------------------------------------ base64url
 
@@ -63,9 +73,29 @@ pub fn base64url_encode(data: &[u8]) -> String {
 }
 
 pub fn base64url_decode(text: &str) -> Result<Vec<u8>, PasskeyError> {
+    if text.len() > MAX_BASE64URL_LEN {
+        return Err(PasskeyError::Malformed("base64url input too long".into()));
+    }
+    // Padding, when present, must be exactly the canonical count:
+    // accepting arbitrary trailing '=' lets two different strings
+    // decode to the same credential id / challenge.
+    let padding = text.len() - text.trim_end_matches('=').len();
     let cleaned = text.trim_end_matches('=');
-    if cleaned.len() % 4 == 1 {
-        return Err(PasskeyError::Malformed("base64url length mod 4 = 1".into()));
+    let canonical_padding = match cleaned.len() % 4 {
+        0 => 0,
+        2 => 2,
+        3 => 1,
+        _ => return Err(PasskeyError::Malformed("base64url length mod 4 = 1".into())),
+    };
+    if padding != 0 && padding != canonical_padding {
+        return Err(PasskeyError::Malformed(
+            "base64url padding is not canonical".into(),
+        ));
+    }
+    if cleaned.contains('=') {
+        return Err(PasskeyError::Malformed(
+            "base64url padding in middle of input".into(),
+        ));
     }
     let mut values = Vec::with_capacity(cleaned.len());
     for c in cleaned.bytes() {
@@ -75,14 +105,23 @@ pub fn base64url_decode(text: &str) -> Result<Vec<u8>, PasskeyError> {
             b'0'..=b'9' => c - b'0' + 52,
             b'-' => 62,
             b'_' => 63,
-            _ => {
-                return Err(PasskeyError::Malformed(format!(
-                    "character {:?} is not base64url",
-                    c as char
-                )))
-            }
+            _ => return Err(PasskeyError::Malformed("character is not base64url".into())),
         };
         values.push(value);
+    }
+    // Non-canonical trailing bits (e.g. "Zh" for "f") are refused:
+    // one byte string must have exactly one accepted encoding.
+    if let Some(&last) = values.last() {
+        let spare_bits = match values.len() % 4 {
+            2 => 4,
+            3 => 2,
+            _ => 0,
+        };
+        if spare_bits > 0 && last & ((1u8 << spare_bits) - 1) != 0 {
+            return Err(PasskeyError::Malformed(
+                "base64url trailing bits are not zero".into(),
+            ));
+        }
     }
     let mut out = Vec::with_capacity(values.len() * 3 / 4);
     for chunk in values.chunks(4) {
@@ -288,15 +327,38 @@ impl RelyingParty {
         }
         if !id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
         {
             return Err(PasskeyError::Validation(
-                "RP id contains characters outside [a-z0-9-.]".into(),
+                "RP id must be a lowercase ASCII domain (punycode for IDN)".into(),
             ));
         }
-        if self.name.trim().is_empty() {
-            return Err(PasskeyError::Validation("RP name must not be empty".into()));
+        for label in id.split('.') {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+            {
+                return Err(PasskeyError::Validation(
+                    "RP id has an invalid DNS label".into(),
+                ));
+            }
         }
+        // An IP literal or all-numeric name is not a registrable
+        // domain and cannot be an RP id; "localhost" is the one
+        // single-label exception (development secure context).
+        let labels: Vec<&str> = id.split('.').collect();
+        if id != "localhost"
+            && (labels.len() < 2
+                || labels
+                    .last()
+                    .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return Err(PasskeyError::Validation(
+                "RP id must be a domain name, not an IP or single label".into(),
+            ));
+        }
+        validate_display_name(&self.name, "RP name")?;
         Ok(())
     }
     /// Whether an origin (`https://login.example.com`) is within
@@ -304,20 +366,63 @@ impl RelyingParty {
     /// of it, over HTTPS (or http on localhost for development,
     /// matching WebAuthn secure-context rules).
     pub fn origin_in_scope(&self, origin: &str) -> bool {
-        let (scheme, host) = match origin.split_once("://") {
-            Some((scheme, rest)) => {
-                let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
-                (scheme, host)
-            }
-            None => return false,
+        // A serialized origin is exactly scheme "://" host [":" port]:
+        // no userinfo, path, query, fragment, backslash or percent
+        // tricks. Anything else is not an origin a browser produced
+        // and is refused rather than reinterpreted.
+        if origin.len() > 512
+            || origin
+                .chars()
+                .any(|c| c.is_control() || crate::is_format_spoof(c) || c == '\\' || c == '%')
+        {
+            return false;
+        }
+        let Some((scheme, authority)) = origin.split_once("://") else {
+            return false;
         };
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@', ' ', '\t']) {
+            return false;
+        }
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port) = port {
+            // Canonical decimal port, no leading zeros, in range;
+            // the default port must be omitted in a serialized
+            // origin, so an explicit one is non-canonical input.
+            if port.is_empty()
+                || (port.len() > 1 && port.starts_with('0'))
+                || !port.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            match port.parse::<u32>() {
+                Ok(443) if scheme == "https" => return false,
+                Ok(80) if scheme == "http" => return false,
+                Ok(1..=65535) => {}
+                _ => return false,
+            }
+        }
+        if host.is_empty() || host.ends_with('.') || !host.is_ascii() {
+            return false;
+        }
         let host = host.to_ascii_lowercase();
         let rp = self.id.to_ascii_lowercase();
+        if (RelyingParty {
+            id: host.clone(),
+            name: "x".into(),
+        })
+        .validate()
+        .is_err()
+        {
+            return false;
+        }
         let host_ok = host == rp || host.ends_with(&format!(".{rp}"));
         if !host_ok {
             return false;
         }
-        scheme == "https" || (scheme == "http" && (host == "localhost" || rp == "localhost"))
+        scheme == "https" || (scheme == "http" && host == "localhost" && rp == "localhost")
     }
 }
 
@@ -334,10 +439,59 @@ impl CredentialDescriptor {
 }
 
 fn validate_challenge(challenge: &[u8]) -> PasskeyResult<()> {
-    if challenge.len() < MIN_CHALLENGE_LEN {
+    if challenge.len() < MIN_CHALLENGE_LEN || challenge.len() > MAX_CHALLENGE_LEN {
         return Err(PasskeyError::Validation(format!(
-            "challenge must be at least {MIN_CHALLENGE_LEN} bytes from a CSPRNG"
+            "challenge must be {MIN_CHALLENGE_LEN}..={MAX_CHALLENGE_LEN} bytes from a CSPRNG"
         )));
+    }
+    // A constant challenge is not a challenge: it proves the
+    // caller did not use a CSPRNG (or zeroed the buffer).
+    if challenge.iter().all(|b| *b == challenge[0]) {
+        return Err(PasskeyError::Validation(
+            "challenge is constant; it must come from a CSPRNG".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_display_name(name: &str, what: &str) -> PasskeyResult<()> {
+    if name.trim().is_empty()
+        || name.len() > MAX_NAME_LEN
+        || name
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_spoof(c))
+    {
+        return Err(PasskeyError::Validation(format!(
+            "{what} must be 1..={MAX_NAME_LEN} bytes without control/format characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_descriptors(list: &[CredentialDescriptor], what: &str) -> PasskeyResult<()> {
+    if list.len() > MAX_CREDENTIALS {
+        return Err(PasskeyError::Validation(format!(
+            "{what} exceeds {MAX_CREDENTIALS} credentials"
+        )));
+    }
+    for (i, d) in list.iter().enumerate() {
+        if d.id.is_empty() || d.id.len() > MAX_CREDENTIAL_ID_LEN {
+            return Err(PasskeyError::Validation(format!(
+                "{what} credential id length out of range"
+            )));
+        }
+        if list[..i].iter().any(|o| o.id == d.id) {
+            return Err(PasskeyError::Validation(format!(
+                "{what} contains a duplicate credential id"
+            )));
+        }
+        for (j, t) in d.transports.iter().enumerate() {
+            if d.transports[..j].contains(t) {
+                return Err(PasskeyError::Validation(
+                    "duplicate authenticator transport".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -403,16 +557,19 @@ impl CreationOptions {
                 "user id must be 1..=64 bytes (opaque, not an email)".into(),
             ));
         }
-        if self.user_name.trim().is_empty() {
+        validate_display_name(&self.user_name, "user name")?;
+        validate_display_name(&self.user_display_name, "user display name")?;
+        if self.algorithms.is_empty() || self.algorithms.len() > 8 {
             return Err(PasskeyError::Validation(
-                "user name must not be empty".into(),
+                "1..=8 COSE algorithms are required".into(),
             ));
         }
-        if self.algorithms.is_empty() {
-            return Err(PasskeyError::Validation(
-                "at least one COSE algorithm is required".into(),
-            ));
+        for (i, a) in self.algorithms.iter().enumerate() {
+            if self.algorithms[..i].contains(a) {
+                return Err(PasskeyError::Validation("duplicate COSE algorithm".into()));
+            }
         }
+        validate_descriptors(&self.exclude_credentials, "excludeCredentials")?;
         Ok(())
     }
     pub fn challenge_base64url(&self) -> String {
@@ -451,7 +608,8 @@ impl RequestOptions {
         }
         .validate()?;
         validate_challenge(&self.challenge)?;
-        validate_timeout(self.timeout_ms)
+        validate_timeout(self.timeout_ms)?;
+        validate_descriptors(&self.allow_credentials, "allowCredentials")
     }
     pub fn is_discoverable_flow(&self) -> bool {
         self.allow_credentials.is_empty()
@@ -486,6 +644,11 @@ pub struct AttestedCredentialData {
 }
 
 pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData> {
+    if bytes.len() > MAX_AUTHENTICATOR_DATA_LEN {
+        return Err(PasskeyError::Malformed(
+            "authenticator data exceeds size cap".into(),
+        ));
+    }
     // rpIdHash(32) + flags(1) + signCount(4) is the minimum.
     if bytes.len() < 37 {
         return Err(PasskeyError::Malformed(format!(
@@ -499,6 +662,24 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
     let sign_count = u32::from_be_bytes(bytes[33..37].try_into().unwrap());
     let has_attested = flags & 0x40 != 0;
     let has_extensions = flags & 0x80 != 0;
+    // Reserved flag bits (0x02, 0x20) must be zero; backup state
+    // without backup eligibility is contradictory. Both mean the
+    // blob was not produced by a conforming authenticator.
+    if flags & 0x22 != 0 {
+        return Err(PasskeyError::Malformed(
+            "authenticator data has reserved flag bits set".into(),
+        ));
+    }
+    if flags & 0x10 != 0 && flags & 0x08 == 0 {
+        return Err(PasskeyError::Malformed(
+            "backed-up flag set without backup-eligibility".into(),
+        ));
+    }
+    if has_extensions && !has_attested && bytes.len() == 37 {
+        return Err(PasskeyError::Malformed(
+            "extension flag set but no extension bytes present".into(),
+        ));
+    }
     let mut attested = None;
     if has_attested {
         // AAGUID(16) + credentialIdLength(2) + credentialId + COSE key.
@@ -510,7 +691,7 @@ pub fn parse_authenticator_data(bytes: &[u8]) -> PasskeyResult<AuthenticatorData
         let mut aaguid = [0u8; 16];
         aaguid.copy_from_slice(&bytes[37..53]);
         let id_len = u16::from_be_bytes(bytes[53..55].try_into().unwrap()) as usize;
-        if id_len == 0 || id_len > 1023 {
+        if id_len == 0 || id_len > MAX_CREDENTIAL_ID_LEN {
             return Err(PasskeyError::Malformed(format!(
                 "implausible credential id length {id_len}"
             )));
@@ -562,6 +743,11 @@ pub fn check_authenticator_data_policy(
     expected_rp_id_hash: &[u8; 32],
     user_verification: UserVerification,
 ) -> PasskeyResult<()> {
+    if expected_rp_id_hash.iter().all(|b| *b == 0) {
+        return Err(PasskeyError::Validation(
+            "expected rpIdHash is all zero; caller did not compute it".into(),
+        ));
+    }
     if &data.rp_id_hash != expected_rp_id_hash {
         return Err(PasskeyError::Validation(
             "rpIdHash does not match the relying party".into(),
@@ -635,69 +821,293 @@ pub fn build_client_data_json(
     )
 }
 
-/// Extract a string field from the flat clientDataJSON object.
-/// Deliberately narrow: this parses the one shape WebAuthn
-/// defines, it is not a general JSON parser, and anything it
-/// cannot understand is an error rather than a guess.
-fn json_string_field<'a>(json: &'a str, field: &str) -> PasskeyResult<String> {
-    let needle = format!("\"{field}\"");
-    let start = json
-        .find(&needle)
-        .ok_or_else(|| PasskeyError::Malformed(format!("clientDataJSON missing {field}")))?;
-    let rest = &json[start + needle.len()..];
-    let rest = rest
-        .trim_start()
-        .strip_prefix(':')
-        .ok_or_else(|| PasskeyError::Malformed(format!("clientDataJSON {field} malformed")))?
-        .trim_start();
-    let rest = rest
-        .strip_prefix('"')
-        .ok_or_else(|| PasskeyError::Malformed(format!("clientDataJSON {field} not a string")))?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    loop {
-        match chars.next() {
-            None => {
-                return Err(PasskeyError::Malformed(
-                    "clientDataJSON string unterminated".into(),
-                ))
-            }
-            Some('"') => return Ok(out),
-            Some('\\') => match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('/') => out.push('/'),
-                Some(other) => {
-                    return Err(PasskeyError::Malformed(format!(
-                        "clientDataJSON escape \\{other} not supported"
-                    )))
+/// Strict parser for the one JSON shape WebAuthn defines for
+/// clientDataJSON: a flat object whose values are strings, a
+/// boolean (`crossOrigin`), or the nested flat `tokenBinding`
+/// object. Duplicate keys, unknown value shapes, raw control
+/// characters, trailing garbage and oversized input are errors,
+/// never guesses. (The previous substring search let a crafted
+/// origin string spoof `crossOrigin` and let duplicate
+/// `challenge` fields disagree with other parsers.)
+struct ClientDataParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum JsonValue {
+    Str(String),
+    Bool(bool),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl<'a> ClientDataParser<'a> {
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+    fn peek(&mut self) -> PasskeyResult<u8> {
+        self.ws();
+        self.bytes
+            .get(self.pos)
+            .copied()
+            .ok_or_else(|| PasskeyError::Malformed("clientDataJSON truncated".into()))
+    }
+    fn expect(&mut self, b: u8) -> PasskeyResult<()> {
+        if self.peek()? == b {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(PasskeyError::Malformed(
+                "clientDataJSON structure invalid".into(),
+            ))
+        }
+    }
+    fn literal(&mut self, lit: &str) -> PasskeyResult<()> {
+        self.ws();
+        if self.bytes[self.pos..].starts_with(lit.as_bytes()) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(PasskeyError::Malformed(
+                "clientDataJSON literal invalid".into(),
+            ))
+        }
+    }
+    fn hex4(&mut self) -> PasskeyResult<u32> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(PasskeyError::Malformed(
+                "clientDataJSON \\u truncated".into(),
+            ));
+        }
+        let mut v = 0u32;
+        for i in 0..4 {
+            let d = (self.bytes[self.pos + i] as char)
+                .to_digit(16)
+                .ok_or_else(|| PasskeyError::Malformed("clientDataJSON \\u invalid".into()))?;
+            v = v * 16 + d;
+        }
+        self.pos += 4;
+        Ok(v)
+    }
+    fn string(&mut self) -> PasskeyResult<String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        loop {
+            let b = *self.bytes.get(self.pos).ok_or_else(|| {
+                PasskeyError::Malformed("clientDataJSON string unterminated".into())
+            })?;
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = *self.bytes.get(self.pos).ok_or_else(|| {
+                        PasskeyError::Malformed("clientDataJSON escape truncated".into())
+                    })?;
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hi = self.hex4()?;
+                            let cp = if (0xD800..0xDC00).contains(&hi) {
+                                if self.bytes[self.pos..].starts_with(b"\\u") {
+                                    self.pos += 2;
+                                    let lo = self.hex4()?;
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return Err(PasskeyError::Malformed(
+                                            "clientDataJSON lone surrogate".into(),
+                                        ));
+                                    }
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                } else {
+                                    return Err(PasskeyError::Malformed(
+                                        "clientDataJSON lone surrogate".into(),
+                                    ));
+                                }
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return Err(PasskeyError::Malformed(
+                                    "clientDataJSON lone surrogate".into(),
+                                ));
+                            } else {
+                                hi
+                            };
+                            out.push(char::from_u32(cp).ok_or_else(|| {
+                                PasskeyError::Malformed("clientDataJSON bad codepoint".into())
+                            })?);
+                        }
+                        _ => {
+                            return Err(PasskeyError::Malformed(
+                                "clientDataJSON escape invalid".into(),
+                            ))
+                        }
+                    }
                 }
-                None => {
+                0x00..=0x1f => {
                     return Err(PasskeyError::Malformed(
-                        "clientDataJSON escape truncated".into(),
+                        "clientDataJSON raw control character in string".into(),
                     ))
                 }
-            },
-            Some(c) => out.push(c),
+                _ => {
+                    // Whole UTF-8 scalar (input is &str, already valid).
+                    let start = self.pos - 1;
+                    let len = if b < 0x80 {
+                        1
+                    } else if b >> 5 == 0b110 {
+                        2
+                    } else if b >> 4 == 0b1110 {
+                        3
+                    } else {
+                        4
+                    };
+                    let end = (start + len).min(self.bytes.len());
+                    let s = std::str::from_utf8(&self.bytes[start..end]).map_err(|_| {
+                        PasskeyError::Malformed("clientDataJSON invalid UTF-8".into())
+                    })?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+            if out.len() > 4096 {
+                return Err(PasskeyError::Malformed(
+                    "clientDataJSON string too long".into(),
+                ));
+            }
+        }
+    }
+    fn value(&mut self, depth: usize) -> PasskeyResult<JsonValue> {
+        match self.peek()? {
+            b'"' => Ok(JsonValue::Str(self.string()?)),
+            b't' => {
+                self.literal("true")?;
+                Ok(JsonValue::Bool(true))
+            }
+            b'f' => {
+                self.literal("false")?;
+                Ok(JsonValue::Bool(false))
+            }
+            b'{' if depth == 0 => Ok(JsonValue::Object(self.object(depth + 1)?)),
+            _ => Err(PasskeyError::Malformed(
+                "clientDataJSON value shape not allowed".into(),
+            )),
+        }
+    }
+    fn object(&mut self, depth: usize) -> PasskeyResult<Vec<(String, JsonValue)>> {
+        self.expect(b'{')?;
+        let mut fields: Vec<(String, JsonValue)> = Vec::new();
+        if self.peek()? == b'}' {
+            self.pos += 1;
+            return Ok(fields);
+        }
+        loop {
+            if fields.len() >= 16 {
+                return Err(PasskeyError::Malformed(
+                    "clientDataJSON has too many fields".into(),
+                ));
+            }
+            let key = self.string()?;
+            if key.len() > 64 || fields.iter().any(|(k, _)| *k == key) {
+                return Err(PasskeyError::Malformed(
+                    "clientDataJSON duplicate or oversized key".into(),
+                ));
+            }
+            self.expect(b':')?;
+            let value = self.value(depth)?;
+            fields.push((key, value));
+            match self.peek()? {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    return Ok(fields);
+                }
+                _ => {
+                    return Err(PasskeyError::Malformed(
+                        "clientDataJSON structure invalid".into(),
+                    ))
+                }
+            }
         }
     }
 }
 
 pub fn parse_client_data_json(json: &str) -> PasskeyResult<ClientData> {
-    let type_value = json_string_field(json, "type")?;
-    let ceremony = match type_value.as_str() {
-        "webauthn.create" => CeremonyType::Create,
-        "webauthn.get" => CeremonyType::Get,
-        other => {
-            return Err(PasskeyError::Malformed(format!(
-                "clientDataJSON type {other} is not a WebAuthn ceremony"
-            )))
+    if json.len() > MAX_CLIENT_DATA_LEN {
+        return Err(PasskeyError::Malformed("clientDataJSON too long".into()));
+    }
+    let mut parser = ClientDataParser {
+        bytes: json.as_bytes(),
+        pos: 0,
+    };
+    let fields = parser.object(0)?;
+    parser.ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(PasskeyError::Malformed(
+            "clientDataJSON trailing bytes".into(),
+        ));
+    }
+    let get_str = |name: &str| -> PasskeyResult<&str> {
+        match fields.iter().find(|(k, _)| k == name) {
+            Some((_, JsonValue::Str(s))) => Ok(s),
+            Some(_) => Err(PasskeyError::Malformed(format!(
+                "clientDataJSON {name} is not a string"
+            ))),
+            None => Err(PasskeyError::Malformed(format!(
+                "clientDataJSON missing {name}"
+            ))),
         }
     };
-    let challenge = base64url_decode(&json_string_field(json, "challenge")?)?;
-    let origin = json_string_field(json, "origin")?;
-    let cross_origin =
-        json.contains("\"crossOrigin\":true") || json.contains("\"crossOrigin\": true");
+    // Only the fields WebAuthn defines; anything else means this
+    // was not produced by a conforming client.
+    for (key, value) in &fields {
+        match (key.as_str(), value) {
+            ("type" | "challenge" | "origin", JsonValue::Str(_)) => {}
+            ("crossOrigin", JsonValue::Bool(_)) => {}
+            ("tokenBinding", JsonValue::Object(inner)) => {
+                for (k, v) in inner {
+                    match (k.as_str(), v) {
+                        ("status" | "id", JsonValue::Str(_)) => {}
+                        _ => {
+                            return Err(PasskeyError::Malformed(
+                                "clientDataJSON tokenBinding shape invalid".into(),
+                            ))
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(PasskeyError::Malformed(
+                    "clientDataJSON has an unknown field".into(),
+                ))
+            }
+        }
+    }
+    let ceremony = match get_str("type")? {
+        "webauthn.create" => CeremonyType::Create,
+        "webauthn.get" => CeremonyType::Get,
+        _ => {
+            return Err(PasskeyError::Malformed(
+                "clientDataJSON type is not a WebAuthn ceremony".into(),
+            ))
+        }
+    };
+    let challenge = base64url_decode(get_str("challenge")?)?;
+    validate_challenge(&challenge)?;
+    let origin = get_str("origin")?.to_string();
+    let cross_origin = matches!(
+        fields.iter().find(|(k, _)| k == "crossOrigin"),
+        Some((_, JsonValue::Bool(true)))
+    );
     Ok(ClientData {
         ceremony,
         challenge,
@@ -719,16 +1129,25 @@ pub fn check_client_data(
             "clientDataJSON ceremony type mismatch".into(),
         ));
     }
-    if data.challenge != expected_challenge {
+    // Lengths are public; content compare does not early-exit.
+    let mut diff = data.challenge.len() ^ expected_challenge.len();
+    for i in 0..data.challenge.len().max(expected_challenge.len()) {
+        diff |= usize::from(
+            data.challenge.get(i).copied().unwrap_or(0)
+                ^ expected_challenge.get(i).copied().unwrap_or(0),
+        );
+    }
+    if diff != 0 {
         return Err(PasskeyError::Validation(
             "clientDataJSON challenge does not echo the issued challenge".into(),
         ));
     }
     if !rp.origin_in_scope(&data.origin) {
-        return Err(PasskeyError::Validation(format!(
-            "origin {} is outside RP id {}",
-            data.origin, rp.id
-        )));
+        // No origin/RP interpolation: both are attacker-influenced
+        // strings and this error may be logged or displayed.
+        return Err(PasskeyError::Validation(
+            "origin is outside the RP id scope".into(),
+        ));
     }
     Ok(())
 }
@@ -794,8 +1213,37 @@ impl PasskeyRegistry {
             .collect()
     }
     pub fn register(&mut self, credential: RegisteredPasskey) -> PasskeyResult<()> {
-        if credential.credential_id.is_empty() {
-            return Err(PasskeyError::Validation("credential id is empty".into()));
+        if credential.credential_id.is_empty()
+            || credential.credential_id.len() > MAX_CREDENTIAL_ID_LEN
+        {
+            return Err(PasskeyError::Validation(
+                "credential id length out of range".into(),
+            ));
+        }
+        if self.credentials.len() >= MAX_CREDENTIALS {
+            return Err(PasskeyError::Validation("passkey registry is full".into()));
+        }
+        RelyingParty {
+            id: credential.rp_id.clone(),
+            name: "x".into(),
+        }
+        .validate()?;
+        validate_display_name(&credential.user_name, "user name")?;
+        if credential.created_unix < 0
+            || credential
+                .last_used_unix
+                .is_some_and(|u| u < credential.created_unix)
+        {
+            return Err(PasskeyError::Validation(
+                "credential timestamps are inconsistent".into(),
+            ));
+        }
+        for (i, tr) in credential.transports.iter().enumerate() {
+            if credential.transports[..i].contains(tr) {
+                return Err(PasskeyError::Validation(
+                    "duplicate authenticator transport".into(),
+                ));
+            }
         }
         if self
             .credentials
@@ -835,6 +1283,14 @@ impl PasskeyRegistry {
             .iter_mut()
             .find(|c| c.credential_id == credential_id)
             .ok_or_else(|| PasskeyError::Validation("unknown credential".into()))?;
+        if now_unix < credential.created_unix
+            || credential.last_used_unix.is_some_and(|u| now_unix < u)
+        {
+            // Clock rollback must not rewrite last-used history.
+            return Err(PasskeyError::Validation(
+                "assertion time precedes credential history".into(),
+            ));
+        }
         let previous = credential.sign_count;
         let verdict = if previous == 0 && presented_sign_count == 0 {
             SignCountVerdict::Ok // authenticator without counter support
@@ -869,7 +1325,7 @@ pub enum CeremonyState {
 /// One ceremony's lifecycle. The challenge is single-use: once the
 /// ceremony completes, fails or expires, the same challenge can
 /// never be presented again.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Ceremony {
     pub kind: CeremonyType,
     pub rp_id: String,
@@ -877,6 +1333,17 @@ pub struct Ceremony {
     issued_unix: i64,
     timeout_ms: u64,
     state: CeremonyState,
+}
+
+impl std::fmt::Debug for Ceremony {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ceremony")
+            .field("kind", &self.kind)
+            .field("rp_id", &self.rp_id)
+            .field("challenge", &"<redacted>")
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 impl Ceremony {
@@ -889,6 +1356,16 @@ impl Ceremony {
     ) -> PasskeyResult<Self> {
         validate_challenge(&challenge)?;
         validate_timeout(timeout_ms)?;
+        RelyingParty {
+            id: rp_id.to_string(),
+            name: "x".into(),
+        }
+        .validate()?;
+        if now_unix < 0 {
+            return Err(PasskeyError::Validation(
+                "ceremony issue time is negative".into(),
+            ));
+        }
         Ok(Self {
             kind,
             rp_id: rp_id.to_string(),
@@ -905,14 +1382,30 @@ impl Ceremony {
         &self.challenge
     }
     fn check_live(&mut self, now_unix: i64) -> PasskeyResult<()> {
+        // A clock set backwards must not keep a challenge alive
+        // forever: time before issuance is expiry, fail closed.
+        if now_unix < self.issued_unix {
+            self.state = CeremonyState::Expired;
+            self.wipe_challenge();
+            return Err(PasskeyError::Expired);
+        }
         let elapsed_ms = now_unix
             .saturating_sub(self.issued_unix)
             .saturating_mul(1000);
         if elapsed_ms > self.timeout_ms as i64 {
             self.state = CeremonyState::Expired;
+            self.wipe_challenge();
             return Err(PasskeyError::Expired);
         }
         Ok(())
+    }
+    fn wipe_challenge(&mut self) {
+        for b in self.challenge.iter_mut() {
+            // SAFETY: uniquely borrowed byte.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        self.challenge.clear();
+        self.challenge.shrink_to_fit();
     }
     pub fn begin_authenticator(&mut self, now_unix: i64) -> PasskeyResult<()> {
         if self.state != CeremonyState::ChallengeIssued {
@@ -934,6 +1427,8 @@ impl Ceremony {
         }
         self.check_live(now_unix)?;
         self.state = CeremonyState::Completed;
+        // Single-use: the challenge does not survive completion.
+        self.wipe_challenge();
         Ok(())
     }
     pub fn fail(&mut self) {
@@ -942,6 +1437,7 @@ impl Ceremony {
             CeremonyState::ChallengeIssued | CeremonyState::AwaitingAuthenticator
         ) {
             self.state = CeremonyState::Failed;
+            self.wipe_challenge();
         }
     }
 }
@@ -989,8 +1485,20 @@ pub fn verify_assertion_signature(
     _cose_public_key: &[u8],
     _authenticator_data: &[u8],
     _client_data_hash: &[u8; 32],
-    _signature: &[u8],
+    signature: &[u8],
 ) -> PasskeyResult<()> {
+    if _cose_public_key.is_empty()
+        || _cose_public_key.len() > 4096
+        || _authenticator_data.len() < 37
+        || _authenticator_data.len() > MAX_AUTHENTICATOR_DATA_LEN
+        || signature.is_empty()
+        || signature.len() > 1024
+        || _client_data_hash.iter().all(|b| *b == 0)
+    {
+        return Err(PasskeyError::Malformed(
+            "assertion inputs out of bounds".into(),
+        ));
+    }
     Err(PasskeyError::NotImplemented(
         "passkey assertion signature verification (COSE key parsing + ECDSA/EdDSA verify)",
     ))
@@ -1060,18 +1568,19 @@ mod tests {
 
     #[test]
     fn creation_and_request_options_validate() {
-        let opts = CreationOptions::new(rp(), vec![1, 2, 3, 4], "roshan", vec![7u8; 32]).unwrap();
+        let opts =
+            CreationOptions::new(rp(), vec![1, 2, 3, 4], "roshan", (0..32u8).collect()).unwrap();
         assert_eq!(opts.algorithms[0], CoseAlgorithm::Es256);
         assert!(opts.discoverable);
         // Short challenge, empty user id, no algorithms: refused.
         assert!(CreationOptions::new(rp(), vec![1], "roshan", vec![7u8; 8]).is_err());
-        assert!(CreationOptions::new(rp(), vec![], "roshan", vec![7u8; 32]).is_err());
+        assert!(CreationOptions::new(rp(), vec![], "roshan", (0..32u8).collect()).is_err());
         let mut no_algs = opts.clone();
         no_algs.algorithms.clear();
         assert!(no_algs.validate().is_err());
-        let request = RequestOptions::new("example.com", vec![9u8; 16]).unwrap();
+        let request = RequestOptions::new("example.com", (0..16u8).collect()).unwrap();
         assert!(request.is_discoverable_flow());
-        assert!(RequestOptions::new("https://example.com", vec![9u8; 16]).is_err());
+        assert!(RequestOptions::new("https://example.com", (0..16u8).collect()).is_err());
         assert_eq!(CoseAlgorithm::from_cose_id(-7), Some(CoseAlgorithm::Es256));
         assert_eq!(CoseAlgorithm::from_cose_id(-999), None);
         // Honesty: no algorithm claims verification today.
@@ -1134,7 +1643,7 @@ mod tests {
 
     #[test]
     fn client_data_build_parse_and_checks() {
-        let challenge = vec![3u8; 32];
+        let challenge: Vec<u8> = (0..32u8).collect();
         let json = build_client_data_json(
             CeremonyType::Get,
             &challenge,
@@ -1212,11 +1721,136 @@ mod tests {
     }
 
     #[test]
+    fn hostile_client_data_and_origins_rejected() {
+        let good = build_client_data_json(
+            CeremonyType::Get,
+            &(0..32u8).collect::<Vec<_>>(),
+            "https://example.com",
+            false,
+        );
+        assert!(parse_client_data_json(&good).is_ok());
+        for bad in [
+            // Duplicate challenge: parsers must not disagree.
+            good.replace("\"origin\"", "\"challenge\":\"AA\",\"origin\""),
+            format!("{good} trailing"),
+            good.replace("false", "false,\"admin\":true"),
+            good.replace("\"crossOrigin\":false", "\"crossOrigin\":\"false\""),
+            "{\"type\":\"webauthn.get\"}".to_string(),
+            good.replace("webauthn.get", "webauthn.get\\u0000"),
+            "x".repeat(MAX_CLIENT_DATA_LEN + 1),
+        ] {
+            assert!(parse_client_data_json(&bad).is_err(), "{bad}");
+        }
+        // Spoofed crossOrigin inside the origin string parses as
+        // JSON but the real field stays false and origin scope
+        // check rejects the mangled origin.
+        let spoof = good.replace(
+            "https://example.com",
+            "https://example.com/\\\",\\\"crossOrigin\\\":true,\\\"x\\\":\\\"",
+        );
+        let parsed = parse_client_data_json(&spoof).unwrap();
+        assert!(!parsed.cross_origin);
+        assert!(check_client_data(
+            &parsed,
+            CeremonyType::Get,
+            &(0..32u8).collect::<Vec<_>>(),
+            &rp()
+        )
+        .is_err());
+        // tokenBinding shape from real browsers still parses.
+        let tb = good.replace(
+            "\"crossOrigin\":false",
+            "\"crossOrigin\":false,\"tokenBinding\":{\"status\":\"present\",\"id\":\"abc\"}",
+        );
+        assert!(parse_client_data_json(&tb).is_ok());
+        for origin in [
+            "https://example.com@evil.com",
+            "https://evil.com@example.com",
+            "https://example.com:443",
+            "https://example.com:99999",
+            "https://example.com:0443",
+            "https://example.com/path",
+            "https://example.com?x=1",
+            "https://example.com.",
+            "https://127.0.0.1",
+            "https://example%2ecom",
+            "https:\\\\example.com",
+            "HTTPS://example.com",
+        ] {
+            assert!(!rp().origin_in_scope(origin), "{origin}");
+        }
+        assert!(rp().origin_in_scope("https://login.example.com:8443"));
+        for id in [
+            "EXAMPLE.com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "127.0.0.1",
+            "intranet",
+            "a..b.com",
+        ] {
+            assert!(
+                RelyingParty {
+                    id: id.into(),
+                    name: "x".into()
+                }
+                .validate()
+                .is_err(),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_base64url_and_auth_data_flags() {
+        assert!(
+            base64url_decode("Zh").is_err(),
+            "non-canonical trailing bits"
+        );
+        assert!(base64url_decode("Zg=").is_err(), "wrong padding count");
+        assert!(base64url_decode("Zg===").is_err());
+        assert!(base64url_decode("Z=g=").is_err());
+        assert_eq!(base64url_decode("Zg==").unwrap(), b"f");
+        assert!(base64url_decode(&"A".repeat(MAX_BASE64URL_LEN + 1)).is_err());
+        // Reserved flags, BS without BE, ED with no bytes.
+        for flags in [0x03u8, 0x21, 0x11, 0x81] {
+            assert!(
+                parse_authenticator_data(&auth_data(flags, 1, None)).is_err(),
+                "{flags:#x}"
+            );
+        }
+        assert!(parse_authenticator_data(&vec![0u8; MAX_AUTHENTICATOR_DATA_LEN + 1]).is_err());
+        // Constant / oversized challenges refused.
+        assert!(RequestOptions::new("example.com", vec![7u8; 32]).is_err());
+        assert!(
+            RequestOptions::new("example.com", (0..=255u8).cycle().take(300).collect()).is_err()
+        );
+    }
+
+    #[test]
+    fn ceremony_clock_rollback_and_single_use() {
+        let mut c = Ceremony::issue(
+            CeremonyType::Get,
+            "example.com",
+            (0..32u8).collect(),
+            60_000,
+            1_000,
+        )
+        .unwrap();
+        assert!(c.begin_authenticator(999).is_err());
+        assert_eq!(c.state(), CeremonyState::Expired);
+        assert!(c.challenge().is_empty(), "challenge wiped on expiry");
+        assert!(!format!("{c:?}").contains("0, 1, 2"));
+        assert!(
+            Ceremony::issue(CeremonyType::Get, "bad..id", (0..32u8).collect(), 60_000, 0).is_err()
+        );
+    }
+
+    #[test]
     fn ceremony_lifecycle_expiry_and_backend_fail_closed() {
         let mut ceremony = Ceremony::issue(
             CeremonyType::Get,
             "example.com",
-            vec![1u8; 32],
+            (0..32u8).collect(),
             60_000,
             1_000,
         )
@@ -1230,7 +1864,7 @@ mod tests {
         let mut stale = Ceremony::issue(
             CeremonyType::Create,
             "example.com",
-            vec![1u8; 32],
+            (0..32u8).collect(),
             60_000,
             1_000,
         )
@@ -1244,19 +1878,25 @@ mod tests {
         let mut backend = UnavailablePasskeyBackend;
         assert!(!backend.is_available());
         assert!(backend.backend_label().contains("not available"));
-        let creation = CreationOptions::new(rp(), vec![1], "roshan", vec![7u8; 32]).unwrap();
+        let creation = CreationOptions::new(rp(), vec![1], "roshan", (0..32u8).collect()).unwrap();
         assert_eq!(
             backend.create_credential(&creation).unwrap_err(),
             PasskeyError::BackendUnavailable
         );
-        let request = RequestOptions::new("example.com", vec![7u8; 32]).unwrap();
+        let request = RequestOptions::new("example.com", (0..32u8).collect()).unwrap();
         assert_eq!(
             backend.get_assertion(&request).unwrap_err(),
             PasskeyError::BackendUnavailable
         );
         // Signature verification never reports success today.
         assert!(matches!(
-            verify_assertion_signature(CoseAlgorithm::Es256, &[], &[], &[0u8; 32], &[]),
+            verify_assertion_signature(
+                CoseAlgorithm::Es256,
+                &[1u8; 65],
+                &[2u8; 37],
+                &[3u8; 32],
+                &[4u8; 64]
+            ),
             Err(PasskeyError::NotImplemented(_))
         ));
     }

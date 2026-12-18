@@ -24,6 +24,28 @@
 //! `CANDIDATELIST` parser, and the X11 `Xft.dpi` resource parser.
 //! Everything here is pure and unit-tested on any OS.
 
+/// Caps on IME-supplied text. An input method is another process;
+/// composition/candidate/commit payloads are words, not documents.
+pub const MAX_COMPOSITION_BYTES: usize = 64 * 1024;
+pub const MAX_COMMIT_BYTES: usize = 64 * 1024;
+pub const MAX_CANDIDATES: usize = 4096;
+pub const MAX_CANDIDATE_BYTES: usize = 4096;
+/// Largest `delete_surrounding_text` we honour per side. The app
+/// clamps to the field anyway; this stops a hostile compositor
+/// from asking for a 4 GiB deletion as a denial of service.
+pub const MAX_DELETE_SURROUNDING: u32 = 1024 * 1024;
+
+fn truncate_bytes(mut s: String, cap: usize) -> String {
+    if s.len() > cap {
+        let mut end = cap;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
+}
+
 /// In-progress composition text shown inline in the focused field,
 /// underlined, before the IME commits it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,7 +62,7 @@ pub struct Composition {
 
 impl Composition {
     pub fn new(text: impl Into<String>, cursor: usize) -> Self {
-        let text = text.into();
+        let text = truncate_bytes(text.into(), MAX_COMPOSITION_BYTES);
         let cursor = snap_to_boundary(&text, cursor.min(text.len()));
         Self {
             text,
@@ -59,13 +81,18 @@ impl Composition {
     /// `caret` characters. Out-of-range values are clamped — IM
     /// servers in the wild are not always well-behaved.
     pub fn apply_xim_edit(&mut self, chg_first: i32, chg_length: i32, insert: &str, caret: i32) {
-        let char_count = self.text.chars().count() as i32;
-        let first = chg_first.clamp(0, char_count);
-        let end = (first + chg_length.max(0)).min(char_count);
+        // i64 arithmetic: `first + chg_length` overflowed (panic in
+        // debug, wrap in release) for a hostile IM sending
+        // chg_length = i32::MAX.
+        let char_count = self.text.chars().count() as i64;
+        let first = (chg_first as i64).clamp(0, char_count);
+        let end = (first + (chg_length.max(0) as i64)).min(char_count);
         let byte_first = char_to_byte(&self.text, first as usize);
         let byte_end = char_to_byte(&self.text, end as usize);
+        let room = MAX_COMPOSITION_BYTES.saturating_sub(self.text.len() - (byte_end - byte_first));
+        let insert = &insert[..snap_to_boundary(insert, insert.len().min(room))];
         self.text.replace_range(byte_first..byte_end, insert);
-        let caret_chars = caret.clamp(0, self.text.chars().count() as i32);
+        let caret_chars = (caret as i64).clamp(0, self.text.chars().count() as i64) as i32;
         self.cursor = char_to_byte(&self.text, caret_chars as usize);
         self.selection = None;
     }
@@ -106,18 +133,36 @@ impl Candidates {
 
     /// Move the highlight by `delta` (wrapping), keeping the page
     /// window containing the selection. Returns the new selection.
+    /// Clamp every field into range (backends construct this from
+    /// peer data; `selected`/`page_start` may be stale or hostile).
+    pub fn normalized(mut self) -> Self {
+        self.items.truncate(MAX_CANDIDATES);
+        for item in &mut self.items {
+            if item.len() > MAX_CANDIDATE_BYTES {
+                *item = truncate_bytes(std::mem::take(item), MAX_CANDIDATE_BYTES);
+            }
+        }
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        self.page_start = self.page_start.min(self.items.len());
+        self.page_size = self.page_size.min(MAX_CANDIDATES);
+        self
+    }
+
     pub fn move_selection(&mut self, delta: i32) -> Option<usize> {
         if self.items.is_empty() {
             return None;
         }
-        let n = self.items.len() as i32;
-        let next = (self.selected as i32 + delta).rem_euclid(n);
+        // i64: selected/delta extremes cannot overflow.
+        let n = self.items.len() as i64;
+        let current = (self.selected.min(self.items.len() - 1)) as i64;
+        let next = (current + delta as i64).rem_euclid(n);
         self.selected = next as usize;
         if self.page_size > 0 {
-            if self.selected < self.page_start {
+            let page_end = self.page_start.saturating_add(self.page_size);
+            if self.selected < self.page_start || self.page_start >= self.items.len() {
                 self.page_start = self.selected;
-            } else if self.selected >= self.page_start + self.page_size {
-                self.page_start = self.selected + 1 - self.page_size;
+            } else if self.selected >= page_end {
+                self.page_start = self.selected + 1 - self.page_size.min(self.selected + 1);
             }
         }
         Some(self.selected)
@@ -674,11 +719,16 @@ impl TextInputV3State {
     }
 
     pub fn commit_string(&mut self, text: Option<String>) {
-        self.pending_commit = text.filter(|t| !t.is_empty());
+        // Oversize commits are refused whole, never truncated into
+        // a different document than the IME sent.
+        self.pending_commit = text.filter(|t| !t.is_empty() && t.len() <= MAX_COMMIT_BYTES);
     }
 
     pub fn delete_surrounding(&mut self, before: u32, after: u32) {
-        self.pending_delete = Some((before, after));
+        self.pending_delete = Some((
+            before.min(MAX_DELETE_SURROUNDING),
+            after.min(MAX_DELETE_SURROUNDING),
+        ));
     }
 
     /// `done(serial)`: apply pending state if the serial is current.
@@ -720,18 +770,30 @@ pub fn parse_candidate_list(bytes: &[u8]) -> Option<Candidates> {
         let slice = bytes.get(off..off + 4)?;
         Some(u32::from_le_bytes(slice.try_into().ok()?))
     }
-    let _size = dword(bytes, 0)?;
+    let size = dword(bytes, 0)? as usize;
     let _style = dword(bytes, 1)?;
     let count = dword(bytes, 2)? as usize;
     let selection = dword(bytes, 3)? as usize;
     let page_start = dword(bytes, 4)? as usize;
     let page_size = dword(bytes, 5)? as usize;
-    if count > 4096 {
+    if count > MAX_CANDIDATES {
         return None;
     }
+    // The declared size bounds the whole structure: it must cover
+    // the header + offset table and fit inside the buffer we were
+    // handed (a lying size previously let offsets point into the
+    // header/offset table and read them as candidate text).
+    let table_end = 24usize.checked_add(count.checked_mul(4)?)?;
+    if size < table_end || size > bytes.len() {
+        return None;
+    }
+    let bytes = &bytes[..size];
     let mut items = Vec::with_capacity(count);
     for i in 0..count {
         let offset = dword(bytes, 6 + i)? as usize;
+        if offset < table_end || offset >= size {
+            return None;
+        }
         let mut units = Vec::new();
         let mut pos = offset;
         loop {
@@ -741,18 +803,21 @@ pub fn parse_candidate_list(bytes: &[u8]) -> Option<Candidates> {
             }
             units.push(unit);
             pos += 2;
-            if units.len() > 1024 {
+            if units.len() * 2 > MAX_CANDIDATE_BYTES {
                 return None;
             }
         }
         items.push(String::from_utf16_lossy(&units));
     }
-    Some(Candidates {
-        selected: selection.min(count.saturating_sub(1)),
-        page_start: page_start.min(count),
-        page_size,
-        items,
-    })
+    Some(
+        Candidates {
+            selected: selection.min(count.saturating_sub(1)),
+            page_start: page_start.min(count),
+            page_size: page_size.min(MAX_CANDIDATES),
+            items,
+        }
+        .normalized(),
+    )
 }
 
 /// Windows IMM composition attributes (`GCS_COMPATTR` bytes): find
@@ -796,8 +861,11 @@ pub fn parse_xft_dpi(resources: &str) -> Option<f32> {
             continue;
         };
         if let Ok(dpi) = value.trim().parse::<f32>() {
-            if dpi > 0.0 {
-                return Some(dpi / 96.0);
+            // Finite and physically plausible only: `1e999` parses
+            // to +inf and previously returned an infinite scale.
+            let scale = dpi / 96.0;
+            if dpi.is_finite() && (0.25..=8.0).contains(&scale) {
+                return Some(scale);
             }
         }
     }
@@ -1018,5 +1086,64 @@ mod tests {
         assert_eq!(parse_xft_dpi("Xft.dpi: banana\n"), None);
         // Not a prefix match on a longer key.
         assert_eq!(parse_xft_dpi("Xft.dpiScale: 144\n"), None);
+    }
+
+    #[test]
+    fn hostile_ime_inputs_do_not_panic_or_overflow() {
+        let mut comp = Composition::new("hello", 5);
+        comp.apply_xim_edit(1, i32::MAX, "X", i32::MAX);
+        comp.apply_xim_edit(i32::MIN, i32::MIN, "Y", i32::MIN);
+        assert!(comp.text.len() <= MAX_COMPOSITION_BYTES);
+        let big = Composition::new("x".repeat(MAX_COMPOSITION_BYTES * 2), usize::MAX);
+        assert_eq!(big.text.len(), MAX_COMPOSITION_BYTES);
+        assert!(big.cursor <= big.text.len());
+        let mut cands = Candidates {
+            items: vec!["a".into(), "b".into()],
+            selected: usize::MAX,
+            page_start: usize::MAX,
+            page_size: usize::MAX,
+        };
+        assert_eq!(cands.move_selection(i32::MAX), Some(0));
+        assert_eq!(cands.move_selection(i32::MIN), Some(0));
+        let mut state = TextInputV3State::new();
+        state.commit_string(Some("x".repeat(MAX_COMMIT_BYTES + 1)));
+        state.delete_surrounding(u32::MAX, u32::MAX);
+        let update = state.done(0).unwrap();
+        assert_eq!(update.commit, None);
+        assert_eq!(update.delete_before, MAX_DELETE_SURROUNDING);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 1e999"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: inf"), None);
+        assert_eq!(parse_xft_dpi("Xft.dpi: 144"), Some(1.5));
+        assert_eq!(parse_xft_dpi("Xft.dpi: 100000"), None);
+    }
+
+    #[test]
+    fn candidate_list_size_and_offsets_validated() {
+        // Minimal valid list: 1 candidate "a".
+        let mut buf = vec![0u8; 24 + 4 + 4];
+        let put = |buf: &mut [u8], idx: usize, v: u32| {
+            buf[idx * 4..idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let buf_len = buf.len() as u32;
+        put(&mut buf, 0, buf_len);
+        put(&mut buf, 2, 1); // count
+        put(&mut buf, 6, 28); // offset of string
+        buf[28] = b'a';
+        let parsed = parse_candidate_list(&buf).unwrap();
+        assert_eq!(parsed.items, vec!["a".to_string()]);
+        // Lying size (smaller than table) and offset into header.
+        let mut bad = buf.clone();
+        put(&mut bad, 0, 10);
+        assert!(parse_candidate_list(&bad).is_none());
+        let mut bad = buf.clone();
+        put(&mut bad, 6, 0);
+        assert!(parse_candidate_list(&bad).is_none());
+        let mut bad = buf.clone();
+        put(&mut bad, 0, u32::MAX);
+        assert!(parse_candidate_list(&bad).is_none());
+        // Truncations at every length never panic.
+        for len in 0..buf.len() {
+            let _ = parse_candidate_list(&buf[..len]);
+        }
     }
 }

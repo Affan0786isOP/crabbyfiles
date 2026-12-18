@@ -14,7 +14,11 @@ pub enum Easing {
 
 impl Easing {
     pub fn apply(self, t: f32) -> f32 {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         match self {
             Easing::Linear => t,
             Easing::EaseIn => t * t,
@@ -46,36 +50,71 @@ pub struct Tween {
 
 impl Tween {
     pub fn new(from: f32, to: f32, duration: f32, easing: Easing) -> Self {
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
         Self {
-            from,
-            to,
-            duration: duration.max(0.0),
+            from: fin(from),
+            to: fin(to),
+            duration: if duration.is_finite() {
+                duration.clamp(0.0, 3600.0)
+            } else {
+                0.0
+            },
             elapsed: 0.0,
             easing,
         }
     }
     pub fn value(&self) -> f32 {
-        if self.duration <= 0.0 {
-            return self.to;
+        if !(self.duration > 0.0) {
+            return if self.to.is_finite() { self.to } else { 0.0 };
         }
+        let from = if self.from.is_finite() {
+            self.from
+        } else {
+            0.0
+        };
+        let to = if self.to.is_finite() { self.to } else { from };
         let t = (self.elapsed / self.duration).clamp(0.0, 1.0);
-        self.from + (self.to - self.from) * self.easing.apply(t)
+        from + (to - from) * self.easing.apply(t)
+    }
+    /// Eased progress 0..=1 (1 when duration is zero).
+    pub fn progress(&self) -> f32 {
+        if !(self.duration > 0.0) {
+            return 1.0;
+        }
+        self.easing
+            .apply((self.elapsed / self.duration).clamp(0.0, 1.0))
+    }
+    pub fn remaining(&self) -> f32 {
+        if self.duration.is_finite() && self.elapsed.is_finite() {
+            (self.duration - self.elapsed).max(0.0)
+        } else {
+            0.0
+        }
     }
     pub fn done(&self) -> bool {
-        self.elapsed >= self.duration
+        !(self.duration > 0.0) || self.elapsed >= self.duration
     }
-    /// Advance by dt seconds; returns current value.
+    /// Advance by dt seconds; returns current value. Non-finite
+    /// or negative dt is ignored (a bad clock must not finish or
+    /// rewind animations).
     pub fn tick(&mut self, dt: f32) -> f32 {
-        self.elapsed = (self.elapsed + dt.max(0.0)).min(self.duration.max(0.0));
-        if self.duration <= 0.0 {
+        if dt.is_finite() && dt > 0.0 && self.duration.is_finite() {
+            self.elapsed = (self.elapsed.max(0.0) + dt).min(self.duration.max(0.0));
+        }
+        if !(self.duration > 0.0) {
             self.elapsed = 0.0;
         }
         self.value()
     }
     pub fn retarget(&mut self, to: f32) {
         self.from = self.value();
-        self.to = to;
+        self.to = if to.is_finite() { to } else { self.from };
         self.elapsed = 0.0;
+    }
+    /// Jump straight to the end (reduced-motion path).
+    pub fn finish(&mut self) -> f32 {
+        self.elapsed = self.duration.max(0.0);
+        self.value()
     }
 }
 
@@ -91,30 +130,77 @@ pub struct Spring {
 
 impl Spring {
     pub fn new(value: f32, target: f32) -> Self {
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
         Self {
-            value,
+            value: fin(value),
             velocity: 0.0,
-            target,
+            target: fin(target),
             stiffness: 170.0,
             damping: 26.0,
         }
     }
     pub fn with_params(mut self, stiffness: f32, damping: f32) -> Self {
-        self.stiffness = stiffness;
-        self.damping = damping;
+        // Negative/NaN stiffness or damping makes the integrator
+        // diverge to inf; clamp to the stable envelope.
+        self.stiffness = if stiffness.is_finite() && stiffness > 0.0 {
+            stiffness.clamp(1.0, 10_000.0)
+        } else {
+            170.0
+        };
+        self.damping = if damping.is_finite() && damping >= 0.0 {
+            damping.clamp(0.0, 1_000.0)
+        } else {
+            26.0
+        };
         self
     }
+    pub fn retarget(&mut self, target: f32) {
+        if target.is_finite() {
+            self.target = target;
+        }
+    }
+    pub fn snap(&mut self) -> f32 {
+        self.value = if self.target.is_finite() {
+            self.target
+        } else {
+            0.0
+        };
+        self.velocity = 0.0;
+        self.value
+    }
     pub fn settled(&self) -> bool {
-        (self.value - self.target).abs() < 0.001 && self.velocity.abs() < 0.001
+        self.value.is_finite()
+            && self.target.is_finite()
+            && (self.value - self.target).abs() < 0.001
+            && self.velocity.abs() < 0.001
     }
     pub fn tick(&mut self, dt: f32) -> f32 {
-        let mut remaining = dt.clamp(0.0, 0.1);
+        if !(self.value.is_finite()
+            && self.target.is_finite()
+            && self.velocity.is_finite()
+            && self.stiffness.is_finite()
+            && self.damping.is_finite())
+        {
+            return self.snap();
+        }
+        // Corrupt pub fields: re-clamp params into the stable
+        // envelope before integrating.
+        self.stiffness = self.stiffness.clamp(1.0, 10_000.0);
+        self.damping = self.damping.clamp(0.0, 1_000.0);
+        let mut remaining = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         while remaining > 0.0 {
             let h = remaining.min(1.0 / 240.0);
             let accel = -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
             self.velocity += accel * h;
             self.value += self.velocity * h;
             remaining -= h;
+        }
+        if !(self.value.is_finite() && self.velocity.is_finite()) {
+            return self.snap();
         }
         if self.settled() {
             self.value = self.target;
@@ -185,7 +271,11 @@ impl HoverFade {
         } else {
             HOVER_OUT_SECS
         };
-        let step = (dt.max(0.0) / duration).min(1.0);
+        let step = if dt.is_finite() {
+            (dt.max(0.0) / duration).min(1.0)
+        } else {
+            0.0
+        };
         // Exponential approach with the same time constant gives a
         // smooth ease-out and is reversal-safe; snap when close.
         let k = 1.0 - (-step * 3.0).exp();
@@ -229,6 +319,18 @@ impl<K: Eq + std::hash::Hash + Clone> HoverMap<K> {
     /// Register `key`'s hover state for this frame and return its
     /// current eased opacity factor.
     pub fn set(&mut self, key: K, hovered: bool) -> f32 {
+        // Bounded: keys come from row identities; a runaway
+        // caller must not grow the map without limit. Settled
+        // invisible entries are pruned first; beyond the cap new
+        // keys report their target without being stored.
+        const MAX_HOVER_ENTRIES: usize = 4096;
+        if !self.fades.contains_key(&key) && self.fades.len() >= MAX_HOVER_ENTRIES {
+            self.fades
+                .retain(|_, f| f.target() > 0.0 || f.value() > 0.001);
+            if self.fades.len() >= MAX_HOVER_ENTRIES {
+                return if hovered { 1.0 } else { 0.0 };
+            }
+        }
         let reduced = self.reduced_motion;
         let fade = self.fades.entry(key).or_default();
         fade.set_hovered(hovered, reduced);
@@ -255,6 +357,12 @@ impl<K: Eq + std::hash::Hash + Clone> HoverMap<K> {
     }
     pub fn is_empty(&self) -> bool {
         self.fades.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.fades.clear();
+    }
+    pub fn remove(&mut self, key: &K) {
+        self.fades.remove(key);
     }
 }
 
@@ -369,5 +477,48 @@ mod tests {
         map.set_reduced_motion(false);
         assert_eq!(map.set("x", false), 1.0);
         assert!(map.animating());
+    }
+    #[test]
+    fn hostile_animation_inputs_stay_finite() {
+        for e in [Easing::Linear, Easing::EaseOutBack] {
+            assert!(e.apply(f32::NAN).is_finite());
+            assert!(e.apply(f32::INFINITY).is_finite());
+        }
+        let t = Tween::new(f32::NAN, f32::INFINITY, f32::NAN, Easing::Linear);
+        assert!(t.value().is_finite() && t.done());
+        let mut t = Tween::new(0.0, 100.0, 1.0, Easing::Linear);
+        assert_eq!(t.tick(f32::NAN), 0.0);
+        assert_eq!(t.tick(-5.0), 0.0);
+        assert_eq!(t.tick(0.25), 25.0);
+        assert_eq!(t.progress(), 0.25);
+        assert_eq!(t.remaining(), 0.75);
+        assert_eq!(t.finish(), 100.0);
+        t.retarget(f32::NAN);
+        assert!(t.value().is_finite());
+        let mut s = Spring::new(f32::NAN, 10.0).with_params(-100.0, f32::NAN);
+        for _ in 0..600 {
+            assert!(s.tick(1.0 / 60.0).is_finite());
+        }
+        assert!(s.settled());
+        s.retarget(f32::INFINITY);
+        assert_eq!(s.target, 10.0);
+        let mut h = HoverFade::new();
+        h.set_hovered(true, false);
+        assert_eq!(h.tick(f32::NAN, false), 0.0);
+        assert!(h.tick(10.0, false) <= 1.0);
+    }
+
+    #[test]
+    fn hover_map_is_bounded() {
+        let mut map = HoverMap::new(false);
+        for i in 0..10_000u32 {
+            map.set(i, true);
+        }
+        assert!(map.len() <= 4096);
+        map.clear();
+        assert!(map.is_empty());
+        map.set(1, true);
+        map.remove(&1);
+        assert!(map.is_empty());
     }
 }

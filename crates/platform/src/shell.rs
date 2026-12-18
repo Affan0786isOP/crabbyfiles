@@ -131,12 +131,91 @@ pub fn current_status() -> ShellStatus {
     }
 }
 
+/// Caps for shell-integration file I/O and external opens.
+pub const MAX_SHELL_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_URL_BYTES: usize = 8192;
+pub const MAX_RECYCLE_PATHS: usize = 4096;
+
+/// Validate an http(s) URL for [`open_url`]: scheme (any case),
+/// non-empty host, no embedded credentials (phishing shape), no
+/// whitespace/control/backslash (parser-differential shape), and
+/// a sane port when present. Pure and unit-tested.
+pub fn validate_http_url(url: &str) -> io::Result<()> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only http(s) URLs can be opened",
+        )
+    };
+    if url.is_empty() || url.len() > MAX_URL_BYTES {
+        return Err(invalid());
+    }
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(invalid());
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        &url[url.len() - r.len()..]
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        &url[url.len() - r.len()..]
+    } else {
+        return Err(invalid());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(invalid());
+    }
+    // Host[:port], with [ipv6]:port support.
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some((host, after)) = stripped.split_once(']') else {
+            return Err(invalid());
+        };
+        let port = match after.strip_prefix(':') {
+            Some(p) => Some(p),
+            None if after.is_empty() => None,
+            None => return Err(invalid()),
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid());
+    }
+    if let Some(port) = port {
+        if port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 /// Open a file/folder with the OS default handler
 /// (`xdg-open` on Linux, `ShellExecuteW` on Windows).
 pub fn open_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        // Absolute-ize so a path like `-rf` or `--help` can never
+        // be read as an xdg-open option.
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        std::process::Command::new("xdg-open")
+            .arg(absolute)
+            .spawn()?;
         Ok(())
     }
     #[cfg(windows)]
@@ -162,14 +241,7 @@ pub fn open_path(path: &Path) -> io::Result<()> {
 /// Only http/https URLs are accepted, so a caller can never
 /// smuggle a local file or custom-scheme handler through here.
 pub fn open_url(url: &str) -> io::Result<()> {
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "only http(s) URLs can be opened",
-        ));
-    }
+    validate_http_url(url)?;
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open").arg(url).spawn()?;
@@ -223,15 +295,22 @@ impl LinuxDirs {
         }
     }
     pub fn current() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        // XDG spec: relative paths in these variables are invalid
+        // and must be ignored (a relative value would make shell
+        // registration cwd-dependent and write into whatever
+        // directory the app happened to launch from).
+        let absolute = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let home = absolute("HOME").unwrap_or_else(|| PathBuf::from("/"));
         let mut dirs = Self::from_home(&home);
-        if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            dirs.data_home = PathBuf::from(data);
+        if let Some(data) = absolute("XDG_DATA_HOME") {
+            dirs.data_home = data;
         }
-        if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            dirs.config_home = PathBuf::from(config);
+        if let Some(config) = absolute("XDG_CONFIG_HOME") {
+            dirs.config_home = config;
         }
         dirs
     }
@@ -259,6 +338,14 @@ impl LinuxDirs {
 /// (freedesktop Desktop Entry spec: double quotes, escape
 /// `"`, `` ` ``, `$`, `\` inside them; `%` becomes `%%`).
 pub fn desktop_exec_arg(arg: &str) -> String {
+    // A newline/control in the exe path would break out of the
+    // Exec= line and inject arbitrary desktop-entry keys. Such a
+    // path cannot be represented; neutralize the controls rather
+    // than emit an injectable file.
+    let arg: String = arg
+        .chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect();
     let escaped = arg.replace('%', "%%");
     if !escaped.is_empty()
         && escaped
@@ -350,8 +437,23 @@ pub fn dolphin_service_menu(exe: &Path) -> String {
 
 /// Nemo (Cinnamon) action.
 pub fn nemo_action(exe: &Path) -> String {
-    // Nemo Exec lines are shell-like; quote the exe path.
-    let exe = exe.display().to_string().replace('"', "\\\"");
+    // Nemo Exec lines are shell-like; quote the exe path and
+    // escape every shell-active character, not just the quote
+    // (`$`, backtick and backslash were previously live).
+    let exe: String = exe
+        .display()
+        .to_string()
+        .chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                vec!['\u{fffd}']
+            } else if matches!(c, '"' | '$' | '`' | '\\') {
+                vec!['\\', c]
+            } else {
+                vec![c]
+            }
+        })
+        .collect();
     format!(
         "[Nemo Action]\n\
          {SCRIPT_MARKER}\n\
@@ -400,6 +502,22 @@ pub fn mimeapps_set_default(
     desktop_id: Option<&str>,
     only_if: Option<&str>,
 ) -> String {
+    // Tokens are written verbatim into an INI-like file; anything
+    // with `=`, `;`, brackets or controls would inject entries.
+    let token_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 255
+            && !s
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '=' | ';' | '[' | ']'))
+    };
+    if !token_ok(mime)
+        || desktop_id.is_some_and(|id| !token_ok(id))
+        || only_if.is_some_and(|id| !token_ok(id))
+        || content.len() as u64 > MAX_SHELL_FILE_BYTES
+    {
+        return content.to_string();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut in_defaults = false;
     let mut saw_defaults = false;
@@ -459,24 +577,120 @@ pub fn mimeapps_set_default(
 }
 
 fn write_file(path: &Path, content: &str, executable: bool) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = executable;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, content)?;
-    #[cfg(unix)]
-    if executable {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    // Symlink safety: if the target is a planted symlink, writing
+    // through it would overwrite an arbitrary file with our
+    // generated content (and chmod it executable for scripts).
+    // Refuse; the user can remove the link themselves.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write shell integration through a symlink or non-file",
+            ));
+        }
     }
-    #[cfg(not(unix))]
-    let _ = executable;
-    Ok(())
+    // Atomic replace via a same-directory temp file created with
+    // O_EXCL, permissions set before the rename, so a crash or a
+    // racing reader never sees a partial/half-permissioned file.
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "crabbyfiles".into());
+    let mut last_err = None;
+    for _ in 0..16 {
+        let temp = parent.join(format!(
+            ".{file_name}.crabby-tmp-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if executable { 0o755 } else { 0o644 });
+        }
+        match options.open(&temp) {
+            Ok(mut file) => {
+                let result = (|| -> io::Result<()> {
+                    // Exact mode, not umask-masked: the Nautilus
+                    // script must stay executable under umask 027.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(std::fs::Permissions::from_mode(if executable {
+                            0o755
+                        } else {
+                            0o644
+                        }))?;
+                    }
+                    file.write_all(content.as_bytes())?;
+                    file.sync_all()?;
+                    drop(file);
+                    std::fs::rename(&temp, path)
+                })();
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&temp);
+                }
+                return result;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("could not create temp file")))
+}
+
+/// Bounded read for shell-integration files: these are small
+/// generated/INI files; a multi-GB `mimeapps.list` (or a symlink
+/// to one) must not be slurped whole. Returns `None` when absent,
+/// oversize, a symlink, or unreadable.
+fn read_file_capped(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SHELL_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(target_os = "macos"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    options
+        .open(path)
+        .ok()?
+        .take(MAX_SHELL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_SHELL_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Remove `path` only if it still contains our generated marker.
 fn remove_generated(path: &Path) -> io::Result<()> {
-    match std::fs::read_to_string(path) {
-        Ok(content)
+    // Bounded + symlink-refusing read: a marker found through a
+    // symlink must not cause us to delete the link (or worse,
+    // follow it), and a huge file must not be slurped.
+    match read_file_capped(path) {
+        Some(content)
             if content.contains(GENERATED_MARKER)
                 || content.contains(SCRIPT_MARKER)
                 || content.contains(LEGACY_GENERATED_MARKER)
@@ -484,20 +698,18 @@ fn remove_generated(path: &Path) -> io::Result<()> {
         {
             std::fs::remove_file(path)
         }
-        Ok(_) => Ok(()), // someone else's file; leave it
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        _ => Ok(()), // absent, oversize, symlink, or someone else's
     }
 }
 
 fn file_contains(path: &Path, needle: &str) -> bool {
-    std::fs::read_to_string(path)
+    read_file_capped(path)
         .map(|c| c.contains(needle))
         .unwrap_or(false)
 }
 
 pub fn linux_status(dirs: &LinuxDirs) -> ShellStatus {
-    let mimeapps = std::fs::read_to_string(dirs.mimeapps()).unwrap_or_default();
+    let mimeapps = read_file_capped(&dirs.mimeapps()).unwrap_or_default();
     let default = mimeapps_default(&mimeapps, "inode/directory").as_deref() == Some(DESKTOP_ID);
     let menus = file_contains(&dirs.nautilus_script(), SCRIPT_MARKER)
         || file_contains(&dirs.dolphin_menu(), GENERATED_MARKER)
@@ -538,6 +750,20 @@ fn linux_remove_legacy(dirs: &LinuxDirs) {
     );
 }
 
+/// Context menus in other file managers (Nautilus/Dolphin/Nemo).
+fn apply_context_menus(dirs: &LinuxDirs, exe: &Path, options: ShellOptions) -> io::Result<()> {
+    if options.context_menus {
+        write_file(&dirs.nautilus_script(), &nautilus_script(exe), true)?;
+        write_file(&dirs.dolphin_menu(), &dolphin_service_menu(exe), false)?;
+        write_file(&dirs.nemo_action(), &nemo_action(exe), false)?;
+    } else {
+        remove_generated(&dirs.nautilus_script())?;
+        remove_generated(&dirs.dolphin_menu())?;
+        remove_generated(&dirs.nemo_action())?;
+    }
+    Ok(())
+}
+
 pub fn linux_apply(dirs: &LinuxDirs, exe: &Path, options: ShellOptions) -> io::Result<ShellStatus> {
     linux_remove_legacy(dirs);
     // The .desktop file backs both features; keep it while either
@@ -548,9 +774,17 @@ pub fn linux_apply(dirs: &LinuxDirs, exe: &Path, options: ShellOptions) -> io::R
         remove_generated(&dirs.desktop_file())?;
     }
 
-    // Default file manager via mimeapps.list.
+    // Default file manager via mimeapps.list. If the file exists
+    // but could not be read whole (oversize, symlink, non-UTF8),
+    // leave it completely untouched: treating it as empty would
+    // delete or truncate the user's associations.
     let mimeapps_path = dirs.mimeapps();
-    let mut content = std::fs::read_to_string(&mimeapps_path).unwrap_or_default();
+    let existing = read_file_capped(&mimeapps_path);
+    if existing.is_none() && std::fs::symlink_metadata(&mimeapps_path).is_ok() {
+        apply_context_menus(dirs, exe, options)?;
+        return Ok(linux_status(dirs));
+    }
+    let mut content = existing.unwrap_or_default();
     for mime in ["inode/directory", "x-scheme-handler/file"] {
         content = mimeapps_set_default(&content, mime, None, Some(LEGACY_DESKTOP_ID));
         content = if options.default_file_manager {
@@ -570,16 +804,7 @@ pub fn linux_apply(dirs: &LinuxDirs, exe: &Path, options: ShellOptions) -> io::R
         write_file(&mimeapps_path, &content, false)?;
     }
 
-    // Context menus in other file managers.
-    if options.context_menus {
-        write_file(&dirs.nautilus_script(), &nautilus_script(exe), true)?;
-        write_file(&dirs.dolphin_menu(), &dolphin_service_menu(exe), false)?;
-        write_file(&dirs.nemo_action(), &nemo_action(exe), false)?;
-    } else {
-        remove_generated(&dirs.nautilus_script())?;
-        remove_generated(&dirs.dolphin_menu())?;
-        remove_generated(&dirs.nemo_action())?;
-    }
+    apply_context_menus(dirs, exe, options)?;
     Ok(linux_status(dirs))
 }
 
@@ -634,7 +859,20 @@ fn reg(key: &str, name: Option<&str>, value: String) -> RegValue {
 /// the Windows apply path just writes these values, and tests on
 /// any OS can verify the plan.
 pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue> {
-    let exe_str = exe.display().to_string();
+    // A quote/control in the exe path would break out of the
+    // quoted command string Explorer runs; neutralize them.
+    let exe_str: String = exe
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_control() || c == '"' {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect();
     let quoted = format!("\"{exe_str}\"");
     let icon = format!("{exe_str},0");
     let mut plan = Vec::new();
@@ -946,6 +1184,22 @@ fn macos_status() -> ShellStatus {
 /// `Unsupported` — Linux trash goes through the freedesktop
 /// trash implementation in `crabby-core`.
 pub fn recycle_paths(paths: &[PathBuf]) -> io::Result<()> {
+    if paths.len() > MAX_RECYCLE_PATHS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many paths to recycle at once",
+        ));
+    }
+    for path in paths {
+        // Never recycle a filesystem root or an empty path, no
+        // matter what the caller selected.
+        if path.as_os_str().is_empty() || path.parent().is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to recycle a root or empty path",
+            ));
+        }
+    }
     #[cfg(windows)]
     {
         windows_recycle(paths)
@@ -1104,6 +1358,9 @@ fn reg_read(key: &str, name: Option<&str>) -> Option<String> {
     };
     if rc != win::ERROR_SUCCESS || size == 0 {
         return None;
+    }
+    if size > 1024 * 1024 {
+        return None; // registry values we read are short paths
     }
     let mut buf = vec![0u16; (size as usize).div_ceil(2)];
     let rc = unsafe {
@@ -1310,7 +1567,7 @@ fn windows_known_folder(folder: KnownFolder) -> Option<PathBuf> {
         return None;
     }
     let mut len = 0usize;
-    while unsafe { *out.add(len) } != 0 {
+    while len < 32768 && unsafe { *out.add(len) } != 0 {
         len += 1;
     }
     let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(out, len) });
@@ -1553,6 +1810,28 @@ mod tests {
     }
 
     #[test]
+    fn linux_apply_never_truncates_oversize_mimeapps() {
+        let home = temp_home("oversize-mimeapps");
+        let dirs = LinuxDirs::from_home(&home);
+        std::fs::create_dir_all(&dirs.config_home).unwrap();
+        let big = format!(
+            "[Default Applications]\ntext/html=firefox.desktop\n# {}\n",
+            "x".repeat(MAX_SHELL_FILE_BYTES as usize)
+        );
+        std::fs::write(dirs.mimeapps(), &big).unwrap();
+        let on = ShellOptions {
+            default_file_manager: true,
+            context_menus: false,
+            thumbnail_preview_handlers: false,
+        };
+        linux_apply(&dirs, Path::new("/x/crabbyfiles"), on).unwrap();
+        assert_eq!(std::fs::read_to_string(dirs.mimeapps()).unwrap(), big);
+        linux_apply(&dirs, Path::new("/x/crabbyfiles"), ShellOptions::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(dirs.mimeapps()).unwrap(), big);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn windows_plan_covers_menus_default_and_handlers() {
         let exe = Path::new(r"C:\Program Files\CrabbyFiles\crabbyfiles.exe");
         let all = ShellOptions {
@@ -1626,5 +1905,76 @@ mod tests {
         }
         // FOLDERID_Downloads is a well-known constant.
         assert_eq!(KnownFolder::Downloads.guid().0, 0x374DE290);
+    }
+
+    #[test]
+    fn url_validation_hostile() {
+        for ok in [
+            "https://example.com/path?q=1",
+            "HTTP://EXAMPLE.COM",
+            "https://[::1]:8443/x",
+            "http://localhost:3000",
+        ] {
+            assert!(validate_http_url(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://",
+            "https:///path",
+            "https://user:pass@example.com/",
+            "https://example.com:0/",
+            "https://example.com:99999/",
+            "https://exa mple.com/",
+            "https://example.com\\@evil.example/",
+            "https://example.com/\nSet-Cookie: x",
+            "",
+        ] {
+            assert!(validate_http_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn desktop_and_nemo_injection_neutralized() {
+        let arg = desktop_exec_arg("/tmp/evil\nExec=rm -rf ~");
+        assert!(!arg.contains('\n'));
+        let action = nemo_action(Path::new("/tmp/$(touch pwned)`id`"));
+        assert!(action.contains("\\$") && action.contains("\\`"));
+        assert_eq!(
+            mimeapps_set_default(
+                "",
+                "inode/directory\n[Default Applications]\nx=y",
+                Some("a.desktop"),
+                None
+            ),
+            ""
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_refuses_symlink_and_is_atomic() {
+        let dir = std::env::temp_dir().join(format!("crabby-shell-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "original").unwrap();
+        let link = dir.join("crabbyfiles.desktop");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(write_file(&link, "generated", false).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        // Normal write + overwrite works, no temp left behind.
+        let target = dir.join("real.desktop");
+        write_file(&target, "one", true).unwrap();
+        write_file(&target, "two", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "two");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("crabby-tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        assert!(recycle_paths(&[PathBuf::from("/")]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

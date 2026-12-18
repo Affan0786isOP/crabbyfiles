@@ -109,6 +109,53 @@ impl Guid {
             data4: d4,
         }
     }
+
+    /// Canonical `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` form,
+    /// matching the registry-plan CLSID strings in `shell`.
+    pub fn to_canonical(self) -> String {
+        let d = self.data4;
+        format!(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            self.data1, self.data2, self.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+        )
+    }
+
+    /// Parse the canonical form (braces optional, any case).
+    /// Anything else is `None`, never a partially-parsed GUID.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.strip_prefix('{').unwrap_or(text);
+        let text = text.strip_suffix('}').unwrap_or(text);
+        let mut parts = text.split('-');
+        let hex = |s: &str, len: usize| -> Option<u64> {
+            if s.len() != len || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(s, 16).ok()
+        };
+        let data1 = hex(parts.next()?, 8)? as u32;
+        let data2 = hex(parts.next()?, 4)? as u16;
+        let data3 = hex(parts.next()?, 4)? as u16;
+        let g4 = hex(parts.next()?, 4)?;
+        let g5 = hex(parts.next()?, 12)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self::new(
+            data1,
+            data2,
+            data3,
+            [
+                (g4 >> 8) as u8,
+                g4 as u8,
+                (g5 >> 40) as u8,
+                (g5 >> 32) as u8,
+                (g5 >> 24) as u8,
+                (g5 >> 16) as u8,
+                (g5 >> 8) as u8,
+                g5 as u8,
+            ],
+        ))
+    }
 }
 
 /// IID_IUnknown.
@@ -203,10 +250,37 @@ pub struct PreviewRect {
 
 impl PreviewRect {
     pub fn width(&self) -> i32 {
-        self.right - self.left
+        // Saturating: a hostile RECT (left=i32::MIN, right=i32::MAX)
+        // overflowed plain subtraction.
+        self.right.saturating_sub(self.left)
     }
     pub fn height(&self) -> i32 {
-        self.bottom - self.top
+        self.bottom.saturating_sub(self.top)
+    }
+    /// Rect with left<=right, top<=bottom (inverted rects from a
+    /// host are normalized rather than producing negative sizes).
+    pub fn normalized(self) -> Self {
+        Self {
+            left: self.left.min(self.right),
+            right: self.left.max(self.right),
+            top: self.top.min(self.bottom),
+            bottom: self.top.max(self.bottom),
+        }
+    }
+}
+
+impl ThumbnailPixels {
+    /// Validate decoder output before it reaches GDI: non-zero,
+    /// within the requested bound, and exactly w*h pixels
+    /// (checked multiplication).
+    pub fn validate(&self, cx: u32) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= cx.max(1)
+            && self.height <= cx.max(1)
+            && (self.width as usize)
+                .checked_mul(self.height as usize)
+                .is_some_and(|n| n == self.argb.len())
     }
 }
 
@@ -363,7 +437,10 @@ pub unsafe fn read_stream_all(stream: *mut c_void) -> Option<Vec<u8>> {
         if read == 0 {
             break; // EOF (S_OK with 0 bytes, or S_FALSE)
         }
-        let read = (read as usize).min(chunk.len());
+        if read as usize > chunk.len() {
+            return None; // stream lied about bytes written; buffer is corrupt
+        }
+        let read = read as usize;
         if data.len() + read > MAX_THUMBNAIL_STREAM_BYTES {
             return None;
         }
@@ -453,7 +530,13 @@ unsafe extern "system" fn provider_qi_stream(
 
 unsafe extern "system" fn provider_add_ref(this: *mut c_void) -> u32 {
     let provider = provider_from_thumbnail(this);
-    (*provider).refs.fetch_add(1, Ordering::SeqCst) + 1
+    (*provider)
+        .refs
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
+            Some(r.saturating_add(1))
+        })
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
 }
 unsafe extern "system" fn provider_add_ref_stream(this: *mut c_void) -> u32 {
     provider_add_ref(provider_from_stream(this) as *mut c_void)
@@ -520,12 +603,7 @@ unsafe extern "system" fn provider_get_thumbnail(
         Ok(Some(pixels)) => pixels,
         _ => return E_FAIL,
     };
-    if pixels.width == 0
-        || pixels.height == 0
-        || pixels.width > cx
-        || pixels.height > cx
-        || pixels.argb.len() != (pixels.width as usize) * (pixels.height as usize)
-    {
+    if !pixels.validate(cx) {
         return E_FAIL;
     }
     #[cfg(windows)]
@@ -856,7 +934,13 @@ unsafe extern "system" fn preview_qi(
 
 unsafe extern "system" fn preview_add_ref(this: *mut c_void) -> u32 {
     let handler = preview_from_slot(this, SLOT_PREVIEW);
-    (*handler).refs.fetch_add(1, Ordering::SeqCst) + 1
+    (*handler)
+        .refs
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
+            Some(r.saturating_add(1))
+        })
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
 }
 
 unsafe extern "system" fn preview_release(this: *mut c_void) -> u32 {
@@ -1097,7 +1181,15 @@ unsafe fn preview_source_bytes(handler: *mut PreviewHandler) -> Option<Vec<u8>> 
     if metadata.len() > MAX_THUMBNAIL_STREAM_BYTES as u64 {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
+    // Bounded read: metadata-then-read raced a growing file into
+    // an unbounded allocation inside Explorer's process.
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_THUMBNAIL_STREAM_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .ok()?;
     if data.len() > MAX_THUMBNAIL_STREAM_BYTES {
         return None;
     }
@@ -1744,7 +1836,13 @@ unsafe extern "system" fn factory_qi(
 }
 unsafe extern "system" fn factory_add_ref(this: *mut c_void) -> u32 {
     let factory = this as *mut ClassFactory;
-    (*factory).refs.fetch_add(1, Ordering::SeqCst) + 1
+    (*factory)
+        .refs
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |r| {
+            Some(r.saturating_add(1))
+        })
+        .unwrap_or(u32::MAX)
+        .saturating_add(1)
 }
 unsafe extern "system" fn factory_release(this: *mut c_void) -> u32 {
     let factory = this as *mut ClassFactory;
@@ -2600,5 +2698,63 @@ mod tests {
             );
             provider_release(provider as *mut c_void);
         }
+    }
+
+    #[test]
+    fn guid_canonical_roundtrip_matches_shell_clsids() {
+        assert_eq!(
+            CLSID_THUMBNAIL.to_canonical(),
+            crate::shell::THUMBNAIL_CLSID
+        );
+        assert_eq!(CLSID_PREVIEW.to_canonical(), crate::shell::PREVIEW_CLSID);
+        assert_eq!(
+            Guid::parse(crate::shell::THUMBNAIL_CLSID),
+            Some(CLSID_THUMBNAIL)
+        );
+        assert_eq!(
+            Guid::parse(&CLSID_PREVIEW.to_canonical().to_lowercase()),
+            Some(CLSID_PREVIEW)
+        );
+        for bad in [
+            "",
+            "{}",
+            "{xyz}",
+            "{7E3A9C41-5B2D-4F08-A6E1-9D2C4B8F105}",
+            "{7E3A9C41-5B2D-4F08-A6E1-9D2C4B8F1057}-extra",
+        ] {
+            assert_eq!(Guid::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn hostile_rect_and_pixels() {
+        let rect = PreviewRect {
+            left: i32::MIN,
+            top: i32::MAX,
+            right: i32::MAX,
+            bottom: i32::MIN,
+        };
+        assert_eq!(rect.width(), i32::MAX);
+        assert_eq!(rect.height(), i32::MIN);
+        let n = rect.normalized();
+        assert!(n.width() >= 0 && n.height() >= 0);
+        assert!(!ThumbnailPixels {
+            width: u32::MAX,
+            height: u32::MAX,
+            argb: vec![]
+        }
+        .validate(4096));
+        assert!(!ThumbnailPixels {
+            width: 2,
+            height: 2,
+            argb: vec![0; 3]
+        }
+        .validate(4096));
+        assert!(ThumbnailPixels {
+            width: 2,
+            height: 2,
+            argb: vec![0; 4]
+        }
+        .validate(4096));
     }
 }

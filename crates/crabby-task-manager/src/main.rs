@@ -474,13 +474,18 @@ impl App {
         }
     }
 
-    fn save_history_file(&mut self) {
+    /// Save history; returns the error (and sets the status
+    /// line) on failure so callers like Clear do not report
+    /// success over a stored file that still holds the data.
+    fn save_history_file(&mut self) -> Option<String> {
         self.history_unsaved = 0;
         if let Some(path) = self.history_path.clone() {
             if let Err(e) = save_history(&path, &self.history) {
                 self.status = format!("Usage history not saved: {e}");
+                return Some(e);
             }
         }
+        None
     }
 
     fn move_startup_selection(&mut self, delta: i32, page: usize) {
@@ -1067,55 +1072,71 @@ impl App {
                         format!("{stem}-{n}.{ext}")
                     };
                     let path = dir.join(name);
-                    match open_export_new(&path) {
-                        Ok(mut f) => {
-                            use std::io::Write;
-                            f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-                            return Ok(path);
-                        }
+                    match write_new_export(&path, body) {
+                        Ok(()) => return Ok(path),
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                         Err(e) => return Err(e.to_string()),
                     }
                 }
                 Err("too many existing snapshots".into())
             };
-        match (
-            write_unique(
+        // Write sequentially and report partial success as
+        // partial: files already written stay, and the status
+        // names them instead of a bare "Export failed".
+        let jobs = [
+            (
                 "crabby-task-manager-snapshot",
                 "csv",
-                &export_csv(&self.rows),
+                export_csv(&self.rows),
             ),
-            write_unique(
+            (
                 "crabby-task-manager-snapshot",
                 "json",
-                &export_json(&self.rows, &self.snap),
+                export_json(&self.rows, &self.snap),
             ),
-            write_unique(
+            (
                 "crabby-task-manager-findings",
                 "csv",
-                &export_findings_csv(&self.health),
+                export_findings_csv(&self.health),
             ),
-            write_unique(
+            (
                 "crabby-task-manager-history",
                 "csv",
-                &export_history_csv(&self.history),
+                export_history_csv(&self.history),
             ),
-        ) {
-            (Ok(csv), Ok(json), Ok(findings), Ok(history)) => {
-                self.status = format!(
-                    "Exported {} processes to {} and {}; {} findings to {}; usage history to {}",
-                    self.rows.len(),
-                    csv.display(),
-                    json.display(),
-                    self.health.findings.len(),
-                    findings.display(),
-                    history.display()
-                )
-            }
-            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
-                self.status = format!("Export failed: {e}")
+        ];
+        let mut written: Vec<std::path::PathBuf> = Vec::new();
+        let mut failure: Option<String> = None;
+        for (stem, ext, body) in &jobs {
+            match write_unique(stem, ext, body) {
+                Ok(path) => written.push(path),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
             }
         }
+        self.status = match failure {
+            None => format!(
+                "Exported {} processes, {} findings and usage history to {}",
+                self.rows.len(),
+                self.health.findings.len(),
+                written
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Some(e) if written.is_empty() => format!("Export failed: {e}"),
+            Some(e) => format!(
+                "Export partially failed: {e}; already written: {}",
+                written
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
     }
 
     fn activate(&mut self, id: &str) {
@@ -1244,10 +1265,14 @@ impl App {
             "history-record-toggle" if self.tab == TabChoice::History => {
                 self.history_enabled = !self.history_enabled;
                 self.history_clear_armed = false;
-                if !self.history_enabled {
-                    self.save_history_file();
-                }
-                self.status = if self.history_enabled {
+                let save_err = if self.history_enabled {
+                    None
+                } else {
+                    self.save_history_file()
+                };
+                self.status = if let Some(e) = save_err {
+                    format!("Usage-history recording off, but stored history was not saved: {e}")
+                } else if self.history_enabled {
                     "Usage-history recording on (names only, while this app runs)".into()
                 } else {
                     "Usage-history recording off; stored history kept".into()
@@ -1260,8 +1285,13 @@ impl App {
                     self.history_selected = None;
                     self.history_scroll = 0;
                     self.history_clear_armed = false;
-                    self.save_history_file();
-                    self.status = "Usage history cleared".into();
+                    self.status = match self.save_history_file() {
+                        None => "Usage history cleared".into(),
+                        Some(e) => format!(
+                            "Usage history cleared in memory only; the stored \
+                             file still holds it ({e})"
+                        ),
+                    };
                 } else {
                     self.history_clear_armed = true;
                     self.status =
@@ -5557,7 +5587,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     }
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    std::fs::write(path, png).expect("write screenshot png");
+    if let Err(e) = std::fs::write(path, png) {
+        eprintln!("crabby-task-manager: cannot write screenshot {path}: {e}");
+        std::process::exit(1);
+    }
     println!("rendered {path} ({w}x{h})");
 }
 
@@ -5573,6 +5606,25 @@ fn open_export_new(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         opts.mode(0o600);
     }
     opts.open(path)
+}
+
+/// Write `body` to a brand-new export file (never
+/// overwriting), fsynced before success is reported. On a
+/// write failure the partial file we just created is
+/// removed, so a failed export never leaves a truncated
+/// file that looks like a snapshot.
+fn write_new_export(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = open_export_new(path)?;
+    let result = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn main() {
@@ -5606,13 +5658,8 @@ fn main() {
             }
         };
         if let Some(path) = &args.export_history {
-            match open_export_new(std::path::Path::new(path)) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    if let Err(e) = f.write_all(export_history_csv(&history).as_bytes()) {
-                        eprintln!("crabby-task-manager: export {path}: {e}");
-                        std::process::exit(1);
-                    }
+            match write_new_export(std::path::Path::new(path), &export_history_csv(&history)) {
+                Ok(()) => {
                     println!("exported {} recorded apps to {path}", history.apps.len());
                 }
                 Err(e) => {
@@ -5642,13 +5689,8 @@ fn main() {
         let rows = tracker.update(&snap, 0.4);
         let health = evaluate_health(&rows, &snap, tracker.cpu_pct, AlertThresholds::default());
         if let Some(path) = &args.export_insights {
-            match open_export_new(std::path::Path::new(path)) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    if let Err(e) = f.write_all(export_findings_csv(&health).as_bytes()) {
-                        eprintln!("crabby-task-manager: export {path}: {e}");
-                        std::process::exit(1);
-                    }
+            match write_new_export(std::path::Path::new(path), &export_findings_csv(&health)) {
+                Ok(()) => {
                     println!("exported {} findings to {path}", health.findings.len());
                 }
                 Err(e) => {
@@ -5690,13 +5732,8 @@ fn main() {
             (args.export_json.as_deref(), export_json(&rows, &snap)),
         ] {
             if let Some(path) = path {
-                match open_export_new(std::path::Path::new(path)) {
-                    Ok(mut f) => {
-                        use std::io::Write;
-                        if let Err(e) = f.write_all(body.as_bytes()) {
-                            eprintln!("crabby-task-manager: export {path}: {e}");
-                            std::process::exit(1);
-                        }
+                match write_new_export(std::path::Path::new(path), &body) {
+                    Ok(()) => {
                         println!("exported {} processes to {path}", rows.len());
                     }
                     Err(e) => {
@@ -5794,7 +5831,10 @@ fn main() {
             }
             Some(Event::Text(s)) => {
                 if app.search_focus {
-                    app.query.push_str(&s);
+                    // Bounded query: filter honours 256 chars,
+                    // storage must not grow past that either.
+                    let room = 256usize.saturating_sub(app.query.chars().count());
+                    app.query.extend(s.chars().take(room));
                     app.scroll = 0;
                 }
             }
@@ -6713,6 +6753,37 @@ mod tests {
         assert!(seen.contains(&TabChoice::Insights));
         assert!(seen.contains(&TabChoice::History));
         assert_eq!(app.tab, TabChoice::Processes);
+    }
+
+    #[test]
+    fn leap5_history_clear_save_failure_is_honest_and_export_never_overwrites() {
+        let mut app = synthetic_app(3);
+        apply_render_state(&mut app, Some("history"));
+        // Point history at a corrupt stored file: save must
+        // refuse, and Clear must not claim the stored data
+        // is gone.
+        let dir = std::env::temp_dir().join(format!("crabby-tm-clear-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("task-history.conf");
+        std::fs::write(&path, "foreign").unwrap();
+        app.history_path = Some(path.clone());
+        app.activate("history-clear");
+        app.activate("history-clear");
+        assert!(app.history.is_empty(), "in-memory clear still happens");
+        assert!(
+            app.status.contains("in memory only"),
+            "status must not claim stored clear: {}",
+            app.status
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "foreign");
+        // Export helper: creates once, refuses existing.
+        let out = dir.join("export.csv");
+        write_new_export(&out, "a,b\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a,b\n");
+        assert!(write_new_export(&out, "x").is_err());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "a,b\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

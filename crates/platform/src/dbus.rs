@@ -38,6 +38,24 @@ pub const MAX_SIGNATURE_LEN: usize = 255;
 pub const MAX_NESTING: usize = 32;
 /// Maximum total message size (spec: 128 MiB).
 pub const MAX_MESSAGE_LEN: usize = 128 * 1024 * 1024;
+/// Maximum header-array size we accept. Real headers are a few
+/// hundred bytes of bus names; 1 MiB is generous and stops a peer
+/// from making us buffer a 128 MiB "header" before failing.
+pub const MAX_HEADER_LEN: usize = 1024 * 1024;
+/// Maximum nesting of values (variants/structs/arrays) in either
+/// direction. Signature nesting is already capped at 32, but a
+/// variant's signature is just `v` at every level, so
+/// variant-of-variant-of-... recursed without bound and a few
+/// hundred KiB of `v` signatures overflowed the stack.
+pub const MAX_VALUE_DEPTH: usize = 64;
+/// Maximum total values decoded from one body. A body of tiny
+/// values (e.g. an array of 100M bytes) must not become 100M
+/// heap Values.
+pub const MAX_BODY_VALUES: usize = 1_000_000;
+/// Maximum unix-fd count in a header (spec limit is 253).
+pub const MAX_UNIX_FDS: u32 = 253;
+/// Maximum object-path / bus-name length accepted.
+pub const MAX_NAME_LEN: usize = 4096;
 
 // Message flags.
 pub const FLAG_NO_REPLY_EXPECTED: u8 = 0x01;
@@ -220,7 +238,7 @@ fn parse_single(sig: &str, allow_dict: bool) -> Result<Type> {
     let mut pos = 0;
     let ty = parse_one(bytes, &mut pos, 0, 0, allow_dict)?;
     if pos != bytes.len() {
-        return Err(sig_err(format!("{sig:?} is not a single complete type")));
+        return Err(sig_err("signature is not a single complete type"));
     }
     Ok(ty)
 }
@@ -299,23 +317,88 @@ fn parse_one(
             *pos += 1;
             Type::DictEntry(Box::new(key), Box::new(value))
         }
-        _ => return Err(sig_err(format!("unknown type code {:?}", c as char))),
+        _ => return Err(sig_err("unknown type code")),
     })
 }
 
 /// Validate an object path: `/`, or `/`-separated non-empty elements of
 /// `[A-Za-z0-9_]`, no trailing slash.
 pub fn validate_object_path(path: &str) -> Result<()> {
+    if path.len() > MAX_NAME_LEN {
+        return Err(val_err("object path too long"));
+    }
     if path == "/" {
         return Ok(());
     }
     if !path.starts_with('/') || path.ends_with('/') {
-        return Err(val_err(format!("bad object path {path:?}")));
+        return Err(val_err("bad object path"));
     }
     for elem in path[1..].split('/') {
         if elem.is_empty() || !elem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return Err(val_err(format!("bad object path {path:?}")));
+            return Err(val_err("bad object path"));
         }
+    }
+    Ok(())
+}
+
+/// Validate a well-known or unique bus name (`org.example.Name`
+/// or `:1.42`): dot-separated elements of `[A-Za-z0-9_-]` not
+/// starting with a digit (unique names are the exception).
+pub fn validate_bus_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_NAME_LEN || name.contains('\0') {
+        return Err(val_err("bad bus name"));
+    }
+    if let Some(rest) = name.strip_prefix(':') {
+        let mut parts = rest.split('.');
+        let ok = matches!((parts.next(), parts.next(), parts.next()),
+            (Some(a), Some(b), None)
+            if !a.is_empty() && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit()));
+        return if ok {
+            Ok(())
+        } else {
+            Err(val_err("bad unique bus name"))
+        };
+    }
+    if !name.contains('.') {
+        return Err(val_err("well-known bus name needs at least one dot"));
+    }
+    for elem in name.split('.') {
+        if elem.is_empty()
+            || elem.as_bytes()[0].is_ascii_digit()
+            || !elem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(val_err("bad bus name element"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an interface name (same shape as a well-known bus
+/// name, no leading colon, elements may not start with a digit).
+pub fn validate_interface_name(name: &str) -> Result<()> {
+    if name.starts_with(':') {
+        return Err(val_err("interface name must not be a unique name"));
+    }
+    if name.contains('-') {
+        return Err(val_err("interface name must not contain '-'"));
+    }
+    validate_bus_name(name)
+}
+
+/// Validate a member (method/signal) or error name element:
+/// `[A-Za-z_][A-Za-z0-9_]*` for members; error names are
+/// interface-shaped.
+pub fn validate_member_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 255
+        || !(name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(val_err("bad member name"));
     }
     Ok(())
 }
@@ -383,6 +466,13 @@ impl Value {
 
     /// The type of this value, validating container consistency.
     pub fn value_type(&self) -> Result<Type> {
+        self.value_type_depth(0)
+    }
+
+    fn value_type_depth(&self, depth: usize) -> Result<Type> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(val_err("value nested too deeply"));
+        }
         Ok(match self {
             Value::Byte(_) => Type::Byte,
             Value::Bool(_) => Type::Bool,
@@ -408,22 +498,20 @@ impl Value {
             Value::UnixFd(_) => Type::UnixFd,
             Value::Variant { signature, value } => {
                 let declared = parse_single(signature, false)?;
-                if value.value_type()? != declared {
-                    return Err(val_err(format!(
-                        "variant declares {signature:?} but holds {}",
-                        value.signature()?
-                    )));
+                if value.value_type_depth(depth + 1)? != declared {
+                    return Err(val_err(
+                        "variant value does not match its declared signature",
+                    ));
                 }
                 Type::Variant
             }
             Value::Array { element, items } => {
                 let elem = parse_single(element, true)?;
                 for item in items {
-                    if item.value_type()? != elem {
-                        return Err(val_err(format!(
-                            "array element {} does not match declared {element:?}",
-                            item.signature()?
-                        )));
+                    if item.value_type_depth(depth + 1)? != elem {
+                        return Err(val_err(
+                            "array element does not match declared element type",
+                        ));
                     }
                 }
                 Type::Array(Box::new(elem))
@@ -434,16 +522,16 @@ impl Value {
                 }
                 let mut types = Vec::with_capacity(fields.len());
                 for f in fields {
-                    types.push(f.value_type()?);
+                    types.push(f.value_type_depth(depth + 1)?);
                 }
                 Type::Struct(types)
             }
             Value::DictEntry(k, v) => {
-                let kt = k.value_type()?;
+                let kt = k.value_type_depth(depth + 1)?;
                 if !kt.is_dict_key() {
                     return Err(val_err("dict key must be a basic non-double type"));
                 }
-                Type::DictEntry(Box::new(kt), Box::new(v.value_type()?))
+                Type::DictEntry(Box::new(kt), Box::new(v.value_type_depth(depth + 1)?))
             }
         })
     }
@@ -515,18 +603,42 @@ impl Encoder {
             Endian::Big => self.buf.extend_from_slice(&v.to_be_bytes()),
         }
     }
-    fn string_bytes(&mut self, s: &str) {
+    fn string_bytes(&mut self, s: &str) -> Result<()> {
+        // `as u32` silently truncated a >4 GiB string's length;
+        // the message cap makes anything over it unencodable.
+        if s.len() > MAX_MESSAGE_LEN {
+            return Err(val_err("string too large to encode"));
+        }
         self.u32(s.len() as u32);
         self.buf.extend_from_slice(s.as_bytes());
         self.buf.push(0);
+        Ok(())
     }
-    fn signature_bytes(&mut self, s: &str) {
+    fn signature_bytes(&mut self, s: &str) -> Result<()> {
+        if s.len() > MAX_SIGNATURE_LEN {
+            return Err(sig_err("signature longer than 255 bytes"));
+        }
         self.buf.push(s.len() as u8);
         self.buf.extend_from_slice(s.as_bytes());
         self.buf.push(0);
+        Ok(())
+    }
+    fn check_size(&self) -> Result<()> {
+        if self.buf.len() > MAX_MESSAGE_LEN {
+            return Err(val_err("encoded value exceeds maximum message size"));
+        }
+        Ok(())
     }
 
     fn value(&mut self, v: &Value) -> Result<()> {
+        self.value_depth(v, 0)
+    }
+
+    fn value_depth(&mut self, v: &Value, depth: usize) -> Result<()> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(val_err("value nested too deeply"));
+        }
+        self.check_size()?;
         match v {
             Value::Byte(b) => self.buf.push(*b),
             Value::Bool(b) => self.u32(u32::from(*b)),
@@ -537,12 +649,12 @@ impl Encoder {
             Value::Int64(n) => self.u64(*n as u64),
             Value::UInt64(n) => self.u64(*n),
             Value::Double(d) => self.u64(d.to_bits()),
-            Value::String(s) | Value::ObjectPath(s) => self.string_bytes(s),
-            Value::Signature(s) => self.signature_bytes(s),
+            Value::String(s) | Value::ObjectPath(s) => self.string_bytes(s)?,
+            Value::Signature(s) => self.signature_bytes(s)?,
             Value::UnixFd(fd) => self.u32(*fd),
             Value::Variant { signature, value } => {
-                self.signature_bytes(signature);
-                self.value(value)?;
+                self.signature_bytes(signature)?;
+                self.value_depth(value, depth + 1)?;
             }
             Value::Array { element, items } => {
                 let elem = parse_single(element, true)?;
@@ -553,9 +665,10 @@ impl Encoder {
                 self.align(elem.alignment());
                 let data_start = self.buf.len();
                 for item in items {
-                    self.value(item)?;
+                    self.value_depth(item, depth + 1)?;
                 }
-                let data_len = (self.buf.len() - data_start) as u32;
+                let data_len = u32::try_from(self.buf.len() - data_start)
+                    .map_err(|_| val_err("array too large to encode"))?;
                 let bytes = match self.endian {
                     Endian::Little => data_len.to_le_bytes(),
                     Endian::Big => data_len.to_be_bytes(),
@@ -565,13 +678,13 @@ impl Encoder {
             Value::Struct(fields) => {
                 self.align(8);
                 for f in fields {
-                    self.value(f)?;
+                    self.value_depth(f, depth + 1)?;
                 }
             }
             Value::DictEntry(k, val) => {
                 self.align(8);
-                self.value(k)?;
-                self.value(val)?;
+                self.value_depth(k, depth + 1)?;
+                self.value_depth(val, depth + 1)?;
             }
         }
         Ok(())
@@ -592,6 +705,7 @@ pub fn encode_value(value: &Value, endian: Endian) -> Result<Vec<u8>> {
         endian,
     };
     enc.value(value)?;
+    enc.check_size()?;
     Ok(enc.buf)
 }
 
@@ -607,6 +721,7 @@ pub fn encode_body(values: &[Value], endian: Endian) -> Result<Vec<u8>> {
     for v in values {
         enc.value(v)?;
     }
+    enc.check_size()?;
     Ok(enc.buf)
 }
 
@@ -614,13 +729,25 @@ struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
     endian: Endian,
+    /// Remaining value budget (see MAX_BODY_VALUES).
+    budget: usize,
 }
 
 impl<'a> Reader<'a> {
     fn align(&mut self, alignment: usize) -> Result<()> {
         let rem = self.pos % alignment;
         if rem != 0 {
-            self.pos += alignment - rem;
+            let pad = alignment - rem;
+            // Padding bytes must be zero (spec); nonzero padding is
+            // a malleability/smuggling channel between parsers.
+            let padding = self
+                .bytes
+                .get(self.pos..self.pos + pad)
+                .ok_or(Error::Truncated)?;
+            if padding.iter().any(|b| *b != 0) {
+                return Err(val_err("non-zero alignment padding"));
+            }
+            self.pos += pad;
         }
         if self.pos > self.bytes.len() {
             return Err(Error::Truncated);
@@ -684,6 +811,17 @@ impl<'a> Reader<'a> {
     }
 
     fn value(&mut self, ty: &Type) -> Result<Value> {
+        self.value_depth(ty, 0)
+    }
+
+    fn value_depth(&mut self, ty: &Type, depth: usize) -> Result<Value> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(val_err("value nested too deeply"));
+        }
+        if self.budget == 0 {
+            return Err(val_err("too many values in message body"));
+        }
+        self.budget -= 1;
         Ok(match ty {
             Type::Byte => Value::Byte(self.u8()?),
             Type::Bool => match self.u32()? {
@@ -709,7 +847,7 @@ impl<'a> Reader<'a> {
             Type::Variant => {
                 let sig = self.signature()?;
                 let inner = parse_single(&sig, false)?;
-                let value = self.value(&inner)?;
+                let value = self.value_depth(&inner, depth + 1)?;
                 Value::Variant {
                     signature: sig,
                     value: Box::new(value),
@@ -724,7 +862,7 @@ impl<'a> Reader<'a> {
                 }
                 let mut items = Vec::new();
                 while self.pos < end {
-                    items.push(self.value(elem)?);
+                    items.push(self.value_depth(elem, depth + 1)?);
                     if self.pos > end {
                         return Err(val_err("array element overruns array length"));
                     }
@@ -738,14 +876,14 @@ impl<'a> Reader<'a> {
                 self.align(8)?;
                 let mut values = Vec::with_capacity(fields.len());
                 for f in fields {
-                    values.push(self.value(f)?);
+                    values.push(self.value_depth(f, depth + 1)?);
                 }
                 Value::Struct(values)
             }
             Type::DictEntry(k, v) => {
                 self.align(8)?;
-                let key = self.value(k)?;
-                let val = self.value(v)?;
+                let key = self.value_depth(k, depth + 1)?;
+                let val = self.value_depth(v, depth + 1)?;
                 Value::DictEntry(Box::new(key), Box::new(val))
             }
         })
@@ -756,10 +894,14 @@ impl<'a> Reader<'a> {
 /// The whole input must be consumed exactly.
 pub fn decode_values(signature: &str, bytes: &[u8], endian: Endian) -> Result<Vec<Value>> {
     let types = parse_signature(signature)?;
+    if bytes.len() > MAX_MESSAGE_LEN {
+        return Err(val_err("body exceeds maximum message size"));
+    }
     let mut reader = Reader {
         bytes,
         pos: 0,
         endian,
+        budget: MAX_BODY_VALUES,
     };
     let mut values = Vec::with_capacity(types.len());
     for ty in &types {
@@ -973,16 +1115,69 @@ impl Message {
         Ok(())
     }
 
+    /// Validate header-field values beyond presence: name shapes,
+    /// fd count, signature non-empty. Shared by encode/decode so
+    /// we never emit what we would refuse to receive.
+    fn validate_fields(&self) -> Result<()> {
+        let f = &self.fields;
+        if let Some(sig) = &f.signature {
+            if sig.is_empty() {
+                return Err(msg_err("empty signature field (omit it instead)"));
+            }
+            parse_signature(sig)?;
+        }
+        if let Some(path) = &f.path {
+            validate_object_path(path)?;
+        }
+        if let Some(interface) = &f.interface {
+            validate_interface_name(interface)?;
+        }
+        if let Some(member) = &f.member {
+            validate_member_name(member)?;
+        }
+        if let Some(error_name) = &f.error_name {
+            validate_interface_name(error_name)?;
+        }
+        for name in [&f.destination, &f.sender].into_iter().flatten() {
+            validate_bus_name(name)?;
+        }
+        if let Some(fds) = f.unix_fds {
+            if fds > MAX_UNIX_FDS {
+                return Err(msg_err("unix-fd count exceeds spec maximum"));
+            }
+        }
+        if f.reply_serial == Some(0) {
+            return Err(msg_err("reply serial must not be zero"));
+        }
+        Ok(())
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.serial == 0 {
             return Err(msg_err("serial must not be zero"));
         }
-        self.check_required_fields()?;
-        if let Some(sig) = &self.fields.signature {
-            parse_signature(sig)?;
+        if self.flags
+            & !(FLAG_NO_REPLY_EXPECTED | FLAG_NO_AUTO_START | FLAG_ALLOW_INTERACTIVE_AUTHORIZATION)
+            != 0
+        {
+            return Err(msg_err("unknown message flags set"));
         }
-        if let Some(path) = &self.fields.path {
-            validate_object_path(path)?;
+        if self.body.len() > MAX_MESSAGE_LEN {
+            return Err(msg_err("message exceeds 128 MiB"));
+        }
+        self.check_required_fields()?;
+        self.validate_fields()?;
+        // Body must actually match its signature; emitting a
+        // message no conforming peer can decode is a bug here,
+        // not something to put on the wire.
+        match &self.fields.signature {
+            Some(sig) => {
+                decode_values(sig, &self.body, self.endian)?;
+            }
+            None if !self.body.is_empty() => {
+                return Err(msg_err("body present but no signature field"));
+            }
+            None => {}
         }
 
         let mut enc = Encoder {
@@ -996,7 +1191,7 @@ impl Message {
         enc.buf.push(self.message_type as u8);
         enc.buf.push(self.flags);
         enc.buf.push(1); // protocol version
-        enc.u32(self.body.len() as u32);
+        enc.u32(u32::try_from(self.body.len()).map_err(|_| msg_err("body too large"))?);
         enc.u32(self.serial);
 
         // Header fields: a(yv). The array length word lands at offset 12,
@@ -1030,14 +1225,15 @@ impl Message {
         let items: Vec<Value> = fields
             .into_iter()
             .filter_map(|(code, value)| {
-                value.map(|v| {
-                    Value::Struct(vec![
+                value.and_then(|v| {
+                    let signature = v.signature().ok()?;
+                    Some(Value::Struct(vec![
                         Value::Byte(code),
                         Value::Variant {
-                            signature: v.signature().expect("header field value"),
+                            signature,
                             value: Box::new(v),
                         },
-                    ])
+                    ]))
                 })
             })
             .collect();
@@ -1067,6 +1263,12 @@ impl Message {
         };
         let message_type = MessageType::from_byte(bytes[1])?;
         let flags = bytes[2];
+        if flags
+            & !(FLAG_NO_REPLY_EXPECTED | FLAG_NO_AUTO_START | FLAG_ALLOW_INTERACTIVE_AUTHORIZATION)
+            != 0
+        {
+            return Err(msg_err("unknown message flags set"));
+        }
         if bytes[3] != 1 {
             return Err(msg_err(format!(
                 "unsupported protocol version {}",
@@ -1077,6 +1279,7 @@ impl Message {
             bytes,
             pos: 4,
             endian,
+            budget: MAX_BODY_VALUES,
         };
         let body_len = reader.u32()? as usize;
         let serial = reader.u32()?;
@@ -1088,6 +1291,9 @@ impl Message {
         let header_end = header_start
             .checked_add(header_len)
             .ok_or(Error::Truncated)?;
+        if header_len > MAX_HEADER_LEN {
+            return Err(msg_err("header array implausibly large"));
+        }
         if header_end > bytes.len() || header_end > MAX_MESSAGE_LEN {
             return Err(Error::Truncated);
         }
@@ -1164,6 +1370,12 @@ impl Message {
             body,
         };
         message.check_required_fields()?;
+        message.validate_fields()?;
+        // Decode the body eagerly: a message whose body does not
+        // match its signature is malformed now, not a surprise for
+        // whoever later calls body_values (and the value budget
+        // bounds the work).
+        message.body_values()?;
         Ok((message, body_end))
     }
 }
@@ -1182,14 +1394,14 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(s: &str) -> Result<Vec<u8>> {
     if s.len() % 2 != 0 {
-        return Err(Error::InvalidAuth(format!("odd-length hex {s:?}")));
+        return Err(Error::InvalidAuth("odd-length hex".into()));
     }
     let nibble = |c: u8| -> Result<u8> {
         Ok(match c {
             b'0'..=b'9' => c - b'0',
             b'a'..=b'f' => c - b'a' + 10,
             b'A'..=b'F' => c - b'A' + 10,
-            _ => return Err(Error::InvalidAuth(format!("bad hex {s:?}"))),
+            _ => return Err(Error::InvalidAuth("bad hex".into())),
         })
     };
     s.as_bytes()
@@ -1239,7 +1451,13 @@ pub enum AuthReply {
 }
 
 pub fn parse_auth_reply(line: &[u8]) -> Result<AuthReply> {
+    if line.len() > 4096 {
+        return Err(Error::InvalidAuth("auth reply line too long".into()));
+    }
     let line = line.strip_suffix(b"\r\n").unwrap_or(line);
+    if line.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+        return Err(Error::InvalidAuth("control character in auth reply".into()));
+    }
     let text =
         std::str::from_utf8(line).map_err(|_| Error::InvalidAuth("reply is not UTF-8".into()))?;
     let (command, rest) = match text.split_once(' ') {
@@ -1247,22 +1465,36 @@ pub fn parse_auth_reply(line: &[u8]) -> Result<AuthReply> {
         None => (text, None),
     };
     Ok(match command {
-        "OK" => AuthReply::Ok(
-            rest.filter(|r| !r.is_empty())
-                .ok_or_else(|| Error::InvalidAuth("OK without GUID".into()))?
-                .to_string(),
-        ),
+        "OK" => {
+            // GUID is 32 hex chars; anything else (spaces, junk a
+            // peer could smuggle into logs) is not a GUID.
+            let guid = rest
+                .filter(|r| r.len() == 32 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| Error::InvalidAuth("OK without a valid GUID".into()))?;
+            AuthReply::Ok(guid.to_string())
+        }
         "REJECTED" => AuthReply::Rejected(
-            rest.map(|r| r.split(' ').map(str::to_string).collect())
-                .unwrap_or_default(),
+            rest.map(|r| {
+                r.split(' ')
+                    .filter(|m| {
+                        !m.is_empty()
+                            && m.len() <= 64
+                            && m.bytes()
+                                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    })
+                    .take(32)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
         ),
         "DATA" => AuthReply::Data(match rest {
             Some(hex) => hex_decode(hex)?,
             None => Vec::new(),
         }),
         "ERROR" => AuthReply::Error(rest.unwrap_or_default().to_string()),
-        "AGREE_UNIX_FD" => AuthReply::AgreeUnixFd,
-        other => return Err(Error::InvalidAuth(format!("unknown reply {other:?}"))),
+        "AGREE_UNIX_FD" if rest.is_none() => AuthReply::AgreeUnixFd,
+        _ => return Err(Error::InvalidAuth("unknown auth reply".into())),
     })
 }
 
@@ -1662,5 +1894,125 @@ mod tests {
         assert!(parse_auth_reply(b"OK\r\n").is_err());
         assert!(parse_auth_reply(b"WAT\r\n").is_err());
         assert!(parse_auth_reply(b"DATA xyz\r\n").is_err());
+    }
+
+    #[test]
+    fn variant_nesting_bomb_rejected_not_stack_overflow() {
+        // 100k nested variants: signature is "v" at every level, so
+        // signature-depth caps never fired; decode recursed to crash.
+        let mut body = Vec::new();
+        for _ in 0..100_000 {
+            body.extend_from_slice(&[1, b'v', 0]);
+        }
+        body.extend_from_slice(&[1, b'y', 0, 7]);
+        assert!(decode_values("v", &body, Endian::Little).is_err());
+        // Same on encode: build deep value iteratively.
+        let mut value = Value::Byte(7);
+        for _ in 0..1000 {
+            value = Value::Variant {
+                signature: "v".into(),
+                value: Box::new(value),
+            };
+        }
+        assert!(encode_value(&value, Endian::Little).is_err());
+        // Forget it rather than dropping recursively in the test.
+        std::mem::forget(value);
+        // Moderate nesting still works.
+        let mut value = Value::Byte(7);
+        for _ in 0..10 {
+            value = Value::variant(value).unwrap();
+        }
+        let bytes = encode_value(&value, Endian::Little).unwrap();
+        assert_eq!(
+            decode_values("v", &bytes, Endian::Little).unwrap(),
+            vec![value]
+        );
+    }
+
+    #[test]
+    fn hostile_messages_rejected() {
+        let msg = Message::method_call(
+            1,
+            Some("org.example.App"),
+            "/org/example",
+            Some("org.example.Iface"),
+            "Method",
+            &[Value::UInt32(1)],
+        )
+        .unwrap();
+        let bytes = msg.encode().unwrap();
+        // Unknown flags.
+        let mut bad = bytes.clone();
+        bad[2] = 0x80;
+        assert!(Message::decode(&bad).is_err());
+        // Non-zero alignment padding (body starts at 8-boundary;
+        // flip a header padding byte if present, else body pad).
+        // Header array ends before body; find a zero pad byte in
+        // the header region and set it.
+        let mut bad = bytes.clone();
+        // Offset 16 is first struct start; byte 17.. are padding
+        // before the variant signature in typical layout. Only
+        // assert rejection when that byte is indeed padding (0).
+        if bad[17] == 0 {
+            bad[17] = 0xff;
+            assert!(Message::decode(&bad).is_err());
+        }
+        // Every truncation / single-byte mutation: no panic.
+        for len in 0..bytes.len() {
+            let _ = Message::decode(&bytes[..len]);
+        }
+        for i in 0..bytes.len() {
+            for v in [0u8, 0xff, 0x7f] {
+                let mut mutated = bytes.clone();
+                mutated[i] = v;
+                if let Ok((decoded, _)) = Message::decode(&mutated) {
+                    let _ = decoded.body_values();
+                }
+            }
+        }
+        // Invalid names never encode.
+        for dest in [
+            "not a name",
+            "org..example",
+            "9org.example",
+            ":1",
+            ":a.b",
+            "",
+        ] {
+            let m = Message::method_call(1, Some(dest), "/x", None, "M", &[]);
+            assert!(m.unwrap().encode().is_err(), "{dest:?}");
+        }
+        assert!(validate_bus_name(":1.42").is_ok());
+        assert!(validate_bus_name("org.example.App-1").is_ok());
+        assert!(validate_member_name("Method_1").is_ok());
+        assert!(validate_member_name("9Method").is_err());
+        assert!(validate_interface_name("org.example.Iface-1").is_err());
+        assert!(validate_bus_name("org.example.App-1").is_ok());
+        // Body/signature mismatch never encodes.
+        let mut m = Message::method_return(1, 1, None, &[Value::UInt32(1)]).unwrap();
+        m.body = vec![1, 2];
+        assert!(m.encode().is_err());
+        let mut m = Message::method_return(1, 1, None, &[]).unwrap();
+        m.body = vec![1];
+        assert!(m.encode().is_err());
+        m.fields.signature = Some(String::new());
+        m.body = Vec::new();
+        assert!(m.encode().is_err());
+        // Auth replies: GUID shape, controls, length.
+        assert!(parse_auth_reply(b"OK not-a-guid\r\n").is_err());
+        assert!(parse_auth_reply(b"OK 0123456789abcdef0123456789abcdef extra\r\n").is_err());
+        assert!(parse_auth_reply(b"ERROR bad\x1b[31mred\r\n").is_err());
+        assert!(parse_auth_reply(&vec![b'A'; 5000]).is_err());
+        assert!(parse_auth_reply(b"AGREE_UNIX_FD junk\r\n").is_err());
+    }
+
+    #[test]
+    fn body_value_budget() {
+        // Array of bytes claiming 2M elements with the bytes present
+        // would build 2M Values; budget refuses.
+        let mut body = Vec::new();
+        body.extend_from_slice(&(2_000_000u32).to_le_bytes());
+        body.resize(4 + 2_000_000, 7);
+        assert!(decode_values("ay", &body, Endian::Little).is_err());
     }
 }
