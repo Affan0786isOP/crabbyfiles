@@ -23,6 +23,9 @@
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
 //! - [`sha256`]: SHA-256 file hashing (delegates to foundation crypto)
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
+//! - [`storage`]: storage analytics (per-folder rollup, extension/
+//!   category breakdown, largest/stale files, age buckets, growth
+//!   snapshot diff; hardlink/symlink-honest, bounded scans)
 //! - [`dup_plan`]: duplicate cleanup plans (keep rules, confirmation-
 //!   fingerprint + re-validated trash-only execution)
 //! - [`search`]: in-memory instant name index with query operators
@@ -99,6 +102,7 @@ pub mod sftp;
 pub mod sha256;
 pub mod smb;
 pub mod speedtest;
+pub mod storage;
 pub mod tar;
 pub mod thumb_cache;
 pub mod trash;
@@ -110,9 +114,9 @@ pub mod zipcrypto;
 pub mod zstd;
 
 pub use agent::{
-    validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup, AgentEntry, AgentError,
-    AgentHealth, AgentPlan, AgentPolicy, AgentRequest, AgentResponse, AgentResult, AuditEntry,
-    AuditOutcome, RootGrant,
+    validate_audit_file_outside_roots, Access, Agent, AgentConflict, AgentDuplicateGroup,
+    AgentEntry, AgentError, AgentFolderUsage, AgentHealth, AgentPlan, AgentPolicy, AgentRequest,
+    AgentResponse, AgentResult, AgentStorageFile, AuditEntry, AuditOutcome, RootGrant,
 };
 pub use archive::{
     contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
@@ -213,6 +217,19 @@ pub use sevenzip::{
     SevenZipWriter,
 };
 pub use sha256::{sha256_hex, Sha256};
+pub use storage::{
+    decode_snapshot, diff_snapshots, encode_snapshot, format_storage_report, scan_storage,
+    scan_storage_with, storage_category_for_extension, storage_extension, AgeBucket,
+    BreakdownChange, CategoryStat, ExtensionStat, FolderChange, FolderChangeKind, FolderRollup,
+    FolderSnapshot, SnapshotDiff, StorageCategory, StorageEntryError, StorageEntryKind,
+    StorageError, StorageFile, StorageOptions, StorageReport, StorageSnapshot,
+    DEFAULT_MAX_DEPTH as STORAGE_DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_ENTRIES as STORAGE_DEFAULT_MAX_ENTRIES,
+    DEFAULT_MAX_LARGEST as STORAGE_DEFAULT_MAX_LARGEST,
+    DEFAULT_MAX_STALE as STORAGE_DEFAULT_MAX_STALE,
+    DEFAULT_STALE_AFTER_SECS as STORAGE_DEFAULT_STALE_AFTER_SECS,
+    MAX_RECORDED_ERRORS as STORAGE_MAX_RECORDED_ERRORS,
+};
 pub use speedtest::{
     fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,
     run_speed_test, SpeedConfig, SpeedProgress, SpeedReport,
