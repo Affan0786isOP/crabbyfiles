@@ -21,10 +21,28 @@
 # Usage: packaging/distro/qemu-boot-test.sh <iso> [serial-log]
 # Env:   QEMU_TIMEOUT_SECS (default 420), QEMU_MEMORY_MB (2048)
 set -eu
-ISO="${1:?usage: qemu-boot-test.sh <iso> [serial-log]}"
+if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+  echo "usage: qemu-boot-test.sh <iso> [serial-log]" >&2; exit 2
+fi
+ISO="$1"
 LOG="${2:-qemu-serial.log}"
 TIMEOUT="${QEMU_TIMEOUT_SECS:-420}"
 MEMORY="${QEMU_MEMORY_MB:-2048}"
+# Env knobs reach `timeout` and qemu -m verbatim; reject anything
+# that is not a plain positive integer (no sign/space/suffix) and
+# bound them so a typo cannot hang CI or starve/overcommit the VM.
+case "$TIMEOUT" in ''|*[!0-9]*)
+  echo "FAIL: QEMU_TIMEOUT_SECS must be a positive integer: $TIMEOUT" >&2; exit 2 ;;
+esac
+case "$MEMORY" in ''|*[!0-9]*)
+  echo "FAIL: QEMU_MEMORY_MB must be a positive integer: $MEMORY" >&2; exit 2 ;;
+esac
+if [ "${#TIMEOUT}" -gt 6 ] || [ "$TIMEOUT" -lt 10 ] || [ "$TIMEOUT" -gt 7200 ]; then
+  echo "FAIL: QEMU_TIMEOUT_SECS out of range 10..7200: $TIMEOUT" >&2; exit 2
+fi
+if [ "${#MEMORY}" -gt 6 ] || [ "$MEMORY" -lt 256 ] || [ "$MEMORY" -gt 65536 ]; then
+  echo "FAIL: QEMU_MEMORY_MB out of range 256..65536: $MEMORY" >&2; exit 2
+fi
 
 [ -f "$ISO" ] || { echo "FAIL: ISO not found: $ISO" >&2; exit 1; }
 command -v qemu-system-x86_64 >/dev/null || {

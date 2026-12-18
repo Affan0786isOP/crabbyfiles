@@ -244,3 +244,36 @@ Agent verb `task_dependencies` previews ICS text statelessly
 limits: planner performs no I/O — live CalDAV task transport
 round and real-server proof owed; no task GUI surface or
 screenshots yet.
+
+## Leap-9: free/busy scheduling assistant (2026-12-18)
+
+`src/scheduling.rs`: multi-attendee meeting scheduling on top of
+the existing single-user free-slot finder and VFREEBUSY export.
+Each attendee carries busy periods (UTC instants), a timezone,
+working hours, and required/optional standing;
+`find_meeting_slots` scores granularity-aligned candidates in
+each attendee's own local time (DST-correct via the embedded tz
+rules) — a required attendee who is busy, outside working
+hours, or in an unresolvable zone disqualifies a slot (least-bad
+conflicting slots only on explicit request), while optional
+attendees, tentative overlaps, edge-of-day starts, and lateness
+only lower the score, and packing against existing meetings
+raises it. `explain_slot` gives the same per-attendee verdicts
+for one proposed time. Strict, bounded VFREEBUSY import
+(`parse_freebusy`: all four FBTYPEs, period end or duration,
+METHOD PUBLISH/REQUEST/REPLY, unknown non-X- properties and
+nested components rejected, X- preserved) plus
+`write_freebusy_document` export; imported VFREEBUSY was
+previously skipped. Tentative holds (`HoldBook`:
+place/release/confirm/expire, per-person overlap refusal) read
+as BUSY-TENTATIVE in searches and VFREEBUSY export.
+`SchedulingAssistantModel` is the tested UI model (localized
+en/es/fr/de rows, selection, a11y labels); agent verbs
+`find_meeting_slots`, `parse_freebusy`, `place_tentative_hold`,
+`release_tentative_hold`, and `list_tentative_holds` (bus
+catalog wiring owed outside this crate). Honest limits: no
+server contact (no CalDAV free-busy-query REPORT, no iTIP
+send), one daily working-hours window per attendee (no lunch
+breaks/per-day exceptions), holds are in-memory only (not yet
+in the store file), and no GUI dialog paints the assistant
+model yet (screenshots owed when it does).

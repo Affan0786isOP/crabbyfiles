@@ -16,11 +16,23 @@ what is real today; this file is the owed list.
   reproduced, no OS print spooler, non-Latin-1 becomes `?`.
 - No service-worker push, no WebRTC/media capture, no
   extensions, no sync account, no password manager.
+- Site permissions (Leap-9) are a stored-decision manager
+  only: camera/microphone/location/notifications/clipboard
+  have no engine API yet, so no prompt ever fires and no
+  decision is consulted at request time; autoplay is not
+  consulted either (no media element playback). The store,
+  settings page, expiry, secure-context rule and agent
+  verbs are real and tested; wiring `verdict()`/`prompt_for()`
+  into those APIs is owed with the APIs themselves. No
+  per-site expiry editor in the shell yet (expiry is settable
+  via the model/agent tightening verb and shown in rows),
+  and no "ask every time" one-shot grants.
 
 ## Localization / accessibility
 - Chrome i18n is partial: 118 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
-  descriptions, reading-list page/menu wired); engine/error
+  descriptions, reading-list page/menu, site-permissions
+  page/menu wired); engine/error
   text, page content and
   long dynamic status strings remain English (fallback,
   labeled in the settings language row).
@@ -48,7 +60,11 @@ what is real today; this file is the owed list.
   `rename_tab_group`, `set_tab_group_color`,
   `toggle_tab_group_collapsed`, `add_tab_to_group`,
   `remove_tab_from_group`, `ungroup_tabs`,
-  `group_tabs_by_site`, `close_tab_group`) in
+  `group_tabs_by_site`, `close_tab_group`) and the Leap-9
+  site-permission verbs (`list_site_permissions`,
+  `site_permission`, `set_site_permission`,
+  `reset_site_permission`; `set_default_permission` is
+  never-delegable by design) in
   `crates/crabby-agent` (shared lane); facade methods +
   gating/audit are in and tested.
 - Tab groups render in the strip (Leap-8: chips, color bars,

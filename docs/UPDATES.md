@@ -222,9 +222,12 @@ separate so neither can impersonate the other:
    and the image ships deb822 sources
    (`etc/apt/sources.list.d/crabby-debian.sources`) plus the
    user-initiated `crabby-update-check` status wrapper (`--status`
-   parses deb822 stanzas: per-suite presence, Signed-By, Debian
-   URIs only; incomplete channel exits 3; apply
-   refused in the prototype).
+   parses deb822 stanzas as apt does — case-insensitive fields,
+   continuation lines: per-suite presence in enabled stanzas,
+   non-empty Signed-By, main component, no `Trusted` bypass,
+   Debian URIs only, duplicate fields malformed; incomplete
+   channel exits 3; extra arguments and apply refused in the
+   prototype).
 2. **Crabby suite**: a Crabby apt repository carrying only
    `crabby-*` packages, signed by a dedicated offline key whose
    public half is pinned in the image at build time. No key

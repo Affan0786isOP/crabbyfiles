@@ -135,9 +135,37 @@ def write_png(path, size):
 
 def main(argv):
     root = Path(__file__).resolve().parent.parent
-    out = Path(argv[1]) if len(argv) > 1 else root / "assets" / "icons"
-    sizes = [int(s) for s in argv[2:]] or list(SIZES)
-    out.mkdir(parents=True, exist_ok=True)
+    args = argv[1:]
+    # A flag-shaped first argument is a usage error, never an
+    # output directory to create and write icons into.
+    if args and args[0].startswith("-"):
+        print("usage: make-icon.py [output-dir] [size ...]",
+              file=sys.stderr)
+        return 2
+    out = Path(args[0]) if args else root / "assets" / "icons"
+    sizes = []
+    for s in args[1:]:
+        if not s.isascii() or not s.isdigit() or len(s) > 4:
+            print(f"make-icon: size {s!r} is not a plain integer",
+                  file=sys.stderr)
+            return 2
+        size = int(s)
+        if not 8 <= size <= 1024 or size in sizes:
+            print(f"make-icon: size {size} outside 8..1024 or "
+                  "repeated", file=sys.stderr)
+            return 2
+        sizes.append(size)
+    sizes = sizes or list(SIZES)
+    if out.exists() and not out.is_dir():
+        print(f"make-icon: {out} exists and is not a directory",
+              file=sys.stderr)
+        return 1
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"make-icon: cannot create {out}: {exc}",
+              file=sys.stderr)
+        return 1
     for size in sizes:
         target = out / f"crabbyfiles-{size}.png"
         print(f"{target} ({write_png(target, size)} bytes)")

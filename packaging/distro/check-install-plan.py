@@ -15,13 +15,36 @@ ALLOWED = {"disk_size_gib", "layout", "root_fs", "encryption",
            "hostname", "username", "token"}
 REQUIRED = ALLOWED
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+# Strict decimal only: int() alone accepts "+16", "1_6", and
+# non-ASCII digits, none of which a plan file may smuggle past.
+# Digit length is capped too: a several-thousand-digit value
+# would otherwise trip Python's int-string conversion limit
+# with an uncaught ValueError instead of a listed problem.
+DECIMAL = re.compile(r"^(0|[1-9][0-9]{0,9})$")
+MAX_PLAN_BYTES = 65536
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,63}$")
 
 
 def check(path):
     problems = []
     values = {}
-    for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+    try:
+        # Bounded read: MAX+1 bytes prove oversize without
+        # loading a multi-GB plan into memory first.
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_PLAN_BYTES + 1)
+    except OSError as exc:
+        return [f"{path}: unreadable: {exc.strerror or exc}"]
+    if len(raw_bytes) > MAX_PLAN_BYTES:
+        return [f"{path}: oversized plan (>{MAX_PLAN_BYTES} bytes)"]
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"{path}: not valid UTF-8"]
+    if any((ord(c) < 32 or 127 <= ord(c) <= 159)
+           and c not in "\n\t\r" for c in text):
+        return [f"{path}: contains control characters"]
+    for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -35,6 +58,7 @@ def check(path):
             continue
         if key in values:
             problems.append(f"{path}:{lineno}: duplicate key {key!r}")
+            continue
         if value.startswith("/") or "/dev/" in value or \
                 any(c in value for c in ";|&$`\\\"'"):
             problems.append(f"{path}:{lineno}: {key} looks like a path "
@@ -45,10 +69,9 @@ def check(path):
     if problems:
         return problems
 
-    try:
-        gib = int(values["disk_size_gib"])
-    except ValueError:
-        return [f"{path}: disk_size_gib not an integer"]
+    if not DECIMAL.match(values["disk_size_gib"]):
+        return [f"{path}: disk_size_gib not a strict decimal integer"]
+    gib = int(values["disk_size_gib"])
     if not 8 <= gib <= 512:
         problems.append(f"{path}: disk_size_gib {gib} outside 8..512")
 
@@ -63,16 +86,23 @@ def check(path):
     if names[:2] != ["efi", "root"] or len(names) != len(set(names)):
         problems.append(f"{path}: layout must start efi,root with unique "
                         f"names, got {names}")
+    for name, _ in parts:
+        if not NAME.match(name):
+            problems.append(f"{path}: partition name {name!r} invalid "
+                            "(lowercase slug only, no paths/spaces)")
     fixed_mib = 0
     for name, size in parts:
         if size == "rest":
             if name != names[-1]:
                 problems.append(f"{path}: 'rest' only on last partition")
             continue
-        try:
-            mib = int(size)
-        except ValueError:
-            problems.append(f"{path}: {name} size not MiB int or rest")
+        if not DECIMAL.match(size):
+            problems.append(f"{path}: {name} size not strict decimal "
+                            "MiB or rest")
+            continue
+        mib = int(size)
+        if mib < 1:
+            problems.append(f"{path}: {name} size {mib}MiB below 1 minimum")
             continue
         fixed_mib += mib
         if name == "efi" and not 256 <= mib <= 2048:
