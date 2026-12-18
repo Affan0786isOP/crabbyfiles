@@ -99,7 +99,11 @@ refuse to launch, and `assoc decide` stays decision-only.
   (with a warning when `z:` maps to `/`), and a bounded size walk
   that never follows links out of the prefix. A managed-prefix
   registry persists as local text (duplicate id/path rejected,
-  orphan detection by re-inspection). Create/delete/drive-mapping
+  orphan detection by re-inspection) with a guarded file surface
+  (`prefix registry list|add|remove|orphans <registry.txt>`:
+  atomic 0600 save, symlink/non-file target refused, add inspects
+  first and refuses missing/foreign directories, remove
+  unregisters only and leaves the directory untouched). Create/delete/drive-mapping
   are plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`); Proton compatdata honestly has no
   init command — it initializes on first launch. Creation also
@@ -308,8 +312,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   assignment = file-name profile). Unexpressible fields surface as
   notes: a native runtime, a version pin (runtime choice here is
   Proton-only/Wine-only), and the prefix path (compat settings
-  reference a managed prefix id; registering the path is still the
-  caller's step). The shell UI does not call this yet.
+  reference a managed prefix id; registering the path is the
+  caller's step, via `prefix registry add`). The shell UI does
+  not call this yet.
 
 ## Screenshots
 

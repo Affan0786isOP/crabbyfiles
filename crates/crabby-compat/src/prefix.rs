@@ -526,6 +526,158 @@ impl PrefixRegistry {
     }
 }
 
+/// Cap on a registry file: a few hundred prefixes is already far
+/// beyond plausible; anything larger is corrupt or hostile.
+pub const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
+
+/// Load a registry file. A missing file is an empty registry with
+/// `existed == false`; oversized or non-UTF-8 is an error, never a
+/// partial parse. Returns the registry, corrupt lines skipped, and
+/// whether the file existed.
+pub fn load_registry_file(path: &Path) -> std::io::Result<(PrefixRegistry, usize, bool)> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((PrefixRegistry::new(), 0, false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_REGISTRY_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "prefix registry exceeds size cap; refusing to parse",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "prefix registry is not UTF-8",
+        )
+    })?;
+    let (reg, skipped) = PrefixRegistry::parse(&text);
+    Ok((reg, skipped, true))
+}
+
+/// Save a registry file atomically (temp + rename, 0600 on Unix).
+/// A symlinked or non-file target is refused, mirroring the
+/// failure-learning store: writing through a symlink could clobber
+/// an unrelated file, and the registry records local paths.
+pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write prefix registry through a symlink",
+            ));
+        }
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "prefix registry path exists and is not a file",
+            ));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "registry".to_string());
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(registry.to_text().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
+}
+
+/// Register an existing directory as a managed prefix, inspecting
+/// it first. Missing, non-directory, and foreign directories are
+/// refused (registering the user's own files as a prefix is how a
+/// later "reset" deletes them); empty/partial prefixes register
+/// with a warning naming their state, since a Proton compatdata
+/// is legitimately uninitialized until first launch. The stored
+/// path is absolute; the id is the first free slug of `name`.
+/// Returns the allocated id and warnings. Nothing is created,
+/// initialized, or deleted.
+pub fn register_prefix_path(
+    registry: &mut PrefixRegistry,
+    path: &Path,
+    name: &str,
+    runtime_id: Option<&str>,
+    now_unix: i64,
+) -> Result<(String, Vec<String>), String> {
+    if name.is_empty() || name.chars().any(|c| c.is_control()) {
+        return Err("prefix name must be non-empty without control characters".into());
+    }
+    if let Some(r) = runtime_id {
+        if r.is_empty() || r.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!("runtime id {r:?} is not a valid identifier"));
+        }
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot resolve relative prefix path: {e}"))?
+            .join(path)
+    };
+    let got = inspect_prefix(&absolute);
+    let mut warnings = Vec::new();
+    match &got.health {
+        PrefixHealth::Initialized => {}
+        PrefixHealth::Empty | PrefixHealth::Partial { .. } => {
+            warnings.push(format!(
+                "registered prefix is {} — not initialized yet",
+                got.health.label()
+            ));
+        }
+        other => {
+            return Err(format!(
+                "refusing to register {}: {}",
+                absolute.display(),
+                other.label()
+            ));
+        }
+    }
+    let base = slugify(name);
+    let mut id = base.clone();
+    for n in 2..1000 {
+        if registry.get(&id).is_none() {
+            break;
+        }
+        id = format!("{base}-{n}");
+    }
+    registry.add(ManagedPrefix {
+        id: id.clone(),
+        name: name.to_string(),
+        path: absolute,
+        kind: got.kind.unwrap_or(PrefixKind::Wine),
+        arch: got.arch.unwrap_or(PrefixArch::Win64),
+        runtime_id: runtime_id.map(str::to_string),
+        created_unix: now_unix,
+        last_used_unix: None,
+    })?;
+    Ok((id, warnings))
+}
+
 /// First free `<base>/<slug>`, `<base>/<slug>-2`, ... directory
 /// name. Existence is checked on disk; nothing is created.
 pub fn allocate_prefix_path(base: &Path, name: &str) -> PathBuf {
@@ -1186,6 +1338,59 @@ mod tests {
         let empty = home.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(inspect_prefix(&empty).health, PrefixHealth::Empty);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn registry_file_round_trip_and_registration_refusals() {
+        let home = fixture_dir("registry");
+        let wine = home.join("starfall-pfx");
+        make_wine_prefix(&wine, true);
+        let mut reg = PrefixRegistry::new();
+        let (id, warnings) =
+            register_prefix_path(&mut reg, &wine, "Starfall", Some("wine-9"), 42).unwrap();
+        assert_eq!(id, "starfall");
+        assert!(warnings.is_empty());
+        // Same name, different directory: id allocated, not clobbered.
+        let empty = home.join("empty-compat");
+        std::fs::create_dir_all(&empty).unwrap();
+        let (id2, warnings2) =
+            register_prefix_path(&mut reg, &empty, "Starfall", None, 43).unwrap();
+        assert_eq!(id2, "starfall-2");
+        assert!(warnings2.iter().any(|w| w.contains("not initialized")));
+        // Foreign and missing directories are refused, registry unchanged.
+        let foreign = home.join("documents");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("notes.txt"), "hi").unwrap();
+        assert!(register_prefix_path(&mut reg, &foreign, "Docs", None, 44).is_err());
+        assert!(register_prefix_path(&mut reg, &home.join("nope"), "Nope", None, 44).is_err());
+        assert_eq!(reg.prefixes().len(), 2);
+
+        // File round-trip: missing = empty + existed=false; save is
+        // atomic and owner-only; symlink target refused.
+        let file = home.join("registry.txt");
+        let (loaded, skipped, existed) = load_registry_file(&file).unwrap();
+        assert_eq!((loaded.prefixes().len(), skipped, existed), (0, 0, false));
+        save_registry_file(&file, &reg).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let (loaded, skipped, existed) = load_registry_file(&file).unwrap();
+        assert_eq!((loaded.prefixes().len(), skipped, existed), (2, 0, true));
+        assert_eq!(
+            loaded.get("starfall").unwrap().runtime_id.as_deref(),
+            Some("wine-9")
+        );
+        #[cfg(unix)]
+        {
+            let link = home.join("link.txt");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(save_registry_file(&link, &reg).is_err());
+        }
+        assert!(save_registry_file(&home, &reg).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 
