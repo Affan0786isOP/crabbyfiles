@@ -91,10 +91,12 @@ pub mod search;
 pub mod sign;
 pub mod view;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LinkInfo, PageInfo};
+pub use agent::{
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, LinkInfo, PageInfo, MAX_AUDIT_ENTRIES,
+};
 pub use annotations::{
     backup_corrupt_sidecar, Annotation, AnnotationKind, AnnotationStore, EditHistory,
-    HighlightColor, PageRect, MAX_ANNOTATIONS, MAX_RECTS_PER_ANNOTATION,
+    HighlightColor, PageRect, MAX_ANNOTATIONS, MAX_ANNOTATION_TEXT_CHARS, MAX_RECTS_PER_ANNOTATION,
 };
 pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
@@ -103,7 +105,10 @@ pub use extract::{
     extract_runs, extract_runs_with_forms, extract_runs_with_optional_content, layout_lines,
     layout_text, FormResolver, PropertyDictResolver, ResolvedForm, TextLine, TextRun, TextWord,
 };
-pub use forms::{parse_form, write_form_values, FieldKind, FieldValue, Form, FormField};
+pub use forms::{
+    parse_form, write_form_values, FieldKind, FieldValue, Form, FormField, MAX_FIELD_VALUE_CHARS,
+    MAX_FORM_FIELDS,
+};
 pub use i18n::{tr as tr_chrome, Locale as UiLocale};
 pub use linearized::{
     validate_linearized, HintTables, Linearization, PageHint, PageOffsetHintTable, SharedGroupHint,
@@ -129,7 +134,7 @@ pub use recent::{RecentEntry, RecentFiles};
 pub use scan::{
     format_pdf_date, page_for_label, page_labels, DocumentProperties, EmbeddedFile, LinkAnnotation,
     LinkTarget, OutlineItem, PageLabelRange, PageLabelStyle, XmpMetadata, MAX_EMBEDDED_FILE_BYTES,
-    MAX_EMBEDDED_TOTAL_BYTES, MAX_SCANNED_PAGES,
+    MAX_EMBEDDED_TOTAL_BYTES, MAX_SCANNED_PAGES, MAX_TOTAL_EXTRACTED_TEXT_BYTES,
 };
 pub use search::{
     find_all, find_all_capped, match_rects, match_rects_capped, MatchRect, SearchHit,
@@ -157,6 +162,35 @@ pub use view::{ViewState, ZoomMode};
 /// with truncate would follow a planted temp symlink and write
 /// through it before the rename ever happens.
 pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = write_temp_sibling(path, bytes)?;
+    let result = std::fs::rename(&tmp, path).and_then(|()| sync_parent_dir(path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Like [`atomic_write`], but never replaces an existing
+/// destination: if anything (regular file, symlink, directory)
+/// already exists at `path`, fails with `AlreadyExists` and
+/// leaves it untouched. The check is the hard-link itself, not
+/// a separate existence test, so there is no race window in
+/// which a planted file can be clobbered between checking and
+/// writing (the attachment save-out path relies on this).
+/// Filesystems without hard links report the link error
+/// honestly instead of falling back to a racy rename.
+pub fn atomic_write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = write_temp_sibling(path, bytes)?;
+    let result = std::fs::hard_link(&tmp, path).and_then(|()| sync_parent_dir(path));
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+/// Write `bytes` to an unpredictable sibling temp file
+/// (create_new, mode 0600 on Unix, synced) and return its
+/// path. The caller renames/links it into place and removes
+/// it on failure.
+fn write_temp_sibling(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -185,17 +219,15 @@ pub fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
             }
             Err(e) => return Err(e),
         };
-        let result = (|| {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp, path)?;
-            sync_parent_dir(path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        match result {
+            Ok(()) => return Ok(tmp),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
-        return result;
     }
     Err(last_err.unwrap_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temp name collision")
@@ -222,6 +254,69 @@ fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Read a regular file with a hard size cap. Non-regular
+/// files (FIFO, device, directory) are refused from metadata
+/// before opening — opening a FIFO blocks, and a device such
+/// as /dev/zero never EOFs — and the opened handle is
+/// re-checked, then read through a `take` cap so a file that
+/// grows or lies about its size still cannot exhaust memory.
+/// Oversize is `ErrorKind::FileTooLarge`.
+pub fn read_file_capped(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("{} exceeds {max_bytes} byte cap", path.display()),
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // O_NONBLOCK closes the metadata/open race on Unix: if the
+    // path was swapped for a FIFO after the metadata check,
+    // the open returns instead of blocking, and the fstat
+    // below refuses it. Harmless for regular files.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(0o4000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0004);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("{} exceeds {max_bytes} byte cap", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Read a text file with a hard size cap (sidecars/recent lists
 /// are small; an unbounded read is a memory DoS from a planted
 /// or corrupt file). `Ok(None)` = missing.
@@ -229,28 +324,18 @@ pub(crate) fn read_text_capped(
     path: &std::path::Path,
     max_bytes: u64,
 ) -> std::io::Result<Option<String>> {
-    use std::io::Read as _;
-    let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut buf = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} exceeds {max_bytes} byte cap", path.display()),
-        ));
+    match read_file_capped(path, max_bytes) {
+        Ok(buf) => String::from_utf8(buf)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]
 mod atomic_write_tests {
-    use super::atomic_write;
+    use super::{atomic_write, atomic_write_new, read_file_capped};
 
     #[test]
     fn atomic_write_replaces_symlink_not_target() {
@@ -285,6 +370,54 @@ mod atomic_write_tests {
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_new_never_clobbers() {
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("attachment.bin");
+        atomic_write_new(&dest, b"first").unwrap();
+        let err = atomic_write_new(&dest, b"second").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"first");
+        // A planted symlink counts as existing and is not followed.
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, b"original").unwrap();
+            let link = dir.join("link.bin");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert_eq!(
+                atomic_write_new(&link, b"evil").unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"original");
+        }
+        // No temp litter.
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(names.len() <= 3, "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_file_capped_refuses_non_regular_and_oversize() {
+        let dir = std::env::temp_dir().join(format!("crabby-pdf-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            read_file_capped(&dir, 1024).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let big = dir.join("big.pdf");
+        std::fs::write(&big, vec![0u8; 2048]).unwrap();
+        assert_eq!(
+            read_file_capped(&big, 1024).unwrap_err().kind(),
+            std::io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(read_file_capped(&big, 4096).unwrap().len(), 2048);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,7 +15,40 @@
 //! remains the interoperable hand-off, and the in-memory fill
 //! model validates exactly what would be written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+/// Hostile-input caps for the field tree and fill model. A
+/// producer-supplied `/Kids` graph can cycle (infinite
+/// recursion), nest arbitrarily deep, or carry millions of
+/// fields/widgets/options; a fill value or XFDF import can be
+/// arbitrarily large. Past a cap, fields/values are refused or
+/// truncated, never materialised unboundedly.
+pub const MAX_FORM_FIELDS: usize = 10_000;
+const MAX_FIELD_DEPTH: usize = 32;
+const MAX_WIDGETS_PER_FIELD: usize = 1_024;
+const MAX_FIELD_OPTIONS: usize = 10_000;
+pub const MAX_FIELD_VALUE_CHARS: usize = 262_144;
+const MAX_CHOICE_VALUES: usize = 1_024;
+const MAX_XFDF_FIELDS: usize = 10_000;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+fn cap_field_value(value: FieldValue) -> FieldValue {
+    match value {
+        FieldValue::Text(t) => FieldValue::Text(truncate_chars(&t, MAX_FIELD_VALUE_CHARS)),
+        FieldValue::Button(Some(state)) => FieldValue::Button(Some(truncate_chars(&state, 256))),
+        FieldValue::Choice(values) => FieldValue::Choice(
+            values
+                .into_iter()
+                .take(MAX_CHOICE_VALUES)
+                .map(|v| truncate_chars(&v, MAX_FIELD_VALUE_CHARS))
+                .collect(),
+        ),
+        other => other,
+    }
+}
 use std::fmt;
 
 use crate::annotations::PageRect;
@@ -156,6 +189,11 @@ impl Form {
         if field.read_only {
             return err(format!("field {name:?} is read-only"));
         }
+        if value.chars().count() > MAX_FIELD_VALUE_CHARS {
+            return err(format!(
+                "field {name:?} value exceeds {MAX_FIELD_VALUE_CHARS} characters"
+            ));
+        }
         match field.kind {
             FieldKind::Text => {
                 if !field.multiline && value.contains(['\n', '\r']) {
@@ -205,6 +243,15 @@ impl Form {
     }
 
     pub fn set_choice(&mut self, name: &str, values: &[&str]) -> Result<()> {
+        if values.len() > MAX_CHOICE_VALUES
+            || values
+                .iter()
+                .any(|v| v.chars().count() > MAX_FIELD_VALUE_CHARS)
+        {
+            return err(format!(
+                "choice for {name:?} exceeds the value caps ({MAX_CHOICE_VALUES} values, {MAX_FIELD_VALUE_CHARS} chars each)"
+            ));
+        }
         let field = self
             .field_mut(name)
             .ok_or_else(|| FormError(format!("no field named {name:?}")))?;
@@ -312,14 +359,32 @@ impl Form {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    // Control characters are not representable in XML 1.0 at
+    // all (a raw one makes the whole XFDF unparseable by other
+    // tools, and a newline in an attribute value would be
+    // normalised away); replace them, escape the rest.
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
+    s.replace("&#9;", "\t")
+        .replace("&#10;", "\n")
+        .replace("&#13;", "\r")
+        .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
@@ -329,7 +394,10 @@ fn xml_unescape(s: &str) -> String {
 fn parse_xfdf_fields(xfdf: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     let mut rest = xfdf;
-    while let Some(at) = rest.find("<field") {
+    while out.len() < MAX_XFDF_FIELDS {
+        let Some(at) = rest.find("<field") else {
+            break;
+        };
         rest = &rest[at..];
         let Some(name_at) = rest.find("name=\"") else {
             break;
@@ -345,15 +413,21 @@ fn parse_xfdf_fields(xfdf: &str) -> Vec<(String, Vec<String>)> {
         let body = &rest[..close];
         let mut values = Vec::new();
         let mut vrest = body;
-        while let Some(vat) = vrest.find("<value>") {
+        while values.len() < MAX_CHOICE_VALUES {
+            let Some(vat) = vrest.find("<value>") else {
+                break;
+            };
             vrest = &vrest[vat + 7..];
             let Some(vend) = vrest.find("</value>") else {
                 break;
             };
-            values.push(xml_unescape(&vrest[..vend]));
+            values.push(truncate_chars(
+                &xml_unescape(&vrest[..vend]),
+                MAX_FIELD_VALUE_CHARS,
+            ));
             vrest = &vrest[vend + 8..];
         }
-        out.push((name, values));
+        out.push((truncate_chars(&name, 1024), values));
         rest = &rest[close + 8..];
     }
     out
@@ -685,8 +759,19 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
             None => "AcroForm present but no field objects".to_string(),
         });
     }
+    let mut visited = HashSet::new();
     for root in roots {
-        collect_field(root, "", None, 0, objects, &widget_page, &mut form.fields);
+        collect_field(
+            root,
+            "",
+            None,
+            0,
+            0,
+            &mut visited,
+            objects,
+            &widget_page,
+            &mut form.fields,
+        );
     }
     if form.fields.is_empty() && !form.has_xfa {
         return err(match &set.error {
@@ -703,14 +788,24 @@ fn collect_field(
     parent_name: &str,
     inherited_kind: Option<FieldKind>,
     inherited_flags: i64,
+    depth: usize,
+    visited: &mut HashSet<u32>,
     objects: &BTreeMap<u32, String>,
     widget_page: &BTreeMap<u32, usize>,
     out: &mut Vec<FormField>,
 ) {
+    // Cycle/depth/count guards: a `/Kids` graph that points
+    // back at an ancestor (or itself) must terminate, and a
+    // hostile tree must not materialise unbounded fields.
+    if depth > MAX_FIELD_DEPTH || out.len() >= MAX_FORM_FIELDS || !visited.insert(obj) {
+        return;
+    }
     let Some(dict) = objects.get(&obj) else {
         return;
     };
-    let local_name = dict_value(dict, "T").and_then(parse_pdf_string);
+    let local_name = dict_value(dict, "T")
+        .and_then(parse_pdf_string)
+        .map(|n| truncate_chars(&n, 512));
     let name = match (&local_name, parent_name.is_empty()) {
         (Some(local), true) => local.clone(),
         (Some(local), false) => format!("{parent_name}.{local}"),
@@ -791,16 +886,22 @@ fn collect_field(
             if kind == FieldKind::Button && flags & 65_536 != 0 {
                 kind = FieldKind::PushButton;
             }
-            let value = dict_value(dict, "V")
-                .map(|v| parse_value(v, kind))
-                .unwrap_or(FieldValue::Empty);
-            let default_value = dict_value(dict, "DV").map(|v| parse_value(v, kind));
+            let value = cap_field_value(
+                dict_value(dict, "V")
+                    .map(|v| parse_value(v, kind))
+                    .unwrap_or(FieldValue::Empty),
+            );
+            let default_value =
+                dict_value(dict, "DV").map(|v| cap_field_value(parse_value(v, kind)));
+            widgets.truncate(MAX_WIDGETS_PER_FIELD);
             out.push(FormField {
                 name: name.clone(),
                 kind,
                 value,
                 default_value,
-                tooltip: dict_value(dict, "TU").and_then(parse_pdf_string),
+                tooltip: dict_value(dict, "TU")
+                    .and_then(parse_pdf_string)
+                    .map(|t| truncate_chars(&t, 4096)),
                 read_only: flags & 1 != 0,
                 required: flags & 2 != 0,
                 multiline: flags & 4_096 != 0,
@@ -809,7 +910,13 @@ fn collect_field(
                 max_len: dict_value(dict, "MaxLen")
                     .and_then(|v| v.split_whitespace().next()?.parse().ok()),
                 options: dict_value(dict, "Opt")
-                    .map(parse_string_array)
+                    .map(|v| {
+                        parse_string_array(v)
+                            .into_iter()
+                            .take(MAX_FIELD_OPTIONS)
+                            .map(|o| truncate_chars(&o, 4096))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 editable_choice: flags & 262_144 != 0,
                 radio: flags & 32_768 != 0,
@@ -818,7 +925,17 @@ fn collect_field(
         }
     }
     for kid in subfields {
-        collect_field(kid, &name, kind, flags, objects, widget_page, out);
+        collect_field(
+            kid,
+            &name,
+            kind,
+            flags,
+            depth + 1,
+            visited,
+            objects,
+            widget_page,
+            out,
+        );
     }
 }
 
@@ -846,9 +963,14 @@ fn rect_size(dict: &str) -> Option<(f32, f32)> {
 fn locate_fields(
     obj: u32,
     parent_name: &str,
+    depth: usize,
+    visited: &mut HashSet<u32>,
     objects: &BTreeMap<u32, String>,
     out: &mut Vec<LocatedField>,
 ) {
+    if depth > MAX_FIELD_DEPTH || out.len() >= MAX_FORM_FIELDS || !visited.insert(obj) {
+        return;
+    }
     let Some(dict) = objects.get(&obj) else {
         return;
     };
@@ -880,7 +1002,7 @@ fn locate_fields(
         });
     }
     for kid in subfields {
-        locate_fields(kid, &name, objects, out);
+        locate_fields(kid, &name, depth + 1, visited, objects, out);
     }
 }
 
@@ -949,8 +1071,19 @@ fn pdf_name(name: &str) -> String {
 /// the document's own /DA styling — font size fits the widget
 /// height, capped at 12pt.
 fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
-    let w = w.max(1.0);
-    let h = h.max(1.0);
+    // Rect coordinates are producer floats: NaN/inf/huge values
+    // must not reach the appearance stream as invalid numbers
+    // or drive unbounded line generation.
+    let w = if w.is_finite() {
+        w.clamp(1.0, 10_000.0)
+    } else {
+        1.0
+    };
+    let h = if h.is_finite() {
+        h.clamp(1.0, 10_000.0)
+    } else {
+        1.0
+    };
     let mut content = format!(
         "q 1 1 1 rg 0 0 {} {} re f 0.45 0.45 0.45 RG 0.75 w 0.5 0.5 {} {} re S\n",
         crate::bake::fmt_num(w),
@@ -984,9 +1117,11 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
             }
         }
         _ => {
-            let raw = field.value.as_text();
+            let raw = truncate_chars(&field.value.as_text(), MAX_FIELD_VALUE_CHARS);
             let shown = if field.password && !raw.is_empty() {
-                "*".repeat(raw.chars().count())
+                // Masked appearance needs only enough stars to
+                // fill the widget, not one per password char.
+                "*".repeat(raw.chars().count().min(1024))
             } else {
                 raw
             };
@@ -1013,6 +1148,7 @@ fn widget_appearance(field: &FormField, w: f32, h: f32, on: bool) -> String {
                 } else {
                     lines.push(shown.chars().take(max_chars).collect());
                 }
+                lines.truncate(1000);
                 let leading = size * 1.25;
                 let first_baseline = if field.multiline {
                     h - size - 3.0
@@ -1116,16 +1252,23 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
         None => (None, acro_value.to_string()),
     };
     let mut located = Vec::new();
+    let mut visited = HashSet::new();
     for field_root in dict_value(&acro_dict, "Fields")
         .map(parse_refs)
         .unwrap_or_default()
     {
-        locate_fields(field_root, "", objects, &mut located);
+        locate_fields(field_root, "", 0, &mut visited, objects, &mut located);
     }
     let size: u32 = crate::bake::trailer_value(data, "Size")
         .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
-        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0) + 1);
-    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0) + 1);
+        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    // A trailer claiming /Size near u32::MAX would make the
+    // incremental writer wrap and reuse existing object
+    // numbers, forging replacements for unrelated objects.
+    if next_obj > u32::MAX - 1_000_000 {
+        return err("object-number space exhausted; refusing to append");
+    }
 
     let mut out = data.to_vec();
     if !out.ends_with(b"\n") {
@@ -1540,5 +1683,34 @@ mod tests {
         let form = parse_form(&pdf).unwrap();
         assert!(form.fields.is_empty());
         assert!(parse_form(b"junk").is_err());
+    }
+
+    #[test]
+    fn cyclic_field_tree_terminates() {
+        // /Kids cycle a -> b -> a: previously infinite recursion.
+        let pdf = make_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>",
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>",
+            "<< /Fields [5 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            "<< /T (a) /Kids [6 0 R] >>",
+            "<< /FT /Tx /T (b) /Kids [5 0 R] >>",
+        ]);
+        // Terminates (error or bounded fields), never hangs/overflows.
+        let _ = parse_form(&pdf);
+        let mut form = parse_form(&form_pdf()).unwrap();
+        assert!(form
+            .set_value("full_name", &"x".repeat(MAX_FIELD_VALUE_CHARS + 1))
+            .is_err());
+    }
+
+    #[test]
+    fn xfdf_escape_neutralises_control_chars() {
+        let mut form = parse_form(&form_pdf()).unwrap();
+        form.field_mut("full_name").unwrap().max_len = None;
+        form.set_value("full_name", "a\u{1}b").unwrap();
+        let xfdf = form.export_xfdf();
+        assert!(!xfdf.contains('\u{1}'), "{xfdf}");
+        assert!(xfdf.contains('\u{fffd}'));
     }
 }

@@ -641,8 +641,14 @@ pub fn organize_pages(data: &[u8], plan: &PagePlan) -> Result<OrganizeOutcome> {
         .clone();
     let size: u32 = trailer_value(data, "Size")
         .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
-        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0) + 1);
-    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0) + 1);
+        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    // A trailer claiming /Size near u32::MAX would make the
+    // incremental writer wrap and reuse existing object
+    // numbers, forging replacements for unrelated objects.
+    if next_obj > u32::MAX - 1_000_000 {
+        return err("object-number space exhausted; refusing to append");
+    }
 
     let mut warnings: Vec<String> = Vec::new();
     let mut out = data.to_vec();

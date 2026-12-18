@@ -124,10 +124,11 @@ use crabby_pdf::password_prompt::{
 use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
 use crabby_pdf::recent::default_recent_path;
 use crabby_pdf::{
-    atomic_write, bake_annotations, breadcrumb, collapse_key, organize_pages, outline_rows,
-    section_progress, visible_rows, write_form_values, AnnotationStore, BakeMode, Document,
-    EditHistory, FieldKind, HighlightColor, PageEntry, PagePlan, PageRect, PrintSettings,
-    RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode, MAX_PDF_BYTES,
+    atomic_write, atomic_write_new, bake_annotations, breadcrumb, collapse_key, organize_pages,
+    outline_rows, read_file_capped, section_progress, visible_rows, write_form_values,
+    AnnotationStore, BakeMode, Document, EditHistory, FieldKind, HighlightColor, PageEntry,
+    PagePlan, PageRect, PrintSettings, RecentFiles, SearchOptions, SearchSession, ViewState,
+    ZoomMode, MAX_PDF_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -641,13 +642,16 @@ impl App {
         self.drag_start = None;
         self.drag_now = None;
         let detail = format!(
-            "{} is password-protected. Enter its password to open it.",
-            pending.display_name()
+            "{} {}",
+            pending.display_name(),
+            crabby_pdf::tr_chrome(self.locale, "password_protected_detail")
         );
-        self.prompt = Some(PasswordPrompt::new(pending, "Password required", detail));
-        self.status =
-            "Password required. It is used once and never stored. Enter to unlock, Esc to cancel."
-                .into();
+        self.prompt = Some(PasswordPrompt::new(
+            pending,
+            crabby_pdf::tr_chrome(self.locale, "password_required"),
+            detail,
+        ));
+        self.status = crabby_pdf::tr_chrome(self.locale, "password_status").into();
     }
 
     /// Enter / Unlock button: retry the pending open with the
@@ -679,7 +683,10 @@ impl App {
                 if let Some(prompt) = &mut self.prompt {
                     let next = prompt.attempts() + 1;
                     let attempts = prompt.reject(format!(
-                        "Wrong password (attempt {next}). Check it and try again, or Cancel."
+                        "{} ({} {next}). {}",
+                        crabby_pdf::tr_chrome(self.locale, "wrong_password"),
+                        crabby_pdf::tr_chrome(self.locale, "attempt"),
+                        crabby_pdf::tr_chrome(self.locale, "try_again_or_cancel")
                     ));
                     self.status = format!(
                         "Password rejected (attempt {attempts}). Nothing was opened; prompt kept open for retry."
@@ -844,14 +851,8 @@ impl App {
             self.status = "No annotations to bake yet.".into();
             return;
         }
-        let result = std::fs::metadata(&path)
+        let result = read_file_capped(&path, MAX_PDF_BYTES)
             .map_err(|e| e.to_string())
-            .and_then(|meta| {
-                if meta.len() > MAX_PDF_BYTES {
-                    return Err("PDF exceeds the in-memory limit".to_string());
-                }
-                std::fs::read(&path).map_err(|e| e.to_string())
-            })
             .and_then(|bytes| {
                 bake_annotations(&bytes, &self.annotations, BakeMode::Append)
                     .map_err(|e| e.to_string())
@@ -977,21 +978,35 @@ impl App {
             Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
             _ => (safe.clone(), String::new()),
         };
-        let mut out = dir.join(&safe);
-        let mut n = 1;
-        while out.symlink_metadata().is_ok() {
-            n += 1;
-            out = dir.join(format!("{stem} ({n}){ext}"));
+        // No-clobber by construction: `atomic_write_new`
+        // fails if the destination appeared (or was planted)
+        // since we looked, and we move to the next suffix
+        // instead of overwriting it.
+        let mut status = "Attachment save failed: too many name collisions".to_string();
+        for n in 1..=1000 {
+            let out = if n == 1 {
+                dir.join(&safe)
+            } else {
+                dir.join(format!("{stem} ({n}){ext}"))
+            };
+            match atomic_write_new(&out, &file.data) {
+                Ok(()) => {
+                    status = format!(
+                        "Saved attachment {} ({} bytes) to {}",
+                        file.name,
+                        file.data.len(),
+                        out.display()
+                    );
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    status = format!("Attachment save failed: {e}");
+                    break;
+                }
+            }
         }
-        self.status = match atomic_write(&out, &file.data) {
-            Ok(()) => format!(
-                "Saved attachment {} ({} bytes) to {}",
-                file.name,
-                file.data.len(),
-                out.display()
-            ),
-            Err(e) => format!("Attachment save failed: {e}"),
-        };
+        self.status = status;
     }
 
     fn export_xfdf(&mut self) {
@@ -1024,14 +1039,8 @@ impl App {
             return;
         }
         let missing = self.doc.form.missing_required();
-        let result = std::fs::metadata(&path)
+        let result = read_file_capped(&path, MAX_PDF_BYTES)
             .map_err(|e| e.to_string())
-            .and_then(|meta| {
-                if meta.len() > MAX_PDF_BYTES {
-                    return Err("PDF exceeds the in-memory limit".to_string());
-                }
-                std::fs::read(&path).map_err(|e| e.to_string())
-            })
             .and_then(|bytes| write_form_values(&bytes, &self.doc.form).map_err(|e| e.to_string()))
             .and_then(|filled| {
                 let stem = path
@@ -1153,14 +1162,8 @@ impl App {
             return;
         }
         let plan = self.organize_plan.clone();
-        let result = std::fs::metadata(&path)
+        let result = read_file_capped(&path, MAX_PDF_BYTES)
             .map_err(|e| e.to_string())
-            .and_then(|meta| {
-                if meta.len() > MAX_PDF_BYTES {
-                    return Err("PDF exceeds the in-memory limit".to_string());
-                }
-                std::fs::read(&path).map_err(|e| e.to_string())
-            })
             .and_then(|bytes| organize_pages(&bytes, &plan).map_err(|e| e.to_string()))
             .and_then(|outcome| {
                 let stem = path
@@ -2581,20 +2584,26 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
             field,
             "password-field",
             HitMeta::button(format!(
-                "Password, {} characters entered",
-                prompt.char_count()
+                "{}, {} {}",
+                crabby_pdf::tr_chrome(app.locale, "password"),
+                prompt.char_count(),
+                crabby_pdf::tr_chrome(app.locale, "characters_entered")
             ))
             .role(ui::Role::TextField),
         );
         app.hits.push_semantic(
             cancel,
             "password-cancel",
-            HitMeta::button("Cancel").access_key('c').shortcut("Esc"),
+            HitMeta::button(crabby_pdf::tr_chrome(app.locale, "close"))
+                .access_key('c')
+                .shortcut("Esc"),
         );
         app.hits.push_semantic(
             unlock,
             "password-unlock",
-            HitMeta::button("Unlock").access_key('u').shortcut("Enter"),
+            HitMeta::button(crabby_pdf::tr_chrome(app.locale, "unlock"))
+                .access_key('u')
+                .shortcut("Enter"),
         );
         return;
     }
@@ -3792,14 +3801,18 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
     );
     text.draw(
         p,
-        "Encrypted PDF",
+        crabby_pdf::tr_chrome(app.locale, "encrypted_pdf"),
         d.x() + 84.0,
         d.y() + 66.0,
         12.0,
         pal.muted,
     );
     if prompt.attempts() > 0 {
-        let chip_label = format!("Attempt {}", prompt.attempts() + 1);
+        let chip_label = format!(
+            "{} {}",
+            crabby_pdf::tr_chrome(app.locale, "attempt"),
+            prompt.attempts() + 1
+        );
         let chip_w = text.width(&chip_label, 11.5) + 20.0;
         let chip = Rect::new(d.right() - 24.0 - chip_w, d.y() + 28.0, chip_w, 24.0);
         p.rounded_rect(chip, 12.0, pal.chip);
@@ -3819,14 +3832,21 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         text.draw(p, &line, d.x() + 24.0, ly, 13.0, pal.ink);
         ly += 20.0;
     }
-    text.draw(p, "Password", d.x() + 24.0, d.y() + 146.0, 12.0, pal.muted);
+    text.draw(
+        p,
+        crabby_pdf::tr_chrome(app.locale, "password"),
+        d.x() + 24.0,
+        d.y() + 146.0,
+        12.0,
+        pal.muted,
+    );
     // Masked field: bullets only, tail shown when long.
     p.rounded_rect(field, 9.0, pal.field);
     p.border(field, 9.0, 1.5, CRAB);
     if prompt.is_empty() {
         text.draw(
             p,
-            "PDF password",
+            crabby_pdf::tr_chrome(app.locale, "pdf_password"),
             field.x() + 22.0,
             field.center().y + 5.0,
             13.5,
@@ -3880,17 +3900,39 @@ fn draw_password_prompt(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
     }
     text.draw(
         p,
-        "Used to open this document only - never stored, logged, or sent anywhere.",
+        crabby_pdf::tr_chrome(app.locale, "password_never_stored"),
         d.x() + 24.0,
         note_y,
         11.5,
         pal.faint,
     );
-    button(p, text, t, cancel, "Cancel", true, false, app.hover);
-    button(p, text, t, unlock, "Unlock", true, true, app.hover);
+    button(
+        p,
+        text,
+        t,
+        cancel,
+        crabby_pdf::tr_chrome(app.locale, "cancel"),
+        true,
+        false,
+        app.hover,
+    );
+    button(
+        p,
+        text,
+        t,
+        unlock,
+        crabby_pdf::tr_chrome(app.locale, "unlock"),
+        true,
+        true,
+        app.hover,
+    );
     text.draw(
         p,
-        "Enter to unlock - Esc to cancel",
+        &text.fit(
+            crabby_pdf::tr_chrome(app.locale, "enter_unlock_esc_cancel"),
+            11.5,
+            cancel.x() - d.x() - 36.0,
+        ),
         d.x() + 24.0,
         d.bottom() - 34.0,
         11.5,

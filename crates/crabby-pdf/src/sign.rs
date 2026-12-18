@@ -621,8 +621,14 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
 
     let size: u32 = trailer_value(data, "Size")
         .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
-        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0) + 1);
-    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0) + 1);
+        .unwrap_or_else(|| objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    let mut next_obj = size.max(objects.keys().max().copied().unwrap_or(0).saturating_add(1));
+    // A trailer claiming /Size near u32::MAX would make the
+    // incremental writer wrap and reuse existing object
+    // numbers, forging replacements for unrelated objects.
+    if next_obj > u32::MAX - 1_000_000 {
+        return err("object-number space exhausted; refusing to append");
+    }
     let mut alloc = || {
         let n = next_obj;
         next_obj += 1;
@@ -962,10 +968,28 @@ impl SignatureReport {
 /// Locate signature dictionaries: every `/ByteRange [..]` with
 /// a `/Contents <hex>` in the same indirect object. Returns
 /// (byte_range, contents_hex_span) pairs in file order.
+/// Signatures verified per document. Each verification hashes
+/// the covered ranges, so an unbounded count of planted
+/// `/ByteRange` dicts is quadratic CPU; real documents carry
+/// a handful of signatures.
+const MAX_SIGNATURES: usize = 64;
+/// `/ByteRange` tokens scanned while looking for signatures.
+const MAX_BYTERANGE_TOKENS: usize = 4096;
+/// Window around a `/ByteRange` searched for its object
+/// bounds: a signature dictionary (with reserved Contents
+/// space) is far smaller than this, and an unbounded
+/// prefix/suffix scan per token is quadratic.
+const SIGNATURE_OBJECT_WINDOW: usize = 4 * 1024 * 1024;
+
 fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
     let mut found = Vec::new();
     let mut search_from = 0;
-    while let Some(rel) = find_subslice(&data[search_from..], b"/ByteRange") {
+    let mut tokens = 0usize;
+    while found.len() < MAX_SIGNATURES && tokens < MAX_BYTERANGE_TOKENS {
+        let Some(rel) = find_subslice(&data[search_from..], b"/ByteRange") else {
+            break;
+        };
+        tokens += 1;
         let at = search_from + rel;
         search_from = at + "/ByteRange".len();
         let rest = &data[at + "/ByteRange".len()..];
@@ -988,14 +1012,16 @@ fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
         }
         // /Contents within the same object (before its endobj,
         // or before the ByteRange if a writer ordered it first).
-        let obj_end = find_subslice(&data[at..], b"endobj")
+        let window_end = data.len().min(at + SIGNATURE_OBJECT_WINDOW);
+        let obj_end = find_subslice(&data[at..window_end], b"endobj")
             .map(|r| at + r)
-            .unwrap_or(data.len());
-        let obj_start = data[..at]
+            .unwrap_or(window_end);
+        let window_start = at.saturating_sub(SIGNATURE_OBJECT_WINDOW);
+        let obj_start = data[window_start..at]
             .windows(4)
             .rposition(|w| w == b" obj")
-            .map(|p| p + 4)
-            .unwrap_or(0);
+            .map(|p| window_start + p + 4)
+            .unwrap_or(window_start);
         let contents_at =
             find_subslice(&data[obj_start..obj_end], b"/Contents").map(|r| obj_start + r);
         let Some(contents_at) = contents_at else {
@@ -1073,13 +1099,18 @@ fn verify_one(
         report.unsupported = Some(why.to_string());
     };
     let [off1, len1, off2, len2] = byte_range;
+    // Checked arithmetic: ByteRange values are producer text
+    // and can be near usize::MAX.
+    let end1 = off1.checked_add(len1);
+    let end2 = off2.checked_add(len2);
     let ranges_ok = off1 == 0
-        && off1 + len1 <= data.len()
-        && off2 >= off1 + len1
-        && off2 + len2 <= data.len()
+        && end1.is_some_and(|e| e <= data.len())
+        && end1.is_some_and(|e| off2 >= e)
+        && end2.is_some_and(|e| e <= data.len())
         // The gap between the ranges is exactly the Contents
         // hex string including its angle brackets.
-        && off1 + len1 == hex_start - 1
+        && hex_start >= 1
+        && end1 == Some(hex_start - 1)
         && off2 == hex_end + 1;
     if !ranges_ok {
         fail(&mut report, "ByteRange does not bracket the Contents value");
@@ -1518,5 +1549,14 @@ mod tests {
         println!("external-check artifacts in {}", dir.display());
         assert!(cms_len < CONTENTS_RESERVED);
         assert!(verify_pdf_signatures(&signed).unwrap()[0].valid());
+    }
+
+    #[test]
+    fn hostile_byte_range_overflow_is_refused() {
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Sig /ByteRange [0 18446744073709551615 0 0] /Contents <00> >>\nendobj\n%%EOF\n";
+        let reports = verify_pdf_signatures(pdf).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(!reports[0].digest_matches);
+        assert!(reports[0].unsupported.is_some());
     }
 }

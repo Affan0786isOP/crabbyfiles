@@ -112,6 +112,74 @@ pub fn tr(locale: Locale, key: &'static str) -> &'static str {
             "Leerseite",
             "Página en blanco",
         ],
+        // Security prompt (password dialog): the whole surface
+        // localizes, including the accessible name, so a
+        // non-English reader is never asked for a password in
+        // a language they may not read.
+        "password" => &["Password", "Mot de passe", "Passwort", "Contraseña"],
+        "password_required" => &[
+            "Password required",
+            "Mot de passe requis",
+            "Passwort erforderlich",
+            "Contraseña requerida",
+        ],
+        "encrypted_pdf" => &[
+            "Encrypted PDF",
+            "PDF chiffré",
+            "Verschlüsseltes PDF",
+            "PDF cifrado",
+        ],
+        "unlock" => &["Unlock", "Déverrouiller", "Entsperren", "Desbloquear"],
+        "cancel" => &["Cancel", "Annuler", "Abbrechen", "Cancelar"],
+        "characters_entered" => &[
+            "characters entered",
+            "caractères saisis",
+            "Zeichen eingegeben",
+            "caracteres introducidos",
+        ],
+        "password_protected_detail" => &[
+            "is password-protected. Enter its password to open it.",
+            "est protégé par mot de passe. Saisissez son mot de passe pour l'ouvrir.",
+            "ist passwortgeschützt. Geben Sie das Passwort ein, um es zu öffnen.",
+            "está protegido con contraseña. Introduzca su contraseña para abrirlo.",
+        ],
+        "password_status" => &[
+            "Password required. It is used once and never stored. Enter to unlock, Esc to cancel.",
+            "Mot de passe requis. Il est utilisé une seule fois et jamais conservé. Entrée pour déverrouiller, Échap pour annuler.",
+            "Passwort erforderlich. Es wird einmal verwendet und nie gespeichert. Eingabetaste zum Entsperren, Esc zum Abbrechen.",
+            "Contraseña requerida. Se usa una vez y nunca se guarda. Intro para desbloquear, Esc para cancelar.",
+        ],
+        "wrong_password" => &[
+            "Wrong password",
+            "Mot de passe incorrect",
+            "Falsches Passwort",
+            "Contraseña incorrecta",
+        ],
+        "attempt" => &["attempt", "tentative", "Versuch", "intento"],
+        "try_again_or_cancel" => &[
+            "Check it and try again, or Cancel.",
+            "Vérifiez-le et réessayez, ou Annuler.",
+            "Prüfen Sie es und versuchen Sie es erneut, oder Abbrechen.",
+            "Compruébela e inténtelo de nuevo, o Cancelar.",
+        ],
+        "password_never_stored" => &[
+            "Used to open this document only - never stored, logged, or sent anywhere.",
+            "Utilisé uniquement pour ouvrir ce document - jamais conservé, journalisé ou envoyé.",
+            "Nur zum Öffnen dieses Dokuments - nie gespeichert, protokolliert oder gesendet.",
+            "Solo para abrir este documento: nunca se guarda, registra ni envía.",
+        ],
+        "enter_unlock_esc_cancel" => &[
+            "Enter to unlock - Esc to cancel",
+            "Entrée pour déverrouiller - Échap pour annuler",
+            "Eingabetaste zum Entsperren - Esc zum Abbrechen",
+            "Intro para desbloquear - Esc para cancelar",
+        ],
+        "pdf_password" => &[
+            "PDF password",
+            "Mot de passe du PDF",
+            "PDF-Passwort",
+            "Contraseña del PDF",
+        ],
         _ => return key,
     };
     row[i]
@@ -150,6 +218,20 @@ mod tests {
             "save_copy",
             "reset",
             "blank_page",
+            "password",
+            "password_required",
+            "encrypted_pdf",
+            "unlock",
+            "cancel",
+            "characters_entered",
+            "password_protected_detail",
+            "password_status",
+            "wrong_password",
+            "attempt",
+            "try_again_or_cancel",
+            "password_never_stored",
+            "enter_unlock_esc_cancel",
+            "pdf_password",
         ] {
             for locale in [Locale::Fr, Locale::De, Locale::Es] {
                 assert_ne!(tr(locale, key), key, "{key} untranslated");
