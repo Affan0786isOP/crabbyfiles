@@ -2,7 +2,7 @@
 
 `crabby-guest-agent` runs **inside a Linux guest** and serves
 the seamless-VM guest-agent protocol (windows, clipboard,
-heartbeat) to the host over the virtio-serial port
+heartbeat, file transfer) to the host over the virtio-serial port
 `org.crabbyfiles.guest-agent.0`. See
 `docs/COMPATIBILITY.md` for the protocol and the honest
 capability model: heartbeat is always real; windows and
@@ -43,7 +43,13 @@ invented.
   (never run these as root; the clipboard and window list
   belong to the graphical session). Seam state lives in
   `$XDG_RUNTIME_DIR/crabby-guest` at mode 0700, seam files
-  0600.
+  0600. The agent unit also enables file transfer:
+  host files land in
+  `~/.local/share/crabby/guest-agent/files-inbox` (never
+  overwriting an existing name), and regular files placed
+  in `~/.local/share/crabby/guest-agent/files-outbox` are
+  offered to the host and renamed `.sent` once the host
+  confirms storage.
 
 ## Install (inside the guest)
 
@@ -94,6 +100,8 @@ mode tracks and restarts its serve process if it dies.
   `docs/TESTING_BACKLOG.md`).
 - Drag-and-drop offers are recorded by the daemon, never
   materialized; there is no sync loop for them.
+- File transfer evidence is fixture files and socket hosts
+  only; no live guest channel has carried a file yet.
 - The native enumerators cover X11/EWMH and wlroots
   Wayland (foreign-toplevel) guests and the native
   clipboard covers X11 and wlroots Wayland

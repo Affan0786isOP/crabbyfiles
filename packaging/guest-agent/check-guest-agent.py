@@ -57,6 +57,9 @@ def problems(root):
         "crabby-guest-agent.service": [
             "--windows-feed %t/crabby-guest/windows.feed",
             "--clipboard-file %t/crabby-guest/clipboard.seam",
+            "--file-inbox %h/.local/share/crabby/guest-agent/files-inbox",
+            "--file-outbox %h/.local/share/crabby/guest-agent/files-outbox",
+            "ReadWritePaths=%t/crabby-guest %h/.local/share/crabby/guest-agent",
             "--reconnect-secs 5", "--execute",
             "RuntimeDirectoryMode=0700",
             "WantedBy=graphical-session.target",
