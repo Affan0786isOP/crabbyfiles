@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html><head><title>Service worker fixture</title>
+<style>
+body{font-family:sans-serif;margin:40px;color:#16283c;background:#f7f3ec}
+h1{font-size:28px;margin:0 0 8px}
+p.note{color:#5a6b7d;margin:0 0 24px}
+table{border-collapse:collapse;background:#ffffff}
+td{border:1px solid #d8dee6;padding:10px 16px;font-size:15px}
+td.k{font-weight:bold;color:#12304f;min-width:260px}
+td.v{color:#1d6b45;min-width:420px}
+</style></head>
+<body>
+<h1>Service worker</h1>
+<p class="note">Offline screenshot fixture (--page sw): a seeded worker on this
+fixture origin; every row below is computed by the page script from the real
+registration, controller, Cache Storage, fetch interception and messaging.</p>
+<table>
+<tr><td class="k">navigator.serviceWorker</td><td class="v" id="r-container">pending</td></tr>
+<tr><td class="k">controller</td><td class="v" id="r-controller">pending</td></tr>
+<tr><td class="k">registration scope / active</td><td class="v" id="r-reg">pending</td></tr>
+<tr><td class="k">Cache Storage</td><td class="v" id="r-caches">pending</td></tr>
+<tr><td class="k">fetch /offline.html (worker-served)</td><td class="v" id="r-fetch">pending</td></tr>
+<tr><td class="k">postMessage echo</td><td class="v" id="r-message">pending</td></tr>
+<tr><td class="k">background sync tags</td><td class="v" id="r-sync">pending</td></tr>
+<tr><td class="k">navigation preload</td><td class="v" id="r-preload">pending</td></tr>
+<tr><td class="k">push (absent, feature-detected)</td><td class="v" id="r-push">pending</td></tr>
+</table>
+<script>
+function set(id, text) { document.getElementById(id).textContent = text; }
+set('r-container', ('serviceWorker' in navigator) ? 'present (secure context)' : 'absent');
+set('r-controller', navigator.serviceWorker.controller ?
+  navigator.serviceWorker.controller.state + ' ' + navigator.serviceWorker.controller.scriptURL : 'none');
+set('r-push', (typeof PushManager) + ' / pushManager in registration checked below');
+navigator.serviceWorker.addEventListener('message', function (e) {
+  set('r-message', 'echo: ' + JSON.stringify(e.data));
+});
+navigator.serviceWorker.getRegistration().then(function (reg) {
+  set('r-reg', reg.scope + ' active=' + (reg.active && reg.active.state) +
+    ' pushManager=' + ('pushManager' in reg));
+  reg.sync.getTags().then(function (tags) {
+    set('r-sync', tags.length ? tags.join(', ') : 'none pending');
+  });
+  reg.navigationPreload.getState().then(function (state) {
+    set('r-preload', 'enabled=' + state.enabled + ' header=' + state.headerValue);
+  });
+  if (navigator.serviceWorker.controller) {
+    navigator.serviceWorker.controller.postMessage({ hello: 'crabby' });
+  }
+});
+caches.keys().then(function (names) {
+  set('r-caches', names.join(', ') || 'empty');
+});
+fetch('/offline.html').then(function (r) { return r.text(); }).then(function (t) {
+  set('r-fetch', t);
+});
+</script>
+</body></html>
