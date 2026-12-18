@@ -581,6 +581,75 @@ impl SemanticApp for CalculatorApp {
             ),
             desc(
                 "calculator",
+                "convert_typed",
+                "Convert a typed quantity (e.g. 26.2 mi) to a named unit",
+                false,
+                false,
+                schema(&[("text", "string", true), ("to", "string", true)]),
+            ),
+            desc(
+                "calculator",
+                "stats",
+                "Summary statistics for a typed dataset",
+                false,
+                false,
+                schema(&[("dataset", "string", true)]),
+            ),
+            desc(
+                "calculator",
+                "graph_roots",
+                "Roots of an expression in x over [lo, hi]",
+                false,
+                false,
+                schema(&[
+                    ("expression", "string", true),
+                    ("lo", "number", true),
+                    ("hi", "number", true),
+                ]),
+            ),
+            desc(
+                "calculator",
+                "graph_integrate",
+                "Definite integral of an expression in x over [lo, hi]",
+                false,
+                false,
+                schema(&[
+                    ("expression", "string", true),
+                    ("lo", "number", true),
+                    ("hi", "number", true),
+                ]),
+            ),
+            desc(
+                "calculator",
+                "date_diff",
+                "Days, business days and breakdown between YYYY-MM-DD dates",
+                false,
+                false,
+                schema(&[("from", "string", true), ("to", "string", true)]),
+            ),
+            desc(
+                "calculator",
+                "programmer",
+                "Bitwise operation within a word size (8/16/32/64)",
+                false,
+                false,
+                schema(&[
+                    ("op", "string", true),
+                    ("a", "integer", true),
+                    ("b", "integer", false),
+                    ("bits", "integer", true),
+                ]),
+            ),
+            desc(
+                "calculator",
+                "health",
+                "Health summary: counts, caps and policy flags (no content)",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "calculator",
                 "clear_history",
                 "Clear the history tape (not undoable)",
                 true,
@@ -658,6 +727,148 @@ impl SemanticApp for CalculatorApp {
                     "value",
                     v.map(Json::Num).unwrap_or(Json::Null),
                 )])))
+            }
+            "convert_typed" => {
+                let v = self
+                    .api
+                    .convert_typed(arg_str(args, "text")?, arg_str(args, "to")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![("value", Json::Num(v))])))
+            }
+            "stats" => {
+                let s = self
+                    .api
+                    .stats(arg_str(args, "dataset")?, now)
+                    .map_err(classify)?;
+                let opt = |v: Option<f64>| v.map(Json::Num).unwrap_or(Json::Null);
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("count", Json::Num(s.count as f64)),
+                    ("sum", Json::Num(s.sum)),
+                    ("mean", Json::Num(s.mean)),
+                    ("median", Json::Num(s.median)),
+                    (
+                        "modes",
+                        Json::Arr(s.modes.iter().map(|m| Json::Num(*m)).collect()),
+                    ),
+                    ("min", Json::Num(s.min)),
+                    ("max", Json::Num(s.max)),
+                    ("range", Json::Num(s.range)),
+                    ("variance_population", Json::Num(s.variance_population)),
+                    ("variance_sample", opt(s.variance_sample)),
+                    ("stdev_population", Json::Num(s.stdev_population)),
+                    ("stdev_sample", opt(s.stdev_sample)),
+                    ("q1", Json::Num(s.q1)),
+                    ("q3", Json::Num(s.q3)),
+                    ("iqr", Json::Num(s.iqr)),
+                ])))
+            }
+            "graph_roots" => {
+                let roots = self
+                    .api
+                    .graph_roots(
+                        arg_str(args, "expression")?,
+                        arg_f64(args, "lo")?,
+                        arg_f64(args, "hi")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "roots",
+                    Json::Arr(roots.iter().map(|r| Json::Num(*r)).collect()),
+                )])))
+            }
+            "graph_integrate" => {
+                let v = self
+                    .api
+                    .graph_integrate(
+                        arg_str(args, "expression")?,
+                        arg_f64(args, "lo")?,
+                        arg_f64(args, "hi")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![("value", Json::Num(v))])))
+            }
+            "date_diff" => {
+                let parse = |key: &str| -> Result<crabby_calculator::analysis::Date, BusError> {
+                    let text = arg_str(args, key)?;
+                    let mut parts = text.split('-');
+                    let (y, m, d) = (parts.next(), parts.next(), parts.next());
+                    let parsed = match (y, m, d, parts.next()) {
+                        (Some(y), Some(m), Some(d), None) => {
+                            match (y.parse::<i64>(), m.parse::<u32>(), d.parse::<u32>()) {
+                                (Ok(y), Ok(m), Ok(d)) => {
+                                    crabby_calculator::analysis::Date::new(y, m, d)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    parsed.ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("{key} must be a valid YYYY-MM-DD date"),
+                    })
+                };
+                let (days, business, breakdown) = self
+                    .api
+                    .date_diff(parse("from")?, parse("to")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("days", Json::Num(days as f64)),
+                    ("business_days", Json::Num(business as f64)),
+                    (
+                        "breakdown",
+                        breakdown
+                            .map(|(y, m, d)| {
+                                Json::obj(vec![
+                                    ("years", Json::Num(y as f64)),
+                                    ("months", Json::Num(m as f64)),
+                                    ("days", Json::Num(d as f64)),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                ])))
+            }
+            "programmer" => {
+                let bits = arg_u64(args, "bits")?;
+                let bits = u32::try_from(bits).map_err(|_| BusError::InvalidInput {
+                    reason: "bits must be 8, 16, 32 or 64".into(),
+                })?;
+                let v = self
+                    .api
+                    .programmer(
+                        arg_str(args, "op")?,
+                        arg_u64(args, "a")?,
+                        opt_u64(args, "b").unwrap_or(0),
+                        bits,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "value",
+                    Json::Num(v as f64),
+                )])))
+            }
+            "health" => {
+                let h = self.api.health(now).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("history_entries", Json::Num(h.history_entries as f64)),
+                    ("memory_set", Json::Bool(h.memory_set)),
+                    ("angle_mode", Json::s(h.angle_mode)),
+                    ("audit_entries", Json::Num(h.audit_entries as f64)),
+                    ("audit_dropped", Json::Num(h.audit_dropped as f64)),
+                    (
+                        "max_expression_bytes",
+                        Json::Num(h.max_expression_bytes as f64),
+                    ),
+                    (
+                        "max_expression_depth",
+                        Json::Num(h.max_expression_depth as f64),
+                    ),
+                    ("can_control", Json::Bool(h.can_control)),
+                    ("require_confirmation", Json::Bool(h.require_confirmation)),
+                ])))
             }
             "clear_history" => {
                 let snapshot: Vec<Json> = self

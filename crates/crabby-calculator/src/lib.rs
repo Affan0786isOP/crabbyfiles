@@ -25,7 +25,7 @@ pub mod persist;
 pub mod strings;
 pub use crabby_suite_ui::png;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Health};
 pub use calc::{Calculator, HistoryEntry, Key};
 pub use convert::{
     best_unit, convert_all, convert_named, feet_inches_to_metres, format_int,

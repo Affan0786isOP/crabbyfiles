@@ -35,6 +35,20 @@ pub const MAX_EXPRESSION_DEPTH: usize = 64;
 /// are far shorter; this bounds audit/error echo of caller text.
 pub const MAX_CONVERT_NAME_BYTES: usize = 128;
 
+/// [`AgentApi::health`] result: counts/caps/flags, no content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub history_entries: usize,
+    pub memory_set: bool,
+    pub angle_mode: &'static str,
+    pub audit_entries: usize,
+    pub audit_dropped: u64,
+    pub max_expression_bytes: usize,
+    pub max_expression_depth: usize,
+    pub can_control: bool,
+    pub require_confirmation: bool,
+}
+
 pub struct AgentApi {
     pub calc: Calculator,
     pub permissions: AgentPermissions,
@@ -417,6 +431,36 @@ impl AgentApi {
         Ok(value)
     }
 
+    /// Read-only health summary: counts, caps and policy flags
+    /// only — never expression/history content — so a readonly
+    /// caller can tell the facade is alive and bounded without
+    /// learning what the user calculated.
+    pub fn health(&mut self, now: i64) -> Result<Health, String> {
+        self.read_gate("health", now)?;
+        let health = Health {
+            history_entries: self.calc.history.len(),
+            memory_set: self.calc.memory().is_some(),
+            angle_mode: match self.calc.angle {
+                AngleMode::Deg => "deg",
+                AngleMode::Rad => "rad",
+            },
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit_dropped,
+            max_expression_bytes: MAX_EXPRESSION_BYTES,
+            max_expression_depth: MAX_EXPRESSION_DEPTH,
+            can_control: self.permissions.can_control,
+            require_confirmation: self.permissions.require_confirmation,
+        };
+        self.log(
+            now,
+            "health",
+            "health summary read".into(),
+            true,
+            "no state changed",
+        );
+        Ok(health)
+    }
+
     pub fn history(&self) -> Result<&[HistoryEntry], String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the calculator".into());
@@ -478,6 +522,17 @@ impl AgentApi {
             ActionInfo::new(
                 "memory",
                 "Memory register value",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "health",
+                "Health summary: counts, caps and policy flags (no content)",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -818,6 +873,41 @@ mod tests {
     }
 
     #[test]
+    fn health_counts_only_and_gated() {
+        let mut api = AgentApi::new(Calculator::demo(), AgentPermissions::default());
+        let h = api.health(10).unwrap();
+        assert!(h.history_entries > 0 && h.memory_set);
+        assert_eq!(h.max_expression_bytes, MAX_EXPRESSION_BYTES);
+        assert!(!h.can_control && h.require_confirmation);
+        assert!(api.audit().last().unwrap().ok);
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.health(11).is_err());
+        assert!(!denied.audit().last().unwrap().ok);
+    }
+
+    #[test]
+    fn hostile_magnitudes_error_not_hang() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::default());
+        // Huge factorial/power/gamma/combinatorics must be honest
+        // overflow/domain errors, never a hang or infinity result.
+        for expr in [
+            "999!",
+            "10^10^10",
+            "gamma(1e9)",
+            "ncr(1e9,5e8)",
+            "170!",
+            "171!",
+        ] {
+            let r = api.evaluate(expr, AngleMode::Deg, 1);
+            if expr == "170!" {
+                assert!(r.unwrap().is_finite());
+            } else {
+                assert!(r.is_err(), "{expr} -> {r:?}");
+            }
+        }
+    }
+
+    #[test]
     fn no_read_permission_blocks_everything() {
         let perms = AgentPermissions::denied();
         let mut api = AgentApi::new(Calculator::new(), perms);
@@ -905,7 +995,19 @@ mod tests {
         // reported as merely needing confirmation.
         let api = AgentApi::new(Calculator::new(), AgentPermissions::default());
         let actions = api.actions();
-        for name in ["evaluate", "convert", "history", "memory"] {
+        for name in [
+            "evaluate",
+            "convert",
+            "history",
+            "memory",
+            "health",
+            "convert_typed",
+            "stats",
+            "graph_roots",
+            "graph_integrate",
+            "date_diff",
+            "programmer",
+        ] {
             assert!(
                 actions.iter().find(|a| a.name == name).unwrap().allowed,
                 "{name}"
