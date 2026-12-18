@@ -75,7 +75,17 @@ refuse to launch, and `assoc decide` stays decision-only.
   symlinked target, and reads are capped at 1 MiB.
 - **Seamless VM subset**: spec validation against host caps
   (KVM, RAM, CPUs, QEMU presence), a QEMU dry-run argv (q35,
-  KVM or honest TCG downgrade with warning, QXL + SPICE display,
+  KVM or honest TCG downgrade with warning, QXL + SPICE display
+  (local `spice-app` by default; an optional `spice_socket` in
+  the spec — CLI `--spice-socket /abs/path.sock` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a named
+  registry line — instead plans `-display none` plus a SPICE
+  server on that Unix socket for an external client.
+  Unix-socket only: TCP would need a ticket, and a ticket is
+  never persisted in a saved spec, so socket-parent
+  permissions are the access control and validation warns
+  when the parent is group/world-accessible, missing, or the
+  socket path is already occupied),
   vdagent channel `com.redhat.spice.0` (planned only when
   seamless windows, shared clipboard, or drag-and-drop is
   enabled in the spec — all three off removes the channel from
@@ -353,8 +363,11 @@ refuse to launch, and `assoc decide` stays decision-only.
   and emitted as data (`spice plan --ticket-file FILE` reads
   the ticket from a capped regular file so it never rides in
   argv; `--ticket PW` still works but warns) — nothing spawns
-  QEMU or opens a socket,
-  and no real SPICE session is verified. Non-loopback binds are
+  QEMU or opens a socket, and no real SPICE session is
+  verified. The VM plan can now carry the unix-socket variant
+  (see the seamless-VM bullet), but that is still plan-level:
+  no client has connected to a Crabby-launched VM.
+  Non-loopback binds are
   refused by construction.
 - virtiofs shared folders have a guarded daemon supervisor
   (`daemon.rs`): `vm-plan`/`vm-run --guest linux
@@ -419,6 +432,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   holding the pipe hanging capture. Evidence is a fake-client
   fixture; nothing reloads tmpfiles or installs the guest
   host service, and no real Looking Glass run is verified.
+  It only pays off with a passed-through GPU. The IVSHMEM device is also wired into
+  the VM spec/plan (`--looking-glass WxH:/abs/shm-path` on
+  `vm-plan`/`vm-run`/`vm registry add`, persisted as a
+  registry `looking-glass` line; unset plans no surface):
+  the plan emits the memory-backend-file + ivshmem-plain
+  fragments sized from the spec resolution and names the
+  prepare step, but the file must still be prepared at that
+  exact size before QEMU starts.
   It only pays off with a passed-through GPU.
 - Emulated TPM has a guarded `swtpm` supervisor (`swtpm.rs`,
   CLI `tpm plan|serve --socket PATH --state-dir DIR
