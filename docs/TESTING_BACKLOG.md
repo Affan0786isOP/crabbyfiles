@@ -1446,9 +1446,13 @@ app, the testing still owed before the app can be called done.
       glass + remote light visually checked; gallery
       2003 -> 2054 exact); backend wiring proof per
       module stays owed above
-- [ ] Applet native rows: rendered Light/Dark/Glass pass
-      over the 17 applet pages with native rows; backend
-      wiring proof per module stays owed above
+- [x] Core settings categories: rendered Light/Dark/Glass
+      pass over the 16 core categories (2026-12-18, glint;
+      48 shots via tools/render-settings-screenshots.sh, all
+      distinct, display-glass + network-light visually
+      checked; gallery 2054 -> 2102 exact). Duplicate
+      unchecked applet-rendered item from the #596 union
+      removed (checked item above is the record)
 - [x] Applet file backends round 1 (2026-12-18, glint):
       `settings_applet_backends` guarded per-module state
       files for the 16 text-form applet modules (graphics_diag
