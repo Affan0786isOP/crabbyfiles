@@ -45,6 +45,21 @@ retention, with prune-now and a two-step-confirm clear-all
 revealed/a11y-focus/no-matches/manual-entry/color-detail/
 transform-preview states).
 
+Rich payloads (library surface): HTML
+clipboard payloads can be sanitised to a safe tag/attribute
+allowlist with scheme-checked links (`sanitize_html`; the
+StripHtml transform only extracts text and is not a
+sanitizer), RTF payloads convert to/from plain text
+(`rtf_to_plain_text` / `plain_text_to_rtf`, non-text
+destinations skipped), and image payloads report header
+metadata — format, dimensions, bit depth, frame count,
+EXIF orientation — with a content fingerprint for dedupe
+(`sniff_image`; headers only, no pixel decoding). Transforms
+chain into pipelines (`trim | dedupe-lines | sort-lines`)
+with a per-step dry-run preview that refuses sensitive
+entries and sensitive-producing steps, exposed to agents as
+the read-gated `pipeline_preview` verb.
+
 ## Privacy and honest limits
 
 - Entries that look like secrets (known token prefixes,

@@ -221,7 +221,9 @@ separate so neither can impersonate the other:
    Wired: `build-iso.sh` builds with the security suite enabled
    and the image ships deb822 sources
    (`etc/apt/sources.list.d/crabby-debian.sources`) plus the
-   user-initiated `crabby-update-check` status wrapper (apply
+   user-initiated `crabby-update-check` status wrapper (`--status`
+   parses deb822 stanzas: per-suite presence, Signed-By, Debian
+   URIs only; incomplete channel exits 3; apply
    refused in the prototype).
 2. **Crabby suite**: a Crabby apt repository carrying only
    `crabby-*` packages, signed by a dedicated offline key whose

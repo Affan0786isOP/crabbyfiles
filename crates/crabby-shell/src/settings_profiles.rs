@@ -1,0 +1,765 @@
+//! Settings Leap-4 depth: named Settings profiles and
+//! per-display recall.
+//!
+//! `settings_bundle` already exports/imports/resets the whole
+//! settings document; what was missing is *named, switchable*
+//! snapshots ("Work", "Presentation", "Low vision evening") and
+//! remembering which profile + per-monitor tweaks belong to a
+//! monitor set, so docking/undocking restores them instead of
+//! leaving the last arrangement's scale/brightness behind.
+//!
+//! A profile is a bounded map of settings key -> string value
+//! (the same flattened shape export uses). Sensitive keys (see
+//! `settings_bundle::is_sensitive_key`) are refused at capture,
+//! import and apply-plan time, so a profile can never flip
+//! auto-login, sensors or agent permissions — switching profiles
+//! is a comfort feature, not a security-posture change. Applying
+//! is a *plan* (changed keys only); the integrator writes it
+//! through the normal settings path and reports honestly.
+//! Pure std, no telemetry, corrupt lines skipped on load.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::settings_bundle::is_sensitive_key;
+
+pub const MAX_PROFILES: usize = 32;
+pub const MAX_KEYS_PER_PROFILE: usize = 1024;
+pub const MAX_DISPLAY_SETS: usize = 32;
+
+fn clean_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    let ok = (1..=48).contains(&name.chars().count()) && !name.chars().any(|c| c.is_control());
+    ok.then(|| name.to_string())
+}
+
+fn slug(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn esc(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('\t', "%09")
+        .replace('\n', "%0A")
+        .replace('\r', "%0D")
+        .replace('=', "%3D")
+}
+
+fn unesc(s: &str) -> String {
+    s.replace("%09", "\t")
+        .replace("%0A", "\n")
+        .replace("%0D", "\r")
+        .replace("%3D", "=")
+        .replace("%25", "%")
+}
+
+/// Validate one key/value pair for a profile. Returns the refusal
+/// reason; sensitive keys are refused, never silently dropped,
+/// so capture/import can tell the user exactly what was excluded.
+pub fn validate_entry(key: &str, value: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() || key.len() > 160 || key.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("invalid settings key {key:?}"));
+    }
+    if value.chars().count() > 4096 || value.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(format!("invalid value for {key}"));
+    }
+    if is_sensitive_key(key) {
+        return Err(format!("{key} is sensitive and cannot live in a profile"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsProfile {
+    pub name: String,
+    pub values: BTreeMap<String, String>,
+    /// Unix seconds of last capture/update (0 = unknown).
+    pub updated_unix: i64,
+}
+
+impl SettingsProfile {
+    pub fn id(&self) -> String {
+        slug(&self.name)
+    }
+}
+
+/// Keys whose value differs between two snapshots, sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileDiff {
+    pub changed: Vec<(String, Option<String>, String)>, // key, current, profile
+    pub unchanged: usize,
+}
+
+impl ProfileDiff {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.changed.is_empty() {
+            "no changes".into()
+        } else {
+            format!(
+                "{} setting(s) would change, {} already match",
+                self.changed.len(),
+                self.unchanged
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileStore {
+    profiles: Vec<SettingsProfile>,
+    active: Option<String>, // profile id
+}
+
+impl ProfileStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn profiles(&self) -> &[SettingsProfile] {
+        &self.profiles
+    }
+    pub fn len(&self) -> usize {
+        self.profiles.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.profiles.is_empty()
+    }
+    pub fn get(&self, name_or_id: &str) -> Option<&SettingsProfile> {
+        let want = slug(name_or_id);
+        self.profiles.iter().find(|p| p.id() == want)
+    }
+    pub fn active(&self) -> Option<&SettingsProfile> {
+        self.active.as_deref().and_then(|id| self.get(id))
+    }
+    pub fn active_id(&self) -> Option<&str> {
+        self.active.as_deref()
+    }
+
+    /// Capture a snapshot under `name`. Sensitive/invalid entries
+    /// are excluded and reported, never stored. Re-capturing an
+    /// existing name replaces its values (that is the point of
+    /// "update profile"); the active marker is untouched.
+    pub fn capture(
+        &mut self,
+        name: &str,
+        snapshot: &BTreeMap<String, String>,
+        now_unix: i64,
+    ) -> Result<Vec<String>, String> {
+        let name = clean_name(name).ok_or("profile name must be 1-48 printable characters")?;
+        if slug(&name).is_empty() {
+            return Err("profile name needs at least one letter or digit".into());
+        }
+        let mut values = BTreeMap::new();
+        let mut refused = Vec::new();
+        for (key, value) in snapshot {
+            match validate_entry(key, value) {
+                Ok(()) => {
+                    if values.len() < MAX_KEYS_PER_PROFILE {
+                        values.insert(key.trim().to_string(), value.clone());
+                    } else {
+                        refused.push(format!("{key} (profile key limit)"));
+                    }
+                }
+                Err(reason) => refused.push(reason),
+            }
+        }
+        if let Some(existing) = self.profiles.iter_mut().find(|p| p.id() == slug(&name)) {
+            existing.name = name;
+            existing.values = values;
+            existing.updated_unix = now_unix;
+            return Ok(refused);
+        }
+        if self.profiles.len() >= MAX_PROFILES {
+            return Err(format!("at most {MAX_PROFILES} settings profiles"));
+        }
+        self.profiles.push(SettingsProfile {
+            name,
+            values,
+            updated_unix: now_unix,
+        });
+        self.profiles.sort_by_key(|p| p.id());
+        Ok(refused)
+    }
+
+    pub fn rename(&mut self, name_or_id: &str, new_name: &str) -> Result<(), String> {
+        let new_name = clean_name(new_name).ok_or("invalid new name")?;
+        let new_id = slug(&new_name);
+        if new_id.is_empty() {
+            return Err("profile name needs at least one letter or digit".into());
+        }
+        let old_id = slug(name_or_id);
+        if new_id != old_id && self.get(&new_id).is_some() {
+            return Err(format!("a profile named {new_name:?} already exists"));
+        }
+        let profile = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.id() == old_id)
+            .ok_or("no such profile")?;
+        profile.name = new_name;
+        if self.active.as_deref() == Some(old_id.as_str()) {
+            self.active = Some(new_id);
+        }
+        self.profiles.sort_by_key(|p| p.id());
+        Ok(())
+    }
+
+    pub fn duplicate(
+        &mut self,
+        name_or_id: &str,
+        new_name: &str,
+        now_unix: i64,
+    ) -> Result<(), String> {
+        let source = self.get(name_or_id).ok_or("no such profile")?.clone();
+        if self.get(new_name).is_some() {
+            return Err("a profile with that name already exists".into());
+        }
+        self.capture(new_name, &source.values, now_unix)?;
+        Ok(())
+    }
+
+    /// Deleting the active profile clears the active marker; the
+    /// live settings themselves are not touched (no surprise reset).
+    pub fn delete(&mut self, name_or_id: &str) -> bool {
+        let id = slug(name_or_id);
+        let before = self.profiles.len();
+        self.profiles.retain(|p| p.id() != id);
+        if self.active.as_deref() == Some(id.as_str()) {
+            self.active = None;
+        }
+        self.profiles.len() != before
+    }
+
+    /// Diff a profile against the current flattened settings.
+    pub fn diff(
+        &self,
+        name_or_id: &str,
+        current: &BTreeMap<String, String>,
+    ) -> Option<ProfileDiff> {
+        let profile = self.get(name_or_id)?;
+        let mut diff = ProfileDiff::default();
+        for (key, value) in &profile.values {
+            match current.get(key) {
+                Some(cur) if cur == value => diff.unchanged += 1,
+                cur => diff
+                    .changed
+                    .push((key.clone(), cur.cloned(), value.clone())),
+            }
+        }
+        Some(diff)
+    }
+
+    /// Plan applying a profile: the changed key/value pairs to
+    /// write, in key order. Marks the profile active only when
+    /// the caller confirms via `mark_active` after writing, so a
+    /// failed write never leaves a lying active marker.
+    pub fn apply_plan(
+        &self,
+        name_or_id: &str,
+        current: &BTreeMap<String, String>,
+    ) -> Option<Vec<(String, String)>> {
+        let diff = self.diff(name_or_id, current)?;
+        Some(
+            diff.changed
+                .into_iter()
+                .filter(|(key, _, value)| validate_entry(key, value).is_ok())
+                .map(|(key, _, value)| (key, value))
+                .collect(),
+        )
+    }
+
+    pub fn mark_active(&mut self, name_or_id: &str) -> bool {
+        match self.get(name_or_id) {
+            Some(p) => {
+                self.active = Some(p.id());
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn clear_active(&mut self) {
+        self.active = None;
+    }
+
+    /// Single-profile export text (shareable; sensitive keys were
+    /// never stored, and are re-checked on import regardless).
+    pub fn export_profile(&self, name_or_id: &str) -> Option<String> {
+        let p = self.get(name_or_id)?;
+        let mut out = format!("# Crabby Settings profile v1\nname\t{}\n", esc(&p.name));
+        for (k, v) in &p.values {
+            out.push_str(&format!("{}\t{}\n", esc(k), esc(v)));
+        }
+        Some(out)
+    }
+
+    pub fn import_profile(&mut self, text: &str, now_unix: i64) -> Result<Vec<String>, String> {
+        if text.len() > 512 * 1024 {
+            return Err("profile file too large".into());
+        }
+        let mut name = None;
+        let mut values = BTreeMap::new();
+        for line in text.lines().take(MAX_KEYS_PER_PROFILE + 64) {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('\t') else {
+                continue;
+            };
+            if k == "name" && name.is_none() {
+                name = Some(unesc(v));
+            } else {
+                values.insert(unesc(k), unesc(v));
+            }
+        }
+        let name = name.ok_or("profile file has no name line")?;
+        self.capture(&name, &values, now_unix)
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# Crabby Settings profiles v1\n");
+        if let Some(active) = &self.active {
+            out.push_str(&format!("active\t{}\n", esc(active)));
+        }
+        for p in &self.profiles {
+            out.push_str(&format!("profile\t{}\t{}\n", esc(&p.name), p.updated_unix));
+            for (k, v) in &p.values {
+                out.push_str(&format!("value\t{}\t{}\n", esc(k), esc(v)));
+            }
+        }
+        out
+    }
+
+    pub fn deserialize(text: &str) -> ProfileStore {
+        let mut store = ProfileStore::new();
+        let mut current: Option<(String, i64, BTreeMap<String, String>)> = None;
+        let flush =
+            |store: &mut ProfileStore,
+             current: &mut Option<(String, i64, BTreeMap<String, String>)>| {
+                if let Some((name, updated, values)) = current.take() {
+                    let _ = store.capture(&name, &values, updated);
+                }
+            };
+        for line in text.lines().take(64 * 1024) {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["active", id] => store.active = Some(unesc(id)),
+                ["profile", name, updated] => {
+                    flush(&mut store, &mut current);
+                    current = Some((unesc(name), updated.parse().unwrap_or(0), BTreeMap::new()));
+                }
+                ["value", k, v] => {
+                    if let Some((_, _, values)) = &mut current {
+                        values.insert(unesc(k), unesc(v));
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush(&mut store, &mut current);
+        // Active marker must name a real profile.
+        if store.active().is_none() {
+            store.active = None;
+        }
+        store
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.serialize())
+    }
+    pub fn load_from(path: &Path) -> ProfileStore {
+        std::fs::read_to_string(path)
+            .map(|t| ProfileStore::deserialize(&t))
+            .unwrap_or_default()
+    }
+}
+
+pub fn profiles_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("settings-profiles.txt")
+}
+
+// ---------------------------------------------------------- per-display recall
+
+/// Per-monitor overrides remembered for one monitor set.
+/// `None` = leave the global/profile value alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MonitorOverride {
+    pub monitor_id: String,
+    pub scale_pct: Option<u16>,
+    pub brightness_pct: Option<u8>,
+    pub night_light: Option<bool>,
+    pub primary: bool,
+}
+
+impl MonitorOverride {
+    pub fn validated(mut self) -> Option<Self> {
+        self.monitor_id = self.monitor_id.trim().to_string();
+        if self.monitor_id.is_empty()
+            || self.monitor_id.len() > 128
+            || self.monitor_id.chars().any(|c| c.is_control())
+        {
+            return None;
+        }
+        self.scale_pct = self.scale_pct.map(|s| s.clamp(50, 300));
+        self.brightness_pct = self.brightness_pct.map(|b| b.min(100));
+        Some(self)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplaySetRecall {
+    /// Sorted monitor ids forming the fingerprint.
+    pub monitors: Vec<String>,
+    pub profile_id: Option<String>,
+    pub overrides: Vec<MonitorOverride>,
+}
+
+impl DisplaySetRecall {
+    pub fn fingerprint(monitors: &[&str]) -> Vec<String> {
+        let mut ids: Vec<String> = monitors
+            .iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+    /// How many of `present` this recall covers (for fallback).
+    fn overlap(&self, present: &[String]) -> usize {
+        self.monitors.iter().filter(|m| present.contains(m)).count()
+    }
+}
+
+/// Remembers profile + overrides per monitor set. Resolution:
+/// exact set wins; otherwise the remembered set covering the
+/// most present monitors (ties: smaller set, i.e. closer match);
+/// a recall covering none of the present monitors never applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisplayRecallStore {
+    sets: Vec<DisplaySetRecall>,
+}
+
+impl DisplayRecallStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn sets(&self) -> &[DisplaySetRecall] {
+        &self.sets
+    }
+
+    pub fn remember(
+        &mut self,
+        monitors: &[&str],
+        profile_id: Option<&str>,
+        overrides: Vec<MonitorOverride>,
+    ) -> Result<(), String> {
+        let fingerprint = DisplaySetRecall::fingerprint(monitors);
+        if fingerprint.is_empty() {
+            return Err("no monitors to remember".into());
+        }
+        let overrides: Vec<MonitorOverride> = overrides
+            .into_iter()
+            .filter_map(|o| o.validated())
+            .filter(|o| fingerprint.contains(&o.monitor_id))
+            .collect();
+        // At most one primary; first marked wins.
+        let mut seen_primary = false;
+        let overrides: Vec<MonitorOverride> = overrides
+            .into_iter()
+            .map(|mut o| {
+                if o.primary && seen_primary {
+                    o.primary = false;
+                }
+                seen_primary |= o.primary;
+                o
+            })
+            .collect();
+        let recall = DisplaySetRecall {
+            monitors: fingerprint.clone(),
+            profile_id: profile_id.map(slug).filter(|s| !s.is_empty()),
+            overrides,
+        };
+        if let Some(existing) = self.sets.iter_mut().find(|s| s.monitors == fingerprint) {
+            *existing = recall;
+            return Ok(());
+        }
+        if self.sets.len() >= MAX_DISPLAY_SETS {
+            // Forget the oldest-remembered set rather than refusing:
+            // the set in front of the user matters most.
+            self.sets.remove(0);
+        }
+        self.sets.push(recall);
+        Ok(())
+    }
+
+    pub fn resolve(&self, present: &[&str]) -> Option<&DisplaySetRecall> {
+        let present = DisplaySetRecall::fingerprint(present);
+        if present.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self.sets.iter().find(|s| s.monitors == present) {
+            return Some(exact);
+        }
+        self.sets
+            .iter()
+            .filter(|s| s.overlap(&present) > 0)
+            .max_by(|a, b| {
+                a.overlap(&present)
+                    .cmp(&b.overlap(&present))
+                    .then(b.monitors.len().cmp(&a.monitors.len()))
+            })
+    }
+
+    pub fn forget(&mut self, monitors: &[&str]) -> bool {
+        let fingerprint = DisplaySetRecall::fingerprint(monitors);
+        let before = self.sets.len();
+        self.sets.retain(|s| s.monitors != fingerprint);
+        self.sets.len() != before
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# Crabby display recall v1\n");
+        for set in &self.sets {
+            out.push_str(&format!(
+                "set\t{}\t{}\n",
+                esc(&set.monitors.join(",")),
+                esc(set.profile_id.as_deref().unwrap_or(""))
+            ));
+            for o in &set.overrides {
+                out.push_str(&format!(
+                    "monitor\t{}\t{}\t{}\t{}\t{}\n",
+                    esc(&o.monitor_id),
+                    o.scale_pct.map(|v| v.to_string()).unwrap_or_default(),
+                    o.brightness_pct.map(|v| v.to_string()).unwrap_or_default(),
+                    o.night_light.map(|v| v.to_string()).unwrap_or_default(),
+                    o.primary
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn deserialize(text: &str) -> DisplayRecallStore {
+        let mut store = DisplayRecallStore::new();
+        let mut current: Option<(Vec<String>, Option<String>, Vec<MonitorOverride>)> = None;
+        let flush = |store: &mut DisplayRecallStore,
+                         current: &mut Option<(
+            Vec<String>,
+            Option<String>,
+            Vec<MonitorOverride>,
+        )>| {
+            if let Some((monitors, profile, overrides)) = current.take() {
+                let refs: Vec<&str> = monitors.iter().map(|s| s.as_str()).collect();
+                let _ = store.remember(&refs, profile.as_deref(), overrides);
+            }
+        };
+        for line in text.lines().take(8192) {
+            let parts: Vec<&str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["set", monitors, profile] => {
+                    flush(&mut store, &mut current);
+                    let ids: Vec<String> = unesc(monitors)
+                        .split(',')
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let profile = unesc(profile);
+                    current = Some((ids, (!profile.is_empty()).then_some(profile), Vec::new()));
+                }
+                ["monitor", id, scale, bright, night, primary] => {
+                    if let Some((_, _, overrides)) = &mut current {
+                        overrides.push(MonitorOverride {
+                            monitor_id: unesc(id),
+                            scale_pct: scale.parse().ok(),
+                            brightness_pct: bright.parse().ok(),
+                            night_light: night.parse().ok(),
+                            primary: *primary == "true",
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        flush(&mut store, &mut current);
+        store
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.serialize())
+    }
+    pub fn load_from(path: &Path) -> DisplayRecallStore {
+        std::fs::read_to_string(path)
+            .map(|t| DisplayRecallStore::deserialize(&t))
+            .unwrap_or_default()
+    }
+}
+
+pub fn display_recall_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("display-recall.txt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn capture_refuses_sensitive_and_diff_plans() {
+        let mut store = ProfileStore::new();
+        let refused = store
+            .capture(
+                "Work",
+                &snapshot(&[
+                    ("personalization.theme", "dark"),
+                    ("accounts.auto_login", "true"),
+                    ("privacy.camera", "true"),
+                    ("display.brightness", "70"),
+                ]),
+                100,
+            )
+            .unwrap();
+        assert_eq!(refused.len(), 2);
+        let profile = store.get("work").unwrap();
+        assert_eq!(profile.values.len(), 2);
+        assert!(!profile.values.contains_key("accounts.auto_login"));
+
+        let current = snapshot(&[
+            ("personalization.theme", "light"),
+            ("display.brightness", "70"),
+        ]);
+        let diff = store.diff("Work", &current).unwrap();
+        assert_eq!(diff.changed.len(), 1);
+        assert_eq!(diff.unchanged, 1);
+        assert_eq!(
+            store.apply_plan("work", &current).unwrap(),
+            [("personalization.theme".into(), "dark".into())]
+        );
+        assert!(store.mark_active("Work"));
+        assert_eq!(store.active().unwrap().name, "Work");
+    }
+
+    #[test]
+    fn rename_duplicate_delete_export_import() {
+        let mut store = ProfileStore::new();
+        store
+            .capture("Evening", &snapshot(&[("display.night_light", "true")]), 1)
+            .unwrap();
+        store.duplicate("evening", "Evening copy", 2).unwrap();
+        assert!(store.duplicate("evening", "Evening copy", 3).is_err());
+        store.mark_active("evening");
+        store.rename("evening", "Night").unwrap();
+        assert_eq!(store.active_id(), Some("night"));
+        let text = store.export_profile("night").unwrap();
+        let mut other = ProfileStore::new();
+        // Tampered import trying to smuggle a sensitive key.
+        let tampered = format!("{text}accounts.auto_login\ttrue\n");
+        let refused = other.import_profile(&tampered, 5).unwrap();
+        assert_eq!(refused.len(), 1);
+        assert!(!other
+            .get("night")
+            .unwrap()
+            .values
+            .contains_key("accounts.auto_login"));
+        assert!(store.delete("night"));
+        assert_eq!(store.active_id(), None);
+        assert!(!store.delete("night"));
+    }
+
+    #[test]
+    fn profiles_persist_round_trip() {
+        let mut store = ProfileStore::new();
+        store
+            .capture("Work = Desk", &snapshot(&[("a.b", "x=y\tz")]), 42)
+            .unwrap();
+        store.mark_active("work-desk");
+        let back = ProfileStore::deserialize(&store.serialize());
+        assert_eq!(back, store);
+        let corrupt =
+            ProfileStore::deserialize("junk\nactive\tnope\nprofile\tSolo\t7\nvalue\tk\tv\n");
+        assert_eq!(corrupt.len(), 1);
+        assert_eq!(corrupt.active_id(), None);
+    }
+
+    #[test]
+    fn display_recall_exact_partial_and_none() {
+        let mut store = DisplayRecallStore::new();
+        store
+            .remember(
+                &["DP-1", "HDMI-1"],
+                Some("Work"),
+                vec![
+                    MonitorOverride {
+                        monitor_id: "DP-1".into(),
+                        scale_pct: Some(999),
+                        brightness_pct: Some(80),
+                        night_light: None,
+                        primary: true,
+                    },
+                    MonitorOverride {
+                        monitor_id: "HDMI-1".into(),
+                        scale_pct: Some(100),
+                        brightness_pct: None,
+                        night_light: Some(true),
+                        primary: true, // second primary is demoted
+                    },
+                    MonitorOverride {
+                        monitor_id: "GHOST".into(), // not in set: dropped
+                        scale_pct: Some(100),
+                        brightness_pct: None,
+                        night_light: None,
+                        primary: false,
+                    },
+                ],
+            )
+            .unwrap();
+        store.remember(&["eDP-1"], Some("Travel"), vec![]).unwrap();
+        let exact = store.resolve(&["HDMI-1", "DP-1"]).unwrap();
+        assert_eq!(exact.profile_id.as_deref(), Some("work"));
+        assert_eq!(exact.overrides.len(), 2);
+        assert_eq!(exact.overrides[0].scale_pct, Some(300)); // clamped
+        assert!(!exact.overrides[1].primary);
+        // Undocked to just the laptop panel.
+        assert_eq!(
+            store.resolve(&["eDP-1"]).unwrap().profile_id.as_deref(),
+            Some("travel")
+        );
+        // Partial: one known + one unknown monitor still recalls.
+        assert_eq!(
+            store
+                .resolve(&["DP-1", "USB-C-9"])
+                .unwrap()
+                .profile_id
+                .as_deref(),
+            Some("work")
+        );
+        // Nothing known: never apply a stranger's arrangement.
+        assert!(store.resolve(&["VGA-1"]).is_none());
+        assert!(store.resolve(&[]).is_none());
+        let back = DisplayRecallStore::deserialize(&store.serialize());
+        assert_eq!(back, store);
+        assert!(store.forget(&["eDP-1"]));
+    }
+}

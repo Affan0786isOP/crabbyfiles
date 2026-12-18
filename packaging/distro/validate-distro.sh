@@ -110,6 +110,24 @@ if grep -Eq '^(xterm|firefox)' "$CFG/package-lists/crabby.list.chroot"; then
   err "package list ships xterm/firefox; Crabby Terminal/Browser are the defaults"
 fi
 
+# Driver firmware: non-free-firmware area is enabled in
+# build-iso.sh, so the firmware/microcode packages the
+# installer's --probe-hardware hints name must actually ship,
+# plus the Wi-Fi/Bluetooth/audio userspace they feed. Presence
+# only -- function on real hardware is unverified.
+# Match the --archive-areas line itself, not any comment
+# mentioning non-free-firmware.
+grep -Eq -- '--archive-areas[[:space:]]+"[^"]*non-free-firmware' "$DISTRO/build-iso.sh" \
+  || err "build-iso.sh lost the non-free-firmware archive area (firmware packages would not resolve)"
+for pkg in firmware-linux-free firmware-iwlwifi firmware-realtek \
+  firmware-atheros firmware-brcm80211 firmware-amd-graphics \
+  firmware-misc-nonfree firmware-sof-signed intel-microcode \
+  amd64-microcode wpasupplicant bluez pipewire pipewire-pulse \
+  pipewire-alsa wireplumber alsa-utils; do
+  grep -qx "$pkg" "$CFG/package-lists/crabby.list.chroot" \
+    || err "package list missing $pkg (bound driver would have no firmware/userspace)"
+done
+
 # --- shell pinned apps exist ---
 SHELLCFG="$CFG/includes.chroot/etc/skel/.config/crabby-shell/config"
 [ -f "$SHELLCFG" ] || err "missing skel crabby-shell config"
@@ -657,7 +675,66 @@ CRABBY_APT_SOURCES="$APT_SOURCES" sh "$UPDATE_CHECK" --status \
 if sh "$UPDATE_CHECK" --apply >/dev/null 2>&1; then
   err "crabby-update-check accepted --apply (must refuse in prototype)"
 fi
+# --status must parse deb822 stanzas, not substring-grep: a comment
+# mentioning trixie-security is not a configured security suite.
+UC_TMP=$(mktemp -d)
+printf '# trixie-security in a comment only\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nSigned-By: /x.gpg\n' > "$UC_TMP/comment.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/comment.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted comment-only trixie-security"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\n' > "$UC_TMP/unsigned.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/unsigned.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted unsigned stanza"
+fi
+printf 'Types: deb\nURIs: http://example.invalid/debian\nSuites: trixie trixie-updates trixie-security\nSigned-By: /x.gpg\n' > "$UC_TMP/foreign.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/foreign.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check --status accepted non-Debian URI"
+fi
+rm -rf "$UC_TMP"
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
+
+# --- recovery boot status (read-only probe, plan + refusals) ---
+REC_STATUS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"
+[ -x "$REC_STATUS" ] || err "missing executable crabby-recovery-status wrapper"
+REC_TMP=$(mktemp -d)
+rec_case() { # $1 cmdline, $2 want exit, $3 want mode line
+  printf '%s\n' "$1" > "$REC_TMP/cmdline"
+  set +e
+  OUT=$(CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --status 2>&1)
+  RC=$?
+  set -e
+  [ "$RC" = "$2" ] || err "recovery-status [$1] exit $RC, want $2"
+  printf '%s' "$OUT" | grep -qx "boot mode: $3" \
+    || err "recovery-status [$1] did not report mode $3"
+}
+rec_case 'boot=live quiet' 0 normal
+rec_case 'boot=live crabby.recovery=1 quiet' 0 recovery
+rec_case 'boot=live persistence persistence-encryption=luks crabby.recovery=1' 3 inconsistent
+rec_case 'crabby.recovery=1 crabby.recovery=0' 3 inconsistent
+rec_case 'crabby.recovery=true' 3 inconsistent
+rec_case 'crabby.recovery=1 crabby.smoke=1' 3 inconsistent
+rec_case 'root=UUID=a root=UUID=b' 3 inconsistent
+printf 'boot=live crabby.recovery=1\n' > "$REC_TMP/cmdline"
+CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --status \
+  | grep -q 'recovery plan (plan only, nothing executed)' \
+  || err "recovery-status recovery boot lacks the safe plan"
+CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" sh "$REC_STATUS" --json \
+  | grep -q '"mode":"recovery"' \
+  || err "recovery-status --json did not report recovery"
+set +e
+CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$REC_TMP/missing" sh "$REC_STATUS" --status >/dev/null 2>&1
+[ "$?" = "3" ] || err "recovery-status unreadable cmdline must exit 3 (unknown)"
+CRABBY_RECOVERY_BIN= sh "$REC_STATUS" --restore >/dev/null 2>&1
+[ "$?" = "2" ] || err "recovery-status accepted --restore (must refuse)"
+set -e
+# Delegation: a present crabby-recovery binary is preferred.
+printf '#!/bin/sh\necho "delegated $*"\n' > "$REC_TMP/crabby-recovery"
+chmod +x "$REC_TMP/crabby-recovery"
+CRABBY_RECOVERY_BIN="$REC_TMP/crabby-recovery" CRABBY_CMDLINE_FILE="$REC_TMP/cmdline" \
+  sh "$REC_STATUS" --status | grep -q 'delegated --boot-status --cmdline-file' \
+  || err "recovery-status does not delegate to crabby-recovery --boot-status"
+rm -rf "$REC_TMP"
+echo "recovery status: normal/recovery/inconsistent/unknown verdicts, plan + refusals, delegation"
 
 # --- prose drift (current-state docs vs tree) ---
 python3 "$DISTRO/check-doc-drift.py" || FAIL=1

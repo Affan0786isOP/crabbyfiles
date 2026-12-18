@@ -1,0 +1,459 @@
+//! Recovery boot-mode detection from the kernel command line
+//! (Leap 6 distro wiring).
+//!
+//! The distro boot menu (0910 hook) derives a prototype recovery
+//! entry carrying `crabby.recovery=1` and explicitly no persistence
+//! parameters, and the first-boot hook skips recovery boots. This
+//! module is the read-only consumer of that flag: it classifies the
+//! current boot, states the safe plan a recovery session would
+//! follow, and lists what is refused. It never mounts, writes, or
+//! executes anything; restore/reset execution stays disabled and
+//! helper-gated exactly as in the rest of this crate.
+//!
+//! The parser treats the command line as hostile input: it is
+//! length-capped, token-capped, quote-aware, and never panics on
+//! malformed, duplicated, or contradictory parameters. Ambiguity is
+//! reported as `Inconsistent`, never silently resolved in favour of
+//! the more powerful mode.
+
+use crate::escape_json;
+
+/// Hard cap on command-line bytes considered. Real kernel command
+/// lines are far smaller; anything beyond this is truncated and the
+/// truncation itself is reported as a finding.
+pub const MAX_CMDLINE_BYTES: usize = 16_384;
+/// Hard cap on tokens considered.
+pub const MAX_CMDLINE_TOKENS: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootMode {
+    /// No recovery flag: an ordinary (live or installed) boot.
+    Normal,
+    /// `crabby.recovery=1`, consistent with the recovery entry.
+    Recovery,
+    /// Contradictory or ambiguous parameters; fail closed.
+    Inconsistent,
+    /// Command line could not be read at all.
+    Unknown,
+}
+
+impl BootMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            BootMode::Normal => "normal",
+            BootMode::Recovery => "recovery",
+            BootMode::Inconsistent => "inconsistent",
+            BootMode::Unknown => "unknown",
+        }
+    }
+    /// Process exit code for `--boot-status`: 0 for a consistent
+    /// classification, 3 when the boot cannot be trusted as either
+    /// normal or recovery (mirrors crabby-update-check's incomplete).
+    pub fn exit_code(self) -> i32 {
+        match self {
+            BootMode::Normal | BootMode::Recovery => 0,
+            BootMode::Inconsistent | BootMode::Unknown => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootStatus {
+    pub mode: BootMode,
+    /// `boot=live` present (live session rather than installed).
+    pub live: bool,
+    /// Any live-boot persistence parameter present.
+    pub persistence: bool,
+    /// `crabby.smoke=1` present (boot-smoke harness boot).
+    pub smoke: bool,
+    /// Every `crabby.recovery` value seen, in order ("" = bare flag).
+    pub recovery_values: Vec<String>,
+    /// `root=` value if present (first one wins for display; a
+    /// second, different value is an inconsistency finding).
+    pub root: Option<String>,
+    pub findings: Vec<String>,
+    /// What a recovery session would do, in order. Plan only.
+    pub plan: Vec<String>,
+    /// What is refused in this build, always.
+    pub refusals: Vec<String>,
+}
+
+fn refusals() -> Vec<String> {
+    vec![
+        "restore/reset/recovery-drive execution: disabled in this build (privileged helper does not exist yet)".into(),
+        "mounting or mutating the persistence volume from a recovery boot: refused".into(),
+        "consuming the first-boot done marker from a recovery boot: refused".into(),
+    ]
+}
+
+fn recovery_plan() -> Vec<String> {
+    vec![
+        "land on a plain desktop; skip the first-boot wizard without consuming its marker".into(),
+        "do not mount persistent storage (recovery entry carries no persistence parameters)".into(),
+        "scan restore-point providers read-only and report what is verifiable".into(),
+        "present gated restore/reset plans for review; execute nothing".into(),
+    ]
+}
+
+/// Tokenize a kernel command line into `(key, Option<value>)` pairs.
+/// Whitespace separates tokens; double quotes group a value
+/// containing spaces (`key="a b"`). Unterminated quotes simply end
+/// the token at end of input. Never panics; caps are applied by
+/// the caller-visible constants above.
+pub fn parse_cmdline(input: &str) -> Vec<(String, Option<String>)> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_cur = false;
+    for c in input.chars().take(MAX_CMDLINE_BYTES) {
+        if in_quotes {
+            if c == '"' {
+                in_quotes = false;
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_quotes = true;
+                has_cur = true;
+            }
+            c if c.is_whitespace() || c == '\0' => {
+                if has_cur {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_cur = false;
+                    if tokens.len() >= MAX_CMDLINE_TOKENS {
+                        break;
+                    }
+                }
+            }
+            c => {
+                cur.push(c);
+                has_cur = true;
+            }
+        }
+    }
+    if has_cur && tokens.len() < MAX_CMDLINE_TOKENS {
+        tokens.push(cur);
+    }
+    tokens
+        .into_iter()
+        .map(|t| match t.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (t, None),
+        })
+        .collect()
+}
+
+/// Classify a boot from its kernel command line text.
+pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
+    let mut findings: Vec<String> = Vec::new();
+    if input.len() > MAX_CMDLINE_BYTES {
+        findings.push(format!(
+            "command line truncated at {MAX_CMDLINE_BYTES} bytes for classification"
+        ));
+    }
+    let params = parse_cmdline(input);
+    if params.len() >= MAX_CMDLINE_TOKENS {
+        findings.push(format!(
+            "command line has at least {MAX_CMDLINE_TOKENS} tokens; extras ignored"
+        ));
+    }
+
+    let mut live = false;
+    let mut persistence = false;
+    let mut smoke_values: Vec<String> = Vec::new();
+    let mut recovery_values: Vec<String> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
+    for (key, value) in &params {
+        match key.as_str() {
+            "boot" if value.as_deref() == Some("live") => live = true,
+            "persistence"
+            | "persistence-encryption"
+            | "persistence-media"
+            | "persistence-path"
+            | "persistence-label" => persistence = true,
+            "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
+            "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
+            "root" => roots.push(value.clone().unwrap_or_default()),
+            _ => {}
+        }
+    }
+    let smoke = smoke_values.iter().any(|v| v == "1");
+    if smoke_values.iter().any(|v| v != "1" && v != "0") {
+        findings.push(format!(
+            "crabby.smoke has unrecognized value(s) {smoke_values:?}; treated as not a smoke boot"
+        ));
+    }
+
+    let mut inconsistent = false;
+    let recovery_on = recovery_values.iter().any(|v| v == "1");
+    let recovery_off = recovery_values.iter().any(|v| v == "0");
+    let recovery_ambiguous: Vec<&String> = recovery_values
+        .iter()
+        .filter(|v| v.as_str() != "1" && v.as_str() != "0")
+        .collect();
+    if !recovery_ambiguous.is_empty() {
+        inconsistent = true;
+        findings.push(format!(
+            "crabby.recovery has unrecognized value(s) {recovery_ambiguous:?}; only =1 or =0 are defined"
+        ));
+    }
+    if recovery_on && recovery_off {
+        inconsistent = true;
+        findings.push(
+            "crabby.recovery appears as both =1 and =0; refusing to guess the boot mode".into(),
+        );
+    }
+    if recovery_on && persistence {
+        inconsistent = true;
+        findings.push(
+            "recovery boot carries persistence parameters; the recovery entry must never mount persistent storage".into(),
+        );
+    }
+    if recovery_on && smoke {
+        inconsistent = true;
+        findings.push(
+            "crabby.recovery=1 and crabby.smoke=1 together; a smoke boot is not a recovery session"
+                .into(),
+        );
+    }
+    let root = roots.first().cloned();
+    if roots.len() > 1 && roots.iter().any(|r| Some(r) != root.as_ref()) {
+        inconsistent = true;
+        findings.push(format!(
+            "multiple different root= values {roots:?}; refusing to guess the root device"
+        ));
+    }
+
+    let mode = if inconsistent {
+        BootMode::Inconsistent
+    } else if recovery_on {
+        BootMode::Recovery
+    } else {
+        BootMode::Normal
+    };
+    match mode {
+        BootMode::Recovery => findings
+            .push("crabby.recovery=1: recovery boot (prototype entry, no persistence)".into()),
+        BootMode::Normal => findings.push(if recovery_off {
+            "crabby.recovery=0: normal boot".into()
+        } else {
+            "no crabby.recovery flag: normal boot".into()
+        }),
+        _ => {}
+    }
+    if live {
+        findings.push("boot=live: live session".into());
+    }
+    if persistence {
+        findings.push("persistence parameters present".into());
+    }
+
+    BootStatus {
+        mode,
+        live,
+        persistence,
+        smoke,
+        recovery_values,
+        root,
+        findings,
+        plan: if mode == BootMode::Recovery {
+            recovery_plan()
+        } else {
+            Vec::new()
+        },
+        refusals: refusals(),
+    }
+}
+
+/// Status when the command line cannot be read: honest unknown,
+/// never assumed normal.
+pub fn boot_status_unknown(reason: &str) -> BootStatus {
+    BootStatus {
+        mode: BootMode::Unknown,
+        live: false,
+        persistence: false,
+        smoke: false,
+        recovery_values: Vec::new(),
+        root: None,
+        findings: vec![format!("boot mode unknown: {reason}")],
+        plan: Vec::new(),
+        refusals: refusals(),
+    }
+}
+
+impl BootStatus {
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("boot mode: {}\n", self.mode.id()));
+        out.push_str(&format!(
+            "live session: {}; persistence parameters: {}; smoke boot: {}\n",
+            yes_no(self.live),
+            yes_no(self.persistence),
+            yes_no(self.smoke)
+        ));
+        if let Some(root) = &self.root {
+            out.push_str(&format!("root=: {root}\n"));
+        }
+        for f in &self.findings {
+            out.push_str(&format!("finding: {f}\n"));
+        }
+        if !self.plan.is_empty() {
+            out.push_str("recovery plan (plan only, nothing executed):\n");
+            for (i, step) in self.plan.iter().enumerate() {
+                out.push_str(&format!("  {}. {step}\n", i + 1));
+            }
+        }
+        out.push_str("refused in this build:\n");
+        for r in &self.refusals {
+            out.push_str(&format!("  - {r}\n"));
+        }
+        out
+    }
+
+    pub fn render_json(&self) -> String {
+        let list = |items: &[String]| -> String {
+            items
+                .iter()
+                .map(|s| format!("\"{}\"", escape_json(s)))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "{{\"mode\":\"{}\",\"live\":{},\"persistence\":{},\"smoke\":{},\"recovery_values\":[{}],\"root\":{},\"findings\":[{}],\"plan\":[{}],\"refusals\":[{}]}}\n",
+            self.mode.id(),
+            self.live,
+            self.persistence,
+            self.smoke,
+            list(&self.recovery_values),
+            match &self.root {
+                Some(r) => format!("\"{}\"", escape_json(r)),
+                None => "null".to_string(),
+            },
+            list(&self.findings),
+            list(&self.plan),
+            list(&self.refusals),
+        )
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_live_boot() {
+        let s = boot_status_from_cmdline("boot=live quiet splash");
+        assert_eq!(s.mode, BootMode::Normal);
+        assert!(s.live);
+        assert!(!s.persistence);
+        assert!(s.plan.is_empty());
+        assert_eq!(s.mode.exit_code(), 0);
+    }
+
+    #[test]
+    fn recovery_boot_has_plan_and_refusals() {
+        let s = boot_status_from_cmdline("boot=live crabby.recovery=1 quiet");
+        assert_eq!(s.mode, BootMode::Recovery);
+        assert_eq!(s.plan.len(), 4);
+        assert_eq!(s.refusals.len(), 3);
+        assert!(s.render_text().contains("boot mode: recovery"));
+        assert!(s.render_json().contains("\"mode\":\"recovery\""));
+    }
+
+    #[test]
+    fn recovery_with_persistence_is_inconsistent() {
+        let s = boot_status_from_cmdline(
+            "boot=live persistence persistence-encryption=luks crabby.recovery=1",
+        );
+        assert_eq!(s.mode, BootMode::Inconsistent);
+        assert_eq!(s.mode.exit_code(), 3);
+        assert!(s.plan.is_empty(), "no plan for an untrusted boot");
+    }
+
+    #[test]
+    fn conflicting_and_ambiguous_values_fail_closed() {
+        for cmdline in [
+            "crabby.recovery=1 crabby.recovery=0",
+            "crabby.recovery=0 crabby.recovery=1",
+            "crabby.recovery",
+            "crabby.recovery=true",
+            "crabby.recovery=2",
+            "crabby.recovery=",
+            "crabby.recovery=1 crabby.smoke=1",
+            "root=UUID=a root=UUID=b crabby.recovery=1",
+        ] {
+            assert_eq!(
+                boot_status_from_cmdline(cmdline).mode,
+                BootMode::Inconsistent,
+                "{cmdline}"
+            );
+        }
+        // Repeated identical values are consistent.
+        assert_eq!(
+            boot_status_from_cmdline("crabby.recovery=1 crabby.recovery=1 root=UUID=a root=UUID=a")
+                .mode,
+            BootMode::Recovery
+        );
+        assert_eq!(
+            boot_status_from_cmdline("crabby.recovery=0").mode,
+            BootMode::Normal
+        );
+    }
+
+    #[test]
+    fn hostile_input_never_panics() {
+        let huge = "x=".repeat(100_000);
+        let s = boot_status_from_cmdline(&huge);
+        assert_eq!(s.mode, BootMode::Normal);
+        assert!(s.findings.iter().any(|f| f.contains("truncated")));
+        for cmdline in [
+            "",
+            "\0\0\0",
+            "\"unterminated crabby.recovery=1",
+            "crabby.recovery=\"1\"",
+            "====",
+            "crabby.recovery=1\0persistence",
+            "ключ=значение crabby.recovery=1",
+        ] {
+            let s = boot_status_from_cmdline(cmdline);
+            let _ = s.render_text();
+            let _ = s.render_json();
+        }
+        // Quoted value still parses as the flag.
+        assert_eq!(
+            boot_status_from_cmdline("crabby.recovery=\"1\"").mode,
+            BootMode::Recovery
+        );
+        // A flag hidden inside another quoted value is not a flag.
+        assert_eq!(
+            boot_status_from_cmdline("label=\"crabby.recovery=1\"").mode,
+            BootMode::Normal
+        );
+    }
+
+    #[test]
+    fn unknown_is_honest_and_exits_3() {
+        let s = boot_status_unknown("/proc/cmdline unreadable");
+        assert_eq!(s.mode, BootMode::Unknown);
+        assert_eq!(s.mode.exit_code(), 3);
+        assert!(s.render_json().contains("\"root\":null"));
+    }
+
+    #[test]
+    fn json_escapes_hostile_root() {
+        let s = boot_status_from_cmdline("root=UUID=\"a\\\"b\" crabby.recovery=1");
+        let json = s.render_json();
+        assert!(!json.contains("a\"b\""), "{json}");
+    }
+}

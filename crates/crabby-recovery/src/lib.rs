@@ -18,10 +18,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod boot_mode;
 pub mod i18n;
 pub mod prefs;
 pub mod snapshot_plan;
 mod winmac;
+pub use boot_mode::{
+    boot_status_from_cmdline, boot_status_unknown, parse_cmdline, BootMode, BootStatus,
+};
 pub use i18n::{tr, Key as I18nKey, Locale};
 pub use prefs::Prefs;
 pub use snapshot_plan::{
@@ -2178,6 +2182,9 @@ pub struct Args {
     pub json: bool,
     pub locale: Option<Locale>,
     pub export_csv: bool,
+    pub boot_status: bool,
+    pub boot_status_json: bool,
+    pub cmdline_file: Option<String>,
     pub demo: bool,
     pub help: bool,
 }
@@ -2208,6 +2215,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--json" => a.json = true,
             "--demo" => a.demo = true,
             "--export-csv" => a.export_csv = true,
+            "--boot-status" => a.boot_status = true,
+            "--boot-status-json" => {
+                a.boot_status = true;
+                a.boot_status_json = true;
+            }
+            "--cmdline-file" => {
+                a.cmdline_file = Some(it.next().ok_or("--cmdline-file needs a path")?);
+            }
             "--locale" => {
                 let v = it.next().ok_or("--locale needs en|fr|de|es")?;
                 a.locale = Some(Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
@@ -2241,6 +2256,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             other if other.starts_with("--dialog=") => {
                 a.dialog = Some(parse_dialog(&other["--dialog=".len()..])?);
             }
+            other if other.starts_with("--cmdline-file=") => {
+                a.cmdline_file = Some(other["--cmdline-file=".len()..].to_string());
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -2265,6 +2283,12 @@ Usage: crabby-recovery [--theme light|dark|glass] [--section points|backup|start
   --json            Print the agent-API summary as JSON and exit
   --export-csv      Print the inventory CSV (providers/points/backups)
                     to stdout and exit
+  --boot-status     Classify this boot from the kernel command line
+                    (crabby.recovery=1) and print the safe recovery
+                    plan + refusals; exit 3 if inconsistent/unknown
+  --boot-status-json  Same as --boot-status, as JSON
+  --cmdline-file <path>  Read the command line from <path> instead of
+                    /proc/cmdline (env CRABBY_CMDLINE_FILE; for tests)
   --demo            Use clearly-labelled sample data (layout QA only)
   --help            This text
 

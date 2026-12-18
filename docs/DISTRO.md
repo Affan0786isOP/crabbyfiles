@@ -92,7 +92,13 @@ session desktop; Openbox remains only the WM.)
   autologin; isolinux splash + GRUB theme wired by the guarded
   0910 hook, which also derives the opt-in persistent entry
   and a prototype recovery entry (`crabby.recovery=1`, never
-  persistence params; recovery session tooling still owed).
+  persistence params). The recovery session tooling is the
+  read-only `crabby-recovery-status` wrapper (delegating to
+  `crabby-recovery --boot-status`): it classifies the boot from
+  the kernel command line, prints the safe recovery plan and the
+  refusals, and exits 3 on inconsistent/unknown parameters
+  (recovery+persistence, conflicting flags, unreadable cmdline).
+  Restore/reset execution is still disabled and helper-gated.
 - Installer: `crabby-installer`, Calamares-style and dry-run
   only (not Calamares itself; see `docs/DISTRO_INSTALLER.md`
   for why). Real install is gated on the helper/QEMU/hardware
