@@ -489,6 +489,18 @@ def test_checker(rows, tmp):
           "dependency parity fails on dropped allowlist entry (drift guard)")
     proc = run(["sh", "packaging/distro/validate-distro.sh"])
     check(proc.returncode == 0, "validate-distro.sh passes" + ("" if proc.returncode == 0 else f"\n{proc.stdout}\n{proc.stderr}"))
+    # Distro validator reads are bounded regular-file reads: a fifo
+    # in the checked tree must refuse, never hang the validator.
+    validate_src = (ROOT / "packaging/distro/validate-distro.sh").read_text()
+    check(".read_text()" not in validate_src
+          and ".read_bytes()" not in validate_src
+          and "open(sys" not in validate_src
+          and validate_src.count("O_NONBLOCK") >= 6,
+          "validate-distro embedded reads stay bounded (no plain "
+          "read_text/read_bytes/open)")
+    drift_src = (ROOT / "packaging/distro/check-doc-drift.py").read_text()
+    check("O_NONBLOCK" in drift_src and "S_ISREG" in drift_src,
+          "check-doc-drift reads stay non-blocking regular-file")
 
     # Negative fixture: only what the checker reads.
     fixture = tmp / "fixture"
