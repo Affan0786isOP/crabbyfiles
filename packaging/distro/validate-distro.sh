@@ -474,13 +474,35 @@ if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
     || err "install harness dry-run did not report DRY-RUN OK"
   [ -f "$INSTALL_TMP/install-disk.img" ] \
     || err "install harness dry-run built no virtual disk"
-  grep -q 'guest_probe=owed' "$INSTALL_TMP/install-manifest.txt" \
-    || err "install manifest does not state guest probe owed"
+  grep -q 'guest_probe=verify-mode' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state guest probe verify mode"
+  grep -q 'token_marker=/var/lib/crabby/install-probe-token' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state token marker path"
+  grep -q 'execute_real=owed' "$INSTALL_TMP/install-manifest.txt" \
+    || err "install manifest does not state execute_real owed"
 else
   err "install harness --dry-run failed: $(cat "$INSTALL_TMP/dry-run.log")"
 fi
 if sh "$DISTRO/qemu-install-test.sh" "$INSTALL_TMP/no.iso" >/dev/null 2>&1; then
   err "install harness accepted a missing ISO"
+fi
+# Fixture-verify: probe/token contract offline. Before the guest
+# probe lands in-tree it must refuse (exit 2), never fake green;
+# once present it must report FIXTURE-VERIFY OK on the fixture.
+if grep -q 'crabby.installprobe' \
+    "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null; then
+  sh "$DISTRO/qemu-install-test.sh" --fixture-verify "$INSTALL_TMP/fx" \
+      > "$INSTALL_TMP/fx.log" 2>&1 \
+    || err "fixture-verify failed: $(cat "$INSTALL_TMP/fx.log")"
+  grep -q 'FIXTURE-VERIFY OK' "$INSTALL_TMP/fx.log" \
+    || err "fixture-verify did not report FIXTURE-VERIFY OK"
+else
+  if sh "$DISTRO/qemu-install-test.sh" --fixture-verify "$INSTALL_TMP/fx" \
+      > "$INSTALL_TMP/fx.log" 2>&1; then
+    err "fixture-verify claimed green without guest probe in tree"
+  fi
+  grep -q 'not in this tree yet' "$INSTALL_TMP/fx.log" \
+    || err "fixture-verify refusal does not state probe owed"
 fi
 if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
     > "$INSTALL_TMP/luks.log" 2>&1; then

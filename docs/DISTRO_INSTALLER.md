@@ -284,8 +284,11 @@ Light/Dark/Glass for partitions and Light for every step:
    checker/fixtures (`fixtures/install/`), dry-run virtual-disk
    + manifest, install/verify boot lines asserting
    CRABBY_INSTALL_OK / CRABBY_INSTALLED_BOOT_OK, clear refusal
-   without qemu/xorriso/ISO or guest-probe ack. Guest install
-   probe and green ISO run still owed.
+   without qemu/xorriso/ISO or execute-real ack. Harness wired
+   to the guest probe verify mode + token marker contract
+   (`--fixture-verify` offline contract check, refuses until
+   the probe is in-tree; verify boot requires the installed
+   root UUID). execute_real and green ISO run still owed.
 4. Persistence QEMU three-boot run green against a built ISO
    (`qemu-persistence-test.sh`; harness implemented, run still
    owed), then the LUKS wrong-passphrase variant (not
