@@ -1,0 +1,271 @@
+#!/bin/sh
+# Crabby Linux system update flow (Debian base channel).
+# Design: docs/UPDATES.md — check, download and apply are separate
+# explicit steps, user-initiated only, never from autostart/cron.
+# The Crabby suite channel does not exist yet (signing key + hosting
+# are Roshan-gated); this tool updates the Debian base only and says
+# so. Live-ISO users update by replacing the ISO and keeping the
+# persistence partition, so apply is refused in a live session.
+#
+#   crabby-update [--plan]     read-only: channel status + apt
+#                              simulation, parsed and gated
+#   crabby-update --download   fetch packages only (root)
+#   crabby-update --apply [--i-understand-no-snapshot]
+#                              apply the gated transaction (root)
+#
+# The simulation gate refuses the whole transaction (exit 3) when
+# apt would downgrade any package, remove any package, install
+# unauthenticated packages, or remove the running/previous kernel.
+# `apt-get upgrade` never removes packages by design; the gate
+# exists so a changed apt default or a hand-edited sources file
+# cannot turn an update into a removal/downgrade silently.
+# Kernel updates keep the previous boot entry: apply refuses when
+# a linux-image upgrade is planned but no other vmlinuz remains in
+# /boot to fall back to.
+#
+# Fixture seams (validator only): CRABBY_APT_SIM_FILE supplies
+# simulation output instead of running apt; CRABBY_APT_GET replaces
+# the apt-get binary; CRABBY_CMDLINE_FILE, CRABBY_BOOT_DIR,
+# CRABBY_SNAPSHOT_STATE and CRABBY_UID override host probes.
+set -u
+
+APT_GET="${CRABBY_APT_GET:-apt-get}"
+SIM_FILE="${CRABBY_APT_SIM_FILE:-}"
+CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
+BOOT_DIR="${CRABBY_BOOT_DIR:-/boot}"
+UPDATE_CHECK="${CRABBY_UPDATE_CHECK_BIN:-/usr/local/bin/crabby-update-check}"
+
+usage() {
+  echo "usage: crabby-update [--plan | --download | --apply [--i-understand-no-snapshot]]" >&2
+  exit 2
+}
+
+MODE="--plan"
+NO_SNAPSHOT_OK=0
+case "$#" in
+  0) ;;
+  1)
+    case "$1" in
+      --plan|--download|--apply) MODE="$1" ;;
+      *) usage ;;
+    esac
+    ;;
+  2)
+    [ "$1" = "--apply" ] && [ "$2" = "--i-understand-no-snapshot" ] \
+      || usage
+    MODE="--apply"
+    NO_SNAPSHOT_OK=1
+    ;;
+  *) usage ;;
+esac
+
+# Bounded regular-file read: a fifo or oversized probe input must
+# refuse, never hang or parse a truncated prefix as the whole.
+# $1 path, $2 cap bytes. Prints content; exit 1 on refusal.
+bounded_read() {
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  BYTES=$(wc -c < "$1" 2>/dev/null | tr -d ' \t') || return 1
+  case "$BYTES" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$BYTES" -le "$2" ] || return 1
+  head -c "$2" "$1" 2>/dev/null
+}
+
+uid_now() {
+  if [ -n "${CRABBY_UID:-}" ]; then
+    printf '%s' "$CRABBY_UID"
+  else
+    id -u 2>/dev/null || printf 'unknown'
+  fi
+}
+
+live_session() {
+  CMDLINE=$(bounded_read "$CMDLINE_FILE" 16384) || return 1
+  case " $CMDLINE " in
+    *" boot=live "*|*" boot=live"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Snapshot story: report what exists, never invent one. Rollback
+# stays an open decision (docs/UPDATES.md); apply warns loudly and
+# needs the explicit flag when no snapshot tool is configured.
+snapshot_state() {
+  if [ -n "${CRABBY_SNAPSHOT_STATE:-}" ]; then
+    printf '%s' "$CRABBY_SNAPSHOT_STATE"
+    return
+  fi
+  if command -v snapper >/dev/null 2>&1 \
+     && [ -d /etc/snapper/configs ] \
+     && [ -n "$(ls -A /etc/snapper/configs 2>/dev/null)" ]; then
+    printf 'snapper'
+  elif command -v timeshift >/dev/null 2>&1 \
+       && [ -f /etc/timeshift/timeshift.json ]; then
+    printf 'timeshift'
+  else
+    printf 'none'
+  fi
+}
+
+# Run (or load) the apt simulation and gate it. Sets SIM_TEXT,
+# UPGRADES, NEW_INSTALLS, KERNEL_UPGRADE; exits 3 on refusal.
+run_simulation() {
+  if [ -n "$SIM_FILE" ]; then
+    SIM_TEXT=$(bounded_read "$SIM_FILE" 4194304) || {
+      echo "update plan: REFUSED (simulation input unreadable, non-regular, or oversized)" >&2
+      exit 3
+    }
+  else
+    command -v "$APT_GET" >/dev/null 2>&1 || {
+      echo "apt-get not found; cannot plan updates" >&2
+      exit 1
+    }
+    SIM_TEXT=$("$APT_GET" -s -o APT::Get::AllowUnauthenticated=false upgrade 2>&1) || {
+      echo "update plan: REFUSED (apt simulation failed)" >&2
+      printf '%s\n' "$SIM_TEXT" | head -c 4096 >&2
+      exit 3
+    }
+  fi
+
+  case "$SIM_TEXT" in
+    *"cannot be authenticated"*|*"not authenticated"*|*"AllowUnauthenticated"*)
+      echo "update plan: REFUSED (unauthenticated packages in transaction)" >&2
+      exit 3
+      ;;
+  esac
+
+  # Parse Inst/Remv lines. Inst form:
+  #   Inst pkg [old-version] (new-version repo [arch])
+  #   Inst pkg (new-version repo [arch])          (new install)
+  # A downgrade is new < old by dpkg version order; without dpkg
+  # any Inst whose old and new differ and cannot be ordered is
+  # refused rather than guessed at.
+  PARSED=$(printf '%s\n' "$SIM_TEXT" | awk '
+    /^Remv / { print "REMV " $2 }
+    /^Inst / {
+      pkg = $2
+      if ($3 ~ /^\[/) {
+        old = $3; gsub(/[][]/, "", old)
+        new = $4; sub(/^\(/, "", new)
+        print "UPG " pkg " " old " " new
+      } else {
+        print "NEW " pkg
+      }
+    }
+  ')
+  UPGRADES=0; NEW_INSTALLS=0; KERNEL_UPGRADE=0
+  OLDIFS=$IFS; IFS='
+'
+  for line in $PARSED; do
+    IFS=$OLDIFS
+    set -f; set -- $line; set +f
+    case "$1" in
+      REMV)
+        echo "update plan: REFUSED (transaction removes $2; updates never remove packages)" >&2
+        exit 3
+        ;;
+      NEW)
+        NEW_INSTALLS=$((NEW_INSTALLS + 1))
+        case "$2" in linux-image-*) KERNEL_UPGRADE=1 ;; esac
+        ;;
+      UPG)
+        UPGRADES=$((UPGRADES + 1))
+        case "$2" in linux-image-*) KERNEL_UPGRADE=1 ;; esac
+        if command -v dpkg >/dev/null 2>&1; then
+          if dpkg --compare-versions "$4" lt "$3" 2>/dev/null; then
+            echo "update plan: REFUSED (downgrade of $2: $3 -> $4)" >&2
+            exit 3
+          fi
+        elif [ "$3" != "$4" ]; then
+          echo "update plan: REFUSED (cannot order versions for $2 without dpkg)" >&2
+          exit 3
+        fi
+        ;;
+    esac
+    IFS='
+'
+  done
+  IFS=$OLDIFS
+}
+
+channel_status() {
+  if [ -x "$UPDATE_CHECK" ]; then
+    "$UPDATE_CHECK" --status
+    return $?
+  fi
+  echo "debian base channel: status tool missing ($UPDATE_CHECK)"
+  echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
+  return 3
+}
+
+case "$MODE" in
+  --plan)
+    channel_status
+    CHANNEL_RC=$?
+    run_simulation
+    echo "update plan: $UPGRADES upgrade(s), $NEW_INSTALLS new install(s), 0 removals, 0 downgrades"
+    [ "$KERNEL_UPGRADE" = 1 ] \
+      && echo "update plan: includes a kernel update; previous boot entry is kept until the new kernel boots once"
+    SNAP=$(snapshot_state)
+    if [ "$SNAP" = "none" ]; then
+      echo "update plan: no snapshot tool configured (snapper/timeshift); apply will require --i-understand-no-snapshot"
+    else
+      echo "update plan: snapshot tool configured: $SNAP (take a snapshot before applying)"
+    fi
+    echo "nothing was downloaded or applied; next steps: crabby-update --download, then --apply"
+    [ "$CHANNEL_RC" = 0 ] || exit 3
+    exit 0
+    ;;
+  --download|--apply)
+    if [ "$(uid_now)" != "0" ]; then
+      echo "crabby-update $MODE must run as root" >&2
+      exit 1
+    fi
+    if live_session; then
+      echo "crabby-update $MODE refused in a live session: replace the ISO and keep the persistence partition" >&2
+      exit 3
+    fi
+    channel_status >/dev/null || {
+      echo "crabby-update $MODE refused: Debian base channel is not configured (run crabby-update-check --status)" >&2
+      exit 3
+    }
+    run_simulation
+    if [ "$UPGRADES" = 0 ] && [ "$NEW_INSTALLS" = 0 ]; then
+      echo "already up to date; nothing to $MODE"
+      exit 0
+    fi
+    if [ "$MODE" = "--apply" ]; then
+      SNAP=$(snapshot_state)
+      if [ "$SNAP" = "none" ] && [ "$NO_SNAPSHOT_OK" != 1 ]; then
+        echo "crabby-update --apply refused: no snapshot tool configured; re-run with --i-understand-no-snapshot to accept no rollback" >&2
+        exit 3
+      fi
+      if [ "$KERNEL_UPGRADE" = 1 ]; then
+        # Previous-boot-entry retention: at least one vmlinuz other
+        # than the incoming one must already exist in /boot, and
+        # the transaction (gated above) removes none.
+        KERNELS=0
+        for img in "$BOOT_DIR"/vmlinuz-*; do
+          [ -f "$img" ] && KERNELS=$((KERNELS + 1))
+        done
+        if [ "$KERNELS" -lt 1 ]; then
+          echo "crabby-update --apply refused: kernel update planned but no existing kernel in $BOOT_DIR to fall back to" >&2
+          exit 3
+        fi
+        echo "kernel update: $KERNELS existing kernel(s) in $BOOT_DIR kept as fallback until the new kernel boots once"
+      fi
+    fi
+    command -v "$APT_GET" >/dev/null 2>&1 || {
+      echo "apt-get not found; cannot $MODE" >&2
+      exit 1
+    }
+    echo "update $MODE: $UPGRADES upgrade(s), $NEW_INSTALLS new install(s) (Debian base channel only; no Crabby suite channel yet)"
+    if [ "$MODE" = "--download" ]; then
+      exec "$APT_GET" -y --download-only \
+        -o APT::Get::AllowUnauthenticated=false upgrade
+    else
+      DEBIAN_FRONTEND=noninteractive exec "$APT_GET" -y \
+        -o APT::Get::AllowUnauthenticated=false \
+        -o Dpkg::Options::=--force-confold upgrade
+    fi
+    ;;
+esac

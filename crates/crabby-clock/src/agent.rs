@@ -14,6 +14,10 @@
 //!
 //! Library facade only, not a network service; see README.
 
+use crate::analytics::{
+    moon_phase, plan_meetings, season_events, summarize_adherence, DayLog, MeetingSlot, MoonPhase,
+    Participant, SeasonEvent,
+};
 use crate::dst::{
     conversion_table, effective_offset, next_business_overlap, next_transition, next_transitions,
     offset_difference_label, ConversionRow,
@@ -636,6 +640,51 @@ impl AgentApi {
         Ok(pace_plan(&self.stopwatch, target_total_ms, total_laps))
     }
 
+    /// Scored meeting slots for named cities at standard
+    /// Mon-Fri 09:00-17:00 local windows (see
+    /// `analytics::plan_meetings` for custom windows).
+    pub fn meeting_plan(
+        &self,
+        city_names: &[&str],
+        now_unix: i64,
+        days: u32,
+        duration_min: u32,
+    ) -> Result<Vec<MeetingSlot>, String> {
+        self.read_gate()?;
+        let mut participants = Vec::new();
+        for name in city_names {
+            match self.city_by_name(name) {
+                Some(city) => participants.push(Participant::standard(city)),
+                None => return Err(format!("unknown city: {name}")),
+            }
+        }
+        plan_meetings(&participants, now_unix, days, duration_min, 30, 20)
+    }
+
+    /// Approximate moon phase at an instant (mean synodic
+    /// model; see `analytics::moon_phase` honest limits).
+    pub fn moon_phase(&self, now_unix: i64) -> Result<Option<MoonPhase>, String> {
+        self.read_gate()?;
+        Ok(moon_phase(now_unix))
+    }
+
+    /// Estimated equinox/solstice instants for a year (UTC).
+    pub fn season_events(&self, year: i64) -> Result<Option<Vec<(SeasonEvent, i64)>>, String> {
+        self.read_gate()?;
+        Ok(season_events(year))
+    }
+
+    /// Adherence/streak summary over caller-supplied day logs
+    /// (planned/done minutes); nothing is stored.
+    pub fn adherence(
+        &self,
+        logs: &[DayLog],
+        today: crate::planner::CivilDate,
+    ) -> Result<crate::analytics::AdherenceSummary, String> {
+        self.read_gate()?;
+        summarize_adherence(logs, today)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -755,6 +804,22 @@ impl AgentApi {
             read(
                 "timer_timeline",
                 "Every timer-cycle finish in a horizon, soonest first",
+            ),
+            read(
+                "meeting_plan",
+                "Scored cross-timezone meeting slots at standard working windows",
+            ),
+            read(
+                "moon_phase",
+                "Approximate moon phase, illumination and next new/full moon",
+            ),
+            read(
+                "season_events",
+                "Estimated equinox/solstice instants for a year",
+            ),
+            read(
+                "adherence",
+                "Streak/adherence summary over caller-supplied day logs",
             ),
             read(
                 "pace_plan",
@@ -1635,6 +1700,10 @@ mod tests {
                     "alarm_dst_impacts",
                     "timer_timeline",
                     "pace_plan",
+                    "meeting_plan",
+                    "moon_phase",
+                    "season_events",
+                    "adherence",
                 ]
                 .contains(&a.name)
             {
@@ -2087,5 +2156,43 @@ mod leap3_tests {
         assert!(denied.alarm_dst_impacts("London", 1, 30, 2026).is_err());
         assert!(denied.timer_timeline(DEMO_NOW, 3600).is_err());
         assert!(denied.pace_plan(600_000, 10).is_err());
+    }
+
+    #[test]
+    fn leap5_verbs_are_read_gated() {
+        let api = api();
+        // Tue 2026-12-15: New York/London standard windows overlap.
+        let slots = api
+            .meeting_plan(&["New York", "London"], DEMO_NOW, 3, 60)
+            .unwrap();
+        assert!(!slots.is_empty());
+        assert!(api.meeting_plan(&["Atlantis"], DEMO_NOW, 3, 60).is_err());
+        assert!(api.moon_phase(DEMO_NOW).unwrap().is_some());
+        assert_eq!(api.season_events(2026).unwrap().unwrap().len(), 4);
+        let today = crate::planner::CivilDate::new(2026, 12, 15).unwrap();
+        let summary = api
+            .adherence(
+                &[DayLog {
+                    date: today,
+                    planned_min: 60,
+                    done_min: 60,
+                }],
+                today,
+            )
+            .unwrap();
+        assert_eq!(summary.current_streak, 1);
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                ..Default::default()
+            },
+        );
+        assert!(denied.moon_phase(DEMO_NOW).is_err());
+        assert!(denied.season_events(2026).is_err());
+        assert!(denied.adherence(&[], today).is_err());
+        assert!(denied.meeting_plan(&["London"], DEMO_NOW, 1, 60).is_err());
     }
 }

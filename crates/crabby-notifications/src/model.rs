@@ -24,6 +24,23 @@ pub const MAX_ACTIONS: usize = 5;
 pub const DEFAULT_TTL_SECS: i64 = 7 * 24 * 3600;
 pub const DEFAULT_MAX_ITEMS: usize = 200;
 pub const DEFAULT_MAX_HISTORY: usize = 500;
+/// Hard ceiling for `Center::max_items` / `max_history`, however
+/// a caller sets the public fields: the inbox/history can never
+/// be grown into an unbounded store.
+pub const MAX_ITEMS_CEILING: usize = 10_000;
+/// Stored per-app permission rows cap (shared with persist).
+pub const MAX_PERMISSIONS: usize = 512;
+/// Ids stay inside the freedesktop uint32 space so D-Bus
+/// replies/signals never truncate-collide.
+pub const MAX_NOTIFICATION_ID: u64 = u32::MAX as u64;
+/// Persisted/restored timestamps are clamped into
+/// 1970..=2100; anything outside is hostile or corrupt and
+/// would poison relative-label / expiry arithmetic.
+pub const MAX_TIMESTAMP_UNIX: i64 = 4_102_444_800; // 2100-01-01 UTC
+
+pub(crate) fn clamp_timestamp(t: i64) -> i64 {
+    t.clamp(0, MAX_TIMESTAMP_UNIX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Urgency {
@@ -56,11 +73,19 @@ impl Urgency {
         }
     }
     pub fn parse(s: &str) -> Option<Urgency> {
-        match s.to_ascii_lowercase().as_str() {
-            "low" => Some(Urgency::Low),
-            "normal" => Some(Urgency::Normal),
-            "critical" | "urgent" => Some(Urgency::Critical),
-            _ => None,
+        // Bounded, allocation-free: hostile megabyte "urgency"
+        // strings are rejected, never lowercased wholesale.
+        if s.len() > 16 {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("low") {
+            Some(Urgency::Low)
+        } else if s.eq_ignore_ascii_case("normal") {
+            Some(Urgency::Normal)
+        } else if s.eq_ignore_ascii_case("critical") || s.eq_ignore_ascii_case("urgent") {
+            Some(Urgency::Critical)
+        } else {
+            None
         }
     }
 }
@@ -174,7 +199,11 @@ impl NewNotification {
         self
     }
     pub fn action(mut self, id: &str, label: &str) -> Self {
-        self.actions.push(NotificationAction::new(id, label));
+        // Builder-side cap too: at most MAX_ACTIONS survive
+        // posting, so queueing thousands only wastes memory.
+        if self.actions.len() < MAX_ACTIONS * 4 {
+            self.actions.push(NotificationAction::new(id, label));
+        }
         self
     }
     pub fn group(mut self, key: &str) -> Self {
@@ -245,11 +274,20 @@ impl FocusMode {
         }
     }
     pub fn parse(s: &str) -> Option<FocusMode> {
-        match s.to_ascii_lowercase().as_str() {
-            "off" | "none" => Some(FocusMode::Off),
-            "dnd" | "do-not-disturb" | "donotdisturb" => Some(FocusMode::DoNotDisturb),
-            "focus" => Some(FocusMode::Focus),
-            _ => None,
+        if s.len() > 16 {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+            Some(FocusMode::Off)
+        } else if s.eq_ignore_ascii_case("dnd")
+            || s.eq_ignore_ascii_case("do-not-disturb")
+            || s.eq_ignore_ascii_case("donotdisturb")
+        {
+            Some(FocusMode::DoNotDisturb)
+        } else if s.eq_ignore_ascii_case("focus") {
+            Some(FocusMode::Focus)
+        } else {
+            None
         }
     }
 }
@@ -277,23 +315,29 @@ impl Default for QuietHours {
 
 impl QuietHours {
     pub fn is_active(&self, minute_of_day: u16) -> bool {
-        if !self.enabled || self.start_min == self.end_min {
+        // Public fields may hold out-of-range minutes from a
+        // hand-built/restored value; normalize before comparing.
+        let start = self.start_min % 1440;
+        let end = self.end_min % 1440;
+        if !self.enabled || start == end {
             return false;
         }
         let m = minute_of_day % 1440;
-        if self.start_min < self.end_min {
-            m >= self.start_min && m < self.end_min
+        if start < end {
+            m >= start && m < end
         } else {
-            m >= self.start_min || m < self.end_min
+            m >= start || m < end
         }
     }
     pub fn label(&self) -> String {
+        let start = self.start_min % 1440;
+        let end = self.end_min % 1440;
         format!(
             "{:02}:{:02}-{:02}:{:02}",
-            self.start_min / 60,
-            self.start_min % 60,
-            self.end_min / 60,
-            self.end_min % 60
+            start / 60,
+            start % 60,
+            end / 60,
+            end % 60
         )
     }
 }
@@ -380,8 +424,14 @@ impl CloseReason {
             CloseReason::ClosedByCall => "Closed by app".into(),
             CloseReason::Expired => "Expired".into(),
             CloseReason::Cleared => "Cleared".into(),
-            CloseReason::ActionInvoked(id) => format!("Action: {id}"),
-            CloseReason::Suppressed(why) => format!("Suppressed: {why}"),
+            // Bounded/sanitized: a restored reason string is
+            // untrusted text headed for UI/audit surfaces.
+            CloseReason::ActionInvoked(id) => {
+                format!("Action: {}", sanitize_text(id, 64, false))
+            }
+            CloseReason::Suppressed(why) => {
+                format!("Suppressed: {}", sanitize_text(why, 128, false))
+            }
             CloseReason::Replaced => "Replaced".into(),
         }
     }
@@ -455,7 +505,14 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
             | '\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2066}'..='\u{2069}'
-            | '\u{feff}' => None,
+            | '\u{feff}'
+            // Invisible/tag characters used to smuggle hidden
+            // text past readers and filters (soft hyphen, word
+            // joiner, invisible operators, language/tag chars).
+            | '\u{00ad}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}' => None,
             c => Some(c),
         })
         .collect();
@@ -472,9 +529,11 @@ fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
+pub(crate) fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
     let mut out: Vec<NotificationAction> = Vec::new();
-    for a in actions {
+    // Bound scan work: only the first few candidates can ever
+    // survive the MAX_ACTIONS cap.
+    for a in actions.into_iter().take(64) {
         let id = sanitize_text(&a.id, 64, false);
         let label = sanitize_text(&a.label, 40, false);
         if id.is_empty() || label.is_empty() || out.iter().any(|x| x.id == id) {
@@ -508,6 +567,11 @@ pub struct Center {
     next_id: u64,
     pub max_items: usize,
     pub max_history: usize,
+    /// Scratch row returned by `permission_mut` when the stored
+    /// permission table is full: mutations land here and are
+    /// dropped instead of growing the table (or evicting a real
+    /// row, which could silently unblock a blocked app).
+    overflow_permission: AppPermission,
 }
 
 impl Default for Center {
@@ -524,11 +588,21 @@ impl Default for Center {
             next_id: 1,
             max_items: DEFAULT_MAX_ITEMS,
             max_history: DEFAULT_MAX_HISTORY,
+            overflow_permission: AppPermission::new("", ""),
         }
     }
 }
 
 impl Center {
+    /// Effective inbox cap: caller-set `max_items` clamped into
+    /// `1..=MAX_ITEMS_CEILING`.
+    pub fn item_cap(&self) -> usize {
+        self.max_items.clamp(1, MAX_ITEMS_CEILING)
+    }
+    /// Effective history cap, likewise clamped.
+    pub fn history_cap(&self) -> usize {
+        self.max_history.clamp(1, MAX_ITEMS_CEILING)
+    }
     pub fn items(&self) -> &[Notification] {
         &self.items
     }
@@ -543,12 +617,42 @@ impl Center {
     /// re-inserted in snapshot order; live items and history
     /// are untouched. Returns how many came back.
     pub fn restore_items(&mut self, snapshot: Vec<Notification>) -> usize {
+        // A snapshot is untrusted input like any other: bound
+        // its size, drop invalid/duplicate ids, and re-sanitize
+        // every text field so a crafted snapshot cannot smuggle
+        // oversized or bidi-spoofed content past `post`.
         let mut restored = 0;
-        for item in snapshot.into_iter().rev() {
-            if !self.items.iter().any(|n| n.id == item.id) {
-                self.items.insert(0, item);
-                restored += 1;
+        for mut item in snapshot.into_iter().rev().take(self.item_cap()) {
+            if item.id == 0
+                || item.id > MAX_NOTIFICATION_ID
+                || self.items.iter().any(|n| n.id == item.id)
+                || self.items.len() >= self.item_cap()
+            {
+                continue;
             }
+            item.app_id = sanitize_text(&item.app_id, 128, false);
+            item.app_name = sanitize_text(&item.app_name, 60, false);
+            item.title = sanitize_text(&item.title, MAX_TITLE_CHARS, false);
+            item.body = sanitize_text(&item.body, MAX_BODY_CHARS, true);
+            if item.app_id.is_empty() || item.title.is_empty() {
+                continue;
+            }
+            item.category = item
+                .category
+                .as_deref()
+                .map(|c| sanitize_text(c, 128, false))
+                .filter(|c| !c.is_empty());
+            item.group_key = item
+                .group_key
+                .as_deref()
+                .map(|g| sanitize_text(g, 128, false))
+                .filter(|g| !g.is_empty());
+            item.actions = sanitize_actions(std::mem::take(&mut item.actions));
+            item.created_unix = clamp_timestamp(item.created_unix);
+            item.expires_unix = item.expires_unix.map(clamp_timestamp);
+            item.snoozed_until_unix = item.snoozed_until_unix.map(clamp_timestamp);
+            self.items.insert(0, item);
+            restored += 1;
         }
         restored
     }
@@ -572,8 +676,22 @@ impl Center {
         self.permissions.iter().find(|p| p.app_id == app_id)
     }
     pub fn permission_mut(&mut self, app_id: &str, app_name: &str) -> &mut AppPermission {
+        // Inputs are sanitized/capped here so no caller (agent
+        // API included) can store control/bidi text or megabyte
+        // ids in the permission table.
+        let app_id = sanitize_text(app_id, 128, false);
+        let app_name = sanitize_text(app_name, 60, false);
+        if app_id.is_empty() {
+            self.overflow_permission = AppPermission::new("", &app_name);
+            return &mut self.overflow_permission;
+        }
         if !self.permissions.iter().any(|p| p.app_id == app_id) {
-            self.permissions.push(AppPermission::new(app_id, app_name));
+            if self.permissions.len() >= MAX_PERMISSIONS {
+                self.overflow_permission = AppPermission::new(&app_id, &app_name);
+                return &mut self.overflow_permission;
+            }
+            self.permissions
+                .push(AppPermission::new(&app_id, &app_name));
             self.permissions.sort_by(|a, b| a.app_name.cmp(&b.app_name));
         }
         self.permissions
@@ -680,7 +798,8 @@ impl Center {
         }
         // Bound stored per-app prefs: a poster minting endless
         // app ids must not grow the store without limit.
-        let perm = if self.permission(&app_id).is_some() || self.permissions.len() < 512 {
+        let perm = if self.permission(&app_id).is_some() || self.permissions.len() < MAX_PERMISSIONS
+        {
             self.permission_mut(&app_id, &app_name).clone()
         } else {
             AppPermission::new(&app_id, &app_name)
@@ -787,13 +906,27 @@ impl Center {
     }
 
     fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
-        id
+        // Stay in uint32 space and never hand out a live/history
+        // id twice, even after restoring a store whose ids sit
+        // at the ceiling: fall back to the smallest free id
+        // (inbox+history are capped, so one always exists).
+        if self.next_id >= 1 && self.next_id <= MAX_NOTIFICATION_ID {
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            return id;
+        }
+        let mut candidate = 1u64;
+        while self.items.iter().any(|n| n.id == candidate)
+            || self.history.iter().any(|h| h.id == candidate)
+        {
+            candidate += 1;
+        }
+        self.next_id = candidate.saturating_add(1);
+        candidate
     }
 
     fn enforce_cap(&mut self, now_unix: i64) {
-        while self.items.len() > self.max_items.max(1) {
+        while self.items.len() > self.item_cap() {
             // Drop oldest read non-critical first, then oldest
             // non-critical, then oldest overall (never the newest).
             let idx = self
@@ -835,7 +968,7 @@ impl Center {
 
     fn push_history(&mut self, entry: HistoryEntry) {
         self.history.insert(0, entry);
-        self.history.truncate(self.max_history.max(1));
+        self.history.truncate(self.history_cap());
     }
 
     fn close(&mut self, id: u64, now_unix: i64, reason: CloseReason) -> bool {
@@ -873,7 +1006,12 @@ impl Center {
             .iter()
             .find(|a| a.id == action_id)
             .cloned()
-            .ok_or_else(|| format!("notification {id} has no action {action_id:?}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "notification {id} has no action {:?}",
+                    sanitize_text(action_id, 64, false)
+                )
+            })?;
         self.close(id, now_unix, CloseReason::ActionInvoked(action.id.clone()));
         Ok(action)
     }
@@ -918,7 +1056,7 @@ impl Center {
     /// Snooze for `minutes` (clamped 1..=10080). Snoozed items
     /// stay live but leave the unread count until they wake.
     pub fn snooze(&mut self, id: u64, minutes: i64, now_unix: i64) -> Result<i64, String> {
-        let until = now_unix + minutes.clamp(1, 10_080) * 60;
+        let until = now_unix.saturating_add(minutes.clamp(1, 10_080) * 60);
         let n = self
             .items
             .iter_mut()
@@ -1014,17 +1152,33 @@ impl Center {
     }
 
     /// Case-insensitive substring search over app, title, body.
+    /// Query and field scans are bounded: a hostile query or a
+    /// hand-built oversized item cannot force unbounded
+    /// lowercasing work per call.
     pub fn search<'a>(&'a self, query: &str) -> Vec<&'a Notification> {
-        let q = query.trim().to_ascii_lowercase();
+        let q: String = query
+            .trim()
+            .chars()
+            .take(256)
+            .collect::<String>()
+            .to_ascii_lowercase();
         if q.is_empty() {
             return self.items.iter().collect();
+        }
+        fn bounded_contains(field: &str, q: &str, max_chars: usize) -> bool {
+            field
+                .chars()
+                .take(max_chars)
+                .collect::<String>()
+                .to_ascii_lowercase()
+                .contains(q)
         }
         self.items
             .iter()
             .filter(|n| {
-                n.app_name.to_ascii_lowercase().contains(&q)
-                    || n.title.to_ascii_lowercase().contains(&q)
-                    || n.body.to_ascii_lowercase().contains(&q)
+                bounded_contains(&n.app_name, &q, 128)
+                    || bounded_contains(&n.title, &q, MAX_TITLE_CHARS + 64)
+                    || bounded_contains(&n.body, &q, MAX_BODY_CHARS + 64)
             })
             .collect()
     }
@@ -1038,6 +1192,59 @@ impl Center {
         focus: FocusMode,
         quiet_hours: QuietHours,
     ) {
+        // Restore is a trust boundary (persist hands us parsed
+        // file content): cap counts, drop invalid/duplicate
+        // live ids and duplicate permission rows, re-sanitize
+        // text, clamp timestamps. Persist already does most of
+        // this; doing it here too keeps direct callers honest.
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut items: Vec<Notification> = items
+            .into_iter()
+            .take(self.item_cap())
+            .filter(|n| n.id >= 1 && n.id <= MAX_NOTIFICATION_ID && seen_ids.insert(n.id))
+            .collect();
+        for n in &mut items {
+            n.app_id = sanitize_text(&n.app_id, 128, false);
+            n.app_name = sanitize_text(&n.app_name, 60, false);
+            n.title = sanitize_text(&n.title, MAX_TITLE_CHARS, false);
+            n.body = sanitize_text(&n.body, MAX_BODY_CHARS, true);
+            n.actions = sanitize_actions(std::mem::take(&mut n.actions));
+            n.created_unix = clamp_timestamp(n.created_unix);
+            n.expires_unix = n.expires_unix.map(clamp_timestamp);
+            n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
+        }
+        items.retain(|n| !n.app_id.is_empty() && !n.title.is_empty());
+        let mut history: Vec<HistoryEntry> = history
+            .into_iter()
+            .take(self.history_cap())
+            .filter(|h| h.id >= 1 && h.id <= MAX_NOTIFICATION_ID)
+            .collect();
+        for h in &mut history {
+            h.app_id = sanitize_text(&h.app_id, 128, false);
+            h.app_name = sanitize_text(&h.app_name, 60, false);
+            h.title = sanitize_text(&h.title, MAX_TITLE_CHARS, false);
+            h.body = sanitize_text(&h.body, MAX_BODY_CHARS, true);
+            h.created_unix = clamp_timestamp(h.created_unix);
+            h.closed_unix = clamp_timestamp(h.closed_unix);
+            h.reason = match std::mem::replace(&mut h.reason, CloseReason::Dismissed) {
+                CloseReason::ActionInvoked(id) => {
+                    CloseReason::ActionInvoked(sanitize_text(&id, 64, false))
+                }
+                CloseReason::Suppressed(why) => {
+                    CloseReason::Suppressed(sanitize_text(&why, 128, false))
+                }
+                other => other,
+            };
+        }
+        let mut seen_apps = std::collections::HashSet::new();
+        let mut deduped: Vec<AppPermission> = Vec::new();
+        for mut p in permissions.into_iter().take(MAX_PERMISSIONS) {
+            p.app_id = sanitize_text(&p.app_id, 128, false);
+            p.app_name = sanitize_text(&p.app_name, 60, false);
+            if !p.app_id.is_empty() && seen_apps.insert(p.app_id.clone()) {
+                deduped.push(p);
+            }
+        }
         self.next_id = items
             .iter()
             .map(|n| n.id)
@@ -1047,7 +1254,7 @@ impl Center {
             .saturating_add(1);
         self.items = items;
         self.history = history;
-        self.permissions = permissions;
+        self.permissions = deduped;
         self.focus = focus;
         self.quiet_hours = quiet_hours;
     }
@@ -1055,7 +1262,7 @@ impl Center {
 
 /// "just now", "5m ago", "2h ago", "3d ago", else a day count.
 pub fn relative_label(now_unix: i64, then_unix: i64) -> String {
-    let d = now_unix - then_unix;
+    let d = now_unix.saturating_sub(then_unix);
     if d < 45 {
         "just now".into()
     } else if d < 3600 {
@@ -1071,7 +1278,7 @@ pub fn relative_label(now_unix: i64, then_unix: i64) -> String {
 
 /// "in 15m", "in 2h", for snooze/expiry hints.
 pub fn future_label(now_unix: i64, then_unix: i64) -> String {
-    let d = then_unix - now_unix;
+    let d = then_unix.saturating_sub(now_unix);
     if d <= 0 {
         "now".into()
     } else if d < 3600 {
@@ -1088,7 +1295,7 @@ pub fn future_label(now_unix: i64, then_unix: i64) -> String {
 /// store.
 pub fn seed_demo(center: &mut Center, now_unix: i64) {
     let post = |c: &mut Center, new: NewNotification, ago: i64| {
-        let _ = c.post(new, now_unix - ago);
+        let _ = c.post(new, now_unix.saturating_sub(ago));
     };
     let mut mail = NewNotification::new(
         "crabby-mail",
@@ -1182,8 +1389,8 @@ pub fn seed_demo(center: &mut Center, now_unix: i64) {
     .urgency(Urgency::Low);
     promo.source = Source::Demo;
     promo.expires_in_secs = Some(60);
-    let _ = center.post(promo, now_unix - 86_400);
-    center.expire_due(now_unix - 86_300);
+    let _ = center.post(promo, now_unix.saturating_sub(86_400));
+    center.expire_due(now_unix.saturating_sub(86_300));
     if let Ok(out) = center.post(
         {
             let mut n = NewNotification::new(
@@ -1195,10 +1402,10 @@ pub fn seed_demo(center: &mut Center, now_unix: i64) {
             n.source = Source::Demo;
             n
         },
-        now_unix - 10_800,
+        now_unix.saturating_sub(10_800),
     ) {
         if let Some(id) = out.id {
-            center.dismiss(id, now_unix - 10_700);
+            center.dismiss(id, now_unix.saturating_sub(10_700));
         }
     }
     if let Ok(out) = center.post(
@@ -1213,10 +1420,10 @@ pub fn seed_demo(center: &mut Center, now_unix: i64) {
             n.source = Source::Demo;
             n
         },
-        now_unix - 7_200,
+        now_unix.saturating_sub(7_200),
     ) {
         if let Some(id) = out.id {
-            let _ = center.invoke_action(id, "details", now_unix - 7_100);
+            let _ = center.invoke_action(id, "details", now_unix.saturating_sub(7_100));
         }
     }
     // Focus allow-list example: Calendar may banner in Focus.
@@ -1576,6 +1783,69 @@ mod tests {
         assert_eq!(item.body, "<b>bold</b>\nline2"); // markup literal
         assert_eq!(item.category.as_ref().unwrap().chars().count(), 128);
         assert_eq!(item.expires_unix, Some(NOW + 365 * 24 * 3600));
+    }
+
+    #[test]
+    fn extreme_times_and_labels_do_not_overflow() {
+        let mut c = Center::default();
+        let id = c
+            .post(note("mail", "Hi"), i64::MAX - 10)
+            .unwrap()
+            .id
+            .unwrap();
+        // Snooze near i64::MAX saturates instead of panicking.
+        assert_eq!(c.snooze(id, i64::MAX, i64::MAX - 10).unwrap(), i64::MAX);
+        assert_eq!(relative_label(i64::MAX, i64::MIN).contains("w ago"), true);
+        assert_eq!(future_label(i64::MIN, i64::MAX).contains("in "), true);
+        assert_eq!(relative_label(i64::MIN, i64::MAX), "just now");
+        // Oversized parse inputs are rejected, not allocated.
+        assert_eq!(Urgency::parse(&"x".repeat(100_000)), None);
+        assert_eq!(FocusMode::parse(&"x".repeat(100_000)), None);
+        // Tag/invisible smuggling characters are stripped.
+        let cleaned = sanitize_text("a\u{e0041}b\u{2060}c\u{00ad}d", 120, false);
+        assert_eq!(cleaned, "abcd");
+    }
+
+    #[test]
+    fn restore_and_restore_items_bound_hostile_snapshots() {
+        let hostile = |id: u64| Notification {
+            id,
+            app_id: "app\u{202e}".into(),
+            app_name: "App".into(),
+            title: "t".repeat(5000),
+            body: "b".repeat(5000),
+            urgency: Urgency::Normal,
+            category: Some("c".repeat(500)),
+            group_key: None,
+            actions: (0..50)
+                .map(|i| NotificationAction::new(format!("a{i}"), "L"))
+                .collect(),
+            created_unix: i64::MIN,
+            expires_unix: Some(i64::MAX),
+            read: false,
+            snoozed_until_unix: None,
+            source: Source::Local,
+        };
+        let mut c = Center::default();
+        c.max_items = usize::MAX; // public field cannot unbound us
+        assert_eq!(c.item_cap(), MAX_ITEMS_CEILING);
+        let restored = c.restore_items(vec![hostile(1), hostile(1), hostile(0), hostile(u64::MAX)]);
+        assert_eq!(restored, 1);
+        let item = &c.items()[0];
+        assert!(item.title.chars().count() <= MAX_TITLE_CHARS);
+        assert!(item.body.chars().count() <= MAX_BODY_CHARS);
+        assert_eq!(item.actions.len(), MAX_ACTIONS);
+        assert_eq!(item.created_unix, 0);
+        assert_eq!(item.expires_unix, Some(MAX_TIMESTAMP_UNIX));
+        // Permission table is capped; overflow rows are dropped,
+        // never evicting a stored (possibly blocked) app.
+        let mut c2 = Center::default();
+        c2.permission_mut("blocked", "Blocked").allowed = false;
+        for i in 0..(MAX_PERMISSIONS + 50) {
+            c2.permission_mut(&format!("app{i}"), "App").allowed = false;
+        }
+        assert_eq!(c2.permissions.len(), MAX_PERMISSIONS);
+        assert!(!c2.permission("blocked").unwrap().allowed);
     }
 
     #[test]

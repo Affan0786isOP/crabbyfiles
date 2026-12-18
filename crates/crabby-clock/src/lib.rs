@@ -21,6 +21,14 @@
 //! conversion table, and offset-difference labels — all
 //! read-gated through the agent facade.
 //!
+//! Leap-5 adds analytics: a scored cross-timezone meeting
+//! planner with pain/fairness rotation, adherence streaks,
+//! Julian/ordinal/ISO-week calendar computation, moon-phase
+//! and season-event approximations, business-duration
+//! arithmetic, age/countdown breakdowns, and session-history
+//! statistics — read-gated through the agent facade where
+//! they apply.
+//!
 //! Leap-4 adds planning: calendar recurrence (daily/weekly/
 //! monthly/yearly with month-end policies) and business-day
 //! arithmetic, natural-language "when" parsing, sleep-cycle
@@ -36,6 +44,7 @@
 //! the agent API is a library facade, not a network endpoint.
 
 pub mod agent;
+pub mod analytics;
 pub mod dst;
 pub mod model;
 pub mod persist;
@@ -46,6 +55,15 @@ pub use crabby_suite_ui::png;
 pub mod time;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CityDetail, HealthInfo};
+pub use analytics::{
+    add_business_minutes, breakdown_between, business_seconds_between, countdown_between,
+    date_from_iso_week, date_from_julian_day_number, date_from_ordinal, decompose_duration_secs,
+    fairest_slot, humanize_duration_secs, julian_day_number, meeting_pain, modified_julian_date,
+    moon_phase, ordinal_date, pain_totals, plan_meetings, rolling_met_rate, season_event_unix,
+    season_events, summarize_adherence, summarize_sessions, sun_longitude_deg, AdherenceSummary,
+    DateBreakdown, DayLog, DurationParts, KindStats, MeetingSlot, MoonPhase, Participant,
+    ParticipantLocal, SeasonEvent, SessionKind, SessionRecord, SessionSummary, WorkSchedule,
+};
 pub use dst::{
     business_overlap, cities_by_offset, conversion_table, effective_offset, is_dst,
     minutes_until_transition, next_business_overlap, next_transition, next_transitions,

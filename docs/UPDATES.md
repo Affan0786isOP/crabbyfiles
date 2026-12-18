@@ -226,8 +226,17 @@ separate so neither can impersonate the other:
    continuation lines: per-suite presence in enabled stanzas,
    non-empty Signed-By, main component, no `Trusted` bypass,
    Debian URIs only, duplicate fields malformed; incomplete
-   channel exits 3; extra arguments and apply refused in the
-   prototype).
+   channel exits 3; extra arguments refused). The apply flow is
+   `crabby-update` in the image: `--plan` (read-only channel
+   status + parsed apt simulation), `--download` and `--apply`
+   as separate explicit root steps. The simulation gate refuses
+   the whole transaction on any downgrade, removal, or
+   unauthenticated package; apply is refused in a live session
+   (replace the ISO, keep persistence), refuses a kernel update
+   with no existing kernel in `/boot` to fall back to, and
+   requires `--i-understand-no-snapshot` when no snapshot tool
+   (snapper/timeshift) is configured, so the missing rollback
+   story is an explicit user decision, never a silent default.
 2. **Crabby suite**: a Crabby apt repository carrying only
    `crabby-*` packages, signed by a dedicated offline key whose
    public half is pinned in the image at build time. No key

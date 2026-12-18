@@ -54,8 +54,7 @@ pub fn post_coalescing(
                 n.app_id == app_id
                     && n.group_key.as_deref() == Some(group.as_str())
                     && n.title == title
-                    && now_unix - n.created_unix <= COALESCE_WINDOW_SECS
-                    && now_unix >= n.created_unix
+                    && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(n.created_unix))
             });
             if let Some(existing) = hit {
                 new.replaces_id = Some(existing.id);
@@ -76,8 +75,10 @@ impl<'a> Poster<'a> {
     pub fn new(center: &'a mut Center, app_id: &str, app_name: &str) -> Self {
         Self {
             center,
-            app_id: app_id.into(),
-            app_name: app_name.into(),
+            // Bounded at construction: a Poster cannot carry
+            // megabyte/control-laden identity strings around.
+            app_id: sanitize_text(app_id, 128, false),
+            app_name: sanitize_text(app_name, 60, false),
         }
     }
     pub fn post(&mut self, title: &str, body: &str, now_unix: i64) -> Result<PostOutcome, String> {
@@ -98,28 +99,59 @@ impl<'a> Poster<'a> {
 /// Cross-process post into the shared store (created if absent,
 /// parent directories created). Returns the delivery outcome so
 /// callers can tell banner/silent/suppressed apart.
+/// Bounded fingerprint of the current store bytes (FNV-1a over
+/// at most the store cap), for optimistic-concurrency retries.
+/// `None` = absent/unreadable (load decides which).
+fn store_fingerprint(store: &Path) -> Option<(u64, u64)> {
+    use std::io::Read;
+    let file = std::fs::File::open(store).ok()?;
+    let mut buf = Vec::new();
+    file.take(persist::MAX_STORE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &buf {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some((buf.len() as u64, hash))
+}
+
 pub fn post_to_store(
     store: &Path,
     new: NewNotification,
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
-    // Corrupt/oversized store errors out (never clobbered);
-    // only a genuinely absent store starts empty.
-    let mut center = match persist::load(store) {
-        Ok(center) => center,
-        Err(e) if store.exists() => return Err(e),
-        Err(_) => Center::default(),
-    };
-    center.set_clock_from_unix(now_unix, 0);
-    let outcome = post_coalescing(&mut center, new, now_unix)?;
-    if let Some(parent) = store.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    // Optimistic concurrency: if another poster/GUI rewrote the
+    // store between our load and save, reload and re-post on
+    // top of their state instead of clobbering it. Bounded
+    // retries; a tiny race window remains between the final
+    // fingerprint check and the atomic rename (no lock file
+    // yet — honest limit in the README).
+    for _attempt in 0..3 {
+        let before = store_fingerprint(store);
+        // Corrupt/oversized store errors out (never clobbered);
+        // only a genuinely absent store starts empty.
+        let mut center = match persist::load(store) {
+            Ok(center) => center,
+            Err(e) if store.exists() => return Err(e),
+            Err(_) => Center::default(),
+        };
+        center.set_clock_from_unix(now_unix, 0);
+        let outcome = post_coalescing(&mut center, new.clone(), now_unix)?;
+        if let Some(parent) = store.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
         }
+        if store_fingerprint(store) != before {
+            continue; // someone else wrote; merge on retry
+        }
+        persist::save(&center, store)?;
+        return Ok(outcome);
     }
-    persist::save(&center, store)?;
-    Ok(outcome)
+    Err("notification store kept changing under concurrent posters; retry".into())
 }
 
 /// One-line machine-readable summary of a store, for `--summary`

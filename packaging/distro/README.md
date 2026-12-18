@@ -4,7 +4,8 @@ Debian (trixie) live-build profile: the full Crabby suite in a minimal
 Openbox session with Crabby Shell as the desktop. Plan + gates:
 `docs/DISTRO.md`. **Prototype only — not a public distro, installer is a
 dry-run Calamares-style prototype (see
-`docs/DISTRO_INSTALLER.md`), no update channel.**
+`docs/DISTRO_INSTALLER.md`); Debian base updates via the gated
+`crabby-update` flow, no Crabby suite update channel yet.**
 
 ## What is in the image
 

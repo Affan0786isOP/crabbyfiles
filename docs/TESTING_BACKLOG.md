@@ -1329,3 +1329,15 @@ app, the testing still owed before the app can be called done.
       defrag via privileged helper on real SSD/HDD,
       troubleshooter probes + confirmed fix plans on a
       real host) — pure-model unit evidence only so far
+
+## Compat guest-agent binary (2026-12-18, glint)
+- [x] `crabby-guest-agent` session loop vs fixture host over
+      real Unix socket (caps honesty, initial announce,
+      clipboard both ways with echo suppression, feed diff,
+      host shutdown) + end-to-end against host-side
+      `guest-agent serve`; compat 198 lib tests
+- [ ] Live guest verification: agent inside a real QEMU guest
+      over the virtio-serial chardev (windows/clipboard seams
+      fed by a real enumerator/bridge), reconnect across VM
+      snapshot revert; native display-protocol enumerator
+      replacing the feed/clipboard seams

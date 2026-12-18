@@ -31,7 +31,9 @@ pub mod schedule;
 pub use crabby_suite_ui::png;
 
 pub use a11y::{inbox_lines, inbox_tree, A11yNode};
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Summary};
+pub use agent::{
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, RedactedNotification, Summary,
+};
 pub use banner::{Banner, BannerOutcome, BannerPolicy, BannerQueue};
 pub use dbus_server::{NotificationServer, OutgoingSignal, Reply as DBusReply};
 pub use i18n::Locale;

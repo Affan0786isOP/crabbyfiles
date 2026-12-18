@@ -33,6 +33,7 @@ pub mod exec;
 pub mod gaming;
 pub mod guest_agent;
 pub mod guest_agent_client;
+pub mod guest_agent_daemon;
 pub mod guest_transport;
 pub mod launch;
 pub mod learning;
@@ -81,6 +82,11 @@ pub use guest_agent::{
 };
 pub use guest_agent_client::{
     run_client, ClientReport, ClientSession, MAX_INBOUND_CLIPBOARD_BYTES, MAX_RECEIVED_MESSAGES,
+};
+pub use guest_agent_daemon::{
+    diff_windows, offered_caps, parse_windows_feed, probe_environment, run_guest_agent,
+    DisplayKind, EndReason, GuestAgentConfig, GuestAgentReport, GuestEnvironment, GuestWindow,
+    DEFAULT_DEVICE_PATH, VIRTIO_PORT_NAME,
 };
 pub use guest_transport::{serve_session, TransportReport, DEFAULT_MAX_MESSAGES};
 pub use launch::{
