@@ -35,8 +35,10 @@
 //!
 //! Honest limits: thumbnails are descriptors (app + title +
 //! state), not captured pixels; live window previews need the
-//! compositor channel. No telemetry; filter text never leaves
-//! the session.
+//! compositor channel ([`probe_thumbnail_channel`] is the
+//! honest gate, [`AltTabPrefs`] carries the user's
+//! multitasking preferences into the session). No telemetry;
+//! filter text never leaves the session.
 
 use crate::workspaces::WindowEntry;
 
@@ -112,14 +114,51 @@ impl SwitcherGrouping {
     }
 }
 
+/// Tile order, mirroring the multitasking `alt_tab.order`
+/// preference. `Creation` is snapshot order (the workspace
+/// model appends new windows last, so oldest first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherOrder {
+    Mru,
+    Alphabetical,
+    Creation,
+}
+
+impl SwitcherOrder {
+    pub fn id(self) -> &'static str {
+        match self {
+            SwitcherOrder::Mru => "mru",
+            SwitcherOrder::Alphabetical => "alphabetical",
+            SwitcherOrder::Creation => "creation",
+        }
+    }
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "mru" => Some(SwitcherOrder::Mru),
+            "alphabetical" => Some(SwitcherOrder::Alphabetical),
+            "creation" => Some(SwitcherOrder::Creation),
+            _ => None,
+        }
+    }
+}
+
 /// Persistable switcher preferences (scope/grouping survive
-/// restarts; the session itself never does).
+/// restarts; the session itself never does). The multitasking
+/// fields (`order`, `wrap_around`, `show_thumbnails`,
+/// `thumbnail_width_px`) are overlaid from Settings at
+/// session start via [`AltTabPrefs::apply_to`]; they also
+/// round-trip in the prefs file so a strip opened before
+/// Settings loads still honours the last known values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwitcherPrefs {
     pub scope: SwitcherScope,
     pub grouping: SwitcherGrouping,
     pub include_minimized: bool,
     pub quick_switch_ms: u64,
+    pub order: SwitcherOrder,
+    pub wrap_around: bool,
+    pub show_thumbnails: bool,
+    pub thumbnail_width_px: u32,
 }
 
 impl Default for SwitcherPrefs {
@@ -129,6 +168,10 @@ impl Default for SwitcherPrefs {
             grouping: SwitcherGrouping::Flat,
             include_minimized: true,
             quick_switch_ms: QUICK_SWITCH_MS,
+            order: SwitcherOrder::Mru,
+            wrap_around: true,
+            show_thumbnails: true,
+            thumbnail_width_px: 220,
         }
     }
 }
@@ -139,11 +182,15 @@ impl SwitcherPrefs {
     /// nothing, so one corrupt line cannot reset everything).
     pub fn to_text(&self) -> String {
         format!(
-            "scope={}\ngrouping={}\ninclude_minimized={}\nquick_switch_ms={}\n",
+            "scope={}\ngrouping={}\ninclude_minimized={}\nquick_switch_ms={}\norder={}\nwrap_around={}\nshow_thumbnails={}\nthumbnail_width_px={}\n",
             self.scope.id(),
             self.grouping.id(),
             self.include_minimized,
-            self.quick_switch_ms
+            self.quick_switch_ms,
+            self.order.id(),
+            self.wrap_around,
+            self.show_thumbnails,
+            self.thumbnail_width_px
         )
     }
     pub fn from_text(text: &str) -> Self {
@@ -168,6 +215,20 @@ impl SwitcherPrefs {
                 ("quick_switch_ms", v) => {
                     if let Ok(ms) = v.parse::<u64>() {
                         p.quick_switch_ms = ms.min(2_000);
+                    }
+                }
+                ("order", v) => {
+                    if let Some(o) = SwitcherOrder::from_id(v) {
+                        p.order = o;
+                    }
+                }
+                ("wrap_around", "true") => p.wrap_around = true,
+                ("wrap_around", "false") => p.wrap_around = false,
+                ("show_thumbnails", "true") => p.show_thumbnails = true,
+                ("show_thumbnails", "false") => p.show_thumbnails = false,
+                ("thumbnail_width_px", v) => {
+                    if let Ok(px) = v.parse::<u32>() {
+                        p.thumbnail_width_px = px.clamp(96, 480);
                     }
                 }
                 _ => {}
@@ -246,6 +307,196 @@ pub fn thumbnail_availability(
         }
     } else {
         ThumbnailAvailability::Live
+    }
+}
+
+/// Whether a real per-window live-preview channel is
+/// connected, and if not, why not in words the strip footer
+/// can show verbatim. This is a probed value, never a
+/// hardcoded `false` at the render site: the shell passes
+/// the display facts it actually has and the gate answers
+/// honestly for each.
+///
+/// Today no backend qualifies: the Wayland portal screenshot
+/// path is full-screen / interactive-picker and
+/// consent-gated (not per-window live), the X11 grab path
+/// captures by XID while switcher tiles are workspace-model
+/// windows with no XID mapping, and the Crabby WM model
+/// carries no pixel buffers. When one of those grows a real
+/// per-window channel, it flips here and nowhere else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailChannel {
+    Connected { via: &'static str },
+    Unavailable { reason: &'static str },
+}
+
+impl ThumbnailChannel {
+    pub fn is_connected(self) -> bool {
+        matches!(self, ThumbnailChannel::Connected { .. })
+    }
+    pub fn reason(self) -> &'static str {
+        match self {
+            ThumbnailChannel::Connected { via } => via,
+            ThumbnailChannel::Unavailable { reason } => reason,
+        }
+    }
+}
+
+/// Display facts the shell can honestly report. Pure input
+/// so the gate is unit-testable without a display server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThumbnailProbe {
+    pub wayland_display: bool,
+    pub x11_display: bool,
+    /// A Crabby compositor/WM pixel channel is attached.
+    /// Nothing sets this today; it exists so the flip is a
+    /// wiring change, not a redesign.
+    pub crabby_compositor: bool,
+}
+
+pub fn probe_thumbnail_channel(probe: ThumbnailProbe) -> ThumbnailChannel {
+    if probe.crabby_compositor {
+        ThumbnailChannel::Connected {
+            via: "Crabby compositor",
+        }
+    } else if probe.wayland_display {
+        ThumbnailChannel::Unavailable {
+            reason: "Live previews need a compositor capture channel; the Wayland portal only offers consent-gated screenshots. Showing window details",
+        }
+    } else if probe.x11_display {
+        ThumbnailChannel::Unavailable {
+            reason: "Live previews need a compositor capture channel; switcher windows have no X11 capture mapping yet. Showing window details",
+        }
+    } else {
+        ThumbnailChannel::Unavailable {
+            reason: "Live previews need a compositor capture channel; showing window details",
+        }
+    }
+}
+
+/// Availability from the probed channel plus the user's
+/// `alt_tab.show_thumbnails` preference. Preference off wins
+/// over channel state, and the label says which gate closed.
+pub fn thumbnail_availability_for(
+    channel: ThumbnailChannel,
+    show_thumbnails: bool,
+) -> ThumbnailAvailability {
+    if !show_thumbnails {
+        ThumbnailAvailability::DescriptorOnly {
+            reason: "Thumbnails off in Settings; showing window details",
+        }
+    } else {
+        match channel {
+            ThumbnailChannel::Connected { .. } => ThumbnailAvailability::Live,
+            ThumbnailChannel::Unavailable { reason } => {
+                ThumbnailAvailability::DescriptorOnly { reason }
+            }
+        }
+    }
+}
+
+/// Config-document keys for the multitasking Alt-Tab rows
+/// (extension overrides in the shared settings file).
+pub const ALT_TAB_EXT_PREFIX: &str = "ext.multitasking.alt_tab.";
+pub const SHOW_THUMBNAILS_KEY: &str = "ext.multitasking.alt_tab.show_thumbnails";
+
+/// The user's multitasking Alt-Tab preferences, parsed from
+/// extension-override values (`on`/`off` toggles, choice
+/// labels, stepper text) exactly as Settings stores them.
+/// Defaults mirror `settings_multitasking::AltTabSettings`;
+/// unparseable overrides fall back field by field, never
+/// all-or-nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AltTabPrefs {
+    pub enabled: bool,
+    pub scope: SwitcherScope,
+    pub order: SwitcherOrder,
+    pub show_thumbnails: bool,
+    pub thumbnail_width_px: u32,
+    pub delay_ms: u32,
+    pub wrap_around: bool,
+    pub include_minimized: bool,
+}
+
+impl Default for AltTabPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scope: SwitcherScope::All,
+            order: SwitcherOrder::Mru,
+            show_thumbnails: true,
+            thumbnail_width_px: 220,
+            delay_ms: 0,
+            wrap_around: true,
+            include_minimized: true,
+        }
+    }
+}
+
+fn override_bool(v: Option<&str>, default: bool) -> bool {
+    match v.map(str::trim) {
+        Some("on" | "true") => true,
+        Some("off" | "false") => false,
+        _ => default,
+    }
+}
+
+impl AltTabPrefs {
+    /// `get` resolves a full config key to its stored string
+    /// (the shell passes `load_config_file().get_string`).
+    pub fn from_overrides<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Self {
+        let d = AltTabPrefs::default();
+        let key = |name: &str| format!("{ALT_TAB_EXT_PREFIX}{name}");
+        let scope = match get(&key("scope")).map(str::trim) {
+            Some("All desktops") => SwitcherScope::All,
+            Some("Current desktop") => SwitcherScope::CurrentWorkspace,
+            Some("Current app") => SwitcherScope::App,
+            _ => d.scope,
+        };
+        let order = match get(&key("order")).map(str::trim) {
+            Some("Most recent") => SwitcherOrder::Mru,
+            Some("Alphabetical") => SwitcherOrder::Alphabetical,
+            Some("Oldest first") => SwitcherOrder::Creation,
+            _ => d.order,
+        };
+        // Stepper overrides persist as display text ("220 px",
+        // "250 ms"); accept a bare number too.
+        let stepper = |name: &str, default: u32| -> u32 {
+            get(&key(name))
+                .and_then(|v| {
+                    v.trim()
+                        .split_whitespace()
+                        .next()
+                        .and_then(|n| n.parse::<u32>().ok())
+                })
+                .unwrap_or(default)
+        };
+        Self {
+            enabled: override_bool(get(&key("enabled")), d.enabled),
+            scope,
+            order,
+            show_thumbnails: override_bool(get(SHOW_THUMBNAILS_KEY), d.show_thumbnails),
+            thumbnail_width_px: stepper("thumbnail_width_px", d.thumbnail_width_px).clamp(96, 480),
+            delay_ms: stepper("delay_ms", d.delay_ms).min(1_000),
+            wrap_around: override_bool(get(&key("wrap_around")), d.wrap_around),
+            include_minimized: override_bool(get(&key("include_minimized")), d.include_minimized),
+        }
+    }
+
+    /// Overlay onto persisted switcher prefs for one session.
+    /// Grouping stays strip-owned (chip); a non-zero delay
+    /// becomes the hold threshold, zero keeps the tap
+    /// threshold so a quick Alt-Tab still quick-switches.
+    pub fn apply_to(&self, prefs: &mut SwitcherPrefs) {
+        prefs.scope = self.scope;
+        prefs.order = self.order;
+        prefs.wrap_around = self.wrap_around;
+        prefs.show_thumbnails = self.show_thumbnails;
+        prefs.thumbnail_width_px = self.thumbnail_width_px;
+        prefs.include_minimized = self.include_minimized;
+        if self.delay_ms > 0 {
+            prefs.quick_switch_ms = u64::from(self.delay_ms);
+        }
     }
 }
 
@@ -431,19 +682,39 @@ impl SwitcherSession {
     }
 
     fn rebuild_tiles(&mut self) {
-        // MRU order first; windows missing from MRU (newly
-        // launched) append in snapshot order.
+        // Order per the multitasking preference. MRU: most
+        // recent first, windows missing from MRU (newly
+        // launched) append in snapshot order. Creation:
+        // snapshot order (oldest first). Alphabetical: app,
+        // then title, case-insensitive, MRU as tiebreak.
         let mut ordered: Vec<&WindowEntry> = Vec::new();
-        for id in &self.mru {
-            if let Some(w) = self.windows.iter().find(|w| w.id == *id) {
-                if !ordered.iter().any(|o| o.id == w.id) {
-                    ordered.push(w);
+        match self.prefs.order {
+            SwitcherOrder::Mru => {
+                for id in &self.mru {
+                    if let Some(w) = self.windows.iter().find(|w| w.id == *id) {
+                        if !ordered.iter().any(|o| o.id == w.id) {
+                            ordered.push(w);
+                        }
+                    }
+                }
+                for w in &self.windows {
+                    if !ordered.iter().any(|o| o.id == w.id) {
+                        ordered.push(w);
+                    }
                 }
             }
-        }
-        for w in &self.windows {
-            if !ordered.iter().any(|o| o.id == w.id) {
-                ordered.push(w);
+            SwitcherOrder::Creation => ordered.extend(self.windows.iter()),
+            SwitcherOrder::Alphabetical => {
+                ordered.extend(self.windows.iter());
+                let mru_pos =
+                    |id: u64| self.mru.iter().position(|m| *m == id).unwrap_or(usize::MAX);
+                ordered.sort_by(|a, b| {
+                    a.app
+                        .to_lowercase()
+                        .cmp(&b.app.to_lowercase())
+                        .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                        .then(mru_pos(a.id).cmp(&mru_pos(b.id)))
+                });
             }
         }
         let visible: Vec<&WindowEntry> = ordered
@@ -603,10 +874,16 @@ impl SwitcherSession {
             return;
         }
         self.strip_shown = true;
-        self.selected = if forward {
-            (self.selected + 1) % self.tiles.len()
+        self.selected = if self.prefs.wrap_around {
+            if forward {
+                (self.selected + 1) % self.tiles.len()
+            } else {
+                (self.selected + self.tiles.len() - 1) % self.tiles.len()
+            }
+        } else if forward {
+            (self.selected + 1).min(self.tiles.len() - 1)
         } else {
-            (self.selected + self.tiles.len() - 1) % self.tiles.len()
+            self.selected.saturating_sub(1)
         };
     }
 
@@ -1131,6 +1408,10 @@ mod tests {
             grouping: SwitcherGrouping::ByApp,
             include_minimized: false,
             quick_switch_ms: 250,
+            order: SwitcherOrder::Alphabetical,
+            wrap_around: false,
+            show_thumbnails: false,
+            thumbnail_width_px: 320,
         };
         assert_eq!(SwitcherPrefs::from_text(&prefs.to_text()), prefs);
         let bad = SwitcherPrefs::from_text("scope=nope\nquick_switch_ms=99999\ngarbage\n");
@@ -1213,6 +1494,101 @@ mod tests {
         let off = thumbnail_availability(true, false);
         assert!(!off.is_live());
         assert!(off.label().contains("off in Settings"));
+    }
+
+    #[test]
+    fn thumbnail_channel_probe_is_honest() {
+        let none = probe_thumbnail_channel(ThumbnailProbe::default());
+        assert!(!none.is_connected());
+        assert!(none.reason().contains("compositor capture channel"));
+        let wayland = probe_thumbnail_channel(ThumbnailProbe {
+            wayland_display: true,
+            ..Default::default()
+        });
+        assert!(!wayland.is_connected());
+        assert!(wayland.reason().contains("portal"));
+        let x11 = probe_thumbnail_channel(ThumbnailProbe {
+            x11_display: true,
+            ..Default::default()
+        });
+        assert!(!x11.is_connected());
+        assert!(x11.reason().contains("X11"));
+        let crabby = probe_thumbnail_channel(ThumbnailProbe {
+            crabby_compositor: true,
+            ..Default::default()
+        });
+        assert!(crabby.is_connected());
+        // Preference off wins even with a live channel; on
+        // with no channel labels the channel, not the pref.
+        assert!(!thumbnail_availability_for(crabby, false).is_live());
+        assert!(thumbnail_availability_for(crabby, true).is_live());
+        let gated = thumbnail_availability_for(wayland, true);
+        assert!(!gated.is_live());
+        assert!(gated.label().contains("portal"));
+    }
+
+    #[test]
+    fn alt_tab_prefs_parse_overrides() {
+        let store: std::collections::HashMap<&str, &str> = [
+            ("ext.multitasking.alt_tab.enabled", "on"),
+            ("ext.multitasking.alt_tab.scope", "Current desktop"),
+            ("ext.multitasking.alt_tab.order", "Alphabetical"),
+            ("ext.multitasking.alt_tab.show_thumbnails", "off"),
+            ("ext.multitasking.alt_tab.thumbnail_width_px", "320 px"),
+            ("ext.multitasking.alt_tab.delay_ms", "250 ms"),
+            ("ext.multitasking.alt_tab.wrap_around", "off"),
+            ("ext.multitasking.alt_tab.include_minimized", "false"),
+        ]
+        .into_iter()
+        .collect();
+        let prefs = AltTabPrefs::from_overrides(|k| store.get(k).copied());
+        assert_eq!(prefs.scope, SwitcherScope::CurrentWorkspace);
+        assert_eq!(prefs.order, SwitcherOrder::Alphabetical);
+        assert!(!prefs.show_thumbnails);
+        assert_eq!(prefs.thumbnail_width_px, 320);
+        assert_eq!(prefs.delay_ms, 250);
+        assert!(!prefs.wrap_around);
+        assert!(!prefs.include_minimized);
+        let mut sp = SwitcherPrefs::default();
+        prefs.apply_to(&mut sp);
+        assert_eq!(sp.quick_switch_ms, 250);
+        assert!(!sp.show_thumbnails);
+        // Garbage overrides fall back field by field.
+        let bad = AltTabPrefs::from_overrides(|_| Some("banana"));
+        assert_eq!(bad, AltTabPrefs::default());
+        let none = AltTabPrefs::from_overrides(|_| None);
+        assert_eq!(none, AltTabPrefs::default());
+    }
+
+    #[test]
+    fn order_and_wrap_preferences_drive_session() {
+        let windows = vec![
+            win(1, "Zeta", "beta", Some(0)),
+            win(2, "Alpha", "alpha", Some(0)),
+            win(3, "Mid", "beta", Some(0)),
+        ];
+        let mut prefs = SwitcherPrefs::default();
+        prefs.order = SwitcherOrder::Alphabetical;
+        let s = SwitcherSession::begin(windows.clone(), vec![3, 1, 2], 0, Some(3), prefs, false, 0)
+            .unwrap();
+        let ids: Vec<u64> = s.tiles().iter().map(|t| t.window_id).collect();
+        assert_eq!(ids, vec![2, 3, 1]);
+        prefs.order = SwitcherOrder::Creation;
+        let s = SwitcherSession::begin(windows.clone(), vec![3, 1, 2], 0, Some(3), prefs, false, 0)
+            .unwrap();
+        let ids: Vec<u64> = s.tiles().iter().map(|t| t.window_id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        // Wrap off: cycling stops at both ends.
+        prefs.order = SwitcherOrder::Mru;
+        prefs.wrap_around = false;
+        let mut s =
+            SwitcherSession::begin(windows, vec![1, 2, 3], 0, Some(1), prefs, false, 0).unwrap();
+        s.handle_key(SwitcherKey::End, 0);
+        s.handle_key(SwitcherKey::Tab, 0);
+        assert_eq!(s.selected(), 2);
+        s.handle_key(SwitcherKey::Home, 0);
+        s.handle_key(SwitcherKey::ShiftTab, 0);
+        assert_eq!(s.selected(), 0);
     }
 
     #[test]

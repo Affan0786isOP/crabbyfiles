@@ -1414,6 +1414,146 @@ pub fn build_refresh_request(event: &Event, requester: &str, dtstamp_utc: DateTi
     out
 }
 
+// ------------------------------------------------------------ reply transport (Leap-16)
+
+/// How an iTIP reply document may leave this app. Building a
+/// reply (Leap-15) is not sending it: Calendar has no mail
+/// transport of its own, so the honest states are explicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyTransportState {
+    /// No reply document is owed for this outcome.
+    NoReplyOwed,
+    /// A reply exists but must not be queued yet; the plan's
+    /// `gate` says exactly why (no mail account, no user
+    /// confirmation, bad recipient, ...).
+    Blocked,
+    /// Ready for the caller (Crabby Mail) to queue as an
+    /// iMIP message after user review. Still not sent.
+    ReadyToQueue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplyTransportPlan {
+    pub state: ReplyTransportState,
+    pub method: Option<ItipMethod>,
+    pub to: Option<String>,
+    pub subject: String,
+    /// iMIP (content-type, body) for the mail caller.
+    pub imip: Option<(String, String)>,
+    /// The raw scheduling document, for attachment/export.
+    pub ics: Option<String>,
+    /// Human gate/status text. Never claims "sent".
+    pub gate: String,
+}
+
+fn valid_reply_addr(addr: &str) -> bool {
+    let addr = normalize_addr(addr);
+    let Some((local, domain)) = addr.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !addr.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Plan transport for an [`ItipOutcome`]'s reply document.
+///
+/// Gates, in order: a reply must exist; its METHOD must be
+/// one a reply may carry (REPLY to a REQUEST, REQUEST
+/// answering a REFRESH); the recipient must be a usable
+/// address and not ourselves; a mail account must be
+/// configured in Crabby Mail; and the user must have
+/// confirmed queueing (an RSVP is a statement to the
+/// organizer, never auto-sent on import). Only then is the
+/// plan `ReadyToQueue` — queueing and SMTP acceptance remain
+/// Mail's job, and its UI says "queued", not "sent", until
+/// the server accepts.
+pub fn plan_reply_transport(
+    outcome: &ItipOutcome,
+    my_address: &str,
+    mail_account_configured: bool,
+    user_confirmed: bool,
+    boundary_seed: u64,
+) -> ReplyTransportPlan {
+    let blocked = |gate: String| ReplyTransportPlan {
+        state: ReplyTransportState::Blocked,
+        method: None,
+        to: outcome.reply_to.clone(),
+        subject: String::new(),
+        imip: None,
+        ics: outcome.reply_ics.clone(),
+        gate,
+    };
+    let Some(ics) = &outcome.reply_ics else {
+        return ReplyTransportPlan {
+            state: ReplyTransportState::NoReplyOwed,
+            method: None,
+            to: None,
+            subject: String::new(),
+            imip: None,
+            ics: None,
+            gate: "No scheduling reply is owed for this message.".into(),
+        };
+    };
+    let Some(method) = extract_method(ics) else {
+        return blocked("Reply document carries no METHOD; not queued.".into());
+    };
+    if !matches!(method, ItipMethod::Reply | ItipMethod::Request) {
+        return blocked(format!(
+            "Reply document method {} is not a reply transport method; not queued.",
+            method.ics_name()
+        ));
+    }
+    let Some(to) = outcome.reply_to.as_deref().filter(|t| valid_reply_addr(t)) else {
+        return blocked("Reply recipient is missing or not a usable address; not queued.".into());
+    };
+    if same_person(to, my_address) {
+        return blocked("Reply would be addressed to ourselves; not queued.".into());
+    }
+    if !mail_account_configured {
+        return blocked(
+            "Reply document is ready but NOT sent: no mail account is configured in \
+             Crabby Mail to carry it. Configure an account, then queue the reply from Mail."
+                .into(),
+        );
+    }
+    if !user_confirmed {
+        return blocked(
+            "Reply document is ready but NOT queued: scheduling replies are never \
+             auto-sent on import. Review it in Crabby Mail and queue it explicitly."
+                .into(),
+        );
+    }
+    let summary = format!(
+        "Scheduling reply ({}) for event {}.",
+        method.ics_name(),
+        outcome.uid
+    );
+    ReplyTransportPlan {
+        state: ReplyTransportState::ReadyToQueue,
+        method: Some(method),
+        to: Some(normalize_addr(to)),
+        subject: match method {
+            ItipMethod::Reply => format!("Re: {}", outcome.uid),
+            _ => format!("Invitation update: {}", outcome.uid),
+        },
+        imip: Some(build_imip_body(method, ics, &summary, boundary_seed)),
+        ics: Some(ics.clone()),
+        gate: "Ready to queue in Crabby Mail; it is sent only when the SMTP server accepts it."
+            .into(),
+    }
+}
+
+/// One-line status for an outcome plus its transport plan,
+/// for CLI/GUI surfaces that previously showed only the
+/// outcome summary and silently dropped the reply document.
+pub fn outcome_status_line(outcome: &ItipOutcome, plan: &ReplyTransportPlan) -> String {
+    match plan.state {
+        ReplyTransportState::NoReplyOwed => outcome.summary.clone(),
+        _ => format!("{}; {}", outcome.summary, plan.gate),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1753,6 +1893,57 @@ mod tests {
         assert!(build_cancel_document(&event, dt(20, 12)).contains("METHOD:CANCEL"));
         assert!(
             build_refresh_request(&event, "me@example.com", dt(20, 12)).contains("METHOD:REFRESH")
+        );
+    }
+    #[test]
+    fn reply_transport_is_honestly_gated() {
+        let mut store = CalendarStore::new();
+        store.add_calendar(Calendar::new("work", "Work", "#3b82f6"));
+        let request = doc(
+            "REQUEST",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com\r\n",
+            0,
+        );
+        let outcomes =
+            apply_itip(&mut store, &request, "work", "me@example.com", dt(20, 12)).unwrap();
+        let outcome = &outcomes[0];
+        assert!(outcome.reply_ics.is_some());
+        // No mail account: blocked, never "sent".
+        let plan = plan_reply_transport(outcome, "me@example.com", false, true, 7);
+        assert_eq!(plan.state, ReplyTransportState::Blocked);
+        assert!(plan.gate.contains("NOT sent"), "{}", plan.gate);
+        assert!(outcome_status_line(outcome, &plan).contains("NOT sent"));
+        // Account but no user confirmation: still blocked.
+        let plan = plan_reply_transport(outcome, "me@example.com", true, false, 7);
+        assert_eq!(plan.state, ReplyTransportState::Blocked);
+        assert!(plan.gate.contains("never"), "{}", plan.gate);
+        // Both gates passed: ready to queue (not sent), iMIP built.
+        let plan = plan_reply_transport(outcome, "me@example.com", true, true, 7);
+        assert_eq!(plan.state, ReplyTransportState::ReadyToQueue);
+        assert_eq!(plan.method, Some(ItipMethod::Reply));
+        assert_eq!(plan.to.as_deref(), Some("organizer@example.com"));
+        let (ctype, body) = plan.imip.clone().unwrap();
+        assert!(ctype.contains("multipart/alternative"), "{ctype}");
+        assert!(body.contains("text/calendar; method=REPLY"), "{body}");
+        assert!(body.contains("METHOD:REPLY"), "{body}");
+        assert!(plan.gate.contains("only when the SMTP server accepts"));
+        // Outcome without a reply owes nothing.
+        let mut bare = outcome.clone();
+        bare.reply_ics = None;
+        bare.reply_to = None;
+        let plan = plan_reply_transport(&bare, "me@example.com", true, true, 7);
+        assert_eq!(plan.state, ReplyTransportState::NoReplyOwed);
+        // Reply to self / bad recipient blocked.
+        let mut selfish = outcome.clone();
+        selfish.reply_to = Some("me@example.com".into());
+        assert_eq!(
+            plan_reply_transport(&selfish, "me@example.com", true, true, 7).state,
+            ReplyTransportState::Blocked
+        );
+        selfish.reply_to = Some("not an address".into());
+        assert_eq!(
+            plan_reply_transport(&selfish, "me@example.com", true, true, 7).state,
+            ReplyTransportState::Blocked
         );
     }
 }

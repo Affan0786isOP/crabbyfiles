@@ -147,13 +147,6 @@ pub use retention::{
 };
 pub mod outbox_planner;
 pub mod quota;
-pub use quota::{
-    capabilities_offer_quota, parse_quota_response, parse_quota_responses,
-    parse_quotaroot_response, quota_resources_from_capabilities, storage_reclaim_bytes,
-    validate_setquota, MailboxQuota, QuotaBook, QuotaPressure, QuotaResource, QuotaRoot,
-    QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
-    QUOTA_STALE_AFTER_SECS,
-};
 pub use outbox_planner::{
     backoff_delay_secs, classify_smtp_reply, parse_enhanced_status, plan_outbox,
     plan_recipient_retry, snapshots_from_queue, DrainDecision, FailureClass, OutboxEntrySnapshot,
@@ -162,7 +155,15 @@ pub use outbox_planner::{
     MAX_OUTBOX_AGE_SECS, MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ID_BYTES, MAX_OUTBOX_MESSAGE_BYTES,
     MAX_OUTBOX_PLAN_ENTRIES, MAX_OUTBOX_RECIPIENTS,
 };
+pub use quota::{
+    capabilities_offer_quota, parse_quota_response, parse_quota_responses,
+    parse_quotaroot_response, quota_resources_from_capabilities, storage_reclaim_bytes,
+    validate_setquota, MailboxQuota, QuotaBook, QuotaPressure, QuotaResource, QuotaRoot,
+    QuotaSnapshot, MAX_QUOTA_RESOURCES, MAX_QUOTA_ROOTS, MAX_QUOTA_SNAPSHOTS,
+    QUOTA_STALE_AFTER_SECS,
+};
 pub mod openpgp;
+pub mod pgp_surface;
 pub use openpgp::{
     assess_message, build_autocrypt_header, build_encrypted_mime, build_signed_mime, clearsign,
     contains_armor, decrypt_encrypted_mime, decrypt_message, encrypt_symmetric, encrypt_to,
@@ -174,6 +175,13 @@ pub use openpgp::{
     KeyTrust, Keyring, MessageSecurity, MessageSecurityKind, MimeSecurity, Packet, PgpCipher,
     PgpError, PgpHash, PgpKey, PgpResult, PublicMaterial, SigVerdict, SigVerdictKind,
     Signature as PgpSignature, Subkey, UserId,
+};
+pub use pgp_surface::{
+    build_compose_pgp_mime, build_inner_mime_part, encryption_recommendation, harvest_message,
+    harvest_store, import_fetched_key, key_rows, parse_keyserver_index, plan_key_lookup,
+    resolve_recipient_keys, wkd_url, zbase32_encode, AutocryptPeer, AutocryptPeers, ComposePgpMode,
+    EncryptionRecommendation, HarvestAction, HarvestOutcome, KeyAction, KeyLookupPlan, KeyManager,
+    KeyRow, KeyserverIndexEntry, LookupSource, MAX_AUTOCRYPT_PEERS,
 };
 pub mod safety;
 pub use safety::{
@@ -1192,6 +1200,15 @@ pub struct Message {
     /// carried no auth headers (local/demo/older-store mail),
     /// which is not a failure and never banners.
     pub authentication: Option<SenderAuthentication>,
+    /// Raw `Autocrypt:` header value (Leap-16), kept verbatim
+    /// (bounded) so peer-key harvesting can run on receipt and
+    /// be re-run later without the original headers. `None`
+    /// when absent; presence alone is not trust — harvesting
+    /// validates addr==From and imports unverified.
+    pub autocrypt: Option<String>,
+    /// Raw `Autocrypt-Gossip:` header values (bounded count),
+    /// for Cc'd peers' keys on encrypted mail.
+    pub autocrypt_gossip: Vec<String>,
 }
 
 impl Message {
@@ -3038,6 +3055,8 @@ pub struct ParsedMessage {
     pub list_id: Option<String>,
     pub auto_submitted: Option<AutoSubmitted>,
     pub authentication: Option<SenderAuthentication>,
+    pub autocrypt: Option<String>,
+    pub autocrypt_gossip: Vec<String>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -3347,6 +3366,18 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         list_id: get_header(&headers, "list-id").map(|v| v.trim().chars().take(1024).collect()),
         auto_submitted: get_header(&headers, "auto-submitted").and_then(AutoSubmitted::parse),
         authentication,
+        // Leap-16: keep the raw Autocrypt header (bounded:
+        // keydata for a normal key is ~1-2 KiB; 16 KiB cap
+        // refuses header-flood abuse) for peer harvesting.
+        autocrypt: get_header(&headers, "autocrypt")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.len() <= 16_384),
+        autocrypt_gossip: header_values("autocrypt-gossip")
+            .into_iter()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty() && v.len() <= 16_384)
+            .take(8)
+            .collect(),
         headers,
     }
 }
@@ -3385,6 +3416,8 @@ impl ParsedMessage {
             list_id: self.list_id,
             auto_submitted: self.auto_submitted,
             authentication: self.authentication,
+            autocrypt: self.autocrypt,
+            autocrypt_gossip: self.autocrypt_gossip,
         }
     }
 }
@@ -3428,6 +3461,12 @@ pub struct ComposeDraft {
     pub remote_uid: Option<u64>,
     pub remote_uid_validity: Option<u64>,
     pub uploaded_revision: Option<u64>,
+    /// Leap-16 PGP/MIME: when set, `body` is a prebuilt
+    /// RFC 3156 multipart body and this is its Content-Type
+    /// header value. Attachments are already inside the
+    /// (possibly encrypted) inner part; the outgoing builder
+    /// must not wrap it again. `None` for ordinary drafts.
+    pub pgp_mime_content_type: Option<String>,
 }
 
 impl ComposeDraft {
@@ -3453,6 +3492,7 @@ impl ComposeDraft {
             remote_uid: None,
             remote_uid_validity: None,
             uploaded_revision: None,
+            pgp_mime_content_type: None,
         }
     }
 
@@ -3644,6 +3684,8 @@ impl ComposeDraft {
             list_id: None,
             auto_submitted: None,
             authentication: None,
+            autocrypt: None,
+            autocrypt_gossip: Vec::new(),
         }
     }
 
@@ -4022,6 +4064,8 @@ fn demo_msg(
         list_id: None,
         auto_submitted: None,
         authentication: None,
+        autocrypt: None,
+        autocrypt_gossip: Vec::new(),
     }
 }
 
@@ -4997,6 +5041,11 @@ impl MailStore {
                                         .map(|a| Json::Str(a.to_store_string()))
                                         .unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "autocrypt".into(),
+                                    m.autocrypt.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                ("autocrypt_gossip".into(), strings_json(&m.autocrypt_gossip)),
                             ])
                         })
                         .collect(),
@@ -5063,6 +5112,13 @@ impl MailStore {
                                     "uploaded_revision".into(),
                                     d.uploaded_revision
                                         .map(|v| Json::Num(v as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "pgp_mime_content_type".into(),
+                                    d.pgp_mime_content_type
+                                        .clone()
+                                        .map(Json::Str)
                                         .unwrap_or(Json::Null),
                                 ),
                             ])
@@ -5372,6 +5428,17 @@ impl MailStore {
                     .get("authentication")
                     .and_then(Json::as_str)
                     .and_then(SenderAuthentication::from_store_string),
+                // Absent in older stores.
+                autocrypt: m
+                    .get("autocrypt")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 16_384),
+                autocrypt_gossip: strings_from_json(m.get("autocrypt_gossip"))
+                    .into_iter()
+                    .filter(|v| v.len() <= 16_384)
+                    .take(8)
+                    .collect(),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -5414,6 +5481,10 @@ impl MailStore {
                 remote_uid: d.get("remote_uid").and_then(Json::as_u64),
                 remote_uid_validity: d.get("remote_uid_validity").and_then(Json::as_u64),
                 uploaded_revision: d.get("uploaded_revision").and_then(Json::as_u64),
+                pgp_mime_content_type: d
+                    .get("pgp_mime_content_type")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
             });
         }
         if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
@@ -5822,6 +5893,9 @@ pub enum ViewChoice {
     /// verification banner (render/demo surface; demo key
     /// generated in memory, nothing contacted).
     Pgp,
+    /// OpenPGP key-management dialog (Leap-16; render/demo
+    /// seeds demo keys in memory, nothing contacted).
+    Keys,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5895,9 +5969,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
                     "pgp" => ViewChoice::Pgp,
+                    "keys" => ViewChoice::Keys,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys)"
                     ))
                     }
                 };
@@ -5928,9 +6003,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "accounts" => ViewChoice::Accounts,
                     "invite" => ViewChoice::Invite,
                     "pgp" => ViewChoice::Pgp,
+                    "keys" => ViewChoice::Keys,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys)"
                     ))
                     }
                 };
@@ -5945,7 +6021,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

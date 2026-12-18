@@ -6336,9 +6336,17 @@ fn build_app(args: &Args) -> Result<App, String> {
             let outcomes =
                 crabby_calendar::apply_itip(&mut store, &text, "imported", &my_address, now_utc())
                     .map_err(|e| format!("{path}: {e}"))?;
+            // Leap-16: a built reply document is not a sent
+            // reply. Calendar has no mail transport, so the
+            // status carries the transport gate explicitly
+            // instead of silently dropping reply_ics.
             status = outcomes
                 .iter()
-                .map(|o| o.summary.clone())
+                .map(|o| {
+                    let plan =
+                        crabby_calendar::plan_reply_transport(o, &my_address, false, false, 0);
+                    crabby_calendar::outcome_status_line(o, &plan)
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             if let Some(path) = &store_path {

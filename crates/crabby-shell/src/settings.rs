@@ -4672,7 +4672,27 @@ pub fn backend_plan_suffix(
             return format!(" (stored; {reason})");
         }
     }
-    backends::execute_plan(&backends::SystemRunner::default(), plan, confirmed).suffix()
+    let runner = backends::SystemRunner::default();
+    match backends::execute_plan(&runner, plan, confirmed) {
+        backends::ApplyOutcome::Applied { via } => {
+            // Same read-back verifier as the batch engine:
+            // "applied, verified" only when re-reading the
+            // system agrees; a disagreement is reported, not
+            // hidden behind the write's exit code.
+            match crate::settings_apply_engine::verify_plan(&runner, plan, via) {
+                crate::settings_apply_engine::VerifyOutcome::Verified { .. } => {
+                    format!(" (applied via {via}, verified)")
+                }
+                crate::settings_apply_engine::VerifyOutcome::Unverifiable { .. } => {
+                    format!(" (applied via {via})")
+                }
+                crate::settings_apply_engine::VerifyOutcome::Mismatch { detail } => {
+                    format!(" (applied via {via}, but {detail})")
+                }
+            }
+        }
+        other => other.suffix(),
+    }
 }
 
 /// Wi-Fi toggle suffix on any platform (discovers the macOS

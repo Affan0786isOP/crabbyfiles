@@ -3013,6 +3013,8 @@ mod tests {
             list_id: Some("<list.example.com>".into()),
             auto_submitted: None,
             authentication: None,
+            autocrypt: None,
+            autocrypt_gossip: Vec::new(),
         }
     }
 
