@@ -104,7 +104,7 @@ external dependencies, no telemetry):
   `freeze`/`filter`/`filtercustom`/`filtercrit` records;
   .xlsx `<pane state="frozen">` + `<autoFilter>` incl.
   `<customFilters>` with hidden rows, imported back
-  (top-10/dynamic/colour reported not faked); .ods
+  plus Leap-18 top-10/colour/dynamic, below); .ods
   `table:database-ranges` conditions incl. match/not-match
   text tests exported/imported, and ODS freeze panes via
   `settings.xml` split config exported/imported (movable
@@ -112,8 +112,30 @@ external dependencies, no telemetry):
   Filter/Clear filter/Freeze buttons, criterion prompt,
   frozen-pane grid rendering with hidden rows removed and
   header filter markers. LibreOffice recalculation of the
-  ODS match conditions and split config is unverified;
-  top-10/dynamic/colour filters remain unmodelled).
+  ODS match conditions and split config is unverified).
+  Leap-18 top-10/colour/dynamic filters: top/bottom items
+  (1-500) and percent (1-100, rounds up, threshold ties
+  all shown, numeric only), fill/font colour incl.
+  no-fill/automatic, dynamic above/below-average (live
+  column average) and date kinds (today/yesterday/
+  tomorrow, this/last/next week Sun-Sat, month, quarter,
+  year, year-to-date, Q1-Q4, M1-M12) evaluated against an
+  explicit reference date (`dynamic:today@2026-12-18`;
+  the model has no clock, so nothing guesses "today") or
+  an imported file's Excel `val`/`maxVal` bounds, over
+  numeric serials and ISO text dates; prompt forms
+  `top:10`, `bottom:10%`, `colour:FF0000`,
+  `fontcolour:none`, `above-average`; own-format
+  `filtertop`/`filtercolour`/`filterdynamic` records;
+  .xlsx `<top10>`/`<colorFilter dxfId>` (+ `<dxfs>` in
+  styles)/`<dynamicFilter>` export and import; .ods
+  top/bottom values/percent conditions export/import,
+  while colour/dynamic have no ODF database-range
+  condition and are omitted from .ods (left unfiltered
+  there, never approximated). LibreOffice recalculation
+  of the ODS top conditions is unverified; dynamic
+  filters do not re-anchor to the current date on open
+  (re-apply with a new reference date).
 - **Slides**: decks of slides (Title / Title+Content /
   Two Column / Section / Blank layouts, applied from the
   inspector cards preserving title/body/notes/shapes), ordered shapes
@@ -320,6 +342,28 @@ external dependencies, no telemetry):
   Long action-result statuses (save/export/sort/merge
   details) are still English-only, and document content is
   never translated.
+
+- **BOS refill depth (2026-12-18)**: Sheets gained the math/
+  trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
+  DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/
+  FLOOR.MATH, XOR/TRUE/FALSE/NA, CONCATENATE/TEXT (documented
+  format subset: sections, percent/currency/thousands,
+  ISO date/time codes, quoted literals; unknown formats are
+  `#VALUE!`, not guessed)/FIXED/DOLLAR/T/N/TYPE/ISNONTEXT/
+  CLEAN/ADDRESS, lazy CHOOSE/SWITCH, ROW/COLUMN/ROWS/COLUMNS,
+  ISREF/ISFORMULA/FORMULATEXT; SWITCH/XOR/CEILING.MATH/
+  FLOOR.MATH/ISFORMULA/FORMULATEXT/CONCAT carry `_xlfn.` in
+  .xlsx and strip back on import; MOD now takes the divisor's
+  sign as in Excel). Writer gained table-of-contents
+  generation/insertion (no page numbers — no true pagination)
+  and document statistics (words/chars/sentences/reading and
+  speaking minutes). Slides gained deck-wide find/replace
+  (shape text + notes, one undo step) and a presenter timing
+  plan from notes word counts. GUI buttons for TOC/stats/
+  deck find/timing and bus verbs for them are still owed;
+  ROW()/COLUMN() with no argument and bracket-relative R1C1
+  ADDRESS need a host cell the evaluator does not carry and
+  are honest `#VALUE!`.
 
 What does **not** exist — no compatibility is claimed:
 

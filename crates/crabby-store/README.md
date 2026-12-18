@@ -236,6 +236,47 @@ line. The CLI `--download --install-dir` path installs into
 an arbitrary root without recording store state, so it does
 not journal. Nothing executes an installer.
 
+## Version ranges and optional dependencies (BOS refill)
+
+`src/version_range.rs` adds the layer the signed relations
+stopped short of: npm-style version ranges (comparators,
+partial/wildcard, caret/tilde with the 0.x rules, hyphen
+ranges, `||` unions, the prerelease gate) and a pure
+optional/recommended dependency planner over verified offers
+(required blocks, recommended skips with a named reason,
+optional only on opt-in, conflicts/cycles handled, download
+budget drops optional then recommended and never required).
+Ranges are not signed manifest lines yet: a publisher-declared
+range needs a new signed line kind, and GUI/bus wiring is
+still owed. Nothing here downloads or installs.
+
+## Conditional fetch, mirrors, retryable errors (Leap-18)
+
+The gated update check (`check_remote_updates_gated_report`,
+CLI `--check-updates` prints the source label) now sends
+ETag/Last-Modified validators persisted in
+`manifest-validators.txt` next to the cache, bound to the
+exact URL (validators are dropped when a redirect changes
+host). A 304 reuses the cache only after its signature
+re-verifies and the channel/freshness/anti-rollback gates
+pass; a missing/corrupt cache after a 304 triggers one
+unconditional refetch. Mirror manifest URLs
+(`CRABBY_STORE_MANIFEST_MIRRORS`, comma-separated, debug
+fixture only like the primary env pair; at most 4, each
+secure-URL validated, never the primary itself) are tried
+in order only on network or retryable (429/503/5xx)
+failures — a signature failure, malformed manifest, or
+gate refusal is a hard stop and never shops mirrors for a
+manifest that passes. Transient HTTP statuses surface as
+typed `RemoteError::Retryable` with the server's
+`Retry-After` delta-seconds when parseable; there is no
+hidden retry loop, the update scheduler decides. Agent
+facade `remote_status` reports the host-supplied config
+(primary, mirrors, source label, blockers) read-only with
+no network; bus registration is still owed. Still no
+production server or pinned key: mirrors/validators only
+matter once a host configures a real manifest URL.
+
 ## Tests
 
 ```sh

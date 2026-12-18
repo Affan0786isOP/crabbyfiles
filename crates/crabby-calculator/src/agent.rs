@@ -1000,6 +1000,97 @@ impl AgentApi {
         result
     }
 
+    /// Modular arithmetic (Leap-7): `kind` is "inverse",
+    /// "sqrt" (Tonelli-Shanks, prime modulus) or "order".
+    /// Audit records kind and modulus only.
+    pub fn modular(
+        &mut self,
+        kind: &str,
+        a: i128,
+        modulus: u64,
+        now: i64,
+    ) -> Result<Option<u64>, String> {
+        self.read_gate("modular", now)?;
+        let result = match kind {
+            "inverse" => Ok(crate::leap7::mod_inverse(a, modulus)),
+            "sqrt" => Ok(crate::leap7::mod_sqrt_prime(a, modulus)),
+            "order" => Ok(u64::try_from(a)
+                .ok()
+                .and_then(|a| crate::leap7::multiplicative_order(a, modulus))),
+            _ => Err("modular kind must be inverse, sqrt, or order".to_string()),
+        };
+        self.log(
+            now,
+            "modular",
+            format!("{kind} mod {modulus}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// String metric (Leap-7): `kind` is "levenshtein",
+    /// "damerau", "jaro_winkler" or "similarity"; returns
+    /// the value as f64. Audit records kind and input
+    /// lengths only, never the text itself.
+    pub fn string_metric(
+        &mut self,
+        kind: &str,
+        a: &str,
+        b: &str,
+        now: i64,
+    ) -> Result<Option<f64>, String> {
+        self.read_gate("string_metric", now)?;
+        let result = match kind {
+            "levenshtein" => Ok(crate::leap7::levenshtein(a, b).map(|v| v as f64)),
+            "damerau" => Ok(crate::leap7::damerau_levenshtein(a, b).map(|v| v as f64)),
+            "jaro_winkler" => Ok(crate::leap7::jaro_winkler(a, b)),
+            "similarity" => Ok(crate::leap7::edit_similarity(a, b)),
+            _ => Err(
+                "string_metric kind must be levenshtein, damerau, jaro_winkler, or similarity"
+                    .to_string(),
+            ),
+        };
+        self.log(
+            now,
+            "string_metric",
+            format!("{kind} lens {} {}", a.chars().count(), b.chars().count()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Optimal coin change (Leap-7) for a comma-separated
+    /// denomination list. Audit records counts only.
+    pub fn coin_change(
+        &mut self,
+        denominations: &str,
+        amount: u64,
+        now: i64,
+    ) -> Result<Option<Vec<u64>>, String> {
+        self.read_gate("coin_change", now)?;
+        let result = (|| {
+            if denominations.len() > 1024 {
+                return Err("denomination list too long".to_string());
+            }
+            let denoms: Vec<u64> = denominations
+                .split(',')
+                .map(|part| part.trim().parse::<u64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| "denominations must be comma-separated integers".to_string())?;
+            Ok(crate::leap7::optimal_change(&denoms, amount).map(|(_, coins)| coins))
+        })();
+        self.log(
+            now,
+            "coin_change",
+            format!("amount {amount}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without

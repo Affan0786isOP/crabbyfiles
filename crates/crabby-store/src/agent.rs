@@ -48,6 +48,7 @@ use crate::entitlement::{
     UpdateAccessPlan,
 };
 use crate::offline_bundle::{plan_offline_bundle, BundlePolicy, OfflineBundlePlan};
+use crate::remote::RemoteConfig;
 use crate::rollout_plan::{
     device_wave_decision, plan_channel_promotion, plan_rollout, DeviceWave, PromotionFacts,
     PromotionGate, PromotionPlan, RolloutPlan, RolloutSchedule, WaveOutcomes,
@@ -167,6 +168,20 @@ pub struct HealthView {
     pub blockers: Vec<String>,
 }
 
+/// Remote manifest configuration status (Leap-18).
+/// Read-only and network-free: it reports what the host
+/// configured (primary, mirrors, source label) and the
+/// honest blockers, never a guessed production server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteStatusView {
+    pub configured: bool,
+    pub source_label: Option<String>,
+    pub manifest_url: Option<String>,
+    pub mirror_urls: Vec<String>,
+    pub pinned_key_configured: bool,
+    pub blockers: Vec<String>,
+}
+
 pub struct AgentApi {
     pub catalog: Catalog,
     pub store: Store,
@@ -184,6 +199,9 @@ pub struct AgentApi {
     /// Host-supplied persisted activity journal (read-only
     /// here; the GUI/state layer records it).
     journal: Vec<crate::JournalEntry>,
+    /// Host-supplied remote manifest config (Leap-18);
+    /// `None` = no remote store configured (shipped state).
+    remote_config: Option<RemoteConfig>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
 }
@@ -203,6 +221,7 @@ impl AgentApi {
             verified_manifest: None,
             device_id: String::new(),
             journal: Vec::new(),
+            remote_config: None,
             permissions,
             audit: Vec::new(),
         }
@@ -222,6 +241,70 @@ impl AgentApi {
             String::new()
         };
         self
+    }
+
+    /// Supply the host-resolved remote manifest config for
+    /// the `remote_status` read verb. The facade itself
+    /// never fetches: update checks stay with the host's
+    /// gated path (`check_remote_updates_gated_report`).
+    pub fn with_remote_config(mut self, config: Option<RemoteConfig>) -> Self {
+        self.remote_config = config;
+        self
+    }
+
+    /// Remote configuration status (Leap-18). Read-only,
+    /// audited, no network.
+    pub fn remote_status(&mut self, now: i64) -> Result<RemoteStatusView, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "remote_status",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let mut blockers = Vec::new();
+        if self.pinned_key.is_none() {
+            blockers.push(
+                "no pinned signing key configured by host (no production key exists yet)".into(),
+            );
+        }
+        let view = match &self.remote_config {
+            Some(config) => RemoteStatusView {
+                configured: true,
+                source_label: Some(config.source_label.clone()),
+                manifest_url: Some(config.manifest_url.clone()),
+                mirror_urls: config.mirror_urls.clone(),
+                pinned_key_configured: self.pinned_key.is_some(),
+                blockers,
+            },
+            None => {
+                blockers
+                    .push("no remote store configured (no server or pinned signing key)".into());
+                RemoteStatusView {
+                    configured: false,
+                    source_label: None,
+                    manifest_url: None,
+                    mirror_urls: Vec::new(),
+                    pinned_key_configured: self.pinned_key.is_some(),
+                    blockers,
+                }
+            }
+        };
+        self.log(
+            now,
+            "remote_status",
+            format!(
+                "configured={} mirrors={}",
+                view.configured,
+                view.mirror_urls.len()
+            ),
+            true,
+            "read-only; no network fetch",
+        );
+        Ok(view)
     }
 
     /// Supply the persisted activity journal for the `history`
@@ -1355,6 +1438,13 @@ impl AgentApi {
             mk(
                 "health",
                 "Aggregate store health: counts, manifest state, blockers",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "remote_status",
+                "Remote manifest config: primary, mirrors, source label, blockers (no network)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

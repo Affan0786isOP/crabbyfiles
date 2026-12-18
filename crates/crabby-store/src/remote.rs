@@ -28,6 +28,19 @@
 //! typed by the user, which is refused if it disagrees with a pinned
 //! key once one exists.
 //!
+//! Leap-18 remote depth, still honestly gated (no server or
+//! key is invented): conditional manifest fetch
+//! (ETag/Last-Modified validators persisted next to the
+//! cache, bound to the exact URL; a 304 reuses only the
+//! signature-re-verified cache and every gate still runs),
+//! mirror fallback for network/retryable failures only
+//! (a signature or gate refusal is a hard stop, never
+//! silently retried against another mirror), and typed
+//! retryable errors (429/503 with `Retry-After`, 5xx) so
+//! the scheduler, not a hidden retry loop, decides when to
+//! try again. Validators are dropped when a redirect
+//! changes host, so they never leak to another origin.
+//!
 //! Install staging here means: verified bytes land in
 //! `<stage>/<app-id>/<version>/artifact.bin` with a marker, then
 //! [`install_staged`] moves them to
@@ -68,6 +81,15 @@ pub const STORE_MANIFEST_URL: &str = "";
 
 pub const ENV_MANIFEST_URL: &str = "CRABBY_STORE_MANIFEST_URL";
 pub const ENV_PUBKEY: &str = "CRABBY_STORE_PUBKEY";
+/// Comma-separated mirror manifest URLs (debug fixture
+/// only, like the primary env pair; each must pass the same
+/// secure-URL rules and serves the same pinned-key manifest).
+pub const ENV_MANIFEST_MIRRORS: &str = "CRABBY_STORE_MANIFEST_MIRRORS";
+/// Pinned mirror manifest URLs once a store server exists.
+/// Empty for the same reason as [`STORE_MANIFEST_URL`].
+pub const STORE_MANIFEST_MIRRORS: &[&str] = &[];
+/// Most mirrors a config may carry.
+pub const MAX_MANIFEST_MIRRORS: usize = 4;
 
 const MAX_REDIRECTS: usize = 5;
 
@@ -88,6 +110,15 @@ pub enum RemoteError {
     },
     /// The caller's progress callback asked to stop.
     Cancelled,
+    /// Transient HTTP failure (429/503/5xx): the caller /
+    /// update scheduler decides when to retry; nothing here
+    /// retries in a hidden loop. `retry_after_secs` is the
+    /// server's `Retry-After` delta-seconds when it sent a
+    /// parseable one (HTTP-date form is not guessed).
+    Retryable {
+        status: u16,
+        retry_after_secs: Option<u64>,
+    },
     /// Known disk-space shortfall at peak (staged + installed
     /// copies), refused before downloading/writing anything.
     InsufficientSpace {
@@ -113,6 +144,19 @@ impl fmt::Display for RemoteError {
                 "artifact hash mismatch (expected {expected}, got {actual}); refusing"
             ),
             RemoteError::Cancelled => write!(f, "download cancelled"),
+            RemoteError::Retryable {
+                status,
+                retry_after_secs,
+            } => match retry_after_secs {
+                Some(secs) => write!(
+                    f,
+                    "remote store temporarily unavailable (HTTP {status}); retry after {secs}s"
+                ),
+                None => write!(
+                    f,
+                    "remote store temporarily unavailable (HTTP {status}); retry later"
+                ),
+            },
             RemoteError::InsufficientSpace { needed, available } => write!(
                 f,
                 "not enough disk space: need {} at peak (staged + installed copies), only {} free; free at least {} and retry",
@@ -152,6 +196,10 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteConfig {
     pub manifest_url: String,
+    /// Mirror manifest URLs tried, in order, only when the
+    /// primary (or an earlier mirror) fails with a network
+    /// or retryable error. Same pinned key, same gates.
+    pub mirror_urls: Vec<String>,
     pub public_key: [u8; 32],
     /// Where the config came from, shown verbatim in UI/CLI so a
     /// developer fixture is never mistaken for the production store.
@@ -173,6 +221,54 @@ pub fn resolve_remote_config(
     env_pubkey_hex: Option<&str>,
     allow_env: bool,
 ) -> Result<Option<RemoteConfig>> {
+    resolve_remote_config_with_mirrors(
+        pinned_url,
+        &[],
+        pinned_key,
+        env_url,
+        env_pubkey_hex,
+        None,
+        allow_env,
+    )
+}
+
+/// Validate a mirror list against the primary URL: bounded,
+/// each a secure URL, no duplicates, never the primary
+/// itself (a "mirror" of itself only doubles the wait).
+fn validate_mirrors(primary: &str, mirrors: &[String]) -> Result<Vec<String>> {
+    if mirrors.len() > MAX_MANIFEST_MIRRORS {
+        return invalid(format!(
+            "at most {MAX_MANIFEST_MIRRORS} manifest mirrors may be configured"
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for mirror in mirrors {
+        let mirror = mirror.trim();
+        if mirror.is_empty() {
+            return invalid("manifest mirror URL must not be empty");
+        }
+        require_secure_url(mirror)?;
+        if mirror == primary || out.iter().any(|m| m == mirror) {
+            return invalid(format!("duplicate manifest mirror {mirror:?}"));
+        }
+        out.push(mirror.to_string());
+    }
+    Ok(out)
+}
+
+/// [`resolve_remote_config`] plus mirrors (Leap-18). Env
+/// mirrors are honored only with the env pair in debug
+/// builds; pinned mirrors only with a pinned primary+key.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_remote_config_with_mirrors(
+    pinned_url: &str,
+    pinned_mirrors: &[&str],
+    pinned_key: Option<[u8; 32]>,
+    env_url: Option<&str>,
+    env_pubkey_hex: Option<&str>,
+    env_mirrors: Option<&str>,
+    allow_env: bool,
+) -> Result<Option<RemoteConfig>> {
     let env_url = env_url.map(str::trim).filter(|s| !s.is_empty());
     let env_key = env_pubkey_hex.map(str::trim).filter(|s| !s.is_empty());
     if allow_env && (env_url.is_some() || env_key.is_some()) {
@@ -188,8 +284,16 @@ pub fn resolve_remote_config(
             }
         }
         require_secure_url(url)?;
+        let mirrors = match env_mirrors.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(list) => validate_mirrors(
+                url,
+                &list.split(',').map(str::to_string).collect::<Vec<_>>(),
+            )?,
+            None => Vec::new(),
+        };
         return Ok(Some(RemoteConfig {
             manifest_url: url.to_string(),
+            mirror_urls: mirrors,
             public_key: key,
             source_label: "Developer fixture manifest (environment override)".to_string(),
         }));
@@ -198,8 +302,16 @@ pub fn resolve_remote_config(
         return Ok(None);
     }
     require_secure_url(pinned_url)?;
+    let mirrors = validate_mirrors(
+        pinned_url,
+        &pinned_mirrors
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>(),
+    )?;
     Ok(Some(RemoteConfig {
         manifest_url: pinned_url.to_string(),
+        mirror_urls: mirrors,
         public_key: pinned_key.unwrap(),
         source_label: "Remote store manifest (pinned key)".to_string(),
     }))
@@ -208,11 +320,13 @@ pub fn resolve_remote_config(
 /// Config for this build: pinned constants, plus env overrides in
 /// debug builds only (release env overrides are inert by design).
 pub fn remote_config_from_env() -> Result<Option<RemoteConfig>> {
-    resolve_remote_config(
+    resolve_remote_config_with_mirrors(
         STORE_MANIFEST_URL,
+        STORE_MANIFEST_MIRRORS,
         STORE_PUBLIC_KEY,
         std::env::var(ENV_MANIFEST_URL).ok().as_deref(),
         std::env::var(ENV_PUBKEY).ok().as_deref(),
+        std::env::var(ENV_MANIFEST_MIRRORS).ok().as_deref(),
         cfg!(debug_assertions),
     )
 }
@@ -267,21 +381,111 @@ fn url_to_string(url: &Url) -> String {
 
 // ------------------------------------------------------------------- fetch
 
-/// GET with manual redirect handling: each hop is validated with
-/// [`require_secure_url`] *before* it is requested, bodies are
-/// capped at `max_bytes`, and only 2xx is success. The underlying
-/// client buffers the whole body (no streaming in `HttpClient`
-/// yet), so callers report progress as start/complete for network
-/// downloads rather than inventing intermediate numbers.
+/// HTTP cache validators for one manifest URL (Leap-18).
+/// Values are stored verbatim (quoted ETags included) but
+/// bounded and control-free, so a hostile server cannot
+/// smuggle header injection into the next request or the
+/// sidecar file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Validators {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl Validators {
+    pub fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
+    fn sanitized(value: Option<&str>) -> Option<String> {
+        let value = value?.trim();
+        if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        Some(value.to_string())
+    }
+    fn from_headers(etag: Option<&str>, last_modified: Option<&str>) -> Self {
+        Self {
+            etag: Self::sanitized(etag),
+            last_modified: Self::sanitized(last_modified),
+        }
+    }
+}
+
+/// Outcome of a conditional fetch: fresh bytes, or the
+/// server confirming the cached copy is current (304).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchOutcome {
+    Body {
+        bytes: Vec<u8>,
+        validators: Validators,
+    },
+    NotModified {
+        validators: Validators,
+    },
+}
+
+/// `Retry-After` delta-seconds, bounded to a day. The
+/// HTTP-date form returns `None` rather than guessing a
+/// clock conversion here.
+pub fn parse_retry_after(value: Option<&str>) -> Option<u64> {
+    let secs: u64 = value?.trim().parse().ok()?;
+    (secs <= 86_400).then_some(secs)
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// GET with manual redirect handling: each hop is validated
+/// with [`require_secure_url`] *before* it is requested,
+/// bodies are capped at `max_bytes`, and only 2xx is
+/// success. The underlying client buffers the whole body
+/// (no streaming in `HttpClient` yet), so callers report
+/// progress as start/complete for network downloads rather
+/// than inventing intermediate numbers.
 pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    match fetch_bytes_conditional(client, url, max_bytes, &Validators::default())? {
+        FetchOutcome::Body { bytes, .. } => Ok(bytes),
+        // No validators were sent, so a 304 is a server bug;
+        // fetch_bytes_conditional already refuses it.
+        FetchOutcome::NotModified { .. } => {
+            Err(RemoteError::Network("HTTP 304 without validators".into()))
+        }
+    }
+}
+
+/// Conditional GET (Leap-18): sends `If-None-Match` /
+/// `If-Modified-Since` from `validators`, returns
+/// [`FetchOutcome::NotModified`] on 304, and captures the
+/// response validators either way. Validators are dropped
+/// when a redirect changes host, so one origin's ETag is
+/// never presented to another. Transient statuses become
+/// [`RemoteError::Retryable`]; no retry loop lives here.
+pub fn fetch_bytes_conditional(
+    client: &HttpClient,
+    url: &str,
+    max_bytes: u64,
+    validators: &Validators,
+) -> Result<FetchOutcome> {
     let mut current = require_secure_url(url)?;
+    let original_host = current.host.clone();
+    let mut send_validators = !validators.is_empty();
     // Clone with redirects disabled; we follow them ourselves so a
     // downgrade hop is refused before any bytes are requested.
     let mut hop_client = client.clone();
     hop_client.follow_redirects = false;
     for _ in 0..=MAX_REDIRECTS {
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if send_validators {
+            if let Some(etag) = &validators.etag {
+                headers.push(("If-None-Match".into(), etag.clone()));
+            }
+            if let Some(modified) = &validators.last_modified {
+                headers.push(("If-Modified-Since".into(), modified.clone()));
+            }
+        }
         let response = hop_client
-            .get(&url_to_string(&current))
+            .request("GET", &url_to_string(&current), &headers, None)
             .map_err(|e| RemoteError::Network(e.to_string()))?;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
             let Some(location) = response.header("Location") else {
@@ -297,7 +501,35 @@ pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec
             // the downgrade guard: https -> http off-loopback dies
             // here, unfetched.
             current = require_secure_url(&url_to_string(&next))?;
+            if current.host != original_host {
+                send_validators = false;
+            }
             continue;
+        }
+        if response.status == 304 {
+            if !send_validators {
+                return Err(RemoteError::Network(format!(
+                    "HTTP 304 from {} without validators sent",
+                    url_to_string(&current)
+                )));
+            }
+            // Prefer fresh validators from the 304; fall back
+            // to the ones we sent (they just proved current).
+            let fresh =
+                Validators::from_headers(response.header("ETag"), response.header("Last-Modified"));
+            return Ok(FetchOutcome::NotModified {
+                validators: if fresh.is_empty() {
+                    validators.clone()
+                } else {
+                    fresh
+                },
+            });
+        }
+        if is_retryable_status(response.status) {
+            return Err(RemoteError::Retryable {
+                status: response.status,
+                retry_after_secs: parse_retry_after(response.header("Retry-After")),
+            });
         }
         if !response.is_success() {
             return Err(RemoteError::Network(format!(
@@ -313,7 +545,12 @@ pub fn fetch_bytes(client: &HttpClient, url: &str, max_bytes: u64) -> Result<Vec
                 url_to_string(&current)
             ));
         }
-        return Ok(response.body);
+        let validators =
+            Validators::from_headers(response.header("ETag"), response.header("Last-Modified"));
+        return Ok(FetchOutcome::Body {
+            bytes: response.body,
+            validators,
+        });
     }
     invalid("too many redirects")
 }
@@ -1045,6 +1282,72 @@ pub fn cached_manifest_epoch(cache_dir: &Path, public_key: &[u8; 32]) -> Option<
     generated_at_epoch(&manifest.generated_at)
 }
 
+const VALIDATORS_FILE: &str = "manifest-validators.txt";
+
+/// Persist validators for `url` next to the manifest cache
+/// (Leap-18), or clear them when the server sent none. The
+/// sidecar is bound to the exact URL: validators for one
+/// mirror are never presented to another.
+pub fn save_cached_validators(cache_dir: &Path, url: &str, validators: &Validators) -> Result<()> {
+    let path = cache_dir.join(VALIDATORS_FILE);
+    if validators.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fs::create_dir_all(cache_dir)?;
+    let mut text = format!("crabby-store-validators v1\nurl {url}\n");
+    if let Some(etag) = &validators.etag {
+        text.push_str(&format!("etag {etag}\n"));
+    }
+    if let Some(modified) = &validators.last_modified {
+        text.push_str(&format!("last-modified {modified}\n"));
+    }
+    write_atomic(&path, text.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Validators stored for exactly `url`. Missing, malformed,
+/// or other-URL sidecars yield empty validators (a plain
+/// unconditional fetch), never an error: validators are an
+/// optimisation, and the signature/gates decide trust.
+pub fn load_cached_validators(cache_dir: &Path, url: &str) -> Validators {
+    let Ok(text) = fs::read_to_string(cache_dir.join(VALIDATORS_FILE)) else {
+        return Validators::default();
+    };
+    if text.len() > 16 * 1024 {
+        return Validators::default();
+    }
+    let mut lines = text.lines();
+    if lines.next() != Some("crabby-store-validators v1") {
+        return Validators::default();
+    }
+    let mut stored_url: Option<String> = None;
+    let mut validators = Validators::default();
+    for line in lines {
+        let Some((key, value)) = line.split_once(' ') else {
+            return Validators::default();
+        };
+        match key {
+            "url" => stored_url = Some(value.to_string()),
+            "etag" => validators.etag = Validators::sanitized(Some(value)),
+            "last-modified" => validators.last_modified = Validators::sanitized(Some(value)),
+            _ => return Validators::default(),
+        }
+    }
+    if stored_url.as_deref() != Some(url) {
+        return Validators::default();
+    }
+    validators
+}
+
 /// Anti-rollback gate for a freshly fetched manifest against the
 /// cache: returns the epoch to record as last-seen on success.
 /// A replayed older signed manifest is refused even though its
@@ -1106,6 +1409,34 @@ pub fn gate_fetched_manifest(
     ))
 }
 
+/// Full result of a gated update check (Leap-18): which
+/// URL actually served the manifest, whether it was a 304
+/// cache confirmation, and how many mirrors were tried, so
+/// UI/CLI can label the source honestly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatedCheckReport {
+    pub manifest: Manifest,
+    pub offers: Vec<UpdateOffer>,
+    pub freshness: ManifestFreshness,
+    pub source_url: String,
+    pub not_modified: bool,
+    pub mirrors_tried: usize,
+}
+
+impl GatedCheckReport {
+    pub fn source_label(&self) -> String {
+        let mut label = if self.mirrors_tried > 0 {
+            format!("mirror {}", self.source_url)
+        } else {
+            self.source_url.clone()
+        };
+        if self.not_modified {
+            label.push_str(" (not modified; verified cache reused)");
+        }
+        label
+    }
+}
+
 /// The one update-check path GUI and CLI share: fetch + verify
 /// signature, gate on channel/freshness/anti-rollback against the
 /// on-disk cache and the persisted clock, cache the exact signed
@@ -1121,7 +1452,80 @@ pub fn check_remote_updates_gated(
     last_seen_epoch: Option<i64>,
     now_epoch: i64,
 ) -> Result<(Manifest, Vec<UpdateOffer>, ManifestFreshness)> {
-    let signed = fetch_remote_signed_manifest(client, &config.manifest_url, &config.public_key)?;
+    let report = check_remote_updates_gated_report(
+        client,
+        config,
+        installed,
+        cache_dir,
+        channel,
+        last_seen_epoch,
+        now_epoch,
+    )?;
+    Ok((report.manifest, report.offers, report.freshness))
+}
+
+/// [`check_remote_updates_gated`] with source reporting,
+/// conditional fetch and mirror fallback (Leap-18).
+///
+/// Fallback rule, deliberately narrow: only network and
+/// retryable failures move to the next mirror. A signature
+/// failure, a malformed manifest, or a gate refusal
+/// (channel/freshness/anti-rollback) is a hard stop naming
+/// the URL that produced it — silently shopping mirrors for
+/// a manifest that passes would defeat the gates. A 304
+/// reuses the cache only after its signature re-verifies
+/// and the same gates pass; a missing/corrupt cache after
+/// a 304 triggers one unconditional refetch from the same
+/// URL.
+pub fn check_remote_updates_gated_report(
+    client: &HttpClient,
+    config: &RemoteConfig,
+    installed: &[(String, Version)],
+    cache_dir: &Path,
+    channel: &Channel,
+    last_seen_epoch: Option<i64>,
+    now_epoch: i64,
+) -> Result<GatedCheckReport> {
+    let urls: Vec<&str> = std::iter::once(config.manifest_url.as_str())
+        .chain(config.mirror_urls.iter().map(|m| m.as_str()))
+        .collect();
+    let mut last_transient: Option<RemoteError> = None;
+    for (index, url) in urls.iter().enumerate() {
+        match check_one_url(
+            client,
+            url,
+            config,
+            installed,
+            cache_dir,
+            channel,
+            last_seen_epoch,
+            now_epoch,
+        ) {
+            Ok(mut report) => {
+                report.mirrors_tried = index;
+                return Ok(report);
+            }
+            Err(e @ (RemoteError::Network(_) | RemoteError::Retryable { .. })) => {
+                last_transient = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_transient.unwrap_or(RemoteError::NotConfigured))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_one_url(
+    client: &HttpClient,
+    url: &str,
+    config: &RemoteConfig,
+    installed: &[(String, Version)],
+    cache_dir: &Path,
+    channel: &Channel,
+    last_seen_epoch: Option<i64>,
+    now_epoch: i64,
+) -> Result<GatedCheckReport> {
     // An expired or tampered cache must not brick the check: the
     // fresh manifest is gated against the persisted clock and,
     // when the cache signature still verifies, its epoch too.
@@ -1130,6 +1534,59 @@ pub fn check_remote_updates_gated(
         .flatten();
     let cache_epoch = cached_manifest_epoch(cache_dir, &config.public_key);
     let effective_last_seen = [last_seen_epoch, cache_epoch].into_iter().flatten().max();
+
+    let validators = load_cached_validators(cache_dir, url);
+    // Only offer validators when a verified cache exists to
+    // fall back on; otherwise a 304 would have nothing to
+    // reuse and only cost a refetch.
+    let offer = if cached.is_some() {
+        validators.clone()
+    } else {
+        Validators::default()
+    };
+    let outcome = fetch_bytes_conditional(client, url, MAX_MANIFEST_BYTES as u64, &offer)?;
+    let (signed, fresh_validators, not_modified) = match outcome {
+        FetchOutcome::Body { bytes, validators } => {
+            let text = std::str::from_utf8(&bytes)
+                .map_err(|_| RemoteError::Invalid("manifest is not UTF-8".into()))?;
+            let signed = SignedManifest::parse(text)?;
+            signed.verify(&config.public_key)?;
+            (signed, validators, false)
+        }
+        FetchOutcome::NotModified { validators } => {
+            match load_cached_manifest(cache_dir, &config.public_key, now_epoch, last_seen_epoch) {
+                Ok(Some(cached)) => {
+                    // Rebuild the signed envelope view from
+                    // the verified cache manifest; gates
+                    // below still run in full.
+                    let freshness = gate_fetched_manifest(
+                        &cached.manifest,
+                        None,
+                        effective_last_seen,
+                        channel,
+                        now_epoch,
+                    )?;
+                    save_cached_validators(cache_dir, url, &validators)?;
+                    let offers = check_updates(installed, &cached.manifest);
+                    return Ok(GatedCheckReport {
+                        manifest: cached.manifest,
+                        offers,
+                        freshness,
+                        source_url: url.to_string(),
+                        not_modified: true,
+                        mirrors_tried: 0,
+                    });
+                }
+                _ => {
+                    // 304 but no usable cache (deleted or
+                    // corrupt since validators were stored):
+                    // one unconditional refetch, same URL.
+                    let signed = fetch_remote_signed_manifest(client, url, &config.public_key)?;
+                    (signed, Validators::default(), false)
+                }
+            }
+        }
+    };
     let freshness = gate_fetched_manifest(
         &signed.manifest,
         cached.as_ref().map(|c| &c.manifest),
@@ -1138,8 +1595,16 @@ pub fn check_remote_updates_gated(
         now_epoch,
     )?;
     save_cached_manifest(cache_dir, &signed)?;
+    save_cached_validators(cache_dir, url, &fresh_validators)?;
     let offers = check_updates(installed, &signed.manifest);
-    Ok((signed.manifest, offers, freshness))
+    Ok(GatedCheckReport {
+        manifest: signed.manifest,
+        offers,
+        freshness,
+        source_url: url.to_string(),
+        not_modified,
+        mirrors_tried: 0,
+    })
 }
 
 /// Remove a real installed artifact (`<install>/<app>/<version>/`).
@@ -1475,6 +1940,7 @@ mod tests {
         ]);
         let config = RemoteConfig {
             manifest_url: format!("{}/manifest.txt", fx.base),
+            mirror_urls: Vec::new(),
             public_key: pubkey(),
             source_label: "fixture".into(),
         };
@@ -1878,5 +2344,305 @@ mod tests {
         assert!(parse_marker(&dup, "crabby-store-staged v1").is_err());
         let unknown = format!("{good}evil: 1\n");
         assert!(parse_marker(&unknown, "crabby-store-staged v1").is_err());
+    }
+
+    /// Header-aware loopback fixture (Leap-18): routes carry
+    /// extra response headers, requests are recorded whole
+    /// so conditional headers can be asserted.
+    struct HeaderFixture {
+        base: String,
+        routes: Arc<Mutex<Vec<(String, u16, Vec<u8>, Vec<(String, String)>)>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn header_fixture(requests: usize) -> HeaderFixture {
+        let routes: Arc<Mutex<Vec<(String, u16, Vec<u8>, Vec<(String, String)>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shared, shared_seen) = (routes.clone(), seen.clone());
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                shared_seen.lock().unwrap().push(request);
+                // Conditional request with our ETag: 304.
+                let (status, body, headers) = shared
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(p, _, _, _)| *p == path)
+                    .map(|(_, s, b, h)| (*s, b.clone(), h.clone()))
+                    .unwrap_or((404, Vec::new(), Vec::new()));
+                let mut head = format!(
+                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (name, value) in &headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        HeaderFixture {
+            base: format!("http://{addr}"),
+            routes,
+            requests: seen,
+        }
+    }
+
+    fn gated_config(primary: String, mirrors: Vec<String>) -> RemoteConfig {
+        RemoteConfig {
+            manifest_url: primary,
+            mirror_urls: mirrors,
+            public_key: pubkey(),
+            source_label: "test fixture".into(),
+        }
+    }
+
+    #[test]
+    fn conditional_fetch_304_retryable_and_validators_sidecar() {
+        let fx = header_fixture(4);
+        let manifest = manifest_text(vec![entry_for("artifacts/a.bin".into(), b"artifact")]);
+        fx.routes.lock().unwrap().push((
+            "/manifest.txt".into(),
+            200,
+            manifest.clone().into_bytes(),
+            vec![("ETag".into(), "\"v1\"".into())],
+        ));
+        fx.routes.lock().unwrap().push((
+            "/not-modified".into(),
+            304,
+            Vec::new(),
+            vec![("ETag".into(), "\"v1\"".into())],
+        ));
+        fx.routes.lock().unwrap().push((
+            "/busy".into(),
+            503,
+            Vec::new(),
+            vec![("Retry-After".into(), "120".into())],
+        ));
+        fx.routes
+            .lock()
+            .unwrap()
+            .push(("/gone".into(), 404, Vec::new(), Vec::new()));
+        let client = HttpClient::default();
+        // First fetch captures the ETag.
+        let outcome = fetch_bytes_conditional(
+            &client,
+            &format!("{}/manifest.txt", fx.base),
+            MAX_MANIFEST_BYTES as u64,
+            &Validators::default(),
+        )
+        .unwrap();
+        let FetchOutcome::Body { validators, .. } = outcome else {
+            panic!("expected body");
+        };
+        assert_eq!(validators.etag.as_deref(), Some("\"v1\""));
+        // Conditional fetch sends If-None-Match, gets 304.
+        let outcome = fetch_bytes_conditional(
+            &client,
+            &format!("{}/not-modified", fx.base),
+            MAX_MANIFEST_BYTES as u64,
+            &validators,
+        )
+        .unwrap();
+        assert!(matches!(outcome, FetchOutcome::NotModified { .. }));
+        let requests = fx.requests.lock().unwrap().clone();
+        assert!(
+            requests[1].contains("If-None-Match: \"v1\""),
+            "{}",
+            requests[1]
+        );
+        // 503 + Retry-After is typed retryable, not a string.
+        let err = fetch_bytes(&client, &format!("{}/busy", fx.base), 1024).unwrap_err();
+        assert_eq!(
+            err,
+            RemoteError::Retryable {
+                status: 503,
+                retry_after_secs: Some(120)
+            }
+        );
+        assert!(err.to_string().contains("retry after 120s"), "{err}");
+        // 404 stays a plain network error.
+        let err = fetch_bytes(&client, &format!("{}/gone", fx.base), 1024).unwrap_err();
+        assert!(matches!(err, RemoteError::Network(_)), "{err}");
+        assert_eq!(parse_retry_after(Some("60")), Some(60));
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(parse_retry_after(Some("999999")), None);
+        // Sidecar is bound to the exact URL.
+        let dir = temp_dir("validators");
+        let url = format!("{}/manifest.txt", fx.base);
+        save_cached_validators(&dir, &url, &validators).unwrap();
+        assert_eq!(load_cached_validators(&dir, &url), validators);
+        assert!(load_cached_validators(&dir, "http://127.0.0.1/other").is_empty());
+        save_cached_validators(&dir, &url, &Validators::default()).unwrap();
+        assert!(load_cached_validators(&dir, &url).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gated_check_304_reuses_verified_cache_and_mirror_fallback() {
+        let dir = temp_dir("gated304");
+        let cache = dir.join("cache");
+        let gen = generated_at_epoch("2026-12-15T00:00:00Z").unwrap();
+        let manifest = manifest_text(vec![entry_for("artifacts/a.bin".into(), b"artifact")]);
+        // Primary 503s, mirror serves with an ETag; then a
+        // second check against the mirror URL 304s.
+        let fx = header_fixture(3);
+        fx.routes.lock().unwrap().push((
+            "/primary".into(),
+            503,
+            Vec::new(),
+            vec![("Retry-After".into(), "30".into())],
+        ));
+        fx.routes.lock().unwrap().push((
+            "/mirror".into(),
+            200,
+            manifest.clone().into_bytes(),
+            vec![("ETag".into(), "\"m1\"".into())],
+        ));
+        fx.routes.lock().unwrap().push((
+            "/mirror304".into(),
+            304,
+            Vec::new(),
+            vec![("ETag".into(), "\"m1\"".into())],
+        ));
+        let client = HttpClient::default();
+        let config = gated_config(
+            format!("{}/primary", fx.base),
+            vec![format!("{}/mirror", fx.base)],
+        );
+        let report = check_remote_updates_gated_report(
+            &client,
+            &config,
+            &[],
+            &cache,
+            &Channel::Stable,
+            None,
+            gen + 60,
+        )
+        .unwrap();
+        assert_eq!(report.mirrors_tried, 1);
+        assert!(!report.not_modified);
+        assert!(
+            report.source_label().contains("mirror"),
+            "{}",
+            report.source_label()
+        );
+        // Validators were stored for the mirror URL.
+        let stored = load_cached_validators(&cache, &format!("{}/mirror", fx.base));
+        assert_eq!(stored.etag.as_deref(), Some("\"m1\""));
+        // Re-point primary at the 304 route with the same
+        // validators bound to that URL: cache is reused
+        // after re-verification + gates.
+        let url304 = format!("{}/mirror304", fx.base);
+        save_cached_validators(&cache, &url304, &stored).unwrap();
+        let config = gated_config(url304, Vec::new());
+        let report = check_remote_updates_gated_report(
+            &client,
+            &config,
+            &[],
+            &cache,
+            &Channel::Stable,
+            Some(gen),
+            gen + 120,
+        )
+        .unwrap();
+        assert!(report.not_modified);
+        assert!(report.source_label().contains("not modified"));
+        assert_eq!(report.manifest.entries.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gated_check_signature_failure_never_shops_mirrors() {
+        let dir = temp_dir("gatedsig");
+        let cache = dir.join("cache");
+        let gen = generated_at_epoch("2026-12-15T00:00:00Z").unwrap();
+        let good = manifest_text(vec![entry_for("artifacts/a.bin".into(), b"artifact")]);
+        let tampered = good.replace("0.1.4", "9.9.9");
+        // Only one request is served: if the checker fell
+        // through to the mirror after the signature failure
+        // it would hang/fail differently; the mirror route
+        // exists but must not be fetched.
+        let fx = header_fixture(1);
+        fx.routes
+            .lock()
+            .unwrap()
+            .push(("/primary".into(), 200, tampered.into_bytes(), Vec::new()));
+        fx.routes
+            .lock()
+            .unwrap()
+            .push(("/mirror".into(), 200, good.into_bytes(), Vec::new()));
+        let client = HttpClient::default();
+        let config = gated_config(
+            format!("{}/primary", fx.base),
+            vec![format!("{}/mirror", fx.base)],
+        );
+        let err = check_remote_updates_gated_report(
+            &client,
+            &config,
+            &[],
+            &cache,
+            &Channel::Stable,
+            None,
+            gen + 60,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemoteError::BadSignature), "{err}");
+        assert_eq!(fx.requests.lock().unwrap().len(), 1, "mirror not fetched");
+        // Mirror config validation.
+        let key_hex = hex_encode(&pubkey());
+        assert!(
+            resolve_remote_config_with_mirrors(
+                "",
+                &[],
+                None,
+                Some("https://example.invalid/m"),
+                Some(&key_hex),
+                Some("https://example.invalid/m"),
+                true,
+            )
+            .is_err(),
+            "mirror equal to primary refused"
+        );
+        assert!(
+            resolve_remote_config_with_mirrors(
+                "",
+                &[],
+                None,
+                Some("https://example.invalid/m"),
+                Some(&key_hex),
+                Some("http://example.invalid/m2"),
+                true,
+            )
+            .is_err(),
+            "plain-http mirror refused"
+        );
+        let cfg = resolve_remote_config_with_mirrors(
+            "",
+            &[],
+            None,
+            Some("https://example.invalid/m"),
+            Some(&key_hex),
+            Some("https://mirror.invalid/m,https://mirror2.invalid/m"),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.mirror_urls.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

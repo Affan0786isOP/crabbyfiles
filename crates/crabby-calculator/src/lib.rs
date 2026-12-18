@@ -27,6 +27,11 @@
 //! and day-count conventions, geometry/geodesy, checksums and
 //! programmer helpers, and closure-based solvers.
 //!
+//! Leap-7 adds `leap7`: quaternion algebra/rotation, dual
+//! numbers (forward-mode autodiff), modular arithmetic
+//! depth, Diophantine/DP helpers, a simplex LP solver,
+//! fuzzy numbers, exact combinatorics, and string metrics.
+//!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
 //! library facade, not a network endpoint.
@@ -38,6 +43,7 @@ pub mod calc;
 pub mod convert;
 pub mod engine;
 pub mod graph;
+pub mod leap7;
 pub mod numeric;
 pub mod persist;
 pub mod strings;
@@ -126,3 +132,18 @@ pub fn now_unix() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
+
+pub use leap7::{
+    bell_number, carmichael_lambda, catalan_number, coin_system_is_canonical, damerau_levenshtein,
+    derangements, derivative_of, directional_derivative, edit_similarity, equal_partition,
+    eulerian_number, extended_gcd, frobenius_number, gradient_of, greedy_change, hamming_distance,
+    harmonic_fraction, jaro, jaro_winkler, knapsack01, legendre_symbol, levenshtein,
+    linear_congruence, linear_diophantine, longest_common_subsequence,
+    longest_increasing_subsequence, mod_add, mod_inverse, mod_mul, mod_norm, mod_pow,
+    mod_sqrt_prime, mod_sub, multiplicative_order, optimal_change, partition_count,
+    primitive_root_prime, quadratic_residues, simplex_max, stirling_first_unsigned,
+    stirling_second, subset_sum, DiophantineSolution, Dual, LpSolution, LpStatus, Quaternion,
+    TrapezoidalFuzzy, TriangularFuzzy, MAX_COIN_AMOUNT, MAX_COMBINATORIC_N, MAX_DENOMINATIONS,
+    MAX_DP_CAPACITY, MAX_DP_ITEMS, MAX_GRADIENT_DIM, MAX_LP_DIM, MAX_METRIC_CHARS, MAX_MODULUS,
+    MAX_MOD_SQRT_PRIME,
+};
