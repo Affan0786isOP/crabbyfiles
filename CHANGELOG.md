@@ -7,6 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup Leap-1 finalization (2026-12-17)
+- **Manifest**: hand-written long description, expanded
+  keywords/honest limits, generated listing/website JSON
+  (`apps/backup/generated/`); validator clean.
+- **i18n**: catalog 44 to 161 labels en/es/fr/de (panels,
+  detail/stat cards, restore/health dialogs, editor, status,
+  AT labels), strict `--locale <tag>` (error on unshipped
+  catalog, beats env), `--version`.
+- **Agent**: `backup.health` / `backup.compare` /
+  `backup.gc_plan` / `backup.retention_plan` read verbs
+  (audited, plan-only where destructive; catalog 392 to 396,
+  17 backup verbs on the bus).
+- **Restore-safety hardening**: linear-time bounded manifest
+  parse (hash-set duplicate/namespace checks, size/record/
+  header/path caps, bounded manifest reads at every entry
+  point), `execute_restore` manifest cross-check for every
+  action plus snapshot id, bounded history tail read,
+  symlink-refusing history append, owner-only jobs file.
+
 ### Media/PDF hardening bundle (2026-12-17)
 - **Media**: subtitle NaN/inf/negative timestamps rejected
   (SRT/VTT/ASS, `total_cmp` sorts — hostile sidecar no longer

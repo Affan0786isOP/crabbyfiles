@@ -29,10 +29,12 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::integrity::verify_chain;
+use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::{
-    apply_retention, execute_restore, list_snapshots, load_history, plan_restore, run_backup,
-    verify_snapshot, BackupJob, ConflictPolicy, HistoryEntry, JobDraft, RestorePlan, RestoreReport,
-    RunReport, VerifyReport,
+    apply_retention, compare_snapshots, execute_restore, list_snapshots, load_history, plan_gc,
+    plan_restore, run_backup, verify_snapshot, BackupJob, ConflictPolicy, GcPlan, GfsDecision,
+    HistoryEntry, JobDraft, RestorePlan, RestoreReport, RunReport, SnapshotDiff, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,6 +116,26 @@ pub struct RestorePlanSummary {
     pub writable_bytes: u64,
 }
 
+/// Read-only health summary for one job: schedule due state,
+/// snapshot count/latest, and parent-chain soundness. No paths.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthView {
+    pub job_id: String,
+    pub enabled: bool,
+    pub due_state: String,
+    pub due_label: String,
+    pub missed_occurrences: u32,
+    pub next_run_unix: Option<u64>,
+    pub last_success_unix: Option<u64>,
+    pub snapshots: usize,
+    pub latest_snapshot_id: Option<String>,
+    pub latest_files: usize,
+    pub latest_bytes: u64,
+    pub chain_sound: bool,
+    pub chain_issues: usize,
+    pub chain_warnings: usize,
+}
+
 pub struct AgentApi {
     pub jobs: Vec<BackupJob>,
     pending_restore: Option<RestorePlan>,
@@ -191,6 +213,142 @@ impl AgentApi {
         let mut entries = load_history(&self.job(job_id)?.job_dir());
         entries.truncate(500);
         Ok(entries)
+    }
+
+    fn read_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read backup jobs".into());
+        }
+        Ok(())
+    }
+
+    /// Schedule/chain/latest-snapshot health for one job.
+    /// Read-only; audited like verify.
+    pub fn health(&mut self, job_id: &str, now: i64) -> Result<HealthView, String> {
+        self.read_gate("health", now)?;
+        let job = self.job(job_id)?.clone();
+        let snapshots = list_snapshots(&job);
+        let history = load_history(&job.job_dir());
+        let last_success = last_success_from_history(&history, &job.id);
+        let due = assess_job(&job, last_success, now.max(0) as u64, 3600);
+        let chain = verify_chain(&job);
+        let latest = snapshots.last();
+        let view = HealthView {
+            job_id: job.id.clone(),
+            enabled: job.enabled,
+            due_state: format!("{:?}", due.state),
+            due_label: due.label(),
+            missed_occurrences: due.missed_occurrences,
+            next_run_unix: due.next_run_unix,
+            last_success_unix: last_success,
+            snapshots: snapshots.len(),
+            latest_snapshot_id: latest.map(|s| s.id.clone()),
+            latest_files: latest.map(|s| s.manifest.files.len()).unwrap_or(0),
+            latest_bytes: latest.map(|s| s.manifest.total_bytes()).unwrap_or(0),
+            chain_sound: chain.is_sound(),
+            chain_issues: chain.issues.len(),
+            chain_warnings: chain.warnings.len(),
+        };
+        self.log(
+            now,
+            "health",
+            format!(
+                "{job_id}: {} snapshot(s), due {}, chain {} issue(s)",
+                view.snapshots, view.due_state, view.chain_issues
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(view)
+    }
+
+    /// Manifest-deep diff of two snapshots of one job (Verify is
+    /// the re-hash check). Read-only; audited.
+    pub fn compare(
+        &mut self,
+        job_id: &str,
+        from_snapshot_id: &str,
+        to_snapshot_id: &str,
+        now: i64,
+    ) -> Result<SnapshotDiff, String> {
+        self.read_gate("compare", now)?;
+        let from = self.snapshot_dir(job_id, from_snapshot_id)?;
+        let to = self.snapshot_dir(job_id, to_snapshot_id)?;
+        match compare_snapshots(&from, &to) {
+            Ok(diff) => {
+                self.log(
+                    now,
+                    "compare",
+                    format!("{job_id}: {}", diff.summary()),
+                    true,
+                    "no state changed",
+                );
+                Ok(diff)
+            }
+            Err(e) => {
+                self.log(now, "compare", format!("{job_id}: {e}"), false, "no state changed");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Chunk garbage-collection plan. Plan only: executing GC
+    /// stays a local CLI/GUI action, never an agent verb.
+    pub fn gc_plan(&mut self, job_id: &str, now: i64) -> Result<GcPlan, String> {
+        self.read_gate("gc_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        match plan_gc(&job) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "gc_plan",
+                    format!("{job_id}: {}", plan.summary()),
+                    true,
+                    "plan only; nothing deleted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(now, "gc_plan", format!("{job_id}: {e}"), false, "no state changed");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// GFS retention plan (default policy) with a reason per kept
+    /// snapshot. Plan only; pruning is `apply_retention` behind
+    /// its separate grant + confirmation.
+    pub fn retention_plan(
+        &mut self,
+        job_id: &str,
+        now: i64,
+    ) -> Result<Vec<GfsDecision>, String> {
+        self.read_gate("retention_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let stamps: Vec<(String, u64)> = list_snapshots(&job)
+            .iter()
+            .map(|s| (s.id.clone(), s.manifest.created_unix))
+            .collect();
+        let decisions = plan_gfs_retention(&stamps, &GfsPolicy::default(), now.max(0) as u64);
+        let prune = decisions.iter().filter(|d| !d.keep).count();
+        self.log(
+            now,
+            "retention_plan",
+            format!(
+                "{job_id}: {} snapshot(s), {prune} prunable under GFS default",
+                decisions.len()
+            ),
+            true,
+            "plan only; nothing deleted",
+        );
+        Ok(decisions)
     }
 
     /// Re-hash a snapshot. Read-only, but touches every backed-up
@@ -367,6 +525,34 @@ impl AgentApi {
             mk(
                 "plan_restore",
                 "Plan a restore, writes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "health",
+                "Schedule due state, latest snapshot, chain soundness",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "compare",
+                "Manifest diff of two snapshots (audited)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "gc_plan",
+                "Chunk GC plan only; deletes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "retention_plan",
+                "GFS retention plan only; deletes nothing",
                 self.permissions.can_read,
                 false,
                 read_reason,
@@ -795,6 +981,53 @@ mod tests {
         assert!(api.execute_restore(true, 1_700_000_001).is_err());
         assert!(api.apply_retention(&id, true, 1_700_000_002).is_err());
         assert_eq!(api.audit().len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leap1_health_compare_gc_and_retention_plans_are_read_only() {
+        let (root, job) = setup("leap1-read");
+        let id = job.id.clone();
+        let mut api = AgentApi::new(
+            vec![job],
+            AgentPermissions {
+                can_control: true,
+                ..AgentPermissions::default()
+            },
+        );
+        let first = api.run_backup(&id, true, 1_700_000_000).unwrap();
+        std::fs::write(root.join("src/a.txt"), b"alpha changed").unwrap();
+        let second = api.run_backup(&id, true, 1_700_086_400).unwrap();
+        let health = api.health(&id, 1_700_086_500).unwrap();
+        assert_eq!(health.snapshots, 2);
+        assert_eq!(health.latest_snapshot_id.as_deref(), Some(second.snapshot_id.as_str()));
+        assert!(health.chain_sound);
+        let diff = api
+            .compare(&id, &first.snapshot_id, &second.snapshot_id, 1_700_086_501)
+            .unwrap();
+        assert_eq!(diff.changed.len(), 1);
+        let gc = api.gc_plan(&id, 1_700_086_502).unwrap();
+        assert_eq!(gc.snapshots_scanned, 2);
+        assert!(gc.missing_referenced.is_empty());
+        let plan = api.retention_plan(&id, 1_700_086_503).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert!(plan.iter().all(|d| d.keep), "newest + keep-last: {plan:?}");
+        // Plans deleted nothing; unknown ids refused.
+        assert_eq!(api.list_snapshots(&id).unwrap().len(), 2);
+        assert!(api.health("nope", 1).is_err());
+        assert!(api.compare(&id, "nope", &second.snapshot_id, 1).is_err());
+        // Read gate: no can_read, no health/compare/plans.
+        let mut blind = AgentApi::new(
+            api.jobs.clone(),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(blind.health(&id, 1).is_err());
+        assert!(blind.gc_plan(&id, 1).is_err());
+        assert!(blind.retention_plan(&id, 1).is_err());
+        assert!(api.actions().iter().any(|a| a.name == "health" && a.allowed));
         let _ = std::fs::remove_dir_all(&root);
     }
 
