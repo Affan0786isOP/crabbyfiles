@@ -54,8 +54,9 @@ use crabby_compat::vfio::{
 };
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
-    build_vm_plan_with_iommu, detect_qemu, detect_virtiofsd, ClipboardPolicy, FirmwareSpec,
-    GuestOs, HostCaps, LookingGlassVm, SeamlessVmSpec, SharedFolder, SharedFolderBackend, VmState,
+    build_vm_plan_with_iommu, detect_qemu, detect_virtiofsd, qemu_bound_socket_problems,
+    ClipboardPolicy, FirmwareSpec, GuestOs, HostCaps, LookingGlassVm, SeamlessVmSpec, SharedFolder,
+    SharedFolderBackend, VmState,
 };
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
@@ -2236,6 +2237,20 @@ fn main() -> ExitCode {
                         );
                         return ExitCode::from(1);
                     }
+                }
+            }
+            if mode == ExecMode::Execute {
+                // QEMU binds the QMP/SPICE sockets itself and may
+                // unlink whatever already sits at those paths.
+                // Refuse an occupied path before spawning anything,
+                // matching the swtpm/guest-agent existing-socket
+                // refusal; plan-time validation only warns.
+                let problems = qemu_bound_socket_problems(&spec);
+                if !problems.is_empty() {
+                    for p in &problems {
+                        eprintln!("refused: {p}");
+                    }
+                    return ExitCode::from(1);
                 }
             }
             let host = HostCaps::probe(&roots.path_dirs);

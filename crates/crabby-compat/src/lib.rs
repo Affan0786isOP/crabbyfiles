@@ -138,9 +138,9 @@ pub use virtio_serial::{
 };
 pub use vm::{
     build_vm_plan, build_vm_plan_with_iommu, detect_qemu, detect_virtiofsd, hypervisor_caps,
-    preferred_hypervisor, snapshot_plan_allowed, validate_vm_spec, virtiofs_socket_path,
-    ClipboardPolicy, FirmwareSpec, GuestOs, GuestWindowState, HostCaps, HostOs,
-    HypervisorAvailability, HypervisorCap, HypervisorKind, LookingGlassVm, SeamlessVmSpec,
+    preferred_hypervisor, qemu_bound_socket_problems, snapshot_plan_allowed, validate_vm_spec,
+    virtiofs_socket_path, ClipboardPolicy, FirmwareSpec, GuestOs, GuestWindowState, HostCaps,
+    HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind, LookingGlassVm, SeamlessVmSpec,
     SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
 pub use vmimage::{

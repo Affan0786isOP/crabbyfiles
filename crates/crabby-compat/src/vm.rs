@@ -455,6 +455,32 @@ fn socket_parent_problem(label: &str, socket: &std::path::Path) -> Option<String
     None
 }
 
+/// Execute-time refusal for QEMU-bound socket paths (QMP,
+/// SPICE) that already exist. Plan-time validation only warns,
+/// but handing an occupied path to QEMU risks it unlinking and
+/// replacing whatever sits there — a regular file is deleted, a
+/// live VM's QMP socket is stolen. The swtpm supervisor and the
+/// guest-agent bind already refuse an existing socket path and
+/// never replace it; the sockets QEMU itself binds get the same
+/// rule before spawn. The guest-agent socket is exempt: QEMU
+/// connects to it (`server=off`), so it must already exist, and
+/// the TPM socket is the swtpm supervisor's to refuse.
+pub fn qemu_bound_socket_problems(spec: &SeamlessVmSpec) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (label, socket) in [("QMP", &spec.qmp_socket), ("SPICE", &spec.spice_socket)] {
+        if let Some(socket) = socket {
+            if socket.symlink_metadata().is_ok() {
+                problems.push(format!(
+                    "{label} socket path {} already exists; refusing to let QEMU \
+                     replace it — remove a stale socket first",
+                    socket.display()
+                ));
+            }
+        }
+    }
+    problems
+}
+
 pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation {
     let mut v = VmValidation::default();
     if spec.name.trim().is_empty() {
@@ -2431,6 +2457,39 @@ mod tests {
         }
         // Nothing was created in the link target.
         assert!(!victim.join("vm.sock").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qemu_bound_socket_problems_refuse_existing_paths() {
+        // vm-run --execute must not hand QEMU an occupied
+        // QMP/SPICE socket path to unlink and replace; the
+        // guest-agent socket (QEMU connects) and TPM socket
+        // (swtpm supervisor refuses) are not this check's job.
+        let base =
+            std::env::temp_dir().join(format!("crabby-vm-sock-exists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let qmp = base.join("qmp.sock");
+        let spice = base.join("spice.sock");
+        let guest = base.join("guest.sock");
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.qmp_socket = Some(qmp.clone());
+        spec.spice_socket = Some(spice.clone());
+        spec.guest_agent_socket = Some(guest.clone());
+        // Nothing there yet: no problems.
+        assert!(qemu_bound_socket_problems(&spec).is_empty());
+        // A regular file at the QMP path and a dangling symlink
+        // at the SPICE path are both refused, victim intact.
+        std::fs::write(&qmp, b"victim").unwrap();
+        std::os::unix::fs::symlink(base.join("gone"), &spice).unwrap();
+        std::fs::write(&guest, b"served").unwrap();
+        let problems = qemu_bound_socket_problems(&spec);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("QMP"), "{problems:?}");
+        assert!(problems[1].contains("SPICE"), "{problems:?}");
+        assert_eq!(std::fs::read(&qmp).unwrap(), b"victim");
+        assert!(spice.symlink_metadata().unwrap().file_type().is_symlink());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

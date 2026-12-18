@@ -524,6 +524,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   planned by default; QEMU creates the file at start (parent
   directory must exist) and its filesystem permissions are
   the only access control, since QMP has no authentication.
+  `vm-run --execute` refuses when a file already sits at the
+  QMP or SPICE socket path rather than letting QEMU unlink and
+  replace it (plan-time validation only warns), matching the
+  swtpm/guest-agent existing-socket refusal.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
