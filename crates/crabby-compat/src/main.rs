@@ -23,6 +23,7 @@ use crabby_compat::probe::{plan_version_probe, read_proton_version_file};
 use crabby_compat::profile::profile_templates;
 use crabby_compat::qmp::{parse_message, parse_outbound, QmpCommand, QmpSession};
 use crabby_compat::vfio::{plan_passthrough, probe_iommu_groups, PassthroughRequest, PciAddress};
+use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
     build_vm_plan, detect_qemu, ClipboardPolicy, GuestOs, HostCaps, SeamlessVmSpec, VmState,
 };
@@ -39,7 +40,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -709,6 +710,63 @@ fn main() -> ExitCode {
             // against the protocol + default clipboard policy.
             // No socket is opened and nothing is spawned; this
             // is the host-side contract check only.
+            if args.get(1).map(String::as_str) == Some("channel-plan") {
+                // virtio-serial fragments connecting a guest
+                // agent to the host socket; dry-run only.
+                let mut req = VirtioSerialRequest::default();
+                let mut seen: Vec<&str> = Vec::new();
+                let mut i = 2;
+                while i < args.len() {
+                    let flag = args[i].as_str();
+                    if seen.contains(&flag) {
+                        eprintln!("repeated flag {flag}");
+                        return usage();
+                    }
+                    seen.push(flag);
+                    let value = args.get(i + 1).filter(|v| !v.starts_with("--")).cloned();
+                    match flag {
+                        "--guest" => {
+                            match value.as_deref() {
+                                Some("windows") => req.guest = GuestOs::Windows,
+                                Some("linux") => req.guest = GuestOs::Linux,
+                                _ => return usage(),
+                            }
+                            i += 1;
+                        }
+                        "--socket" => {
+                            let Some(p) = value else { return usage() };
+                            req.socket_path = PathBuf::from(p);
+                            i += 1;
+                        }
+                        other => {
+                            eprintln!("unknown flag {other}");
+                            return usage();
+                        }
+                    }
+                    i += 1;
+                }
+                return match plan_virtio_serial(&req) {
+                    Ok(plan) => {
+                        for fragment in &plan.qemu_fragments {
+                            println!("qemu: {fragment}");
+                        }
+                        for step in &plan.steps {
+                            println!("  step: {step}");
+                        }
+                        for warning in &plan.warnings {
+                            println!("  warning: {warning}");
+                        }
+                        println!("dry run: nothing was spawned or bound");
+                        ExitCode::SUCCESS
+                    }
+                    Err(errors) => {
+                        for e in &errors {
+                            eprintln!("refused: {e}");
+                        }
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if args.get(1).map(String::as_str) != Some("check") || args.len() != 3 {
                 return usage();
             }

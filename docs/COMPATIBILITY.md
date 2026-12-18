@@ -180,7 +180,12 @@ gaming import <settings.txt> [--program <exe>] |
   `guest-agent check <capture.bin>` CLI) — but there is no
   socket, no guest binary, and no live channel; a real
   transport (virtio-serial / vdagent-style) and the guest-side
-  agent remain owed. Snapshot reconciliation against a
+  agent remain owed. The virtio-serial wiring is planned
+  (`virtio_serial.rs`, CLI `guest-agent channel-plan`): chardev
+  Unix-socket + virtio-serial-pci + virtserialport
+  (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
+  validation and per-OS guest steps — dry-run only, no QEMU
+  spawned and no live channel verified. Snapshot reconciliation against a
   saved `qemu-img snapshot -l` listing is implemented
   (`image reconcile`, dry-run unless `--write`): discovered
   internal snapshots are added with parent unknown (the listing
