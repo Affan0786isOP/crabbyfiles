@@ -76,6 +76,8 @@ const MAX_IMPORT_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMPORT_ATTACHMENTS_TOTAL: usize = 10_000;
 const MAX_IMPORT_ATTACHMENT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_EXPORT_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXPORT_ATTACHMENTS_TOTAL: usize = 10_000;
+const MAX_EXPORT_ATTACHMENT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn check_len(what: &str, value: &str, max: usize) -> Result<()> {
     if value.len() > max {
@@ -178,22 +180,81 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Open a regular file without a metadata/open race: on Unix
+/// `O_NONBLOCK` makes opening a swapped-in FIFO return instead
+/// of blocking, `O_NOFOLLOW` (when `follow` is false) refuses a
+/// swapped-in symlink at open time rather than trusting an
+/// earlier `symlink_metadata`, and the opened handle is
+/// re-checked with fstat. Harmless for regular files.
+pub(crate) fn open_regular(path: &Path, follow: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK | O_NOFOLLOW values differ by OS family.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (nonblock, nofollow) = (0o4000, 0o400000);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        let (nonblock, nofollow) = (0x0004, 0x0100);
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        let (nonblock, nofollow) = (0, 0);
+        opts.custom_flags(if follow {
+            nonblock
+        } else {
+            nonblock | nofollow
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = follow;
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// Bounded read of a regular file: metadata size pre-check plus
 /// a `take(cap + 1)` read, so a growing/FIFO/device file cannot
 /// be materialised without bound. Symlinks are followed only
 /// where the caller passes a user-chosen path (store load);
-/// import paths are symlink-checked before calling this.
+/// import paths are opened no-follow (see [`open_regular`]).
 fn read_file_capped(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)?;
+    read_file_capped_follow(path, cap, what, true)
+}
+
+fn read_file_capped_follow(path: &Path, cap: u64, what: &str, follow: bool) -> Result<Vec<u8>> {
+    let meta = if follow {
+        std::fs::metadata(path)?
+    } else {
+        std::fs::symlink_metadata(path)?
+    };
     if !meta.is_file() {
         return Err(fmt_err(format!("{what} is not a regular file")));
     }
     if meta.len() > cap {
         return Err(fmt_err(format!("{what} exceeds {cap} bytes")));
     }
-    let file = std::fs::File::open(path)?;
+    let file = open_regular(path, follow)?;
     let mut buf = Vec::new();
-    file.take(cap + 1).read_to_end(&mut buf)?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(fmt_err(format!("{what} exceeds {cap} bytes")));
     }
@@ -752,6 +813,61 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
     Ok(store)
 }
 
+/// Refuse to write a store the loader would reject: in-memory
+/// mutation paths (GUI typing, model callers) have no field
+/// caps of their own, and persisting an oversized title/body/
+/// tag would brick the store file on next launch. The existing
+/// file is left untouched when this refuses.
+fn validate_store_caps(store: &Store) -> Result<()> {
+    if store.notebooks.len() > MAX_NOTEBOOKS
+        || store.notes.len() > MAX_NOTES
+        || store.revisions.len() > MAX_REVISIONS
+    {
+        return Err(fmt_err("store record count over cap; refusing to save"));
+    }
+    for nb in &store.notebooks {
+        check_len("notebook name", &nb.name, MAX_SHORT_FIELD_BYTES)?;
+    }
+    let mut attachments = 0usize;
+    for note in &store.notes {
+        check_len("note title", &note.title, MAX_SHORT_FIELD_BYTES)?;
+        check_len("note body", &note.body, MAX_BODY_BYTES)?;
+        if note.tags.len() > MAX_TAGS_PER_RECORD
+            || note.attachments.len() > MAX_ATTACHMENTS_PER_NOTE
+        {
+            return Err(fmt_err(
+                "note tag/attachment count over cap; refusing to save",
+            ));
+        }
+        for tag in &note.tags {
+            check_len("tag", tag, MAX_SHORT_FIELD_BYTES)?;
+        }
+        attachments += note.attachments.len();
+    }
+    for revision in &store.revisions {
+        check_len("revision title", &revision.title, MAX_SHORT_FIELD_BYTES)?;
+        check_len("revision body", &revision.body, MAX_BODY_BYTES)?;
+        if let Some(label) = &revision.label {
+            check_len("revision label", label, MAX_SHORT_FIELD_BYTES)?;
+        }
+        if revision.tags.len() > MAX_TAGS_PER_RECORD
+            || revision.attachments.len() > MAX_ATTACHMENTS_PER_NOTE
+        {
+            return Err(fmt_err(
+                "revision tag/attachment count over cap; refusing to save",
+            ));
+        }
+        for tag in &revision.tags {
+            check_len("tag", tag, MAX_SHORT_FIELD_BYTES)?;
+        }
+        attachments += revision.attachments.len();
+    }
+    if attachments > MAX_ATTACHMENTS_TOTAL {
+        return Err(fmt_err("attachment count over cap; refusing to save"));
+    }
+    Ok(())
+}
+
 /// Atomic private save: write a uniquely-named temp file in the
 /// same directory with `create_new` + 0600 (Unix), fsync it,
 /// rename over `<path>` (rename replaces a planted symlink at
@@ -772,6 +888,7 @@ pub fn save_store(store: &Store, path: &Path) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "store".into());
+    validate_store_caps(store)?;
     let bytes = serialize_store(store);
     if bytes.len() as u64 > MAX_STORE_BYTES {
         return Err(fmt_err(format!(
@@ -1456,7 +1573,7 @@ fn copy_attachment_export(root: &Path, dir: &Path, rel: &Path) -> bool {
             return false;
         }
     }
-    let Ok(mut src) = std::fs::File::open(&src_path) else {
+    let Ok(mut src) = open_regular(&src_path, false) else {
         return false;
     };
     // Create destination parents as real directories only.
@@ -1547,6 +1664,8 @@ fn export_notes_with_attachments<'a>(
     let mut report = ExportReport::default();
     let mut used: HashSet<String> = HashSet::new();
     let mut copied: HashSet<PathBuf> = HashSet::new();
+    let mut attachment_count = 0usize;
+    let mut attachment_total_bytes = 0u64;
     for note in notes {
         let path = write_markdown_export(store, dir, &mut used, note)?;
         report.notes.push(path);
@@ -1559,6 +1678,19 @@ fn export_notes_with_attachments<'a>(
             if !copied.insert(rel.clone()) {
                 continue; // shared attachment, already copied
             }
+            // Aggregate budget (mirrors import): one export run
+            // cannot copy unbounded attachment bytes; over-budget
+            // files are reported missing, never silently dropped.
+            attachment_count += 1;
+            if attachment_count > MAX_EXPORT_ATTACHMENTS_TOTAL
+                || att.size_bytes > MAX_EXPORT_ATTACHMENT_BYTES
+                || attachment_total_bytes.saturating_add(att.size_bytes)
+                    > MAX_EXPORT_ATTACHMENT_TOTAL_BYTES
+            {
+                report.attachments_missing.push(att.relative_path.clone());
+                continue;
+            }
+            attachment_total_bytes = attachment_total_bytes.saturating_add(att.size_bytes);
             let dest = dir.join(&rel);
             let copied_ok = copy_attachment_export(root, dir, &rel);
             if copied_ok {
@@ -1701,7 +1833,7 @@ fn read_import_markdown(path: &Path) -> Result<String> {
             path.display()
         )));
     }
-    let bytes = read_file_capped(path, MAX_IMPORT_MD_BYTES, "markdown file")?;
+    let bytes = read_file_capped_follow(path, MAX_IMPORT_MD_BYTES, "markdown file", false)?;
     String::from_utf8(bytes).map_err(|_| fmt_err("markdown file is not valid UTF-8"))
 }
 
@@ -1769,9 +1901,11 @@ pub(crate) fn read_attachment_source(root: &Path, rel: &Path, size: u64) -> Opti
             return None;
         }
     }
-    let file = std::fs::File::open(&cur).ok()?;
+    let file = open_regular(&cur, false).ok()?;
     let mut buf = Vec::new();
-    file.take(size + 1).read_to_end(&mut buf).ok()?;
+    file.take(size.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
     (buf.len() as u64 == size).then_some(buf)
 }
 
@@ -1796,9 +1930,14 @@ pub(crate) fn place_attachment_dest(root: &Path, rel: &Path, bytes: &[u8]) -> bo
                     return false;
                 }
                 if last {
+                    // Bounded no-follow compare: a destination
+                    // swapped/grown after the metadata check must
+                    // not be materialised without bound.
                     return meta.is_file()
                         && meta.len() == bytes.len() as u64
-                        && std::fs::read(&cur).map(|b| b == bytes).unwrap_or(false);
+                        && read_file_capped_follow(&cur, bytes.len() as u64, "attachment", false)
+                            .map(|b| b == bytes)
+                            .unwrap_or(false);
                 }
                 if !meta.is_dir() {
                     return false;
@@ -2599,6 +2738,80 @@ mod tests {
             deserialize_store(&text).is_ok(),
             "imported store must reload"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capped_reads_refuse_fifo_and_symlink_swap_targets() {
+        let root = std::env::temp_dir().join(format!("crabby-notes-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("pipe.md");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Must refuse promptly, never block opening the FIFO.
+        assert!(read_import_markdown(&fifo).is_err());
+        assert!(open_regular(&fifo, true).is_err());
+        // No-follow open refuses a symlink even to a regular file;
+        // follow (user-chosen store path) still reads it.
+        let real = root.join("real.md");
+        std::fs::write(&real, "# Real\n").unwrap();
+        let link = root.join("link.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_file_capped_follow(&link, 1024, "markdown file", false).is_err());
+        assert!(read_file_capped_follow(&link, 1024, "store file", true).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_attachment_aggregate_budget_reports_missing() {
+        // Recorded sizes alone bust the aggregate budget: the
+        // files are reported missing without being copied, and
+        // the notes themselves still export.
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-export-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out = root.join("out");
+        let mut store = Store::new();
+        for i in 0..5 {
+            let id = store.create_note(&format!("N{i}"), "body", None, 100);
+            store.add_attachment(
+                id,
+                "big.bin",
+                MAX_EXPORT_ATTACHMENT_BYTES,
+                None,
+                &format!("attachments/big{i}.bin"),
+                100,
+            );
+        }
+        let report = export_all_markdown_with_attachments(&store, &out, Some(&root)).unwrap();
+        assert_eq!(report.notes.len(), 5);
+        // 4 x 256 MiB fits the 1 GiB budget (then missing on
+        // disk); the 5th is over budget. All five are reported.
+        assert_eq!(report.attachments_missing.len(), 5);
+        assert!(report.attachments_copied.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_refuses_unloadable_store_and_keeps_existing_file() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-notes-save-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.txt");
+        let mut store = Store::new();
+        let id = store.create_note("Good", "body", None, 100);
+        save_store(&store, &path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        store.set_title(id, &"t".repeat(MAX_SHORT_FIELD_BYTES + 1), 200);
+        assert!(save_store(&store, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(load_store(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

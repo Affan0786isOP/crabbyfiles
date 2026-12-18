@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use crabby_core::{
     Access, Agent, AgentConflict, AgentEntry, AgentError, AgentPolicy, AgentRequest, AgentResponse,
-    KeepRule, KeeperPolicy,
+    KeepRule, KeeperPolicy, OrganizeCollision, OrganizeRuleSpec,
 };
 
 use crate::bus::{
@@ -201,6 +201,92 @@ impl FilesApp {
                                  (newest|oldest|shortest-path|preferred-root)"
                             ),
                         })?
+                    }
+                },
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            // Leap-13: organize-by-rules dry-run plan. Rules
+            // are caller-supplied objects; the core planner
+            // validates them and reports issues in-plan rather
+            // than failing the preview. Nothing is moved.
+            "organize_plan" => AgentRequest::OrganizePlan {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                rules: match args.get("rules") {
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            let text =
+                                |key: &str| row.get(key).and_then(Json::as_str).map(str::to_string);
+                            let strs = |key: &str| -> Vec<String> {
+                                row.get(key)
+                                    .and_then(Json::as_arr)
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(Json::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let collision = match text("collision").as_deref() {
+                                None => None,
+                                Some("block") => Some(OrganizeCollision::Block),
+                                Some("skip") => Some(OrganizeCollision::Skip),
+                                Some("rename-suffix") => Some(OrganizeCollision::RenameSuffix),
+                                Some(other) => {
+                                    return Err(BusError::InvalidInput {
+                                        reason: format!(
+                                            "unknown rule collision {other:?} \
+                                             (block|skip|rename-suffix)"
+                                        ),
+                                    })
+                                }
+                            };
+                            let mut rule = OrganizeRuleSpec::new(
+                                text("name").unwrap_or_default(),
+                                text("dest_template").unwrap_or_default(),
+                            );
+                            rule.enabled =
+                                row.get("enabled").and_then(Json::as_bool).unwrap_or(true);
+                            rule.extensions = strs("extensions");
+                            rule.name_contains = text("name_contains");
+                            rule.name_prefix = text("name_prefix");
+                            rule.name_suffix = text("name_suffix");
+                            rule.name_glob = text("name_glob");
+                            rule.exclude_glob = text("exclude_glob");
+                            rule.min_size = opt_u64(row, "min_size");
+                            rule.max_size = opt_u64(row, "max_size");
+                            rule.modified_after = row.get("modified_after").and_then(Json::as_i64);
+                            rule.modified_before =
+                                row.get("modified_before").and_then(Json::as_i64);
+                            rule.older_than_days =
+                                row.get("older_than_days").and_then(Json::as_i64);
+                            rule.newer_than_days =
+                                row.get("newer_than_days").and_then(Json::as_i64);
+                            rule.match_dirs = row
+                                .get("match_dirs")
+                                .and_then(Json::as_bool)
+                                .unwrap_or(false);
+                            rule.rename_template = text("rename_template");
+                            rule.collision = collision;
+                            Ok(rule)
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => Vec::new(),
+                },
+                collision: match opt_str(args, "collision").unwrap_or("block") {
+                    "block" => OrganizeCollision::Block,
+                    "skip" => OrganizeCollision::Skip,
+                    "rename-suffix" => OrganizeCollision::RenameSuffix,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "unknown collision policy {other:?} \
+                                 (block|skip|rename-suffix)"
+                            ),
+                        })
                     }
                 },
                 limit: opt_u64(args, "limit").map(|n| n as usize),
@@ -742,6 +828,190 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ),
         ]),
+        AgentResponse::OrganizePlanned {
+            root,
+            plan,
+            files_scanned,
+            excluded_entries,
+            truncated,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("base", Json::s(plan.base.to_string_lossy())),
+            ("collision", Json::s(plan.collision.label())),
+            ("can_execute", Json::Bool(plan.can_execute())),
+            (
+                "moves",
+                Json::Arr(
+                    plan.moves
+                        .iter()
+                        .map(|m| {
+                            Json::obj(vec![
+                                ("from", Json::s(m.from.to_string_lossy())),
+                                ("to", Json::s(m.to.to_string_lossy())),
+                                ("desired_to", Json::s(m.desired_to.to_string_lossy())),
+                                ("rule_index", Json::Num(m.rule_index as f64)),
+                                ("rule_name", Json::s(&m.rule_name)),
+                                ("size", Json::Num(m.size as f64)),
+                                ("kind", Json::s(m.kind.label())),
+                                ("status", Json::s(m.status.label())),
+                                (
+                                    "renamed_for_collision",
+                                    Json::Bool(m.renamed_for_collision),
+                                ),
+                                (
+                                    "depends_on_vacating",
+                                    m.depends_on_vacating
+                                        .as_ref()
+                                        .map(|p| Json::s(p.to_string_lossy()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("needs_temp_staging", Json::Bool(m.needs_temp_staging)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "execution_order",
+                Json::Arr(
+                    plan.execution_order
+                        .iter()
+                        .map(|i| Json::Num(*i as f64))
+                        .collect(),
+                ),
+            ),
+            (
+                "dirs_to_create",
+                Json::Arr(
+                    plan.dirs_to_create
+                        .iter()
+                        .map(|p| Json::s(p.to_string_lossy()))
+                        .collect(),
+                ),
+            ),
+            (
+                "dirs_to_remove",
+                Json::Arr(
+                    plan.dirs_to_remove
+                        .iter()
+                        .map(|p| Json::s(p.to_string_lossy()))
+                        .collect(),
+                ),
+            ),
+            (
+                "folders",
+                Json::Arr(
+                    plan.folders
+                        .iter()
+                        .map(|f| {
+                            Json::obj(vec![
+                                ("folder", Json::s(f.folder.to_string_lossy())),
+                                ("moves", Json::Num(f.moves as f64)),
+                                ("bytes", Json::Num(f.bytes as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "rule_reports",
+                Json::Arr(
+                    plan.rule_reports
+                        .iter()
+                        .map(|r| {
+                            Json::obj(vec![
+                                ("rule_index", Json::Num(r.rule_index as f64)),
+                                ("rule_name", Json::s(&r.rule_name)),
+                                ("enabled", Json::Bool(r.enabled)),
+                                ("valid", Json::Bool(r.valid)),
+                                ("would_match", Json::Num(r.would_match as f64)),
+                                ("matched", Json::Num(r.matched as f64)),
+                                ("ready", Json::Num(r.ready as f64)),
+                                ("blocked", Json::Num(r.blocked as f64)),
+                                ("skipped", Json::Num(r.skipped as f64)),
+                                ("unchanged", Json::Num(r.unchanged as f64)),
+                                ("shadowed", Json::Bool(r.shadowed)),
+                                ("unused", Json::Bool(r.unused)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "rule_issues",
+                Json::Arr(
+                    plan.rule_issues
+                        .iter()
+                        .map(|i| {
+                            Json::obj(vec![
+                                ("rule_index", Json::Num(i.rule_index as f64)),
+                                ("rule_name", Json::s(&i.rule_name)),
+                                ("issue", Json::s(i.kind.label())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "unmatched",
+                Json::Arr(
+                    plan.unmatched
+                        .iter()
+                        .map(|p| Json::s(p.to_string_lossy()))
+                        .collect(),
+                ),
+            ),
+            (
+                "excluded",
+                Json::Arr(
+                    plan.excluded
+                        .iter()
+                        .map(|e| {
+                            Json::obj(vec![
+                                ("path", Json::s(e.path.to_string_lossy())),
+                                ("reason", Json::s(e.reason.label())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "summary",
+                Json::obj(vec![
+                    ("candidates", Json::Num(plan.summary.candidates as f64)),
+                    ("matched", Json::Num(plan.summary.matched as f64)),
+                    ("ready", Json::Num(plan.summary.ready as f64)),
+                    ("unchanged", Json::Num(plan.summary.unchanged as f64)),
+                    ("skipped", Json::Num(plan.summary.skipped as f64)),
+                    ("blocked", Json::Num(plan.summary.blocked as f64)),
+                    ("unmatched", Json::Num(plan.summary.unmatched as f64)),
+                    ("excluded", Json::Num(plan.summary.excluded as f64)),
+                    ("ready_bytes", Json::Num(plan.summary.ready_bytes as f64)),
+                    (
+                        "folders_to_create",
+                        Json::Num(plan.summary.folders_to_create as f64),
+                    ),
+                    ("invalid_rules", Json::Num(plan.summary.invalid_rules as f64)),
+                    (
+                        "input_truncated",
+                        Json::Bool(plan.summary.input_truncated),
+                    ),
+                    (
+                        "output_truncated",
+                        Json::Bool(plan.summary.output_truncated),
+                    ),
+                ]),
+            ),
+            ("files_scanned", Json::Num(*files_scanned as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "note",
+                Json::s(
+                    "read-only organize-by-rules dry-run plan; nothing moved or created, execution stays with the host/GUI after confirmation",
+                ),
+            ),
+        ]),
         AgentResponse::StorageAnalyzed {
             root,
             files,
@@ -962,6 +1232,20 @@ impl SemanticApp for FilesApp {
                     ("path", "string", true),
                     ("include_hidden", "boolean", false),
                     ("keeper", "string", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "organize_plan",
+                "Dry-run organize-by-rules plan under a folder (caller-supplied rules with extension/name/size/date conditions, destination and rename templates, collision policy block|skip|rename-suffix, execution order, folder creation, rule issues); read-only, nothing moved, sensitive/denied/hidden excluded and counted",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("rules", "array", false),
+                    ("collision", "string", false),
                     ("limit", "integer", false),
                 ]),
             ),
@@ -3536,6 +3820,21 @@ impl SemanticApp for OfficeApp {
                     ("now_unix", "integer", false),
                 ]),
             ),
+            desc_sensitive(
+                "office",
+                "writer_compare_plan",
+                "Compare the Writer document against supplied plain text (one paragraph per line): added/removed/modified/formatting-only counts and similarity; read-only, mutates neither side (sensitive: document content, explicit grant)",
+                schema(&[("other_text", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_merge_plan",
+                "Three-way merge plan with the Writer document as ours against supplied base and theirs plain text (manual policy): conflicts reported, never applied (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("base_text", "string", true),
+                    ("theirs_text", "string", true),
+                ]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -3592,6 +3891,13 @@ impl SemanticApp for OfficeApp {
             "history_plan" => A::HistoryPlan {
                 entries_text: arg_str(args, "entries_text")?.to_string(),
                 now_unix: opt_u64(args, "now_unix").unwrap_or(0),
+            },
+            "writer_compare_plan" => A::WriterComparePlan {
+                other_text: arg_str(args, "other_text")?.to_string(),
+            },
+            "writer_merge_plan" => A::WriterMergePlan {
+                base_text: arg_str(args, "base_text")?.to_string(),
+                theirs_text: arg_str(args, "theirs_text")?.to_string(),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -4253,11 +4559,37 @@ mod catalog_pin_tests {
             "search.plan_history_forget",
             "shell.start_search_federation",
             "shell.plan_start_history_forget",
+            // Leap-13 chief bundles (631 + 14 = 645; shell and
+            // search facade verbs were auto-counted in
+            // descriptors since the 631 pin with placeholder
+            // mutates/schema and no dispatch, now wired for
+            // real): explorer organize plan, browser download
+            // queue, mail retention/storage, calendar
+            // transitions, backup coverage, office writer
+            // compare/merge, store rollout-wave/promotion,
+            // shell session health/restore, search index
+            // maintenance/health. Planners only; the shell
+            // session-restore plan is control+confirmation in
+            // the facade (host executes), the rest read-only.
+            "files.organize_plan",
+            "browser.plan_download_queue",
+            "mail.retention_plan",
+            "mail.storage_report",
+            "calendar.plan_transitions",
+            "backup.restore_coverage_plan",
+            "office.writer_compare_plan",
+            "office.writer_merge_plan",
+            "store.rollout_wave_plan",
+            "store.channel_promotion_plan",
+            "shell.assess_session_health",
+            "shell.plan_session_restore",
+            "search.plan_index_maintenance",
+            "search.assess_index_health",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 631; // 612 + 15 Leap-12 + 4 wm depth facade verbs auto-counted since the 612 pin
+    const CATALOG_PIN: usize = 645; // 631 + 14 Leap-13 facade verbs (shell/search x4 auto-counted since the 631 pin, dispatch now wired)
 }

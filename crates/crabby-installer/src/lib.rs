@@ -42,6 +42,34 @@ pub use crabby_suite_ui::png;
 /// the install tree) must not happen before parsing.
 pub(crate) const MAX_TEXT_FILE_BYTES: u64 = 1_048_576;
 
+/// Open `path` for reading only if the opened object is a
+/// regular file. The open itself is O_NONBLOCK on Unix: a fifo
+/// (planted directly, or swapped in after a caller's stat)
+/// would otherwise block `open` forever before any metadata
+/// check could refuse it. Symlinks to a regular file are
+/// followed. O_NONBLOCK is a no-op for regular files.
+pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// Read a text file with a hard size cap. The target must be a
 /// regular file (a symlink to one is followed, as `etc/os-release`
 /// commonly is; a fifo/device is refused instead of blocking).
@@ -49,12 +77,8 @@ pub(crate) const MAX_TEXT_FILE_BYTES: u64 = 1_048_576;
 /// metadata.
 pub(crate) fn read_bounded_text(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
     let mut buf = Vec::new();
-    std::fs::File::open(path)
+    open_regular_file(path)
         .and_then(|f| f.take(MAX_TEXT_FILE_BYTES + 1).read_to_end(&mut buf))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     if buf.len() as u64 > MAX_TEXT_FILE_BYTES {
@@ -92,6 +116,17 @@ mod bounded_read_tests {
         std::fs::write(&big, vec![b'x'; (super::MAX_TEXT_FILE_BYTES + 1) as usize]).unwrap();
         assert!(read_bounded_text(&big).is_err());
         assert!(read_bounded_text(&dir).is_err());
+        // A fifo must refuse, never block the open.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(read_bounded_text(&fifo).is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

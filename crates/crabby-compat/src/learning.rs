@@ -14,7 +14,7 @@
 //! 2 successes" is the whole reasoning, shown to the user.
 
 use crate::detection::{RuntimeInstall, RuntimeKind};
-use crate::textfmt::refuse_symlinked_store_parent;
+use crate::textfmt::{open_store_file, refuse_symlinked_store_parent};
 
 pub const MAX_RECORDS: usize = 512;
 
@@ -718,7 +718,7 @@ impl FailureStore {
 /// the file existed.
 pub fn load_store_file(path: &std::path::Path) -> std::io::Result<(FailureStore, usize, bool)> {
     use std::io::Read;
-    let file = match std::fs::File::open(path) {
+    let file = match open_store_file(path, "failure-learning store") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((FailureStore::new(), 0, false));

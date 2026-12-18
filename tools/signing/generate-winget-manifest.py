@@ -60,9 +60,47 @@ def fail(message):
     return 1
 
 
+MAX_TEXT_BYTES = 1024 * 1024
+
+
+def open_regular(path):
+    """Open path read-only, refusing anything but a regular file.
+
+    O_NONBLOCK + fstat closes the stat-then-open window: a fifo
+    swapped in after an is_file() check refuses here instead of
+    blocking the open forever. A symlink to a regular file is
+    still followed, as before. Raises OSError/ValueError.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def read_bounded_text(path, cap=MAX_TEXT_BYTES):
+    """UTF-8 text of a regular file, at most cap bytes.
+
+    Oversize is proven by reading cap+1 bytes rather than trusting
+    metadata. Raises OSError/ValueError (incl. non-UTF-8).
+    """
+    with open_regular(path) as handle:
+        data = handle.read(cap + 1)
+    if len(data) > cap:
+        raise ValueError(f"{path} is larger than {cap} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not valid UTF-8: {exc}") from exc
+
+
 def sha256_of(path):
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
+    with open_regular(path) as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
@@ -84,7 +122,11 @@ def check_repo_version(repo_root, version):
     ):
         if not path.is_file():
             return f"{path} not found (pass --repo-root or drop it)"
-        match = re.search(pattern, path.read_text(encoding="utf-8"))
+        try:
+            text = read_bounded_text(path)
+        except (OSError, ValueError) as exc:
+            return f"cannot read {path}: {exc}"
+        match = re.search(pattern, text)
         if not match:
             return f"could not read version from {path}"
         if match.group(1) != version:
@@ -96,7 +138,11 @@ def check_repo_version(repo_root, version):
 
 
 def check_sha256sums(sums_path, filename, digest):
-    for line in Path(sums_path).read_text(encoding="utf-8").splitlines():
+    try:
+        text = read_bounded_text(sums_path)
+    except (OSError, ValueError) as exc:
+        return f"cannot read SHA256SUMS file: {exc}"
+    for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[-1].lstrip("*") == filename:
             if parts[0].lower() != digest:
@@ -280,8 +326,11 @@ def main(argv=None):
             "(OutputBaseFilename in packaging/windows/crabbyfiles.iss)"
         )
     # A real Inno setup.exe is a PE image; refuse zips renamed .exe.
-    with open(installer, "rb") as handle:
-        magic = handle.read(2)
+    try:
+        with open_regular(installer) as handle:
+            magic = handle.read(2)
+    except (OSError, ValueError) as exc:
+        return fail(f"cannot read installer file: {exc}")
     if magic != b"MZ":
         return fail(f"{installer} is not a PE executable (no MZ header); refusing")
 
@@ -294,7 +343,10 @@ def main(argv=None):
             f"--installer-url must end with /{expected_name}, got {url!r}"
         )
 
-    digest = sha256_of(installer)
+    try:
+        digest = sha256_of(installer)
+    except (OSError, ValueError) as exc:
+        return fail(f"cannot hash installer file: {exc}")
     if args.sha256sums:
         problem = check_sha256sums(args.sha256sums, expected_name, digest)
         if problem:

@@ -20,7 +20,7 @@
 use crate::profile::{
     validate_settings, AppProfile, CompatSettings, ProfileMatch, ProfileRuntime, ProfileStore,
 };
-use crate::textfmt::refuse_symlinked_store_parent;
+use crate::textfmt::{open_store_file, refuse_symlinked_store_parent};
 use std::path::{Path, PathBuf};
 
 pub const MAX_GAMING_COMPAT_PROFILES: usize = 32;
@@ -626,30 +626,9 @@ pub const MAX_PROFILE_STORE_BYTES: u64 = 1024 * 1024;
 /// is refused rather than partially parsed.
 pub fn load_profile_store_for_merge(path: &Path) -> std::io::Result<(ProfileStore, usize, bool)> {
     use std::io::Read;
-    // Regular-file gate before open (Remy, #398): a FIFO/device
-    // would block in open() before the save-side refusal runs,
-    // and a symlinked store must not be read here only for
-    // --execute to refuse writing it.
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((ProfileStore::new(), 0, false));
-        }
-        Err(e) => return Err(e),
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to read profile store through a symlink",
-            ));
-        }
-        Ok(meta) if !meta.is_file() => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "profile store path exists and is not a file",
-            ));
-        }
-        Ok(_) => {}
-    }
-    let file = match std::fs::File::open(path) {
+    // No-follow non-blocking open: a symlinked or fifo
+    // store is refused, never followed or blocked on.
+    let file = match open_store_file(path, "profile store") {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((ProfileStore::new(), 0, false));

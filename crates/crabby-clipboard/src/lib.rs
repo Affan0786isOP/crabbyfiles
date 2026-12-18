@@ -8,7 +8,9 @@
 //! transform pipelines with dry-run previews, and history
 //! intelligence (near-duplicate analysis, retention
 //! forecasting, search diagnostics, detailed reporting and
-//! conversion-fidelity reports).
+//! conversion-fidelity reports), and share-safety depth
+//! (redaction policies, snippet templates, format
+//! negotiation, import-conflict planning).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -26,6 +28,7 @@ pub mod insights;
 pub mod model;
 pub mod persist;
 pub mod rich;
+pub mod share;
 pub mod transform;
 pub use crabby_suite_ui::png;
 
@@ -56,6 +59,14 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use rich::{
     extract_html_links, image_dedupe_key, image_fingerprint, looks_like_rtf, plain_text_to_rtf,
     rtf_to_plain_text, sanitize_html, sniff_image, ImageFormat, ImageInfo,
+};
+pub use share::{
+    apply_import_plan, expand_template, negotiate_format, plan_import_conflicts, redact_entry,
+    redact_text, template_variables, ConflictKind, ImportApplyReport, ImportCandidate,
+    ImportConflictPolicy, ImportPlan, MaskStyle, NearDuplicateAction, NegotiatedPayload,
+    PlannedAction, PlannedCandidate, RedactionCategory, RedactionPolicy, RedactionReport,
+    RedactionSpan, ShareFormat, TargetCaps, TemplateVariable, MAX_PLAN_CANDIDATES,
+    MAX_TEMPLATE_BYTES, MAX_TEMPLATE_VALUES, MAX_TEMPLATE_VARIABLES,
 };
 pub use transform::{
     apply as apply_transform, apply_pipeline, apply_text, parse_pipeline, pipeline_spec,

@@ -276,7 +276,11 @@ fn every_facade_action_registered_exactly_once() {
     // site-permission planners x4, mail threading x1,
     // calendar availability x1, backup restore-point x2,
     // store channel/entitlement x2): measured 262.
-    assert_eq!(actual.len(), 262);
+    // +7 Leap-13 facade verbs (browser download queue x1,
+    // mail retention/storage x2, calendar transitions x1,
+    // backup coverage x1, store rollout/promotion x2):
+    // measured 269.
+    assert_eq!(actual.len(), 269);
 }
 
 #[test]

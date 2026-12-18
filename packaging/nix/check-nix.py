@@ -20,10 +20,50 @@ Still owed on a real Nix/NixOS host before any nixpkgs submission:
 `nix build` + `nix flake check` and a run of the wrapped binary.
 This script never claims that proof. Stdlib only; exit 1 on drift.
 """
+import os
+import stat
 import argparse
 import pathlib
 import re
 import sys
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 
 def field(text, name):
@@ -53,9 +93,9 @@ def main():
     if errors:
         print("\n".join(errors))
         return 1
-    pkg = pkg_path.read_text()
-    flake = flake_path.read_text()
-    cargo = cargo_path.read_text()
+    pkg = read_text_bounded(pkg_path)
+    flake = read_text_bounded(flake_path)
+    cargo = read_text_bounded(cargo_path)
 
     def cargo_field(name):
         m = re.search(rf'^{name}\s*=\s*"([^"]*)"', cargo, re.M)
@@ -91,7 +131,7 @@ def main():
         elif not (root / src).is_file():
             err(f"postInstall installs missing file {src}")
 
-    if "MIT License" in (root / "LICENSE").read_text()[:200]:
+    if "MIT License" in read_text_bounded((root / "LICENSE"))[:200]:
         if "license = lib.licenses.mit;" not in pkg:
             err("meta.license must be lib.licenses.mit (LICENSE is MIT)")
     m = re.search(r'wrapProgram \$out/bin/(\S+)', pkg)
@@ -125,4 +165,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)

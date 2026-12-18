@@ -42,21 +42,61 @@ Guards the counts that silently stale between releases:
 
 Read-only. Exit 1 with one line per drift.
 """
+import os
+import stat
 import pathlib
 import re
 import sys
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def catalog_size(root):
-    bus = (root / "crates/crabby-agent/tests/bus.rs").read_text()
+    bus = read_text_bounded((root / "crates/crabby-agent/tests/bus.rs"))
     m = re.search(r"assert_eq!\(reg\.descriptors\(\)\.len\(\), (\d+)\)", bus)
     return int(m.group(1)) if m else None
 
 
 def suite_rows(root):
-    lines = (root / "packaging/suite-apps.tsv").read_text().splitlines()
+    lines = read_text_bounded((root / "packaging/suite-apps.tsv")).splitlines()
     data = [l for l in lines if l and not l.startswith("#")]
     return len(data) - 1  # header
 
@@ -75,14 +115,14 @@ def check(root):
     if size is None:
         problems.append("catalog size assert not found in bus.rs")
     else:
-        readme = (root / "README.md").read_text()
+        readme = read_text_bounded((root / "README.md"))
         claims = [int(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
         if not claims:
             problems.append("README makes no typed-actions claim")
         for n in claims:
             if n != size:
                 problems.append(f"README claims {n} typed actions, source catalog is {size}")
-    readme = (root / "README.md").read_text()
+    readme = read_text_bounded((root / "README.md"))
     shots = screenshot_count(root)
     claims = [int(n) for n in re.findall(r"(\d+) screenshots organized", readme)]
     if not claims:
@@ -90,7 +130,7 @@ def check(root):
     for n in claims:
         if n != shots:
             problems.append(f"README claims {n} screenshots, disk has {shots}")
-    gallery = (root / "screenshots/README.md").read_text()
+    gallery = read_text_bounded((root / "screenshots/README.md"))
     m = re.search(r"\*\*(\d+) screenshots\.\*\*", gallery)
     if not m:
         problems.append("gallery header makes no screenshot-count claim")
@@ -104,7 +144,7 @@ def check(root):
         if n != crates:
             problems.append(f"README claims {n} crates, crates/ has {crates}")
     rows = suite_rows(root)
-    draft = (root / "docs/releases/v0.2.0-draft-notes.md").read_text()
+    draft = read_text_bounded((root / "docs/releases/v0.2.0-draft-notes.md"))
     m = re.search(r"suite-apps\.tsv`, (\d+) rows", draft)
     if not m:
         problems.append("draft notes make no suite-apps.tsv row claim")
@@ -125,7 +165,7 @@ def check(root):
 
 
 def app_version(root):
-    text = (root / "crates/app/Cargo.toml").read_text()
+    text = read_text_bounded((root / "crates/app/Cargo.toml"))
     m = re.search(r'^version = "([^"]+)"', text, re.M)
     return m.group(1) if m else None
 
@@ -139,19 +179,19 @@ def version_problems(root, size, shots, crates, rows):
     version = app_version(root)
     if version is None:
         return ["crates/app/Cargo.toml version not found"]
-    readme = (root / "README.md").read_text()
+    readme = read_text_bounded((root / "README.md"))
     m = re.search(r"Pre-release \*\*([0-9.]+)\*\*", readme)
     if not m:
         problems.append("README makes no pre-release version claim")
     elif m.group(1) != version:
         problems.append(f"README pre-release {m.group(1)}, crates/app is {version}")
-    changelog = (root / "CHANGELOG.md").read_text()
+    changelog = read_text_bounded((root / "CHANGELOG.md"))
     m = re.search(r"\(currently ([0-9.]+),", changelog)
     if not m:
         problems.append("CHANGELOG header makes no current-version claim")
     elif m.group(1) != version:
         problems.append(f"CHANGELOG currently {m.group(1)}, crates/app is {version}")
-    checklist = (root / "docs/RELEASE_CHECKLIST.md").read_text()
+    checklist = read_text_bounded((root / "docs/RELEASE_CHECKLIST.md"))
     m = re.search(r"## v([0-9.]+) status snapshot", checklist)
     if not m:
         problems.append("RELEASE_CHECKLIST has no version status snapshot")
@@ -188,7 +228,7 @@ def changelog_problems(root):
     import datetime
 
     problems = []
-    text = (root / "CHANGELOG.md").read_text()
+    text = read_text_bounded((root / "CHANGELOG.md"))
     headings = re.findall(r"^## \[([^\]]+)\](?: - (.+?))?\s*$", text, re.M)
     if not headings:
         return ["CHANGELOG has no ## [..] section headings"]
@@ -274,7 +314,7 @@ def doc_path_problems(root):
         if not doc.exists():
             problems.append(f"{rel} is missing")
             continue
-        text = doc.read_text()
+        text = read_text_bounded(doc)
         seen = set()
         for span in re.findall(r"`([^`]+)`", text):
             for token in span.replace("\\", "/").split():
@@ -319,7 +359,7 @@ def _strip_fences(text):
 def _heading_anchors(path):
     anchors = set()
     seen = {}
-    for line in _strip_fences(path.read_text()).splitlines():
+    for line in _strip_fences(read_text_bounded(path)).splitlines():
         m = re.match(r"#{1,6}\s+(.*)", line)
         if not m:
             continue
@@ -343,7 +383,7 @@ def relative_link_problems(root):
         if not doc.exists():
             continue
         rel = doc.relative_to(root)
-        text = _strip_fences(doc.read_text())
+        text = _strip_fences(read_text_bounded(doc))
         for target in re.findall(r"\]\(([^)\s]+)\)", text):
             target = target.strip("<>")
             if target.startswith(("http://", "https://", "mailto:")):
@@ -387,7 +427,7 @@ def github_template_problems(root):
         problems.append(".github/pull_request_template.md is missing")
     for path in templates + ([pr_template] if pr_template.exists() else []):
         rel = path.relative_to(root)
-        text = path.read_text()
+        text = read_text_bounded(path)
         for owner in _REPO_URL_RE.findall(text):
             if owner != "crabbyfiles":
                 problems.append(
@@ -440,7 +480,7 @@ def github_url_problems(root):
         if not doc.exists():
             problems.append(f"{rel} is missing")
             continue
-        text = doc.read_text()
+        text = read_text_bounded(doc)
         for owner in _REPO_URL_RE.findall(text):
             if owner != "crabbyfiles":
                 problems.append(
@@ -469,7 +509,7 @@ def license_security_problems(root):
     license_path = root / "LICENSE"
     if not license_path.exists():
         return ["LICENSE is missing"]
-    text = license_path.read_text()
+    text = read_text_bounded(license_path)
     flat = " ".join(text.split())  # clauses wrap across lines
     if not text.startswith("MIT License"):
         problems.append("LICENSE does not start with 'MIT License'")
@@ -484,7 +524,7 @@ def license_security_problems(root):
     holder = m.group(1).strip() if m else None
     if holder is None:
         problems.append("LICENSE has no Copyright (c) holder line")
-    readme = (root / "README.md").read_text() \
+    readme = read_text_bounded((root / "README.md")) \
         if (root / "README.md").exists() else ""
     if "License: MIT" not in readme:
         problems.append("README license badge does not claim MIT")
@@ -495,13 +535,13 @@ def license_security_problems(root):
         problems.append(
             f"README copyright holder disagrees with LICENSE ({holder})"
         )
-    contributing = (root / "CONTRIBUTING.md").read_text() \
+    contributing = read_text_bounded((root / "CONTRIBUTING.md")) \
         if (root / "CONTRIBUTING.md").exists() else ""
     if "MIT-licensed (see `LICENSE`)" not in contributing:
         problems.append("CONTRIBUTING does not claim MIT via LICENSE")
     for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
         m = re.search(r'^license = "([^"]+)"',
-                      manifest.read_text(), re.M)
+                      read_text_bounded(manifest), re.M)
         if m is None or m.group(1) != "MIT":
             problems.append(
                 f"{manifest.relative_to(root)} license is "
@@ -511,7 +551,7 @@ def license_security_problems(root):
     if not security_path.exists():
         problems.append("SECURITY.md is missing")
         return problems
-    security = security_path.read_text()
+    security = read_text_bounded(security_path)
     for needle, what in (
         ("private vulnerability reporting", "private reporting route"),
         ("**Scope:**", "scope section"),
@@ -721,10 +761,14 @@ if __name__ == "__main__":
         print("usage: check-release-facts.py [--self-test]",
               file=sys.stderr)
         sys.exit(2)
-    if args == ["--self-test"]:
-        self_test()
-        print("check-release-facts self-test: OK")
-    problems = check(ROOT)
+    try:
+        if args == ["--self-test"]:
+            self_test()
+            print("check-release-facts self-test: OK")
+        problems = check(ROOT)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)
     for p in problems:
         print(f"release-facts drift: {p}")
     if problems:

@@ -15,9 +15,49 @@ Intentional differences for the packaged crabbyfiles.desktop:
   in-app unregister path must not delete it), and
 - no open-home action (the home path is only known at runtime).
 """
+import os
+import stat
 import pathlib
 import re
 import sys
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 _args = sys.argv[1:]
@@ -93,7 +133,7 @@ def check_file(label, packaged_path, expected):
     if not packaged_path.is_file():
         err(f"{label}: packaged file missing: {packaged_path}")
         return
-    actual = packaged_path.read_text()
+    actual = read_text_bounded(packaged_path)
     if actual != expected:
         err(f"{label}: {packaged_path.relative_to(ROOT)} drifted from "
             f"the shell.rs template\n--- expected ---\n{expected}"
@@ -101,7 +141,7 @@ def check_file(label, packaged_path, expected):
 
 
 def main():
-    src = SHELL_RS.read_text()
+    src = read_text_bounded(SHELL_RS)
     generated = marker_value(src, "GENERATED_MARKER")
     script = marker_value(src, "SCRIPT_MARKER")
 
@@ -138,7 +178,7 @@ def main():
             err("desktop_entry template changed shape; update checker")
         check_file("desktop", LINUX / "crabbyfiles.desktop", desktop)
 
-    install = INSTALL_SH.read_text()
+    install = read_text_bounded(INSTALL_SH)
     for dest in ("share/nautilus/scripts/Open in CrabbyFiles",
                  "share/kio/servicemenus/crabbyfiles.desktop",
                  "share/nemo/actions/crabbyfiles.nemo_action"):
@@ -157,4 +197,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)

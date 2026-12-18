@@ -30,10 +30,50 @@ that any OS renders them correctly on real hardware.
 Usage: check-icons.py [--root DIR]   (default: repo root)
 Exit 1 listing every problem; exit 2 on bad arguments.
 """
+import os
+import stat
 import pathlib
 import re
 import struct
 import sys
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 import xml.etree.ElementTree as ET
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -70,7 +110,7 @@ def svg_problems(path, rel, want_view_box=None):
                 problems.append(
                     f"{rel}: viewBox {view_box!r}, expected "
                     f"{' '.join(f'{n:g}' for n in want_view_box)}")
-    text = path.read_text(errors="replace")
+    text = read_text_bounded(path, errors="replace")
     if "<script" in text.lower():
         problems.append(f"{rel}: SVG contains <script>")
     refs = re.findall(r"""(?:href|src)\s*=\s*["']([^"']+)["']""", text)
@@ -96,7 +136,7 @@ def check(root):
         if not p.is_file():
             problems.append(f"{rel}: missing from icon ladder")
             continue
-        data = p.read_bytes()
+        data = read_bytes_bounded(p)
         png_bytes[n] = data
         if png_dims(data) != (n, n):
             problems.append(
@@ -113,7 +153,7 @@ def check(root):
     if not ico_path.is_file():
         problems.append("assets/icons/crabbyfiles.ico: missing")
     else:
-        ico = ico_path.read_bytes()
+        ico = read_bytes_bounded(ico_path)
         if len(ico) < 6 or ico[:4] != b"\x00\x00\x01\x00":
             problems.append("assets/icons/crabbyfiles.ico: bad header")
         else:
@@ -165,7 +205,7 @@ def check(root):
     elif not suite.is_dir():
         problems.append("assets/icons/suite: missing directory")
     else:
-        text = icons_rs.read_text()
+        text = read_text_bounded(icons_rs)
         m = re.search(r"pub const SUITE_ICONS.*?\n\];", text, re.S)
         slugs = re.findall(r'slug:\s*"([\w-]+)"', m.group(0)) if m else []
         if not slugs:
@@ -216,4 +256,8 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)

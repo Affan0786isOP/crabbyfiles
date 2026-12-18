@@ -192,6 +192,27 @@ the read-gated `pipeline_preview` verb.
   over non-sensitive entries only so the sensitive count
   stays withheld. Nothing here deletes: redundant ids and
   expiry schedules are advice for a caller to act on.
+- `share` — share-safety depth: redaction policies
+  (email/phone/IP/URL-query/home-path-user/UUID/long-hex
+  spans masked placeholder/partial/fingerprint style,
+  per-category content-free report; sensitive text is
+  refused, never laundered, and a still-sensitive result
+  is refused), snippet templates (`{{name}}`,
+  `{{name|default}}`, built-in UTC date/time,
+  `{{entry:ID}}` for non-sensitive entries only; values
+  never re-expanded, sensitive output refused), format
+  negotiation (plain/HTML/RTF/Markdown payload for a
+  target's capabilities and byte budget, rejected
+  alternatives and truncation named), and import-conflict
+  planning (dry-run new/exact/near/in-batch/sensitive/
+  invalid classification under a near-duplicate policy,
+  plan carries no candidate text; apply re-validates
+  against current history and never unpins). Agents get
+  these as read-gated `redact_preview` /
+  `negotiate_format` / `expand_template` / `import_plan`
+  verbs. Redaction is heuristic: names, street addresses
+  and free-form account numbers are not attempted, and
+  fingerprint masks are non-cryptographic.
 - `agent` — semantic facade: masked list/search (full
   search grammar) with re-detected sensitivity, audited
   sensitive reads, sensitive-add refusal,

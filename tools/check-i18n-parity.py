@@ -38,11 +38,49 @@ Run from anywhere; paths resolve relative to this file's repo root.
 """
 
 import os
-import re
 import stat
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+
+
+MAX_READ_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded(path, limit, head=False):
+    """Read at most limit bytes from a regular file, refusing
+    non-regular files (a fifo in the checked tree must not hang the
+    checker) and files over the limit (proven by reading limit+1
+    bytes, not by trusting metadata)."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"refusing to read non-regular file: {path}")
+        chunks, total = [], 0
+        while total < limit + (0 if head else 1):
+            chunk = os.read(fd, min(65536, limit + (0 if head else 1) - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if not head and total > limit:
+            raise OSError(f"file exceeds {limit} bytes: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_text_bounded(path, errors="strict"):
+    return _read_bounded(path, MAX_READ_BYTES).decode("utf-8", errors)
+
+
+def read_bytes_bounded(path):
+    return _read_bounded(path, MAX_READ_BYTES)
+
+
+def read_head_bounded(path, count):
+    return _read_bounded(path, count, head=True)
 
 ROOT = Path(__file__).resolve().parent.parent
 CATALOG_FILES = [
@@ -53,37 +91,6 @@ EXTRA_FILE = ROOT / "crates/app/src/i18n_extra.rs"
 APP_SRC = ROOT / "crates/app/src"
 LANGS = ["en", "es", "fr", "de", "ru", "ja", "ar"]
 EXTRA_LANGS = ["hi", "pt", "zh", "ko", "it"]
-
-# Catalogs and app sources are a few hundred KiB each; anything
-# larger is not a catalog. Bounded reads keep a fifo or huge file
-# planted in the tree from hanging or ballooning the checker.
-MAX_READ_BYTES = 8 * 1024 * 1024
-
-
-def read_bounded_text(path, limit=MAX_READ_BYTES):
-    """Read a regular UTF-8 file, refusing fifos/devices/oversize.
-
-    O_NONBLOCK so a fifo swapped in after any stat cannot block the
-    open; the fstat re-check proves regular-file-ness on the opened
-    descriptor, and reading limit+1 bytes proves oversize without
-    trusting metadata. Raises OSError/ValueError, cleanly.
-    """
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"{path}: not a regular file")
-        chunks, total = [], 0
-        while total <= limit:
-            chunk = os.read(fd, min(65536, limit + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        if total > limit:
-            raise ValueError(f"{path}: exceeds {limit} bytes")
-        return b"".join(chunks).decode("utf-8")
-    finally:
-        os.close(fd)
 
 # Categories foundation::i18n::plural_category can actually return per
 # shipped language. (CLDR also gives fr a "many" for exact millions;
@@ -246,7 +253,7 @@ def run():
 
     rows = {}  # key -> cells
     for path in CATALOG_FILES:
-        text = read_bounded_text(path)
+        text = read_text_bounded(path)
         for key, cells in parse_catalog_rows(text):
             if key in rows:
                 errors.append(f"duplicate key {key} ({path.name})")
@@ -292,7 +299,7 @@ def run():
 
     # ---- partial catalogs (i18n_extra.rs) ----
     extra_rows = {}
-    extra_text = read_bounded_text(EXTRA_FILE)
+    extra_text = read_text_bounded(EXTRA_FILE)
     for key, cells in parse_catalog_rows(extra_text):
         if key in extra_rows:
             errors.append(f"duplicate extra key {key} ({EXTRA_FILE.name})")
@@ -335,7 +342,7 @@ def run():
 
     # ---- plurals ----
     plural_keys = {}
-    text = read_bounded_text(CATALOG_FILES[0])
+    text = read_text_bounded(CATALOG_FILES[0])
     for key, per_lang in parse_plurals(text):
         plural_keys[key] = per_lang
         if len(per_lang) != len(LANGS):
@@ -417,7 +424,7 @@ def run():
     referenced = set()
     haystack = ""
     for path in sorted(APP_SRC.glob("*.rs")):
-        src = read_bounded_text(path)
+        src = read_text_bounded(path)
         if path == CATALOG_FILES[0]:
             src = src[src.index("fn catalog()") :]  # code + tests, not rows
         elif path in CATALOG_FILES:
@@ -430,7 +437,7 @@ def run():
         r'\b(?:i18n::)?(t|tf|tn)\(\s*"([a-z][a-z0-9_.]*)"', re.S
     )
     for path in sorted(APP_SRC.glob("*.rs")):
-        src = read_bounded_text(path)
+        src = read_text_bounded(path)
         # Call-site checks everywhere except catalog definitions in
         # i18n_dialogs.rs (no calls there) -- i18n.rs kind/place_label
         # use bare t("...") and are real call sites.
@@ -551,4 +558,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"cannot read checked tree: {exc}", file=sys.stderr)
+        sys.exit(1)

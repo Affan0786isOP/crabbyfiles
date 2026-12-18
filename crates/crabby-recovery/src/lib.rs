@@ -606,16 +606,27 @@ const MAX_SNAPSHOT_INFO_BYTES: u64 = 1_048_576;
 
 fn read_snapshot_info(path: &Path) -> String {
     use std::io::Read;
-    let Ok(meta) = std::fs::metadata(path) else {
+    // O_NONBLOCK + fstat, not stat-then-open: a fifo swapped in
+    // after a metadata check would block a plain open forever
+    // before any regular-file check could refuse it.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    let Ok(file) = opts.open(path) else {
         return String::new();
     };
-    if !meta.is_file() {
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return String::new();
     }
     let mut buf = Vec::new();
-    let Ok(file) = std::fs::File::open(path) else {
-        return String::new();
-    };
     if file
         .take(MAX_SNAPSHOT_INFO_BYTES + 1)
         .read_to_end(&mut buf)
@@ -2656,6 +2667,17 @@ mod tests {
         .unwrap();
         assert_eq!(super::read_snapshot_info(&big), "");
         assert_eq!(super::read_snapshot_info(&dir), "");
+        // A fifo must read as empty, never block detection.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("fifo.json");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(super::read_snapshot_info(&fifo), "");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
