@@ -1973,6 +1973,9 @@ struct Args {
     config_bundle: bool,
     install_manifest: bool,
     preflight: bool,
+    probe_disks: bool,
+    probe_requirements: bool,
+    probe_hardware: bool,
     help: bool,
 }
 
@@ -1991,6 +1994,9 @@ fn parse_args() -> Result<Args, String> {
         config_bundle: false,
         install_manifest: false,
         preflight: false,
+        probe_disks: false,
+        probe_requirements: false,
+        probe_hardware: false,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -2006,6 +2012,9 @@ fn parse_args() -> Result<Args, String> {
             "--config-bundle" | "--bootloader-config" => a.config_bundle = true,
             "--install-manifest" => a.install_manifest = true,
             "--preflight" => a.preflight = true,
+            "--probe-disks" => a.probe_disks = true,
+            "--probe-requirements" => a.probe_requirements = true,
+            "--probe-hardware" => a.probe_hardware = true,
             "--check-persistence" => {
                 // Optional file argument: peek by trying to read
                 // the next arg only if it does not look like a flag.
@@ -2058,6 +2067,9 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --app-uninstall --dest DIR [/VERYSILENT] [/FORCE] [/DRYRUN]
        crabby-installer --install-manifest [--json]  (digest-sealed plan, dry run)
        crabby-installer --preflight       (why real install refuses, gate by gate)
+       crabby-installer --probe-disks [--json]  (read-only disk probe + target verdicts)
+       crabby-installer --probe-requirements  (real RAM/firmware/network/power checks)
+       crabby-installer --probe-hardware  (PCI storage/network/display driver inventory)
 
 Steps: welcome location keyboard partitions users summary install finished
 First-boot steps: welcome appearance defaults privacy updates done
@@ -2313,6 +2325,34 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        return;
+    }
+    if args.probe_disks {
+        let result = crabby_installer::probe::probe_live_system();
+        if args.json {
+            print!("{}", crabby_installer::probe::render_json(&result));
+        } else {
+            print!("{}", crabby_installer::probe::render_report(&result));
+        }
+        return;
+    }
+    if args.probe_requirements {
+        let (req, notes) = crabby_installer::probe::probe_requirements();
+        for (label, ok, detail) in req.checks() {
+            println!("{} {label}: {detail}", if ok { "OK  " } else { "FAIL" });
+        }
+        for note in notes {
+            println!("note: {note}");
+        }
+        println!(
+            "hard gates: {}",
+            if req.hard_gates_ok() { "pass" } else { "FAIL" }
+        );
+        return;
+    }
+    if args.probe_hardware {
+        let report = crabby_installer::hardware::probe_hardware();
+        print!("{}", crabby_installer::hardware::render_report(&report));
         return;
     }
     if args.first_boot_plan {
