@@ -1,0 +1,557 @@
+//! Spell-check model depth (Leap-4): a dictionary, word
+//! extraction that understands prose in a code editor
+//! (identifiers, URLs, emails and acronyms are not flagged),
+//! and edit-distance suggestions. Pure logic — the view
+//! underlines, this decides.
+//!
+//! Honesty notes: the built-in word list is a small core
+//! vocabulary, not a full English dictionary; hosts are
+//! expected to layer a real word list (and the user's own
+//! words) via [`Dictionary::from_words`] /
+//! [`Dictionary::add_word`]. Suggestions are Damerau
+//! edit distance ≤ 2 (≤ 1 for short words), ranked by
+//! distance then alphabetically — no frequency model is
+//! claimed.
+//!
+//! Hostile-input rules: dictionary and scan sizes are
+//! capped, suggestion search pre-filters by length, and
+//! multibyte/combining text cannot panic the tokenizer.
+
+use std::collections::HashSet;
+
+/// Most words a dictionary will hold; extra input is dropped.
+pub const MAX_DICTIONARY_WORDS: usize = 200_000;
+/// Longest word stored or checked (longer tokens are skipped
+/// as identifiers/hashes, not flagged).
+pub const MAX_WORD_CHARS: usize = 64;
+/// Most text one `check_text` scan will examine.
+pub const MAX_SCAN_BYTES: usize = 1024 * 1024;
+/// Most misspellings one scan returns.
+pub const MAX_MISSPELLINGS: usize = 500;
+/// Most suggestions attached to one misspelling.
+pub const MAX_SUGGESTIONS: usize = 5;
+
+/// A lowercase word set with the usual editor casing rules.
+#[derive(Clone, Debug, Default)]
+pub struct Dictionary {
+    words: HashSet<String>,
+}
+
+impl Dictionary {
+    pub fn new() -> Dictionary {
+        Dictionary {
+            words: HashSet::new(),
+        }
+    }
+
+    /// Build from any word iterator (one word per item;
+    /// surrounding whitespace and case are normalised).
+    /// Words with digits or over [`MAX_WORD_CHARS`] are
+    /// skipped; the set is capped at
+    /// [`MAX_DICTIONARY_WORDS`].
+    pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> Dictionary {
+        let mut d = Dictionary::new();
+        for w in words {
+            if d.words.len() >= MAX_DICTIONARY_WORDS {
+                break;
+            }
+            d.add_word(w);
+        }
+        d
+    }
+
+    /// The small built-in core vocabulary. Deliberately
+    /// modest: enough that plain prose in tests and demos is
+    /// not a sea of underlines, small enough to audit.
+    pub fn builtin() -> Dictionary {
+        Dictionary::from_words(BUILTIN_WORDS.split_whitespace())
+    }
+
+    /// Add one user word. Returns false when the word is
+    /// unusable (empty, digits, too long) or already present.
+    pub fn add_word(&mut self, word: &str) -> bool {
+        let w = word.trim().to_lowercase();
+        if w.is_empty()
+            || w.chars().count() > MAX_WORD_CHARS
+            || !w.chars().all(|c| c.is_alphabetic() || c == '\'')
+            || self.words.len() >= MAX_DICTIONARY_WORDS
+        {
+            return false;
+        }
+        self.words.insert(w)
+    }
+
+    pub fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Is `word` (any casing) known? Handles Capitalised and
+    /// ALL-CAPS forms of a lowercase entry, possessives
+    /// (`editor's`), and the contraction suffixes editors
+    /// meet constantly (`don't` via `don` + `t` is *not*
+    /// assumed — contractions are stored whole when known;
+    /// `n't`/`'re`/`'ve`/`'ll`/`'d`/`'s` suffixes are stripped
+    /// and the stem checked).
+    pub fn contains(&self, word: &str) -> bool {
+        let lower = word.to_lowercase();
+        // Irregular contraction stems.
+        let lower = match lower.as_str() {
+            "can't" => "can".to_string(),
+            "won't" => "will".to_string(),
+            _ => lower,
+        };
+        if self.words.contains(&lower) {
+            return true;
+        }
+        for suffix in ["'s", "n't", "'re", "'ve", "'ll", "'d", "'m"] {
+            if let Some(stem) = lower.strip_suffix(suffix) {
+                if !stem.is_empty() && self.words.contains(stem) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Suggestions for a misspelled word, best first, with
+    /// the misspelling's capitalisation pattern applied
+    /// (`Teh` → `The`, `TEH` → `THE`).
+    pub fn suggest(&self, word: &str) -> Vec<String> {
+        if self.contains(word) {
+            return Vec::new();
+        }
+        let lower: Vec<char> = word.to_lowercase().chars().collect();
+        if lower.is_empty() || lower.len() > MAX_WORD_CHARS {
+            return Vec::new();
+        }
+        let max_dist = if lower.len() <= 4 { 1 } else { 2 };
+        let mut scored: Vec<(usize, &String)> = Vec::new();
+        for cand in &self.words {
+            let clen = cand.chars().count();
+            if clen.abs_diff(lower.len()) > max_dist {
+                continue;
+            }
+            let cand_chars: Vec<char> = cand.chars().collect();
+            if let Some(d) = edit_distance(&lower, &cand_chars, max_dist) {
+                if d > 0 {
+                    scored.push((d, cand));
+                }
+            }
+        }
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        scored.truncate(MAX_SUGGESTIONS);
+        scored
+            .into_iter()
+            .map(|(_, w)| apply_case_pattern(word, w))
+            .collect()
+    }
+}
+
+fn apply_case_pattern(pattern: &str, word: &str) -> String {
+    let mut pchars = pattern.chars();
+    let first_upper = pchars.next().map(|c| c.is_uppercase()).unwrap_or(false);
+    let rest_upper = pchars.any(|c| c.is_uppercase());
+    if first_upper && rest_upper {
+        word.to_uppercase()
+    } else if first_upper {
+        let mut out = String::new();
+        let mut chars = word.chars();
+        if let Some(c) = chars.next() {
+            out.extend(c.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+        out
+    } else {
+        word.to_string()
+    }
+}
+
+/// Damerau–Levenshtein distance (insert/delete/substitute/
+/// adjacent-transpose), or `None` when it exceeds `max`.
+/// Rows are capped by the caller's length pre-filter, so
+/// this stays tiny.
+fn edit_distance(a: &[char], b: &[char], max: usize) -> Option<usize> {
+    let (n, m) = (a.len(), b.len());
+    if n.abs_diff(m) > max {
+        return None;
+    }
+    let mut prev2: Vec<usize> = Vec::new();
+    let mut prev: Vec<usize> = (0..=m).collect();
+    for i in 1..=n {
+        let mut cur = vec![i; m + 1];
+        let mut row_min = cur[0];
+        for j in 1..=m {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                cur[j] = cur[j].min(prev2[j - 2] + 1);
+            }
+            row_min = row_min.min(cur[j]);
+        }
+        if row_min > max {
+            return None;
+        }
+        prev2 = prev;
+        prev = cur;
+    }
+    let d = prev[m];
+    if d <= max {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+/// One flagged word.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Misspelling {
+    pub word: String,
+    /// Byte offset of the word in the checked text.
+    pub offset: usize,
+    /// 0-based line and column-in-chars.
+    pub line: usize,
+    pub col: usize,
+    pub suggestions: Vec<String>,
+}
+
+/// Result of one scan. `truncated` says the scan stopped at
+/// a cap (text size or misspelling count) — the caller must
+/// not present a truncated scan as "all clear".
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpellReport {
+    pub misspellings: Vec<Misspelling>,
+    pub words_checked: usize,
+    pub truncated: bool,
+}
+
+/// Should this token be checked at all? Code-editor prose is
+/// full of things that are not words: identifiers with
+/// digits or inner capitals (`parseConfig`, `utf8`), short
+/// ALL-CAPS acronyms (`HTTP`, `JSON`), single letters, and
+/// over-long tokens (hashes, base64).
+fn checkable(token: &str) -> bool {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() < 2 || chars.len() > MAX_WORD_CHARS {
+        return false;
+    }
+    if chars.iter().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let all_caps = chars.iter().all(|c| !c.is_lowercase());
+    if all_caps && chars.len() <= 6 {
+        return false; // acronym
+    }
+    // Inner capital after a lowercase start = identifier.
+    if chars[0].is_lowercase() && chars[1..].iter().any(|c| c.is_uppercase()) {
+        return false;
+    }
+    true
+}
+
+/// Check `text` against `dict`. Tokens inside whitespace-
+/// delimited chunks that look like URLs or emails
+/// (`://`, `@`) are skipped whole. Repeated identical
+/// misspellings are each reported (the view underlines
+/// occurrences), up to the caps.
+pub fn check_text(text: &str, dict: &Dictionary) -> SpellReport {
+    let mut report = SpellReport::default();
+    let scan = if text.len() > MAX_SCAN_BYTES {
+        report.truncated = true;
+        let mut end = MAX_SCAN_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    // Walk whitespace-delimited chunks so URL/email chunks
+    // can be skipped as a unit; track line/col as we go.
+    let mut line = 0usize;
+    let mut line_start = 0usize; // byte offset of line start
+    let mut i = 0usize;
+    while i < scan.len() {
+        // Skip whitespace, tracking lines.
+        let ch = scan[i..].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            if ch == '\n' {
+                line += 1;
+                line_start = i + 1;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        let chunk_start = i;
+        while i < scan.len() {
+            let c = scan[i..].chars().next().unwrap_or(' ');
+            if c.is_whitespace() {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let chunk = &scan[chunk_start..i];
+        if chunk.contains("://") || chunk.contains('@') {
+            continue;
+        }
+        // Tokens inside the chunk: alphabetic runs with
+        // internal apostrophes (don't, editor's). A token
+        // glued to a digit is an identifier (utf8, h264).
+        let mut j = 0usize;
+        let cbytes = chunk.as_bytes();
+        while j < chunk.len() {
+            let c = chunk[j..].chars().next().unwrap_or(' ');
+            if !c.is_alphabetic() {
+                j += c.len_utf8();
+                continue;
+            }
+            let start = j;
+            let mut end = j;
+            while end < chunk.len() {
+                let c = chunk[end..].chars().next().unwrap_or(' ');
+                if c.is_alphabetic() {
+                    end += c.len_utf8();
+                } else if c == '\''
+                    && end + 1 < chunk.len()
+                    && chunk[end + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|n| n.is_alphabetic())
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            let token = &chunk[start..end];
+            let glued_digit = (start > 0 && (cbytes[start - 1] as char).is_ascii_digit())
+                || (end < chunk.len() && (cbytes[end] as char).is_ascii_digit());
+            j = end;
+            if glued_digit || !checkable(token) {
+                continue;
+            }
+            report.words_checked += 1;
+            if !dict.contains(token) {
+                if report.misspellings.len() >= MAX_MISSPELLINGS {
+                    report.truncated = true;
+                    return report;
+                }
+                let offset = chunk_start + start;
+                let col = scan[line_start..offset].chars().count();
+                report.misspellings.push(Misspelling {
+                    word: token.to_string(),
+                    offset,
+                    line,
+                    col,
+                    suggestions: dict.suggest(token),
+                });
+            }
+        }
+    }
+    report
+}
+
+/// A repeated word (`the the`) — the other classic prose
+/// slip a spell checker is expected to catch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RepeatedWord {
+    pub word: String,
+    /// Byte offset of the second occurrence.
+    pub offset: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Find immediately repeated words (case-insensitive, only
+/// whitespace between them, same line). Capped like the
+/// spell scan.
+pub fn find_repeated_words(text: &str) -> Vec<RepeatedWord> {
+    let scan = if text.len() > MAX_SCAN_BYTES {
+        let mut end = MAX_SCAN_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+    let mut out = Vec::new();
+    let mut prev: Option<(String, usize)> = None; // (lower, end offset)
+    let mut line = 0usize;
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    while i < scan.len() {
+        let c = scan[i..].chars().next().unwrap_or(' ');
+        if c == '\n' {
+            line += 1;
+            line_start = i + 1;
+            prev = None;
+            i += 1;
+            continue;
+        }
+        if !c.is_alphabetic() {
+            // Punctuation between words breaks the repeat
+            // ("end. End" is fine); plain spaces do not.
+            if !c.is_whitespace() {
+                prev = None;
+            }
+            i += c.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < scan.len() {
+            let c = scan[i..].chars().next().unwrap_or(' ');
+            if c.is_alphabetic() || c == '\'' {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let word = &scan[start..i];
+        let lower = word.to_lowercase();
+        if let Some((p, _)) = &prev {
+            if *p == lower && out.len() < MAX_MISSPELLINGS {
+                out.push(RepeatedWord {
+                    word: word.to_string(),
+                    offset: start,
+                    line,
+                    col: scan[line_start..start].chars().count(),
+                });
+            }
+        }
+        prev = Some((lower, i));
+    }
+    out
+}
+
+/// Core vocabulary (see [`Dictionary::builtin`]).
+const BUILTIN_WORDS: &str = "\
+at or mail email about above across after again against along among around because before below between both during into like more most much only over own per same should so than through under until upon very via within without the of and a an to in is it you that he she we they i me him her us them my your his its our their this that these those \
+am are was were be been being have has had do does did will would shall should can could may might must \
+not no yes if then else when while where which who whom what why how all any some none each every other another same \
+one two three four five six seven eight nine ten first second third new old good bad big small large long short \
+time year people way day man woman child world life hand part place case week company system program question work \
+government number night point home water room mother area money story fact month lot right study book eye job word \
+business issue side kind head house service friend father power hour game line end member law car city community \
+name team minute idea body information back parent face others level office door health person art war history \
+party result change morning reason research girl boy moment air teacher force education love human set policy \
+process music market sense nation plan college interest death experience effect use class control care field \
+development role effort rate heart drug show leader light voice wife whole police mind finally price report son \
+view relationship town road drive arm true federal break difference value building action full model join \
+season society tax director early position player agree especially record pick wear paper space form event \
+official matter everyone center couple site project activity star table need court produce eat american teach \
+oil situation cost industry figure street image itself phone either data cover quite picture clear practice \
+piece land recent describe product doctor wall patient worker news test movie certain north love personal open \
+support simply third technology catch step baby computer type attention draw film tree source red nearly \
+organization choose cause hair look point century evidence window difficult listen soon culture billion chance \
+brother energy period course summer less realize hundred available plant likely opportunity term short letter \
+condition choice place single rule daughter administration south husband call campaign medical hospital church \
+close thousand risk current fire future wrong involve defense anyone increase security bank myself certainly \
+west sport board seek per subject officer private rest behavior deal performance fight throw top quickly past \
+goal second bed order author fill represent focus foreign drop plan blood upon agency push nature color recently \
+store reduce sound note fine before near movement page enter share than common poor other natural race concern \
+series significant similar hot language each usually response dead rise animal factor decade article shoot east \
+save seven artist away scene stock career despite central eight thus treatment beyond happy exactly protect \
+approach lie size dog fund serious occur media ready sign thought list individual simple quality pressure \
+accept answer hard resource identify left meeting determine prepare disease whatever success argue cup particularly \
+amount ability staff recognize indicate character growth loss degree wonder attack herself region television box \
+tv training pretty trade election physical lay general feeling standard bill message fail outside arrive \
+analysis benefit name sex forward lawyer present section environmental glass answer skill sister pm professor \
+operation financial crime stage ok compare authority miss design sort one act ten knowledge gun station blue \
+state strategy little clearly discuss indeed force truth song example environment leg dark public various rather \
+laugh guess executive set study prove hang entire design enough forget since claim note remove manager help \
+close sound enjoy network legal religious cold form final main science green memory card above seat cell \
+establish nice trial expert spring firm radio visit management care avoid imagine tonight huge ball talk theory \
+impact respond statement maintain charge popular traditional onto reveal direction weapon employee cultural \
+contain peace head control base pain apply play measure wide shake fly interview manage chair fish particular \
+camera structure politics perform bit weight suddenly discover candidate top production treat trip evening \
+affect inside conference unit best style adult worry range mention rather far deep past edge individual specific \
+writer trouble necessary throughout challenge fear shoulder institution middle sea dream bar beautiful property \
+instead improve stuff claim western fund check customer capital bright gas station foreign teacher hospital \
+editor text file line lines word words page document open save close find replace search select cursor window \
+but here uses used using make makes made take takes get gets go goes come comes see sees know knows think thinks want wants look looks give gives find finds tell tells become becomes leave leaves feel feels put puts mean means keep keeps let lets begin begins seem seems help helps talk talks turn turns start starts show shows hear hears play plays run runs move moves live lives bring brings happen happens write writes sit sits stand stands lose loses pay pays meet meets include includes continue continues set sets learn learns change changes lead leads understand understands watch watches follow follows stop stops create creates speak speaks allow allows add adds spend spends grow grows walk walks win wins teach teaches offer offers remember remembers consider considers appear appears buy buys wait waits serve serves die dies send sends build builds stay stays fall falls cut cuts reach reaches kill kills remain remains tab tabs menu button click type write read code program software computer screen keyboard mouse user users \
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_and_casing_rules() {
+        let d = Dictionary::builtin();
+        assert!(d.len() > 500);
+        assert!(d.contains("the"));
+        assert!(d.contains("The"));
+        assert!(d.contains("THE"));
+        assert!(d.contains("editor's"));
+        assert!(!d.contains("zxqv"));
+        let mut d2 = Dictionary::new();
+        assert!(d2.add_word("Crabby"));
+        assert!(d2.contains("crabby"));
+        assert!(!d2.add_word("abc123"));
+        assert!(!d2.add_word(""));
+    }
+
+    #[test]
+    fn suggestions_ranked_and_cased() {
+        let d = Dictionary::from_words(["the", "then", "them", "cat", "bat", "receive"]);
+        let s = d.suggest("teh");
+        assert_eq!(s.first().map(|x| x.as_str()), Some("the"));
+        assert_eq!(d.suggest("Teh").first().map(|x| x.as_str()), Some("The"));
+        assert_eq!(d.suggest("TEH").first().map(|x| x.as_str()), Some("THE"));
+        assert_eq!(
+            d.suggest("recieve").first().map(|x| x.as_str()),
+            Some("receive")
+        );
+        assert!(d.suggest("the").is_empty()); // correct word: no suggestions
+    }
+
+    #[test]
+    fn check_skips_code_urls_and_acronyms() {
+        let d = Dictionary::builtin();
+        let text = "The parseConfig uses HTTP and utf8 at https://example.com/teh \
+                    or mail bob@example.com, but teh editor is here.";
+        let r = check_text(text, &d);
+        let words: Vec<&str> = r.misspellings.iter().map(|m| m.word.as_str()).collect();
+        assert_eq!(words, vec!["teh"], "{r:?}");
+        assert!(!r.truncated);
+    }
+
+    #[test]
+    fn positions_are_line_and_char_col() {
+        let d = Dictionary::builtin();
+        let r = check_text("the editor\nteh wörld\n", &d);
+        assert_eq!(r.misspellings.len(), 2);
+        assert_eq!((r.misspellings[0].line, r.misspellings[0].col), (1, 0));
+        assert_eq!(r.misspellings[1].word, "wörld");
+        assert_eq!(r.misspellings[1].col, 4);
+    }
+
+    #[test]
+    fn repeated_words_found() {
+        let reps = find_repeated_words("the the editor\nend. End of the\nline line");
+        assert_eq!(reps.len(), 2);
+        assert_eq!(reps[0].word, "the");
+        assert_eq!(reps[1].word, "line");
+        assert!(find_repeated_words("no repeats here").is_empty());
+    }
+
+    #[test]
+    fn caps_and_hostile_input() {
+        let d = Dictionary::builtin();
+        let big = "teh ".repeat(MAX_MISSPELLINGS + 100);
+        let r = check_text(&big, &d);
+        assert_eq!(r.misspellings.len(), MAX_MISSPELLINGS);
+        assert!(r.truncated);
+        for text in ["\0\0 teh \u{202e}", "🎉🎉 teh", "don't can't won't", ""] {
+            let _ = check_text(text, &d);
+            let _ = find_repeated_words(text);
+        }
+        // Contractions of known stems are not flagged.
+        let d2 = Dictionary::from_words(["do", "can", "will"]);
+        assert!(check_text("don't can't", &d2).misspellings.is_empty());
+    }
+}

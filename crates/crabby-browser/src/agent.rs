@@ -12,7 +12,11 @@
 //! default grant cannot see history at all. Erasing history or
 //! browsing data always requires explicit confirmation, even
 //! when the host disabled confirmation for ordinary control
-//! actions. Privacy settings are read-only through this API:
+//! actions. Site permissions (Leap-9) follow the same rule:
+//! reads are ordinary, writes are tightening-only (Block/Ask,
+//! or a reset that cannot expose an Allow default), and
+//! granting Allow is never delegable. Privacy settings are
+//! read-only through this API:
 //! weakening tracking protection or HTTPS-only mode is a
 //! permission-changing act and is never delegable to an agent.
 //!
@@ -36,6 +40,7 @@
 //! see README.
 
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
+use crate::permissions::{Decision, PermissionKind, SitePermissions};
 use crate::reading_list::{ReadingItem, ReadingList};
 use crate::session::{GroupColor, LoadState, NavEntry, Session};
 use crate::tools::{
@@ -93,6 +98,8 @@ pub struct BrowserHealth {
     pub bookmarks: usize,
     pub reading_items: usize,
     pub reading_unread: usize,
+    pub permission_sites: usize,
+    pub permission_entries: usize,
     pub downloads_total: usize,
     pub downloads_active: usize,
     pub downloads_complete: usize,
@@ -168,6 +175,18 @@ pub struct TabView {
     pub group_name: Option<String>,
 }
 
+/// What an agent sees of one site-permission decision
+/// (Leap-9). `source` is "site", "default" or
+/// "insecure_context"; defaults rows carry origin "*".
+#[derive(Clone, Debug, PartialEq)]
+pub struct SitePermissionView {
+    pub origin: String,
+    pub kind: &'static str,
+    pub decision: &'static str,
+    pub source: &'static str,
+    pub expires_unix: Option<u64>,
+}
+
 /// What an agent sees of a tab group (Leap-8).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabGroupView {
@@ -185,6 +204,9 @@ pub struct AgentApi {
     /// Save-for-later list. Hosts assign the profile's list
     /// here; `new` starts empty so existing hosts keep working.
     pub reading_list: ReadingList,
+    /// Site-permission decisions (Leap-9). Hosts assign the
+    /// profile's store here; `new` starts at defaults.
+    pub site_permissions: SitePermissions,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub stores: DataStores,
@@ -207,6 +229,7 @@ impl AgentApi {
             history,
             bookmarks,
             reading_list: ReadingList::new(),
+            site_permissions: SitePermissions::new(),
             downloads,
             privacy,
             stores: DataStores::default(),
@@ -260,6 +283,8 @@ impl AgentApi {
             bookmarks: self.bookmarks.len(),
             reading_items: self.reading_list.len(),
             reading_unread: self.reading_list.unread_count(),
+            permission_sites: self.site_permissions.origin_count(),
+            permission_entries: self.site_permissions.len(),
             downloads_total: self.downloads.len(),
             downloads_active: count(DownloadState::Active),
             downloads_complete: count(DownloadState::Complete),
@@ -814,6 +839,41 @@ impl AgentApi {
                 p.can_control,
                 true,
                 destructive_reason.clone(),
+            ),
+            info(
+                "list_site_permissions",
+                "List per-site permission decisions and defaults (camera/microphone/location/notifications/clipboard/autoplay)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "site_permission",
+                "Effective permission decision for one origin and kind, with its source",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "set_site_permission",
+                "Tighten one site permission to block or ask (allow is user-only, never delegable)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "reset_site_permission",
+                "Forget one site permission decision (refused when the fallback would allow)",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
+            ),
+            info(
+                "set_default_permission",
+                "Change a permission default for all sites",
+                false,
+                false,
+                "never delegable: permission-changing settings are user-only".into(),
             ),
             info(
                 "set_privacy_settings",
@@ -2049,6 +2109,209 @@ impl AgentApi {
         Ok(report)
     }
 
+    // ---- site permissions (Leap-9) ----
+    // Reading decisions is ordinary read. Writing is
+    // tightening-only: an agent may move a site to Block or
+    // Ask, and may forget a decision only when the fallback
+    // would not Allow. Granting Allow -- per site or as a
+    // default -- is a permission-changing act and stays
+    // user-only, exactly like privacy settings above. Every
+    // write attempt, allowed or refused, is audited with the
+    // origin (never a full URL).
+
+    fn permission_view(
+        &self,
+        origin: &str,
+        kind: PermissionKind,
+        now: u64,
+    ) -> Option<SitePermissionView> {
+        let eff = self.site_permissions.effective(origin, kind, now)?;
+        Some(SitePermissionView {
+            origin: crate::permissions::origin_key(origin)?,
+            kind: kind.name(),
+            decision: eff.decision.name(),
+            source: eff.source.name(),
+            expires_unix: eff.expires_unix,
+        })
+    }
+
+    /// Defaults (origin "*") plus stored site decisions
+    /// matching `query`, capped like every other read.
+    pub fn list_site_permissions(
+        &self,
+        query: &str,
+        now: i64,
+    ) -> Result<Vec<SitePermissionView>, String> {
+        self.read_gate()?;
+        let now_u = now.max(0) as u64;
+        let mut out: Vec<SitePermissionView> = self
+            .site_permissions
+            .default_rows()
+            .into_iter()
+            .map(|row| SitePermissionView {
+                origin: "*".to_string(),
+                kind: row.kind.name(),
+                decision: row.decision.name(),
+                source: "default",
+                expires_unix: None,
+            })
+            .collect();
+        out.extend(
+            self.site_permissions
+                .site_rows(query, now_u)
+                .into_iter()
+                .filter(|row| !row.expired)
+                .take(MAX_RESULTS)
+                .map(|row| SitePermissionView {
+                    origin: row.origin,
+                    kind: row.kind.name(),
+                    decision: row.decision.name(),
+                    source: "site",
+                    expires_unix: row.expires_unix,
+                }),
+        );
+        Ok(out)
+    }
+
+    /// Effective decision for one origin/kind pair.
+    pub fn site_permission(
+        &self,
+        origin: &str,
+        kind: &str,
+        now: i64,
+    ) -> Result<SitePermissionView, String> {
+        self.read_gate()?;
+        let kind = PermissionKind::from_name(kind)
+            .ok_or_else(|| format!("unknown permission kind: {kind}"))?;
+        self.permission_view(origin, kind, now.max(0) as u64)
+            .ok_or_else(|| "origin cannot carry site permissions".to_string())
+    }
+
+    /// Tighten one site decision to Block or Ask, optionally
+    /// expiring after `ttl_secs`. Allow is refused as
+    /// never-delegable, confirmation or not.
+    pub fn set_site_permission(
+        &mut self,
+        origin: &str,
+        kind: &str,
+        decision: &str,
+        ttl_secs: Option<u64>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SitePermissionView, String> {
+        self.gate("set_site_permission", confirmed, now)?;
+        let refuse = |api: &mut Self, reason: String| -> String {
+            api.log(
+                now,
+                "set_site_permission",
+                format!("refused: {reason}"),
+                false,
+                "no state changed",
+            );
+            reason
+        };
+        let Some(kind) = PermissionKind::from_name(kind) else {
+            return Err(refuse(self, format!("unknown permission kind: {kind}")));
+        };
+        let Some(decision) = Decision::from_name(decision) else {
+            return Err(refuse(self, format!("unknown decision: {decision}")));
+        };
+        if decision == Decision::Allow {
+            return Err(refuse(
+                self,
+                "never delegable: granting allow is user-only".into(),
+            ));
+        }
+        let Some(origin_key) = crate::permissions::origin_key(origin) else {
+            return Err(refuse(self, "origin cannot carry site permissions".into()));
+        };
+        if !self
+            .site_permissions
+            .set(&origin_key, kind, decision, now.max(0) as u64, ttl_secs)
+        {
+            return Err(refuse(self, "decision refused (zero expiry?)".into()));
+        }
+        self.log(
+            now,
+            "set_site_permission",
+            format!(
+                "{} {} -> {}{}",
+                origin_key,
+                kind.name(),
+                decision.name(),
+                ttl_secs.map(|t| format!(" for {t}s")).unwrap_or_default()
+            ),
+            true,
+            "reset_site_permission to undo",
+        );
+        Ok(self
+            .permission_view(&origin_key, kind, now.max(0) as u64)
+            .expect("just set"))
+    }
+
+    /// Forget one site decision. Refused when forgetting
+    /// would expose an Allow default -- that would be a
+    /// grant by the back door.
+    pub fn reset_site_permission(
+        &mut self,
+        origin: &str,
+        kind: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate_destructive("reset_site_permission", confirmed, now)?;
+        let Some(kind) = PermissionKind::from_name(kind) else {
+            self.log(
+                now,
+                "reset_site_permission",
+                "refused: unknown permission kind".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown permission kind: {kind}"));
+        };
+        let Some(origin_key) = crate::permissions::origin_key(origin) else {
+            self.log(
+                now,
+                "reset_site_permission",
+                "refused: origin cannot carry site permissions".into(),
+                false,
+                "no state changed",
+            );
+            return Err("origin cannot carry site permissions".into());
+        };
+        if self.site_permissions.default_for(kind) == Decision::Allow
+            && !(kind.requires_secure_context()
+                && !crate::permissions::is_secure_origin(&origin_key))
+        {
+            self.log(
+                now,
+                "reset_site_permission",
+                format!(
+                    "refused: {} {} would fall back to allow",
+                    origin_key,
+                    kind.name()
+                ),
+                false,
+                "no state changed",
+            );
+            return Err("never delegable: reset would fall back to an allow default".into());
+        }
+        let removed = self.site_permissions.reset(&origin_key, kind);
+        self.log(
+            now,
+            "reset_site_permission",
+            format!(
+                "{} {} reset (was present: {removed})",
+                origin_key,
+                kind.name()
+            ),
+            true,
+            "set_site_permission to re-tighten",
+        );
+        Ok(removed)
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2644,5 +2907,99 @@ mod tests {
             ..AgentPermissions::default()
         });
         assert!(blind.list_tab_groups().is_err());
+    }
+
+    #[test]
+    fn leap9_site_permissions_tightening_only() {
+        let now = 1_700_000_200i64;
+        // Read-only default grant: reads work, writes refused.
+        let mut api = demo_api(AgentPermissions::default());
+        let listed = api.list_site_permissions("", now).unwrap();
+        assert_eq!(listed.len(), 6);
+        assert!(listed
+            .iter()
+            .all(|v| v.origin == "*" && v.source == "default"));
+        let eff = api
+            .site_permission("https://meet.example/room", "camera", now)
+            .unwrap();
+        assert_eq!((eff.decision, eff.source), ("ask", "default"));
+        assert!(api
+            .site_permission("https://meet.example", "webcam", now)
+            .is_err());
+        assert!(api.site_permission("file:///etc", "camera", now).is_err());
+        assert!(api
+            .set_site_permission("https://meet.example", "camera", "block", None, true, now)
+            .is_err());
+
+        // Control grant: tighten works, allow never does.
+        let mut api = demo_api(AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        });
+        assert!(api
+            .set_site_permission("https://meet.example", "camera", "block", None, false, now)
+            .is_err());
+        let view = api
+            .set_site_permission(
+                "https://meet.example/room?x=1",
+                "camera",
+                "block",
+                Some(3600),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(view.origin, "https://meet.example");
+        assert_eq!((view.decision, view.source), ("block", "site"));
+        assert_eq!(view.expires_unix, Some(now as u64 + 3600));
+        let err = api
+            .set_site_permission("https://meet.example", "camera", "allow", None, true, now)
+            .unwrap_err();
+        assert!(err.contains("never delegable"), "{err}");
+        // The refused grant changed nothing and was audited
+        // without the query string.
+        assert_eq!(
+            api.site_permission("https://meet.example", "camera", now)
+                .unwrap()
+                .decision,
+            "block"
+        );
+        assert!(api.audit().iter().all(|e| !e.detail.contains("x=1")));
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "set_site_permission" && !e.ok));
+        // Health counts the stored decision.
+        let health = api.health().unwrap();
+        assert_eq!((health.permission_sites, health.permission_entries), (1, 1));
+        // Reset needs destructive confirmation, then works.
+        assert!(api
+            .reset_site_permission("https://meet.example", "camera", false, now)
+            .is_err());
+        assert!(api
+            .reset_site_permission("https://meet.example", "camera", true, now)
+            .unwrap());
+        assert_eq!(
+            api.site_permission("https://meet.example", "camera", now)
+                .unwrap()
+                .source,
+            "default"
+        );
+        // Reset that would expose an Allow default is refused.
+        api.site_permissions
+            .set_default(PermissionKind::Autoplay, Decision::Allow);
+        api.set_site_permission("https://news.example", "autoplay", "block", None, true, now)
+            .unwrap();
+        let err = api
+            .reset_site_permission("https://news.example", "autoplay", true, now)
+            .unwrap_err();
+        assert!(err.contains("never delegable"), "{err}");
+        // Actions catalog surface.
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
+        assert!(find("list_site_permissions").allowed);
+        assert!(find("set_site_permission").allowed);
+        assert!(find("reset_site_permission").requires_confirmation);
+        assert!(!find("set_default_permission").allowed);
     }
 }
