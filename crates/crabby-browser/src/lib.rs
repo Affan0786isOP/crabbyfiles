@@ -61,6 +61,7 @@ pub mod i18n;
 pub mod js;
 pub mod library;
 pub mod netstate;
+pub mod omnibox;
 pub mod pickers;
 pub mod print;
 pub mod profile;
@@ -122,6 +123,7 @@ pub use library::{
     MAX_DOWNLOAD_ATTEMPTS, MAX_TITLE_CHARS, MAX_URL_BYTES, MAX_VALIDATOR_CHARS,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
+pub use omnibox::{Omnibox, OmniboxRow, MAX_OMNIBOX_QUERY_CHARS, MAX_OMNIBOX_ROWS};
 pub use pickers::{
     accept_matches, dropdown_scroll, first_enabled, list_dir, mime_for_ext, next_enabled,
     normalize_hex, picker_start_dir, FileEntry as PickerFileEntry, COLOR_PALETTE, MAX_UPLOAD_BYTES,

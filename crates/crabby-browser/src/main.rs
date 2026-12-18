@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -525,6 +525,7 @@ enum Action {
     ReadingToggleRead(u64),
     ReadingRemove(u64),
     ClearReadReading,
+    SuggestionRow(usize),
     DownloadPauseResume(u64),
     DownloadCancel(u64),
     ClearFinishedDownloads,
@@ -566,6 +567,7 @@ struct App {
     stores: DataStores,
     address: String,
     address_focused: bool,
+    omnibox: Omnibox,
     find_open: bool,
     find: FindInPage,
     menu_open: bool,
@@ -752,6 +754,7 @@ impl App {
             stores: DataStores::default(),
             address: String::new(),
             address_focused: false,
+            omnibox: Omnibox::new(),
             find_open: false,
             find: FindInPage::new(),
             menu_open: false,
@@ -1397,7 +1400,25 @@ impl App {
         };
     }
 
+    /// Recompute address-bar suggestions from local stores
+    /// (Leap-7). Local only: no autocomplete network request.
+    fn refresh_omnibox(&mut self) {
+        if self.address_focused {
+            let typed = self.address.clone();
+            self.omnibox.refresh(
+                &typed,
+                &self.history,
+                &self.bookmarks,
+                &self.reading_list,
+                self.privacy.search_engine,
+            );
+        } else {
+            self.omnibox.close();
+        }
+    }
+
     fn navigate_input(&mut self, input: &str) {
+        self.omnibox.close();
         if !self.following_script_nav {
             self.script_nav_chain.clear();
             self.pending_script_navigation = None;
@@ -2341,6 +2362,7 @@ impl App {
                 self.page_scroll_x = 0.0;
                 self.address_focused = true;
                 self.address.clear();
+                self.omnibox.close();
                 self.status = self.tr("new_tab");
             }
             Action::Back => self.go(-1),
@@ -2370,6 +2392,12 @@ impl App {
                     if self.address == InternalPage::Start.url() {
                         self.address.clear();
                     }
+                }
+                self.refresh_omnibox();
+            }
+            Action::SuggestionRow(index) => {
+                if let Some(input) = self.omnibox.accept_index(index) {
+                    self.navigate_input(&input);
                 }
             }
             Action::Star => {
@@ -2797,6 +2825,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.autofill_open {
         draw_autofill_panel(app, text, &mut p, w, h);
     }
+    if app.address_focused && app.omnibox.is_open() {
+        draw_omnibox(app, text, &mut p, w);
+    }
     draw_status(app, text, &mut p, w, h);
     if app.clear_dialog.is_some() {
         draw_clear_dialog(app, text, &mut p, w, h);
@@ -2876,6 +2907,14 @@ fn action_a11y(app: &App, action: &Action) -> (String, ui::Role) {
         Action::ReadingToggleRead(_) => (app.tr("mark_read"), Role::ToggleButton),
         Action::ReadingRemove(_) => ("Remove from reading list".into(), Role::Button),
         Action::ClearReadReading => (app.tr("clear_read"), Role::Button),
+        Action::SuggestionRow(index) => (
+            app.omnibox
+                .rows()
+                .get(*index)
+                .map(|r| r.a11y_label())
+                .unwrap_or_else(|| app.tr("suggestions")),
+            Role::ListItem,
+        ),
         Action::DownloadPauseResume(_) => (app.tr("pause_resume_download"), Role::Button),
         Action::DownloadCancel(_) => (app.tr("cancel_download"), Role::Button),
         Action::ClearFinishedDownloads => (app.tr("clear_finished_downloads"), Role::Button),
@@ -3461,6 +3500,13 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     text.draw(p, &shown, addr.x() + 38.0, cy + 5.0, 14.0, color);
     if app.address_focused {
         let cx = addr.x() + 40.0 + text.width(&shown, 14.0);
+        // Ghost-text host completion (Leap-7): faint suffix,
+        // caret stays after the typed text; Enter still
+        // navigates the typed text unless a row is highlighted.
+        if let Some(suffix) = app.omnibox.inline_completion() {
+            let suffix = text.fit(&suffix, 14.0, (addr.right() - 44.0 - cx).max(0.0));
+            text.draw(p, &suffix, cx + 2.0, cy + 5.0, 14.0, t.text_faint);
+        }
         p.fill_rect(Rect::new(cx, cy - 9.0, 1.6, 18.0), CRAB);
     }
     hit(app, addr, Action::AddressFocus);
@@ -3495,6 +3541,76 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     toolbar_button(app, p, rx + 84.0, true, Action::MenuToggle, |p, c, col| {
         icon_menu_dots(p, c, col)
     });
+}
+
+/// Address-bar suggestions dropdown (Leap-7): ranked local
+/// rows (bookmark/reading/history merged) plus the search
+/// fallback, highlighted row from keyboard or hover, source
+/// badge per row. Registered after page content so rows win
+/// hit-testing; Light/Dark/Glass via theme tokens only.
+fn draw_omnibox(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
+    let t = app.theme;
+    let rows: Vec<OmniboxRow> = app.omnibox.rows().to_vec();
+    if rows.is_empty() {
+        return;
+    }
+    let x = 176.0;
+    let width = (w - 176.0 - 150.0).max(200.0);
+    let y = tab_bar_h() + 48.0;
+    let row_h = 46.0;
+    let panel = Rect::new(x, y, width, row_h * rows.len() as f32 + 8.0);
+    card(p, app, panel);
+    let highlighted = app.omnibox.highlighted();
+    for (i, row) in rows.iter().enumerate() {
+        let rect = Rect::new(x + 4.0, y + 4.0 + i as f32 * row_h, width - 8.0, row_h);
+        let hovered = rect.contains(app.hover);
+        if highlighted == Some(i) || hovered {
+            p.rounded_rect(rect, 8.0, t.surface_hover);
+            if highlighted == Some(i) {
+                p.border(rect, 8.0, 1.5, CRAB);
+            }
+        }
+        let cy = rect.center().y;
+        match row.source_key() {
+            "bookmark" => icon_star(p, Point::new(rect.x() + 18.0, cy), 8.0, CRAB, true),
+            "unread" | "reading" => {
+                icon_book(p, Point::new(rect.x() + 18.0, cy), 8.0, t.text_muted)
+            }
+            "search" => icon_search(p, Point::new(rect.x() + 18.0, cy), 8.0, t.text_muted),
+            _ => icon_globe(p, Point::new(rect.x() + 18.0, cy), 8.0, t.text_muted),
+        }
+        let badge = match row.source_key() {
+            "bookmark" => app.tr("bookmark"),
+            "unread" => app.tr("unread"),
+            "reading" => app.tr("reading_list"),
+            "search" => app.tr("search"),
+            _ => app.tr("history"),
+        };
+        let badge_w = text.width(&badge, 11.0) + 16.0;
+        let badge_rect = Rect::new(rect.right() - badge_w - 10.0, cy - 11.0, badge_w, 22.0);
+        p.rounded_rect(badge_rect, 11.0, t.control);
+        p.border(badge_rect, 11.0, 1.0, t.border);
+        text.draw_center(
+            p,
+            &badge,
+            badge_rect.center().x,
+            cy + 4.0,
+            11.0,
+            t.text_muted,
+        );
+        let text_w = (badge_rect.x() - rect.x() - 48.0).max(60.0);
+        let title = text.fit(&row.title(), 13.5, text_w);
+        text.draw(p, &title, rect.x() + 36.0, cy - 3.0, 13.5, t.text);
+        let detail = match row {
+            OmniboxRow::Search { engine, .. } => {
+                format!("{} {}", app.tr("search_with"), engine.label())
+            }
+            OmniboxRow::Visit(s) => s.url.clone(),
+        };
+        let detail = text.fit(&detail, 11.5, text_w);
+        text.draw(p, &detail, rect.x() + 36.0, cy + 14.0, 11.5, t.text_muted);
+        hit(app, rect, Action::SuggestionRow(i));
+    }
 }
 
 fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
@@ -6892,7 +7008,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|picker-select|picker-color|picker-file|dialog|cssgen|a11y-focus|i18n]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -7153,6 +7269,13 @@ fn apply_page(app: &mut App, page: &str) {
                 }
             }
         }
+        "omnibox" => {
+            app.address = "crab".into();
+            app.address_focused = true;
+            app.refresh_omnibox();
+            app.omnibox.move_next();
+            app.status = app.tr("suggestions");
+        }
         "historysearch" => {
             app.navigate_input(InternalPage::History.url());
             app.manager_query = "crab".into();
@@ -7384,6 +7507,7 @@ fn main() {
                             app.menu_open = false;
                             if app.address_focused {
                                 app.address_focused = false;
+                                app.omnibox.close();
                                 app.sync_address();
                             }
                             app.form_state.focused = None;
@@ -7413,6 +7537,7 @@ fn main() {
                     app.manager_query.push_str(&s);
                 } else if app.address_focused {
                     app.address.push_str(&s);
+                    app.refresh_omnibox();
                 } else if let Some(control) = app.focused_control() {
                     if control.kind.is_text_entry() && !control.disabled && !control.readonly {
                         let mut value = control.value.clone();
@@ -7521,14 +7646,18 @@ fn main() {
                                 app.reader_open = false;
                             } else if app.find_open {
                                 app.apply(Action::FindClose);
+                            } else if app.address_focused && app.omnibox.is_open() {
+                                app.omnibox.dismiss();
                             } else if app.address_focused {
                                 app.address_focused = false;
+                                app.omnibox.close();
                                 app.sync_address();
                             }
                         }
                         Key::Enter => {
                             if app.address_focused {
-                                let input = app.address.clone();
+                                let input =
+                                    app.omnibox.accept().unwrap_or_else(|| app.address.clone());
                                 app.navigate_input(&input);
                             } else if let Some(control) = app.focused_control() {
                                 if matches!(control.kind, ControlKind::Text { .. }) {
@@ -7549,6 +7678,7 @@ fn main() {
                                 app.manager_query.pop();
                             } else if app.address_focused {
                                 app.address.pop();
+                                app.refresh_omnibox();
                             } else if let Some(control) = app.focused_control() {
                                 if control.kind.is_text_entry() && !control.readonly {
                                     let mut value = control.value.clone();
@@ -7561,6 +7691,12 @@ fn main() {
                                 let text_content = app.page_text();
                                 app.find.search(&text_content, &query);
                             }
+                        }
+                        Key::Down if app.address_focused => {
+                            app.omnibox.move_next();
+                        }
+                        Key::Up if app.address_focused => {
+                            app.omnibox.move_previous();
                         }
                         Key::PageDown => app.page_scroll += 520.0,
                         Key::PageUp => app.page_scroll = (app.page_scroll - 520.0).max(0.0),
