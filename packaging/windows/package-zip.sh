@@ -28,8 +28,27 @@ target="x86_64-pc-windows-gnu"
 release_dir="$repo_root/target/$target/release"
 dist_dir="$repo_root/dist"
 
-version="${VERSION:-$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-    "$repo_root/crates/app/Cargo.toml" | head -n 1)}"
+# Bounded, regular-file-only read: a fifo Cargo.toml would
+# hang the packager forever and a huge one would load whole.
+# Oversize refuses outright instead of parsing a truncated
+# prefix. Symlink-to-regular is followed, as before.
+bounded_read() { # path cap -> stdout; rc1 unusable/oversize
+    [ -f "$1" ] || return 1
+    _size=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
+    case "$_size" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_size" -le "$2" ] || return 1
+    head -c "$2" "$1" 2>/dev/null
+}
+version="${VERSION:-}"
+if [ -z "$version" ]; then
+    cargo_text="$(bounded_read "$repo_root/crates/app/Cargo.toml" 65536)" || {
+        echo "could not read crates/app/Cargo.toml (missing, not a regular file, or over 65536 bytes); set VERSION" >&2
+        exit 1
+    }
+    version="$(printf '%s\n' "$cargo_text" \
+        | sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n 1)"
+fi
 [ -n "$version" ] || { echo "could not parse version from crates/app/Cargo.toml; set VERSION" >&2; exit 1; }
 # The version names the stage dir that is rm -rf'd below, so it
 # must be a plain version, never a path.
@@ -54,6 +73,17 @@ if [ -L "$dist_dir/$stage_name" ]; then
     echo "refusing to package into $dist_dir/$stage_name: symlink" >&2
     exit 2
 fi
+
+# Staged text inputs must be regular files before anything is
+# built or removed: cp of a fifo LICENSE/README/doc would hang
+# the packager forever, after the stage dir was already rm -rf'd.
+for file in LICENSE README.md docs/USER_GUIDE.md \
+        docs/SHELL_INTEGRATION.md; do
+    if [ ! -f "$repo_root/$file" ]; then
+        echo "missing or not a regular file: $repo_root/$file" >&2
+        exit 1
+    fi
+done
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$repo_root" && cargo build --release --target "$target" \

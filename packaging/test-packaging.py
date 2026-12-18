@@ -94,9 +94,9 @@ def check(cond, msg):
         FAILURES.append(msg)
 
 
-def run(cmd, env=None, cwd=ROOT):
+def run(cmd, env=None, cwd=ROOT, timeout=None):
     return subprocess.run(cmd, cwd=cwd, env=env, text=True,
-                          capture_output=True)
+                          capture_output=True, timeout=timeout)
 
 
 def catalog():
@@ -810,6 +810,66 @@ def test_linux(rows, tmp):
           {"files", "widgets"},
           "linux: selective uninstall prunes the manifest")
 
+    # Bounded input reads: a fifo catalog must not hang the
+    # installer (even --help, which must not touch the tree),
+    # and a fifo/oversized manifest must refuse before anything
+    # is installed or removed.
+    cat_fix = tmp / "catalog-fixture"
+    (cat_fix / "packaging/linux").mkdir(parents=True)
+    shutil.copy(ROOT / "packaging/linux/install.sh",
+                cat_fix / "packaging/linux/install.sh")
+    os.mkfifo(cat_fix / "packaging/suite-apps.tsv")
+    cat_install = ["bash",
+                   str(cat_fix / "packaging/linux/install.sh")]
+    try:
+        proc = run(cat_install + ["--help"], env=env2, timeout=10)
+        check(proc.returncode == 0,
+              "linux: --help works with a fifo catalog")
+        proc = run(cat_install + ["--list-apps"], env=env2,
+                   timeout=10)
+        check(proc.returncode != 0 and "catalog" in proc.stderr,
+              "linux: fifo catalog refused without hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "linux: fifo catalog refused without hanging")
+    (cat_fix / "packaging/suite-apps.tsv").unlink()
+    (cat_fix / "packaging/suite-apps.tsv").write_bytes(
+        b"x" * (262144 + 1))
+    proc = run(cat_install + ["--list-apps"], env=env2, timeout=10)
+    check(proc.returncode != 0 and "catalog" in proc.stderr,
+          "linux: oversized catalog refused whole")
+
+    for label, plant in (("fifo", None), ("oversized", b"x" * 65537)):
+        man_prefix = tmp / f"manifest-{label}-prefix"
+        man_dir = man_prefix / "share/crabbyfiles"
+        man_dir.mkdir(parents=True)
+        if plant is None:
+            os.mkfifo(man_dir / "installed-apps.txt")
+        else:
+            (man_dir / "installed-apps.txt").write_bytes(plant)
+        try:
+            proc = run(install + [f"--bin-dir={bins}",
+                                  str(bins / "crabbyfiles")],
+                       env=dict(os.environ,
+                                CRABBY_PREFIX=str(man_prefix)),
+                       timeout=10)
+            check(proc.returncode != 0
+                  and not (man_prefix / "bin/crabbyfiles").exists(),
+                  f"linux: {label} manifest refused, "
+                  "nothing installed")
+        except subprocess.TimeoutExpired:
+            check(False, f"linux: {label} manifest refused, "
+                         "nothing installed")
+    # Selective uninstall with an oversized manifest refuses
+    # before removing the selection (terminal+widgets remain
+    # installed in the spaced prefix above).
+    space_manifest.write_bytes(b"x" * 65537)
+    proc = run(install + ["--uninstall", "--apps=widgets"],
+               env=space_env, timeout=10)
+    check(proc.returncode != 0
+          and (space_prefix / "bin/crabby-widgets").exists(),
+          "linux: oversized manifest refuses selective "
+          "uninstall before removal")
+
 
 def test_macos(rows, tmp):
     bins = tmp / "mac-bin"
@@ -1072,6 +1132,46 @@ def test_portable_zips(rows, tmp):
     check(proc.returncode == 2,
           "windows zip: non-directory dist refused rc2")
     (fix / "dist").unlink()
+
+    # Bounded input reads: a fifo/oversized Cargo.toml must
+    # refuse without hanging (version parse), and a fifo staged
+    # doc must refuse before the stage dir is rm -rf'd.
+    cargo = fix / "crates/app/Cargo.toml"
+    cargo_text = cargo.read_text()
+    cargo.unlink()
+    os.mkfifo(cargo)
+    try:
+        proc = run(["bash", win], env=env, timeout=10)
+        check(proc.returncode != 0 and "Cargo.toml" in proc.stderr,
+              "windows zip: fifo Cargo.toml refused without "
+              "hanging")
+    except subprocess.TimeoutExpired:
+        check(False, "windows zip: fifo Cargo.toml refused "
+                     "without hanging")
+    cargo.unlink()
+    cargo.write_text(cargo_text + "#" + "x" * 65536 + "\n")
+    proc = run(["bash", win], env=env, timeout=10)
+    check(proc.returncode != 0 and "Cargo.toml" in proc.stderr,
+          "windows zip: oversized Cargo.toml refused whole")
+    cargo.write_text(cargo_text)
+    (fix / "dist" / stage).mkdir(parents=True)
+    (fix / "dist" / stage / "keep.txt").write_text("keep\n")
+    readme = fix / "README.md"
+    readme_text = readme.read_text()
+    readme.unlink()
+    os.mkfifo(readme)
+    try:
+        proc = run(["bash", win], env=env, timeout=10)
+        check(proc.returncode != 0
+              and (fix / "dist" / stage / "keep.txt")
+              .read_text() == "keep\n",
+              "windows zip: fifo README refused, stage intact")
+    except subprocess.TimeoutExpired:
+        check(False, "windows zip: fifo README refused, "
+                     "stage intact")
+    readme.unlink()
+    readme.write_text(readme_text)
+    shutil.rmtree(fix / "dist")
 
     # The .ps1 twin cannot run here; pin it to the same staged
     # set, version source, and SHA line as the .sh.
