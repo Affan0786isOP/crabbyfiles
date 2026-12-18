@@ -147,6 +147,47 @@ pub struct LayoutView {
     pub active: bool,
 }
 
+/// Leap-12 Start/search federation plan as an agent may see
+/// it: ranked rows the planner returned, suppression counts
+/// only for private/opted-out candidates, and the local-only
+/// history recording decision. No recents, file names, setting
+/// values, or exec strings are ever included.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartFederationResultView {
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub score: i32,
+    pub tier: String,
+    pub pinned: bool,
+    pub merged_sources: Vec<String>,
+    pub accessibility_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartFederationView {
+    pub query: String,
+    pub query_truncated: bool,
+    pub query_stripped: usize,
+    pub results: Vec<StartFederationResultView>,
+    pub duplicates_removed: usize,
+    pub suppressed_private: usize,
+    pub suppressed_by_policy: usize,
+    pub record_query: bool,
+    pub record_selection: bool,
+}
+
+/// Clear/forget plan view: step labels only; history
+/// contents are never exposed and nothing is deleted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartForgetPlanView {
+    pub steps: Vec<String>,
+    pub requires_confirmation: bool,
+    pub local_only: bool,
+    pub reason: String,
+}
+
 /// Single-use authorisation for the host to capture + save a
 /// screenshot into `dir`. The facade never captures itself.
 #[derive(Clone, Debug, PartialEq)]
@@ -401,6 +442,14 @@ impl AgentApi {
                 "allowed".into()
             },
         });
+        v.push(read(
+            "Start/search federation plan: tiered ranking over apps/settings/commands with privacy gates (no recents, files, values, or exec strings)",
+        ));
+        v.last_mut().unwrap().name = "start_search_federation";
+        v.push(read(
+            "Plan clearing/forgetting local Start search history (steps only, deletes nothing, exposes no history contents)",
+        ));
+        v.last_mut().unwrap().name = "plan_start_history_forget";
         v
     }
 
@@ -724,6 +773,110 @@ impl AgentApi {
         Ok(crate::search_overlay_model::search(
             &corpus, query, filter, now,
         ))
+    }
+
+    /// Leap-12 Start/search federation plan over the builtin
+    /// corpus + installed apps. Read-only; recents and files
+    /// are deliberately not supplied, so private history can
+    /// never leak through this verb. `private_mode` suppresses
+    /// history signals and recording in the returned plan.
+    pub fn start_search_federation(
+        &self,
+        query: &str,
+        limit: usize,
+        private_mode: bool,
+        now: i64,
+    ) -> Result<StartFederationView, String> {
+        use crate::start_search_federation as fed;
+        self.read_gate("start search federation")?;
+        if query.chars().count() > 512 {
+            return Err("invalid input: query exceeds 512 characters".into());
+        }
+        let mut corpus = crate::search_overlay_model::SearchCorpus::builtin();
+        corpus.installed_apps = self
+            .apps
+            .iter()
+            .map(|a| crate::search_overlay_model::InstalledApp {
+                id: if a.id.is_empty() {
+                    a.name.clone()
+                } else {
+                    a.id.clone()
+                },
+                name: a.name.clone(),
+                keywords: a.categories.clone(),
+            })
+            .collect();
+        let candidates = fed::candidates_from_corpus(&corpus, &[], &[]);
+        let policy = fed::PrivacyPolicy {
+            private_mode,
+            ..fed::PrivacyPolicy::default()
+        };
+        let caps = fed::Caps {
+            total: limit.clamp(1, 100),
+            ..fed::Caps::default()
+        };
+        let plan = fed::plan_federation(query, &candidates, &policy, caps, now);
+        Ok(StartFederationView {
+            query: plan.query.text.clone(),
+            query_truncated: plan.query.truncated,
+            query_stripped: plan.query.stripped,
+            results: plan
+                .flat
+                .iter()
+                .map(|r| StartFederationResultView {
+                    source: r.source.id().to_string(),
+                    id: r.id.clone(),
+                    title: r.title.clone(),
+                    subtitle: r.subtitle.clone(),
+                    score: r.score,
+                    tier: r.tier.label().to_string(),
+                    pinned: r.pinned,
+                    merged_sources: r
+                        .merged_sources
+                        .iter()
+                        .map(|s| s.id().to_string())
+                        .collect(),
+                    accessibility_label: r.accessibility_label.clone(),
+                })
+                .collect(),
+            duplicates_removed: plan.duplicates_removed,
+            suppressed_private: plan.suppressed_private,
+            suppressed_by_policy: plan.suppressed_by_policy,
+            record_query: plan.history.record_query,
+            record_selection: plan.history.record_selection,
+        })
+    }
+
+    /// Plan (never execute) clearing/forgetting local Start
+    /// search history. `scope` is `all`, `query`, `result`, or
+    /// `source` (value = source id).
+    pub fn plan_start_history_forget(
+        &self,
+        scope: &str,
+        value: &str,
+    ) -> Result<StartForgetPlanView, String> {
+        use crate::start_search_federation as fed;
+        self.read_gate("start search history planning")?;
+        if value.chars().count() > 1_024 {
+            return Err("invalid input: forget value too long".into());
+        }
+        let scope = match scope {
+            "all" => fed::ForgetScope::All,
+            "query" => fed::ForgetScope::Query(value.to_string()),
+            "result" => fed::ForgetScope::Result(value.to_string()),
+            "source" => fed::ForgetScope::Source(
+                fed::Source::from_id(value)
+                    .ok_or_else(|| format!("invalid input: unknown source {value:?}"))?,
+            ),
+            other => return Err(format!("invalid input: unknown forget scope {other:?}")),
+        };
+        let plan = fed::plan_forget(&scope);
+        Ok(StartForgetPlanView {
+            steps: plan.steps.iter().map(|s| s.label().to_string()).collect(),
+            requires_confirmation: plan.requires_confirmation,
+            local_only: plan.local_only,
+            reason: plan.reason.to_string(),
+        })
     }
 
     pub fn evaluate(&mut self, expr: &str, now: i64) -> Result<f64, String> {
@@ -1869,5 +2022,40 @@ mod tests {
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
+    }
+    #[test]
+    fn start_federation_verb_read_gated_and_private_safe() {
+        let api = demo(AgentPermissions::default());
+        let view = api
+            .start_search_federation("terminal", 10, false, 1_797_372_330)
+            .unwrap();
+        assert!(view.results.iter().any(|r| r.title == "Terminal"));
+        assert!(view
+            .results
+            .iter()
+            .all(|r| r.source != "recent" && r.source != "files"));
+        assert!(view.record_query);
+        let private = api
+            .start_search_federation("ter\u{202e}minal\u{200b}", 10, true, 1_797_372_330)
+            .unwrap();
+        assert_eq!(private.query, "terminal");
+        assert!(private.query_stripped >= 2);
+        assert!(!private.record_query && !private.record_selection);
+        let forget = api.plan_start_history_forget("all", "").unwrap();
+        assert!(forget.local_only && forget.requires_confirmation);
+        assert_eq!(forget.steps.len(), 4);
+        assert!(api.plan_start_history_forget("bogus", "").is_err());
+        assert!(api.plan_start_history_forget("source", "recent").is_ok());
+        let denied = demo(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied
+            .start_search_federation("terminal", 10, false, 0)
+            .is_err());
+        assert!(denied.plan_start_history_forget("all", "").is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"start_search_federation"));
+        assert!(names.contains(&"plan_start_history_forget"));
     }
 }

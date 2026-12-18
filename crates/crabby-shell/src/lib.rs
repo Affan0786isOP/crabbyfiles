@@ -44,6 +44,7 @@ pub mod settings_storage;
 pub mod settings_system_update;
 pub mod settings_time_language;
 pub mod start_menu_model;
+pub mod start_search_federation;
 pub mod suite;
 pub mod system_tray_model;
 pub mod taskbar_pins;

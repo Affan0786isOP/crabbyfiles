@@ -26,6 +26,7 @@
 pub mod agent;
 pub mod calc;
 pub mod explain;
+pub mod federation;
 pub mod file_search;
 pub mod installed_apps;
 pub mod model;
@@ -33,10 +34,19 @@ pub mod overlay;
 pub use crabby_suite_ui::png;
 pub mod providers;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, ResultView};
+pub use agent::{
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, FederationResultView,
+    FederationView, ForgetPlanView, ResultView,
+};
 pub use explain::{
     explain_query, facet_counts, group_results, page_results, suggest_corrections,
     QueryExplanation, ResultGroup, ResultPage, Suggestion,
+};
+pub use federation::{
+    candidates_from_search_items, plan_federation, plan_forget, sanitize_label, sanitize_query,
+    Candidate as FederationCandidate, Caps as FederationCaps, FederationPlan, ForgetPlan,
+    ForgetScope, ForgetStep, NavKey, NavState, PlannedResult, PrivacyPolicy, SanitizedQuery,
+    Source as FederationSource, SourceGroup as FederationGroup, SuppressReason, Tier,
 };
 pub use file_search::{
     overlay_index_options, FileSearchHit, IndexOpenReport, IndexSource, IndexedFilesProvider,

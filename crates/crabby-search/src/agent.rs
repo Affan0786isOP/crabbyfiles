@@ -20,6 +20,10 @@
 
 use crabby_agent_types::SessionQuota;
 
+use crate::federation::{
+    candidates_from_search_items, plan_federation, plan_forget, sanitize_query, Caps, ForgetScope,
+    PrivacyPolicy, Source,
+};
 use crate::model::{Category, Engine, ItemAction, ScoredItem, SourceStatus};
 
 /// Bounds enforced regardless of host configuration.
@@ -95,6 +99,47 @@ pub struct Execution {
     /// Theme the host should switch to, if any.
     pub theme: Option<String>,
     pub undoable: bool,
+}
+
+/// Leap-12 federation plan as an agent may see it: ranked
+/// rows the planner itself returned, suppression counts only
+/// for private/opted-out candidates (never their titles), and
+/// the local-only history recording decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FederationResultView {
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub score: i32,
+    pub tier: String,
+    pub pinned: bool,
+    pub merged_sources: Vec<String>,
+    pub accessibility_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FederationView {
+    pub query: String,
+    pub query_truncated: bool,
+    pub query_stripped: usize,
+    pub results: Vec<FederationResultView>,
+    pub duplicates_removed: usize,
+    pub suppressed_private: usize,
+    pub suppressed_by_policy: usize,
+    pub record_query: bool,
+    pub record_selection: bool,
+}
+
+/// Clear/forget plan view: step labels and a history entry
+/// count only; history contents are never exposed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForgetPlanView {
+    pub steps: Vec<String>,
+    pub requires_confirmation: bool,
+    pub local_only: bool,
+    pub history_entries: usize,
+    pub reason: String,
 }
 
 enum Undo {
@@ -273,7 +318,146 @@ impl AgentApi {
                     "permission denied: agent is query-only".into()
                 },
             },
+            ActionInfo {
+                name: "federation_plan",
+                description: "Leap-12 Start/search federation plan: tiered ranking over apps/files/settings/commands/recent with privacy gates (clipboard and private items excluded, counts only)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
+                name: "plan_history_forget",
+                description: "Plan clearing/forgetting local search history (steps and counts only, deletes nothing, exposes no history contents)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
         ]
+    }
+
+    /// Leap-12 federation plan over provider items. Read-only:
+    /// clipboard/calculator have no federation source, sensitive
+    /// items are excluded by count only, and Recent rows are
+    /// derived only from items the providers already returned
+    /// (history titles are never exposed). `private_mode`
+    /// suppresses Recent and all history signals/recording.
+    pub fn federation_plan(
+        &mut self,
+        text: &str,
+        limit: usize,
+        private_mode: bool,
+        now: i64,
+    ) -> Result<FederationView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        if text.chars().count() > MAX_QUERY_CHARS {
+            return Err(format!(
+                "invalid input: query exceeds {MAX_QUERY_CHARS} characters"
+            ));
+        }
+        let sanitized = sanitize_query(text);
+        let mut items = Vec::new();
+        for provider in &self.engine.providers {
+            items.extend(provider.items(&sanitized.text).into_iter().take(4_096));
+        }
+        let mut candidates = candidates_from_search_items(&items, &self.engine.history, &[]);
+        // Recent rows for already-returned items with local
+        // history; dedup merges them into the canonical row.
+        let recent: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.uses > 0 && !c.private)
+            .map(|c| {
+                let mut r = c.clone();
+                r.source = Source::Recent;
+                r.id = format!("recent:{}", c.id);
+                r
+            })
+            .collect();
+        candidates.extend(recent);
+        let policy = PrivacyPolicy {
+            private_mode,
+            ..PrivacyPolicy::default()
+        };
+        let caps = Caps {
+            total: limit.clamp(1, MAX_QUERY_LIMIT),
+            ..Caps::default()
+        };
+        let plan = plan_federation(text, &candidates, &policy, caps, now);
+        Ok(FederationView {
+            query: plan.query.text.clone(),
+            query_truncated: plan.query.truncated,
+            query_stripped: plan.query.stripped,
+            results: plan
+                .flat
+                .iter()
+                .map(|r| FederationResultView {
+                    source: r.source.id().to_string(),
+                    id: r.id.clone(),
+                    title: r.title.clone(),
+                    subtitle: r.subtitle.clone(),
+                    score: r.score,
+                    tier: r.tier.label().to_string(),
+                    pinned: r.pinned,
+                    merged_sources: r
+                        .merged_sources
+                        .iter()
+                        .map(|s| s.id().to_string())
+                        .collect(),
+                    accessibility_label: r.accessibility_label.clone(),
+                })
+                .collect(),
+            duplicates_removed: plan.duplicates_removed,
+            suppressed_private: plan.suppressed_private,
+            suppressed_by_policy: plan.suppressed_by_policy,
+            record_query: plan.history.record_query,
+            record_selection: plan.history.record_selection,
+        })
+    }
+
+    /// Plan (never execute) clearing/forgetting local search
+    /// history. `scope` is `all`, `query`, `result`, or
+    /// `source` (value = source id). Counts only.
+    pub fn plan_history_forget(
+        &mut self,
+        scope: &str,
+        value: &str,
+        now: i64,
+    ) -> Result<ForgetPlanView, String> {
+        self.charge(false, now)?;
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        if value.chars().count() > MAX_EXECUTE_ID_CHARS {
+            return Err("invalid input: forget value too long".into());
+        }
+        let scope = match scope {
+            "all" => ForgetScope::All,
+            "query" => ForgetScope::Query(value.to_string()),
+            "result" => ForgetScope::Result(value.to_string()),
+            "source" => ForgetScope::Source(
+                Source::from_id(value)
+                    .ok_or_else(|| format!("invalid input: unknown source {value:?}"))?,
+            ),
+            other => return Err(format!("invalid input: unknown forget scope {other:?}")),
+        };
+        let plan = plan_forget(&scope);
+        Ok(ForgetPlanView {
+            steps: plan.steps.iter().map(|s| s.label().to_string()).collect(),
+            requires_confirmation: plan.requires_confirmation,
+            local_only: plan.local_only,
+            history_entries: self.engine.history.entries.len(),
+            reason: plan.reason.to_string(),
+        })
     }
 
     /// Execute a result by id. Records history (frecency) for
@@ -655,5 +839,43 @@ mod tests {
         // Audit details cannot forge lines via control chars.
         let _ = api.execute("vault:1\nforged", true, NOW);
         assert!(api.audit().iter().all(|e| !e.detail.contains('\n')));
+    }
+    #[test]
+    fn federation_plan_verb_is_read_gated_and_private_safe() {
+        let mut api = api(AgentPermissions::default());
+        api.engine.history.record("apps:terminal", NOW);
+        let view = api.federation_plan("terminal", 10, false, NOW).unwrap();
+        assert!(!view.results.is_empty());
+        assert!(view.results.iter().all(|r| r.source != "clipboard"));
+        assert!(view.record_query);
+        // Private mode: no recording, recent suppressed by count.
+        let view = api.federation_plan("terminal", 10, true, NOW).unwrap();
+        assert!(!view.record_query && !view.record_selection);
+        assert!(view.results.iter().all(|r| r.source != "recent"));
+        // Hostile query is sanitised, not an error.
+        let view = api
+            .federation_plan("ter\u{202e}minal\u{200b}", 10, false, NOW)
+            .unwrap();
+        assert_eq!(view.query, "terminal");
+        assert!(view.query_stripped >= 2);
+        // Forget planning exposes counts, not contents.
+        let forget = api.plan_history_forget("all", "", NOW).unwrap();
+        assert_eq!(forget.history_entries, 1);
+        assert!(forget.local_only && forget.requires_confirmation);
+        assert!(!format!("{forget:?}").contains("apps:terminal"));
+        assert!(api.plan_history_forget("bogus", "", NOW).is_err());
+        // Read gate.
+        let mut denied = AgentApi::new(
+            Engine::new(demo_providers(NOW)),
+            AgentPermissions {
+                can_query: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.federation_plan("terminal", 10, false, NOW).is_err());
+        assert!(denied.plan_history_forget("all", "", NOW).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"federation_plan"));
+        assert!(names.contains(&"plan_history_forget"));
     }
 }
