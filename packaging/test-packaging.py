@@ -1723,7 +1723,7 @@ def test_app_manifest_args():
         (apps / "files" / "generated" / "website-page.json").write_text("{}\n")
         check(mod.check_generate_destination("files", names) is None,
               "app_manifest generate guard allows regenerating regular files")
-def test_render_tools_strict():
+def test_render_tools_strict(tmp):
     # Screenshot render tools take no arguments (suite takes app
     # names); a typoed flag must refuse rc2 before any cargo build
     # or render, and an unknown suite app must not silently
@@ -1742,6 +1742,54 @@ def test_render_tools_strict():
         check(r.returncode == 2 and "Traceback" not in r.stderr,
               f"{' '.join(argv[1:])} refuses rc2 "
               f"(got rc={r.returncode})")
+    # A symlinked output component/destination must refuse rc2
+    # before any build/render/write, never write PNGs through
+    # the link into its target.
+    import shutil
+    fixtures = [
+        # (script, shell, args, link relpath, victim file)
+        ("tools/render-suite-screenshots.sh", "bash", ["mail"],
+         "screenshots/apps/mail", "mail-light.png"),
+        ("tools/render-density-screenshots.sh", "sh", [],
+         "screenshots/density/light", "compact-desktop.png"),
+        ("tools/render-os-screenshots.sh", "sh", [],
+         "docs/screenshot-os-desktop-light.png", None),
+        ("tools/render-scale-screenshots.sh", "bash", [],
+         "screenshots/apps/notes", "notes-scale100-light.png"),
+        ("tools/render-compat-screenshots.py", sys.executable, [],
+         "screenshots/compatibility", "light.png"),
+        ("crates/crabby-compat/tools/render-depth-screenshots.py",
+         sys.executable, [], "screenshots/compatibility",
+         "depth-light.png"),
+    ]
+    for i, (script, shell, args, link, victim_name) in \
+            enumerate(fixtures):
+        root = tmp / f"render-guard-{i}"
+        (root / "tools").mkdir(parents=True)
+        dest = root / script
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / script, dest)
+        victim = tmp / f"render-victim-{i}"
+        if victim_name is None:
+            victim.write_text("VICTIM")
+            target = victim
+        else:
+            victim.mkdir()
+            (victim / victim_name).write_text("VICTIM")
+            target = victim
+        link_path = root / link
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(target)
+        r = subprocess.run([shell, str(dest)] + args, cwd=root,
+                           capture_output=True, text=True,
+                           timeout=60)
+        intact = (victim.read_text() == "VICTIM"
+                  if victim_name is None else
+                  (victim / victim_name).read_text() == "VICTIM"
+                  and len(list(victim.iterdir())) == 1)
+        check(r.returncode == 2 and intact,
+              f"{script} refuses symlinked output rc2, victim "
+              f"intact (got rc={r.returncode})")
 def test_checker_strict_args(tmp):
     # Bogus/repeated flags are usage errors (rc2), never silently
     # ignored -- a typoed flag must not run the default check,
@@ -1874,7 +1922,7 @@ def main():
         test_smoke_scripts()
         test_repeat_root()
         test_app_manifest_args()
-        test_render_tools_strict()
+        test_render_tools_strict(tmp)
         test_linux(rows, tmp)
         test_macos(rows, tmp)
         test_portable_zips(rows, tmp)

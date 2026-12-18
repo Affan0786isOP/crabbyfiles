@@ -19,10 +19,34 @@ if len(sys.argv) != 1:
           file=sys.stderr)
     sys.exit(2)
 
-from PIL import Image, ImageDraw, ImageFont
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "screenshots", "compatibility")
+
+
+def check_out_destination():
+    # A symlinked output component or PNG destination would
+    # redirect the writes into its target; refuse before the
+    # cargo report/render runs.
+    for component in (os.path.join(ROOT, "screenshots"), OUT):
+        if os.path.islink(component) or (
+                os.path.lexists(component)
+                and not os.path.isdir(component)):
+            print(f"render-compat-screenshots.py: refusing symlinked/non-directory "
+                  f"output dir {component}", file=sys.stderr)
+            sys.exit(2)
+    for theme in ("light", "dark", "glass"):
+        path = os.path.join(OUT, f"{theme}.png")
+        if os.path.islink(path) or (
+                os.path.lexists(path) and not os.path.isfile(path)):
+            print(f"render-compat-screenshots.py: refusing symlinked/non-regular "
+                  f"output file {path}", file=sys.stderr)
+            sys.exit(2)
+
+
+check_out_destination()
+
+from PIL import Image, ImageDraw, ImageFont
+
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
