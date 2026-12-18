@@ -2,7 +2,7 @@
 
 `crabby-guest-agent` runs **inside a Linux guest** and serves
 the seamless-VM guest-agent protocol (windows, clipboard,
-heartbeat, file transfer) to the host over the virtio-serial port
+heartbeat, file transfer, drag-drop names, window control) to the host over the virtio-serial port
 `org.crabbyfiles.guest-agent.0`. See
 `docs/COMPATIBILITY.md` for the protocol and the honest
 capability model: heartbeat is always real; windows and
@@ -37,7 +37,12 @@ invented.
   Fixed argv only — no eval, and the bridge's printed apply
   plan is validated but never executed as a shell string.
   A private last-applied copy prevents host/guest echo
-  loops. Clipboard contents are never printed.
+  loops. Clipboard contents are never printed. It also
+  syncs the drag-drop watched directory by name and
+  applies host window focus/close requests from
+  `window-control.seam` via `wmctrl` (wmctrl/x11 feeds)
+  or `swaymsg` (sway feed), where the feed id maps
+  directly to the control tool.
 - `systemd/crabby-guest-agent.service`,
   `systemd/crabby-guest-sync.service` — **user** units
   (never run these as root; the clipboard and window list
@@ -98,8 +103,17 @@ mode tracks and restarts its serve process if it dies.
   guest, real `wmctrl`/`swaymsg`/`hyprctl`, or real
   clipboard tool run has been verified yet (owed in
   `docs/TESTING_BACKLOG.md`).
-- Drag-and-drop offers are recorded by the daemon, never
-  materialized; there is no sync loop for them.
+- Drag-and-drop is names only: the sync loop offers files
+  placed in the watched drop directory by base name and
+  records host offers in `received.names`; contents are
+  never materialized through this seam and no real
+  file-manager drag events are captured.
+- Window control is best effort: Hyprland feed ids are
+  folded address hashes and native Wayland handle ids are
+  connection-local, so requests on those feeds are counted
+  unapplied, never guessed at. The host confirms via the
+  focus/close announcements that follow an applied
+  request.
 - File transfer evidence is fixture files and socket hosts
   only; no live guest channel has carried a file yet.
 - The native enumerators cover X11/EWMH and wlroots
