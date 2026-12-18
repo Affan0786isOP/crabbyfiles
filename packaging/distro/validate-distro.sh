@@ -969,6 +969,34 @@ else
   grep -q 'not in this tree yet' "$INSTALL_TMP/fx.log" \
     || err "fixture-verify refusal does not state probe owed"
 fi
+# Install-harness destinations: the virtual disk is truncated
+# to plan size and the manifest/fixture files are written by
+# redirection, so existing disks and symlinked destinations
+# must refuse with the victim intact.
+mkdir -p "$INSTALL_TMP/victim" "$INSTALL_TMP/linkwork" \
+  "$INSTALL_TMP/fxlink/fixture-root/etc"
+printf 'keep\n' > "$INSTALL_TMP/victim/keep.txt"
+if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP" \
+    >/dev/null 2>&1; then
+  err "install harness dry-run overwrote an existing virtual disk"
+fi
+grep -q 'guest_probe=verify-mode' "$INSTALL_TMP/install-manifest.txt" \
+  || err "install harness dry-run re-run clobbered the manifest"
+ln -s ../victim/keep.txt "$INSTALL_TMP/linkwork/install-manifest.txt"
+if sh "$DISTRO/qemu-install-test.sh" --dry-run "$INSTALL_TMP/linkwork" \
+    >/dev/null 2>&1; then
+  err "install harness dry-run followed symlinked manifest"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "install harness dry-run overwrote manifest symlink target"
+ln -s ../../../victim/keep.txt \
+  "$INSTALL_TMP/fxlink/fixture-root/etc/os-release"
+if sh "$DISTRO/qemu-install-test.sh" --fixture-verify \
+    "$INSTALL_TMP/fxlink" >/dev/null 2>&1; then
+  err "install harness fixture-verify followed symlinked os-release"
+fi
+[ "$(cat "$INSTALL_TMP/victim/keep.txt")" = "keep" ] \
+  || err "install harness fixture-verify overwrote symlink target"
 if sh "$DISTRO/qemu-persistence-test.sh" --luks-dry-run "$INSTALL_TMP/luks" \
     > "$INSTALL_TMP/luks.log" 2>&1; then
   grep -q 'LUKS DRY-RUN OK' "$INSTALL_TMP/luks.log" \

@@ -69,6 +69,64 @@ usage_die() { echo "FAIL: usage: $*" >&2; exit 2; }
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 
+# Refuse a path with any symlinked component: harness outputs
+# (disk image, manifest, fixture root) must land where the
+# spelled path says, never through a link planted in a work
+# dir. The final component is checked too.
+refuse_symlink_components() { # path
+  _rest="$1"; _acc=""
+  case "$_rest" in
+    /*) _acc="/"; _rest="${_rest#/}" ;;
+  esac
+  while [ -n "$_rest" ]; do
+    case "$_rest" in
+      */*) _comp="${_rest%%/*}"; _rest="${_rest#*/}" ;;
+      *) _comp="$_rest"; _rest="" ;;
+    esac
+    case "$_comp" in ''|.) continue ;; esac
+    if [ "$_acc" = "/" ]; then _acc="/$_comp"
+    elif [ -n "$_acc" ]; then _acc="$_acc/$_comp"
+    else _acc="$_comp"; fi
+    [ ! -L "$_acc" ] \
+      || die "refusing symlinked path component: $_acc (in $1)"
+  done
+}
+
+# The virtual disk is truncated to plan size, so it gets the
+# persistence-image treatment: never an existing file (a
+# planted or leftover install-disk.img must not be destroyed;
+# re-running --dry-run into the same dir refuses, deliberate),
+# never a symlink or symlinked parent, never a system path,
+# never a spelled-around path.
+check_disk_dest() { # dest
+  case "$1" in
+    /dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
+      die "refusing system path as virtual disk: $1" ;;
+    *//*|..|../*|*/..|*/../*)
+      die "refusing spelled path as virtual disk: $1" ;;
+  esac
+  [ ! -e "$1" ] && [ ! -L "$1" ] \
+    || die "virtual disk target already exists (refusing to overwrite): $1"
+  refuse_symlink_components "$1"
+}
+
+# A caller-supplied work dir receives the disk image/manifest
+# or the fixture root; refuse system/spelled paths and
+# symlinked components before mkdir creates anything through
+# a link.
+check_work_dir() { # work-dir
+  case "$1" in
+    /dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
+      die "refusing system path for work dir: $1" ;;
+    *//*|..|../*|*/..|*/../*)
+      die "refusing spelled path for work dir: $1" ;;
+  esac
+  refuse_symlink_components "$1"
+  if [ -e "$1" ] && [ ! -d "$1" ]; then
+    die "work dir is not a directory: $1"
+  fi
+}
+
 plan_value() { # plan key
   sed -n "s/^$2=//p" "$1" | head -n 1
 }
@@ -81,10 +139,7 @@ check_plan() { # plan
 
 make_disk() { # plan dest: sparse regular file, never a device
   plan="$1"; dest="$2"
-  case "$dest" in
-    /dev/*|/proc/*|/sys/*) die "refusing device/system path as virtual disk: $dest" ;;
-  esac
-  [ ! -L "$dest" ] || die "refusing symlink as virtual disk: $dest"
+  check_disk_dest "$dest"
   gib=$(plan_value "$plan" disk_size_gib)
   truncate -s "${gib}G" "$dest" 2>/dev/null \
     || dd if=/dev/zero of="$dest" bs=1M count=$((gib * 1024)) 2>/dev/null
@@ -93,6 +148,7 @@ make_disk() { # plan dest: sparse regular file, never a device
 }
 
 write_manifest() { # plan disk dest
+  refuse_symlink_components "$3"
   {
     echo "plan=$1"
     echo "disk=$2"
@@ -127,6 +183,7 @@ case "${1:-}" in
   --dry-run)
     [ "$#" -le 3 ] || usage_die "qemu-install-test.sh --dry-run [work-dir] [plan]"
     WORK="${2:-$(mktemp -d)}"; PLAN="${3:-$DEFAULT_PLAN}"
+    [ "$#" -ge 2 ] && check_work_dir "$WORK"
     mkdir -p "$WORK"
     check_plan "$PLAN"
     make_disk "$PLAN" "$WORK/install-disk.img"
@@ -140,6 +197,7 @@ case "${1:-}" in
   --fixture-verify)
     [ "$#" -le 3 ] || usage_die "qemu-install-test.sh --fixture-verify [work-dir] [plan]"
     WORK="${2:-$(mktemp -d)}"; PLAN="${3:-$DEFAULT_PLAN}"
+    [ "$#" -ge 2 ] && check_work_dir "$WORK"
     mkdir -p "$WORK"
     check_plan "$PLAN"
     TOKEN=$(plan_value "$PLAN" token)
@@ -150,6 +208,16 @@ case "${1:-}" in
       exit 2
     fi
     ROOT="$WORK/fixture-root"
+    # Fixture writes must not follow links planted in the work
+    # dir: refuse any symlinked component of every destination
+    # (dirs and files) before mkdir or redirection touches it.
+    for _dest in "$ROOT/etc/os-release" "$ROOT/etc/fstab" \
+        "$ROOT/var/lib/crabby/install-probe-token" \
+        "$ROOT/usr/local/bin/crabbyfiles" \
+        "$ROOT/usr/local/bin/crabby-shell" \
+        "$WORK/mounts" "$WORK/cmdline" "$WORK/serial"; do
+      refuse_symlink_components "$_dest"
+    done
     mkdir -p "$ROOT/etc" "$ROOT/var/lib/crabby" "$ROOT/usr/local/bin"
     printf 'ID=crabby\n' > "$ROOT/etc/os-release"
     printf 'UUID=1111-2222 / ext4 defaults 0 1\n' > "$ROOT/etc/fstab"
