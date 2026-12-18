@@ -1,0 +1,434 @@
+#!/bin/sh
+# Crabby Linux snapshot setup (snapper on a btrfs root).
+# crabby-update reports a snapshot tool as configured only when
+# snapper has a config (and /.snapshots exists) or timeshift has
+# /etc/timeshift/timeshift.json, but nothing ever wrote either.
+# This tool closes that gap for snapper: on an installed system
+# whose root filesystem is btrfs it stages the standard snapper
+# "root" config and the /.snapshots directory, guarded so it
+# never overwrites an existing config and never follows a
+# symlinked path component. Timeshift is reported, never
+# auto-configured: it needs a backup-device choice only the
+# user can make, so no timeshift.json is ever written here.
+#
+#   crabby-snapshot-setup [--status]  read-only probe (default)
+#   crabby-snapshot-setup --plan      read-only: what --apply
+#                                     would do, or the exact
+#                                     refusal reason
+#   crabby-snapshot-setup --apply     stage the snapper config
+#                                     (root, installed system)
+#
+# Exit codes: 0 ready / plan would proceed / applied; 1 must
+# run as root (--apply) or a write failed; 2 usage; 3 not
+# configured (--status is a probe: 0 only when a snapshot tool
+# is ready, 3 when none is), plan would refuse, or --apply
+# refused (live session, non-btrfs root, snapper missing,
+# existing config, symlinked/non-directory path component).
+# A refusal writes nothing.
+#
+# Honest limits: this is config staging only. No snapshot is
+# taken, snapper itself is never run, and /.snapshots is
+# created as a plain directory; converting it to a btrfs
+# subvolume (the `snapper create-config` equivalent) and a
+# first real snapper run are still owed before any snapshot
+# or rollback can be claimed. Timeshift stays unconfigured
+# until the user picks a backup device.
+#
+# Fixture seams (validator only): CRABBY_ROOT_PREFIX roots
+# every target path under a fixture tree; CRABBY_ROOT_FSTYPE
+# overrides root-fstype detection; CRABBY_UID overrides id -u;
+# CRABBY_MOUNTS_FILE / CRABBY_CMDLINE_FILE override
+# /proc/mounts and /proc/cmdline; CRABBY_SNAPPER_BIN /
+# CRABBY_TIMESHIFT_BIN, when set, make presence mean an
+# executable file at that path instead of a PATH lookup.
+set -u
+
+PREFIX="${CRABBY_ROOT_PREFIX:-}"
+# Normalize: no trailing slash, and "/" alone is the empty
+# prefix, so target paths never gain a doubled slash.
+while [ "${#PREFIX}" -gt 1 ]; do
+  case "$PREFIX" in
+    */) PREFIX=${PREFIX%/} ;;
+    *) break ;;
+  esac
+done
+[ "$PREFIX" = "/" ] && PREFIX=""
+
+MOUNTS_FILE="${CRABBY_MOUNTS_FILE:-/proc/mounts}"
+CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
+ETC_DIR="$PREFIX/etc"
+SNAPPER_DIR="$ETC_DIR/snapper"
+CONFIGS_DIR="$SNAPPER_DIR/configs"
+CONFIG_FILE="$CONFIGS_DIR/root"
+SNAPSHOTS_DIR="$PREFIX/.snapshots"
+TIMESHIFT_JSON="$ETC_DIR/timeshift/timeshift.json"
+
+usage() {
+  echo "usage: crabby-snapshot-setup [--status | --plan | --apply]" >&2
+  exit 2
+}
+
+MODE="--status"
+case "$#" in
+  0) ;;
+  1)
+    case "$1" in
+      --status|--plan|--apply) MODE="$1" ;;
+      *) usage ;;
+    esac
+    ;;
+  *) usage ;;
+esac
+
+# Bounded regular-file read: a fifo or oversized probe input
+# must refuse, never hang or parse a truncated prefix as the
+# whole. $1 path, $2 cap bytes. Prints content; exit 1 on
+# refusal. (Same shape as crabby-update.)
+bounded_read() {
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  BYTES=$(wc -c < "$1" 2>/dev/null | tr -d ' \t') || return 1
+  case "$BYTES" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$BYTES" -le "$2" ] || return 1
+  head -c "$2" "$1" 2>/dev/null
+}
+
+uid_now() {
+  if [ -n "${CRABBY_UID:-}" ]; then
+    printf '%s' "$CRABBY_UID"
+  else
+    id -u 2>/dev/null || printf 'unknown'
+  fi
+}
+
+# Presence probe: a set seam means an executable file at that
+# exact path (empty counts as absent); unset means PATH lookup.
+tool_present() {
+  # $1 seam value-or-marker, $2 command name
+  if [ "$1" = "__unset__" ]; then
+    command -v "$2" >/dev/null 2>&1
+  else
+    [ -f "$1" ] && [ -x "$1" ]
+  fi
+}
+snapper_present() {
+  if [ "${CRABBY_SNAPPER_BIN+x}" = "x" ]; then
+    tool_present "$CRABBY_SNAPPER_BIN" snapper
+  else
+    tool_present "__unset__" snapper
+  fi
+}
+timeshift_present() {
+  if [ "${CRABBY_TIMESHIFT_BIN+x}" = "x" ]; then
+    tool_present "$CRABBY_TIMESHIFT_BIN" timeshift
+  else
+    tool_present "__unset__" timeshift
+  fi
+}
+
+# Root fstype: the CRABBY_ROOT_FSTYPE override when set, else
+# the fstype field of the mounts entry mounted on "/" (the
+# last such entry is the effective mount). Mountpoints escape
+# spaces as \040; unescape that one case before comparing.
+# Absent, unreadable, non-regular, or oversized mounts input
+# reports "unknown", never a guess.
+root_fstype() {
+  if [ "${CRABBY_ROOT_FSTYPE+x}" = "x" ]; then
+    if [ -n "$CRABBY_ROOT_FSTYPE" ]; then
+      printf '%s' "$CRABBY_ROOT_FSTYPE"
+    else
+      printf 'unknown'
+    fi
+    return
+  fi
+  MOUNTS_TEXT=$(bounded_read "$MOUNTS_FILE" 1048576) || {
+    printf 'unknown'
+    return
+  }
+  FOUND=$(printf '%s\n' "$MOUNTS_TEXT" | while IFS= read -r line; do
+    set -f
+    # shellcheck disable=SC2086 # mounts fields split on blanks
+    set -- $line
+    [ "$#" -ge 3 ] || continue
+    MP=$2
+    case "$MP" in
+      *'\040'*) MP=$(printf '%s' "$MP" | sed 's/\\040/ /g') ;;
+    esac
+    [ "$MP" = "/" ] && printf '%s\n' "$3"
+  done | tail -n 1)
+  if [ -n "$FOUND" ]; then
+    printf '%s' "$FOUND"
+  else
+    printf 'unknown'
+  fi
+}
+
+# 0 live, 1 not live, 2 cannot tell (unreadable/non-regular/
+# oversized cmdline). Exact boot=live token only.
+live_state() {
+  CMDLINE=$(bounded_read "$CMDLINE_FILE" 16384) || return 2
+  CMDLINE=$(printf '%s' "$CMDLINE" | tr '\t\r\n' '   ')
+  case " $CMDLINE " in
+    *" boot=live "*) return 0 ;;
+  esac
+  return 1
+}
+
+# A snapper config file exists: any regular file in the
+# configs directory (the same bar crabby-update applies,
+# plus the .snapshots check below).
+snapper_config_present() {
+  [ -d "$CONFIGS_DIR" ] || return 1
+  for entry in "$CONFIGS_DIR"/* "$CONFIGS_DIR"/.[!.]* \
+               "$CONFIGS_DIR"/..?*; do
+    [ -f "$entry" ] && return 0
+  done
+  return 1
+}
+
+snapshots_ready() {
+  [ -d "$SNAPSHOTS_DIR" ] && [ ! -L "$SNAPSHOTS_DIR" ]
+}
+
+print_status() {
+  echo "snapshot setup: root fstype: $(root_fstype)"
+  SNAPPER_READY=0
+  TIMESHIFT_READY=0
+  if snapper_config_present && snapshots_ready; then
+    echo "snapper: configured (root)"
+    SNAPPER_READY=1
+  elif snapper_config_present; then
+    echo "snapper: config present, .snapshots missing (not ready)"
+  elif snapper_present; then
+    echo "snapper: installed, not configured"
+  else
+    echo "snapper: not installed"
+  fi
+  if [ -f "$TIMESHIFT_JSON" ]; then
+    echo "timeshift: configured"
+    TIMESHIFT_READY=1
+  elif timeshift_present; then
+    echo "timeshift: installed, not configured (backup device choice required)"
+  else
+    echo "timeshift: not installed"
+  fi
+  if [ "$SNAPPER_READY" = 1 ]; then
+    echo "snapshot setup: ready (snapper)"
+    return 0
+  fi
+  if [ "$TIMESHIFT_READY" = 1 ]; then
+    echo "snapshot setup: ready (timeshift)"
+    return 0
+  fi
+  echo "snapshot setup: not configured"
+  return 3
+}
+
+# Evaluate every --apply guard without writing anything.
+# Sets REFUSAL_REASON / REFUSAL_RC and returns 1 on refusal;
+# returns 0 when --apply would proceed. Check order: root,
+# live session, fstype, snapper presence, then path safety
+# (symlinks before enumerating a directory, so a symlinked
+# configs dir is refused by name, never followed).
+check_apply() {
+  REFUSAL_REASON=""
+  REFUSAL_RC=3
+  if [ "$(uid_now)" != "0" ]; then
+    REFUSAL_REASON="must run as root"
+    REFUSAL_RC=1
+    return 1
+  fi
+  live_state
+  case "$?" in
+    0)
+      REFUSAL_REASON="live session: snapshot setup applies to an installed system, not the live ISO"
+      return 1
+      ;;
+    2)
+      REFUSAL_REASON="cannot read kernel command line ($CMDLINE_FILE); refusing to guess live vs installed"
+      return 1
+      ;;
+  esac
+  FSTYPE=$(root_fstype)
+  if [ "$FSTYPE" != "btrfs" ]; then
+    REFUSAL_REASON="root fstype is $FSTYPE, not btrfs: snapper needs a btrfs root (convert root to btrfs), and timeshift needs a backup device choice, so it is never auto-configured"
+    return 1
+  fi
+  if ! snapper_present; then
+    REFUSAL_REASON="snapper is not installed"
+    return 1
+  fi
+  if [ -n "$PREFIX" ] && [ -e "$PREFIX" ] && [ ! -d "$PREFIX" ]; then
+    REFUSAL_REASON="root prefix is not a directory: $PREFIX"
+    return 1
+  fi
+  for component in "$ETC_DIR" "$SNAPPER_DIR" "$CONFIGS_DIR" \
+                   "$CONFIG_FILE"; do
+    if [ -L "$component" ]; then
+      REFUSAL_REASON="symlinked path component: $component"
+      return 1
+    fi
+  done
+  for component in "$ETC_DIR" "$SNAPPER_DIR" "$CONFIGS_DIR"; do
+    if [ -e "$component" ] && [ ! -d "$component" ]; then
+      REFUSAL_REASON="path component is not a directory: $component"
+      return 1
+    fi
+  done
+  if [ -L "$SNAPSHOTS_DIR" ]; then
+    REFUSAL_REASON="symlinked path component: $SNAPSHOTS_DIR"
+    return 1
+  fi
+  if [ -e "$SNAPSHOTS_DIR" ] && [ ! -d "$SNAPSHOTS_DIR" ]; then
+    REFUSAL_REASON=".snapshots exists and is not a directory: $SNAPSHOTS_DIR"
+    return 1
+  fi
+  if [ -d "$CONFIGS_DIR" ]; then
+    if [ ! -r "$CONFIGS_DIR" ] || [ ! -x "$CONFIGS_DIR" ]; then
+      REFUSAL_REASON="snapper configs directory is not readable: $CONFIGS_DIR"
+      return 1
+    fi
+    for entry in "$CONFIGS_DIR"/* "$CONFIGS_DIR"/.[!.]* \
+                 "$CONFIGS_DIR"/..?*; do
+      if [ -e "$entry" ] || [ -L "$entry" ]; then
+        REFUSAL_REASON="existing snapper config entry: $entry (never overwrite)"
+        return 1
+      fi
+    done
+  fi
+  return 0
+}
+
+print_plan() {
+  echo "snapshot setup: plan: root fstype is btrfs and snapper is installed"
+  for component in "$ETC_DIR" "$SNAPPER_DIR" "$CONFIGS_DIR"; do
+    if [ -d "$component" ]; then
+      echo "snapshot setup: plan: directory exists: $component"
+    else
+      echo "snapshot setup: plan: would create directory $component (0755)"
+    fi
+  done
+  echo "snapshot setup: plan: would write snapper config $CONFIG_FILE (0644, temp file + rename, never overwrites)"
+  if [ -d "$SNAPSHOTS_DIR" ]; then
+    echo "snapshot setup: plan: directory exists: $SNAPSHOTS_DIR"
+  else
+    echo "snapshot setup: plan: would create directory $SNAPSHOTS_DIR (0750)"
+  fi
+  echo "snapshot setup: plan: would not configure timeshift (backup device choice required)"
+  echo "snapshot setup: plan: .snapshots would be a plain directory; converting it to a btrfs subvolume (snapper create-config equivalent) is still owed before the first real snapshot"
+  echo "snapshot setup: plan: nothing written; re-run with --apply to stage this config"
+}
+
+# Create one directory 0755/0750 if absent. Callers have
+# already refused symlinks and non-directories at this path.
+ensure_dir() {
+  # $1 path, $2 mode
+  if [ -d "$1" ]; then
+    echo "snapshot setup: directory exists: $1"
+    return 0
+  fi
+  mkdir "$1" 2>/dev/null || return 1
+  chmod "$2" "$1" 2>/dev/null || return 1
+  echo "snapshot setup: created directory $1 ($2)"
+  return 0
+}
+
+apply_setup() {
+  umask 022
+  if [ -n "$PREFIX" ] && [ ! -d "$PREFIX" ]; then
+    ensure_dir "$PREFIX" 0755 || {
+      echo "snapshot setup: failed to create directory $PREFIX" >&2
+      exit 1
+    }
+  fi
+  for component in "$ETC_DIR" "$SNAPPER_DIR" "$CONFIGS_DIR"; do
+    ensure_dir "$component" 0755 || {
+      echo "snapshot setup: failed to create directory $component" >&2
+      exit 1
+    }
+  done
+  TMP_CONFIG=$(mktemp "$CONFIGS_DIR/.root.tmp.XXXXXX" 2>/dev/null) || {
+    echo "snapshot setup: failed to create temp config in $CONFIGS_DIR" >&2
+    exit 1
+  }
+  # Standard snapper root config keys (snapper create-config
+  # defaults), exactly these lines.
+  if ! cat > "$TMP_CONFIG" <<'EOF'
+SUBVOLUME="/"
+FSTYPE="btrfs"
+QGROUP=""
+SPACE_LIMIT="0.5"
+FREE_LIMIT="0.2"
+ALLOW_USERS=""
+ALLOW_GROUPS=""
+SYNC_ACL="no"
+BACKGROUND_COMPARISON="yes"
+NUMBER_CLEANUP="yes"
+NUMBER_MIN_AGE="1800"
+NUMBER_LIMIT="50"
+NUMBER_LIMIT_IMPORTANT="10"
+TIMELINE_CREATE="yes"
+TIMELINE_CLEANUP="yes"
+TIMELINE_MIN_AGE="1800"
+TIMELINE_LIMIT_HOURLY="10"
+TIMELINE_LIMIT_DAILY="10"
+TIMELINE_LIMIT_WEEKLY="0"
+TIMELINE_LIMIT_MONTHLY="10"
+TIMELINE_LIMIT_YEARLY="10"
+EMPTY_PRE_POST_CLEANUP="yes"
+EMPTY_PRE_POST_MIN_AGE="1800"
+EOF
+  then
+    rm -f "$TMP_CONFIG"
+    echo "snapshot setup: failed to write temp config $TMP_CONFIG" >&2
+    exit 1
+  fi
+  chmod 0644 "$TMP_CONFIG" 2>/dev/null || {
+    rm -f "$TMP_CONFIG"
+    echo "snapshot setup: failed to chmod temp config $TMP_CONFIG" >&2
+    exit 1
+  }
+  # Re-check the target right before the rename: an entry
+  # that appeared since check_apply is never overwritten.
+  if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
+    rm -f "$TMP_CONFIG"
+    echo "snapshot setup: REFUSED (existing snapper config entry: $CONFIG_FILE (never overwrite))" >&2
+    exit 3
+  fi
+  mv "$TMP_CONFIG" "$CONFIG_FILE" 2>/dev/null || {
+    rm -f "$TMP_CONFIG"
+    echo "snapshot setup: failed to rename temp config to $CONFIG_FILE" >&2
+    exit 1
+  }
+  echo "snapshot setup: wrote snapper config $CONFIG_FILE (0644)"
+  ensure_dir "$SNAPSHOTS_DIR" 0750 || {
+    echo "snapshot setup: config written, but failed to create directory $SNAPSHOTS_DIR" >&2
+    exit 1
+  }
+  echo "snapshot setup: timeshift not configured (backup device choice required; never auto-written)"
+  echo "snapshot setup: note: .snapshots is a plain directory here; converting it to a btrfs subvolume (snapper create-config equivalent) is still owed before the first real snapshot, and no snapshot was taken"
+  echo "snapshot setup: done (config staged only)"
+  exit 0
+}
+
+case "$MODE" in
+  --status)
+    print_status
+    exit $?
+    ;;
+  --plan)
+    if check_apply; then
+      print_plan
+      exit 0
+    fi
+    echo "snapshot setup: REFUSED ($REFUSAL_REASON)"
+    echo "snapshot setup: plan: nothing written"
+    exit 3
+    ;;
+  --apply)
+    if ! check_apply; then
+      echo "snapshot setup: REFUSED ($REFUSAL_REASON)" >&2
+      exit "$REFUSAL_RC"
+    fi
+    apply_setup
+    ;;
+esac

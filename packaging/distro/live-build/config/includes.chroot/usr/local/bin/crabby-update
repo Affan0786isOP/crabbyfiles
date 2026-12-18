@@ -106,9 +106,14 @@ snapshot_state() {
     printf '%s' "$CRABBY_SNAPSHOT_STATE"
     return
   fi
+  # A snapper config without /.snapshots is not ready: the
+  # directory snapper stores snapshots in must exist too
+  # (crabby-snapshot-setup stages both; seam is validator-only).
+  SNAPSHOTS_DIR="${CRABBY_SNAPSHOTS_DIR:-/.snapshots}"
   if command -v snapper >/dev/null 2>&1 \
      && [ -d /etc/snapper/configs ] \
-     && [ -n "$(ls -A /etc/snapper/configs 2>/dev/null)" ]; then
+     && [ -n "$(ls -A /etc/snapper/configs 2>/dev/null)" ] \
+     && [ -d "$SNAPSHOTS_DIR" ]; then
     printf 'snapper'
   elif command -v timeshift >/dev/null 2>&1 \
        && [ -f /etc/timeshift/timeshift.json ]; then

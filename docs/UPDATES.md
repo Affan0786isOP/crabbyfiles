@@ -260,7 +260,28 @@ failed signature, hash, or downgrade check refuses the whole
 transaction; kernel/initrd updates keep the previous boot entry
 until the new one boots successfully once; home-only persistence
 is never touched by system updates; live-ISO users update by
-replacing the ISO, keeping the persistence partition. Rollback
-story (apt snapshot vs. reinstall) and repo hosting are open
-decisions for Roshan/Chief, recorded here so the gate in
-DISTRO_INSTALLER.md (item 6) has a concrete design to review.
+replacing the ISO, keeping the persistence partition. Repo
+hosting is still an open decision for Roshan/Chief, recorded
+here so the gate in DISTRO_INSTALLER.md (item 6) has a concrete
+design to review.
+
+Snapshot setup staging is `crabby-snapshot-setup` in the image
+(`--status`, the default; `--plan`; `--apply`). On an installed
+btrfs root with snapper installed, `--apply` (root only) stages
+the snapper `root` config (`SUBVOLUME="/"`, `FSTYPE="btrfs"`,
+timeline creation on) and creates `/.snapshots`; `--plan`
+reports would-proceed/would-refuse and writes nothing. Apply
+refuses, writing nothing, in a live session (`boot=live`), on a
+non-btrfs root, when snapper is absent, when a snapper config
+already exists, or through symlinked path components. Timeshift
+is only reported — ready when an existing
+`/etc/timeshift/timeshift.json` is present, otherwise
+"installed, not configured (backup device choice required)" —
+because configuring it needs a backup-device choice the tool
+must not invent. `crabby-update` likewise counts snapper as
+configured only when both the config and the `/.snapshots`
+directory exist. This is staging, not proof: converting
+`/.snapshots` to a real btrfs subvolume and a real snapshot +
+rollback on an installed btrfs system are still owed
+(fixture-tested only), and `--apply` prints that caveat rather
+than claiming rollback works.
