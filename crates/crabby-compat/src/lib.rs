@@ -90,7 +90,8 @@ pub use lifecycle::{
     observed_state, LifecycleLedger, LifecycleState, PrefixLifecycle, ReconcileReport,
 };
 pub use looking_glass::{
-    client_present_in, plan_looking_glass, shm_size_mib, LookingGlassPlan, LookingGlassRequest,
+    client_present_in, plan_looking_glass, prepare_shm_file, shm_size_mib, LookingGlassPlan,
+    LookingGlassRequest, PreparedShm,
 };
 pub use media::{inspect_iso, IsoEntry, IsoInspection};
 pub use prefix::{
