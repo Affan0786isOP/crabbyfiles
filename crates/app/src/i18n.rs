@@ -835,6 +835,403 @@ const STRINGS: &[(&str, [&str; 7])] = &[
             "عرض المعرض",
         ],
     ),
+    // Group by (Explorer Leap-6)
+    (
+        "group.by",
+        [
+            "Group by",
+            "Agrupar por",
+            "Grouper par",
+            "Gruppieren nach",
+            "Группировать по",
+            "グループ化",
+            "تجميع حسب",
+        ],
+    ),
+    (
+        "group.none",
+        ["None", "Ninguno", "Aucun", "Keine", "Нет", "なし", "بدون"],
+    ),
+    (
+        "group.name",
+        ["Name", "Nombre", "Nom", "Name", "Имя", "名前", "الاسم"],
+    ),
+    (
+        "group.type",
+        ["Type", "Tipo", "Type", "Typ", "Тип", "種類", "النوع"],
+    ),
+    (
+        "group.size",
+        [
+            "Size",
+            "Tamaño",
+            "Taille",
+            "Größe",
+            "Размер",
+            "サイズ",
+            "الحجم",
+        ],
+    ),
+    (
+        "group.modified",
+        [
+            "Date modified",
+            "Fecha de modificación",
+            "Date de modification",
+            "Änderungsdatum",
+            "Дата изменения",
+            "更新日時",
+            "تاريخ التعديل",
+        ],
+    ),
+    (
+        "group.extension",
+        [
+            "Extension",
+            "Extensión",
+            "Extension",
+            "Erweiterung",
+            "Расширение",
+            "拡張子",
+            "الامتداد",
+        ],
+    ),
+    (
+        "group.collapse_all",
+        [
+            "Collapse all groups",
+            "Contraer todos los grupos",
+            "Réduire tous les groupes",
+            "Alle Gruppen reduzieren",
+            "Свернуть все группы",
+            "すべてのグループを折りたたむ",
+            "طي كل المجموعات",
+        ],
+    ),
+    (
+        "group.expand_all",
+        [
+            "Expand all groups",
+            "Expandir todos los grupos",
+            "Développer tous les groupes",
+            "Alle Gruppen erweitern",
+            "Развернуть все группы",
+            "すべてのグループを展開",
+            "توسيع كل المجموعات",
+        ],
+    ),
+    (
+        "group.off",
+        [
+            "Grouping off",
+            "Agrupación desactivada",
+            "Groupement désactivé",
+            "Gruppierung aus",
+            "Группировка отключена",
+            "グループ化オフ",
+            "التجميع متوقف",
+        ],
+    ),
+    (
+        "group.grouped_by",
+        [
+            "Grouped by {key}",
+            "Agrupado por {key}",
+            "Groupé par {key}",
+            "Gruppiert nach {key}",
+            "Сгруппировано по: {key}",
+            "{key}でグループ化",
+            "مجموعة حسب {key}",
+        ],
+    ),
+    (
+        "group.status",
+        [
+            "Grouped by {key} · {count} groups",
+            "Agrupado por {key} · {count} grupos",
+            "Groupé par {key} · {count} groupes",
+            "Gruppiert nach {key} · {count} Gruppen",
+            "Сгруппировано по: {key} · групп: {count}",
+            "{key}でグループ化 · {count} グループ",
+            "مجموعة حسب {key} · {count} مجموعات",
+        ],
+    ),
+    (
+        "group.hidden",
+        [
+            "{count} hidden in collapsed groups",
+            "{count} ocultos en grupos contraídos",
+            "{count} masqués dans les groupes réduits",
+            "{count} in reduzierten Gruppen ausgeblendet",
+            "Скрыто в свёрнутых группах: {count}",
+            "折りたたまれたグループに {count} 件非表示",
+            "{count} مخفية في مجموعات مطوية",
+        ],
+    ),
+    (
+        "group.bucket.folders",
+        [
+            "Folders",
+            "Carpetas",
+            "Dossiers",
+            "Ordner",
+            "Папки",
+            "フォルダー",
+            "المجلدات",
+        ],
+    ),
+    (
+        "group.bucket.all_items",
+        [
+            "All items",
+            "Todos los elementos",
+            "Tous les éléments",
+            "Alle Elemente",
+            "Все элементы",
+            "すべての項目",
+            "كل العناصر",
+        ],
+    ),
+    (
+        "group.bucket.unknown_date",
+        [
+            "Unknown date",
+            "Fecha desconocida",
+            "Date inconnue",
+            "Unbekanntes Datum",
+            "Неизвестная дата",
+            "不明な日付",
+            "تاريخ غير معروف",
+        ],
+    ),
+    (
+        "group.bucket.no_extension",
+        [
+            "No extension",
+            "Sin extensión",
+            "Sans extension",
+            "Keine Erweiterung",
+            "Без расширения",
+            "拡張子なし",
+            "بدون امتداد",
+        ],
+    ),
+    (
+        "group.bucket.other",
+        [
+            "Other",
+            "Otros",
+            "Autre",
+            "Andere",
+            "Прочие",
+            "その他",
+            "أخرى",
+        ],
+    ),
+    (
+        "group.bucket.future",
+        [
+            "Future",
+            "Futuro",
+            "Futur",
+            "Zukunft",
+            "Будущее",
+            "未来",
+            "المستقبل",
+        ],
+    ),
+    (
+        "group.bucket.today",
+        [
+            "Today",
+            "Hoy",
+            "Aujourd'hui",
+            "Heute",
+            "Сегодня",
+            "今日",
+            "اليوم",
+        ],
+    ),
+    (
+        "group.bucket.yesterday",
+        [
+            "Yesterday",
+            "Ayer",
+            "Hier",
+            "Gestern",
+            "Вчера",
+            "昨日",
+            "أمس",
+        ],
+    ),
+    (
+        "group.bucket.this_week",
+        [
+            "This week",
+            "Esta semana",
+            "Cette semaine",
+            "Diese Woche",
+            "На этой неделе",
+            "今週",
+            "هذا الأسبوع",
+        ],
+    ),
+    (
+        "group.bucket.last_week",
+        [
+            "Last week",
+            "Semana pasada",
+            "Semaine dernière",
+            "Letzte Woche",
+            "На прошлой неделе",
+            "先週",
+            "الأسبوع الماضي",
+        ],
+    ),
+    (
+        "group.bucket.this_month",
+        [
+            "This month",
+            "Este mes",
+            "Ce mois-ci",
+            "Diesen Monat",
+            "В этом месяце",
+            "今月",
+            "هذا الشهر",
+        ],
+    ),
+    (
+        "group.bucket.last_month",
+        [
+            "Last month",
+            "Mes pasado",
+            "Mois dernier",
+            "Letzten Monat",
+            "В прошлом месяце",
+            "先月",
+            "الشهر الماضي",
+        ],
+    ),
+    (
+        "group.bucket.earlier_this_year",
+        [
+            "Earlier this year",
+            "Antes este año",
+            "Plus tôt cette année",
+            "Früher in diesem Jahr",
+            "Ранее в этом году",
+            "今年の前半",
+            "في وقت سابق من هذا العام",
+        ],
+    ),
+    (
+        "group.bucket.last_year",
+        [
+            "Last year",
+            "Año pasado",
+            "L'année dernière",
+            "Letztes Jahr",
+            "В прошлом году",
+            "昨年",
+            "العام الماضي",
+        ],
+    ),
+    (
+        "group.bucket.long_ago",
+        [
+            "A long time ago",
+            "Hace mucho tiempo",
+            "Il y a longtemps",
+            "Vor langer Zeit",
+            "Давно",
+            "ずっと前",
+            "منذ زمن طويل",
+        ],
+    ),
+    (
+        "group.bucket.empty",
+        [
+            "Empty (0 KB)",
+            "Vacío (0 KB)",
+            "Vide (0 Ko)",
+            "Leer (0 KB)",
+            "Пустые (0 КБ)",
+            "空 (0 KB)",
+            "فارغ (0 KB)",
+        ],
+    ),
+    (
+        "group.bucket.tiny",
+        [
+            "Tiny (0 - 16 KB)",
+            "Diminuto (0 - 16 KB)",
+            "Minuscule (0 - 16 Ko)",
+            "Winzig (0 - 16 KB)",
+            "Крошечные (0 - 16 КБ)",
+            "極小 (0 - 16 KB)",
+            "صغير جدًا (0 - 16 KB)",
+        ],
+    ),
+    (
+        "group.bucket.small",
+        [
+            "Small (16 KB - 1 MB)",
+            "Pequeño (16 KB - 1 MB)",
+            "Petit (16 Ko - 1 Mo)",
+            "Klein (16 KB - 1 MB)",
+            "Маленькие (16 КБ - 1 МБ)",
+            "小 (16 KB - 1 MB)",
+            "صغير (16 KB - 1 MB)",
+        ],
+    ),
+    (
+        "group.bucket.medium",
+        [
+            "Medium (1 - 128 MB)",
+            "Mediano (1 - 128 MB)",
+            "Moyen (1 - 128 Mo)",
+            "Mittel (1 - 128 MB)",
+            "Средние (1 - 128 МБ)",
+            "中 (1 - 128 MB)",
+            "متوسط (1 - 128 MB)",
+        ],
+    ),
+    (
+        "group.bucket.large",
+        [
+            "Large (128 MB - 1 GB)",
+            "Grande (128 MB - 1 GB)",
+            "Grand (128 Mo - 1 Go)",
+            "Groß (128 MB - 1 GB)",
+            "Большие (128 МБ - 1 ГБ)",
+            "大 (128 MB - 1 GB)",
+            "كبير (128 MB - 1 GB)",
+        ],
+    ),
+    (
+        "group.bucket.huge",
+        [
+            "Huge (1 - 4 GB)",
+            "Enorme (1 - 4 GB)",
+            "Énorme (1 - 4 Go)",
+            "Riesig (1 - 4 GB)",
+            "Огромные (1 - 4 ГБ)",
+            "特大 (1 - 4 GB)",
+            "ضخم (1 - 4 GB)",
+        ],
+    ),
+    (
+        "group.bucket.gigantic",
+        [
+            "Gigantic (> 4 GB)",
+            "Gigantesco (> 4 GB)",
+            "Gigantesque (> 4 Go)",
+            "Gigantisch (> 4 GB)",
+            "Гигантские (> 4 ГБ)",
+            "巨大 (> 4 GB)",
+            "عملاق (> 4 GB)",
+        ],
+    ),
     (
         "menu.terminal",
         [
@@ -2021,6 +2418,70 @@ pub(crate) fn kind_label(kind: crabby_core::Kind) -> String {
     })
 }
 
+/// Localized group-by key label (core `GroupKey::label` is English).
+pub(crate) fn group_key_label(key: crabby_core::GroupKey) -> String {
+    use crabby_core::GroupKey;
+    t(match key {
+        GroupKey::None => "group.none",
+        GroupKey::Name => "group.name",
+        GroupKey::Type => "group.type",
+        GroupKey::Size => "group.size",
+        GroupKey::Modified => "group.modified",
+        GroupKey::Extension => "group.extension",
+    })
+}
+
+/// Localized group header-band label from the stable core bucket
+/// id. Extension (`.txt`), name-range (`A - H`), and unknown ids
+/// keep the core label; type buckets map back to kind labels.
+pub(crate) fn group_bucket_label(id: &str, fallback: &str) -> String {
+    let key = match id {
+        "folders" => "group.bucket.folders",
+        "all" => "group.bucket.all_items",
+        "unknown-date" => "group.bucket.unknown_date",
+        "ext:none" => "group.bucket.no_extension",
+        "other" => "group.bucket.other",
+        "future" => "group.bucket.future",
+        "today" => "group.bucket.today",
+        "yesterday" => "group.bucket.yesterday",
+        "this-week" => "group.bucket.this_week",
+        "last-week" => "group.bucket.last_week",
+        "this-month" => "group.bucket.this_month",
+        "last-month" => "group.bucket.last_month",
+        "earlier-this-year" => "group.bucket.earlier_this_year",
+        "last-year" => "group.bucket.last_year",
+        "long-ago" => "group.bucket.long_ago",
+        "empty" => "group.bucket.empty",
+        "tiny" => "group.bucket.tiny",
+        "small" => "group.bucket.small",
+        "medium" => "group.bucket.medium",
+        "large" => "group.bucket.large",
+        "huge" => "group.bucket.huge",
+        "gigantic" => "group.bucket.gigantic",
+        _ => {
+            if let Some(kind) = id.strip_prefix("type:") {
+                return t(match kind {
+                    "folder" => "kind.folder",
+                    "image" => "kind.image",
+                    "video" => "kind.video",
+                    "audio" => "kind.audio",
+                    "document" => "kind.document",
+                    "spreadsheet" => "kind.spreadsheet",
+                    "presentation" => "kind.presentation",
+                    "archive" => "kind.archive",
+                    "code" => "kind.code",
+                    "text" => "kind.text",
+                    "executable" => "kind.executable",
+                    "link" => "kind.link",
+                    _ => "kind.file",
+                });
+            }
+            return fallback.to_string();
+        }
+    };
+    t(key)
+}
+
 /// Localized label for a core `places()` entry, by its stable icon id.
 pub(crate) fn place_label(icon: &str, fallback: &str) -> String {
     let key = match icon {
@@ -2203,6 +2664,41 @@ mod tests {
         assert_eq!(
             cat.format(&Locale::parse("fr"), "menu.extract_to", &[("name", "docs")]),
             "Extraire dans docs/"
+        );
+    }
+
+    #[test]
+    fn group_by_strings_localized() {
+        // Menu/status/bucket strings exist in every full language
+        // (catalog_completeness enforces cells/placeholders); spot
+        // check actual translations and placeholder substitution.
+        let cat = catalog();
+        assert_eq!(
+            cat.format(&Locale::parse("es"), "group.by", &[]),
+            "Agrupar por"
+        );
+        assert_eq!(
+            cat.format(
+                &Locale::parse("de"),
+                "group.status",
+                &[("key", "Größe"), ("count", "3")],
+            ),
+            "Gruppiert nach Größe · 3 Gruppen"
+        );
+        assert_eq!(
+            cat.format(&Locale::parse("ja"), "group.bucket.today", &[]),
+            "今日"
+        );
+        // Bucket helper: stable ids localize, extension/name-range
+        // labels pass through, type ids map to kind labels.
+        init("en");
+        assert_eq!(group_bucket_label("folders", "Folders"), "Folders");
+        assert_eq!(group_bucket_label("ext:txt", ".txt"), ".txt");
+        assert_eq!(group_bucket_label("a-h", "A - H"), "A - H");
+        assert_eq!(group_bucket_label("type:image", "Image"), "Image");
+        assert_eq!(
+            group_key_label(crabby_core::GroupKey::Modified),
+            "Date modified"
         );
     }
 

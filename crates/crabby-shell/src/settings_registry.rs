@@ -259,13 +259,23 @@ pub fn module_rows(page: &Page) -> Vec<Row> {
 }
 
 pub fn module_rows_with(page: &Page, cfg: &Config) -> Vec<Row> {
+    module_rows_with_snapshot(page, cfg, &settings::Snapshot::default())
+}
+
+/// Like `module_rows_with`, but dispatched core rows read their
+/// live value through the caller's real hardware snapshot, so
+/// conditionally-writable rows (resolution / printers /
+/// default apps, which only exist when the snapshot sees the
+/// hardware) get the core-value overlay instead of silently
+/// keeping the extension model default.
+pub fn module_rows_with_snapshot(page: &Page, cfg: &Config, snap: &settings::Snapshot) -> Vec<Row> {
     let mut rows = native_rows(page.module);
     // Dedupe by id (some modules repeat ids across sections).
     let mut seen = std::collections::BTreeSet::new();
     rows.retain(|r| seen.insert(r.id.clone()));
     for r in &mut rows {
         if core_dispatch_target(&r.id).is_some() {
-            apply_core_overlay(cfg, r);
+            apply_core_overlay(cfg, snap, r);
         } else {
             apply_override(cfg, r);
         }
@@ -276,11 +286,20 @@ pub fn module_rows_with(page: &Page, cfg: &Config) -> Vec<Row> {
 /// Extension rows appended under a core category: a header row per
 /// page, then that page's rows.
 pub fn category_rows(cat: Category) -> Vec<Row> {
+    category_rows_with_snapshot(cat, &settings::Snapshot::default())
+}
+
+/// `category_rows` with the caller's real snapshot plumbed
+/// into dispatched-row overlays (see
+/// `module_rows_with_snapshot`). The GUI passes its probed
+/// snapshot; headless callers without one keep the honest
+/// bare-snapshot degradation via `category_rows`.
+pub fn category_rows_with_snapshot(cat: Category, snap: &settings::Snapshot) -> Vec<Row> {
     let cfg = settings::load_config_file();
     let mut out = Vec::new();
     for page in pages_for_category(cat) {
         out.push(header(page));
-        out.extend(module_rows_with(page, &cfg));
+        out.extend(module_rows_with_snapshot(page, &cfg, snap));
     }
     out
 }
@@ -1013,11 +1032,10 @@ pub fn core_dispatch_target(ext_id: &str) -> Option<&'static str> {
 /// spelling (`on`/`off`, option label, `NN%`), read from the
 /// persisted core settings. `None` when the core row kind cannot
 /// be represented (caller keeps the model default).
-fn core_value(core_id: &str, cfg: &Config) -> Option<String> {
+fn core_value(core_id: &str, cfg: &Config, snap: &settings::Snapshot) -> Option<String> {
     let core_settings = settings::Settings::from_config(cfg);
-    let snap = settings::Snapshot::default();
     for cat in Category::ALL {
-        for row in settings::rows(cat, &core_settings, &snap) {
+        for row in settings::rows(cat, &core_settings, snap) {
             if row.id == core_id {
                 return match row.kind {
                     RowKind::Toggle { on, .. } => Some(if on { "on".into() } else { "off".into() }),
@@ -1035,11 +1053,11 @@ fn core_value(core_id: &str, cfg: &Config) -> Option<String> {
 /// the panel never shows a stale model default for a setting the
 /// core page already changed. Choice rows whose option spellings
 /// differ from the core row's are left alone (no coercion).
-fn apply_core_overlay(cfg: &Config, r: &mut Row) {
+fn apply_core_overlay(cfg: &Config, snap: &settings::Snapshot, r: &mut Row) {
     let Some(core_id) = core_dispatch_target(&r.id) else {
         return;
     };
-    let Some(value) = core_value(core_id, cfg) else {
+    let Some(value) = core_value(core_id, cfg, snap) else {
         return;
     };
     let applied = match &mut r.kind {
@@ -1167,7 +1185,8 @@ fn apply_dispatched_write(
             // desired state, so a stale ext row cannot flip the
             // core setting the wrong way.
             let cfg = settings::load_config_file();
-            let current_on = core_value(core_id, &cfg).as_deref() == Some("on");
+            let current_on =
+                core_value(core_id, &cfg, &settings::snapshot()).as_deref() == Some("on");
             if current_on == !on {
                 (
                     settings::Effect::None,
@@ -1661,5 +1680,63 @@ mod tests {
         let conf = confirmation_for(&stored, Action::Toggle);
         assert!(conf.body.contains("No system backend"), "{}", conf.body);
         assert_eq!(conf.confirm_label, "Store");
+    }
+    #[test]
+    fn leap6_core_overlay_uses_real_snapshot_for_conditional_rows() {
+        use crate::settings_display::{
+            ConnectorKind, DisplayMode, MonitorId, MonitorInfo, RefreshRate, Resolution,
+        };
+        // Stored core preference: 1920x1080.
+        let mut cfg = Config::new();
+        cfg.set(
+            "display.resolution",
+            ConfigValue::String("1920x1080".into()),
+        );
+        let ext_row = || Row {
+            id: "ext.display.display.resolution".into(),
+            label: "Resolution".into(),
+            desc: String::new(),
+            kind: RowKind::Choice {
+                options: vec!["3840x2160".into(), "1920x1080".into()],
+                selected: 0,
+            },
+        };
+        assert_eq!(
+            core_dispatch_target("ext.display.display.resolution"),
+            Some("display.resolution")
+        );
+        // Bare snapshot: core row is an honest Info stub, so the
+        // overlay leaves the extension row untouched.
+        let mut row = ext_row();
+        apply_core_overlay(&cfg, &settings::Snapshot::default(), &mut row);
+        assert!(matches!(row.kind, RowKind::Choice { selected: 0, .. }));
+        // Real snapshot with a monitor: the conditionally-writable
+        // core row exists and its stored value wins.
+        let mut snap = settings::Snapshot::default();
+        snap.monitors = vec![MonitorInfo {
+            id: MonitorId::new("HDMI-A-1"),
+            connector: ConnectorKind::Hdmi,
+            connected: true,
+            display_name: None,
+            manufacturer: None,
+            modes: vec![
+                DisplayMode {
+                    resolution: Resolution::new(3840, 2160),
+                    refresh: RefreshRate::from_hz(60),
+                    preferred: true,
+                    interlaced: false,
+                },
+                DisplayMode::new(Resolution::new(1920, 1080), RefreshRate::from_hz(60)),
+            ],
+            diagonal_inches: None,
+        }];
+        let mut row = ext_row();
+        apply_core_overlay(&cfg, &snap, &mut row);
+        assert!(
+            matches!(row.kind, RowKind::Choice { selected: 1, .. }),
+            "core value from real snapshot must overlay: {:?}",
+            row.kind
+        );
+        assert!(row.desc.contains("core backend"), "{}", row.desc);
     }
 }

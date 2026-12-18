@@ -1033,3 +1033,30 @@ failed. No CI wait, no screenshot sweep this cycle.
       levels per folder/session (session stores primary only);
       localize group-by menu/status strings; local UTC offset
       for Modified buckets (UTC day used, as in filter)
+
+## Chief Leap-6 bundles (2026-12-18 01:41 EST cycle)
+- [ ] Explorer Leap-6: Light/Dark/Glass screenshots (grouped
+      grid bands, dual-pane bands, localized group menu/status,
+      collapsed group grid/dual); real-input grid/dual band
+      click + wheel/keyboard scroll with bands; partial-language
+      (hi/pt/zh/ko/it) group strings; Windows local-offset run
+- [ ] Browser Leap-6 (307/0): catalog wiring for 4 new facade
+      verbs (update_reading_item, export/import_reading_list,
+      forget_history_host); tags/notes editor UI + import/export
+      picker; suggestions dropdown rendering; reading-list
+      Light/Dark/Glass trio with noted/tagged item
+- [ ] Mail/Calendar Leap-6 (mail 205+5, cal 169+19+3, 0 fail):
+      real ManageSieve server/TLS proof; automatic vacation
+      trigger; Shift_JIS/GB18030/EUC tables; task GUI + CalDAV
+      task wiring; catalog wiring for vacation_plan,
+      queue_vacation_reply, task_occurrences
+- [ ] Backup/Office/Store Leap-6 (381/0): catalog wiring for
+      8 backup bundle/timeline verbs + store resolve_plan;
+      bundle/timeline/resolve GUI surfaces; LibreOffice
+      recalculation of ODS COM.MICROSOFT.* spellings; inspector
+      chip Light/Dark/Glass trio
+- [ ] Shell/Settings Leap-6 (508+6, 1 pre-existing packaged
+      .desktop failure): Light/Dark/Glass screenshots (desktop
+      drag/drop highlight, overflow flyout, settings search
+      overlay); real-input drag proof Win/Mac; Settings GUI
+      chord-capture surface

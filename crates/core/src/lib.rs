@@ -123,11 +123,13 @@ pub use entry::{
 };
 pub use grouping::{
     civil_from_days, date_bucket, days_from_civil, group_entries, grouped_content_height,
-    grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
+    grouped_grid_cell_top, grouped_grid_col, grouped_grid_content_height, grouped_grid_header_top,
+    grouped_grid_hit, grouped_header_top, grouped_hit, grouped_row_top, grouped_visible_order,
     is_structured_filter_query, local_day, name_bucket, parse_date, parse_filter_query, parse_size,
-    size_bucket, sort_entries_spec, summarize_selection, weekday_mon0, wildcard_match,
-    CollapsedGroups, EntryFilter, EntryGroup, FilterParseError, FolderPlacement, GroupHeader,
-    GroupKey, GroupedHit, GroupedVisible, SelectionSummary, SortLevel, SortSpec,
+    posix_tz_utc_offset_minutes, size_bucket, sort_entries_spec, summarize_selection,
+    tzif_utc_offset_minutes, weekday_mon0, wildcard_match, CollapsedGroups, EntryFilter,
+    EntryGroup, FilterParseError, FolderPlacement, GroupHeader, GroupKey, GroupedHit,
+    GroupedVisible, SelectionSummary, SortLevel, SortSpec,
 };
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, RankedHit, SearchHit,
@@ -227,10 +229,10 @@ pub use net::{
 
 pub use library::{
     compare_trees, parse_sections, plan_organize, plan_sync, quote, unique_path, unquote,
-    unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, ItemMeta,
-    LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session,
-    SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState, ViewMode, SESSION_CLOSED_CAP,
-    SESSION_HISTORY_CAP,
+    unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, FolderViewState,
+    FolderViewStore, ItemMeta, LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState,
+    Recents, Section, Session, SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState,
+    ViewMode, FOLDER_VIEW_CAP, SESSION_CLOSED_CAP, SESSION_HISTORY_CAP,
 };
 
 pub use sftp::{

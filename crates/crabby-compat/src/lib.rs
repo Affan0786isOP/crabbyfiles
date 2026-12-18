@@ -38,6 +38,7 @@ pub mod probe;
 pub mod profile;
 pub mod qmp;
 mod textfmt;
+pub mod vfio;
 pub mod vm;
 pub mod vmimage;
 
@@ -86,6 +87,10 @@ pub use profile::{
 pub use qmp::{
     parse_json, parse_message, parse_outbound, Json, QmpCommand, QmpMessage, QmpSession,
     MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
+};
+pub use vfio::{
+    plan_passthrough, probe_iommu_groups, IommuGroup, PassthroughPlan, PassthroughRequest,
+    PciAddress, PciDevice, VfioStep,
 };
 pub use vm::{
     build_vm_plan, detect_qemu, detect_virtiofsd, hypervisor_caps, preferred_hypervisor,

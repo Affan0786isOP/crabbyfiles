@@ -174,8 +174,13 @@ qmp plan <command> [tag] [vmstate] | qmp check <transcript.txt>`.
   (Linux) installed inside the guest.
 - virtiofs shared folders are planned (daemon argv + device),
   not executed: nothing spawns virtiofsd or QEMU here, and a
-  real Linux-guest mount is unproven. No GPU passthrough/VFIO,
-  no Looking Glass.
+  real Linux-guest mount is unproven. GPU passthrough is
+  planning only (`vfio.rs`, CLI `vfio groups|plan`): IOMMU
+  groups are probed from sysfs, whole-group and boot-VGA rules
+  are enforced, and the plan carries `vfio-pci` QEMU fragments
+  plus prepare/restore steps — but nothing unbinds a host
+  driver or writes sysfs, and no real passthrough run is
+  verified.
 - QMP is planning/validation only (`qmp.rs`, CLI `qmp plan` /
   `qmp check`): an allowlist of commands (capabilities,
   query-status, stop/cont, system_powerdown, quit,

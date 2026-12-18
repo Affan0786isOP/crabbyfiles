@@ -211,3 +211,17 @@ and COUNT decremented). Honest limits: tasks remain a
 library model — no GUI surface, no CalDAV task-collection
 wiring, EXDATE/RDATE on tasks unmodelled (verbatim in
 `extra`), and no real-server proof for either feature.
+
+## Leap-6: task EXDATE/RDATE (2026-12-18)
+
+`src/tasks.rs`: `VTODO` `EXDATE`/`RDATE` modelled
+(multi-value, `VALUE=DATE`, RDATE `PERIOD` starts; a line
+with any unparseable value stays verbatim in `extra`),
+honoured by occurrence expansion (including RDATE-only
+tasks) and complete-and-advance (skips excluded successors,
+prunes past values), with `skip_occurrence` /
+`add_occurrence` helpers and validation. Agent verb
+`task_occurrences` previews VTODO ICS text statelessly
+(bus catalog wiring owed outside this crate). Honest
+limits: tasks remain a library model — no GUI surface, no
+CalDAV task-collection wiring, no real-server proof.

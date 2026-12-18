@@ -74,9 +74,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::core::{
-    approvals_path, launch_history_path, shortcuts_path, ApprovalDecision, ApprovalInbox,
-    ApprovalRequest, ApprovalRisk, Chord, LaunchHistory, Panel, PanelState, ShellAction,
-    ShellLocale, ShortcutRegistry,
+    approvals_path, desktop_layout_path, launch_history_path, shortcuts_path, spatial_next,
+    taskbar_capacity, taskbar_overflow, ApprovalDecision, ApprovalInbox, ApprovalRequest,
+    ApprovalRisk, Chord, DesktopLayout, LaunchHistory, Panel, PanelState, ShellAction, ShellLocale,
+    ShortcutEditSession, ShortcutRegistry, TaskbarItem,
 };
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
 use crabby_shell::layer_taskbar::{
@@ -220,6 +221,13 @@ struct CtxMenu {
     target: CtxTarget,
 }
 
+struct DesktopDrag {
+    index: usize,
+    start: Point,
+    cur: Point,
+    active: bool,
+}
+
 struct Shell {
     theme: Theme,
     view: View,
@@ -281,8 +289,18 @@ struct Shell {
     /// Chord -> action map (core::ShortcutRegistry); defaults
     /// mirror the key handler, persisted overrides load here.
     shortcuts: ShortcutRegistry,
-    /// Settings back/forward page history (Alt+Left/Right).
+    /// Settings back/forward page history (Alt+Left/Right),
+    /// persisted across sessions.
     settings_nav: crabby_shell::settings_core::SettingsNavHistory,
+    /// Persisted desktop icon positions (core::DesktopLayout);
+    /// unsaved icons resolve column-major around saved cells.
+    desktop_layout: DesktopLayout,
+    /// In-progress desktop icon drag (press candidate until the
+    /// pointer moves past the threshold).
+    desktop_drag: Option<DesktopDrag>,
+    /// Taskbar overflow flyout (pins that do not fit).
+    taskbar_overflow_open: bool,
+    taskbar_overflow_sel: usize,
     cal_year: i64,
     cal_month: u32,
     cal_day: u32,
@@ -417,7 +435,13 @@ impl Shell {
             locale: ShellLocale::from_env(),
             launch_history: LaunchHistory::load_from(&launch_history_path(&data_dir())),
             shortcuts: ShortcutRegistry::load_from(&shortcuts_path(&data_dir())),
-            settings_nav: crabby_shell::settings_core::SettingsNavHistory::new(),
+            settings_nav: crabby_shell::settings_core::SettingsNavHistory::load_from(
+                &crabby_shell::settings_core::settings_nav_path(&data_dir()),
+            ),
+            desktop_layout: DesktopLayout::load_from(&desktop_layout_path(&data_dir())),
+            desktop_drag: None,
+            taskbar_overflow_open: std::env::var("CRABBY_SHELL_OVERFLOW").as_deref() == Ok("1"),
+            taskbar_overflow_sel: 0,
             cal_year: 2026,
             cal_month: 1,
             cal_day: 1,
@@ -511,12 +535,32 @@ impl Shell {
     }
     fn refresh_desktop(&mut self) {
         self.desktop_entries = desktop::scan_desktop(&desktop::desktop_dir(), self.desktop_sort);
+        // Prune saved positions for entries that no longer exist
+        // (renamed/deleted files) so stale cells never block a
+        // drop; positions the user chose for live icons stay.
+        let ids = desktop_ids(self);
+        let refs: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
+        if self.desktop_layout.prune(&refs) > 0 {
+            let _ = self
+                .desktop_layout
+                .save_to(&desktop_layout_path(&data_dir()));
+        }
         if let Some(DesktopSel::File(i)) = self.desktop_selected {
             if i >= self.desktop_entries.len() {
                 self.desktop_selected = None;
             }
         }
         self.last_desktop_refresh = Instant::now();
+    }
+    fn persist_settings_nav(&self) {
+        let _ = self
+            .settings_nav
+            .save_to(&crabby_shell::settings_core::settings_nav_path(&data_dir()));
+    }
+    fn persist_desktop_layout(&self) {
+        let _ = self
+            .desktop_layout
+            .save_to(&desktop_layout_path(&data_dir()));
     }
     fn refresh_sys(&mut self) {
         let info = sys_info();
@@ -1396,6 +1440,122 @@ fn desktop_rows(h: f32, bh: f32) -> usize {
         100.0 * desktop_cell_scale(),
     )
 }
+
+/// Stable layout ids in display order: suite app id, then the
+/// real entry's file name.
+fn desktop_ids(shell: &Shell) -> Vec<String> {
+    let mut ids: Vec<String> = DESKTOP_ICONS.iter().map(|(_, id)| id.to_string()).collect();
+    ids.extend(shell.desktop_entries.iter().map(|e| e.name.clone()));
+    ids
+}
+fn desktop_cols(w: f32) -> u16 {
+    let s = desktop_cell_scale();
+    (((w - 14.0 * s) / (96.0 * s)).floor() as i32).clamp(1, 64) as u16
+}
+/// Resolved display cells: saved positions win, unsaved icons
+/// fill column-major around them (core::DesktopLayout).
+fn desktop_cells(shell: &Shell, w: f32, h: f32, bh: f32) -> Vec<Option<(u16, u16)>> {
+    let ids = desktop_ids(shell);
+    let refs: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
+    shell.desktop_layout.resolve_cells(
+        &refs,
+        desktop_cols(w),
+        desktop_rows(h, bh).clamp(1, 64) as u16,
+    )
+}
+fn desktop_cell_rect_at(cell: (u16, u16)) -> Rect {
+    let s = desktop_cell_scale();
+    Rect::new(
+        14.0 * s + cell.0 as f32 * 96.0 * s,
+        16.0 * s + cell.1 as f32 * 100.0 * s,
+        90.0 * s,
+        94.0 * s,
+    )
+}
+/// Icon rect honoring the saved layout (falls back to the
+/// column-major cell when the grid is full).
+fn desktop_icon_rect(shell: &Shell, i: usize, w: f32, h: f32, bh: f32) -> Rect {
+    match desktop_cells(shell, w, h, bh).get(i).copied().flatten() {
+        Some(cell) => desktop_cell_rect_at(cell),
+        None => desktop_cell_rect(i, h, bh),
+    }
+}
+/// Grid cell under a pointer position, clamped to the grid.
+fn desktop_cell_at(pt: Point, w: f32, h: f32, bh: f32) -> (u16, u16) {
+    let s = desktop_cell_scale();
+    let col = (((pt.x - 14.0 * s) / (96.0 * s)).floor() as i32).clamp(0, desktop_cols(w) as i32 - 1)
+        as u16;
+    let rows = desktop_rows(h, bh).clamp(1, 64) as i32;
+    let row = (((pt.y - 16.0 * s) / (100.0 * s)).floor() as i32).clamp(0, rows - 1) as u16;
+    (col, row)
+}
+
+/// Taskbar pin layout: (visible pin indices, overflow pin
+/// indices, overflow chevron rect). Focused pins stay visible
+/// via core::taskbar_overflow; one slot is reserved for the
+/// chevron when anything overflows.
+fn taskbar_pin_layout(
+    shell: &Shell,
+    w: f32,
+    h: f32,
+    bh: f32,
+) -> (Vec<usize>, Vec<usize>, Option<Rect>) {
+    let total = shell.config.pinned.len();
+    let btn = pinned_rect(0, h, bh).width();
+    let ui = crabby_suite_ui::current_density().ui();
+    let cap = taskbar_capacity(
+        pinned_rect(0, h, bh).x(),
+        tray_rect(0, w, h, bh).x() - 150.0,
+        btn,
+        6.0 * ui,
+        total,
+        true,
+    );
+    let items: Vec<TaskbarItem> = shell
+        .config
+        .pinned
+        .iter()
+        .enumerate()
+        .map(|(i, (name, exec))| {
+            let mut item = TaskbarItem::new(&i.to_string(), name);
+            item.pinned = true;
+            item.running = shell.launched.iter().any(|n| n == name);
+            item.focused = matches!(
+                (exec.as_str(), shell.view),
+                ("crabby-settings", View::Control)
+                    | ("@control", View::Control)
+                    | ("crabby-task-manager", View::Tasks)
+                    | ("@tasks", View::Tasks)
+                    | ("crabby-calculator", View::Calculator)
+            );
+            item
+        })
+        .collect();
+    let (visible, overflow) = taskbar_overflow(&items, cap);
+    let idx = |v: &[TaskbarItem]| {
+        v.iter()
+            .filter_map(|i| i.id.parse::<usize>().ok())
+            .collect::<Vec<_>>()
+    };
+    let visible = idx(&visible);
+    let overflow = idx(&overflow);
+    let chevron = if overflow.is_empty() {
+        None
+    } else {
+        Some(pinned_rect(visible.len(), h, bh))
+    };
+    (visible, overflow, chevron)
+}
+fn taskbar_overflow_flyout(chevron: Rect, count: usize, h: f32, bh: f32) -> Rect {
+    let row_h = 46.0;
+    let fh = count as f32 * row_h + 16.0;
+    Rect::new(
+        chevron.x().min(chevron.right() - 248.0).max(8.0),
+        h - bh - fh - 10.0,
+        248.0,
+        fh,
+    )
+}
 fn entry_icon(kind: EntryKind) -> SuiteIcon {
     match kind {
         EntryKind::Folder => SuiteIcon::Files,
@@ -2053,6 +2213,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_alt_tab(shell, text, &mut p, w, h);
     }
     draw_taskbar(shell, text, &mut p, w, h, &tok);
+    draw_taskbar_overflow(shell, text, &mut p, w, h, &tok);
     draw_taskbar_tooltip(shell, text, &mut p, w, h, &tok);
     draw_context_menu(shell, text, &mut p, &tok);
 }
@@ -2060,6 +2221,68 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 /// Desktop icons: suite apps first, then real `~/Desktop`
 /// entries, column-major. Hover plate, accent selection plate
 /// with label pill, extension badge on files, text shadow.
+/// Overflow flyout: the pins that did not fit, icon + name
+/// rows above the chevron. Keyboard selection highlighted.
+fn draw_taskbar_overflow(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    tok: &os::OsTokens,
+) {
+    if !shell.taskbar_overflow_open {
+        return;
+    }
+    let bh = bar_h(shell);
+    let (_, overflow, chevron) = taskbar_pin_layout(shell, w, h, bh);
+    let Some(chevron) = chevron else { return };
+    let fly = taskbar_overflow_flyout(chevron, overflow.len(), h, bh);
+    p.shadow(
+        fly,
+        16.0,
+        Point::new(0.0, 6.0),
+        18.0,
+        Color::BLACK.with_alpha(90),
+    );
+    os::draw_acrylic(p, fly, 16.0, tok, true);
+    for (row, i) in overflow.iter().enumerate() {
+        let (name, exec) = &shell.config.pinned[*i];
+        let r = Rect::new(
+            fly.x() + 8.0,
+            fly.y() + 8.0 + row as f32 * 46.0,
+            fly.width() - 16.0,
+            42.0,
+        );
+        if row == shell.taskbar_overflow_sel || r.contains(shell.hover) {
+            p.rounded_rect(r, 10.0, tok.hover);
+        }
+        let (icon, tile) = suite_app_by_exec(exec)
+            .map(|a| (a.icon, a.tile_rgb))
+            .unwrap_or((SuiteIcon::Generic, 0x64748b));
+        draw_app_tile(
+            p,
+            text,
+            icon,
+            tile,
+            name,
+            Point::new(r.x() + 24.0, r.center().y),
+            30.0,
+        );
+        text.draw(
+            p,
+            &text.fit(name, 14.0, r.width() - 64.0),
+            r.x() + 48.0,
+            r.center().y + 5.0,
+            14.0,
+            tok.text,
+        );
+        if shell.launched.iter().any(|n| n == name) {
+            p.circle(Point::new(r.right() - 14.0, r.center().y), 3.5, tok.accent);
+        }
+    }
+}
+
 fn draw_desktop_icons(
     shell: &Shell,
     text: &Text,
@@ -2075,8 +2298,31 @@ fn draw_desktop_icons(
         .first()
         .map(|(_, r)| r.x())
         .unwrap_or(w);
+    let cells = desktop_cells(shell, w, h, bh);
+    // Drop-target highlight while dragging.
+    if let Some(drag) = &shell.desktop_drag {
+        if drag.active {
+            let target = desktop_cell_rect_at(desktop_cell_at(drag.cur, w, h, bh));
+            p.rounded_rect(target, 14.0, tok.accent.with_alpha(40));
+            p.border(target, 14.0, 1.4, tok.accent.with_alpha(160));
+        }
+    }
     for i in 0..shell.desktop_total() {
-        let r = desktop_cell_rect(i, h, bh);
+        let mut r = match cells.get(i).copied().flatten() {
+            Some(cell) => desktop_cell_rect_at(cell),
+            None => desktop_cell_rect(i, h, bh),
+        };
+        // The dragged icon follows the pointer.
+        if let Some(drag) = &shell.desktop_drag {
+            if drag.active && drag.index == i {
+                r = Rect::new(
+                    drag.cur.x - r.width() / 2.0,
+                    drag.cur.y - 32.0 * s,
+                    r.width(),
+                    r.height(),
+                );
+            }
+        }
         if r.right() > widget_x - 8.0 || r.bottom() > h - bh {
             continue;
         }
@@ -2640,8 +2886,10 @@ fn draw_taskbar_tooltip(
                 anchor_x = tray_rect(i, w, h, bh).center().x;
             }
         }
-        for (i, (name, _)) in shell.config.pinned.iter().enumerate() {
-            let r = pinned_rect(i, h, bh);
+        let (visible_pins, overflow_pins, chevron) = taskbar_pin_layout(shell, w, h, bh);
+        for (slot, i) in visible_pins.iter().enumerate() {
+            let (name, _) = &shell.config.pinned[*i];
+            let r = pinned_rect(slot, h, bh);
             if r.contains(pt) {
                 let running = shell.launched.iter().any(|n| n == name);
                 label = Some(if running {
@@ -2649,6 +2897,12 @@ fn draw_taskbar_tooltip(
                 } else {
                     name.clone()
                 });
+                anchor_x = r.center().x;
+            }
+        }
+        if let Some(r) = chevron {
+            if r.contains(pt) {
+                label = Some(format!("More apps ({})", overflow_pins.len()));
                 anchor_x = r.center().x;
             }
         }
@@ -2757,12 +3011,12 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         14.0,
         tok.muted,
     );
-    // Pinned / running apps (icon buttons).
-    for (i, (name, exec)) in shell.config.pinned.iter().enumerate() {
-        let r = pinned_rect(i, h, bh);
-        if r.right() > tray_rect(0, w, h, bh).x() - 150.0 {
-            break;
-        }
+    // Pinned / running apps (icon buttons). Overflow pins go
+    // behind the chevron flyout instead of vanishing.
+    let (visible_pins, overflow_pins, chevron) = taskbar_pin_layout(shell, w, h, bh);
+    for (slot, i) in visible_pins.iter().enumerate() {
+        let (name, exec) = &shell.config.pinned[*i];
+        let r = pinned_rect(slot, h, bh);
         let running = shell.launched.iter().any(|n| n == name)
             || suite_app_by_exec(exec).is_some_and(|a| shell.launched.iter().any(|n| n == a.name));
         let focused = matches!(
@@ -2794,6 +3048,32 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         if running || focused {
             os::draw_running_indicator(p, r, tok, focused);
         }
+    }
+    if let Some(r) = chevron {
+        if shell.taskbar_overflow_open {
+            p.rounded_rect(r, 11.0, tok.selected);
+            p.border(r, 11.0, 1.0, tok.stroke);
+        } else if r.contains(shell.hover) {
+            p.rounded_rect(r, 11.0, tok.hover);
+        }
+        os::draw_tray_glyph(
+            p,
+            TrayGlyph::ChevronUp,
+            Point::new(r.center().x, r.center().y - 2.0),
+            10.0,
+            tok.text,
+        );
+        let badge = Rect::new(r.right() - 18.0, r.y() + 1.0, 17.0, 16.0);
+        p.rounded_rect(badge, 8.0, tok.accent);
+        let n = overflow_pins.len().min(99).to_string();
+        text.draw(
+            p,
+            &n,
+            badge.center().x - text.width(&n, 10.0) / 2.0,
+            badge.center().y + 3.5,
+            10.0,
+            Color::WHITE,
+        );
     }
     // Workspace chips.
     for i in 0..shell.workspaces.count() {
@@ -5056,7 +5336,10 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn settings_rows(shell: &Shell) -> Vec<settings::Row> {
     if shell.settings_query.trim().is_empty() {
         let mut rows = settings::rows(shell.category, &shell.settings, &shell.snapshot);
-        rows.extend(settings_registry::category_rows(shell.category));
+        rows.extend(settings_registry::category_rows_with_snapshot(
+            shell.category,
+            &shell.snapshot,
+        ));
         rows
     } else {
         // Core pages first: searching "firewall" or "sistema"
@@ -5107,7 +5390,7 @@ fn settings_search_hits(shell: &Shell) -> Vec<settings_registry::SearchHit> {
         for row in settings::rows(cat, &shell.settings, &shell.snapshot) {
             all.push((cat, row));
         }
-        for row in settings_registry::category_rows(cat) {
+        for row in settings_registry::category_rows_with_snapshot(cat, &shell.snapshot) {
             all.push((cat, row));
         }
     }
@@ -6016,9 +6299,10 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let bh = bar_h(shell);
     if pt.y >= h - bh {
-        for (i, _) in shell.config.pinned.clone().iter().enumerate() {
-            if pinned_rect(i, h, bh).contains(pt) {
-                shell.open_context_menu(CtxTarget::Pinned(i), x, y - 8.0, w, h);
+        let (visible_pins, _, _) = taskbar_pin_layout(shell, w, h, bh);
+        for (slot, i) in visible_pins.iter().enumerate() {
+            if pinned_rect(slot, h, bh).contains(pt) {
+                shell.open_context_menu(CtxTarget::Pinned(*i), x, y - 8.0, w, h);
                 return;
             }
         }
@@ -6034,7 +6318,7 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     for i in 0..shell.desktop_total() {
-        if desktop_cell_rect(i, h, bh).contains(pt) {
+        if desktop_icon_rect(shell, i, w, h, bh).contains(pt) {
             if i < DESKTOP_ICONS.len() {
                 shell.desktop_selected = Some(DesktopSel::Suite(i));
                 shell.open_context_menu(CtxTarget::Suite(i), x, y, w, h);
@@ -6215,14 +6499,37 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
-    let pinned = shell.config.pinned.clone();
-    for (i, (name, exec)) in pinned.iter().enumerate() {
-        let r = pinned_rect(i, h, bh);
-        if r.right() > tray_rect(0, w, h, bh).x() - 150.0 {
-            break;
+    // Taskbar overflow flyout consumes the click while open.
+    let (visible_pins, overflow_pins, chevron) = taskbar_pin_layout(shell, w, h, bh);
+    if shell.taskbar_overflow_open {
+        if let Some(chev) = chevron {
+            let fly = taskbar_overflow_flyout(chev, overflow_pins.len(), h, bh);
+            if fly.contains(pt) {
+                let row = ((pt.y - fly.y() - 8.0) / 46.0).floor() as i32;
+                if row >= 0 && (row as usize) < overflow_pins.len() {
+                    let (name, exec) = shell.config.pinned[overflow_pins[row as usize]].clone();
+                    shell.taskbar_overflow_open = false;
+                    shell.launch(&name, &exec);
+                }
+                return;
+            }
         }
-        if r.contains(pt) {
-            shell.launch(name, exec);
+        shell.taskbar_overflow_open = false;
+        if chevron.is_some_and(|c| c.contains(pt)) {
+            return;
+        }
+    }
+    if let Some(chev) = chevron {
+        if chev.contains(pt) {
+            shell.taskbar_overflow_open = true;
+            shell.taskbar_overflow_sel = 0;
+            return;
+        }
+    }
+    for (slot, i) in visible_pins.iter().enumerate() {
+        if pinned_rect(slot, h, bh).contains(pt) {
+            let (name, exec) = shell.config.pinned[*i].clone();
+            shell.launch(&name, &exec);
             return;
         }
     }
@@ -6243,7 +6550,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         for i in 0..shell.desktop_total() {
-            if desktop_cell_rect(i, h, bh).contains(pt) {
+            if desktop_icon_rect(shell, i, w, h, bh).contains(pt) {
                 let target = if i < DESKTOP_ICONS.len() {
                     format!("suite:{i}")
                 } else {
@@ -6452,6 +6759,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 if let Some(page_id) = row.id.strip_prefix("page.") {
                     if let Some(page) = crabby_shell::settings_core::page_by_id(page_id) {
                         shell.settings_nav.visit(page.id);
+                        shell.persist_settings_nav();
                         let link = crabby_shell::settings_core::deep_link(page);
                         shell.open_settings_link(&link);
                     }
@@ -6820,6 +7128,134 @@ fn settings_cli(args: &[String]) -> i32 {
         Some("--json") | Some("json") => {
             println!("{}", api.to_json());
             0
+        }
+        // Shortcut editing (same ShortcutEditSession model the
+        // Settings capture surface uses) + Recommended history.
+        Some("shortcuts") => {
+            let path = shortcuts_path(&data_dir());
+            let mut reg = ShortcutRegistry::load_from(&path);
+            match args.get(1).copied() {
+                None | Some("list") => {
+                    for action in ShellAction::all() {
+                        println!(
+                            "{}\t{}\t{}{}",
+                            action.id(),
+                            action.label(),
+                            reg.chord_for(action)
+                                .map(|c| c.display())
+                                .unwrap_or_else(|| "(unbound)".into()),
+                            if reg.is_modified(action) {
+                                "\t(modified)"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
+                    0
+                }
+                Some("set") => match (args.get(2), args.get(3)) {
+                    (Some(id), Some(chord)) => {
+                        let Some(action) = ShellAction::from_id(id) else {
+                            eprintln!("unknown action: {id} (see: settings shortcuts list)");
+                            return 2;
+                        };
+                        let Some(chord) = Chord::parse(chord) else {
+                            eprintln!("unparseable chord: {chord}");
+                            return 2;
+                        };
+                        let mut edit = ShortcutEditSession::new(action);
+                        if let Some(problem) = edit.capture(&reg, chord) {
+                            eprintln!("{problem}");
+                            return 1;
+                        }
+                        match edit
+                            .confirm(&mut reg)
+                            .and_then(|c| reg.save_to(&path).map(|_| c).map_err(|e| e.to_string()))
+                        {
+                            Ok(c) => {
+                                println!("{} = {}", action.id(), c.display());
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("{e}");
+                                1
+                            }
+                        }
+                    }
+                    _ => {
+                        eprintln!("usage: crabby-shell settings shortcuts set <action> <chord>");
+                        2
+                    }
+                },
+                Some("unbind") => match args.get(2).and_then(|id| ShellAction::from_id(id)) {
+                    Some(action) => {
+                        reg.unbind(action);
+                        match reg.save_to(&path) {
+                            Ok(()) => {
+                                println!("{} unbound", action.id());
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("{e}");
+                                1
+                            }
+                        }
+                    }
+                    None => {
+                        eprintln!("usage: crabby-shell settings shortcuts unbind <action>");
+                        2
+                    }
+                },
+                Some("reset") => {
+                    let result = match args.get(2) {
+                        Some(id) => match ShellAction::from_id(id) {
+                            Some(action) => reg.reset_action(action),
+                            None => {
+                                eprintln!("unknown action: {id}");
+                                return 2;
+                            }
+                        },
+                        None => {
+                            reg.reset_all();
+                            Ok(())
+                        }
+                    };
+                    match result.and_then(|_| reg.save_to(&path).map_err(|e| e.to_string())) {
+                        Ok(()) => {
+                            println!("shortcuts reset");
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    }
+                }
+                Some(other) => {
+                    eprintln!("unknown shortcuts command: {other} (list|set|unbind|reset)");
+                    2
+                }
+            }
+        }
+        Some("clear-history") => {
+            if !confirmed {
+                eprintln!("clearing Recommended launch history needs --confirm");
+                return 2;
+            }
+            let path = launch_history_path(&data_dir());
+            let mut history = LaunchHistory::load_from(&path);
+            let n = history.len();
+            history.clear();
+            match history.save_to(&path) {
+                Ok(()) => {
+                    println!("cleared {n} launch-history records");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
         }
         Some("list") => match api.list(args.get(1).copied()) {
             Ok(items) => {
@@ -7463,7 +7899,15 @@ fn main() {
                 w = width;
                 h = height;
             }
-            Some(Event::MouseMove { x, y, .. }) => shell.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseMove { x, y, .. }) => {
+                shell.hover = Point::new(x as f32, y as f32);
+                if let Some(drag) = &mut shell.desktop_drag {
+                    drag.cur = shell.hover;
+                    if (drag.cur.x - drag.start.x).abs() + (drag.cur.y - drag.start.y).abs() > 8.0 {
+                        drag.active = true;
+                    }
+                }
+            }
             Some(Event::Wheel { delta_y, .. }) if shell.view == View::Control => {
                 let lines = delta_y.round() as i32;
                 shell.settings_scroll = (shell.settings_scroll as i32 + lines).max(0) as usize;
@@ -7473,7 +7917,69 @@ fn main() {
                 y,
                 button: MouseButton::Left,
                 ..
-            }) => click(&mut shell, x as f32, y as f32, w as f32, h as f32),
+            }) => {
+                click(&mut shell, x as f32, y as f32, w as f32, h as f32);
+                // Arm a desktop-icon drag candidate (selection /
+                // double-click already handled by click()).
+                if shell.view == View::Desktop
+                    && shell.context_menu.is_none()
+                    && shell.pending_confirm.is_none()
+                {
+                    let pt = Point::new(x as f32, y as f32);
+                    let bh = bar_h(&shell);
+                    for i in 0..shell.desktop_total() {
+                        if desktop_icon_rect(&shell, i, w as f32, h as f32, bh).contains(pt) {
+                            shell.desktop_drag = Some(DesktopDrag {
+                                index: i,
+                                start: pt,
+                                cur: pt,
+                                active: false,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                if let Some(drag) = shell.desktop_drag.take() {
+                    if drag.active && shell.view == View::Desktop {
+                        let pt = Point::new(x as f32, y as f32);
+                        let bh = bar_h(&shell);
+                        if pt.y < h as f32 - bh {
+                            // Materialize current resolved cells so
+                            // unsaved icons keep their places, then
+                            // drop (swap on an occupied cell).
+                            let ids = desktop_ids(&shell);
+                            let cells = desktop_cells(&shell, w as f32, h as f32, bh);
+                            for (id, cell) in ids.iter().zip(cells.iter()) {
+                                if let Some(cell) = cell {
+                                    shell
+                                        .desktop_layout
+                                        .positions
+                                        .entry(id.clone())
+                                        .or_insert(*cell);
+                                }
+                            }
+                            let (col, row) = desktop_cell_at(pt, w as f32, h as f32, bh);
+                            let cols = desktop_cols(w as f32);
+                            let rows = desktop_rows(h as f32, bh).clamp(1, 64) as u16;
+                            if shell
+                                .desktop_layout
+                                .drop_swap(&ids[drag.index], col, row, cols, rows)
+                                .is_some()
+                            {
+                                shell.persist_desktop_layout();
+                                shell.status = "Desktop layout saved".into();
+                            }
+                        }
+                    }
+                }
+            }
             Some(Event::MouseDown {
                 x,
                 y,
@@ -7504,16 +8010,34 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => match key {
-                // Alt-Tab / Super-Tab switcher.
-                Key::Tab if modifiers.alt || modifiers.meta => match &mut shell.alt_tab {
-                    Some(session) => session.cycle(!modifiers.shift),
-                    None => {
-                        shell.alt_tab = shell.workspaces.begin_alt_tab(modifiers.shift);
-                        if shell.alt_tab.is_none() {
-                            shell.status = "No windows yet. Launch an app first.".into();
+                // Alt-Tab / Super-Tab switcher. The Alt arm
+                // resolves through the ShortcutRegistry, so a
+                // rebound/unbound alt-tab chord is honored;
+                // Super+Tab stays as the OS-style alias.
+                Key::Tab
+                    if (modifiers.meta && !modifiers.alt)
+                        || matches!(
+                            Chord::new(
+                                modifiers.ctrl,
+                                modifiers.alt,
+                                modifiers.shift,
+                                modifiers.meta,
+                                "tab",
+                            )
+                            .and_then(|c| shell.shortcuts.action_for(&c)),
+                            Some(ShellAction::AltTab | ShellAction::AltTabReverse)
+                        ) =>
+                {
+                    match &mut shell.alt_tab {
+                        Some(session) => session.cycle(!modifiers.shift),
+                        None => {
+                            shell.alt_tab = shell.workspaces.begin_alt_tab(modifiers.shift);
+                            if shell.alt_tab.is_none() {
+                                shell.status = "No windows yet. Launch an app first.".into();
+                            }
                         }
                     }
-                },
+                }
                 Key::Enter if shell.alt_tab.is_some() => {
                     if let Some(session) = shell.alt_tab.take() {
                         if let Some(id) = shell.workspaces.commit_alt_tab(&session) {
@@ -7537,6 +8061,7 @@ fn main() {
                         && shell.settings_nav.can_back() =>
                 {
                     if let Some(page) = shell.settings_nav.back() {
+                        shell.persist_settings_nav();
                         shell.status = format!(
                             "{}: {}",
                             shell.locale.t("back"),
@@ -7553,6 +8078,7 @@ fn main() {
                         && shell.settings_nav.can_forward() =>
                 {
                     if let Some(page) = shell.settings_nav.forward() {
+                        shell.persist_settings_nav();
                         shell.status = format!(
                             "{}: {}",
                             shell.locale.t("forward"),
@@ -7611,7 +8137,19 @@ fn main() {
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Escape if shell.context_menu.is_some() => shell.context_menu = None,
-                Key::F(5) if shell.view == View::Desktop => {
+                Key::F(n)
+                    if shell.view == View::Desktop
+                        && Chord::new(
+                            modifiers.ctrl,
+                            modifiers.alt,
+                            modifiers.shift,
+                            modifiers.meta,
+                            &format!("f{n}"),
+                        )
+                        .is_some_and(|c| {
+                            shell.shortcuts.action_for(&c) == Some(ShellAction::RefreshDesktop)
+                        }) =>
+                {
                     shell.refresh_desktop();
                     shell.refresh_sys();
                     shell.status = "Desktop refreshed".into();
@@ -7622,29 +8160,60 @@ fn main() {
                         execute_menu(&mut shell, "trash", CtxTarget::File(i));
                     }
                 }
+                Key::Up | Key::Down if shell.taskbar_overflow_open => {
+                    let (_, overflow, _) =
+                        taskbar_pin_layout(&shell, w as f32, h as f32, bar_h(&shell));
+                    if !overflow.is_empty() {
+                        shell.taskbar_overflow_sel = if key == Key::Down {
+                            (shell.taskbar_overflow_sel + 1) % overflow.len()
+                        } else {
+                            (shell.taskbar_overflow_sel + overflow.len() - 1) % overflow.len()
+                        };
+                    }
+                }
+                Key::Enter if shell.taskbar_overflow_open => {
+                    let (_, overflow, _) =
+                        taskbar_pin_layout(&shell, w as f32, h as f32, bar_h(&shell));
+                    if let Some(i) = overflow.get(shell.taskbar_overflow_sel) {
+                        let (name, exec) = shell.config.pinned[*i].clone();
+                        shell.taskbar_overflow_open = false;
+                        shell.launch(&name, &exec);
+                    }
+                }
+                Key::Escape if shell.taskbar_overflow_open => {
+                    shell.taskbar_overflow_open = false;
+                }
                 Key::Left | Key::Right | Key::Up | Key::Down
                     if shell.view == View::Desktop && shell.context_menu.is_none() =>
                 {
-                    let rows = desktop_rows(h as f32, bar_h(&shell)) as i32;
+                    // Spatial navigation over resolved cells:
+                    // arrows follow the visual layout even after
+                    // icons have been dragged out of index order.
                     let cur = match shell.desktop_selected {
-                        Some(DesktopSel::Suite(i)) => i as i32,
-                        Some(DesktopSel::File(i)) => (DESKTOP_ICONS.len() + i) as i32,
+                        Some(DesktopSel::Suite(i)) => i,
+                        Some(DesktopSel::File(i)) => DESKTOP_ICONS.len() + i,
                         None => 0,
                     };
-                    let delta = match key {
-                        Key::Down => 1,
-                        Key::Up => -1,
-                        Key::Right => rows,
-                        _ => -rows,
+                    let (dx, dy) = match key {
+                        Key::Down => (0, 1),
+                        Key::Up => (0, -1),
+                        Key::Right => (1, 0),
+                        _ => (-1, 0),
                     };
-                    let total = shell.desktop_total() as i32;
-                    if total > 0 {
-                        let next = (cur + delta).clamp(0, total - 1) as usize;
-                        shell.desktop_selected = Some(if next < DESKTOP_ICONS.len() {
-                            DesktopSel::Suite(next)
-                        } else {
-                            DesktopSel::File(next - DESKTOP_ICONS.len())
-                        });
+                    let cells = desktop_cells(&shell, w as f32, h as f32, bar_h(&shell));
+                    let next = if shell.desktop_selected.is_none() {
+                        Some(0)
+                    } else {
+                        spatial_next(&cells, cur, dx, dy)
+                    };
+                    if let Some(next) = next {
+                        if next < shell.desktop_total() {
+                            shell.desktop_selected = Some(if next < DESKTOP_ICONS.len() {
+                                DesktopSel::Suite(next)
+                            } else {
+                                DesktopSel::File(next - DESKTOP_ICONS.len())
+                            });
+                        }
                     }
                 }
                 Key::PageDown if shell.view == View::Calendar => {
@@ -8127,5 +8696,27 @@ mod layout_tests {
                 assert!(br.x() >= row.x() && br.right() <= row.right());
             }
         }
+    }
+    #[test]
+    fn leap6_overflow_flyout_and_desktop_cells_fit() {
+        // Flyout sits above the taskbar, on-screen, rows inside.
+        let chevron = pinned_rect(5, 800.0, 56.0);
+        let fly = taskbar_overflow_flyout(chevron, 4, 800.0, 56.0);
+        assert!(fly.bottom() <= 800.0 - 56.0);
+        assert!(fly.x() >= 8.0 && fly.right() <= 1280.0);
+        assert!(fly.height() >= 4.0 * 46.0);
+        // Cell rect <-> pointer cell round-trips at centers.
+        for cell in [(0u16, 0u16), (2, 3), (5, 1)] {
+            let r = desktop_cell_rect_at(cell);
+            assert_eq!(
+                desktop_cell_at(r.center(), 1280.0, 800.0, 56.0),
+                cell,
+                "cell {cell:?}"
+            );
+        }
+        // Pointer past the edges clamps into the grid.
+        let (col, row) = desktop_cell_at(Point::new(99999.0, 99999.0), 1280.0, 800.0, 56.0);
+        assert!(col < desktop_cols(1280.0));
+        assert!((row as usize) < desktop_rows(800.0, 56.0).max(1));
     }
 }
