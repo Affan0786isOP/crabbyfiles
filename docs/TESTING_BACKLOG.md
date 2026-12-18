@@ -1826,12 +1826,24 @@ app, the testing still owed before the app can be called done.
       checker pins + test-packaging fake-agent argv/
       failure-count fixtures; fixture evidence only,
       live WM/guest proof still owed below
+- [x] Native Wayland window-control apply (2026-12-18,
+      glint): `crabby-guest-agent window-control --apply
+      wayland --request focus:ID|close:ID --title TITLE
+      --execute` (foreign-toplevel activate/close matched
+      by exact unique title, since handle ids are
+      connection-local; zero/duplicate title matches
+      refused still rc0, dry-run plan prints title length
+      only), sync loop wayland feed resolves id -> exact
+      feed title (absent/empty counted unapplied, agent
+      not called; hyprland still unapplied), checker pins
+      + test-packaging fake-agent argv/unapplied fixtures;
+      fixture evidence only, live guest proof still owed
+      below
 - [ ] Window control against a live guest session (real
       native-X11/wmctrl/swaymsg focus+close against a
-      real window manager, host confirmation via
-      announcements); Wayland foreign-toplevel
-      activate/close apply path (connection-local handle
-      ids need a same-connection design)
+      real window manager and title-matched Wayland
+      foreign-toplevel activate/close against a real
+      compositor, host confirmation via announcements)
 - [ ] Drag-drop seam against a real guest file manager /
       host drop target inside a live guest (fixture hosts
       only so far); real drag start/drop event capture

@@ -25,6 +25,9 @@ use crabby_compat::guest_agent_daemon::{
 };
 use crabby_compat::wayland_clipboard::{read_wayland_clipboard, serve_wayland_clipboard};
 use crabby_compat::wayland_enum::enumerate_wayland_windows;
+use crabby_compat::wayland_window_control::{
+    apply_wayland_window_control, WaylandWindowControlRequest,
+};
 use crabby_compat::window_feed::{
     format_windows_feed, produce_windows, read_enumerator_input, write_windows_feed, FeedSource,
 };
@@ -66,6 +69,11 @@ usage:
   crabby-guest-agent drag-drop --dir DIR --sync-drop DROP_DIR [--execute]
   crabby-guest-agent window-control --apply x11 [--display DISPLAY]
                      --request focus:ID [--request close:ID ...]
+                     [--execute]
+  crabby-guest-agent window-control --apply wayland
+                     [--display DISPLAY]
+                     --request focus:ID --title TITLE
+                     [--request close:ID --title TITLE ...]
                      [--execute]
   crabby-guest-agent --help
 
@@ -150,11 +158,18 @@ window-control: apply host focus/close requests to guest
 windows natively. --apply x11 sends EWMH client messages
 (_NET_ACTIVE_WINDOW / _NET_CLOSE_WINDOW) to the window
 manager over the display socket (local displays only;
---display overrides $DISPLAY). Dry run prints the plan and
-connects nothing; --execute sends, printing counts only.
-Only ids the WM lists in _NET_CLIENT_LIST are acted on —
-unknown ids are refused, never guessed — and the WM may
-still ignore a request; the host confirms via window
+--display overrides $DISPLAY). --apply wayland sends
+foreign-toplevel activate/close requests over the
+compositor socket (--display overrides $WAYLAND_DISPLAY);
+handle ids are connection-local, so each --request must be
+immediately followed by --title TITLE and is matched by
+exact title only — zero or duplicate title matches are
+refused, never guessed. Dry run prints the plan (title
+length only) and connects nothing; --execute sends,
+printing counts only. Only ids the WM lists in
+_NET_CLIENT_LIST are acted on for x11 — unknown ids are
+refused, never guessed — and the WM/compositor may still
+ignore a request; the host confirms via window
 announcements.
 
 Without seams only the heartbeat cap is offered: this build has
@@ -1244,9 +1259,20 @@ fn run_drag_drop(args: &[String]) -> ExitCode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowControlBackend {
+    X11,
+    Wayland,
+}
+
 struct WindowControlArgs {
-    display: String,
+    backend: WindowControlBackend,
+    /// X11: always resolved (--display or $DISPLAY).
+    /// Wayland: as given; `None` lets the apply resolve
+    /// $WAYLAND_DISPLAY / the default socket itself.
+    display: Option<String>,
     requests: Vec<(WindowControlAction, u32)>,
+    wayland_requests: Vec<WaylandWindowControlRequest>,
     execute: bool,
 }
 
@@ -1276,18 +1302,22 @@ fn parse_window_control_args(
     args: &[String],
     env_display: Option<String>,
 ) -> Result<WindowControlArgs, String> {
-    let mut apply: Option<()> = None;
+    let mut backend: Option<WindowControlBackend> = None;
     let mut display: Option<String> = None;
-    let mut requests: Vec<(WindowControlAction, u32)> = Vec::new();
+    // Each request with its paired --title, if any. Pairing
+    // is structural: --title is only accepted immediately
+    // after a --request value, so a title can never drift
+    // onto the wrong request.
+    let mut entries: Vec<(WindowControlAction, u32, Option<String>)> = Vec::new();
     let mut execute = false;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--apply" | "--display" | "--request" => {
-                // --request is the one repeatable flag; the
-                // others may not repeat.
-                if arg == "--apply" && apply.is_some() {
+            "--apply" | "--display" | "--request" | "--title" => {
+                // --request/--title are the repeatable flags;
+                // the others may not repeat.
+                if arg == "--apply" && backend.is_some() {
                     return Err("--apply given twice".into());
                 }
                 if arg == "--display" && display.is_some() {
@@ -1300,13 +1330,11 @@ fn parse_window_control_args(
                     .ok_or_else(|| format!("{arg} needs a value"))?;
                 match arg {
                     "--apply" => {
-                        if v != "x11" {
-                            return Err(format!(
-                                "--apply needs x11 (the only supported \
-                                 window-control backend), got {v:?}"
-                            ));
-                        }
-                        apply = Some(());
+                        backend = Some(match v.as_str() {
+                            "x11" => WindowControlBackend::X11,
+                            "wayland" => WindowControlBackend::Wayland,
+                            _ => return Err(format!("--apply needs x11 or wayland, got {v:?}")),
+                        });
                     }
                     "--display" => {
                         if v.trim().is_empty() {
@@ -1314,7 +1342,28 @@ fn parse_window_control_args(
                         }
                         display = Some(v);
                     }
-                    _ => requests.push(parse_window_control_request(&v)?),
+                    "--request" => {
+                        let (action, id) = parse_window_control_request(&v)?;
+                        entries.push((action, id, None));
+                    }
+                    _ => {
+                        // --title pairs with the --request
+                        // immediately before it: the previous
+                        // argv pair must be that request, and
+                        // it must not already carry a title.
+                        let paired = i >= 3
+                            && args[i - 3] == "--request"
+                            && entries.last().is_some_and(|e| e.2.is_none());
+                        if !paired {
+                            return Err("--title must immediately follow its --request".into());
+                        }
+                        if v.is_empty() || v.chars().any(char::is_control) {
+                            return Err(
+                                "--title needs a non-empty title without control characters".into(),
+                            );
+                        }
+                        entries.last_mut().expect("paired entry").2 = Some(v);
+                    }
                 }
             }
             "--execute" => {
@@ -1327,26 +1376,61 @@ fn parse_window_control_args(
         }
         i += 1;
     }
-    if apply.is_none() {
-        return Err("window-control needs --apply x11".into());
-    }
-    if requests.is_empty() {
+    let backend = backend.ok_or("window-control needs --apply x11 or --apply wayland")?;
+    if entries.is_empty() {
         return Err("window-control needs at least one --request focus:ID or close:ID".into());
     }
-    if requests.len() > MAX_WINDOW_CONTROL_REQUESTS {
+    if entries.len() > MAX_WINDOW_CONTROL_REQUESTS {
         return Err(format!(
             "{} window-control requests, over the {MAX_WINDOW_CONTROL_REQUESTS} cap",
-            requests.len()
+            entries.len()
         ));
     }
-    let display = display
-        .or(env_display)
-        .ok_or("window-control needs --display DISPLAY or $DISPLAY set")?;
-    Ok(WindowControlArgs {
-        display,
-        requests,
-        execute,
-    })
+    match backend {
+        WindowControlBackend::X11 => {
+            if entries.iter().any(|e| e.2.is_some()) {
+                return Err("--title only applies with --apply wayland".into());
+            }
+            let display = display
+                .or(env_display)
+                .ok_or("window-control needs --display DISPLAY or $DISPLAY set")?;
+            Ok(WindowControlArgs {
+                backend,
+                display: Some(display),
+                requests: entries.into_iter().map(|(a, id, _)| (a, id)).collect(),
+                wayland_requests: Vec::new(),
+                execute,
+            })
+        }
+        WindowControlBackend::Wayland => {
+            // Handle ids are connection-local: every request
+            // needs its exact title, and a repeated
+            // action+id is refused rather than applied twice.
+            let mut wayland_requests = Vec::with_capacity(entries.len());
+            for (action, id, title) in entries {
+                let title = title.ok_or(
+                    "window-control --apply wayland needs --title TITLE immediately after each --request",
+                )?;
+                if wayland_requests
+                    .iter()
+                    .any(|r: &WaylandWindowControlRequest| r.action == action && r.id == id)
+                {
+                    return Err(format!(
+                        "duplicate window-control request {}:{id}",
+                        action.label()
+                    ));
+                }
+                wayland_requests.push(WaylandWindowControlRequest { action, id, title });
+            }
+            Ok(WindowControlArgs {
+                backend,
+                display,
+                requests: Vec::new(),
+                wayland_requests,
+                execute,
+            })
+        }
+    }
 }
 
 fn run_window_control(args: &[String]) -> ExitCode {
@@ -1361,25 +1445,58 @@ fn run_window_control(args: &[String]) -> ExitCode {
         }
     };
     if !parsed.execute {
-        for (action, id) in &parsed.requests {
-            println!(
-                "dry run: would {} window {} on {} via a native X11/EWMH client message",
-                action.label(),
-                id,
-                parsed.display
-            );
+        match parsed.backend {
+            WindowControlBackend::X11 => {
+                for (action, id) in &parsed.requests {
+                    println!(
+                        "dry run: would {} window {} on {} via a native X11/EWMH client message",
+                        action.label(),
+                        id,
+                        parsed.display.as_deref().unwrap_or("$DISPLAY")
+                    );
+                }
+                eprintln!(
+                    "dry run: {} window-control request(s); nothing connected; \
+                     re-run with --execute to apply",
+                    parsed.requests.len()
+                );
+            }
+            WindowControlBackend::Wayland => {
+                // Title length only: titles are announced to
+                // the host, but counts/lengths are this
+                // binary's printing style.
+                for req in &parsed.wayland_requests {
+                    println!(
+                        "dry run: would {} window {} (title {} chars) on {} via a native \
+                         Wayland foreign-toplevel request matched by exact title",
+                        req.action.label(),
+                        req.id,
+                        req.title.chars().count(),
+                        parsed.display.as_deref().unwrap_or("$WAYLAND_DISPLAY")
+                    );
+                }
+                eprintln!(
+                    "dry run: {} window-control request(s); nothing connected; \
+                     re-run with --execute to apply",
+                    parsed.wayland_requests.len()
+                );
+            }
         }
-        eprintln!(
-            "dry run: {} window-control request(s); nothing connected; \
-             re-run with --execute to apply",
-            parsed.requests.len()
-        );
         return ExitCode::SUCCESS;
     }
-    match apply_x11_window_control(&parsed.display, &parsed.requests) {
+    let report = match parsed.backend {
+        WindowControlBackend::X11 => apply_x11_window_control(
+            parsed.display.as_deref().expect("x11 display resolved"),
+            &parsed.requests,
+        ),
+        WindowControlBackend::Wayland => {
+            apply_wayland_window_control(parsed.display.as_deref(), &parsed.wayland_requests)
+        }
+    };
+    match report {
         Ok(report) => {
-            // Counts only; a refused unknown id is reported,
-            // not a failure.
+            // Counts only; a refused unknown/duplicate is
+            // reported, not a failure.
             println!(
                 "window-control applied={} refused={}",
                 report.applied, report.refused_unknown
@@ -2023,7 +2140,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(ok.display, ":0");
+        assert_eq!(ok.display.as_deref(), Some(":0"));
         assert_eq!(
             ok.requests,
             vec![
@@ -2046,16 +2163,16 @@ mod tests {
             Some(":1".into()),
         )
         .unwrap();
-        assert_eq!(ok.display, ":1");
+        assert_eq!(ok.display.as_deref(), Some(":1"));
         assert!(ok.execute);
         for bad in [
             // Missing --apply / missing --request.
             vec!["--request".into(), "focus:1".into()],
             vec!["--apply".into(), "x11".into()],
-            // Only x11 is supported.
+            // Only x11/wayland are supported.
             vec![
                 "--apply".into(),
-                "wayland".into(),
+                "hyprland".into(),
                 "--request".into(),
                 "focus:1".into(),
             ],
@@ -2109,19 +2226,20 @@ mod tests {
                 "must refuse {bad:?}"
             );
         }
-        // The wayland refusal names the supported backend.
+        // The unsupported-backend refusal names both
+        // supported backends.
         let err = parse_window_control_args(
             &[
                 "--apply".into(),
-                "wayland".into(),
+                "hyprland".into(),
                 "--request".into(),
                 "focus:1".into(),
             ],
             Some(":0".into()),
         )
         .err()
-        .expect("wayland apply must refuse");
-        assert!(err.contains("x11"), "{err}");
+        .expect("hyprland apply must refuse");
+        assert!(err.contains("x11") && err.contains("wayland"), "{err}");
         // Malformed request values: non-canonical ids are
         // usage errors, never guessed windows.
         for bad_request in [
@@ -2191,5 +2309,218 @@ mod tests {
             "--execute".into(),
         ]);
         assert_eq!(failed, ExitCode::from(1));
+        // Wayland: dry run connects nothing; --execute
+        // against a nonexistent socket is rc1, not rc2.
+        let plan = run_window_control(&[
+            "--apply".into(),
+            "wayland".into(),
+            "--display".into(),
+            "/nonexistent/crabby-wayland.sock".into(),
+            "--request".into(),
+            "focus:1".into(),
+            "--title".into(),
+            "No Such Window".into(),
+        ]);
+        assert_eq!(plan, ExitCode::SUCCESS);
+        let failed = run_window_control(&[
+            "--apply".into(),
+            "wayland".into(),
+            "--display".into(),
+            "/nonexistent/crabby-wayland.sock".into(),
+            "--request".into(),
+            "focus:1".into(),
+            "--title".into(),
+            "No Such Window".into(),
+            "--execute".into(),
+        ]);
+        assert_eq!(failed, ExitCode::from(1));
+    }
+    #[test]
+    fn window_control_wayland_args_parse_and_refuse() {
+        // Each --request pairs with the --title immediately
+        // after it; display stays unresolved (None) so the
+        // apply can fall back to $WAYLAND_DISPLAY.
+        let ok = parse_window_control_args(
+            &[
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:513".into(),
+                "--title".into(),
+                "Native Wayland".into(),
+                "--request".into(),
+                "close:514".into(),
+                "--title".into(),
+                "Other Window".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.display, None);
+        assert!(ok.requests.is_empty());
+        assert_eq!(ok.wayland_requests.len(), 2);
+        assert_eq!(ok.wayland_requests[0].action, WindowControlAction::Focus);
+        assert_eq!(ok.wayland_requests[0].id, 513);
+        assert_eq!(ok.wayland_requests[0].title, "Native Wayland");
+        assert_eq!(ok.wayland_requests[1].action, WindowControlAction::Close);
+        assert_eq!(ok.wayland_requests[1].title, "Other Window");
+        assert!(!ok.execute, "dry run by default");
+        // --display is carried through when given.
+        let ok = parse_window_control_args(
+            &[
+                "--apply".into(),
+                "wayland".into(),
+                "--display".into(),
+                "wayland-1".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+                "--execute".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok.display.as_deref(), Some("wayland-1"));
+        assert!(ok.execute);
+        for bad in [
+            // Wayland request without its --title.
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            // Second request missing its title.
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+                "--request".into(),
+                "close:2".into(),
+            ],
+            // --title not immediately after its --request.
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--execute".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--title".into(),
+                "T".into(),
+                "--request".into(),
+                "focus:1".into(),
+            ],
+            // Doubled --title on one request.
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+                "--title".into(),
+                "U".into(),
+            ],
+            // x11 takes no --title.
+            vec![
+                "--apply".into(),
+                "x11".into(),
+                "--display".into(),
+                ":0".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            // Duplicate action+id refused (same id with the
+            // other action is fine, checked below).
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            // Empty / control-character titles.
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "bad\ttitle".into(),
+            ],
+            // Bad id, same canonical rules as x11.
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:0123".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            vec![
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:0".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+        ] {
+            assert!(
+                parse_window_control_args(&bad, None).is_err(),
+                "must refuse {bad:?}"
+            );
+        }
+        // Same id, different action: not a duplicate.
+        assert!(parse_window_control_args(
+            &[
+                "--apply".into(),
+                "wayland".into(),
+                "--request".into(),
+                "focus:1".into(),
+                "--title".into(),
+                "T".into(),
+                "--request".into(),
+                "close:1".into(),
+                "--title".into(),
+                "T".into(),
+            ],
+            None,
+        )
+        .is_ok());
+        // Over the request cap.
+        let mut args = vec!["--apply".into(), "wayland".into()];
+        for n in 0..=MAX_WINDOW_CONTROL_REQUESTS {
+            args.push("--request".into());
+            args.push(format!("focus:{}", n + 1));
+            args.push("--title".into());
+            args.push("T".into());
+        }
+        assert!(parse_window_control_args(&args, None).is_err());
     }
 }

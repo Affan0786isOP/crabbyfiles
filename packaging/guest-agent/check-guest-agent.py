@@ -57,6 +57,9 @@ def problems(root):
         "window-control.seam", "window-control.applied",
         '"$wmctrl_bin" -i -a', '"$wmctrl_bin" -i -c',
         'window-control --apply x11', '--request "$action:$wid"',
+        'window-control --apply wayland', '--title "$title"',
+        "title-matched", "connection-local",
+        "awk -F '\\t'", '($1 "") == (wid "")',
         "[con_id=$wid] focus", "[con_id=$wid] kill",
         "unapplied (feed", "refusing whole",
     ]:
@@ -111,7 +114,9 @@ def problems(root):
         out.append(f"README.md unreadable: {e}")
         readme = ""
     for needle in ["systemctl --user", "never run these as root",
-                   "no live QEMU", "crabby-guest-sync.sh --once"]:
+                   "no live QEMU", "crabby-guest-sync.sh --once",
+                   "window-control --apply wayland",
+                   "title-matched"]:
         if needle not in readme:
             out.append(f"README.md missing {needle!r}")
     return out

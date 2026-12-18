@@ -500,7 +500,8 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`crabby-guest-agent window-control --apply x11
   --request focus:ID|close:ID --execute`, EWMH client
   messages, no `wmctrl` needed; an unknown window id is
-  refused inside the agent, still exit 0), with
+  refused inside the agent, still exit 0) and the wayland
+  feed (title-matched, below), with
   `wmctrl -i -a/-c` for the wmctrl feed (both ids are
   the X window id), or `swaymsg
   [con_id=...] focus/kill` (sway feed), validating the
@@ -508,10 +509,18 @@ refuse to launch, and `assoc decide` stays decision-only.
   applied-seq state past failed/unapplied requests
   (counted and logged, best effort — the host confirms
   via the focus/close announcements that follow).
-  Hyprland feed ids are folded address hashes and native
-  Wayland foreign-toplevel handle ids are connection-local,
-  so requests on those feeds are counted unapplied, never
-  guessed at. Host side: `guest-agent serve
+  Native Wayland foreign-toplevel handle ids are
+  connection-local, so wayland-feed requests apply
+  title-matched instead: the sync loop resolves the id to
+  its exact title in the windows feed (absent id or empty
+  title counted unapplied) and runs `crabby-guest-agent
+  window-control --apply wayland --request focus:ID|close:ID
+  --title TITLE --execute`, which activates/closes only a
+  unique exact title match on its own connection — zero or
+  duplicate title matches are refused inside the agent,
+  still exit 0, never guessed at. Hyprland feed ids are
+  folded address hashes with no such mapping, so requests
+  on that feed stay counted unapplied. Host side: `guest-agent serve
   --focus-window ID` / `--close-window ID` (repeatable,
   strict args) queue requests sent once per session after
   the window is announced open, never for unknown windows
@@ -701,8 +710,10 @@ refuse to launch, and `assoc decide` stays decision-only.
   fake-tool fixture cycles in `test-packaging.py`; a live
   guest run stays owed. What
   remains owed: live verification (the native X11/Wayland
-  enumerators and clipboards above replace the piped
-  seams on X11 and wlroots guests)
+  enumerators, clipboards, and window-control apply —
+  EWMH on X11, title-matched foreign-toplevel on Wayland —
+  above replace the piped seams on X11 and wlroots guests;
+  no live guest window-control run has been verified)
   — no live guest channel has been verified; evidence is the
   daemon against fixture hosts and the real host-side
   `guest-agent serve` over a Unix socket. Snapshot reconciliation against a

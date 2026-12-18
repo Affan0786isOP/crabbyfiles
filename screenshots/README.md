@@ -1355,6 +1355,12 @@ Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerat
 ### overnight4-calendar-light.png
 <img src="apps/calendar/overnight4-calendar-light.png" width="720" alt="overnight4-calendar-light.png">
 
+<img src="apps/calendar/calendar-detail-invite-dark.png" width="720" alt="calendar-detail-invite-dark.png">
+
+<img src="apps/calendar/calendar-detail-invite-glass.png" width="720" alt="calendar-detail-invite-glass.png">
+
+<img src="apps/calendar/calendar-detail-invite-light.png" width="720" alt="calendar-detail-invite-light.png">
+
 ## apps/clipboard
 
 Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh clipboard`. Keyboard-focus shots regenerate with `CRABBY_CLIPBOARD_RENDER_STATE=a11y-focus crabby-clipboard --demo --theme <theme> --render <out>`.
@@ -2535,6 +2541,24 @@ Crabby Mail inbox, compose and account setup. Suite polish round 2: `mail-light/
 
 ### suite-backends-account-light.png
 <img src="apps/mail/suite-backends-account-light.png" width="720" alt="suite-backends-account-light.png">
+
+<img src="apps/mail/mail-handoff-dark.png" width="720" alt="mail-handoff-dark.png">
+
+<img src="apps/mail/mail-handoff-glass.png" width="720" alt="mail-handoff-glass.png">
+
+<img src="apps/mail/mail-handoff-light.png" width="720" alt="mail-handoff-light.png">
+
+<img src="apps/mail/mail-keys-dark.png" width="720" alt="mail-keys-dark.png">
+
+<img src="apps/mail/mail-keys-glass.png" width="720" alt="mail-keys-glass.png">
+
+<img src="apps/mail/mail-keys-light.png" width="720" alt="mail-keys-light.png">
+
+<img src="apps/mail/mail-keys-verify-dark.png" width="720" alt="mail-keys-verify-dark.png">
+
+<img src="apps/mail/mail-keys-verify-glass.png" width="720" alt="mail-keys-verify-glass.png">
+
+<img src="apps/mail/mail-keys-verify-light.png" width="720" alt="mail-keys-verify-light.png">
 
 ## apps/media
 

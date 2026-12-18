@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Native Wayland window-control apply (2026-12-18)
+- **Guest focus/close on Wayland feeds, title-matched**:
+  foreign-toplevel handle ids are connection-local, so new
+  `crabby-guest-agent window-control --apply wayland
+  --request focus:ID|close:ID --title TITLE [--execute]`
+  CLI (each `--request` immediately paired with its
+  `--title`, strict rc2 args, dry-run plan prints title
+  length only) activates/closes only a unique exact title
+  match on its own connection (zero/duplicate matches
+  refused, still rc0), and the sync loop now resolves
+  wayland-feed ids to their exact feed title and applies
+  natively (absent id/empty title counted unapplied;
+  Hyprland ids still counted unapplied). Fixture
+  fake-compositor/fake-agent evidence; live guest proof
+  owed.
+
 ### Session-services packaged unit + activity producer (2026-12-18)
 - **Packaged systemd user unit**
   (`packaging/linux/systemd/crabby-session-services.service`)
