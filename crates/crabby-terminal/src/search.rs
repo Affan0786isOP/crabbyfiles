@@ -10,6 +10,13 @@
 //! [`SearchOptions`]). Columns are cell (char) indices,
 //! matching the grid the UI paints. Matches do not overlap:
 //! `aa` in `aaa` is one match, then scanning resumes after it.
+//!
+//! Leap-2 adds regex find (`SearchOptions::regex`, engine in
+//! `regex.rs`): the same case/whole-word toggles apply, smart
+//! case looks at uppercase literals in the pattern, empty
+//! matches are skipped (highlighting nothing helps nobody), and
+//! a pattern that cannot compile is an error the find bar
+//! shows — see [`find_matches_checked`].
 
 /// One match: absolute line (0 = oldest scrollback line),
 /// starting cell column, and length in cells.
@@ -65,6 +72,11 @@ pub struct SearchOptions {
     /// imposes no constraint on that side, so `error:` still
     /// matches in `error: boom` but not in `xerror: boom`.
     pub whole_word: bool,
+    /// Treat the query as a regular expression (`regex.rs`)
+    /// instead of literal text. Whole-word then constrains the
+    /// match span's edges, and smart case keys off uppercase
+    /// literals in the pattern.
+    pub regex: bool,
 }
 
 fn is_word_char(c: char) -> bool {
@@ -92,6 +104,12 @@ pub fn find_matches_with(
     query: &str,
     options: SearchOptions,
 ) -> Vec<SearchMatch> {
+    if options.regex {
+        // Legacy wrapper: pattern errors collapse to no matches.
+        // The find bar uses `find_matches_checked` so it can
+        // show the error instead.
+        return find_matches_checked(lines, query, options).unwrap_or_default();
+    }
     if query.trim().is_empty() {
         return Vec::new();
     }
@@ -143,6 +161,75 @@ pub fn find_matches_with(
         }
     }
     out
+}
+
+/// Match cap for regex find. Scrollback is bounded (2,000
+/// lines of grid width), so this only bites on a pattern like
+/// `.` over a huge grid; plain find keeps its historical
+/// uncapped behaviour.
+pub const MAX_REGEX_MATCHES: usize = 100_000;
+
+/// [`find_matches_with`] that reports a regex pattern error
+/// instead of returning no matches, so the find bar can show
+/// *why* there are no results. Plain (non-regex) queries never
+/// error.
+pub fn find_matches_checked(
+    lines: &[String],
+    query: &str,
+    options: SearchOptions,
+) -> Result<Vec<SearchMatch>, crate::regex::RegexError> {
+    if !options.regex {
+        return Ok(find_matches_with(lines, query, options));
+    }
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sensitive = match options.case {
+        CaseMode::Smart => crate::regex::has_uppercase_literal(query),
+        CaseMode::Sensitive => true,
+        CaseMode::Insensitive => false,
+    };
+    let re = crate::regex::Regex::new(query, !sensitive)?;
+    let mut out = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        let cells: Vec<char> = line.chars().collect();
+        let mut from = 0usize;
+        while from <= cells.len() && out.len() < MAX_REGEX_MATCHES {
+            let Some((start, end)) = re.search_from(&cells, from) else {
+                break;
+            };
+            if start == end {
+                // Empty match: nothing to highlight; step past
+                // it so a pattern like `a*` still finds the
+                // non-empty runs after a gap.
+                from = end + 1;
+                continue;
+            }
+            if options.whole_word && !regex_whole_word_ok(&cells, start, end) {
+                from = start + 1;
+                continue;
+            }
+            out.push(SearchMatch {
+                line: line_idx,
+                col: start,
+                len: end - start,
+            });
+            from = end;
+        }
+        if out.len() >= MAX_REGEX_MATCHES {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Whole-word test for a regex match span: a word-char match
+/// edge must not sit against another word char (the plain-find
+/// rule applied to the span instead of the query).
+fn regex_whole_word_ok(cells: &[char], start: usize, end: usize) -> bool {
+    let before_ok = !is_word_char(cells[start]) || start == 0 || !is_word_char(cells[start - 1]);
+    let after_ok = !is_word_char(cells[end - 1]) || end >= cells.len() || !is_word_char(cells[end]);
+    before_ok && after_ok
 }
 
 /// Index of the next/previous match from `current`, wrapping.
@@ -233,6 +320,7 @@ mod tests {
         let opts = |case| SearchOptions {
             case,
             whole_word: false,
+            regex: false,
         };
         // Smart: lowercase query insensitive (3), mixed sensitive.
         assert_eq!(
@@ -263,6 +351,7 @@ mod tests {
         let opts = SearchOptions {
             case: CaseMode::Smart,
             whole_word: true,
+            regex: false,
         };
         let cols: Vec<usize> = find_matches_with(&l, "error", opts)
             .iter()
@@ -281,6 +370,57 @@ mod tests {
             1
         );
         assert!(find_matches_with(&lines(&["errors"]), "error", opts).is_empty());
+    }
+
+    #[test]
+    fn regex_find_with_case_and_whole_word() {
+        let l = lines(&["error 42 errors 7 Error 123"]);
+        let opts = |case, whole_word| SearchOptions {
+            case,
+            whole_word,
+            regex: true,
+        };
+        // Smart case: lowercase pattern is insensitive.
+        let m = find_matches_checked(&l, r"error \d+", opts(CaseMode::Smart, false)).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].col, m[0].len), (0, 8));
+        // Uppercase literal makes smart case sensitive.
+        let m = find_matches_checked(&l, r"Error \d+", opts(CaseMode::Smart, false)).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].col, 18);
+        // Whole word rejects the span inside "errors".
+        let m = find_matches_checked(&l, "error", opts(CaseMode::Smart, true)).unwrap();
+        assert_eq!(m.iter().map(|m| m.col).collect::<Vec<_>>(), vec![0, 18]);
+        // Anchors and alternation across lines.
+        let l2 = lines(&["WARN disk", "ok", "ERROR disk"]);
+        let m = find_matches_checked(&l2, "^(WARN|ERROR)", opts(CaseMode::Smart, false)).unwrap();
+        assert_eq!(m.iter().map(|m| m.line).collect::<Vec<_>>(), vec![0, 2]);
+    }
+
+    #[test]
+    fn regex_empty_matches_skipped_and_errors_surface() {
+        let opts = SearchOptions {
+            case: CaseMode::Smart,
+            whole_word: false,
+            regex: true,
+        };
+        // a* matches empty in the gaps; only real runs highlight.
+        let m = find_matches_checked(&lines(&["baa caa"]), "a+", opts).unwrap();
+        assert_eq!(
+            m.iter().map(|m| (m.col, m.len)).collect::<Vec<_>>(),
+            vec![(1, 2), (5, 2)]
+        );
+        let m = find_matches_checked(&lines(&["baa"]), "a*", opts).unwrap();
+        assert_eq!(
+            m.iter().map(|m| (m.col, m.len)).collect::<Vec<_>>(),
+            vec![(1, 2)]
+        );
+        // Bad pattern: checked API errors, legacy wrapper is empty.
+        assert!(find_matches_checked(&lines(&["x"]), "(abc", opts).is_err());
+        assert!(find_matches_with(&lines(&["x"]), "(abc", opts).is_empty());
+        assert!(find_matches_checked(&lines(&["x"]), "", opts)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub mod panes;
 pub mod persistence;
 pub mod profile_import;
 pub mod profiles;
+pub mod regex;
 pub mod search;
 pub mod selection;
 pub mod session;

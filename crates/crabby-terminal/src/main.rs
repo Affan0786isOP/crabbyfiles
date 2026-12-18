@@ -11,7 +11,11 @@
 //!       Ctrl+Tab / Ctrl+Shift+Tab cycle · Alt+1..9 jump ·
 //!       Ctrl+Shift+F find in scrollback (Enter/Shift+Enter step,
 //!       Alt+C cycles smart/match/ignore case, Alt+W whole word,
-//!       Esc closes) · Ctrl+Shift+L cycle Light/Dark/Glass theme ·
+//!       Alt+R regex, Esc closes) · Ctrl+Shift+L cycle theme ·
+//!       Ctrl+Shift+U reopen closed tab · Ctrl+Shift+D duplicate
+//!       tab · Ctrl+Shift+R rename tab (double-click tab too) ·
+//!       Ctrl+Shift+O copy last command output · Ctrl+Shift+E
+//!       export transcript to the tab's directory ·
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
 //!       Alt+Shift+= split right · Alt+Shift+- split down ·
 //!       Alt+arrows switch pane · Ctrl+Shift+X close pane ·
@@ -22,7 +26,8 @@
 //!       them (http/https/mailto via the OS handler, file paths
 //!       with the default app). Drag to select text, Alt+drag
 //!       selects a rectangular block (same column span on every
-//!       line), double-click selects a word, Ctrl+Shift+C copies,
+//!       line), double-click selects a word, triple-click a line,
+//!       Ctrl+Shift+C copies,
 //!       Ctrl+Shift+V pastes
 //!       (bracketed ESC[200~..ESC[201~ when the program enabled
 //!       DECSET 2004, so multi-line pastes insert without running;
@@ -57,7 +62,8 @@
 //! CRABBY_TERMINAL_SIXEL=1 seeds a sixel test pattern fed
 //! through the real DCS path (screenshot QA);
 //! CRABBY_TERMINAL_RENDER_STATE=a11y-focus|find-no-matches|find-options|
-//! shell-exited|truecolor|block-selection|settings|xtwinops|tab-overflow seeds
+//! shell-exited|truecolor|block-selection|settings|xtwinops|tab-overflow|
+//! find-regex|rename-tab seeds
 //! chrome focus / those
 //! screenshot-QA states (issue #11);
 
@@ -87,15 +93,15 @@ use crabby_terminal::persistence::{
 };
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{
-    find_matches_with, first_at_or_after, step, CaseMode, SearchMatch, SearchOptions,
+    find_matches_checked, first_at_or_after, step, CaseMode, SearchMatch, SearchOptions,
 };
 use crabby_terminal::selection::{
     paste_submits, word_range, CellPos, PaneId, Selection, SelectionMode,
 };
-use crabby_terminal::session::TabSession;
+use crabby_terminal::session::{TabSession, TabSnapshot};
 #[cfg(test)]
 use crabby_terminal::tabs::MAX_TAB_TITLE_CHARS;
-use crabby_terminal::tabs::{sanitize_tab_title, TabSet, MAX_TABS};
+use crabby_terminal::tabs::{sanitize_tab_title, ClosedTabs, TabSet, MAX_TABS};
 use crabby_terminal::{CELL_H, FONT_SIZE};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -261,7 +267,23 @@ struct App {
     find_current: Option<usize>,
     find_case: CaseMode,
     find_whole_word: bool,
+    find_regex: bool,
+    /// Why the regex query has no matches (pattern error),
+    /// shown in the find card instead of "No results".
+    find_error: Option<String>,
     find_tab: usize,
+    /// Recently closed tabs for Ctrl+Shift+U reopen.
+    closed_tabs: ClosedTabs<TabSnapshot>,
+    /// Rename card (Ctrl+Shift+R / double-click tab).
+    rename_open: bool,
+    rename_query: String,
+    /// Rename target: split secondary pane when true, else the
+    /// active tab.
+    rename_secondary: bool,
+    /// Active-tab index the rename card opened for; committing
+    /// after switching/closing tabs cancels instead of
+    /// renaming whichever tab happens to be active now.
+    rename_tab_index: usize,
     /// Drag/word text selection in one pane (selection.rs).
     selection: Option<Selection>,
     /// Terminal font size (Ctrl+=/-/0 zoom), points.
@@ -277,7 +299,11 @@ struct App {
     /// Text waiting to be put on the OS clipboard by the main
     /// loop (which owns the window).
     pending_copy: Option<String>,
-    last_click: Option<(Instant, PaneId, CellPos)>,
+    /// Last body click with its click count (2 = word,
+    /// 3 = line selection).
+    last_click: Option<(Instant, PaneId, CellPos, u8)>,
+    /// Last tab-strip click, for double-click-to-rename.
+    last_tab_click: Option<(Instant, usize)>,
     /// Shared hit registry: pointer, keyboard and AT source.
     hits: Hits,
     a11y: SuiteA11y,
@@ -325,7 +351,14 @@ impl App {
             find_current: None,
             find_case: CaseMode::Smart,
             find_whole_word: false,
+            find_regex: false,
+            find_error: None,
             find_tab: 0,
+            closed_tabs: ClosedTabs::new(),
+            rename_open: false,
+            rename_query: String::new(),
+            rename_secondary: false,
+            rename_tab_index: 0,
             selection: None,
             font_size: FONT_SIZE,
             settings_open: false,
@@ -333,6 +366,7 @@ impl App {
             notice: None,
             pending_copy: None,
             last_click: None,
+            last_tab_click: None,
             hits: Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -404,10 +438,206 @@ impl App {
         self.tab_scroll_anchor = active;
         strip
     }
-    /// Close a tab; returns false when the last tab closed (quit).
+    /// Close a tab; returns false when the last tab closed
+    /// (quit). The tab's respawn snapshot is remembered for
+    /// Ctrl+Shift+U reopen (fresh shell; process/scrollback
+    /// are gone and the reopen notice says so).
     fn close_tab(&mut self, index: usize) -> bool {
+        self.rename_open = false;
+        if let Some(tab) = self.tabs.get(index) {
+            let snapshot = tab.snapshot();
+            self.closed_tabs.push(snapshot, index);
+        }
         self.tabs.close(index);
         !self.tabs.is_empty()
+    }
+
+    /// Spawn a tab from a snapshot at `index` (clamped) and
+    /// activate it. False when refused at the tab cap, checked
+    /// before spawning like `open_tab`.
+    fn open_snapshot_tab(
+        &mut self,
+        snapshot: &TabSnapshot,
+        index: usize,
+        cols: usize,
+        rows: usize,
+        inherit_custom_title: bool,
+    ) -> bool {
+        if self.tabs.len() >= MAX_TABS {
+            self.notice = Some(trf(
+                self.locale,
+                "tab_limit_notice",
+                &[("max", &MAX_TABS.to_string())],
+            ));
+            return false;
+        }
+        let mut tab = TabSession::spawn(
+            snapshot.kind,
+            resolve_current(snapshot.kind),
+            &snapshot.cwd,
+            cols,
+            rows,
+        );
+        if inherit_custom_title {
+            tab.set_custom_title(snapshot.custom_title.as_deref());
+        }
+        match self.tabs.try_insert(index, tab) {
+            Ok(at) => {
+                self.tabs.activate(at);
+                self.selection = None;
+                if let Some((layout, _)) = &mut self.split {
+                    layout.focus = PaneFocus::Primary;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Ctrl+Shift+U: reopen the most recently closed tab at
+    /// its old index. At the tab cap the closed entry is kept
+    /// (not popped into oblivion) and the limit notice shows.
+    fn reopen_closed_tab(&mut self, cols: usize, rows: usize) {
+        let Some(closed) = self.closed_tabs.peek() else {
+            self.notice = Some(tr(self.locale, "no_closed_tab").into());
+            return;
+        };
+        let (snapshot, index) = (closed.snapshot.clone(), closed.index);
+        if self.open_snapshot_tab(&snapshot, index, cols, rows, true) {
+            self.closed_tabs.pop();
+            self.notice = Some(trf(
+                self.locale,
+                "reopened_tab",
+                &[("title", &snapshot.title)],
+            ));
+        }
+    }
+
+    /// Ctrl+Shift+D: duplicate the focused pane as a new tab
+    /// right after the active one — same profile and directory,
+    /// fresh shell. A custom title is not inherited (two tabs
+    /// with one name help nobody).
+    fn duplicate_tab(&mut self, cols: usize, rows: usize) {
+        let snapshot = match &self.split {
+            Some((layout, session)) if layout.focus == PaneFocus::Secondary => session.snapshot(),
+            _ => match self.tabs.active() {
+                Some(tab) => tab.snapshot(),
+                None => return,
+            },
+        };
+        let at = self.tabs.active_index() + 1;
+        if self.open_snapshot_tab(&snapshot, at, cols, rows, false) {
+            self.notice = Some(trf(
+                self.locale,
+                "duplicated_tab",
+                &[("cwd", &snapshot.cwd.display().to_string())],
+            ));
+        }
+    }
+
+    /// Open the rename card for the focused pane, prefilled
+    /// with its custom title (empty when it has none — the OSC
+    /// title is not the user's name to edit).
+    fn open_rename(&mut self) {
+        let (secondary, current) = match &self.split {
+            Some((layout, session)) if layout.focus == PaneFocus::Secondary => {
+                (true, session.custom_title().map(str::to_string))
+            }
+            _ => (
+                false,
+                self.tabs
+                    .active()
+                    .and_then(|t| t.custom_title().map(str::to_string)),
+            ),
+        };
+        self.rename_secondary = secondary;
+        self.rename_tab_index = self.tabs.active_index();
+        self.rename_query = current.unwrap_or_default();
+        self.rename_open = true;
+        self.find_open = false;
+        self.settings_open = false;
+    }
+
+    /// Commit the rename card: empty clears the custom name.
+    /// Persisted through the session file like font/theme.
+    fn commit_rename(&mut self) {
+        // Tab switched/closed under the card, or the split
+        // pane went away: cancel rather than rename the wrong
+        // session.
+        if (!self.rename_secondary && self.tabs.active_index() != self.rename_tab_index)
+            || (self.rename_secondary && self.split.is_none())
+        {
+            self.rename_open = false;
+            return;
+        }
+        let query = self.rename_query.clone();
+        let stored = if self.rename_secondary {
+            match &mut self.split {
+                Some((_, session)) => session.set_custom_title(Some(&query)).map(str::to_string),
+                None => None,
+            }
+        } else {
+            match self.tabs.active_mut() {
+                Some(tab) => tab.set_custom_title(Some(&query)).map(str::to_string),
+                None => None,
+            }
+        };
+        self.rename_open = false;
+        self.session_save_pending = true;
+        self.notice = Some(match stored {
+            Some(title) => trf(self.locale, "renamed_notice", &[("title", &title)]),
+            None => tr(self.locale, "rename_cleared").into(),
+        });
+    }
+
+    /// Ctrl+Shift+O: copy the focused pane's last command
+    /// output (shell-integration range) to the clipboard.
+    /// Without marks/output the notice says so honestly.
+    fn copy_last_command_output(&mut self) {
+        let result = match &self.split {
+            Some((layout, session)) if layout.focus == PaneFocus::Secondary => {
+                session.last_command_output()
+            }
+            _ => self.tabs.active().and_then(|t| t.last_command_output()),
+        };
+        match result {
+            Some((text, _exit, _running)) => {
+                let lines = text.lines.to_string();
+                self.pending_copy = Some(text.text);
+                self.notice = Some(trf(self.locale, "copied_output", &[("lines", &lines)]));
+            }
+            None => {
+                self.notice = Some(tr(self.locale, "no_command_output").into());
+            }
+        }
+    }
+
+    /// Ctrl+Shift+E: export the focused pane's transcript to
+    /// a fresh owner-only file in its working directory.
+    fn export_transcript(&mut self) {
+        let result = match &self.split {
+            Some((layout, session)) if layout.focus == PaneFocus::Secondary => {
+                session.export_transcript(&session.cwd.clone())
+            }
+            _ => match self.tabs.active() {
+                Some(tab) => tab.export_transcript(&tab.cwd.clone()),
+                None => return,
+            },
+        };
+        self.notice = Some(match result {
+            Ok((path, truncated)) => {
+                let mut notice = trf(
+                    self.locale,
+                    "transcript_exported",
+                    &[("path", &path.display().to_string())],
+                );
+                if truncated {
+                    notice.push_str(tr(self.locale, "transcript_truncated"));
+                }
+                notice
+            }
+            Err(e) => trf(self.locale, "transcript_failed", &[("error", &e)]),
+        });
     }
     /// Recompute find matches for the active tab. With `jump`,
     /// land on the first match at/after the visible window and
@@ -417,17 +647,28 @@ impl App {
         let Some(tab) = self.tabs.active() else {
             self.find_matches.clear();
             self.find_current = None;
+            self.find_error = None;
             return;
         };
         let top = tab.top_line();
-        self.find_matches = find_matches_with(
+        match find_matches_checked(
             &tab.search_lines(),
             &self.find_query,
             SearchOptions {
                 case: self.find_case,
                 whole_word: self.find_whole_word,
+                regex: self.find_regex,
             },
-        );
+        ) {
+            Ok(matches) => {
+                self.find_matches = matches;
+                self.find_error = None;
+            }
+            Err(e) => {
+                self.find_matches = Vec::new();
+                self.find_error = Some(e.to_string());
+            }
+        }
         if jump {
             self.find_current = first_at_or_after(&self.find_matches, top);
             if let Some(m) = self
@@ -489,6 +730,28 @@ impl App {
                 self.find_case = CaseMode::Sensitive;
                 self.find_whole_word = true;
                 self.refresh_find(true);
+                self.blink_on = true;
+                true
+            }
+            "find-regex" => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(
+                        b"\x1b[2J\x1b[H$ cargo test\r\nerror[E0308]: mismatched types\r\nwarning: unused variable\r\nerror: aborting due to 1 previous error\r\n$ ",
+                    );
+                }
+                self.find_open = true;
+                self.find_query = r"error(\[E\d+\])?:".into();
+                self.find_regex = true;
+                self.refresh_find(true);
+                self.blink_on = true;
+                true
+            }
+            "rename-tab" => {
+                if let Some(tab) = self.tabs.active_mut() {
+                    tab.feed_output(b"\x1b[2J\x1b[H$ make watch\r\nwatching for changes...\r\n");
+                    tab.set_custom_title(Some("build watch"));
+                }
+                self.open_rename();
                 self.blink_on = true;
                 true
             }
@@ -740,6 +1003,16 @@ impl App {
                 self.find_whole_word = !self.find_whole_word;
                 self.refresh_find(true);
             }
+            "find-regex" => {
+                self.find_regex = !self.find_regex;
+                self.refresh_find(true);
+            }
+            "rename-query" => {
+                if !self.rename_open {
+                    self.open_rename();
+                }
+            }
+            "rename-close" => self.rename_open = false,
             "find-prev" => self.step_find(false),
             "find-next" => self.step_find(true),
             "find-close" => self.find_open = false,
@@ -875,6 +1148,14 @@ impl App {
                         self.find_open = true;
                         self.find_query = text.chars().take(128).collect();
                         self.refresh_find(true);
+                    } else if action_id == "rename-query" {
+                        // AT set-text on the rename field commits
+                        // the name, like typing + Enter.
+                        if !self.rename_open {
+                            self.open_rename();
+                        }
+                        self.rename_query = text.chars().take(128).collect();
+                        self.commit_rename();
                     }
                 }
                 ui::A11yCommand::SelectChild {
@@ -949,6 +1230,7 @@ impl App {
                     // Persist the sanitized display title, not
                     // raw program output.
                     title: display_title(t),
+                    custom_title: t.custom_title().is_some(),
                 })
                 .collect(),
             self.tabs.active_index(),
@@ -962,6 +1244,7 @@ impl App {
                     profile: secondary.kind,
                     cwd: secondary.cwd.clone(),
                     title: display_title(secondary),
+                    custom_title: secondary.custom_title().is_some(),
                 },
             });
         }
@@ -986,13 +1269,16 @@ impl App {
         // say so when the rest are dropped.
         let dropped = state.tabs.len().saturating_sub(MAX_TABS);
         for tab in state.tabs.iter().take(MAX_TABS) {
-            let session = TabSession::spawn(
+            let mut session = TabSession::spawn(
                 tab.profile,
                 resolve_current(tab.profile),
                 &tab.cwd,
                 cols,
                 rows,
             );
+            if tab.custom_title {
+                session.set_custom_title(Some(&tab.title));
+            }
             self.tabs.push(session);
         }
         if dropped > 0 {
@@ -1005,13 +1291,16 @@ impl App {
         self.tabs.activate(active);
         self.tab_scroll_anchor = self.tabs.active_index();
         self.split = state.split.map(|split| {
-            let session = TabSession::spawn(
+            let mut session = TabSession::spawn(
                 split.secondary.profile,
                 resolve_current(split.secondary.profile),
                 &split.secondary.cwd,
                 cols,
                 rows,
             );
+            if split.secondary.custom_title {
+                session.set_custom_title(Some(&split.secondary.title));
+            }
             (split.layout, session)
         });
     }
@@ -1065,13 +1354,22 @@ impl App {
         }
         // Only the active tab tracks window geometry; background
         // tabs keep draining so long-running output is not lost.
+        // A background tab whose activity/bell/exited state
+        // changes dirties the frame so its strip badge appears
+        // without waiting for the cursor blink.
         let active = self.tabs.active_index();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i == active {
                 dirty |= tab.poll(primary.0, primary.1);
+                tab.mark_seen();
             } else {
+                let before = (tab.has_unseen_output(), tab.has_unseen_bell(), tab.exited);
                 let (c, r) = (tab.cols(), tab.rows());
                 tab.poll(c, r);
+                let after = (tab.has_unseen_output(), tab.has_unseen_bell(), tab.exited);
+                if after != before {
+                    dirty = true;
+                }
             }
         }
         if dirty && self.find_open && !self.find_query.is_empty() {
@@ -1079,6 +1377,8 @@ impl App {
         }
         if let (Some((_, session)), Some((c, r))) = (&mut self.split, secondary) {
             dirty |= session.poll(c, r);
+            // The split pane is visible; its output is seen.
+            session.mark_seen();
         }
         let primary_trimmed = self
             .tabs
@@ -1264,18 +1564,38 @@ fn pane_bg(theme: &Theme) -> Color {
 }
 
 /// Find card geometry: (card, case, word, prev, next, close).
-fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
-    let cw = 506.0f32.min(w - 24.0);
+/// Find card geometry: (card, case, word, regex, prev, next,
+/// close) — three toggles (Aa / W / .*) then stepping.
+fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect, Rect) {
+    let cw = 544.0f32.min(w - 24.0);
     let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 48.0);
     let btn = |i: f32| {
         Rect::new(
-            card.right() - 12.0 - (5.0 - i) * 38.0,
+            card.right() - 12.0 - (6.0 - i) * 38.0,
             card.y() + 8.0,
             32.0,
             32.0,
         )
     };
-    (card, btn(0.0), btn(1.0), btn(2.0), btn(3.0), btn(4.0))
+    (
+        card,
+        btn(0.0),
+        btn(1.0),
+        btn(2.0),
+        btn(3.0),
+        btn(4.0),
+        btn(5.0),
+    )
+}
+
+/// Rename card geometry: (card, field, close), same top-right
+/// slot as the find card (the two never show together).
+fn rename_layout(w: f32) -> (Rect, Rect, Rect) {
+    let cw = 420.0f32.min(w - 24.0);
+    let card = Rect::new(w - cw - 12.0, tab_bar_h() + 10.0, cw, 48.0);
+    let close = Rect::new(card.right() - 44.0, card.y() + 8.0, 32.0, 32.0);
+    let field = Rect::new(card.x() + 10.0, card.y() + 8.0, cw - 64.0, 32.0);
+    (card, field, close)
 }
 
 fn split_rect(i: usize, w: f32) -> Rect {
@@ -1402,6 +1722,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         } else {
             p.circle(Point::new(r.x() + 16.0, r.center().y), 5.0, dot);
         }
+        // Background activity/bell badge: a small dot left of
+        // the close button (accent for output, brighter with a
+        // ring for a bell). The active tab never badges — its
+        // output is being seen.
+        if !active && (tab.has_unseen_bell() || tab.has_unseen_output()) {
+            let badge = Point::new(r.right() - 36.0, r.y() + 12.0);
+            p.circle(badge, 4.0, ACCENT);
+            if tab.has_unseen_bell() {
+                p.circle_border(badge, 6.5, 1.5, ACCENT);
+            }
+        }
         let shown_title = display_title(tab);
         // Narrow tabs reclaim padding so the label keeps a
         // readable run of characters beside dot and close.
@@ -1432,6 +1763,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             ),
             if tab.exited {
                 tr(app.locale, "exited_suffix")
+            } else if !active && tab.has_unseen_bell() {
+                tr(app.locale, "bell_suffix")
+            } else if !active && tab.has_unseen_output() {
+                tr(app.locale, "activity_suffix")
             } else {
                 ""
             }
@@ -1840,7 +2175,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
         // Find card (Windows Terminal style, top-right).
         if app.find_open {
-            let (card, case_btn, word_btn, prev, next, close) = find_layout(w);
+            let (card, case_btn, word_btn, regex_btn, prev, next, close) = find_layout(w);
             p.shadow(
                 card,
                 10.0,
@@ -1884,7 +2219,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     );
                 }
             }
-            let count = if app.find_query.trim().is_empty() {
+            let count = if let Some(error) = &app.find_error {
+                // Pattern error, not "no results": say what is
+                // wrong with the regex (engine diagnostic).
+                text.fit(
+                    &trf(app.locale, "invalid_regex", &[("error", error)]),
+                    12.0,
+                    field.width() - 120.0,
+                )
+            } else if app.find_query.is_empty()
+                || (!app.find_regex && app.find_query.trim().is_empty())
+            {
                 String::new()
             } else if app.find_matches.is_empty() {
                 tr(app.locale, "no_results").to_string()
@@ -1954,11 +2299,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     .checked(app.find_whole_word)
                     .shortcut("Alt+W"),
             );
+            app.hits.push_semantic(
+                regex_btn,
+                "find-regex",
+                HitMeta::button(tr(app.locale, "find_regex"))
+                    .role(Role::ToggleButton)
+                    .checked(app.find_regex)
+                    .shortcut("Alt+R"),
+            );
             // Toggle buttons: accent fill when active (sensitive
             // case / whole word); smart case shows muted Aa.
             for (r, label, active) in [
                 (case_btn, "Aa", app.find_case == CaseMode::Sensitive),
                 (word_btn, "W", app.find_whole_word),
+                (regex_btn, ".*", app.find_regex),
             ] {
                 if active {
                     p.rounded_rect(r, 6.0, ACCENT);
@@ -1995,6 +2349,80 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     t.text,
                 );
             }
+        }
+        // Rename card (Ctrl+Shift+R / double-click tab): one
+        // text field, Enter commits (empty clears), Esc or ×
+        // cancels. Same slot as the find card.
+        if app.rename_open {
+            let (card, field, close) = rename_layout(w);
+            p.shadow(
+                card,
+                10.0,
+                Point::new(0.0, 4.0),
+                14.0,
+                Color::BLACK.with_alpha(90),
+            );
+            p.rounded_rect(card, 10.0, t.dialog_surface());
+            p.border(card, 10.0, 1.0, t.border);
+            p.rounded_rect(field, 6.0, t.content);
+            p.border(field, 6.0, 2.0, ACCENT);
+            let shown = if app.rename_query.is_empty() {
+                tr(app.locale, "rename_placeholder").to_string()
+            } else {
+                text.fit(&app.rename_query, 13.5, field.width() - 20.0)
+            };
+            text.draw(
+                &mut p,
+                &shown,
+                field.x() + 10.0,
+                field.center().y + 4.5,
+                13.5,
+                if app.rename_query.is_empty() {
+                    t.text_faint
+                } else {
+                    t.text
+                },
+            );
+            if app.blink_on && !app.rename_query.is_empty() {
+                let cx = field.x() + 11.0 + text.width(&shown, 13.5);
+                if cx < field.right() - 6.0 {
+                    p.fill_rect(
+                        Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                        ACCENT,
+                    );
+                }
+            }
+            let target_title = if app.rename_secondary {
+                app.split
+                    .as_ref()
+                    .map(|(_, session)| display_title(session))
+                    .unwrap_or_default()
+            } else {
+                app.tabs.active().map(display_title).unwrap_or_default()
+            };
+            app.hits.push_semantic(
+                field,
+                "rename-query",
+                HitMeta::button(trf(app.locale, "rename_label", &[("title", &target_title)]))
+                    .role(Role::TextField)
+                    .shortcut("Ctrl+Shift+R"),
+            );
+            app.hits.push_semantic(
+                close,
+                "rename-close",
+                HitMeta::button(tr(app.locale, "close_rename")),
+            );
+            if close.contains(app.hover) {
+                p.rounded_rect(close, 6.0, t.surface_hover);
+            }
+            text.draw(
+                &mut p,
+                "\u{d7}",
+                close.center().x - 4.0,
+                close.center().y + 6.0,
+                17.0,
+                t.text,
+            );
         }
         // Settings card: the persisted settings (font size,
         // theme). Buttons route through App::activate ->
@@ -2715,8 +3143,20 @@ fn click(
         app.activate("settings", cols, rows);
         return true;
     }
+    if app.rename_open {
+        let (card, _field, close) = rename_layout(w);
+        if close.contains(pt) {
+            app.a11y.pointer_focus("rename-close");
+            app.rename_open = false;
+            return true;
+        }
+        if card.contains(pt) {
+            app.a11y.pointer_focus("rename-query");
+            return true;
+        }
+    }
     if app.find_open {
-        let (card, case_btn, word_btn, prev, next, close) = find_layout(w);
+        let (card, case_btn, word_btn, regex_btn, prev, next, close) = find_layout(w);
         if case_btn.contains(pt) {
             app.a11y.pointer_focus("find-case");
             app.activate("find-case", cols, rows);
@@ -2725,6 +3165,11 @@ fn click(
         if word_btn.contains(pt) {
             app.a11y.pointer_focus("find-word");
             app.activate("find-word", cols, rows);
+            return true;
+        }
+        if regex_btn.contains(pt) {
+            app.a11y.pointer_focus("find-regex");
+            app.activate("find-regex", cols, rows);
             return true;
         }
         if prev.contains(pt) {
@@ -2773,6 +3218,17 @@ fn click(
             app.selection = None;
             if let Some((layout, _)) = &mut app.split {
                 layout.focus = PaneFocus::Primary;
+            }
+            // Double-click a tab renames it (Ctrl+Shift+R too).
+            let now = Instant::now();
+            let double = matches!(
+                app.last_tab_click,
+                Some((at, prev)) if prev == i && now.duration_since(at) < Duration::from_millis(450)
+            );
+            app.last_tab_click = Some((now, i));
+            if double {
+                app.last_tab_click = None;
+                app.open_rename();
             }
             return true;
         }
@@ -2868,19 +3324,35 @@ fn click(
     // Windows Terminal; plain drag stays linear. Ctrl+click
     // above keeps link opening, so Alt is free for this.
     if modifiers.alt {
-        app.last_click = Some((Instant::now(), pane_id, pos));
+        app.last_click = Some((Instant::now(), pane_id, pos, 1));
         app.selection = Some(Selection::start_mode(pane_id, pos, SelectionMode::Block));
         app.notice = None;
         return true;
     }
-    // Double-click selects the word/path under the cursor.
+    // Double-click selects the word/path under the cursor;
+    // triple-click selects the whole line.
     let now = Instant::now();
-    let double = matches!(
-        app.last_click,
-        Some((at, pane, prev)) if pane == pane_id && prev == pos && now.duration_since(at) < Duration::from_millis(450)
-    );
-    app.last_click = Some((now, pane_id, pos));
-    if double {
+    let count = match app.last_click {
+        Some((at, pane, prev, n))
+            if pane == pane_id
+                && prev == pos
+                && now.duration_since(at) < Duration::from_millis(450) =>
+        {
+            n.saturating_add(1)
+        }
+        _ => 1,
+    };
+    app.last_click = Some((now, pane_id, pos, count));
+    if count >= 3 {
+        let line_len = line_text.trim_end().chars().count();
+        let mut sel = Selection::start(pane_id, CellPos::new(pos.line, 0));
+        sel.extend_to(CellPos::new(pos.line, line_len));
+        sel.finish();
+        app.selection = Some(sel);
+        app.notice = Some(tr(app.locale, "line_selected").into());
+        return true;
+    }
+    if count == 2 {
         if let Some((from, to)) = word_range(line_text.trim_end(), pos.col) {
             let mut sel = Selection::start(pane_id, CellPos::new(pos.line, from));
             sel.extend_to(CellPos::new(pos.line, to));
@@ -3869,9 +4341,16 @@ fn main() {
                 if app.settings_open {
                     // Panel is modal for typing: +/-/0/Esc are
                     // handled as keys, text does not reach shell.
-                } else if app.chrome_focus && app.a11y.focused_id() != Some("find-query") {
+                } else if app.chrome_focus
+                    && app.a11y.focused_id() != Some("find-query")
+                    && app.a11y.focused_id() != Some("rename-query")
+                {
                     // Chrome-focus mode: typing does not reach
                     // the shell (Esc/F6 returns).
+                } else if app.rename_open {
+                    let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
+                    let room = 128usize.saturating_sub(app.rename_query.chars().count());
+                    app.rename_query.extend(clean.chars().take(room));
                 } else if app.find_open {
                     let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
                     if !clean.is_empty() {
@@ -3922,6 +4401,23 @@ fn main() {
                         _ => {}
                     }
                 }
+                if app.rename_open && !shortcut {
+                    match key {
+                        Key::Backspace => {
+                            app.rename_query.pop();
+                            handled = true;
+                        }
+                        Key::Enter => {
+                            app.commit_rename();
+                            handled = true;
+                        }
+                        Key::Escape => {
+                            app.rename_open = false;
+                            handled = true;
+                        }
+                        _ => {}
+                    }
+                }
                 if app.find_open && !shortcut {
                     match key {
                         Key::Backspace => {
@@ -3948,6 +4444,11 @@ fn main() {
                         }
                         Key::Char(c) if modifiers.alt && c.eq_ignore_ascii_case(&'w') => {
                             app.find_whole_word = !app.find_whole_word;
+                            app.refresh_find(true);
+                            handled = true;
+                        }
+                        Key::Char(c) if modifiers.alt && c.eq_ignore_ascii_case(&'r') => {
+                            app.find_regex = !app.find_regex;
                             app.refresh_find(true);
                             handled = true;
                         }
@@ -3998,6 +4499,21 @@ fn main() {
                                 save_session(&app, &session_path);
                                 break;
                             }
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'u') => {
+                            app.reopen_closed_tab(cols, rows);
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'d') => {
+                            app.duplicate_tab(cols, rows);
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'r') => {
+                            app.open_rename();
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'o') => {
+                            app.copy_last_command_output();
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'e') => {
+                            app.export_transcript();
                         }
                         Key::Tab if modifiers.ctrl => {
                             app.tabs.cycle(if modifiers.shift { -1 } else { 1 });
@@ -4112,6 +4628,7 @@ mod a11y_wiring_tests {
             "find-query",
             "find-case",
             "find-word",
+            "find-regex",
             "find-prev",
             "find-next",
             "find-close",
@@ -4227,7 +4744,14 @@ mod tests {
             find_current: None,
             find_case: CaseMode::Smart,
             find_whole_word: false,
+            find_regex: false,
+            find_error: None,
             find_tab: 0,
+            closed_tabs: ClosedTabs::new(),
+            rename_open: false,
+            rename_query: String::new(),
+            rename_secondary: false,
+            rename_tab_index: 0,
             selection: None,
             font_size: FONT_SIZE,
             settings_open: false,
@@ -4235,6 +4759,7 @@ mod tests {
             notice: None,
             pending_copy: None,
             last_click: None,
+            last_tab_click: None,
             hits: Hits::default(),
             a11y: SuiteA11y::load(),
             a11y_shared: ui::A11yShared::new(),
@@ -4535,6 +5060,121 @@ mod tests {
             .unwrap()
             .2;
         assert_eq!(prev.label, "Show earlier tabs (4 hidden)");
+    }
+
+    #[test]
+    fn close_and_reopen_tab_restores_snapshot_at_index() {
+        let mut app = test_app();
+        app.open_tab(ProfileKind::Bash, 100, 30);
+        app.open_tab(ProfileKind::Bash, 100, 30);
+        app.tabs.activate(1);
+        app.tabs
+            .active_mut()
+            .unwrap()
+            .set_custom_title(Some("middle"));
+        assert!(app.close_tab(1));
+        assert_eq!(app.tabs.len(), 2);
+        app.reopen_closed_tab(100, 30);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs.active_index(), 1, "reopens at its old index");
+        assert_eq!(
+            app.tabs.active().unwrap().custom_title(),
+            Some("middle"),
+            "custom title comes back with the tab"
+        );
+        assert!(app.notice.as_deref().unwrap().contains("Reopened"));
+        // Stack drained: reopening again is an honest notice.
+        app.reopen_closed_tab(100, 30);
+        assert_eq!(app.tabs.len(), 3);
+        assert!(app.notice.as_deref().unwrap().contains("No closed tab"));
+    }
+
+    #[test]
+    fn duplicate_tab_inserts_after_active_without_custom_title() {
+        let mut app = test_app();
+        app.open_tab(ProfileKind::Bash, 100, 30);
+        app.tabs.activate(0);
+        app.tabs
+            .active_mut()
+            .unwrap()
+            .set_custom_title(Some("original"));
+        app.duplicate_tab(100, 30);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs.active_index(), 1);
+        assert_eq!(app.tabs.active().unwrap().custom_title(), None);
+        assert!(app.notice.as_deref().unwrap().contains("Duplicated"));
+    }
+
+    #[test]
+    fn rename_commit_clear_and_render_state() {
+        let mut app = test_app();
+        app.open_rename();
+        assert!(app.rename_open);
+        app.rename_query = "build watch".into();
+        app.commit_rename();
+        assert!(!app.rename_open);
+        assert_eq!(
+            app.tabs.active().unwrap().custom_title(),
+            Some("build watch")
+        );
+        assert!(app.session_save_pending, "rename persists via session file");
+        app.open_rename();
+        assert_eq!(
+            app.rename_query, "build watch",
+            "prefilled with current name"
+        );
+        app.rename_query = String::new();
+        app.commit_rename();
+        assert_eq!(app.tabs.active().unwrap().custom_title(), None);
+        // Screenshot-QA state drives the same fields.
+        let mut app = test_app();
+        assert!(app.apply_render_state("rename-tab"));
+        assert!(app.rename_open);
+        assert_eq!(app.rename_query, "build watch");
+    }
+
+    #[test]
+    fn regex_find_matches_and_pattern_error_surfaces() {
+        let mut app = test_app();
+        assert!(app.apply_render_state("find-regex"));
+        assert!(app.find_regex);
+        assert_eq!(app.find_matches.len(), 2);
+        assert!(app.find_error.is_none());
+        app.find_query = "(abc".into();
+        app.refresh_find(true);
+        assert!(app.find_matches.is_empty());
+        assert!(
+            app.find_error
+                .as_deref()
+                .unwrap()
+                .contains("unterminated group"),
+            "{:?}",
+            app.find_error
+        );
+        // Toggling regex off returns to literal matching.
+        app.activate("find-regex", 100, 30);
+        assert!(!app.find_regex);
+        assert!(app.find_error.is_none());
+    }
+
+    #[test]
+    fn copy_last_command_output_honest_without_marks() {
+        let mut app = test_app();
+        app.copy_last_command_output();
+        assert!(app.pending_copy.is_none());
+        assert!(app.notice.as_deref().unwrap().contains("shell integration"));
+        let tab = app.tabs.active_mut().unwrap();
+        tab.feed_output(b"\x1b[3J\x1b[2J\x1b[H");
+        tab.feed_output(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07built ok\r\n\x1b]133;D;0\x07",
+        );
+        app.copy_last_command_output();
+        assert!(app.pending_copy.as_deref().unwrap().contains("built ok"));
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("Copied command output"));
     }
 
     #[test]
