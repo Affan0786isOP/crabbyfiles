@@ -33,7 +33,7 @@ Pre-release **0.2.0** in development; latest published release is **0.1.3**
 are merged on `main`, each with a standalone-app manifest
 (`apps/<slug>/app.toml`) — **standalone downloads and signing are still
 pending**, so today you get the published CrabbyFiles release or build the
-suite from source. The agent API catalog carries **482 typed actions**;
+suite from source. The agent API catalog carries **504 typed actions**;
 the workspace has **51 crates** and **1,900+ screenshots** in
 [`screenshots/`](screenshots/README.md), organized by OS function and
 verified in Light, Dark and Glass. Real-Mac, Wayland-compositor and
@@ -414,7 +414,7 @@ development (ISO boot-tested); compatibility via Proton/Wine and seamless
 VM fallback is planned; an own Rust kernel is long-term research, sequenced
 last and never blocking launch.
 
-Agents operate Crabby through **482 typed actions** — semantic operations
+Agents operate Crabby through **504 typed actions** — semantic operations
 with verification, not screenshot-clicking — behind deny-by-default
 permissions, host-owned sessions, confirmation tokens bound to plans,
 audit logs and undo. See [docs/AGENT_API.md](docs/AGENT_API.md) and
@@ -484,7 +484,7 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map (50 workspace crates), dependency policy, honest status
 - `docs/AGENT_API.md` — agent-native semantic API (deny-by-default registry)
-- `screenshots/README.md` — 1988 screenshots organized by OS function
+- `screenshots/README.md` — 1991 screenshots organized by OS function
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine

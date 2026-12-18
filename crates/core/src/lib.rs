@@ -11,6 +11,8 @@
 //! - [`grouping`]: Explorer group-by buckets (name/type/size/date/extension),
 //!   collapsed-group state, multi-key sort specs, structured filter queries,
 //!   selection summaries
+//! - [`checksum`]: SHA-256 manifest (`SHA256SUMS`) create/verify,
+//!   GNU/BSD format interop, traversal/symlink-safe verification
 //! - [`namecheck`]: filename portability audit (Windows reserved
 //!   names, invalid chars, trailing dots/spaces, case collisions,
 //!   component/path length) with safe-rename suggestions
@@ -67,6 +69,7 @@
 pub mod agent;
 pub mod archive;
 pub mod bzip2;
+pub mod checksum;
 pub mod containers;
 pub mod duplicates;
 pub mod entry;
@@ -210,6 +213,12 @@ pub use tar::{
     extract_tar, extract_tar_gz, extract_tar_gz_with_report, extract_tar_with_report, gunzip, gzip,
     gzip_filename, gzip_mtime, is_gzip, list_tar, list_tar_gz, looks_like_tar, read_tar_entry,
     write_tar_file, write_tar_gz_file, TarEntry, TarKind, TarWriter,
+};
+pub use checksum::{
+    build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
+    verify_manifest, ManifestBuild, ManifestEntry, ManifestError, ManifestOptions,
+    ManifestParse, SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport,
+    VerifyStatus, MANIFEST_CANDIDATES, MANIFEST_NAME,
 };
 pub use namecheck::{
     audit_name, audit_names, audit_tree, suggest_safe_name, windows_equivalence_key, NameAudit,

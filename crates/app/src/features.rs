@@ -108,6 +108,8 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("duplicates", "cmd.duplicates", ""),
     ("treemap", "cmd.treemap", ""),
     ("name-audit", "cmd.name_audit", ""),
+    ("checksum-create", "cmd.checksum_create", ""),
+    ("checksum-verify", "cmd.checksum_verify", ""),
     ("nearby", "cmd.nearby", ""),
     ("nearby-receiver", "cmd.nearby_receiver", ""),
     ("new-folder", "cmd.new_folder", "Ctrl+Shift+N"),
@@ -1478,6 +1480,8 @@ impl App {
             "duplicates" => self.open_duplicates(),
             "treemap" => self.open_treemap(),
             "name-audit" => self.run_name_audit(),
+            "checksum-create" => self.run_checksum_create(),
+            "checksum-verify" => self.run_checksum_verify(),
             "nearby" => self.open_nearby(),
             "nearby-receiver" => {
                 let status = self.nearby_net.toggle_receiver();
@@ -2246,6 +2250,125 @@ impl App {
                 ("scanned", &scanned),
                 ("detail", &detail),
             ],
+        );
+    }
+    /// Create a `SHA256SUMS` manifest for the current folder
+    /// (Explorer Leap-8): bounded recursive SHA-256 of every
+    /// regular file, GNU `sha256sum` format so the file verifies
+    /// anywhere. Never overwrites an existing manifest and never
+    /// writes a truncated (partial-coverage) one; skipped entries
+    /// (hidden/symlink/special/unreadable) are counted in the
+    /// status instead of silently omitted.
+    pub(crate) fn run_checksum_create(&mut self) {
+        let dir = self.tab_ref().current.clone();
+        let manifest_path = dir.join(crabby_core::MANIFEST_NAME);
+        if manifest_path.symlink_metadata().is_ok() {
+            self.tab().status = i18n::t("checksum.exists");
+            return;
+        }
+        let build = crabby_core::build_manifest(
+            &dir,
+            &crabby_core::ManifestOptions {
+                max_files: 50_000,
+                exclude: Some(manifest_path.clone()),
+                ..crabby_core::ManifestOptions::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        if build.truncated {
+            self.tab().status = i18n::t("checksum.truncated");
+            return;
+        }
+        if build.entries.is_empty() {
+            self.tab().status = i18n::t("checksum.empty");
+            return;
+        }
+        let text = crabby_core::format_manifest(&build.entries);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&manifest_path)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            });
+        match written {
+            Ok(()) => {
+                let count = i18n::fmt_int(build.entries.len() as i64);
+                self.tab().status = if build.skipped.is_empty() {
+                    i18n::tf("checksum.created", &[("count", &count)])
+                } else {
+                    let skipped = i18n::fmt_int(build.skipped.len() as i64);
+                    i18n::tf(
+                        "checksum.created_skipped",
+                        &[("count", &count), ("skipped", &skipped)],
+                    )
+                };
+                self.reload();
+            }
+            Err(e) => {
+                let detail = e.to_string();
+                self.tab().status = i18n::tf("checksum.write_failed", &[("detail", &detail)]);
+            }
+        }
+    }
+    /// Verify the current folder against its checksum manifest
+    /// (Explorer Leap-8): a selected manifest file wins, otherwise
+    /// the conventional name in the folder. Read-only; reports
+    /// OK/failed counts plus the first failures. Malformed or
+    /// unsafe manifest lines count as failures, never as passes.
+    pub(crate) fn run_checksum_verify(&mut self) {
+        let dir = self.tab_ref().current.clone();
+        let selected_manifest = self
+            .selected_entries()
+            .into_iter()
+            .find(|e| !e.is_dir && crabby_core::is_manifest_name(&e.name))
+            .map(|e| e.path.clone());
+        let Some(manifest_path) = selected_manifest.or_else(|| crabby_core::find_manifest(&dir))
+        else {
+            self.tab().status = i18n::t("checksum.none");
+            return;
+        };
+        // Bound the read: a manifest is a text index, not a blob.
+        let text = std::fs::metadata(&manifest_path)
+            .ok()
+            .filter(|m| m.len() <= 16 * 1024 * 1024)
+            .and_then(|_| std::fs::read_to_string(&manifest_path).ok());
+        let Some(text) = text else {
+            let detail = manifest_path.display().to_string();
+            self.tab().status = i18n::tf("checksum.unreadable", &[("detail", &detail)]);
+            return;
+        };
+        let parse = crabby_core::parse_manifest(&text);
+        let root = manifest_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| dir.clone());
+        let report = crabby_core::verify_manifest(
+            &root,
+            &parse.entries,
+            &crabby_core::VerifyOptions::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let ok = i18n::fmt_int(report.ok_count() as i64);
+        let failed_total = report.failed_count() + parse.errors.len();
+        if failed_total == 0 && report.is_clean() {
+            self.tab().status = i18n::tf("checksum.clean", &[("count", &ok)]);
+            return;
+        }
+        let mut examples = report.failure_examples(3);
+        for error in &parse.errors {
+            if examples.len() >= 3 {
+                break;
+            }
+            examples.push(format!("line {}: {}", error.line, error.reason));
+        }
+        let detail = examples.join("; ");
+        let failed = i18n::fmt_int(failed_total as i64);
+        self.tab().status = i18n::tf(
+            "checksum.failed",
+            &[("ok", &ok), ("failed", &failed), ("detail", &detail)],
         );
     }
     pub(crate) fn open_treemap(&mut self) {
