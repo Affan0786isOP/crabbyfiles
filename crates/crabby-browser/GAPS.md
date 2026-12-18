@@ -18,9 +18,10 @@ what is real today; this file is the owed list.
   extensions, no sync account, no password manager.
 
 ## Localization / accessibility
-- Chrome i18n is partial: 104 keys en/es/fr/de/ar (print,
+- Chrome i18n is partial: 115 keys en/es/fr/de/ar (print,
   start, manager empty states/search hints, settings
-  descriptions wired); engine/error text, page content and
+  descriptions, reading-list page/menu wired); engine/error
+  text, page content and
   long dynamic status strings remain English (fallback,
   labeled in the settings language row).
 - Mirrored RTL chrome layout owed: Arabic sets RTL tab order
@@ -36,8 +37,16 @@ what is real today; this file is the owed list.
   argument yet (`%u` owed with the handler decision).
 - Agent catalog wiring owed for Leap-2 facade verbs
   (`health`, `activate_tab`, `toggle_pin_tab`,
-  `restore_closed_tab`) in `crates/crabby-agent` (shared
-  lane); facade methods + gating/audit are in and tested.
+  `restore_closed_tab`) and Leap-5 reading-list verbs
+  (`list_reading_list`, `save_reading_item`,
+  `set_reading_item_read`, `remove_reading_item`,
+  `clear_read_reading_items`) in `crates/crabby-agent`
+  (shared lane); facade methods + gating/audit are in and
+  tested.
+- Address-bar suggestions cover bookmarks + history only;
+  reading-list items are not suggested yet. Reading-list
+  tags/notes are model/agent-visible but have no shell
+  editor yet (save-for-later stores title/URL only).
 - Download resume is a verified model, not yet a streaming
   fetch: validators (ETag/Last-Modified), Range/If-Range
   resume planning, 206-vs-200 verdicts, bounded retry and

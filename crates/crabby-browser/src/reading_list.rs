@@ -12,10 +12,11 @@
 //! profile layer can store; parsing never panics on hostile
 //! input and drops invalid lines instead of failing whole.
 //!
-//! Honest limits: this is the tested model. Shell UI
-//! (toolbar button, internal page), profile persistence
-//! wiring, and agent verbs are follow-ups, noted in the
-//! crate README; nothing here fetches or renders a page.
+//! Wired end to end since Leap-5: shell UI
+//! (`crabby://reading-list`, menu save-for-later), profile
+//! persistence (reading block in profile.txt), and agent
+//! verbs. Nothing here fetches or renders a page; opening an
+//! item navigates the shell like any other link.
 
 use crate::library::{clean_display_text, storable_url};
 

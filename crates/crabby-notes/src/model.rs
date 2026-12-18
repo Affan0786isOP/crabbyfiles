@@ -82,6 +82,45 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// A per-note reminder: when it comes due (Unix seconds) and
+/// whether the user has marked it done. One reminder per note
+/// (setting a new one replaces it); done reminders stay on the
+/// note so the history of "I dealt with this" is visible and
+/// undoable, but they leave the Reminders view and never count
+/// as overdue. Reminders are in-app only: the app has no
+/// background daemon, so nothing fires while it is closed —
+/// overdue reminders surface in the Reminders view, the sidebar
+/// badge and the note card on next launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reminder {
+    pub at: i64,
+    pub done: bool,
+}
+
+/// Where a note's reminder stands relative to `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReminderState {
+    None,
+    /// Pending and due in the future.
+    Upcoming,
+    /// Pending and due within the next 24 hours (includes due
+    /// earlier today): the "act soon" band.
+    DueSoon,
+    /// Pending and past due by more than the due-soon band's
+    /// start, i.e. `at <= now` outside today. Precisely:
+    /// `at < now` and not DueSoon.
+    Overdue,
+    Done,
+}
+
+/// Sane reminder range: 1970-01-01 ..= 2100-01-01 UTC. Anything
+/// outside is a corrupt record / hostile input, not a reminder.
+pub const MAX_REMINDER_AT: i64 = 4_102_444_800;
+
+pub fn valid_reminder_at(at: i64) -> bool {
+    (0..=MAX_REMINDER_AT).contains(&at)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub id: Id,
@@ -98,6 +137,7 @@ pub struct Note {
     pub created_at: i64,
     pub updated_at: i64,
     pub attachments: Vec<Attachment>,
+    pub reminder: Option<Reminder>,
 }
 
 impl Note {
@@ -121,6 +161,24 @@ impl Note {
 
     pub fn word_count(&self) -> usize {
         markdown::word_count(&self.body)
+    }
+
+    pub fn reminder_state(&self, now: i64) -> ReminderState {
+        match self.reminder {
+            None => ReminderState::None,
+            Some(r) if r.done => ReminderState::Done,
+            Some(r) if r.at < now && r.at.div_euclid(86_400) < now.div_euclid(86_400) => {
+                ReminderState::Overdue
+            }
+            Some(r) if r.at <= now + 86_400 => ReminderState::DueSoon,
+            Some(_) => ReminderState::Upcoming,
+        }
+    }
+
+    /// True when a pending reminder is past due (due-soon band
+    /// included once the instant has passed).
+    pub fn reminder_overdue(&self, now: i64) -> bool {
+        matches!(self.reminder, Some(r) if !r.done && r.at < now)
     }
 }
 
@@ -293,6 +351,8 @@ pub fn normalize_tag(raw: &str) -> String {
 pub enum View {
     All,
     Pinned,
+    /// Live notes with a pending reminder, soonest due first.
+    Reminders,
     Unfiled,
     Notebook(Id),
     Tag(String),
@@ -305,6 +365,7 @@ impl View {
         match self {
             View::All => "All Notes".into(),
             View::Pinned => "Pinned".into(),
+            View::Reminders => "Reminders".into(),
             View::Unfiled => "Unfiled".into(),
             View::Notebook(id) => store
                 .notebook(*id)
@@ -323,6 +384,7 @@ impl View {
             _ if note.trashed || note.archived => false,
             View::All => true,
             View::Pinned => note.pinned,
+            View::Reminders => matches!(note.reminder, Some(r) if !r.done),
             View::Unfiled => note.notebook_id.is_none(),
             View::Notebook(id) => note.notebook_id == Some(*id),
             View::Tag(tag) => note.tags.iter().any(|t| t == tag),
@@ -482,6 +544,9 @@ pub struct LibraryStats {
     pub attachments: usize,
     pub attachment_bytes: u64,
     pub revisions: usize,
+    /// Live notes with a pending / done reminder.
+    pub reminders_pending: usize,
+    pub reminders_done: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -581,6 +646,7 @@ impl Store {
             created_at: now,
             updated_at: now,
             attachments: Vec::new(),
+            reminder: None,
         });
         id
     }
@@ -971,6 +1037,8 @@ impl Store {
         copy.title = format!("{} copy", copy.display_title());
         copy.pinned = false;
         copy.trashed = false;
+        // A duplicate must not double-fire the same reminder.
+        copy.reminder = None;
         copy.created_at = now;
         copy.updated_at = now;
         // Attachment metadata is copied; ids are re-allocated so the
@@ -981,6 +1049,104 @@ impl Store {
         let new_id = copy.id;
         self.notes.push(copy);
         Some(new_id)
+    }
+
+    // ----- reminders -----
+
+    /// Set (or replace) a note's reminder. Refused for a
+    /// missing/trashed note or an out-of-range instant; a fresh
+    /// reminder is always pending. Does not snapshot a revision:
+    /// a reminder is scheduling metadata, not content (like pin).
+    pub fn set_reminder(&mut self, id: Id, at: i64, now: i64) -> bool {
+        if !valid_reminder_at(at) {
+            return false;
+        }
+        match self.note_mut(id) {
+            Some(n) if !n.trashed => {
+                n.reminder = Some(Reminder { at, done: false });
+                n.updated_at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Remove a note's reminder entirely. False when there was
+    /// none (so callers can report honestly).
+    pub fn clear_reminder(&mut self, id: Id, now: i64) -> bool {
+        match self.note_mut(id) {
+            Some(n) if n.reminder.is_some() => {
+                n.reminder = None;
+                n.updated_at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Mark a reminder done / not done. False when the note has
+    /// no reminder or is already in that state.
+    pub fn set_reminder_done(&mut self, id: Id, done: bool, now: i64) -> bool {
+        match self.note_mut(id) {
+            Some(n) => match n.reminder {
+                Some(r) if r.done != done => {
+                    n.reminder = Some(Reminder { done, ..r });
+                    n.updated_at = now;
+                    true
+                }
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Push a pending reminder `seconds` later, counted from
+    /// whichever is later of its due time and `now` (snoozing an
+    /// overdue reminder by a day means tomorrow, not yesterday
+    /// plus a day). Returns the new due instant.
+    pub fn snooze_reminder(&mut self, id: Id, seconds: i64, now: i64) -> Option<i64> {
+        if seconds <= 0 {
+            return None;
+        }
+        let note = self.note_mut(id)?;
+        let r = note.reminder.filter(|r| !r.done)?;
+        let at = r.at.max(now).saturating_add(seconds);
+        if !valid_reminder_at(at) {
+            return None;
+        }
+        note.reminder = Some(Reminder { at, done: false });
+        note.updated_at = now;
+        Some(at)
+    }
+
+    /// Pending reminders on live notes, soonest due first:
+    /// `(note, state)` pairs for the Reminders view / agent list.
+    pub fn pending_reminders(&self, now: i64) -> Vec<(&Note, ReminderState)> {
+        self.list(&View::Reminders)
+            .into_iter()
+            .map(|n| (n, n.reminder_state(now)))
+            .collect()
+    }
+
+    /// `(overdue, due_soon, upcoming)` pending-reminder counts
+    /// on live notes, for the sidebar badge / health line.
+    pub fn reminder_counts(&self, now: i64) -> (usize, usize, usize) {
+        let (mut overdue, mut soon, mut upcoming) = (0, 0, 0);
+        for (note, state) in self.pending_reminders(now) {
+            match state {
+                ReminderState::Overdue => overdue += 1,
+                ReminderState::DueSoon => {
+                    if note.reminder_overdue(now) {
+                        overdue += 1;
+                    } else {
+                        soon += 1;
+                    }
+                }
+                ReminderState::Upcoming => upcoming += 1,
+                _ => {}
+            }
+        }
+        (overdue, soon, upcoming)
     }
 
     /// Flip a checklist item inside the note body.
@@ -1129,6 +1295,11 @@ impl Store {
                 if note.notebook_id.is_none() {
                     stats.unfiled += 1;
                 }
+                match note.reminder {
+                    Some(r) if r.done => stats.reminders_done += 1,
+                    Some(_) => stats.reminders_pending += 1,
+                    None => {}
+                }
             }
             stats.words += note.word_count();
             let (done, total) = note.checklist_progress();
@@ -1158,6 +1329,19 @@ impl Store {
         } else {
             Default::default()
         };
+        if matches!(view, View::Reminders) {
+            // Due order is the point of this view; the Organize
+            // sort order and pinning do not reorder it.
+            out.sort_by(|a, b| {
+                a.reminder
+                    .map(|r| r.at)
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.reminder.map(|r| r.at).unwrap_or(i64::MAX))
+                    .then(a.display_title().cmp(b.display_title()))
+                    .then(a.id.cmp(&b.id))
+            });
+            return out;
+        }
         out.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
@@ -1229,6 +1413,9 @@ pub fn demo_store(now: i64) -> Store {
     );
     s.add_tag(groceries, "home", now - 7_200);
     s.add_tag(groceries, "demo", now - 7_200);
+    // Demo reminders: one overdue, one due soon, one upcoming,
+    // so the Reminders view/badge show every state.
+    s.set_reminder(groceries, now - 86_400, now - 7_200);
 
     let meeting = s.create_note(
         "Release checklist (demo)",
@@ -1238,6 +1425,7 @@ pub fn demo_store(now: i64) -> Store {
     );
     s.add_tag(meeting, "release", now - 86_400);
     s.add_tag(meeting, "demo", now - 86_400);
+    s.set_reminder(meeting, now + 3 * 3_600, now - 86_400);
 
     let idea = s.create_note(
         "Idea: reading queue (demo)",
@@ -1247,6 +1435,7 @@ pub fn demo_store(now: i64) -> Store {
     );
     s.add_tag(idea, "reading", now - 172_800);
     s.add_tag(idea, "demo", now - 172_800);
+    s.set_reminder(idea, now + 3 * 86_400, now - 172_800);
 
     let archived = s.create_note(
         "Old packing list (demo)",
@@ -1662,5 +1851,54 @@ mod tests {
         assert_eq!(stats.notebooks, 1);
         assert!(stats.words > 0);
         assert!(stats.checklist_total >= 4);
+    }
+
+    #[test]
+    fn reminders_lifecycle_view_and_counts() {
+        let now = 1_767_744_000; // 2026-12-15 12:00 UTC-ish
+        let mut s = Store::new();
+        let a = s.create_note("Overdue", "x", None, now);
+        let b = s.create_note("Soon", "x", None, now);
+        let c = s.create_note("Later", "x", None, now);
+        let d = s.create_note("Done", "x", None, now);
+        assert!(s.set_reminder(a, now - 2 * 86_400, now));
+        assert!(s.set_reminder(b, now + 3_600, now));
+        assert!(s.set_reminder(c, now + 5 * 86_400, now));
+        assert!(s.set_reminder(d, now - 86_400, now));
+        assert!(s.set_reminder_done(d, true, now));
+        assert!(!s.set_reminder_done(d, true, now), "already done");
+        // Due order, done excluded, pinned does not reorder.
+        s.set_pinned(c, true);
+        let ids: Vec<Id> = s.list(&View::Reminders).iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![a, b, c]);
+        assert_eq!(s.reminder_counts(now), (1, 1, 1));
+        assert_eq!(
+            s.note(a).unwrap().reminder_state(now),
+            ReminderState::Overdue
+        );
+        assert_eq!(
+            s.note(b).unwrap().reminder_state(now),
+            ReminderState::DueSoon
+        );
+        assert_eq!(
+            s.note(c).unwrap().reminder_state(now),
+            ReminderState::Upcoming
+        );
+        assert_eq!(s.note(d).unwrap().reminder_state(now), ReminderState::Done);
+        // Snooze overdue counts from now; done cannot snooze.
+        assert_eq!(s.snooze_reminder(a, 86_400, now), Some(now + 86_400));
+        assert_eq!(s.snooze_reminder(d, 86_400, now), None);
+        // Range + trash guards; duplicate drops the reminder.
+        assert!(!s.set_reminder(a, -1, now));
+        assert!(!s.set_reminder(a, MAX_REMINDER_AT + 1, now));
+        let copy = s.duplicate_note(b, now).unwrap();
+        assert_eq!(s.note(copy).unwrap().reminder, None);
+        s.trash(b, now);
+        assert!(!s.set_reminder(b, now + 60, now), "trashed refused");
+        assert!(s.clear_reminder(c, now));
+        assert!(!s.clear_reminder(c, now), "nothing to clear");
+        let stats = s.stats();
+        assert_eq!(stats.reminders_pending, 1); // a (b trashed, c cleared)
+        assert_eq!(stats.reminders_done, 1);
     }
 }

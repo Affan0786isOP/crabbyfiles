@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 469-action catalog stays host-side (registry.descriptors;
+    // 455-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -315,23 +315,13 @@ fn suite_actions_and_registry_listing() {
     // recount 2026-12-17 chief 22:11 EST: stale 414/422/435 pins
     // measured 439, +1 browser.retry_download and +3 Clock Leap-2
     // reads upcoming_alarms/city_transitions/focus_plan wired
-    // here = 449; +3 Search explain/facets/query_grouped,
-    // +5 Browser reading-list verbs, +1 store.history wired
-    // (catalogued by the facade, previously missing from the
-    // adapter table) = 462; +2 mail sieve_preview/
-    // generate_sieve_from_rules and +1 calendar search_journal
-    // wired the same way (facade-catalogued, missing from the
-    // adapter tables) = 465; +2 PDF Leap-3 list_pages/
-    // organize_pages (wired on main; media quartet adapter
-    // wiring restored in this merge after main dropped it)
-    // = 467; +1 archive.convert (Archive Leap-3) and +1
-    // terminal search_tab (Terminal Leap-3), both landed on
-    // main since the branch base = 469 measured at landing
-    // 2026-12-18), and
+    // here = 451, +4 Notes Leap-3 reminder verbs
+    // list_reminders/set_reminder/clear_reminder/set_reminder_done
+    // = 455), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 469);
-    assert!(list.len() < 469);
+    assert_eq!(reg.descriptors().len(), 455);
+    assert!(list.len() < 455);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -355,7 +345,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (469): auth/login/lock control verbs
+    // Host-side catalog (455): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {

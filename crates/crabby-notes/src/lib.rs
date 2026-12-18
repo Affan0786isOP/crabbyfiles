@@ -32,7 +32,7 @@ pub mod sync;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    NoteSummary, RevisionSummary, SearchHit as AgentSearchHit,
+    NoteSummary, ReminderSummary, RevisionSummary, SearchHit as AgentSearchHit,
 };
 pub use attachments::{
     audit as audit_attachments, embed_markdown, referenced_paths, safe_file_name, sha256_hex,
@@ -48,9 +48,9 @@ pub use links::{
 };
 pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
 pub use model::{
-    demo_store, diff_bodies, Attachment, Id, LibraryStats, Note, NoteRevision, NoteTemplate,
-    Notebook, RevisionDiff, SortOrder, Store, TagChangeReport, View, MAX_REVISIONS_PER_NOTE,
-    REVISION_COALESCE_SECONDS,
+    demo_store, diff_bodies, valid_reminder_at, Attachment, Id, LibraryStats, Note, NoteRevision,
+    NoteTemplate, Notebook, Reminder, ReminderState, RevisionDiff, SortOrder, Store,
+    TagChangeReport, View, MAX_REMINDER_AT, MAX_REVISIONS_PER_NOTE, REVISION_COALESCE_SECONDS,
 };
 pub use persist::{
     deserialize_store, export_all_markdown, export_all_markdown_with_attachments,

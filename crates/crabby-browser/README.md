@@ -416,8 +416,8 @@ transport layer.
   size-bounded with `.bak` fallback and saves owner-only
   (0600, no tmp-symlink follow). Clear-on-exit now actually
   clears history, cookies, cache and site storage and resets
-  the session, as the settings row promises (bookmarks,
-  settings and the downloads list stay).
+  the session, as the settings row promises (bookmarks, the
+  reading list, settings and the downloads list stay).
 - **Downloads**: multiple `Content-Disposition` headers cannot
   mask an attachment; executable-warning set widened (hta/lnk/
   reg/cpl/msc/... and double-extension spoofs); the writer
@@ -431,17 +431,31 @@ transport layer.
   history-search queries, audit ring capped at 1,000 with a
   dropped count, tab/input caps, bookmarks store the resolved
   URL never raw input.
-- **i18n**: 104 chrome keys en/es/fr/de/ar (was 63), wiring
+- **i18n**: 115 chrome keys en/es/fr/de/ar (was 104), wiring
   print dialog, start page, history/bookmarks/downloads empty
-  states and search hints, settings descriptions and common
-  status strings. Deeper engine/error text still falls back
-  to English (labeled); mirrored RTL chrome still owed.
+  states and search hints, settings descriptions, common
+  status strings, and the reading-list page/menu. Deeper
+  engine/error text still falls back to English (labeled);
+  mirrored RTL chrome still owed.
 
-- **Reading list (Browser Leap-4)**: `reading_list` model —
-  save-for-later with normalized-URL dedupe/refresh, read
-  state, tags with counts, notes, search, clear-read, and a
-  bounded escaped line-format serialization that drops
-  hostile lines. Same storage discipline as history/bookmarks
-  (http/https/file only, credentials/`data:`/`javascript:`
-  refused). Model only: shell UI, profile persistence wiring
-  and agent verbs are owed.
+- **Reading list (Browser Leap-4 model, Leap-5 wiring)**:
+  `reading_list` model — save-for-later with normalized-URL
+  dedupe/refresh, read state, tags with counts, notes,
+  search, clear-read, and a bounded escaped line-format
+  serialization that drops hostile lines. Same storage
+  discipline as history/bookmarks (http/https/file only,
+  credentials/`data:`/`javascript:` refused). Leap-5 wires it
+  end to end: `crabby://reading-list` internal page (search,
+  unread count, mark read/unread, remove, clear-read; opening
+  an item marks it read), menu Save for later + Reading list
+  (Ctrl+Shift+L), profile persistence as a `reading-begin`/
+  `reading-end` block in profile.txt (old files load with an
+  empty list; empty list writes no block), clear-data and
+  clear-on-exit keep it like bookmarks, and agent verbs
+  `list_reading_list` / `save_reading_item` /
+  `set_reading_item_read` / `remove_reading_item` /
+  `clear_read_reading_items` (confirmation-gated, audited,
+  clear-read always confirmed; counts in `health()`). Suite
+  catalog wiring in `crabby-agent` is the integration step.
+  Address-bar suggestions do not include reading-list items
+  yet.

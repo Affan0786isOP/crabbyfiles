@@ -1,9 +1,9 @@
 # Crabby Notes
 
 Standalone notes app for the Crabby suite: notebooks, tags,
-pin/archive/trash, markdown notes with checklists, full-text
-search, attachment metadata, local persistence and markdown
-import/export — on the shared Crabby UI engine (own
+pin/archive/trash, per-note reminders, markdown notes with
+checklists, full-text search, attachment metadata, local
+persistence and markdown import/export — on the shared Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks, no
 webview, no new dependencies, no emojis).
 
@@ -27,7 +27,8 @@ change.
 ## Window
 
 Windows-familiar three-pane layout — navy navigation pane
-(Library / Notebooks / Tags / Archived / Trash), note-card list
+(Library incl. Reminders / Notebooks / Tags / Archived /
+Trash), note-card list
 with search, paper editor — in Light, Dark and Glass themes. In
 Glass only the chrome is translucent; the editor paper stays
 opaque. Icons are drawn vector shapes; the crab mark is drawn,
@@ -40,7 +41,9 @@ not an image or emoji.
   filters `is:pinned|archived|unfiled`, `has:attachment|image|
   checklist|incomplete-checklist|link`, `notebook:<name-or-id>`,
   `before:`/`after:` and `created-before:`/`created-after:`
-  dates, `words:>N` comparisons, AND semantics).
+  dates, `has:reminder`, `is:reminder-done`,
+  `due-before:`/`due-after:` reminder dates, `words:>N`
+  comparisons, AND semantics).
 - Search results are ranked and show the match snippet and
   score on each card.
 - Organize chip (Ctrl+O) opens the organize inspector: list
@@ -54,6 +57,19 @@ not an image or emoji.
   (two-click; its notes become Unfiled, never deleted), and a
   library-health line (live notes, words, broken links,
   orphans).
+- Reminders: one per note (due instant + done flag). The
+  Reminders sidebar view lists pending reminders soonest-due
+  first with overdue/due-soon counts; cards show the due time
+  (red when overdue). The Remind chip (Ctrl+R) opens the
+  inspector: presets (in 1 hour / tomorrow / next week),
+  snooze 1 day, mark done/not done, clear, and every pending
+  reminder click-to-open. Due times are labelled UTC (the app
+  has no timezone database; presets are relative to now).
+  Reminders are in-app only — there is no background daemon,
+  so nothing alerts while Notes is closed; overdue reminders
+  wait in the view/badge on next launch. Done reminders stay
+  on the note (visible, reopenable) but leave the view;
+  duplicating a note does not copy its reminder.
 - History / Links / Library chips (Ctrl+H/L/E) open inspector
   panels: revision history with restore / restore-as-copy /
   pin / snapshot (restoring a revision whose title differs
@@ -85,14 +101,16 @@ not an image or emoji.
   `crabby-notes-import/` beside the store), and any sync
   folder path (empty = `crabby-notes-sync/` beside the
   store). Enter in either field runs it. `--locale
-  en|fr|de|es` localizes the chrome (70-key catalog: sidebar,
+  en|fr|de|es` localizes the chrome (84-key catalog: sidebar,
   search, editor actions, all inspector panels including
-  Organize); note content is never translated.
+  Organize and Remind); note content is never translated.
 
 ## Core (`src/lib.rs`)
 
 - `model` — `Store`, `Note`, `Notebook`, `Attachment` metadata,
-  views, lifecycle, tag normalisation plus store-wide tag
+  views (incl. Reminders, due-ordered), lifecycle, reminders
+  (set/clear/done/snooze, overdue/due-soon/upcoming states and
+  counts, range-validated), tag normalisation plus store-wide tag
   rename (merge-aware) / delete, sort orders, note templates,
   library stats, checklist progress, revision history
   (auto-snapshot before each edit session, coalesced over
@@ -116,9 +134,10 @@ not an image or emoji.
 - `search` — inverted index with field-weighted ranking and
   snippets; trashed notes excluded, archived flagged.
 - `persist` — strict line-oriented store format (v2, with
-  revision records, exact per-tag records and validated
-  revision-attachment records; v1 files and older v2 files
-  without revision attachments still load) with atomic private save / bounded load, record and
+  revision records, exact per-tag records, validated
+  revision-attachment records and optional validated
+  `note-reminder` records; v1 files and older v2 files
+  without revision attachments / reminders still load) with atomic private save / bounded load, record and
   field caps, duplicate-record and unsafe-attachment
   rejection; markdown export with front matter (`create_new`
   0600, never overwrites or follows planted symlinks,
@@ -133,7 +152,7 @@ not an image or emoji.
   sync-state sidecar beside the store. No network protocol
   and no app-level encryption of the folder (see
   `SYNC_DESIGN.md` limits).
-- `i18n` — En/Fr/De/Es chrome catalog (70 keys),
+- `i18n` — En/Fr/De/Es chrome catalog (84 keys),
   completeness-tested.
 - `agent` — semantic facade: metadata reads, audited body reads
   behind their own permission, create/update/tag/trash/restore
@@ -147,7 +166,11 @@ not an image or emoji.
   totals withheld without the body grant), `list_templates`,
   `rename_tag` / `delete_tag`, `delete_notebook` (notes
   unfile), `move_note`, `duplicate_note`,
-  `create_from_template` — all wired into the suite agent bus
+  `create_from_template`, and reminder verbs `list_reminders`
+  (metadata only, titles like `list_notes`), `set_reminder`,
+  `clear_reminder`, `set_reminder_done` (confirmed control,
+  refused on trashed notes, exact-undo tokens on the bus) —
+  all wired into the suite agent bus
   (`crabby-agent` notes section) with undo tokens where an
   exact inverse exists.
 - `png` — dependency-free PNG writer for headless screenshot QA.
@@ -190,6 +213,10 @@ a network service or MCP endpoint.
 
 ## Not yet (honest stubs)
 
+- Reminders do not fire while the app is closed (no daemon /
+  OS notification integration) and there is no repeat/recurrence
+  or custom date-time picker (presets + snooze in the GUI;
+  arbitrary instants via the agent `set_reminder` verb).
 - No network sync protocol (folder transport only, folder not
   encrypted by the app; see `SYNC_DESIGN.md`).
 - Organize move buttons cover Unfiled + the first three

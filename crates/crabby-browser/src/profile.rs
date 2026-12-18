@@ -1,5 +1,6 @@
-//! Browser profile persistence: history, bookmarks, downloads,
-//! privacy settings, session tabs and theme, in one versioned
+//! Browser profile persistence: history, bookmarks, reading
+//! list, downloads, privacy settings, session tabs and theme,
+//! in one versioned
 //! text file under the per-user data directory.
 //!
 //! Format (`profile.txt`, v1): one record per line, tab-separated,
@@ -8,8 +9,12 @@
 //! `bookmark<TAB>title<TAB>url<TAB>folder<TAB>added`,
 //! `download<TAB>url<TAB>filename<TAB>total<TAB>received<TAB>state<TAB>started`,
 //! `privacy<TAB><PrivacySettings config string, escaped>`,
-//! `theme<TAB>light|dark|glass`, and the session block verbatim
+//! `theme<TAB>light|dark|glass`, the reading-list block verbatim
+//! from [`ReadingList::serialize`] between
+//! `reading-begin`/`reading-end`, and the session block verbatim
 //! from [`Session::serialize`] between `session-begin`/`session-end`.
+//! Older files simply lack the reading block (empty list);
+//! older readers skip it as unknown lines.
 //!
 //! Saves are atomic (write `profile.txt.tmp`, fsync, rename; the
 //! previous file becomes `profile.txt.bak`). Loads are tolerant:
@@ -25,6 +30,7 @@ use std::path::{Path, PathBuf};
 use crate::library::{
     Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
 };
+use crate::reading_list::ReadingList;
 use crate::session::{Session, SiteZoom};
 use crate::tools::{PrivacySettings, ReaderPrefs};
 
@@ -36,6 +42,7 @@ pub const PROFILE_ENV: &str = "CRABBY_BROWSER_PROFILE";
 pub struct Profile {
     pub history: History,
     pub bookmarks: Bookmarks,
+    pub reading_list: ReadingList,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub session: Option<Session>,
@@ -193,6 +200,11 @@ impl Profile {
         for (host, zoom) in self.site_zoom.entries() {
             out.push_str(&format!("sitezoom\t{}\t{zoom:.2}\n", escape(host)));
         }
+        if !self.reading_list.is_empty() {
+            out.push_str("reading-begin\n");
+            out.push_str(&self.reading_list.serialize());
+            out.push_str("reading-end\n");
+        }
         if let Some(session) = &self.session {
             out.push_str("session-begin\n");
             out.push_str(&session.serialize());
@@ -208,7 +220,18 @@ impl Profile {
         let mut bookmarks: Vec<Bookmark> = Vec::new();
         let mut downloads: Vec<Download> = Vec::new();
         let mut session_block: Option<String> = None;
+        let mut reading_block: Option<String> = None;
         for line in text.lines() {
+            if let Some(block) = &mut reading_block {
+                if line == "reading-end" {
+                    profile.reading_list = ReadingList::deserialize(block);
+                    reading_block = None;
+                } else {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                continue;
+            }
             if let Some(block) = &mut session_block {
                 if line == "session-end" {
                     profile.session = Session::deserialize(block);
@@ -334,6 +357,10 @@ impl Profile {
                     }
                     _ => false,
                 },
+                "reading-begin" => {
+                    reading_block = Some(String::new());
+                    true
+                }
                 "session-begin" => {
                     session_block = Some(String::new());
                     true
@@ -431,6 +458,18 @@ mod tests {
         history.record("https://example.org/", "Org", 200);
         let mut bookmarks = Bookmarks::new();
         bookmarks.add("Docs", "https://example.com/docs", "Reading", 50);
+        let mut reading_list = ReadingList::new();
+        reading_list.save(
+            "https://example.com/article",
+            "Article",
+            &["rust"],
+            "later",
+            60,
+        );
+        let read_id = reading_list
+            .save("https://example.org/post", "Post", &[], "", 70)
+            .unwrap();
+        reading_list.mark_read(read_id, 80);
         let mut downloads = Downloads::new();
         let id = downloads.start("https://example.com/f.zip", Some(1000), 10);
         downloads.advance(id, 400);
@@ -439,6 +478,7 @@ mod tests {
         Profile {
             history,
             bookmarks,
+            reading_list,
             downloads,
             privacy: PrivacySettings::default(),
             session: Some(session),
@@ -462,6 +502,16 @@ mod tests {
         assert_eq!(restored.history.entries()[0].url, "https://example.org/");
         assert_eq!(restored.bookmarks.len(), 1);
         assert_eq!(restored.bookmarks.items()[0].folder, "Reading");
+        assert_eq!(restored.reading_list.len(), 2);
+        assert_eq!(restored.reading_list.unread_count(), 1);
+        let article = restored
+            .reading_list
+            .search("article")
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(article.tags, vec!["rust"]);
+        assert_eq!(article.note, "later");
         assert_eq!(restored.downloads.len(), 1);
         // Active at save time restores as Paused, never Active.
         assert_eq!(restored.downloads.items()[0].state, DownloadState::Paused);
@@ -474,6 +524,32 @@ mod tests {
         assert_eq!(restored.skipped_lines, 0);
         assert_eq!(restored.reader_prefs.font_px, 18.0);
         assert_eq!(restored.site_zoom.get("https://example.com/x"), Some(1.5));
+    }
+
+    #[test]
+    fn leap5_reading_block_old_file_and_hostile_block() {
+        // Pre-Leap-5 profile: no reading block, empty list.
+        let old = "# crabby-browser profile v1\n\
+                   history\thttps://ok.example/\tOK\t10\t1\n";
+        let profile = Profile::deserialize(old);
+        assert_eq!(profile.history.len(), 1);
+        assert!(profile.reading_list.is_empty());
+        assert_eq!(profile.skipped_lines, 0);
+        // Hostile block contents drop bad lines, keep good ones,
+        // and do not leak into the rest of the profile.
+        let text = "# crabby-browser profile v1\n\
+                    reading-begin\n\
+                    crabby-reading-list v1\n\
+                    1\t10\t-\thttps://ok.example/\tOK\t\t\n\
+                    2\t10\t-\tjavascript:alert(1)\tBad\t\t\n\
+                    reading-end\n\
+                    theme\tdark\n";
+        let profile = Profile::deserialize(text);
+        assert_eq!(profile.reading_list.len(), 1);
+        assert_eq!(profile.theme.as_deref(), Some("dark"));
+        assert_eq!(profile.skipped_lines, 0);
+        // Empty list writes no block (old readers see no change).
+        assert!(!Profile::default().serialize().contains("reading-begin"));
     }
 
     #[test]

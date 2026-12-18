@@ -1,5 +1,6 @@
 //! Semantic agent API: a UI-free facade over tabs, history,
-//! bookmarks, downloads and privacy settings for agents and
+//! bookmarks, reading list, downloads and privacy settings for
+//! agents and
 //! automation, following the suite pattern (crabby-clock /
 //! crabby-clipboard): explicit permissions, confirmation for
 //! state-changing control actions, and an audit entry for every
@@ -32,6 +33,7 @@
 //! see README.
 
 use crate::library::{Bookmark, Bookmarks, Download, Downloads, History, HistoryEntry};
+use crate::reading_list::{ReadingItem, ReadingList};
 use crate::session::{LoadState, NavEntry, Session};
 use crate::tools::{apply_clear, ClearReport, ClearSelection, DataStores, PrivacySettings};
 use crate::url::{parse_address, Address};
@@ -81,6 +83,8 @@ pub struct BrowserHealth {
     pub active_index: usize,
     pub recently_closed: usize,
     pub bookmarks: usize,
+    pub reading_items: usize,
+    pub reading_unread: usize,
     pub downloads_total: usize,
     pub downloads_active: usize,
     pub downloads_complete: usize,
@@ -156,6 +160,9 @@ pub struct AgentApi {
     pub session: Session,
     pub history: History,
     pub bookmarks: Bookmarks,
+    /// Save-for-later list. Hosts assign the profile's list
+    /// here; `new` starts empty so existing hosts keep working.
+    pub reading_list: ReadingList,
     pub downloads: Downloads,
     pub privacy: PrivacySettings,
     pub stores: DataStores,
@@ -177,6 +184,7 @@ impl AgentApi {
             session,
             history,
             bookmarks,
+            reading_list: ReadingList::new(),
             downloads,
             privacy,
             stores: DataStores::default(),
@@ -221,6 +229,8 @@ impl AgentApi {
             active_index: self.session.active_index(),
             recently_closed: self.session.recently_closed().len(),
             bookmarks: self.bookmarks.len(),
+            reading_items: self.reading_list.len(),
+            reading_unread: self.reading_list.unread_count(),
             downloads_total: self.downloads.len(),
             downloads_active: count(DownloadState::Active),
             downloads_complete: count(DownloadState::Complete),
@@ -277,6 +287,19 @@ impl AgentApi {
         self.read_gate()?;
         Ok(self
             .bookmarks
+            .search(query)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .cloned()
+            .collect())
+    }
+
+    /// Reading list is user-saved like bookmarks, so it sits
+    /// behind the ordinary read grant, not the history grant.
+    pub fn list_reading_list(&self, query: &str) -> Result<Vec<ReadingItem>, String> {
+        self.read_gate()?;
+        Ok(self
+            .reading_list
             .search(query)
             .into_iter()
             .take(MAX_RESULTS)
@@ -413,6 +436,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             info(
+                "list_reading_list",
+                "Search the reading list (saved pages, read state, tags)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
                 "list_downloads",
                 "List downloads and their state",
                 p.can_read,
@@ -495,6 +525,34 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "save_reading_item",
+                "Save a page to the reading list (dedupe by URL, marks unread)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_reading_item_read",
+                "Mark a reading-list item read or unread by id",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "remove_reading_item",
+                "Remove a reading-list item by id",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "clear_read_reading_items",
+                "Remove every read item from the reading list",
+                p.can_control,
+                true,
+                destructive_reason.clone(),
             ),
             info(
                 "remove_bookmark",
@@ -897,6 +955,153 @@ impl AgentApi {
             );
             Err(format!("no bookmark with id {id}"))
         }
+    }
+
+    /// Save a page for later. The stored URL is the resolved,
+    /// normalized one (never raw input); internal/data/script
+    /// addresses are refused by the model's storage discipline.
+    /// Re-saving a listed URL refreshes it and marks it unread.
+    pub fn save_reading_item(
+        &mut self,
+        title: &str,
+        url: &str,
+        tags: &[&str],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<u64, String> {
+        self.gate("save_reading_item", confirmed, now)?;
+        let entry = match self.resolve(url) {
+            Ok(entry) => entry,
+            Err(reason) => {
+                self.log(
+                    now,
+                    "save_reading_item",
+                    format!("refused url {}: {reason}", redact_url_for_audit(url)),
+                    false,
+                    "no state changed",
+                );
+                return Err(reason);
+            }
+        };
+        let title = if title.trim().is_empty() {
+            entry.title.as_str()
+        } else {
+            title
+        };
+        match self
+            .reading_list
+            .save(&entry.url, title, tags, "", now.max(0) as u64)
+        {
+            Some(id) => {
+                self.log(
+                    now,
+                    "save_reading_item",
+                    format!("saved {} as item {id}", redact_url_for_audit(&entry.url)),
+                    true,
+                    "remove the reading-list item to undo",
+                );
+                Ok(id)
+            }
+            None => {
+                self.log(
+                    now,
+                    "save_reading_item",
+                    format!(
+                        "refused url {}: not storable or list full",
+                        redact_url_for_audit(&entry.url)
+                    ),
+                    false,
+                    "no state changed",
+                );
+                Err("page cannot be saved to the reading list".into())
+            }
+        }
+    }
+
+    pub fn set_reading_item_read(
+        &mut self,
+        id: u64,
+        read: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_reading_item_read", confirmed, now)?;
+        let done = if read {
+            self.reading_list.mark_read(id, now.max(0) as u64)
+        } else {
+            self.reading_list.mark_unread(id)
+        };
+        if done {
+            self.log(
+                now,
+                "set_reading_item_read",
+                format!("item {id} read={read}"),
+                true,
+                "toggle the read state to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "set_reading_item_read",
+                format!("no reading-list item {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no reading-list item with id {id}"))
+        }
+    }
+
+    pub fn remove_reading_item(
+        &mut self,
+        id: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("remove_reading_item", confirmed, now)?;
+        let url = self
+            .reading_list
+            .items()
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.url.clone());
+        if self.reading_list.remove(id) {
+            self.log(
+                now,
+                "remove_reading_item",
+                format!(
+                    "removed item {id} {}",
+                    redact_url_for_audit(&url.unwrap_or_default())
+                ),
+                true,
+                "re-save the page to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "remove_reading_item",
+                format!("no reading-list item {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no reading-list item with id {id}"))
+        }
+    }
+
+    /// Bulk erasure of read items: confirmation always required,
+    /// like other destructive verbs.
+    pub fn clear_read_reading_items(&mut self, confirmed: bool, now: i64) -> Result<usize, String> {
+        self.gate_destructive("clear_read_reading_items", confirmed, now)?;
+        let removed = self.reading_list.clear_read();
+        self.log(
+            now,
+            "clear_read_reading_items",
+            format!("removed {removed} read item(s)"),
+            true,
+            "cleared items cannot be restored",
+        );
+        Ok(removed)
     }
 
     pub fn cancel_download(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
@@ -1478,5 +1683,87 @@ mod tests {
         });
         api2.search_history("secretquery", now).unwrap();
         assert!(!api2.audit()[0].detail.contains("secretquery"));
+    }
+
+    #[test]
+    fn leap5_reading_list_verbs_gated_audited_and_in_health() {
+        let now = 1_700_000_200;
+        // Default grant: reading list readable (like bookmarks),
+        // not writable.
+        let mut api = demo_api(AgentPermissions::default());
+        assert!(api.list_reading_list("").unwrap().is_empty());
+        assert!(api
+            .save_reading_item("A", "https://example.com/a", &[], true, now)
+            .is_err());
+        let health = api.health().unwrap();
+        assert_eq!(health.reading_items, 0);
+        assert_eq!(health.reading_unread, 0);
+
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        // Confirmation required for ordinary control.
+        assert!(api
+            .save_reading_item("A", "https://example.com/a", &["rust"], false, now)
+            .is_err());
+        let id = api
+            .save_reading_item("A", "example.com/a?token=secret", &["rust"], true, now)
+            .unwrap();
+        // Stored URL is resolved/normalized (https upgrade).
+        let items = api.list_reading_list("rust").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, "https://example.com/a?token=secret");
+        assert!(items[0].is_unread());
+        // Audit redacts the query token.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secret")));
+        // Internal/script pages cannot be saved.
+        assert!(api
+            .save_reading_item("H", "crabby://history", &[], true, now)
+            .is_err());
+        assert!(api
+            .save_reading_item("J", "javascript:alert(1)", &[], true, now)
+            .is_err());
+        // Read-state toggle + health counts.
+        api.set_reading_item_read(id, true, true, now).unwrap();
+        let health = api.health().unwrap();
+        assert_eq!(health.reading_items, 1);
+        assert_eq!(health.reading_unread, 0);
+        assert!(api.set_reading_item_read(999, true, true, now).is_err());
+        // Clear-read is destructive: confirmation always required,
+        // even with ordinary confirmation disabled.
+        let mut api2 = demo_api(AgentPermissions {
+            can_control: true,
+            require_confirmation: false,
+            ..AgentPermissions::default()
+        });
+        let id2 = api2
+            .save_reading_item("B", "https://example.org/b", &[], false, now)
+            .unwrap();
+        api2.set_reading_item_read(id2, true, false, now).unwrap();
+        assert!(api2.clear_read_reading_items(false, now).is_err());
+        assert_eq!(api2.clear_read_reading_items(true, now).unwrap(), 1);
+        assert!(api2.list_reading_list("").unwrap().is_empty());
+        // Remove + actions catalog.
+        api.remove_reading_item(id, true, now).unwrap();
+        assert!(api.remove_reading_item(id, true, now).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "list_reading_list",
+            "save_reading_item",
+            "set_reading_item_read",
+            "remove_reading_item",
+            "clear_read_reading_items",
+        ] {
+            assert!(names.contains(&verb), "{verb}");
+        }
+        let clear = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "clear_read_reading_items")
+            .unwrap();
+        assert!(clear.requires_confirmation);
     }
 }

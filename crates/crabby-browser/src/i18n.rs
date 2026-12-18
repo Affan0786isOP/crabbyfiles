@@ -558,6 +558,17 @@ const STRINGS: &[(&str, [&str; 5])] = &[
     ("bookmark_removed", ["Bookmark removed", "Marcador eliminado", "Signet retiré", "Lesezeichen entfernt", "تمت إزالة الإشارة"]),
     ("profile_restored", ["Profile restored", "Perfil restaurado", "Profil restauré", "Profil wiederhergestellt", "تمت استعادة الملف الشخصي"]),
     ("blocked_link", ["Blocked link: script and data links are not followed", "Enlace bloqueado: no se siguen enlaces de script ni de datos", "Lien bloqué : les liens script et data ne sont pas suivis", "Blockierter Link: Skript- und Datenlinks werden nicht gefolgt", "رابط محظور: لا يتم اتباع روابط البرامج النصية والبيانات"]),
+    ("reading_list", ["Reading list", "Lista de lectura", "Liste de lecture", "Leseliste", "قائمة القراءة"]),
+    ("reading_note", ["Pages you saved to read later, on this device.", "Páginas guardadas para leer después, en este dispositivo.", "Pages enregistrées à lire plus tard, sur cet appareil.", "Für später gespeicherte Seiten, auf diesem Gerät.", "صفحات حفظتها لقراءتها لاحقًا على هذا الجهاز."]),
+    ("search_reading_hint", ["Search reading list", "Buscar en la lista de lectura", "Rechercher dans la liste de lecture", "Leseliste durchsuchen", "البحث في قائمة القراءة"]),
+    ("no_reading", ["Nothing saved yet", "Nada guardado todavía", "Rien d'enregistré pour le moment", "Noch nichts gespeichert", "لا شيء محفوظ بعد"]),
+    ("no_reading_sub", ["Use Save for later in the menu to add this page.", "Usa Guardar para después en el menú para añadir esta página.", "Utilisez Enregistrer pour plus tard dans le menu pour ajouter cette page.", "Mit Für später speichern im Menü diese Seite hinzufügen.", "استخدم الحفظ لوقت لاحق في القائمة لإضافة هذه الصفحة."]),
+    ("save_for_later", ["Save for later", "Guardar para después", "Enregistrer pour plus tard", "Für später speichern", "الحفظ لوقت لاحق"]),
+    ("saved_to_reading", ["Saved to reading list", "Guardado en la lista de lectura", "Enregistré dans la liste de lecture", "In der Leseliste gespeichert", "تم الحفظ في قائمة القراءة"]),
+    ("mark_read", ["Mark read", "Marcar leído", "Marquer comme lu", "Als gelesen markieren", "وضع علامة كمقروء"]),
+    ("mark_unread", ["Mark unread", "Marcar no leído", "Marquer comme non lu", "Als ungelesen markieren", "وضع علامة كغير مقروء"]),
+    ("clear_read", ["Clear read", "Borrar leídos", "Effacer les lus", "Gelesene löschen", "مسح المقروء"]),
+    ("unread", ["Unread", "No leído", "Non lu", "Ungelesen", "غير مقروء"]),
 ];
 
 fn catalog() -> MessageCatalog {
