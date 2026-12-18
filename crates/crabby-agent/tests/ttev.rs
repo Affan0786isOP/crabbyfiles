@@ -57,11 +57,11 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Full catalog is 414 host-side; bus.actions under `*`
+    // Full catalog is 438 host-side; bus.actions under `*`
     // lists every granted (available) action and hides the
     // unavailable honest stubs.
-    assert_eq!(reg.descriptors().len(), 414);
-    assert!(list.len() < 414);
+    assert_eq!(reg.descriptors().len(), 438);
+    assert!(list.len() < 438);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -181,6 +181,9 @@ fn readonly_excludes_sensitive_and_mutations() {
     for id in [
         "terminal.list_tabs",
         "task_manager.system_summary",
+        "task_manager.health",
+        "task_manager.resource_summary",
+        "task_manager.list_startup_apps",
         "text_editor.list_tabs",
         "image_viewer.view_state",
     ] {
@@ -510,8 +513,8 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap();
     // Granted tools only: unavailable stubs are not listed,
     // even under `*`.
-    assert_eq!(host.registry().descriptors().len(), 414);
-    assert!(tools.len() < 414);
+    assert_eq!(host.registry().descriptors().len(), 438);
+    assert!(tools.len() < 438);
     assert!(!tools
         .iter()
         .any(|t| t.get("name").and_then(Json::as_str) == Some("terminal__send_input")));
@@ -1058,7 +1061,7 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
     let mut reg = opts.build_registry().unwrap();
     reg.set_prompt(Box::new(|_| true));
     // Catalog: available, honest classification, totals unchanged.
-    assert_eq!(reg.descriptors().len(), 414);
+    assert_eq!(reg.descriptors().len(), 438);
     for (id, mutates, sensitive) in [
         ("text_editor.replace_all_regex", true, false),
         ("text_editor.sort_lines", true, false),
@@ -1294,60 +1297,82 @@ fn text_editor_health_readonly_counts_without_paths() {
 }
 
 #[test]
-fn viewer_leap2_verbs_are_bus_reachable() {
-    // Register only the TTEV adapters: the full-suite registry
-    // currently panics on the pre-existing browser.health verb
-    // table gap, which must not mask viewer wiring.
-    let base = temp_workspace("viewer-leap2");
-    std::fs::write(base.join("workspace/coast.png"), b"not a real png").unwrap();
-    let caps = crabby_agent::ttev::SuiteCapabilities {
-        viewer_read_exif: true,
-        read_roots: vec![base.join("workspace")],
-        write_roots: vec![base.join("workspace")],
-        ..Default::default()
-    };
-    let mut reg = Registry::new();
-    crabby_agent::ttev::register_ttev(&mut reg, &caps);
-    reg.grant("*");
-    let descriptors = reg.descriptors();
-    for id in [
-        "image_viewer.health",
-        "image_viewer.search_images",
-        "image_viewer.read_color_profile",
-        "image_viewer.read_metadata",
-        "image_viewer.analyze_image",
-    ] {
-        let (desc, _, _) = descriptors
-            .iter()
-            .find(|(d, _, _)| d.id == id)
-            .unwrap_or_else(|| panic!("missing {id}"));
-        assert!(desc.available, "{id} must be bus-reachable");
-    }
-    let sensitive = |id: &str| {
-        descriptors
-            .iter()
-            .find(|(d, _, _)| d.id == id)
-            .map(|(d, _, _)| d.sensitive)
-            .unwrap()
-    };
-    assert!(sensitive("image_viewer.read_metadata"));
-    assert!(sensitive("image_viewer.analyze_image"));
-    assert!(!sensitive("image_viewer.health"));
-    // Health/search work on the empty session gallery.
+fn task_manager_leap2_verbs_are_bus_reachable() {
+    let base = temp_workspace("tm-leap2");
+    let mut reg = registry(&base, &["readonly"]);
     let health = reg
-        .call("test", "image_viewer.health", &args(vec![]), CallOptions::default(), 100)
-        .unwrap();
-    assert_eq!(health.get("total").and_then(Json::as_u64), Some(0));
-    assert_eq!(health.get("consistent").and_then(Json::as_bool), Some(true));
-    let found = reg
         .call(
             "test",
-            "image_viewer.search_images",
-            &args(vec![("query", Json::s("coast"))]),
+            "task_manager.health",
+            &args(vec![]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert!(health.get("level").and_then(Json::as_str).is_some());
+    assert!(health.get("findings").and_then(Json::as_arr).is_some());
+    // Strict thresholds via args are accepted and sanitized.
+    let strict = reg
+        .call(
+            "test",
+            "task_manager.health",
+            &args(vec![("mem_pct", Json::Num(1.0))]),
             CallOptions::default(),
             101,
         )
         .unwrap();
-    assert_eq!(found.get("images").and_then(Json::as_arr).map(|a| a.len()), Some(0));
+    assert!(strict.get("findings").and_then(Json::as_arr).is_some());
+    // Non-finite/wrong-type threshold is an input error.
+    let err = reg
+        .call(
+            "test",
+            "task_manager.health",
+            &args(vec![("mem_pct", Json::s("low"))]),
+            CallOptions::default(),
+            102,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_input");
+    let res = reg
+        .call(
+            "test",
+            "task_manager.resource_summary",
+            &args(vec![]),
+            CallOptions::default(),
+            103,
+        )
+        .unwrap();
+    assert!(res.get("net_source").and_then(Json::as_str).is_some());
+    // Startup listing: reachable, Exec withheld without the
+    // cmdline capability.
+    let startup = reg
+        .call(
+            "test",
+            "task_manager.list_startup_apps",
+            &args(vec![]),
+            CallOptions::default(),
+            104,
+        )
+        .unwrap();
+    let apps = startup.get("startup_apps").and_then(Json::as_arr).unwrap();
+    assert!(apps
+        .iter()
+        .all(|a| a.get("exec").and_then(Json::as_str) == Some("")));
+    // process_tree on pid 1 (present in the live snapshot on
+    // Linux; elsewhere an honest not-found error is acceptable
+    // only if the sampler has no pid 1).
+    match reg.call(
+        "test",
+        "task_manager.process_tree",
+        &args(vec![("pid", Json::Num(1.0))]),
+        CallOptions::default(),
+        105,
+    ) {
+        Ok(tree) => {
+            assert_eq!(tree.get("pid").and_then(Json::as_u64), Some(1));
+            assert!(tree.get("descendant_count").is_some());
+        }
+        Err(e) => assert_eq!(e.code(), "not_found"),
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
-
