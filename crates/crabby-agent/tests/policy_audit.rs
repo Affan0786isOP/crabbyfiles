@@ -572,14 +572,17 @@ fn facade_audit_reports_surface_gaps() {
     // Known coherent cases: the mutation is the sensitive act
     // (invitation prep returns attendees+ICS, screenshot
     // request, system-log load) or stores sensitive pending
-    // state (backup.plan_restore; its executing verb is
-    // confirmation-gated and plan-bound). All are excluded
-    // from `readonly`.
+    // state (backup.plan_restore / plan_bundle_import; their
+    // executing verbs are confirmation-gated and plan-bound).
+    // media.bookmark stores a sensitive position. All are
+    // excluded from `readonly`.
     assert_eq!(
         audit.sensitive_mutating,
         vec![
             "calendar.send_invitation",
+            "media.bookmark",
             "backup.plan_restore",
+            "backup.plan_bundle_import",
             "shell.request_screenshot",
             "eventviewer.load",
             "eventviewer.apply_view"

@@ -257,7 +257,9 @@ fn every_facade_action_registered_exactly_once() {
     // set is 5 verbs (set_reading_item_read, not a separate
     // mark_reading_item): measured 179 (Glint repair
     // 2026-12-18).
-    assert_eq!(actual.len(), 179);
+    // +16 Leap-6 facade verbs wired Leap-7 (browser 4, mail
+    // 2, calendar 1, backup 8, store 1): measured 195.
+    assert_eq!(actual.len(), 195);
 }
 
 #[test]
@@ -891,5 +893,371 @@ fn archive_convert_dispatches_with_undo() {
         obj(vec![("out", Json::s(out.to_string_lossy()))]),
     )
     .is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn leap7_catalog_wiring_dispatches_all_sixteen() {
+    // Leap-6 facade verbs (browser 4, mail 2, calendar 1,
+    // backup 8, store 1) bus-reachable end to end, with
+    // deny-by-default / readonly / sensitive classification.
+    let root =
+        std::env::temp_dir().join(format!("crabby-agent-leap7-catalog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("src");
+    let dest = root.join("dest");
+    let import_dest = root.join("imported");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello leap7").unwrap();
+
+    let mut registry = Registry::new();
+    let mut history = crabby_browser::History::new();
+    history.record("https://example.com/", "Example", (NOW - 10) as u64);
+    history.record("https://other.example/", "Other", (NOW - 5) as u64);
+    registry.register(Box::new(BrowserApp::new(
+        crabby_browser::Session::new(),
+        history,
+        crabby_browser::Bookmarks::new(),
+        crabby_browser::Downloads::new(),
+        crabby_browser::PrivacySettings::default(),
+        true,
+    )));
+    registry.register(Box::new(MailApp::new(
+        crabby_mail::demo_mailbox(NOW),
+        false,
+        true,
+    )));
+    registry.register(Box::new(CalendarApp::new(
+        crabby_calendar::demo::demo_store(crabby_calendar::Date::new(2026, 12, 15).unwrap()),
+        false,
+    )));
+    registry.register(Box::new(BackupApp::new(
+        vec![crabby_backup::BackupJob::new(
+            "Leap7",
+            vec![src.clone()],
+            dest.clone(),
+        )],
+        false,
+        false,
+    )));
+    registry.register(Box::new(StoreApp::new(None, "stable")));
+
+    // Deny by default, then readonly excludes mutations and
+    // the sensitive reads among the new verbs.
+    for id in ["browser.export_reading_list", "store.resolve_plan"] {
+        let err = call(&mut registry, id, obj(vec![])).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    registry.grant("readonly");
+    for (id, args) in [
+        ("browser.export_reading_list", obj(vec![])),
+        (
+            "mail.vacation_plan",
+            obj(vec![("id", Json::s("x")), ("text", Json::s("away"))]),
+        ),
+        (
+            "calendar.task_occurrences",
+            obj(vec![
+                ("ics", Json::s("")),
+                ("start_unix", Json::Num(0.0)),
+                ("end_unix", Json::Num(86_400.0)),
+            ]),
+        ),
+        (
+            "backup.churn",
+            obj(vec![
+                ("job_id", Json::s("leap7")),
+                ("from_snapshot_id", Json::s("a")),
+                ("to_snapshot_id", Json::s("b")),
+            ]),
+        ),
+        (
+            "browser.forget_history_host",
+            obj(vec![("host", Json::s("example.com"))]),
+        ),
+        ("backup.execute_bundle_import", obj(vec![])),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}: {err}");
+    }
+    // Non-sensitive plain reads pass under readonly.
+    assert!(call(
+        &mut registry,
+        "backup.chain_health",
+        obj(vec![("job_id", Json::s("nope"))])
+    )
+    .is_err_and(|e| e.code() != "permission_denied"));
+    let plan = call(
+        &mut registry,
+        "store.resolve_plan",
+        obj(vec![(
+            "requested",
+            Json::Arr(vec![Json::s("com.crabbyfiles.files")]),
+        )]),
+    )
+    .unwrap();
+    assert_eq!(plan.get("can_proceed").and_then(Json::as_bool), Some(false));
+    assert!(plan
+        .get("blockers")
+        .and_then(Json::as_arr)
+        .is_some_and(|b| !b.is_empty()));
+
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+
+    // Browser: save, update (+undo), export, import, forget.
+    let saved = call(
+        &mut registry,
+        "browser.save_reading_item",
+        obj(vec![
+            ("title", Json::s("Example")),
+            ("url", Json::s("https://example.com/")),
+        ]),
+    )
+    .unwrap();
+    let item_id = saved.get("id").and_then(Json::as_u64).expect("item id");
+    let updated = call(
+        &mut registry,
+        "browser.update_reading_item",
+        obj(vec![
+            ("id", Json::Num(item_id as f64)),
+            ("title", Json::s("Renamed")),
+            ("tags", Json::s("docs, leap7")),
+            ("note", Json::s("read later")),
+        ]),
+    )
+    .unwrap();
+    let undo_id = updated
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("update undo id")
+        .to_string();
+    assert!(call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .is_ok());
+    let exported = call(&mut registry, "browser.export_reading_list", obj(vec![])).unwrap();
+    let html = exported
+        .get("html")
+        .and_then(Json::as_str)
+        .expect("export html")
+        .to_string();
+    assert!(html.contains("example.com"));
+    let imported = call(
+        &mut registry,
+        "browser.import_reading_list",
+        obj(vec![("html", Json::s(html))]),
+    )
+    .unwrap();
+    assert_eq!(imported.get("added").and_then(Json::as_u64), Some(0));
+    let forgot = call(
+        &mut registry,
+        "browser.forget_history_host",
+        obj(vec![("host", Json::s("example.com"))]),
+    )
+    .unwrap();
+    assert_eq!(forgot.get("removed").and_then(Json::as_u64), Some(1));
+
+    // Mail: plan then queue a vacation reply (never sent).
+    let folders = call(&mut registry, "mail.list_folders", obj(vec![])).unwrap();
+    let inbox = folders
+        .get("folders")
+        .and_then(Json::as_arr)
+        .and_then(|f| {
+            f.iter()
+                .find(|x| x.get("kind").and_then(Json::as_str) == Some("inbox"))
+        })
+        .and_then(|f| f.get("id"))
+        .and_then(Json::as_str)
+        .expect("inbox folder")
+        .to_string();
+    let messages = call(
+        &mut registry,
+        "mail.list_messages",
+        obj(vec![("folder_id", Json::s(inbox))]),
+    )
+    .unwrap();
+    let message_id = messages
+        .get("messages")
+        .and_then(Json::as_arr)
+        .and_then(|m| m.first())
+        .and_then(|m| m.get("id"))
+        .and_then(Json::as_str)
+        .expect("demo message")
+        .to_string();
+    let vplan = call(
+        &mut registry,
+        "mail.vacation_plan",
+        obj(vec![
+            ("id", Json::s(&message_id)),
+            ("text", Json::s("Away this week.")),
+        ]),
+    )
+    .unwrap();
+    assert!(vplan.get("to").and_then(Json::as_str).is_some());
+    let queued = call(
+        &mut registry,
+        "mail.queue_vacation_reply",
+        obj(vec![
+            ("id", Json::s(message_id)),
+            ("text", Json::s("Away this week.")),
+        ]),
+    )
+    .unwrap();
+    assert!(queued.get("draft_id").and_then(Json::as_str).is_some());
+    // Suppression ledger: an immediate second plan is refused.
+    assert!(call(
+        &mut registry,
+        "mail.vacation_plan",
+        obj(vec![
+            (
+                "id",
+                Json::s(
+                    messages
+                        .get("messages")
+                        .and_then(Json::as_arr)
+                        .and_then(|m| m.first())
+                        .and_then(|m| m.get("id"))
+                        .and_then(Json::as_str)
+                        .unwrap(),
+                ),
+            ),
+            ("text", Json::s("Away this week.")),
+        ]),
+    )
+    .is_err());
+
+    // Calendar: stateless VTODO preview.
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Ship it\r\nSTATUS:NEEDS-ACTION\r\nDUE:20261220T120000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let tasks = call(
+        &mut registry,
+        "calendar.task_occurrences",
+        obj(vec![
+            ("ics", Json::s(ics)),
+            ("start_unix", Json::Num(1_797_000_000.0)),
+            ("end_unix", Json::Num(1_798_000_000.0)),
+        ]),
+    )
+    .unwrap();
+    let task_rows = tasks.get("tasks").and_then(Json::as_arr).expect("tasks");
+    assert_eq!(task_rows.len(), 1);
+    assert_eq!(
+        task_rows[0].get("summary").and_then(Json::as_str),
+        Some("Ship it")
+    );
+
+    // Backup: run, timeline verbs, bundle round-trip.
+    let run = call(
+        &mut registry,
+        "backup.run_backup",
+        obj(vec![("job_id", Json::s("leap7"))]),
+    )
+    .unwrap();
+    let snapshot_id = run
+        .get("snapshot_id")
+        .and_then(Json::as_str)
+        .expect("snapshot id")
+        .to_string();
+    let churn = call(
+        &mut registry,
+        "backup.churn",
+        obj(vec![
+            ("job_id", Json::s("leap7")),
+            ("from_snapshot_id", Json::s(&snapshot_id)),
+            ("to_snapshot_id", Json::s(&snapshot_id)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(churn.get("unchanged").and_then(Json::as_u64), Some(1));
+    let chain = call(
+        &mut registry,
+        "backup.chain_health",
+        obj(vec![("job_id", Json::s("leap7"))]),
+    )
+    .unwrap();
+    assert_eq!(chain.get("healthy").and_then(Json::as_bool), Some(true));
+    let pit = call(
+        &mut registry,
+        "backup.point_in_time",
+        obj(vec![
+            ("job_id", Json::s("leap7")),
+            ("at_unix", Json::Num((NOW + 86_400) as f64)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(pit.get("files_total").and_then(Json::as_u64), Some(1));
+    let rel = pit
+        .get("files")
+        .and_then(Json::as_arr)
+        .and_then(|f| f.first())
+        .and_then(|f| f.get("rel_path"))
+        .and_then(Json::as_str)
+        .expect("pit file")
+        .to_string();
+    let sha = pit
+        .get("files")
+        .and_then(Json::as_arr)
+        .and_then(|f| f.first())
+        .and_then(|f| f.get("sha256_hex"))
+        .and_then(Json::as_str)
+        .expect("pit sha")
+        .to_string();
+    let rplan = call(
+        &mut registry,
+        "backup.restore_to_time_plan",
+        obj(vec![
+            ("job_id", Json::s("leap7")),
+            ("at_unix", Json::Num((NOW + 86_400) as f64)),
+            ("current", Json::obj(vec![(rel.as_str(), Json::s(sha))])),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(rplan.get("unchanged_count").and_then(Json::as_u64), Some(1));
+
+    let bundle = root.join("leap7.crabbundle");
+    let exported_bundle = call(
+        &mut registry,
+        "backup.export_bundle",
+        obj(vec![
+            ("job_id", Json::s("leap7")),
+            ("snapshot_id", Json::s(&snapshot_id)),
+            ("out_path", Json::s(bundle.to_string_lossy())),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(exported_bundle.get("files").and_then(Json::as_u64), Some(1));
+    let inspected = call(
+        &mut registry,
+        "backup.inspect_bundle",
+        obj(vec![("bundle", Json::s(bundle.to_string_lossy()))]),
+    )
+    .unwrap();
+    assert_eq!(
+        inspected.get("snapshot_id").and_then(Json::as_str),
+        Some(snapshot_id.as_str())
+    );
+    let import_plan = call(
+        &mut registry,
+        "backup.plan_bundle_import",
+        obj(vec![
+            ("bundle", Json::s(bundle.to_string_lossy())),
+            ("destination", Json::s(import_dest.to_string_lossy())),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        import_plan.get("snapshot_exists").and_then(Json::as_bool),
+        Some(false)
+    );
+    let executed = call(&mut registry, "backup.execute_bundle_import", obj(vec![])).unwrap();
+    assert_eq!(
+        executed.get("snapshot_id").and_then(Json::as_str),
+        Some(snapshot_id.as_str())
+    );
+    // Pending plan consumed: a second execute refuses.
+    assert!(call(&mut registry, "backup.execute_bundle_import", obj(vec![])).is_err());
+
     let _ = std::fs::remove_dir_all(&root);
 }

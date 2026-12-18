@@ -235,8 +235,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         (app, name),
         (
             "browser",
-            "search_history" | "top_sites" | "list_tabs" | "list_bookmarks" | "list_downloads"
+            "search_history"
+                | "top_sites"
+                | "list_tabs"
+                | "list_bookmarks"
+                | "list_downloads"
                 | "list_reading_list"
+                | "export_reading_list"
         ) | (
             "mail",
             "read_message"
@@ -249,6 +254,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "calendar_invite"
                 | "sieve_preview"
                 | "generate_sieve_from_rules"
+                | "vacation_plan"
         ) | (
             "calendar",
             "get_event"
@@ -262,6 +268,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // (`health` is counts-only and stays readonly.)
                 | "upcoming_reminders"
                 | "search_journal"
+                // Task summaries are titles, like journal ones.
+                | "task_occurrences"
         ) | (
             "notes",
             "read_note"
@@ -287,6 +295,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             "backup",
             "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
                 | "file_history" | "deleted_files" | "timeline_search" | "most_changed"
+                // Path lists / bundle identity + landing paths.
+                | "churn" | "point_in_time" | "restore_to_time_plan" | "inspect_bundle"
+                | "plan_bundle_import"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -538,10 +549,23 @@ impl SemanticApp for BrowserApp {
                     &[("id", "integer", true), ("read", "boolean", true)],
                 ),
                 destructive("remove_reading_item", &[("id", "integer", true)]),
+                verb(
+                    "update_reading_item",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("title", "string", false),
+                        ("tags", "string", false),
+                        ("note", "string", false),
+                    ],
+                ),
+                verb("export_reading_list", false, &[]),
+                destructive("import_reading_list", &[("html", "string", true)]),
                 destructive("clear_read_reading_items", &[]),
                 destructive("remove_bookmark", &[("id", "integer", true)]),
                 verb("cancel_download", true, &[("id", "integer", true)]),
                 verb("retry_download", true, &[("id", "integer", true)]),
+                destructive("forget_history_host", &[("host", "string", true)]),
                 destructive("remove_history_entry", &[("url", "string", true)]),
                 destructive(
                     "clear_data",
@@ -950,6 +974,80 @@ impl SemanticApp for BrowserApp {
                     "cleared read items cannot be restored",
                 )
             }
+            "update_reading_item" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .reading_list
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| (i.title.clone(), i.tags.join(","), i.note.clone()));
+                let tags_owned: Option<Vec<String>> = opt_str(args, "tags").map(|t| {
+                    t.split(',')
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                });
+                let tag_refs: Option<Vec<&str>> = tags_owned
+                    .as_ref()
+                    .map(|v| v.iter().map(String::as_str).collect());
+                self.api
+                    .update_reading_item(
+                        id,
+                        opt_str(args, "title"),
+                        tag_refs.as_deref(),
+                        opt_str(args, "note"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                match snapshot {
+                    Some((title, tags, note)) => ok_undoable(
+                        Json::obj(vec![("id", Json::Num(id as f64))]),
+                        format!("Restore reading-list item {id} title/tags/note"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_reading_item_fields")),
+                            ("id", Json::Num(id as f64)),
+                            ("title", Json::s(title)),
+                            ("tags", Json::s(tags)),
+                            ("note", Json::s(note)),
+                        ]),
+                    ),
+                    None => ok_mutated(Json::obj(vec![]), "edit the item again to undo"),
+                }
+            }
+            "export_reading_list" => {
+                let html = self.api.export_reading_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("items", Json::Num(self.api.reading_list.len() as f64)),
+                    ("html", Json::s(html)),
+                ]))
+            }
+            "import_reading_list" => {
+                let added = self
+                    .api
+                    .import_reading_list(arg_str(args, "html")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("added", Json::Num(added as f64)),
+                        ("items", Json::Num(self.api.reading_list.len() as f64)),
+                    ]),
+                    "remove the imported items to undo; read state was not reset",
+                )
+            }
+            "forget_history_host" => {
+                let removed = self
+                    .api
+                    .forget_history_host(arg_str(args, "host")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                    "history erasure cannot be undone; bookmarks/reading list untouched",
+                )
+            }
             "remove_bookmark" => {
                 let id = arg_u64(args, "id")?;
                 let snapshot = self
@@ -1279,6 +1377,26 @@ impl SemanticApp for BrowserApp {
                     .map_err(classify)?;
                 Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
             }
+            Some("restore_reading_item_fields") => {
+                let id = arg_u64(payload, "id")?;
+                let tags_owned = str_arg("tags");
+                let tags: Vec<&str> = tags_owned
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                self.api
+                    .update_reading_item(
+                        id,
+                        Some(&str_arg("title")),
+                        Some(&tags),
+                        Some(&str_arg("note")),
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
             Some("restore_history_entry") => {
                 let url = str_arg("url");
                 if self.api.history.entries().iter().any(|e| e.url == url) {
@@ -1464,6 +1582,25 @@ impl SemanticApp for MailApp {
                     &[("script", "string", true), ("id", "string", true)],
                 ),
                 verb("generate_sieve_from_rules", false, &[]),
+                verb(
+                    "vacation_plan",
+                    false,
+                    &[
+                        ("id", "string", true),
+                        ("days", "integer", false),
+                        ("subject", "string", false),
+                        ("text", "string", true),
+                    ],
+                ),
+                destructive(
+                    "queue_vacation_reply",
+                    &[
+                        ("id", "string", true),
+                        ("days", "integer", false),
+                        ("subject", "string", false),
+                        ("text", "string", true),
+                    ],
+                ),
                 destructive("send_message", &[("draft_id", "string", true)]),
                 destructive("delete_permanently", &[("id", "string", true)]),
                 destructive("sync_account", &[("account_id", "string", false)]),
@@ -1921,6 +2058,91 @@ impl SemanticApp for MailApp {
                     ("equivalent", Json::Bool(generated.unmapped.is_empty())),
                 ]))
             }
+            "vacation_plan" => {
+                let plan = self
+                    .api
+                    .vacation_plan(
+                        arg_str(args, "id")?,
+                        opt_u64(args, "days").map(|d| d.min(u32::MAX as u64) as u32),
+                        opt_str(args, "subject"),
+                        arg_str(args, "text")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("to", Json::s(&plan.to)),
+                    ("subject", Json::s(&plan.subject)),
+                    ("body", Json::s(&plan.body)),
+                    (
+                        "in_reply_to",
+                        plan.in_reply_to.as_ref().map(Json::s).unwrap_or(Json::Null),
+                    ),
+                    ("references", strs_json(&plan.references)),
+                    (
+                        "headers",
+                        Json::Arr(
+                            plan.headers
+                                .iter()
+                                .map(|(k, v)| {
+                                    Json::obj(vec![("name", Json::s(k)), ("value", Json::s(v))])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("plan only; nothing queued or sent")),
+                ]))
+            }
+            "queue_vacation_reply" => {
+                // Facade gates on can_send (host allow_queue,
+                // default off) plus always-confirmation; the
+                // reply queues to the Outbox, never sends.
+                let entry = self
+                    .api
+                    .queue_vacation_reply(
+                        arg_str(args, "id")?,
+                        opt_u64(args, "days").map(|d| d.min(u32::MAX as u64) as u32),
+                        opt_str(args, "subject"),
+                        arg_str(args, "text")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let draft_id = entry.draft_id.clone();
+                let snapshot = self
+                    .api
+                    .store
+                    .drafts
+                    .iter()
+                    .find(|d| d.id == draft_id)
+                    .map(|d| {
+                        (
+                            d.account_id.clone(),
+                            d.to.clone(),
+                            d.subject.clone(),
+                            d.body.clone(),
+                        )
+                    });
+                let result = Json::obj(vec![
+                    ("draft_id", Json::s(&entry.draft_id)),
+                    ("queued_unix", Json::Num(entry.queued_unix as f64)),
+                    ("state", Json::s(format!("{:?}", entry.state))),
+                ]);
+                match snapshot {
+                    Some((account_id, to, subject, body)) => ok_undoable(
+                        result,
+                        format!("Unqueue vacation reply {draft_id} back to Drafts (never sent)"),
+                        Json::obj(vec![
+                            ("op", Json::s("unqueue_draft")),
+                            ("id", Json::s(draft_id)),
+                            ("account_id", Json::s(account_id)),
+                            ("to", strs_json(&to)),
+                            ("subject", Json::s(subject)),
+                            ("body", Json::s(body)),
+                        ]),
+                    ),
+                    None => ok_mutated(result, "queued to the Outbox only; trash it there to undo"),
+                }
+            }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
             "send_message" => {
@@ -2174,6 +2396,15 @@ impl SemanticApp for CalendarApp {
                 ),
                 verb("search_journal", false, &[("query", "string", false)]),
                 verb(
+                    "task_occurrences",
+                    false,
+                    &[
+                        ("ics", "string", true),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                    ],
+                ),
+                verb(
                     "upcoming_reminders",
                     false,
                     &[("from_unix", "integer", false), ("limit", "integer", false)],
@@ -2397,6 +2628,38 @@ impl SemanticApp for CalendarApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("entries", Json::Arr(items))]))
+            }
+            "task_occurrences" => {
+                // Stateless VTODO preview from caller ICS text:
+                // nothing is imported into the store.
+                let items: Vec<Json> = self
+                    .api
+                    .task_occurrences(
+                        arg_str(args, "ics")?,
+                        dt_arg(args, "start_unix")?,
+                        dt_arg(args, "end_unix")?,
+                        now,
+                    )
+                    .map_err(classify)?
+                    .iter()
+                    .map(|t| {
+                        Json::obj(vec![
+                            ("uid", Json::s(&t.uid)),
+                            ("summary", Json::s(&t.summary)),
+                            ("status", Json::s(t.status.ics_name())),
+                            ("due", t.due.map(dt_json).unwrap_or(Json::Null)),
+                            ("recurring", Json::Bool(t.recurring)),
+                            (
+                                "occurrences",
+                                Json::Arr(t.occurrences.iter().map(|o| dt_json(*o)).collect()),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("tasks", Json::Arr(items)),
+                    ("note", Json::s("preview only; nothing imported")),
+                ]))
             }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix") {
@@ -5488,6 +5751,21 @@ fn file_version_json(v: &crabby_backup::timeline::FileVersion) -> Json {
     ])
 }
 
+fn bundle_info_json(info: &crabby_backup::bundle::BundleInfo) -> Json {
+    Json::obj(vec![
+        ("job_id", Json::s(&info.job_id)),
+        ("job_name", Json::s(&info.job_name)),
+        ("snapshot_id", Json::s(&info.snapshot_id)),
+        ("created_unix", Json::Num(info.created_unix as f64)),
+        ("files", Json::Num(info.files as f64)),
+        ("chunks", Json::Num(info.chunks as f64)),
+        ("legacy_files", Json::Num(info.legacy_files as f64)),
+        ("content_bytes", Json::Num(info.content_bytes as f64)),
+        ("stored_bytes", Json::Num(info.stored_bytes as f64)),
+        ("summary", Json::s(info.summary())),
+    ])
+}
+
 pub struct BackupApp {
     api: crabby_backup::agent::AgentApi,
 }
@@ -5606,6 +5884,49 @@ impl SemanticApp for BackupApp {
                     false,
                     &[("job_id", "string", true), ("quota_bytes", "integer", true)],
                 ),
+                verb(
+                    "churn",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("from_snapshot_id", "string", true),
+                        ("to_snapshot_id", "string", true),
+                        ("limit", "integer", false),
+                    ],
+                ),
+                verb("chain_health", false, &[("job_id", "string", true)]),
+                verb(
+                    "point_in_time",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("at_unix", "integer", true),
+                        ("limit", "integer", false),
+                    ],
+                ),
+                verb(
+                    "restore_to_time_plan",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("at_unix", "integer", true),
+                        ("current", "object", true),
+                    ],
+                ),
+                verb("inspect_bundle", false, &[("bundle", "string", true)]),
+                stateful(
+                    "plan_bundle_import",
+                    &[("bundle", "string", true), ("destination", "string", true)],
+                ),
+                destructive(
+                    "export_bundle",
+                    &[
+                        ("job_id", "string", true),
+                        ("snapshot_id", "string", true),
+                        ("out_path", "string", true),
+                    ],
+                ),
+                destructive("execute_bundle_import", &[]),
                 destructive("run_backup", &[("job_id", "string", true)]),
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
@@ -5678,6 +5999,18 @@ impl SemanticApp for BackupApp {
                     None => "Restore: no pending plan (execute will refuse)".to_string(),
                 }
             }
+            // Same approver-binding as execute_restore: the
+            // verb takes no arguments, so the plan names the
+            // exact bundle, destination and verified identity.
+            "execute_bundle_import" => match self.api.pending_bundle_import_summary() {
+                Some(p) => format!(
+                    "Import bundle {} -> {}: {}",
+                    p.bundle.display(),
+                    p.destination.display(),
+                    p.plan.summary()
+                ),
+                None => "Bundle import: no pending plan (execute will refuse)".to_string(),
+            },
             other => format!("backup.{other}"),
         })
     }
@@ -5965,11 +6298,7 @@ impl SemanticApp for BackupApp {
             "storage_forecast" => {
                 let view = self
                     .api
-                    .storage_forecast(
-                        arg_str(args, "job_id")?,
-                        arg_u64(args, "quota_bytes")?,
-                        now,
-                    )
+                    .storage_forecast(arg_str(args, "job_id")?, arg_u64(args, "quota_bytes")?, now)
                     .map_err(classify)?;
                 let growth: Vec<Json> = view
                     .growth
@@ -6007,9 +6336,231 @@ impl SemanticApp for BackupApp {
                     ),
                     (
                         "note",
-                        Json::s("linear fit over history, not a promise; retention/GC not modelled"),
+                        Json::s(
+                            "linear fit over history, not a promise; retention/GC not modelled",
+                        ),
                     ),
                 ]))
+            }
+            "churn" => {
+                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let churn = self
+                    .api
+                    .churn(
+                        arg_str(args, "job_id")?,
+                        arg_str(args, "from_snapshot_id")?,
+                        arg_str(args, "to_snapshot_id")?,
+                        limit,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let largest: Vec<Json> = churn
+                    .largest
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("rel_path", Json::s(&e.rel_path)),
+                            ("kind", Json::s(format!("{:?}", e.kind))),
+                            ("old_size", Json::Num(e.old_size as f64)),
+                            ("new_size", Json::Num(e.new_size as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("from_snapshot_id", Json::s(&churn.from_snapshot_id)),
+                    ("to_snapshot_id", Json::s(&churn.to_snapshot_id)),
+                    ("added", Json::Num(churn.added as f64)),
+                    ("removed", Json::Num(churn.removed as f64)),
+                    ("changed", Json::Num(churn.changed as f64)),
+                    ("unchanged", Json::Num(churn.unchanged as f64)),
+                    ("added_bytes", Json::Num(churn.added_bytes as f64)),
+                    ("removed_bytes", Json::Num(churn.removed_bytes as f64)),
+                    ("changed_bytes", Json::Num(churn.changed_bytes as f64)),
+                    ("largest", Json::Arr(largest)),
+                ]))
+            }
+            "chain_health" => {
+                let view = self
+                    .api
+                    .chain_health(arg_str(args, "job_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("snapshots", Json::Num(view.snapshots as f64)),
+                    ("healthy", Json::Bool(view.healthy)),
+                    ("missing_parents", strs_json(&view.missing_parents)),
+                    (
+                        "missing_parents_total",
+                        Json::Num(view.missing_parents_total as f64),
+                    ),
+                    (
+                        "parent_newer_than_child",
+                        strs_json(&view.parent_newer_than_child),
+                    ),
+                    (
+                        "parent_newer_total",
+                        Json::Num(view.parent_newer_total as f64),
+                    ),
+                    ("unlinked", strs_json(&view.unlinked)),
+                    ("unlinked_total", Json::Num(view.unlinked_total as f64)),
+                    ("digest_mismatches", strs_json(&view.digest_mismatches)),
+                    (
+                        "digest_mismatches_total",
+                        Json::Num(view.digest_mismatches_total as f64),
+                    ),
+                ]))
+            }
+            "point_in_time" => {
+                let limit = opt_u64(args, "limit").unwrap_or(100) as usize;
+                let view = self
+                    .api
+                    .point_in_time(
+                        arg_str(args, "job_id")?,
+                        arg_u64(args, "at_unix")?,
+                        limit,
+                        now,
+                    )
+                    .map_err(classify)?;
+                match view {
+                    Some(v) => {
+                        let files: Vec<Json> = v
+                            .files
+                            .iter()
+                            .map(|f| {
+                                Json::obj(vec![
+                                    ("rel_path", Json::s(&f.rel_path)),
+                                    ("sha256_hex", Json::s(&f.sha256_hex)),
+                                    ("size", Json::Num(f.size as f64)),
+                                    ("modified_unix", Json::Num(f.modified_unix as f64)),
+                                ])
+                            })
+                            .collect();
+                        ok_read(Json::obj(vec![
+                            ("snapshot_id", Json::s(&v.snapshot_id)),
+                            ("created_unix", Json::Num(v.created_unix as f64)),
+                            ("files_total", Json::Num(v.files_total as f64)),
+                            ("files", Json::Arr(files)),
+                        ]))
+                    }
+                    None => ok_read(Json::obj(vec![
+                        ("snapshot_id", Json::Null),
+                        ("note", Json::s("no snapshot at or before at_unix")),
+                    ])),
+                }
+            }
+            "restore_to_time_plan" => {
+                let current: std::collections::BTreeMap<String, String> = match args.get("current")
+                {
+                    Some(Json::Obj(pairs)) => pairs
+                        .iter()
+                        .map(|(k, v)| {
+                            v.as_str()
+                                .map(|h| (k.clone(), h.to_string()))
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: format!("current[{k:?}] must be a sha256 hex string"),
+                                })
+                        })
+                        .collect::<Result<_, _>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "current must be an object of rel_path -> sha256 hex".into(),
+                        })
+                    }
+                };
+                let plan = self
+                    .api
+                    .restore_to_time_plan(
+                        arg_str(args, "job_id")?,
+                        arg_u64(args, "at_unix")?,
+                        &current,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let actions: Vec<Json> = plan
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        Json::obj(vec![
+                            ("rel_path", Json::s(&a.rel_path)),
+                            ("kind", Json::s(format!("{:?}", a.kind))),
+                            ("copy_bytes", Json::Num(a.copy_bytes as f64)),
+                            ("sha256_hex", Json::s(&a.sha256_hex)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("snapshot_id", Json::s(&plan.snapshot_id)),
+                    (
+                        "snapshot_created_unix",
+                        Json::Num(plan.snapshot_created_unix as f64),
+                    ),
+                    ("copy_count", Json::Num(plan.copy_count as f64)),
+                    ("delete_count", Json::Num(plan.delete_count as f64)),
+                    ("unchanged_count", Json::Num(plan.unchanged_count as f64)),
+                    ("copy_bytes", Json::Num(plan.copy_bytes as f64)),
+                    ("actions", Json::Arr(actions)),
+                    ("note", Json::s("plan only; nothing copied or deleted")),
+                ]))
+            }
+            "inspect_bundle" => {
+                let bundle = PathBuf::from(arg_str(args, "bundle")?);
+                let info = self.api.inspect_bundle(&bundle, now).map_err(classify)?;
+                ok_read(bundle_info_json(&info))
+            }
+            "plan_bundle_import" => {
+                let bundle = PathBuf::from(arg_str(args, "bundle")?);
+                let destination = PathBuf::from(arg_str(args, "destination")?);
+                let plan = self
+                    .api
+                    .plan_bundle_import(&bundle, &destination, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("info", bundle_info_json(&plan.info)),
+                    ("job_dir", Json::s(plan.job_dir.to_string_lossy())),
+                    (
+                        "snapshot_dir",
+                        Json::s(plan.snapshot_dir.to_string_lossy()),
+                    ),
+                    ("snapshot_exists", Json::Bool(plan.snapshot_exists)),
+                    ("summary", Json::s(plan.summary())),
+                    (
+                        "note",
+                        Json::s(
+                            "plan only, nothing written; execute_bundle_import runs the pending plan",
+                        ),
+                    ),
+                ]))
+            }
+            "export_bundle" => {
+                let out_path = PathBuf::from(arg_str(args, "out_path")?);
+                let info = self
+                    .api
+                    .export_bundle(
+                        arg_str(args, "job_id")?,
+                        arg_str(args, "snapshot_id")?,
+                        &out_path,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    bundle_info_json(&info),
+                    "delete the bundle file to undo; the snapshot is unchanged and the bundle is not encrypted or signed",
+                )
+            }
+            "execute_bundle_import" => {
+                let report = self
+                    .api
+                    .execute_bundle_import(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("snapshot_id", Json::s(&report.snapshot_id)),
+                        ("new_chunks", Json::Num(report.new_chunks as f64)),
+                        ("reused_chunks", Json::Num(report.reused_chunks as f64)),
+                        ("legacy_files", Json::Num(report.legacy_files as f64)),
+                    ]),
+                    "imported snapshot can be pruned by retention; existing snapshots were not overwritten",
+                )
             }
             "plan_restore" => {
                 let policy = match opt_str(args, "policy").unwrap_or("skip_existing") {
@@ -6309,6 +6860,11 @@ impl SemanticApp for StoreApp {
                         ("throughput_bytes_per_sec", "integer", false),
                     ],
                 ),
+                verb(
+                    "resolve_plan",
+                    false,
+                    &[("requested", "array", true), ("relations", "array", false)],
+                ),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -6596,8 +7152,7 @@ impl SemanticApp for StoreApp {
                 let conditions = crabby_store::DeviceConditions {
                     metered_connection: opt_bool(args, "metered_connection", false),
                     on_battery: opt_bool(args, "on_battery", false),
-                    battery_percent: opt_u64(args, "battery_percent")
-                        .map(|n| n.min(100) as u8),
+                    battery_percent: opt_u64(args, "battery_percent").map(|n| n.min(100) as u8),
                     charging: opt_bool(args, "charging", false),
                     user_active: opt_bool(args, "user_active", false),
                     free_disk_bytes: None,
@@ -6706,6 +7261,109 @@ impl SemanticApp for StoreApp {
                     })
                     .collect();
                 ok_read(Json::obj(vec![("revoked", Json::Arr(items))]))
+            }
+            "resolve_plan" => {
+                // Relations are host-declared (the signed
+                // manifest carries no dependency lines yet):
+                // [{app_id, depends_on: ["id" |
+                // {app_id, min_version}], conflicts_with: []}].
+                // Offered versions come only from the verified
+                // manifest inside the facade.
+                let requested = str_arr(args, "requested")?;
+                let mut relations: Vec<crabby_store::AppRelations> = Vec::new();
+                if let Some(rows) = args.get("relations").and_then(Json::as_arr) {
+                    for row in rows {
+                        let app_id = row
+                            .get("app_id")
+                            .and_then(Json::as_str)
+                            .ok_or_else(|| BusError::InvalidInput {
+                                reason: "each relation needs a string app_id".into(),
+                            })?
+                            .to_string();
+                        let mut depends_on = Vec::new();
+                        if let Some(deps) = row.get("depends_on").and_then(Json::as_arr) {
+                            for dep in deps {
+                                let (dep_id, min_version) = match dep {
+                                    Json::Str(id) => (id.clone(), None),
+                                    other => {
+                                        let id = other
+                                            .get("app_id")
+                                            .and_then(Json::as_str)
+                                            .ok_or_else(|| BusError::InvalidInput {
+                                                reason: "each dependency needs a string app_id"
+                                                    .into(),
+                                            })?
+                                            .to_string();
+                                        let min =
+                                            match other.get("min_version").and_then(Json::as_str) {
+                                                Some(raw) => Some(
+                                                    crabby_store::Version::parse(raw).ok_or_else(
+                                                        || BusError::InvalidInput {
+                                                            reason: format!(
+                                                                "invalid min_version {raw:?}"
+                                                            ),
+                                                        },
+                                                    )?,
+                                                ),
+                                                None => None,
+                                            };
+                                        (id, min)
+                                    }
+                                };
+                                depends_on.push(crabby_store::Dependency {
+                                    app_id: dep_id,
+                                    min_version,
+                                });
+                            }
+                        }
+                        let conflicts_with = match row.get("conflicts_with") {
+                            Some(_) => str_arr(row, "conflicts_with")?,
+                            None => Vec::new(),
+                        };
+                        relations.push(crabby_store::AppRelations {
+                            app_id,
+                            depends_on,
+                            conflicts_with,
+                        });
+                    }
+                } else if args.get("relations").is_some() {
+                    return Err(BusError::InvalidInput {
+                        reason: "relations must be an array of relation objects".into(),
+                    });
+                }
+                let plan = self
+                    .api
+                    .resolve_plan(&requested, &relations, now)
+                    .map_err(classify)?;
+                let ordered: Vec<Json> = plan
+                    .ordered
+                    .iter()
+                    .map(|a| {
+                        Json::obj(vec![
+                            ("app_id", Json::s(&a.app_id)),
+                            ("version", Json::s(a.version.to_string())),
+                            ("action", Json::s(a.action.label())),
+                            ("download_bytes", Json::Num(a.download_bytes as f64)),
+                            ("peak_bytes", Json::Num(a.peak_bytes as f64)),
+                            ("reason", Json::s(&a.reason)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("can_proceed", Json::Bool(plan.can_proceed())),
+                    ("summary", Json::s(plan.summary())),
+                    ("ordered", Json::Arr(ordered)),
+                    ("blockers", strs_json(&plan.blockers)),
+                    (
+                        "total_download_bytes",
+                        Json::Num(plan.total_download_bytes as f64),
+                    ),
+                    ("total_peak_bytes", Json::Num(plan.total_peak_bytes as f64)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing downloaded, installed or removed"),
+                    ),
+                ]))
             }
             "load_manifest" => {
                 let path = PathBuf::from(arg_str(args, "path")?);
