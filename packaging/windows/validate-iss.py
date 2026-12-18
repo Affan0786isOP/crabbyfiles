@@ -546,7 +546,7 @@ class Validator:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--root", type=pathlib.Path, default=None,
                         help="repo root (default: two levels above "
                              "this script)")

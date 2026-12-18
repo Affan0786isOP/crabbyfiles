@@ -67,7 +67,7 @@ def kotlin_const(src, name):
 
 def main():
     global ROOT, APP
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--root", default=str(ROOT),
                     help="repo root to check (fixture testing)")
     ROOT = Path(ap.parse_args().root)

@@ -57,7 +57,7 @@ def read_passphrase(fd):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--log", required=True)
     parser.add_argument("--timeout", type=float, default=420)
     parser.add_argument("--expect", default="")

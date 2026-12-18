@@ -113,7 +113,7 @@ def check(root):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--root", type=pathlib.Path, default=ROOT)
     args = ap.parse_args()
     problems = check(args.root)

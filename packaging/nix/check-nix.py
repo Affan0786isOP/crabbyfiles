@@ -32,7 +32,7 @@ def field(text, name):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--root", default=str(
         pathlib.Path(__file__).resolve().parents[2]))
     root = pathlib.Path(ap.parse_args().root)
