@@ -880,8 +880,14 @@ app, the testing still owed before the app can be called done.
       tools/render-settings-screenshots.sh, six System-bundle
       page hits with backend status, glass visually checked;
       gallery 2102 -> 2105 exact)
-- [ ] Light/Dark/Glass screenshot trio: dispatched ext row
+- [x] Light/Dark/Glass screenshot trio: dispatched ext row
       confirmation copy, es bundle labels; gallery recount once
+      (2026-12-18, glint; settings/ext-confirm-{light,dark,glass}.png
+      seeded CRABBY_SETTINGS_CONFIRM=ext.display.night_light.enabled
+      and settings/es-labels-{light,dark,glass}.png seeded
+      time.language="es" via tools/render-settings-screenshots.sh,
+      ext-confirm-glass + es-labels-dark visually checked;
+      gallery 2105 -> 2111 exact)
 - [ ] Real hardware: dispatched ext writes (bluetooth, night
       light, reduce motion, storage sense) apply via core
       backends on Linux/Windows/macOS; sibling page launches

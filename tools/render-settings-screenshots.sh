@@ -1,9 +1,14 @@
 #!/bin/sh
 # Regenerate screenshots/settings/core-<category>-<theme>.png
-# (Light/Dark/Glass for the 16 core settings categories) and
+# (Light/Dark/Glass for the 16 core settings categories),
 # core-search-<theme>.png (Settings search seeded with
 # "system", showing core page hits with bundle + backend
-# status) from the headless shell renderer. Categories are
+# status), ext-confirm-<theme>.png (confirmation dialog for
+# the dispatched ext row ext.display.night_light.enabled,
+# seeded via CRABBY_SETTINGS_CONFIRM) and es-labels-<theme>.png
+# (the same search view with the isolated preferences seeded
+# time.language="es", showing Spanish bundle/category labels)
+# from the headless shell renderer. Categories are
 # deep-link seeded to each page top: the seed row id "__top"
 # intentionally matches no row, so open_settings_link still
 # selects the category and leaves scroll at 0. The search
@@ -43,12 +48,16 @@ for category in $CATEGORIES; do
 done
 for theme in light dark glass; do
   guard_out_file "screenshots/settings/core-search-$theme.png"
+  guard_out_file "screenshots/settings/ext-confirm-$theme.png"
+  guard_out_file "screenshots/settings/es-labels-$theme.png"
 done
 cargo build -q -p crabby-shell
 # Isolated preferences so renders never read or write the real
-# profile; the file is removed on exit.
+# profile; the files are removed on exit.
 SETTINGS_FILE=$(mktemp "${TMPDIR:-/tmp}/crabby-core-settings.XXXXXX.toml")
-trap 'rm -f "$SETTINGS_FILE"' EXIT INT TERM
+ES_SETTINGS_FILE=$(mktemp "${TMPDIR:-/tmp}/crabby-es-settings.XXXXXX.toml")
+trap 'rm -f "$SETTINGS_FILE" "$ES_SETTINGS_FILE"' EXIT INT TERM
+printf 'time.language = "es"\n' > "$ES_SETTINGS_FILE"
 for category in $CATEGORIES; do
   for theme in light dark glass; do
     CRABBY_SHELL_VIEW=control CRABBY_SHELL_THEME="$theme" \
@@ -65,6 +74,21 @@ for theme in light dark glass; do
     CRABBY_SHELL_RENDER="/tmp/crabby-core-search-$theme.ppm" \
     ./target/debug/crabby-shell >/dev/null
 done
+for theme in light dark glass; do
+  CRABBY_SHELL_VIEW=control CRABBY_SHELL_THEME="$theme" \
+    CRABBY_SETTINGS_LINK="settings://display/ext.display.night_light.enabled" \
+    CRABBY_SETTINGS_CONFIRM="ext.display.night_light.enabled" \
+    CRABBY_SETTINGS_FILE="$SETTINGS_FILE" \
+    CRABBY_SHELL_RENDER="/tmp/crabby-ext-confirm-$theme.ppm" \
+    ./target/debug/crabby-shell >/dev/null
+done
+for theme in light dark glass; do
+  CRABBY_SHELL_VIEW=control CRABBY_SHELL_THEME="$theme" \
+    CRABBY_SETTINGS_QUERY=system \
+    CRABBY_SETTINGS_FILE="$ES_SETTINGS_FILE" \
+    CRABBY_SHELL_RENDER="/tmp/crabby-es-labels-$theme.ppm" \
+    ./target/debug/crabby-shell >/dev/null
+done
 python3 - <<'PY'
 from PIL import Image
 import glob, os
@@ -74,4 +98,11 @@ for f in sorted(glob.glob("/tmp/crabby-core-*.ppm")):
     Image.open(f).save(out)
     os.remove(f)
     print(out)
+for prefix in ("ext-confirm", "es-labels"):
+    for f in sorted(glob.glob(f"/tmp/crabby-{prefix}-*.ppm")):
+        name = os.path.basename(f)[len("crabby-"):-4]
+        out = "screenshots/settings/" + name + ".png"
+        Image.open(f).save(out)
+        os.remove(f)
+        print(out)
 PY
