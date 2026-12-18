@@ -937,8 +937,10 @@ pub fn parse_mp4(data: &[u8]) -> Result<Mp4Info> {
 /// payload. Only `ftyp` and `moov` bodies are read.
 pub fn probe_mp4_path(path: &Path) -> Result<Mp4Info> {
     use std::io::{Read, Seek, SeekFrom};
-    let mut file =
-        std::fs::File::open(path).map_err(|e| Mp4Error::Io(format!("{}: {e}", path.display())))?;
+    // Refuse non-regular files before opening (a FIFO would
+    // block); only ftyp/moov bodies are read, both capped.
+    let mut file = crate::bounded::open_regular_file(path)
+        .map_err(|e| Mp4Error::Io(format!("{}: {e}", path.display())))?;
     let file_len = file
         .metadata()
         .map_err(|e| Mp4Error::Io(format!("{}: {e}", path.display())))?

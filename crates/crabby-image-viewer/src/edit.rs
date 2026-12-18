@@ -945,7 +945,7 @@ pub fn write_export_new(desired: &Path, bytes: &[u8]) -> std::io::Result<PathBuf
             Ok(mut file) => {
                 // If the write itself fails, do not leave a
                 // truncated file masquerading as an export.
-                if let Err(e) = file.write_all(bytes) {
+                if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
                     drop(file);
                     let _ = std::fs::remove_file(&candidate);
                     return Err(e);

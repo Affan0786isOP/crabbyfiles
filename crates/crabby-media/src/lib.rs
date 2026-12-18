@@ -111,6 +111,7 @@ pub mod aac_tables;
 pub mod agent;
 pub mod alac;
 pub mod analysis;
+pub mod bounded;
 pub(crate) mod cea608;
 pub(crate) mod cea708;
 pub mod celt;
@@ -180,6 +181,10 @@ pub use alac::{AlacConfig, AlacDecoder};
 pub use analysis::{
     dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
     synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,
+};
+pub use bounded::{
+    read_file_capped, read_text_capped, MAX_AUDIO_FILE_BYTES, MAX_SUBTITLE_FILE_BYTES,
+    MAX_VIDEO_FILE_BYTES,
 };
 pub use celt::{
     celt_end_band, finalise_energies, CeltAllocation, CeltEnergyState, CeltFrameAnalysis,

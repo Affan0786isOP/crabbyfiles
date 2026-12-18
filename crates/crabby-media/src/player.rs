@@ -512,12 +512,21 @@ impl Player {
     /// Seek within the current track, clamped to [0, duration].
     /// Unknown duration: clamp at 0 only. Seeking to the exact end
     /// while playing triggers end-of-track on the next tick.
+    /// A non-finite position (NaN/inf from a corrupt saved
+    /// state or a bad caller) seeks to 0 instead of poisoning
+    /// the transport; a non-finite duration is treated as
+    /// unknown (clamp would panic on a NaN bound).
     pub fn seek(&mut self, library: &Library, position_secs: f64) {
         let duration = self
             .current(library)
             .and_then(|t| t.duration_secs)
+            .filter(|d| d.is_finite() && *d >= 0.0)
             .unwrap_or(f64::INFINITY);
-        self.position_secs = position_secs.clamp(0.0, duration);
+        self.position_secs = if position_secs.is_finite() {
+            position_secs.clamp(0.0, duration)
+        } else {
+            0.0
+        };
         self.output.seek(self.position_secs);
     }
 
@@ -598,6 +607,9 @@ impl Player {
             return true;
         }
         if let Some(pos) = self.output.position_secs() {
+            if !pos.is_finite() || pos < 0.0 {
+                return false;
+            }
             self.position_secs = pos;
             let duration = self.current(library).and_then(|t| t.duration_secs);
             let ended = self.output.finished() || duration.map(|d| pos >= d).unwrap_or(false);
@@ -606,7 +618,7 @@ impl Player {
             }
             return self.handle_end_of_track(library, recent, now_secs, 0.0);
         }
-        if dt_secs <= 0.0 {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return false;
         }
         self.position_secs += dt_secs;
@@ -654,7 +666,13 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        self.volume = volume.clamp(0.0, 1.0);
+        // NaN/inf (corrupt saved state, bad caller) fall back
+        // to the default volume; clamp(NaN) would stay NaN.
+        self.volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            crate::persist::DEFAULT_VOLUME
+        };
         if self.volume > 0.0 {
             self.muted = false;
         }
@@ -671,7 +689,7 @@ impl Player {
     /// 0.0..=1.0 progress, `None` when duration is unknown.
     pub fn progress(&self, library: &Library) -> Option<f32> {
         let duration = self.current(library)?.duration_secs?;
-        if duration <= 0.0 {
+        if !duration.is_finite() || duration <= 0.0 || !self.position_secs.is_finite() {
             return None;
         }
         Some((self.position_secs / duration).clamp(0.0, 1.0) as f32)
@@ -692,6 +710,31 @@ mod tests {
             ids.push(lib.insert(t));
         }
         (lib, ids)
+    }
+
+    #[test]
+    fn non_finite_seek_and_volume_fall_back_to_defaults() {
+        let (lib, ids) = library_with(&[10.0]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.play_queue(&lib, ids, 0, &mut recent, 1000);
+        p.seek(&lib, 5.0);
+        assert_eq!(p.position_secs, 5.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            p.seek(&lib, bad);
+            assert_eq!(p.position_secs, 0.0, "seek {bad}");
+            p.seek(&lib, 5.0);
+            p.seek_by(&lib, bad);
+            assert_eq!(p.position_secs, 0.0, "seek_by {bad}");
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            p.set_volume(bad);
+            assert_eq!(p.volume, crate::persist::DEFAULT_VOLUME, "volume {bad}");
+        }
+        p.set_volume(2.0);
+        assert_eq!(p.volume, 1.0);
+        p.set_volume(-1.0);
+        assert_eq!(p.volume, 0.0);
     }
 
     #[test]

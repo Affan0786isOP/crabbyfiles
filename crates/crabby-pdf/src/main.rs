@@ -106,7 +106,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crabby_pdf::annotations::{sidecar_path, AnnotationKind};
+use crabby_pdf::annotations::{backup_corrupt_sidecar, sidecar_path, AnnotationKind};
 use crabby_pdf::password_prompt::{
     password_rejected, password_required, scrub_password, PasswordPrompt,
 };
@@ -327,6 +327,11 @@ struct App {
     view: ViewState,
     annotations: AnnotationStore,
     annotations_dirty: bool,
+    /// The sidecar failed to load for the open document: the
+    /// in-memory store started empty, so saving must first
+    /// preserve the unreadable file (see
+    /// `backup_corrupt_sidecar`) instead of clobbering it.
+    annotations_load_failed: bool,
     history: EditHistory,
     search_options: SearchOptions,
     form_selected: usize,
@@ -425,6 +430,7 @@ impl App {
             doc,
             annotations: AnnotationStore::new(),
             annotations_dirty: false,
+            annotations_load_failed: false,
             history: EditHistory::new(),
             search_options: SearchOptions::default(),
             form_selected: 0,
@@ -467,6 +473,7 @@ impl App {
         let page_count = doc.page_count();
         let mut start_page = 0;
         self.annotations = AnnotationStore::new();
+        self.annotations_load_failed = false;
         if let Some(path) = &doc.path {
             match AnnotationStore::load(&sidecar_path(path)) {
                 Ok(mut store) => {
@@ -476,7 +483,13 @@ impl App {
                     }
                     self.annotations = store;
                 }
-                Err(e) => self.status = format!("Annotations sidecar unreadable: {e}"),
+                Err(e) => {
+                    self.annotations_load_failed = true;
+                    self.status = format!(
+                        "Annotations sidecar unreadable: {e}. Saving will first \
+                         back it up as .corrupt-<time>, never overwrite it silently."
+                    );
+                }
             }
             if let Some(entry) = self.recent.entries.iter().find(|e| &e.path == path) {
                 start_page = entry.last_page.min(page_count.saturating_sub(1));
@@ -667,11 +680,40 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                // A sidecar that failed to load is preserved
+                // byte-for-byte before anything overwrites it;
+                // if the backup cannot be written, refuse the
+                // save rather than destroy the only copy.
+                let mut backup_note = String::new();
+                if self.annotations_load_failed {
+                    match backup_corrupt_sidecar(&sidecar, now_unix()) {
+                        Ok(Some(backup)) => {
+                            backup_note = format!(
+                                " Unreadable original preserved as {}.",
+                                backup
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            );
+                        }
+                        Ok(None) => {
+                            backup_note = " Unreadable sidecar had already been removed.".into();
+                        }
+                        Err(e) => {
+                            self.status = format!(
+                                "Refusing to overwrite unreadable annotations \
+                                 sidecar: backup failed ({e}). Nothing was saved."
+                            );
+                            return;
+                        }
+                    }
+                }
                 match self.annotations.save(&sidecar, &name) {
                     Ok(()) => {
                         self.annotations_dirty = false;
+                        self.annotations_load_failed = false;
                         self.status = format!(
-                            "Saved {} annotation(s) to {}",
+                            "Saved {} annotation(s) to {}{backup_note}",
                             self.annotations.items.len(),
                             sidecar
                                 .file_name()
@@ -679,7 +721,7 @@ impl App {
                                 .unwrap_or_default()
                         );
                     }
-                    Err(e) => self.status = format!("Could not save annotations: {e}"),
+                    Err(e) => self.status = format!("Could not save annotations: {e}{backup_note}"),
                 }
             }
             None => self.status =
@@ -7751,5 +7793,58 @@ mod gui_wiring_tests {
         std::fs::remove_dir_all(&dir).ok();
         activate_id(&mut app, "files:close", 1280.0, 800.0);
         assert!(app.dialog == Dialog::None);
+    }
+
+    #[test]
+    fn corrupt_sidecar_backed_up_before_save_never_clobbered() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-pdf-main-corrupt-sidecar-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("doc.pdf");
+        std::fs::write(&pdf, crabby_pdf::sample::sample_pdf()).unwrap();
+        let sidecar = sidecar_path(&pdf);
+        let corrupt: &[u8] = b"{corrupt sidecar, do not lose me";
+        std::fs::write(&sidecar, corrupt).unwrap();
+
+        let mut app = app();
+        app.open_path(pdf.clone());
+        assert!(app.annotations_load_failed);
+        assert!(app.annotations.items.is_empty());
+        assert!(app.status.contains("unreadable"), "{}", app.status);
+        // The corrupt file is untouched by opening.
+        assert_eq!(std::fs::read(&sidecar).unwrap(), corrupt);
+
+        app.annotations
+            .add_note(0, (10.0, 10.0), "fresh note".into(), 0);
+        app.annotations_dirty = true;
+        app.save_annotations();
+        assert!(!app.annotations_load_failed);
+        assert!(!app.annotations_dirty);
+        assert!(app.status.contains("preserved as"), "{}", app.status);
+        assert!(app.status.contains(".corrupt-"), "{}", app.status);
+        // Sidecar is now the valid new store...
+        let loaded = AnnotationStore::load(&sidecar).unwrap();
+        assert_eq!(loaded.items.len(), 1);
+        // ...and exactly one backup holds the corrupt original
+        // byte-for-byte.
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), corrupt);
+        // A second save is an ordinary save: no new backup.
+        app.save_annotations();
+        let backups2: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(backups2.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

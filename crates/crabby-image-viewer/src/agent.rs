@@ -37,6 +37,7 @@ use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
+use crate::safeio;
 use crate::view::{Rotation, ViewTransform, MAX_SCALE, MIN_SCALE};
 use std::io::Read;
 use std::path::Path;
@@ -841,10 +842,12 @@ impl AgentApi {
             return Err(format!("no image with index {index}"));
         };
         let sidecar = Self::sidecar_path(path);
-        Ok(std::fs::read_to_string(&sidecar)
-            .ok()
-            .and_then(|text| EditStack::from_sidecar(&text))
-            .unwrap_or_default())
+        Ok(
+            safeio::read_text_bounded(&sidecar, safeio::MAX_EDIT_SIDECAR_BYTES, "edit sidecar")
+                .ok()
+                .and_then(|text| EditStack::from_sidecar(&text))
+                .unwrap_or_default(),
+        )
     }
 
     /// Apply a non-destructive edit: writes the clamped stack
@@ -911,7 +914,9 @@ impl AgentApi {
         };
         let stack = stack.clamped();
         let sidecar = Self::sidecar_path(&path);
-        let previous_sidecar = std::fs::read_to_string(&sidecar).ok();
+        let previous_sidecar =
+            safeio::read_text_bounded(&sidecar, safeio::MAX_EDIT_SIDECAR_BYTES, "edit sidecar")
+                .ok();
         let applied_sidecar = if stack.is_identity() {
             match std::fs::remove_file(&sidecar) {
                 Ok(()) => None,
@@ -926,7 +931,7 @@ impl AgentApi {
             }
         } else {
             let text = stack.to_sidecar();
-            if let Err(e) = std::fs::write(&sidecar, &text) {
+            if let Err(e) = safeio::write_sidecar_atomic(&sidecar, &text) {
                 return Err(refuse(
                     self,
                     format!("edit of image {index} failed"),
@@ -997,7 +1002,9 @@ impl AgentApi {
             return Err(format!("no image with index {index}"));
         };
         let sidecar = Self::sidecar_path(&path);
-        let current = std::fs::read_to_string(&sidecar).ok();
+        let current =
+            safeio::read_text_bounded(&sidecar, safeio::MAX_EDIT_SIDECAR_BYTES, "edit sidecar")
+                .ok();
         if current.as_deref() != expected {
             self.log(
                 now,
@@ -1011,7 +1018,7 @@ impl AgentApi {
             );
         }
         match previous {
-            Some(text) => std::fs::write(&sidecar, text)
+            Some(text) => safeio::write_sidecar_atomic(&sidecar, text)
                 .map_err(|e| format!("restore sidecar {}: {e}", sidecar.display()))?,
             None => match std::fs::remove_file(&sidecar) {
                 Ok(()) => {}

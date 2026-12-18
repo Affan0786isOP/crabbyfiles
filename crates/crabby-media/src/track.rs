@@ -465,14 +465,19 @@ fn folder_cover(path: &Path) -> Option<CoverArt> {
             ("bmp", "image/bmp"),
         ] {
             let candidate = dir.join(format!("{stem}.{ext}"));
-            if let Ok(bytes) = std::fs::read(&candidate) {
+            // Capped at MAX_COVER_BYTES (+1 probe inside the
+            // helper): an oversized folder image is skipped,
+            // never read whole into memory.
+            if let Ok(bytes) = crate::bounded::read_file_capped(&candidate, MAX_COVER_BYTES as u64)
+            {
                 if let Some(art) = cover_from(mime, &bytes) {
                     return Some(art);
                 }
             }
             // Case variants common on Windows rips.
             let candidate = dir.join(format!("{}.{ext}", stem.to_ascii_uppercase()));
-            if let Ok(bytes) = std::fs::read(&candidate) {
+            if let Ok(bytes) = crate::bounded::read_file_capped(&candidate, MAX_COVER_BYTES as u64)
+            {
                 if let Some(art) = cover_from(mime, &bytes) {
                     return Some(art);
                 }
@@ -546,7 +551,8 @@ pub fn is_isobmff_path(path: &Path) -> bool {
 
 fn read_head(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    // Refuse non-regular files before opening (FIFO/device).
+    let mut f = crate::bounded::open_regular_file(path).ok()?;
     let mut buf = vec![0u8; max];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
@@ -767,6 +773,24 @@ pub fn mp4_duration(data: &[u8]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_folder_cover_is_skipped_not_read_whole() {
+        let dir = std::env::temp_dir().join(format!("crabby-track-cover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sparse cover one byte over MAX_COVER_BYTES.
+        let cover = dir.join("cover.jpg");
+        let f = std::fs::File::create(&cover).unwrap();
+        f.set_len(MAX_COVER_BYTES as u64 + 1).unwrap();
+        drop(f);
+        assert!(folder_cover(&dir.join("song.mp3")).is_none());
+        // A small cover at the same path is picked up.
+        std::fs::write(&cover, b"\xff\xd8\xff\xe0jpeg").unwrap();
+        let art = folder_cover(&dir.join("song.mp3")).unwrap();
+        assert_eq!(art.mime, "image/jpeg");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn classify_extensions_case_insensitive() {

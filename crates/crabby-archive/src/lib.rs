@@ -139,6 +139,14 @@ pub const MAX_LISTED_ENTRIES: usize = 100_000;
 pub const MAX_CREATE_ITEMS: usize = 100_000;
 pub const MAX_CREATE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_CREATE_DEPTH: usize = 32;
+/// Preview in-memory cap: preview decodes the whole entry to
+/// classify a head, so entries declaring more than this are
+/// refused with a named limit instead of being held in RAM.
+/// Extraction-to-disk keeps its own (larger) budget; the agent
+/// read cap (1 MiB) is unchanged.
+pub const MAX_PREVIEW_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// Prefs file bound for load and no-clobber save.
+pub const MAX_PREFS_BYTES: u64 = 64 * 1024;
 
 /// Whether an entry is password-protected, as far as we can tell
 /// without a password. `Unknown` is used where the format can hide
@@ -900,6 +908,12 @@ impl ArchiveDoc {
             .ok_or(ArchiveError::Invalid("archive entry index"))?;
         if entry.is_dir {
             return Ok(EntryPreview::Directory);
+        }
+        if entry.size > MAX_PREVIEW_ENTRY_BYTES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "preview refused: entry declares {} bytes, over the {}-byte in-memory preview cap (extract it instead)",
+                entry.size, MAX_PREVIEW_ENTRY_BYTES
+            )));
         }
         let bytes = self.read_entry_with_password(index, password)?;
         let head = &bytes[..bytes.len().min(max_bytes)];
@@ -1877,10 +1891,90 @@ pub fn archive_prefs_path_from_env(get: impl Fn(&str) -> Option<String>) -> Opti
         .map(|home| PathBuf::from(home).join(".config/crabby/archive.conf"))
 }
 
+fn load_prefs_from(path: &Path) -> ArchivePrefs {
+    use std::io::Read;
+    // Bounded, all-or-nothing: oversized/corrupt = defaults,
+    // never a partially-applied prefix.
+    let read = (|| -> Option<String> {
+        if fs::metadata(path).map(|m| m.len()).unwrap_or(0) > MAX_PREFS_BYTES {
+            return None;
+        }
+        let mut buf = Vec::new();
+        fs::File::open(path)
+            .ok()?
+            .take(MAX_PREFS_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() as u64 > MAX_PREFS_BYTES {
+            return None;
+        }
+        String::from_utf8(buf).ok()
+    })();
+    read.map(|text| parse_archive_prefs(&text))
+        .unwrap_or_default()
+}
+
+/// Atomic private prefs write: refuse a symlink at the prefs
+/// path, refuse to clobber an existing oversized file, else
+/// temp create_new 0600 (Unix) + fsync + rename + dir fsync.
+fn write_prefs_atomic_to(path: &Path, text: &str) -> bool {
+    use std::io::Write;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.is_file() && meta.len() > MAX_PREFS_BYTES {
+            return false;
+        }
+    }
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive.conf".into());
+    for n in 0..16u32 {
+        let tmp = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let ok = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all())
+                    .is_ok();
+                drop(file);
+                if ok && fs::rename(&tmp, path).is_ok() {
+                    #[cfg(unix)]
+                    if let Ok(d) = fs::File::open(&dir) {
+                        let _ = d.sync_all();
+                    }
+                    return true;
+                }
+                let _ = fs::remove_file(&tmp);
+                return false;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 pub fn load_archive_prefs() -> ArchivePrefs {
     archive_prefs_path_from_env(|k| std::env::var(k).ok())
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|text| parse_archive_prefs(&text))
+        .map(|path| load_prefs_from(&path))
         .unwrap_or_default()
 }
 
@@ -1890,12 +1984,7 @@ pub fn save_archive_prefs(prefs: &ArchivePrefs) -> bool {
     let Some(path) = archive_prefs_path_from_env(|k| std::env::var(k).ok()) else {
         return false;
     };
-    if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return false;
-        }
-    }
-    fs::write(&path, serialize_archive_prefs(prefs)).is_ok()
+    write_prefs_atomic_to(&path, &serialize_archive_prefs(prefs))
 }
 
 // ---------- drag-and-drop / create queue ----------
@@ -3903,6 +3992,60 @@ mod agent_audit_tests {
             }
             other => panic!("expected binary preview, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn preview_refuses_huge_declared_entry_without_decoding() {
+        let mut doc = doc_with(&[("big.bin", &[1u8, 2, 3][..])]);
+        doc.entries[0].size = MAX_PREVIEW_ENTRY_BYTES + 1;
+        match doc.preview_entry(0, 1024) {
+            Err(ArchiveError::LimitExceeded(msg)) => {
+                assert!(msg.contains("preview refused"), "{msg}");
+                assert!(msg.contains("extract it instead"), "{msg}");
+            }
+            other => panic!("expected LimitExceeded, got {other:?}"),
+        }
+        // At the cap boundary the preview check passes; the
+        // decompression-ratio budget then refuses this lying
+        // listing with its own (different) limit message.
+        doc.entries[0].size = MAX_PREVIEW_ENTRY_BYTES;
+        match doc.preview_entry(0, 1024) {
+            Err(ArchiveError::LimitExceeded(msg)) => {
+                assert!(!msg.contains("preview refused"), "{msg}")
+            }
+            other => panic!("expected ratio LimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prefs_bounded_load_and_atomic_no_clobber_save() {
+        let dir = tempdir("prefs-hardening");
+        let path = dir.join("archive.conf");
+        assert!(write_prefs_atomic_to(&path, "format=zip\n"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "format=zip\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            // Planted symlink is refused, target unchanged.
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, "precious").unwrap();
+            let link = dir.join("link.conf");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(!write_prefs_atomic_to(&link, "format=tar\n"));
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        }
+        // Oversized existing prefs: load defaults, save refuses
+        // and preserves the original bytes.
+        let big = vec![b'x'; (MAX_PREFS_BYTES + 1) as usize];
+        fs::write(&path, &big).unwrap();
+        let _ = load_prefs_from(&path);
+        assert!(!write_prefs_atomic_to(&path, "format=zip\n"));
+        assert_eq!(fs::read(&path).unwrap(), big);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
