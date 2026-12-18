@@ -37,8 +37,5 @@ case "${1:-}" in
     echo "setup: REFUSED in this prototype (dry-run only; see PERSISTENCE.md gates)"
     exit 0
     ;;
-  *)
-    usage
-    ;;
   *) usage ;;
 esac
