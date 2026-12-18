@@ -357,6 +357,49 @@ pub enum GradientKind {
     Linear { angle_deg: f32 },
     /// Centered on the fill region, radius = half the diagonal.
     Radial,
+    /// Angular sweep around the region centre: `t` is the
+    /// clockwise angle from `angle_deg` (0 = pointing right,
+    /// 90 = pointing down, screen coordinates), divided by
+    /// 360. The seam at the start angle is a hard edge unless
+    /// the first/last stops match.
+    Conic { angle_deg: f32 },
+    /// Diamond: `t` follows Manhattan distance from the
+    /// centre, so iso-colour lines are diamonds.
+    Diamond,
+}
+
+/// How a gradient parameter outside 0..=1 (or scaled by
+/// `cycles` in [`gradient_fill_ex`]) maps back into range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradientRepeat {
+    /// Ends extend flat (the classic single gradient).
+    Clamp,
+    /// Sawtooth tiling: `t` wraps every cycle.
+    Repeat,
+    /// Mirrored tiling: alternate cycles run backwards, so
+    /// there is no seam at cycle boundaries.
+    Reflect,
+}
+
+impl GradientRepeat {
+    /// Map a raw gradient parameter into 0..=1.
+    pub fn map(self, t: f32) -> f32 {
+        if !t.is_finite() {
+            return 0.0;
+        }
+        match self {
+            GradientRepeat::Clamp => t.clamp(0.0, 1.0),
+            GradientRepeat::Repeat => t.rem_euclid(1.0),
+            GradientRepeat::Reflect => {
+                let m = t.rem_euclid(2.0);
+                if m <= 1.0 {
+                    m
+                } else {
+                    2.0 - m
+                }
+            }
+        }
+    }
 }
 
 /// Stops sorted by clamped position, with non-finite
@@ -400,18 +443,54 @@ pub fn gradient_color(stops: &[(f32, u32)], t: f32) -> u32 {
 
 /// Fill the canvas (or a selection within it) with a gradient,
 /// alpha-blended over existing pixels. Returns pixels written.
-/// A non-finite linear angle fills nothing.
+/// A non-finite angle fills nothing.
 pub fn gradient_fill(
     canvas: &mut Canvas,
     selection: Option<Selection>,
     stops: &[(f32, u32)],
     kind: GradientKind,
 ) -> usize {
-    if let GradientKind::Linear { angle_deg } = kind {
+    gradient_fill_ex(
+        canvas,
+        selection,
+        stops,
+        kind,
+        GradientRepeat::Clamp,
+        1.0,
+        false,
+    )
+}
+
+/// [`gradient_fill`] with tiling and dithering depth:
+/// `cycles` scales the gradient parameter before `repeat`
+/// maps it back into 0..=1 (so `Repeat` with 4 cycles tiles
+/// the stops four times across the region; `cycles` clamps
+/// to 0.01..=64 and a non-finite value means 1). With
+/// `dither`, a 4x4 Bayer ordered-dither offset of up to one
+/// 8-bit step is added to the parameter, breaking up the
+/// visible banding a smooth gradient shows on an 8-bit
+/// canvas. For [`GradientKind::Conic`], `cycles` multiplies
+/// the sweep (values above 1 wrap the stops around the
+/// circle more than once).
+pub fn gradient_fill_ex(
+    canvas: &mut Canvas,
+    selection: Option<Selection>,
+    stops: &[(f32, u32)],
+    kind: GradientKind,
+    repeat: GradientRepeat,
+    cycles: f32,
+    dither: bool,
+) -> usize {
+    let angle = match kind {
+        GradientKind::Linear { angle_deg } | GradientKind::Conic { angle_deg } => Some(angle_deg),
+        _ => None,
+    };
+    if let Some(angle_deg) = angle {
         if !angle_deg.is_finite() {
             return 0;
         }
     }
+    let cycles = clamp_or(cycles, 0.01, 64.0, 1.0);
     let sorted = sorted_stops(stops);
     if sorted.is_empty() {
         return 0;
@@ -432,21 +511,42 @@ pub fn gradient_fill(
     let (cx, cy) = (region.x as f32 + rw / 2.0, region.y as f32 + rh / 2.0);
     let (sin, cos) = match kind {
         GradientKind::Linear { angle_deg } => angle_deg.to_radians().sin_cos(),
-        GradientKind::Radial => (0.0, 1.0),
+        _ => (0.0, 1.0),
     };
     // Projection extent of the region corners on the gradient axis.
     let extent = (rw * cos.abs() + rh * sin.abs()).max(1.0);
     let max_r = ((rw / 2.0).powi(2) + (rh / 2.0).powi(2)).sqrt().max(1.0);
+    // Manhattan extent for the diamond kind.
+    let max_m = (rw / 2.0 + rh / 2.0).max(1.0);
+    // 4x4 Bayer matrix, entries 0..=15.
+    const BAYER: [[f32; 4]; 4] = [
+        [0.0, 8.0, 2.0, 10.0],
+        [12.0, 4.0, 14.0, 6.0],
+        [3.0, 11.0, 1.0, 9.0],
+        [15.0, 7.0, 13.0, 5.0],
+    ];
     let mut written = 0;
     for y in region.y..region.y + region.height as i32 {
         for x in region.x..region.x + region.width as i32 {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let t = match kind {
+            let raw_t = match kind {
                 GradientKind::Linear { .. } => 0.5 + ((px - cx) * cos + (py - cy) * sin) / extent,
-                GradientKind::Radial => {
-                    (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() / max_r).clamp(0.0, 1.0)
+                GradientKind::Radial => ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() / max_r,
+                GradientKind::Diamond => ((px - cx).abs() + (py - cy).abs()) / max_m,
+                GradientKind::Conic { angle_deg } => {
+                    // Clockwise from the start angle (screen
+                    // coordinates: y grows downwards).
+                    let a = (py - cy).atan2(px - cx).to_degrees();
+                    (a - angle_deg).rem_euclid(360.0) / 360.0
                 }
             };
+            let mut t = repeat.map(raw_t * cycles);
+            if dither {
+                // Offset by up to half an 8-bit step either
+                // way, in parameter space.
+                let b = BAYER[(y.rem_euclid(4)) as usize][(x.rem_euclid(4)) as usize];
+                t = (t + (b / 15.0 - 0.5) / 255.0).clamp(0.0, 1.0);
+            }
             let color = sample_sorted(&sorted, t);
             if (color >> 24) & 0xff > 0 {
                 let i = (y as u32 * canvas.width + x as u32) as usize;
@@ -708,5 +808,124 @@ mod tests {
         let stops = [(0.0, BLACK), (0.5, BLACK), (0.5, WHITE), (1.0, WHITE)];
         assert_eq!(gradient_color(&stops, 0.49), BLACK);
         assert_eq!(gradient_color(&stops, 0.51), WHITE);
+    }
+
+    #[test]
+    fn gradient_conic_diamond_repeat_reflect_dither() {
+        let stops = [(0.0, BLACK), (1.0, WHITE)];
+        // Conic from angle 0 (pointing right), clockwise:
+        // right is the start (black), down is a quarter turn,
+        // left a half, up three quarters.
+        let mut c = Canvas::new(41, 41, WHITE);
+        gradient_fill(&mut c, None, &stops, GradientKind::Conic { angle_deg: 0.0 });
+        let right = c.get(38, 20).unwrap() & 0xff;
+        let down = c.get(20, 38).unwrap() & 0xff;
+        let left = c.get(2, 20).unwrap() & 0xff;
+        let up = c.get(20, 2).unwrap() & 0xff;
+        assert!(right < 20 && (50..80).contains(&down), "{right} {down}");
+        assert!((110..145).contains(&left) && up > 175, "{left} {up}");
+        // Non-finite conic angle fills nothing.
+        let mut c = Canvas::new(10, 10, WHITE);
+        assert_eq!(
+            gradient_fill(
+                &mut c,
+                None,
+                &stops,
+                GradientKind::Conic {
+                    angle_deg: f32::INFINITY
+                }
+            ),
+            0
+        );
+        // Diamond: centre black, corners white, edge midpoint
+        // halfway (Manhattan), unlike radial.
+        let mut c = Canvas::new(41, 41, WHITE);
+        gradient_fill(&mut c, None, &stops, GradientKind::Diamond);
+        assert!(c.get(20, 20).unwrap() & 0xff < 20);
+        assert!(c.get(0, 0).unwrap() & 0xff > 230);
+        let edge = c.get(20, 0).unwrap() & 0xff;
+        assert!((110..145).contains(&edge), "edge {edge}");
+
+        // Repeat tiles: 4 cycles across 100px, so x=2 and
+        // x=27 (one cycle = 25px) match, and each tile starts
+        // dark again.
+        let mut c = Canvas::new(100, 4, WHITE);
+        gradient_fill_ex(
+            &mut c,
+            None,
+            &stops,
+            GradientKind::Linear { angle_deg: 0.0 },
+            GradientRepeat::Repeat,
+            4.0,
+            false,
+        );
+        assert_eq!(c.get(2, 2), c.get(27, 2));
+        assert!(c.get(1, 2).unwrap() & 0xff < 40);
+        assert!(c.get(24, 2).unwrap() & 0xff > 200);
+        // Reflect mirrors instead of seaming: the tile
+        // boundary is continuous.
+        let mut c = Canvas::new(100, 4, WHITE);
+        gradient_fill_ex(
+            &mut c,
+            None,
+            &stops,
+            GradientKind::Linear { angle_deg: 0.0 },
+            GradientRepeat::Reflect,
+            2.0,
+            false,
+        );
+        let before = (c.get(49, 2).unwrap() & 0xff) as i32;
+        let after = (c.get(50, 2).unwrap() & 0xff) as i32;
+        assert!((before - after).abs() < 20, "{before} {after}");
+        assert!(before > 200, "reflect peak at boundary");
+        // Repeat mapping itself, incl. negative parameters.
+        assert_eq!(GradientRepeat::Repeat.map(1.25), 0.25);
+        assert_eq!(GradientRepeat::Repeat.map(-0.25), 0.75);
+        assert_eq!(GradientRepeat::Reflect.map(1.25), 0.75);
+        assert_eq!(GradientRepeat::Reflect.map(-0.25), 0.25);
+        assert_eq!(GradientRepeat::Clamp.map(2.0), 1.0);
+        assert_eq!(GradientRepeat::Repeat.map(f32::NAN), 0.0);
+        // Hostile cycles sanitise instead of hanging/blanking.
+        let mut c = Canvas::new(10, 2, WHITE);
+        assert_eq!(
+            gradient_fill_ex(
+                &mut c,
+                None,
+                &stops,
+                GradientKind::Linear { angle_deg: 0.0 },
+                GradientRepeat::Repeat,
+                f32::NAN,
+                false
+            ),
+            20
+        );
+        // Dither perturbs banding but stays within a step or
+        // two of the undithered value everywhere.
+        let mut plain = Canvas::new(64, 16, WHITE);
+        let mut dith = Canvas::new(64, 16, WHITE);
+        gradient_fill(
+            &mut plain,
+            None,
+            &stops,
+            GradientKind::Linear { angle_deg: 0.0 },
+        );
+        gradient_fill_ex(
+            &mut dith,
+            None,
+            &stops,
+            GradientKind::Linear { angle_deg: 0.0 },
+            GradientRepeat::Clamp,
+            1.0,
+            true,
+        );
+        let mut differs = 0;
+        for (a, b) in plain.pixels.iter().zip(&dith.pixels) {
+            let d = ((a & 0xff) as i32 - (b & 0xff) as i32).abs();
+            assert!(d <= 2, "dither step {d}");
+            if d > 0 {
+                differs += 1;
+            }
+        }
+        assert!(differs > 0, "dither actually perturbs");
     }
 }

@@ -1837,6 +1837,206 @@ impl Canvas {
         }
     }
 
+    /// Gaussian blur with standard deviation `sigma` pixels
+    /// (clamped 0.1..=32; non-finite is a no-op), separable
+    /// and premultiplied like [`Canvas::blur`], so the RGB
+    /// stored in transparent pixels cannot tint opaque
+    /// neighbours and edges fade alpha instead of darkening.
+    /// Unlike the fixed 3x3 box `blur`, the radius is real:
+    /// sigma 4 spreads a hard edge over roughly 25 pixels.
+    /// Destructive-only neighbourhood effect.
+    pub fn gaussian_blur(&mut self, sigma: f32) {
+        if !sigma.is_finite() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let sigma = sigma.clamp(0.1, 32.0);
+        let radius = (sigma * 3.0).ceil() as i32;
+        let mut kernel: Vec<f32> = (-radius..=radius)
+            .map(|i| (-(i as f32 * i as f32) / (2.0 * sigma * sigma)).exp())
+            .collect();
+        let ksum: f32 = kernel.iter().sum();
+        for k in &mut kernel {
+            *k /= ksum;
+        }
+        let (w, h) = (self.width as i32, self.height as i32);
+        if self.pixels.len() as u64 != w as u64 * h as u64 {
+            return;
+        }
+        // Premultiplied float buffer: [a, r*a/255, g*a/255, b*a/255].
+        let premul = |px: u32| -> [f32; 4] {
+            let a = ((px >> 24) & 0xff) as f32;
+            [
+                a,
+                ((px >> 16) & 0xff) as f32 * a / 255.0,
+                ((px >> 8) & 0xff) as f32 * a / 255.0,
+                (px & 0xff) as f32 * a / 255.0,
+            ]
+        };
+        let src: Vec<[f32; 4]> = self.pixels.iter().map(|&px| premul(px)).collect();
+        let mut tmp = vec![[0f32; 4]; src.len()];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0f32; 4];
+                for (ki, dx) in (-radius..=radius).enumerate() {
+                    let sx = (x + dx).clamp(0, w - 1);
+                    let v = src[(y * w + sx) as usize];
+                    for ch in 0..4 {
+                        acc[ch] += v[ch] * kernel[ki];
+                    }
+                }
+                tmp[(y * w + x) as usize] = acc;
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0f32; 4];
+                for (ki, dy) in (-radius..=radius).enumerate() {
+                    let sy = (y + dy).clamp(0, h - 1);
+                    let v = tmp[(sy * w + x) as usize];
+                    for ch in 0..4 {
+                        acc[ch] += v[ch] * kernel[ki];
+                    }
+                }
+                let a = acc[0].round().clamp(0.0, 255.0) as u32;
+                self.pixels[(y * w + x) as usize] = if a == 0 || acc[0] <= 0.0 {
+                    0
+                } else {
+                    let chan = |v: f32| (v * 255.0 / acc[0]).round().clamp(0.0, 255.0) as u32;
+                    (a << 24) | (chan(acc[1]) << 16) | (chan(acc[2]) << 8) | chan(acc[3])
+                };
+            }
+        }
+    }
+
+    /// Median filter with square radius `radius` (clamped
+    /// 1..=3, so up to a 7x7 window): each channel takes the
+    /// median of its neighbourhood, which removes salt-and-
+    /// pepper noise and stray specks while keeping hard
+    /// edges sharp (unlike blur). A pixel whose median alpha
+    /// is 0 becomes transparent black. Destructive-only.
+    pub fn median_filter(&mut self, radius: u32) {
+        let radius = radius.clamp(1, 3) as i32;
+        let (w, h) = (self.width as i32, self.height as i32);
+        if w == 0 || h == 0 || self.pixels.len() as u64 != w as u64 * h as u64 {
+            return;
+        }
+        let src = self.pixels.clone();
+        let mut window: Vec<u32> =
+            Vec::with_capacity(((2 * radius + 1) * (2 * radius + 1)) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let mut out = 0u32;
+                for shift in [24u32, 16, 8, 0] {
+                    window.clear();
+                    for dy in -radius..=radius {
+                        for dx in -radius..=radius {
+                            let sx = (x + dx).clamp(0, w - 1);
+                            let sy = (y + dy).clamp(0, h - 1);
+                            window.push((src[(sy * w + sx) as usize] >> shift) & 0xff);
+                        }
+                    }
+                    window.sort_unstable();
+                    out |= window[window.len() / 2] << shift;
+                }
+                self.pixels[(y * w + x) as usize] = if out >> 24 == 0 { 0 } else { out };
+            }
+        }
+    }
+
+    /// Add deterministic pseudo-random noise: each channel of
+    /// each non-transparent pixel moves by a uniform amount
+    /// in `-amount..=amount` (amount 0 = no-op). `seed` makes
+    /// the result reproducible (same seed + same canvas =
+    /// same noise, which tests and undo snapshots rely on);
+    /// `monochrome` applies one offset to all channels (film
+    /// grain) instead of independent colour noise. Alpha is
+    /// preserved and transparent pixels are untouched.
+    pub fn add_noise(&mut self, amount: u8, seed: u64, monochrome: bool) {
+        if amount == 0 {
+            return;
+        }
+        // xorshift64*; a zero seed is remapped so the state
+        // cannot stick at zero.
+        let mut state = if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        };
+        let mut next = move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let span = 2 * amount as u64 + 1;
+        for px in &mut self.pixels {
+            let a = (*px >> 24) & 0xff;
+            if a == 0 {
+                continue;
+            }
+            let mono = (next() % span) as i32 - amount as i32;
+            let mut out = a << 24;
+            for shift in [16u32, 8, 0] {
+                let delta = if monochrome {
+                    mono
+                } else {
+                    (next() % span) as i32 - amount as i32
+                };
+                let v = (((*px >> shift) & 0xff) as i32 + delta).clamp(0, 255) as u32;
+                out |= v << shift;
+            }
+            *px = out;
+        }
+    }
+
+    /// Vignette: darken towards the corners. `strength`
+    /// 0..=1 is how dark the corners get (1 = black),
+    /// `feather` 0..=1 controls how far in the falloff
+    /// starts (0 = only the extreme corners, 1 = from the
+    /// centre). Non-finite parameters are a no-op. Alpha is
+    /// preserved; transparent pixels stay transparent black.
+    pub fn vignette(&mut self, strength: f32, feather: f32) {
+        if !strength.is_finite() || !feather.is_finite() {
+            return;
+        }
+        let strength = strength.clamp(0.0, 1.0);
+        let feather = feather.clamp(0.0, 1.0);
+        if strength == 0.0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let (w, h) = (self.width as f32, self.height as f32);
+        let (cx, cy) = (w / 2.0, h / 2.0);
+        let max_r = ((cx * cx + cy * cy).sqrt()).max(1.0);
+        // Falloff runs from `inner` (no darkening) to the
+        // corner (full strength), smoothstepped.
+        let inner = 1.0 - feather;
+        for y in 0..self.height as i32 {
+            for x in 0..self.width as i32 {
+                let i = (y as u32 * self.width + x as u32) as usize;
+                let px = self.pixels[i];
+                if px >> 24 == 0 {
+                    continue;
+                }
+                let r = (((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt()
+                    / max_r)
+                    .clamp(0.0, 1.0);
+                let t = if r <= inner {
+                    0.0
+                } else {
+                    let u = (r - inner) / (1.0 - inner).max(1e-6);
+                    u * u * (3.0 - 2.0 * u)
+                };
+                let factor = 1.0 - strength * t;
+                let mut out = px & 0xff00_0000;
+                for shift in [16u32, 8, 0] {
+                    let v = (((px >> shift) & 0xff) as f32 * factor).round() as u32;
+                    out |= v.min(255) << shift;
+                }
+                self.pixels[i] = out;
+            }
+        }
+    }
+
     /// Pixelate: replace each `block`x`block` tile (clamped
     /// to 2..=256; edge tiles are smaller) with its
     /// premultiplied average colour, like `blur`'s averaging,
@@ -3087,5 +3287,92 @@ mod tests {
         assert_eq!(c.pixels[0], c.pixels[1]);
         assert!(c.pixels[0] >> 24 < 255, "alpha averaged");
         assert_eq!(c.pixels[0] & 0xff, 255, "no transparent-red tint");
+    }
+
+    #[test]
+    fn gaussian_median_noise_vignette_effects() {
+        // Gaussian: a hard edge spreads smoothly and wider
+        // with larger sigma; flat stays flat; NaN is a no-op.
+        let edge = |sigma: f32| {
+            let mut c = Canvas::new(41, 5, 0xff00_0000);
+            c.rect_shape(21, 0, 40, 4, 1.0, WHITE, true);
+            c.gaussian_blur(sigma);
+            c
+        };
+        let small = edge(0.5);
+        let big = edge(4.0);
+        let at = |c: &Canvas, x: i32| (c.get(x, 2).unwrap() & 0xff) as i32;
+        assert!(at(&small, 14) < 5 && at(&big, 14) > 5, "wider spread");
+        assert!((at(&big, 20) - 128).abs() < 25, "edge midpoint");
+        assert!(
+            at(&big, 0) < at(&big, 10) && at(&big, 10) < at(&big, 20),
+            "monotonic"
+        );
+        let mut flat = Canvas::new(9, 9, 0xff33_6699);
+        flat.gaussian_blur(3.0);
+        assert!(flat.pixels.iter().all(|p| *p == 0xff33_6699));
+        let mut nan = Canvas::new(4, 4, WHITE);
+        nan.gaussian_blur(f32::NAN);
+        assert!(nan.pixels.iter().all(|p| *p == WHITE));
+        nan.gaussian_blur(1.0e9); // sigma clamps, no hang
+                                  // Premultiplied: transparent red cannot tint white.
+        let mut c = Canvas::from_pixels(3, 1, vec![0x00ff_0000, WHITE, WHITE]).unwrap();
+        c.gaussian_blur(1.0);
+        let px = c.pixels[1];
+        assert_eq!((px >> 16) & 0xff, px & 0xff, "no red bleed: {px:08x}");
+
+        // Median removes a lone speck, keeps a hard edge.
+        let mut c = Canvas::new(9, 9, WHITE);
+        c.pixels[40] = 0xff00_0000;
+        c.median_filter(1);
+        assert!(c.pixels.iter().all(|p| *p == WHITE), "speck removed");
+        let mut c = Canvas::new(10, 4, 0xff00_0000);
+        c.rect_shape(5, 0, 9, 3, 1.0, WHITE, true);
+        c.median_filter(1);
+        assert_eq!(c.get(4, 2), Some(0xff00_0000), "edge stays sharp");
+        assert_eq!(c.get(5, 2), Some(WHITE));
+        c.median_filter(999); // radius clamps
+
+        // Noise: deterministic per seed, bounded, alpha kept,
+        // transparent untouched, monochrome moves channels
+        // together, amount 0 is a no-op.
+        let mut a = Canvas::new(16, 16, 0xff80_8080);
+        let mut b = a.clone();
+        a.add_noise(20, 42, false);
+        b.add_noise(20, 42, false);
+        assert_eq!(a.pixels, b.pixels, "same seed, same noise");
+        assert!(a.pixels.iter().any(|p| *p != 0xff80_8080));
+        for p in &a.pixels {
+            assert_eq!(p >> 24, 0xff);
+            for shift in [16u32, 8, 0] {
+                let v = ((p >> shift) & 0xff) as i32;
+                assert!((108..=148).contains(&v), "bounded {v}");
+            }
+        }
+        let mut mono = Canvas::new(8, 8, 0xff80_8080);
+        mono.add_noise(30, 7, true);
+        assert!(mono
+            .pixels
+            .iter()
+            .all(|p| ((p >> 16) & 0xff) == ((p >> 8) & 0xff) && ((p >> 8) & 0xff) == (p & 0xff)));
+        let mut t = Canvas::new(4, 4, 0x00ff_0000);
+        t.add_noise(50, 1, false);
+        assert!(t.pixels.iter().all(|p| *p == 0x00ff_0000));
+        let mut z = Canvas::new(4, 4, WHITE);
+        z.add_noise(0, 1, false);
+        assert!(z.pixels.iter().all(|p| *p == WHITE));
+
+        // Vignette: centre untouched at low feather, corners
+        // darken with strength, NaN/zero are no-ops.
+        let mut c = Canvas::new(41, 41, WHITE);
+        c.vignette(1.0, 0.5);
+        assert_eq!(c.get(20, 20), Some(WHITE), "centre untouched");
+        assert!(c.get(0, 0).unwrap() & 0xff < 30, "corner dark");
+        let mid = c.get(20, 2).unwrap() & 0xff;
+        assert!(mid > (c.get(0, 0).unwrap() & 0xff) && mid < 255);
+        let mut c = Canvas::new(8, 8, WHITE);
+        c.vignette(f32::NAN, 0.5);
+        c.vignette(0.0, 0.5);
+        assert!(c.pixels.iter().all(|p| *p == WHITE));
     }
 }
