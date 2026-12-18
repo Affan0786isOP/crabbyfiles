@@ -26,9 +26,14 @@
 //! and `health` totals cover non-sensitive entries only, so
 //! its plain-read classification cannot leak how many
 //! sensitive entries exist or how large they are.
-//! Audit details never contain entry text. Library facade
+//! Audit details never contain entry text. Bulk export is
+//! audited and never includes sensitive entries (nor their
+//! count, which a plain-read caller must not learn); import
+//! is a confirmed control action and sensitive-looking
+//! candidates are refused, as with `add`. Library facade
 //! only, not a network service.
 
+use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::model::{
     looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
 };
@@ -346,6 +351,20 @@ impl AgentApi {
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "export",
+                description: "Export history as JSON/CSV/text (sensitive entries never included; audited)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "import",
+                description: "Import history from JSON/CSV/text (sensitive-looking candidates refused)",
+                allowed: self.permissions.can_control,
+                requires_confirmation: self.permissions.require_confirmation,
+                reason: control_reason.clone(),
             },
             ActionInfo {
                 name: "clear_unpinned",
@@ -707,6 +726,76 @@ impl AgentApi {
             return Err("permission denied: agent may not read clipboard history".into());
         }
         Ok(self.history.stats())
+    }
+
+    /// Export the whole history in `format`. Read permission
+    /// required and always audited (bulk disclosure). Sensitive
+    /// entries are never included, whatever permissions the
+    /// caller holds — the audited `get` stays the only reveal
+    /// path — and neither the result nor the audit detail
+    /// reports how many were withheld, so a plain-read caller
+    /// cannot learn the sensitive count from exporting.
+    pub fn export(&mut self, format: ExportFormat, now: i64) -> Result<String, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "export",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let outcome = export_history(&self.history, format);
+        self.log(
+            now,
+            "export",
+            format!(
+                "exported {} entries as {} (sensitive entries never included)",
+                outcome.exported,
+                format.token()
+            ),
+            true,
+            "content was disclosed to the caller; nothing changed",
+        );
+        Ok(outcome.text)
+    }
+
+    /// Import history from `text` in `format`. Control
+    /// permission plus the usual confirmation gate; always
+    /// audited with counts only. Sensitive-looking candidates
+    /// are refused (see `crate::exchange`), so import cannot
+    /// plant a secret or probe for an existing one.
+    pub fn import(
+        &mut self,
+        text: &str,
+        format: ExportFormat,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<ImportReport, String> {
+        self.gate("import", confirmed, now)?;
+        match import_into(&mut self.history, text, format, now) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "import",
+                    format!("{} import: {}", format.token(), report.summary()),
+                    true,
+                    "delete the imported entries to undo",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "import",
+                    format!("{} import refused: {e}", format.token()),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
     }
 
     pub fn audit(&self) -> &[AuditEntry] {
@@ -1200,5 +1289,54 @@ mod tests {
         assert!(err.contains("limit"), "{err}");
         let q = "x".repeat(MAX_QUERY_BYTES);
         assert!(api.list(&q).is_ok());
+    }
+
+    #[test]
+    fn export_never_includes_secrets_and_import_is_gated() {
+        let mut api = AgentApi::new(demo_history(1_797_372_330), AgentPermissions::default());
+        // Default perms: read-only. Export works, is audited,
+        // and carries neither the secret nor its count.
+        let exported = api.export(ExportFormat::Json, 100).unwrap();
+        assert!(!exported.contains("ghp_"), "{exported}");
+        assert!(exported.contains("crabbyfiles.com"));
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].detail.contains("ghp_"));
+        // Import refused without control; nothing changes.
+        assert!(api
+            .import("[\"planted\"]", ExportFormat::Json, true, 101)
+            .is_err());
+        assert!(api.list("planted").unwrap().is_empty());
+        // With control + confirmation, import lands and
+        // sensitive candidates are refused.
+        let mut api = AgentApi::new(
+            History::new(50),
+            AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        assert!(api
+            .import("[\"one\"]", ExportFormat::Json, false, 102)
+            .is_err());
+        let report = api
+            .import(
+                "[\"one\", \"ghp_1234567890abcdefghij1234567890abcd\"]",
+                ExportFormat::Json,
+                true,
+                103,
+            )
+            .unwrap();
+        assert_eq!(report.added, 1);
+        assert_eq!(report.skipped_sensitive, 1);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "export" && a.allowed));
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "import" && a.allowed && a.requires_confirmation));
     }
 }

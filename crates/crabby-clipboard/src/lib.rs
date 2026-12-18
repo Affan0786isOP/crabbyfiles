@@ -1,7 +1,9 @@
 //! Crabby Clipboard core: clipboard history with kind
 //! detection, sensitive-entry masking, pinning, dedupe,
 //! search, persistence (sensitive entries never written), and
-//! a semantic agent API with permissions and audit.
+//! a semantic agent API with permissions and audit, and
+//! JSON/CSV/text import/export (sensitive entries are never
+//! exported and never imported).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -13,6 +15,7 @@
 //! the agent API is a library facade, not a network endpoint.
 
 pub mod agent;
+pub mod exchange;
 pub mod i18n;
 pub mod model;
 pub mod persist;
@@ -20,6 +23,10 @@ pub mod transform;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView};
+pub use exchange::{
+    export_history, import_into, ExportFormat, ExportOutcome, ImportReport, MAX_IMPORT_BYTES,
+    MAX_IMPORT_ENTRIES,
+};
 pub use model::{
     classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
     EntryKind, History, HistoryStats, RetentionPolicy, Source, DEFAULT_BYTE_BUDGET,

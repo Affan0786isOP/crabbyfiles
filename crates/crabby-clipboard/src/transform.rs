@@ -70,10 +70,17 @@ pub enum Transform {
     JoinLines,
     NormalizeLineEndings,
     SortLinesNatural,
+    StripAnsiEscapes,
+    CollapseWhitespace,
+    Rot13,
+    LinesToJsonArray,
+    JsonArrayToLines,
+    ExtractIpAddresses,
+    SortLinesByLength,
 }
 
 impl Transform {
-    pub const ALL: [Transform; 36] = [
+    pub const ALL: [Transform; 43] = [
         Transform::Trim,
         Transform::Uppercase,
         Transform::Lowercase,
@@ -110,6 +117,13 @@ impl Transform {
         Transform::JoinLines,
         Transform::NormalizeLineEndings,
         Transform::SortLinesNatural,
+        Transform::StripAnsiEscapes,
+        Transform::CollapseWhitespace,
+        Transform::Rot13,
+        Transform::LinesToJsonArray,
+        Transform::JsonArrayToLines,
+        Transform::ExtractIpAddresses,
+        Transform::SortLinesByLength,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -149,6 +163,13 @@ impl Transform {
             Transform::JoinLines => "Join lines",
             Transform::NormalizeLineEndings => "Normalize line endings (LF)",
             Transform::SortLinesNatural => "Sort lines (natural)",
+            Transform::StripAnsiEscapes => "Strip ANSI escapes",
+            Transform::CollapseWhitespace => "Collapse whitespace",
+            Transform::Rot13 => "ROT13",
+            Transform::LinesToJsonArray => "Lines to JSON array",
+            Transform::JsonArrayToLines => "JSON array to lines",
+            Transform::ExtractIpAddresses => "Extract IP addresses",
+            Transform::SortLinesByLength => "Sort lines by length",
         }
     }
 }
@@ -282,6 +303,42 @@ pub fn apply_text(text: &str, transform: Transform) -> Result<String, String> {
             lines.sort_by(|a, b| natural_cmp(a, b));
             lines.join("\n")
         }
+        Transform::StripAnsiEscapes => strip_ansi(text),
+        Transform::CollapseWhitespace => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        Transform::Rot13 => text
+            .chars()
+            .map(|c| match c {
+                'a'..='m' | 'A'..='M' => (c as u8 + 13) as char,
+                'n'..='z' | 'N'..='Z' => (c as u8 - 13) as char,
+                c => c,
+            })
+            .collect(),
+        Transform::LinesToJsonArray => {
+            let mut out = String::from("[");
+            for (i, line) in text.lines().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                crate::exchange::push_json_string(&mut out, line);
+            }
+            out.push(']');
+            out
+        }
+        Transform::JsonArrayToLines => crate::exchange::json_string_array(text)?.join("\n"),
+        Transform::ExtractIpAddresses => extract_ips(text).join("\n"),
+        Transform::SortLinesByLength => {
+            let mut lines: Vec<&str> = text.lines().collect();
+            // Character count, not bytes, so multibyte lines
+            // sort by what a reader sees; alphabetical
+            // tie-break keeps the order deterministic.
+            lines.sort_by(|a, b| {
+                a.chars()
+                    .count()
+                    .cmp(&b.chars().count())
+                    .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+            });
+            lines.join("\n")
+        }
     };
     if out.len() > MAX_TRANSFORM_OUTPUT_BYTES {
         return Err(format!(
@@ -389,6 +446,150 @@ fn sentence_case(text: &str) -> String {
 
 fn slugify(text: &str) -> String {
     words(text).join("-").to_lowercase()
+}
+
+/// Remove terminal escape sequences: CSI (`ESC [ ... final`),
+/// OSC (`ESC ] ... BEL` or `ESC \`), other `ESC`-introduced
+/// sequences, and the C1 single-byte forms (U+009B CSI,
+/// U+009D OSC). An unterminated sequence at end of input is
+/// dropped with the rest of the input: it is escape syntax,
+/// not text. All other characters, controls included, pass
+/// through unchanged.
+fn strip_ansi(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\u{1b}' => {
+                match chars.get(i + 1) {
+                    Some('[') => i = skip_csi(&chars, i + 2),
+                    Some(']') => i = skip_osc(&chars, i + 2),
+                    // nF sequences: intermediates 0x20..=0x2F
+                    // then a final 0x30..=0x7E (e.g. ESC ( B
+                    // charset select); Fe/Fs: one byte
+                    // 0x30..=0x7E (e.g. ESC c reset).
+                    Some(&c) if ('\u{20}'..='\u{2f}').contains(&c) => {
+                        let mut j = i + 1;
+                        while matches!(chars.get(j), Some(c) if ('\u{20}'..='\u{2f}').contains(c)) {
+                            j += 1;
+                        }
+                        if matches!(chars.get(j), Some(c) if ('\u{30}'..='\u{7e}').contains(c)) {
+                            j += 1;
+                        }
+                        i = j;
+                    }
+                    Some(&c) if ('\u{30}'..='\u{7e}').contains(&c) => i += 2,
+                    // Lone ESC (or ESC before a control): drop
+                    // the ESC only, keep what follows.
+                    _ => i += 1,
+                }
+            }
+            '\u{9b}' => i = skip_csi(&chars, i + 1),
+            '\u{9d}' => i = skip_osc(&chars, i + 1),
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Index just past a CSI sequence whose parameter bytes start
+/// at `start`: parameters 0x30..=0x3F, intermediates
+/// 0x20..=0x2F, one final byte 0x40..=0x7E. Malformed or
+/// unterminated sequences consume what was scanned.
+fn skip_csi(chars: &[char], start: usize) -> usize {
+    let mut j = start;
+    while matches!(chars.get(j), Some(c) if ('\u{30}'..='\u{3f}').contains(c)) {
+        j += 1;
+    }
+    while matches!(chars.get(j), Some(c) if ('\u{20}'..='\u{2f}').contains(c)) {
+        j += 1;
+    }
+    if matches!(chars.get(j), Some(c) if ('\u{40}'..='\u{7e}').contains(c)) {
+        j += 1;
+    }
+    j
+}
+
+/// Index just past an OSC sequence whose body starts at
+/// `start`: terminated by BEL, `ESC \` (ST) or U+009C.
+/// Unterminated OSC consumes the rest of the input.
+fn skip_osc(chars: &[char], start: usize) -> usize {
+    let mut j = start;
+    while j < chars.len() {
+        match chars[j] {
+            '\u{7}' | '\u{9c}' => return j + 1,
+            '\u{1b}' if chars.get(j + 1) == Some(&'\\') => return j + 2,
+            _ => j += 1,
+        }
+    }
+    j
+}
+
+/// Strict IPv4: four decimal octets, no leading zeros (the
+/// `010.0.0.1` octal reading must not be guessed at).
+fn is_ipv4(token: &str) -> bool {
+    let mut parts = token.split('.');
+    for _ in 0..4 {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+            || part.parse::<u16>().map(|v| v > 255).unwrap_or(true)
+        {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+fn extract_ips(text: &str) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ',' | ';' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\''
+            )
+    }) {
+        let token = raw.trim_matches(|c| matches!(c, '.' | '!' | '?'));
+        if token.is_empty() {
+            continue;
+        }
+        // `host:port` form: only strip a numeric port when
+        // what remains is a strict IPv4 address.
+        let candidate = if is_ipv4(token) {
+            Some(token.to_string())
+        } else if let Some((host, port)) = token.rsplit_once(':') {
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && is_ipv4(host) {
+                Some(host.to_string())
+            } else if token.contains(':') && token.parse::<std::net::Ipv6Addr>().is_ok() {
+                // Canonical form, so `0:0::1` and `::1`
+                // dedupe to one result.
+                token
+                    .parse::<std::net::Ipv6Addr>()
+                    .ok()
+                    .map(|addr| addr.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ip) = candidate {
+            if seen.insert(ip.clone()) {
+                out.push(ip);
+            }
+        }
+    }
+    out
 }
 
 /// ASCII-case-insensitive search on raw bytes. Tag syntax is
@@ -1730,5 +1931,73 @@ mod tests {
         assert!(err.contains("transform cap"), "{err}");
         // Ordinary pretty-printing still works.
         assert!(apply_text("{\"a\":[1,2]}", Transform::JsonPretty).is_ok());
+    }
+
+    #[test]
+    fn leap2_transforms() {
+        // ANSI: CSI colours, OSC hyperlink, charset select,
+        // C1 CSI, unterminated tail.
+        let coloured = "\u{1b}[1;31mred\u{1b}[0m plain";
+        assert_eq!(
+            apply_text(coloured, Transform::StripAnsiEscapes).unwrap(),
+            "red plain"
+        );
+        let link = "\u{1b}]8;;https://example.com\u{7}click\u{1b}]8;;\u{1b}\\ done";
+        assert_eq!(
+            apply_text(link, Transform::StripAnsiEscapes).unwrap(),
+            "click done"
+        );
+        assert_eq!(
+            apply_text(
+                "\u{1b}(Bhello\u{9b}32mworld\u{1b}[31",
+                Transform::StripAnsiEscapes
+            )
+            .unwrap(),
+            "helloworld"
+        );
+        // Lone ESC dropped, following text kept; tabs kept.
+        assert_eq!(
+            apply_text("a\u{1b}\tb", Transform::StripAnsiEscapes).unwrap(),
+            "a\tb"
+        );
+        assert_eq!(
+            apply_text("  many \n\n spaces\t here  ", Transform::CollapseWhitespace).unwrap(),
+            "many spaces here"
+        );
+        // ROT13 round-trips and leaves non-ASCII alone.
+        let rotated = apply_text("Hello, Crab! café", Transform::Rot13).unwrap();
+        assert_eq!(rotated, "Uryyb, Peno! pnsé");
+        assert_eq!(
+            apply_text(&rotated, Transform::Rot13).unwrap(),
+            "Hello, Crab! café"
+        );
+        // Lines <-> JSON array round-trips, escapes included.
+        let json = apply_text(
+            "a \"quoted\"\nback\\slash\ncafé",
+            Transform::LinesToJsonArray,
+        )
+        .unwrap();
+        assert_eq!(json, r#"["a \"quoted\"", "back\\slash", "café"]"#);
+        assert_eq!(
+            apply_text(&json, Transform::JsonArrayToLines).unwrap(),
+            "a \"quoted\"\nback\\slash\ncafé"
+        );
+        assert!(apply_text("[1, 2]", Transform::JsonArrayToLines).is_err());
+        assert!(apply_text("{\"a\": 1}", Transform::JsonArrayToLines).is_err());
+        assert!(apply_text("[\"ok\",]", Transform::JsonArrayToLines).is_err());
+        // IP extraction: strict v4, canonical v6, ports,
+        // dedupe; versions and bad octets refused.
+        let text = "ping 10.0.0.1 and 192.168.1.20:8080, v6 [0:0::1] then ::1 again; \
+                    version 1.2.3, bad 999.1.1.1, leading 010.0.0.1, five 1.2.3.4.5";
+        assert_eq!(
+            apply_text(text, Transform::ExtractIpAddresses).unwrap(),
+            "10.0.0.1\n192.168.1.20\n::1"
+        );
+        assert!(apply_text("no addresses", Transform::ExtractIpAddresses).is_err());
+        // Length sort counts characters, not bytes.
+        assert_eq!(
+            apply_text("ééé\nbb\na", Transform::SortLinesByLength).unwrap(),
+            "a\nbb\nééé"
+        );
     }
 }

@@ -6,6 +6,9 @@
 //!   crabby-clipboard [--theme light|dark|glass] [--demo]
 //!                    [--store PATH] [--locale en|fr|de|es]
 //!   crabby-clipboard --render out.png   (headless screenshot)
+//!   crabby-clipboard --store PATH --export json|csv|text
+//!   crabby-clipboard --store PATH --import FILE
+//!                    [--import-format json|csv|text]
 //! Env equivalents: CRABBY_CLIPBOARD_THEME / _RENDER / _STORE.
 //!
 //! Capture is on-demand (t("capture_now")) or poll-while-open
@@ -35,6 +38,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_clipboard::exchange::{export_history, import_into, ExportFormat, MAX_IMPORT_BYTES};
 use crabby_clipboard::i18n::{self, t, tf, Locale};
 use crabby_clipboard::model::{
     demo_history, looks_sensitive, AddOutcome, Entry, EntryKind, History, RetentionPolicy, Source,
@@ -2497,6 +2501,9 @@ struct Args {
     help: bool,
     store: Option<PathBuf>,
     locale: Option<Locale>,
+    export: Option<ExportFormat>,
+    import: Option<PathBuf>,
+    import_format: Option<ExportFormat>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -2507,6 +2514,9 @@ fn parse_args() -> Result<Args, String> {
         help: false,
         store: None,
         locale: None,
+        export: None,
+        import: None,
+        import_format: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -2543,6 +2553,21 @@ fn parse_args() -> Result<Args, String> {
                         .ok_or_else(|| format!("unsupported locale {v:?} (en|fr|de|es)"))?,
                 );
             }
+            "--export" => {
+                let v = value(&mut it, "--export")?;
+                a.export = Some(
+                    ExportFormat::from_token(&v)
+                        .ok_or_else(|| format!("unknown export format {v:?} (json|csv|text)"))?,
+                );
+            }
+            "--import" => a.import = Some(PathBuf::from(value(&mut it, "--import")?)),
+            "--import-format" => {
+                let v = value(&mut it, "--import-format")?;
+                a.import_format = Some(
+                    ExportFormat::from_token(&v)
+                        .ok_or_else(|| format!("unknown import format {v:?} (json|csv|text)"))?,
+                );
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -2555,6 +2580,9 @@ Crabby Clipboard — clipboard history with masking and pins
 Usage: crabby-clipboard [--theme light|dark|glass] [--demo]
                         [--store PATH] [--render out.png]
                         [--locale en|fr|de|es]
+       crabby-clipboard --store PATH --export json|csv|text
+       crabby-clipboard --store PATH --import FILE
+                        [--import-format json|csv|text]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CLIPBOARD_THEME works too)
@@ -2566,6 +2594,13 @@ Usage: crabby-clipboard [--theme light|dark|glass] [--demo]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo data unless --store is given, which
                    renders that store; env CRABBY_CLIPBOARD_RENDER too)
+  --export <fmt>   Print the --store history (or --demo data)
+                   as json, csv or text and exit; sensitive
+                   entries are never exported
+  --import <file>  Import json/csv/text into the --store
+                   history, save, and exit; format is
+                   sniffed unless --import-format is given;
+                   sensitive-looking entries are refused
   --locale <tag>   UI chrome language en/fr/de/es (regional
                    tags ok; unsupported exits 2; env
                    CRABBY_CLIPBOARD_LOCALE / CRABBY_LOCALE /
@@ -2707,6 +2742,112 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
     }
 }
 
+/// Headless `--export` / `--import`: operates on the store
+/// file directly (no window, no retention pruning, no
+/// capture). Returns the text to print on stdout; refusals
+/// are errors and leave the store untouched. An unreadable
+/// store is never overwritten, exactly as in the GUI
+/// session load.
+fn run_exchange(args: &Args) -> Result<String, String> {
+    if args.export.is_some() && args.import.is_some() {
+        return Err("--export and --import cannot be combined".into());
+    }
+    let store = args
+        .store
+        .clone()
+        .or_else(|| std::env::var_os("CRABBY_CLIPBOARD_STORE").map(PathBuf::from));
+    if let Some(format) = args.export {
+        let history = if args.demo {
+            demo_history(DEMO_NOW_UNIX)
+        } else {
+            let Some(path) = &store else {
+                return Err("--export needs --store PATH (or --demo)".into());
+            };
+            match load_history_for_session(path) {
+                SessionLoad::Loaded(report) => report.history,
+                SessionLoad::Fresh => History::default(),
+                SessionLoad::Unreadable(e) => {
+                    return Err(format!(
+                        "history store {} could not be read ({e}); nothing exported",
+                        path.display()
+                    ))
+                }
+            }
+        };
+        let outcome = export_history(&history, format);
+        eprintln!(
+            "exported {} entries as {} ({} sensitive withheld)",
+            outcome.exported,
+            format.token(),
+            outcome.withheld_sensitive
+        );
+        let mut text = outcome.text;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        return Ok(text);
+    }
+    // Import.
+    if args.demo {
+        return Err("--import cannot be combined with --demo".into());
+    }
+    let Some(path) = &store else {
+        return Err("--import needs --store PATH".into());
+    };
+    let import_path = args.import.as_ref().expect("import checked by caller");
+    let metadata = std::fs::metadata(import_path)
+        .map_err(|e| format!("cannot read {}: {e}", import_path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot read {}: not a regular file",
+            import_path.display()
+        ));
+    }
+    if metadata.len() > MAX_IMPORT_BYTES as u64 {
+        return Err(format!(
+            "import file {} is {} bytes; the limit is {MAX_IMPORT_BYTES}",
+            import_path.display(),
+            metadata.len()
+        ));
+    }
+    let bytes = std::fs::read(import_path)
+        .map_err(|e| format!("cannot read {}: {e}", import_path.display()))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("import file {} is not valid UTF-8", import_path.display()))?;
+    let (mut history, dropped) = match load_history_for_session(path) {
+        SessionLoad::Loaded(report) => {
+            let dropped = report.dropped_anything();
+            (report.history, dropped)
+        }
+        SessionLoad::Fresh => (History::default(), false),
+        SessionLoad::Unreadable(e) => {
+            return Err(format!(
+                "history store {} could not be read ({e}); left untouched, nothing imported",
+                path.display()
+            ))
+        }
+    };
+    if dropped {
+        // Saving after import rewrites the store without the
+        // lines the load dropped; say so before it happens.
+        eprintln!(
+            "warning: store {} had unreadable lines; saving the import rewrites it without them",
+            path.display()
+        );
+    }
+    let format = args
+        .import_format
+        .unwrap_or_else(|| ExportFormat::detect(&text));
+    let report = import_into(&mut history, &text, format, crabby_clipboard::now_unix())?;
+    save_history(&history, path)?;
+    Ok(format!(
+        "{} ({} format) into {}\n",
+        report.summary(),
+        format.token(),
+        path.display()
+    ))
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -2718,6 +2859,16 @@ fn main() {
     };
     if args.help {
         print!("{HELP}");
+        return;
+    }
+    if args.export.is_some() || args.import.is_some() {
+        match run_exchange(&args) {
+            Ok(output) => print!("{output}"),
+            Err(e) => {
+                eprintln!("crabby-clipboard: {e}");
+                std::process::exit(2);
+            }
+        }
         return;
     }
     let kind = args
@@ -3470,5 +3621,63 @@ mod gui_wiring_tests {
         assert!(safe.starts_with("pay load"));
         // Ordinary text and newlines pass through untouched.
         assert_eq!(display_safe("a b\nc"), "a b\nc");
+    }
+
+    #[test]
+    fn exchange_cli_export_import_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-clipboard-exchange-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("history.txt");
+        let mut history = History::new(50);
+        history.add("export me", Source::Manual, 100);
+        history.add(
+            "ghp_1234567890abcdefghij1234567890abcd",
+            Source::Captured,
+            200,
+        );
+        save_history(&history, &store).unwrap();
+        let args = |export, import, import_format| Args {
+            theme: None,
+            render: None,
+            demo: false,
+            help: false,
+            store: Some(store.clone()),
+            locale: None,
+            export,
+            import,
+            import_format,
+        };
+        // Export: secret never reaches stdout.
+        let exported = run_exchange(&args(Some(ExportFormat::Json), None, None)).unwrap();
+        assert!(exported.contains("export me"), "{exported}");
+        assert!(!exported.contains("ghp_"), "{exported}");
+        // Import a sniffed JSON file into a fresh store.
+        let import_file = dir.join("in.json");
+        std::fs::write(&import_file, "[\"imported one\", \"imported two\"]").unwrap();
+        let fresh = dir.join("fresh.txt");
+        let mut import_args = args(None, Some(import_file.clone()), None);
+        import_args.store = Some(fresh.clone());
+        let summary = run_exchange(&import_args).unwrap();
+        assert!(summary.contains("imported 2 new"), "{summary}");
+        match load_history_for_session(&fresh) {
+            SessionLoad::Loaded(report) => assert_eq!(report.history.entries.len(), 2),
+            other => panic!("expected loaded store, got {other:?}"),
+        }
+        // Refusals: combined flags, demo import, missing file.
+        assert!(run_exchange(&args(
+            Some(ExportFormat::Csv),
+            Some(import_file.clone()),
+            None
+        ))
+        .is_err());
+        let mut demo_args = args(None, Some(import_file), None);
+        demo_args.demo = true;
+        assert!(run_exchange(&demo_args).is_err());
+        assert!(run_exchange(&args(None, Some(dir.join("nope.json")), None)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
