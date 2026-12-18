@@ -42,6 +42,17 @@ pub struct ListingHealth {
     pub unsafe_names: Vec<String>,
     /// Up to 5 largest files: (name, size), descending.
     pub largest: Vec<(String, u64)>,
+    /// Entries that are themselves archives by name (`.zip`,
+    /// `.tar.xz`, `.deb`, `.iso`, ...): extraction writes them
+    /// as files; opening them is a separate, explicit step.
+    pub nested_archives: Vec<String>,
+    /// Entries whose known packed size expands more than 100x
+    /// to at least 10 MiB: classic decompression-bomb shape,
+    /// flagged before extraction (the budget still decides).
+    pub extreme_ratio: Vec<String>,
+    /// Names Windows cannot extract as-is (reserved device
+    /// names, trailing dot/space, illegal characters).
+    pub windows_hostile: Vec<String>,
 }
 
 impl ListingHealth {
@@ -51,6 +62,8 @@ impl ListingHealth {
             && self.unsafe_names.is_empty()
             && self.links == 0
             && self.split == 0
+            && self.extreme_ratio.is_empty()
+            && self.windows_hostile.is_empty()
     }
 
     /// One-line health verdict for the sidebar/status bar.
@@ -82,6 +95,18 @@ impl ListingHealth {
         if self.encrypted > 0 {
             parts.push(format!("{} password-protected", self.encrypted));
         }
+        if !self.extreme_ratio.is_empty() {
+            parts.push(format!("{} extreme-ratio", self.extreme_ratio.len()));
+        }
+        if !self.windows_hostile.is_empty() {
+            parts.push(format!(
+                "{} Windows-hostile name(s)",
+                self.windows_hostile.len()
+            ));
+        }
+        if !self.nested_archives.is_empty() {
+            parts.push(format!("{} nested archive(s)", self.nested_archives.len()));
+        }
         parts.join(" · ")
     }
 }
@@ -104,6 +129,17 @@ pub fn unsafe_entry_name(name: &str) -> bool {
     n.split(['/', '\\']).any(|c| c == "..")
 }
 
+/// Archive-looking entry name (by extension only; content is
+/// not inspected, so this is a hint, never a verdict).
+pub fn looks_like_nested_archive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const EXTS: [&str; 18] = [
+        ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst",
+        ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".iso", ".deb", ".cpio",
+    ];
+    EXTS.iter().any(|e| lower.ends_with(e))
+}
+
 pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
     let mut h = ListingHealth::default();
     let mut exact: BTreeMap<&str, usize> = BTreeMap::new();
@@ -118,6 +154,16 @@ pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
         }
         if unsafe_entry_name(&e.name) {
             h.unsafe_names.push(e.name.clone());
+        } else if windows_hostile(key) {
+            h.windows_hostile.push(e.name.clone());
+        }
+        if !e.is_dir && looks_like_nested_archive(&e.name) {
+            h.nested_archives.push(e.name.clone());
+        }
+        if let Some(packed) = e.packed_size {
+            if e.size >= 10 * 1024 * 1024 && packed > 0 && e.size / packed > 100 {
+                h.extreme_ratio.push(e.name.clone());
+            }
         }
         if e.is_link {
             h.links += 1;
@@ -364,6 +410,26 @@ mod tests {
         assert_eq!(h.empty_files, 1);
         assert_eq!(h.links, 1);
         assert!(h.summary().contains("unsafe"));
+    }
+
+    #[test]
+    fn health_flags_nested_extreme_and_windows_hostile() {
+        let entries = vec![
+            entry("bundle/inner.tar.xz", 1000, Some(900)),
+            entry("setup.iso", 5000, Some(5000)),
+            entry("bomb.bin", 50 * 1024 * 1024, Some(1000)),
+            entry("small-but-ratio.bin", 1024, Some(1)),
+            entry("CON.txt", 10, Some(10)),
+            entry("plain.txt", 10, Some(5)),
+        ];
+        let h = analyze_listing(&entries);
+        assert_eq!(h.nested_archives.len(), 2);
+        assert_eq!(h.extreme_ratio, vec!["bomb.bin"]);
+        assert_eq!(h.windows_hostile, vec!["CON.txt"]);
+        assert!(!h.is_clean());
+        assert!(h.summary().contains("nested"));
+        assert!(looks_like_nested_archive("a/b.TGZ"));
+        assert!(!looks_like_nested_archive("notes.txt"));
     }
 
     fn item(name: &str, data: &[u8], is_dir: bool) -> CreateItem {

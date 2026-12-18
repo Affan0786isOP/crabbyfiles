@@ -1,4 +1,4 @@
-//! xz container reader, std only. No writer.
+//! xz container reader and writer, std only.
 //!
 //! Parses the full stream structure: stream header, blocks (header
 //! with filter chain, compressed data, padding, integrity check),
@@ -14,7 +14,7 @@
 //! it is available raw via [`crate::lzma`].)
 
 use crate::archive::{crc32, ArchiveError, Result};
-use crate::lzma::decode_lzma2;
+use crate::lzma::{decode_lzma2, encode_lzma2, lzma2_dict_prop};
 use crate::sha256::sha256;
 
 const MAGIC: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
@@ -373,6 +373,91 @@ pub fn decode_xz(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let b = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// Encode `data` as a single-stream .xz file: one block with a
+/// single LZMA2 filter (see [`encode_lzma2`]), CRC-32 integrity
+/// check, index and footer. Empty input is a block-less stream,
+/// as liblzma writes it. With `compress == false` the LZMA2
+/// payload is uncompressed chunks (Store tier: valid xz, no
+/// compression claimed). `dict_size` is rounded up to the next
+/// LZMA2 dictionary property step and recorded in the filter
+/// properties, so decoders enforce the same window.
+pub fn encode_xz(data: &[u8], dict_size: u32, compress: bool) -> Result<Vec<u8>> {
+    let flags = [0u8, 1u8]; // check type 1 = CRC-32
+    let mut out = Vec::with_capacity(data.len() / 2 + 128);
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(&crc32(&flags).to_le_bytes());
+
+    let mut records: Vec<(u64, u64)> = Vec::new();
+    if !data.is_empty() {
+        let payload = encode_lzma2(data, dict_size, compress)?;
+        // Block header: flags (both sizes present, one filter),
+        // compressed/uncompressed sizes, filter id + properties,
+        // zero padding to a multiple of four, header CRC-32. The
+        // leading indicator byte encodes the header size.
+        let mut header = vec![0u8, 0xC0];
+        push_varint(&mut header, payload.len() as u64);
+        push_varint(&mut header, data.len() as u64);
+        push_varint(&mut header, FILTER_LZMA2);
+        push_varint(&mut header, 1);
+        header.push(lzma2_dict_prop(dict_size));
+        while (header.len() + 4) % 4 != 0 {
+            header.push(0);
+        }
+        header[0] = ((header.len() + 4) / 4 - 1) as u8;
+        let header_crc = crc32(&header);
+        header.extend_from_slice(&header_crc.to_le_bytes());
+        let unpadded = (header.len() + payload.len() + 4) as u64;
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&payload);
+        // Block padding: stream header (12) and block header are
+        // multiples of four, so aligning `out` aligns the payload.
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&crc32(data).to_le_bytes());
+        records.push((unpadded, data.len() as u64));
+    }
+
+    // Index: indicator, record count, (unpadded, uncompressed)
+    // pairs, padding to a multiple of four, CRC-32.
+    let index_start = out.len();
+    out.push(0);
+    push_varint(&mut out, records.len() as u64);
+    for (unpadded, uncompressed) in &records {
+        push_varint(&mut out, *unpadded);
+        push_varint(&mut out, *uncompressed);
+    }
+    while (out.len() - index_start) % 4 != 0 {
+        out.push(0);
+    }
+    let index_crc = crc32(&out[index_start..]);
+    out.extend_from_slice(&index_crc.to_le_bytes());
+    let index_size = out.len() - index_start;
+
+    // Stream footer: CRC-32 of the next six bytes, backward size
+    // (index size / 4 - 1), stream flags, "YZ".
+    let mut footer_body = Vec::with_capacity(6);
+    footer_body.extend_from_slice(&((index_size / 4 - 1) as u32).to_le_bytes());
+    footer_body.extend_from_slice(&flags);
+    out.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+    out.extend_from_slice(&footer_body);
+    out.extend_from_slice(b"YZ");
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +539,35 @@ mod tests {
             sha256_hex(&out),
             "fcf1c9b1156372572fb7d959237b1af22bf7a6562720424ae26b72a017916d14"
         );
+    }
+
+    #[test]
+    fn encode_round_trip() {
+        for data in [
+            Vec::new(),
+            b"x".to_vec(),
+            text(),
+            bin_data(),
+            text().repeat(200),
+        ] {
+            for compress in [true, false] {
+                let enc = encode_xz(&data, 1 << 23, compress).unwrap();
+                assert!(is_xz(&enc));
+                assert_eq!(decode_xz(&enc).unwrap(), data, "compress={compress}");
+                // Tampering with the check field is caught.
+                if !data.is_empty() {
+                    let mut bad = enc.clone();
+                    let n = bad.len();
+                    bad[n - 20] ^= 0xFF;
+                    assert!(decode_xz(&bad).is_err());
+                }
+            }
+        }
+        let enc = encode_xz(&text().repeat(200), 1 << 23, true).unwrap();
+        assert!(enc.len() < text().len() * 2);
+        let stored = encode_xz(&text(), 1 << 23, false).unwrap();
+        assert!(stored.len() > text().len());
+        assert!(stored.len() < text().len() + 128);
     }
 
     #[test]

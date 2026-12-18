@@ -48,8 +48,9 @@ pub use links::{
 };
 pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
 pub use model::{
-    demo_store, diff_bodies, Attachment, Id, Note, NoteRevision, Notebook, RevisionDiff, Store,
-    View, MAX_REVISIONS_PER_NOTE, REVISION_COALESCE_SECONDS,
+    demo_store, diff_bodies, Attachment, Id, LibraryStats, Note, NoteRevision, NoteTemplate,
+    Notebook, RevisionDiff, SortOrder, Store, TagChangeReport, View, MAX_REVISIONS_PER_NOTE,
+    REVISION_COALESCE_SECONDS,
 };
 pub use persist::{
     deserialize_store, export_all_markdown, export_all_markdown_with_attachments,
@@ -60,7 +61,10 @@ pub use persist::{
     ImportedNote, StoreError,
 };
 pub use png::encode_png_argb;
-pub use search::{parse_query, phrase_occurrences, FieldFilter, Hit, ParsedQuery, SearchIndex};
+pub use search::{
+    normalize_notebook_name, parse_query, phrase_occurrences, FieldFilter, FilterContext, Hit,
+    ParsedQuery, SearchIndex, WordCmp,
+};
 pub use sync::{
     apply_merge_plan, build_manifest, parse_manifest, plan_merge, serialize_manifest, ApplyReport,
     MergeAction, SyncManifest, SyncRecord,

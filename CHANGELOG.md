@@ -7,6 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Chief 21:41 EST cycle (2026-12-17 night)
+- **Worker integration**: Clipboard Leap-2 (#276, `430e245c`),
+  Paint Leap-2 (#277, `ce58dc97`), Archive Leap-2 (#278,
+  `fade113d`) merged continuously, no CI wait; open PR queue 0.
+  Union fix (`2ba1eb04`) restored PDF Leap-2 verbs the #278
+  merge dropped; agent catalog is now **426** (pins updated).
+- **Shell/Settings Leap-2** (`f55d869c`): sensitive-key
+  coverage (agent_access, sensors, credential shapes) across
+  export/import/history, core-key import validation, bounded
+  shell-core persistence, search ranking (441 tests, 1
+  pre-existing registry failure noted in TESTING_BACKLOG).
+- **Search Leap-2** (`c6ac503a`): quoted phrases/negation/scope
+  aliases, diacritic folding, provider panic isolation, calc
+  precedence/bounds, sensitive mask+execute gating (56 tests).
+- **Agent API security** (`4654243f`): canonical reserved
+  argument keys, terminal denial, strict IPC envelope
+  (dry_run+token refused), audit redaction/bounds.
+- **Registry fix** (`061250c7`): 7 missing Leap-2 adapter verbs
+  wired with undo; full-registry panic on main eliminated.
+
 ### Chief Leap-2 cycle (2026-12-17 evening)
 - **Office Leap-2** (`e2c5626f`): Sheets TEXTJOIN/IFS/IFNA
   lazy forms, ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/

@@ -9,7 +9,12 @@ new dependencies). Container/codec work is reused read-only from
 
 ## What works (P1)
 
-- Open/list: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd (single-file or
+- Open/list: ZIP, TAR, TAR.GZ, ar (.a/.deb; GNU/BSD names, thin
+  archives refused by name), cpio (newc/070702-checksum/odc;
+  hardlink/special entries named, links listed with target and
+  refused on read/extract), ISO 9660 (Joliet preferred, Rock
+  Ridge NM/PX, multi-extent merged; UDF-only refused),
+  gzip/xz/bzip2/zstd (single-file or
   tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta,
   AES-256-encrypted folders and headers via the password APIs), RAR5
   stored/compressed and RAR4 stored/LZSS-compressed entries,
@@ -28,7 +33,9 @@ new dependencies). Container/codec work is reused read-only from
   abort the whole extraction before anything is written.
 - Integrity test: fully decodes every entry (CRC checks inside
   core) and reports OK / FAILED / password-protected per archive.
-- Create ZIP / TAR / TAR.GZ / 7Z from a drag-and-drop queue (folders
+- Create ZIP / TAR / TAR.GZ / TAR.XZ / 7Z from a drag-and-drop
+  queue (TAR.XZ via core's own LZMA2/xz writer; Store emits
+  uncompressed LZMA2 chunks inside a valid xz stream) (folders
   walk recursively, symlinks skipped with a warning), with format
   and compression-level selection. Store really stores; Fast /
   Normal / Maximum are real effort tiers (DEFLATE greedy /
@@ -55,8 +62,10 @@ new dependencies). Container/codec work is reused read-only from
   volumes and multi-disk members before writing anything.
 - Listing health (`src/analysis.rs`): duplicate destinations,
   case-insensitive collisions, unsafe names, link/split/encrypted
-  counts, largest entries, real packed savings (unknown packed
-  sizes counted, never estimated) in a sidebar panel. Create
+  counts, largest entries, nested-archive entries,
+  extreme-ratio (>100x to >=10 MiB) and Windows-hostile names,
+  real packed savings (unknown packed sizes counted, never
+  estimated) in a sidebar panel. Create
   preflight (same module, run by the writer too) refuses unsafe,
   duplicate, case-colliding, Windows-hostile (reserved device
   names, trailing dot/space) and file-is-parent entry names.
@@ -77,7 +86,9 @@ new dependencies). Container/codec work is reused read-only from
   operation needs one. No encrypted-archive writer is offered
   by policy: the legacy password schemes are
   decrypt-for-compatibility only.
-- Listing controls: filter box (Ctrl+F), sort cycle (archive
+- Listing controls: filter box (Ctrl+F; plain substring, glob
+  `*.txt`, `ext:txt`, `type:dir|file|link`, `size:>1mb` tokens,
+  AND-combined), sort cycle (archive
   order / name / size / newest), bounded entry Preview (text
   with truncation note, binary as hex head, encrypted/link
   refusals surfaced), explicit extract overwrite mode
@@ -111,7 +122,8 @@ cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dar
 ```
 
 Keys: `E` extract all, `T` test, `I` inspect, `P` preview,
-Ctrl+F filter, arrows move selection, Esc closes dialogs/filter.
+Ctrl+F filter (text / `*.txt` / `ext:` / `type:` / `size:`),
+arrows move selection, Esc closes dialogs/filter.
 Create format/level, sort, overwrite mode and recent archives
 persist in `~/.config/crabby/archive.conf`
 (`CRABBY_ARCHIVE_PREFS` overrides, empty disables).
@@ -124,7 +136,9 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect`,
 - Workspace member (`crates/crabby-archive`); no dependencies
   beyond the Crabby engine crates.
 - RAR writing and encrypted-archive writing are not offered
-  (proprietary format / legacy-cipher policy). Pre-AES RAR4
+  (proprietary format / legacy-cipher policy). ar/cpio/ISO are
+  read-only; the xz writer is a greedy LZMA2 encoder (correct,
+  ratios trail liblzma/7-Zip). Pre-AES RAR4
   unpack versions 15/20/26 and RAR 7.0 algorithm-version-1
   entries list only. Streaming create/extract for very large
   files is not implemented; entries are held in memory under

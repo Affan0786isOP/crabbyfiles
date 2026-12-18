@@ -117,6 +117,18 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Bei Vorhandensein abbrechen",
             "Fallar si existe",
         ),
+        "filter_hint" => (
+            "Filter: text, *.txt, ext:txt, type:file, size:>1mb (Ctrl+F)",
+            "Filtre : texte, *.txt, ext:txt, type:file, size:>1mb (Ctrl+F)",
+            "Filter: Text, *.txt, ext:txt, type:file, size:>1mb (Strg+F)",
+            "Filtro: texto, *.txt, ext:txt, type:file, size:>1mb (Ctrl+F)",
+        ),
+        "nested_archive" => (
+            "Nested archive (open separately)",
+            "Archive imbriquée (ouvrir séparément)",
+            "Verschachteltes Archiv (separat öffnen)",
+            "Archivo anidado (abrir por separado)",
+        ),
         "sample_status" => (
             "Sample archive shown. Drop a real archive to open it, or drop files to queue a new one.",
             "Archive d'exemple affichée. Déposez une vraie archive pour l'ouvrir, ou des fichiers pour en créer une.",
@@ -158,6 +170,8 @@ mod tests {
         "overwrite_skip",
         "overwrite_replace",
         "overwrite_fail",
+        "filter_hint",
+        "nested_archive",
         "sample_status",
     ];
 

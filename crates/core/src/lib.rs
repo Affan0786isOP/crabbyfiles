@@ -61,6 +61,7 @@
 pub mod agent;
 pub mod archive;
 pub mod bzip2;
+pub mod containers;
 pub mod duplicates;
 pub mod entry;
 pub mod index;
@@ -191,7 +192,7 @@ pub use tar::{
     gzip_filename, gzip_mtime, is_gzip, list_tar, list_tar_gz, looks_like_tar, read_tar_entry,
     write_tar_file, write_tar_gz_file, TarEntry, TarKind, TarWriter,
 };
-pub use xz::{decode_xz, is_xz};
+pub use xz::{decode_xz, encode_xz, is_xz};
 pub use zstd::{decode_zstd, is_zstd};
 
 pub use preview::{

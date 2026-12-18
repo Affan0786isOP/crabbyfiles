@@ -2,7 +2,9 @@
 //!
 //! The store file is a small line-oriented text format
 //! (`crabby-notes-store v2`; v1 files without revision records
-//! still load): one record per line, tab-separated
+//! still load, and v2 files written before revision attachment
+//! records load with empty revision attachments): one record
+//! per line, tab-separated
 //! fields, backslash escaping for tabs/newlines/backslashes inside
 //! field values. It is diff-friendly, needs no dependencies, and
 //! loads strictly: unknown versions, malformed lines, duplicate
@@ -300,6 +302,21 @@ pub fn serialize_store(store: &Store) -> String {
         for tag in &revision.tags {
             out.push_str(&format!("revision-tag\t{}\t{}\n", revision.id, escape(tag)));
         }
+        // Attachment records as snapshotted. Ids are the original
+        // file-record ids and may repeat across revisions, so
+        // these records do not claim a fresh global id on load.
+        for att in &revision.attachments {
+            out.push_str(&format!(
+                "revision-attachment\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                revision.id,
+                att.id,
+                att.size_bytes,
+                escape(&att.mime),
+                escape(att.sha256_hex.as_deref().unwrap_or("-")),
+                escape(&att.file_name),
+                escape(&att.relative_path),
+            ));
+        }
         if revision.pinned || revision.label.is_some() {
             out.push_str(&format!(
                 "revision-meta\t{}\t{}\t{}\n",
@@ -558,6 +575,7 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     title,
                     body,
                     tags: Vec::new(),
+                    attachments: Vec::new(),
                     label: None,
                     pinned: false,
                 });
@@ -576,6 +594,74 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     )));
                 }
                 revision.tags.push(tag);
+            }
+            "revision-attachment" if fields.len() == 8 => {
+                attachment_total += 1;
+                if attachment_total > MAX_ATTACHMENTS_TOTAL {
+                    return Err(at(format!("more than {MAX_ATTACHMENTS_TOTAL} attachments")));
+                }
+                let revision_id = parse_u64(fields[1], "revision-attachment revision id")?;
+                // Not claim_id: the same file record legitimately
+                // appears in many revisions. It must still be a
+                // plausible id, unique within this revision.
+                let att_id = parse_u64(fields[2], "revision attachment id")?;
+                if att_id == 0 || att_id > u64::MAX - 1_000_000 {
+                    return Err(at(format!("revision attachment id out of range {att_id}")));
+                }
+                let size_bytes = parse_u64(fields[3], "revision attachment size")?;
+                if size_bytes > MAX_ATTACHMENT_SIZE_BYTES {
+                    return Err(at(format!(
+                        "revision attachment size exceeds {MAX_ATTACHMENT_SIZE_BYTES} bytes"
+                    )));
+                }
+                let mime = unescape(fields[4])?;
+                if !valid_mime(&mime) {
+                    return Err(at(format!("bad revision attachment mime {mime:?}")));
+                }
+                let sha = unescape(fields[5])?;
+                let sha256_hex = if sha == "-" {
+                    None
+                } else if valid_sha256_hex(&sha) {
+                    Some(sha)
+                } else {
+                    return Err(at("bad revision attachment sha256".into()));
+                };
+                let file_name = unescape(fields[6])?;
+                if !valid_file_name(&file_name) {
+                    return Err(at(format!(
+                        "bad revision attachment file name {file_name:?}"
+                    )));
+                }
+                let relative_path = unescape(fields[7])?;
+                if !valid_recorded_rel_path(&relative_path) {
+                    return Err(at(format!(
+                        "unsafe revision attachment relative path {relative_path:?}"
+                    )));
+                }
+                let idx = *revision_index.get(&revision_id).ok_or_else(|| {
+                    at(format!(
+                        "revision-attachment for unknown revision {revision_id}"
+                    ))
+                })?;
+                let revision = &mut store.revisions[idx];
+                if revision.attachments.iter().any(|a| a.id == att_id) {
+                    return Err(at(format!(
+                        "duplicate attachment {att_id} on revision {revision_id}"
+                    )));
+                }
+                if revision.attachments.len() >= MAX_ATTACHMENTS_PER_NOTE {
+                    return Err(at(format!(
+                        "more than {MAX_ATTACHMENTS_PER_NOTE} attachments on revision {revision_id}"
+                    )));
+                }
+                revision.attachments.push(Attachment {
+                    id: att_id,
+                    size_bytes,
+                    mime,
+                    sha256_hex,
+                    file_name,
+                    relative_path,
+                });
             }
             "revision-meta" if fields.len() == 4 => {
                 let id = parse_u64(fields[1], "revision-meta revision id")?;
@@ -1799,6 +1885,53 @@ mod tests {
         // Dangling revision references are corruption, not history.
         let dangling = format!("{HEADER}\nnext-id\t9\nrevision\t5\t7\t100\t-\tT\tbody\n");
         assert!(deserialize_store(&dangling).is_err());
+    }
+
+    #[test]
+    fn revision_attachments_roundtrip_and_validate() {
+        let mut s = Store::new();
+        let id = s.create_note("Draft", "alpha\n", None, 1_000);
+        let att = s
+            .add_attachment(id, "chart.png", 42, None, "attachments/chart.png", 1_000)
+            .unwrap();
+        let rev = s.snapshot_labeled(id, "With chart", 1_100).unwrap();
+        s.remove_attachment(id, att, 1_200);
+        // Same attachment id in the revision and (after restore)
+        // on the note is legitimate, not a duplicate-id error.
+        let text = serialize_store(&s);
+        assert!(text.contains("revision-attachment\t"));
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.revision(rev).unwrap().attachments[0].id, att);
+        // A pre-attachment-records v2 file loads with none.
+        let stripped: String = text
+            .lines()
+            .filter(|l| !l.starts_with("revision-attachment\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let old = deserialize_store(&stripped).unwrap();
+        assert!(old.revision(rev).unwrap().attachments.is_empty());
+        // Hostile records are rejected: unsafe path, duplicate
+        // within one revision, unknown revision.
+        let bad_path = text.replace("attachments/chart.png", "../chart.png");
+        assert!(deserialize_store(&bad_path).is_err());
+        let dup = format!(
+            "{}{}",
+            text,
+            text.lines()
+                .find(|l| l.starts_with("revision-attachment\t"))
+                .unwrap()
+                .to_string()
+                + "\n"
+        );
+        assert!(
+            deserialize_store(&dup).is_err(),
+            "duplicate in one revision"
+        );
+        let unknown = format!(
+            "{HEADER}\nnext-id\t99\nnote\t1\t-\t0\t0\t0\t1\t1\t\tT\nbody\t1\tx\nrevision-attachment\t7\t8\t1\timage/png\t-\ta.png\tattachments/a.png\n"
+        );
+        assert!(deserialize_store(&unknown).is_err());
     }
 
     #[test]

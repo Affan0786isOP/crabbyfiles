@@ -81,9 +81,9 @@ use crabby_archive::password_prompt::{
 };
 use crabby_archive::{
     analyze_listing, format_label, format_size, load_archive_prefs, looks_like_archive,
-    sample_archive, sample_split_archive, sample_zip64_archive, save_archive_prefs, ArchiveDoc,
-    ArchivePrefs, CreateFormat, CreateSpec, DropQueue, EntryPreview, EntryStatus, EntryView,
-    Overwrite, QueueState, Result as ArchiveResult, SortKey,
+    sample_archive, sample_deb_archive, sample_split_archive, sample_zip64_archive,
+    save_archive_prefs, ArchiveDoc, ArchivePrefs, CreateFormat, CreateSpec, DropQueue,
+    EntryPreview, EntryStatus, EntryView, Overwrite, QueueState, Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -769,6 +769,9 @@ impl App {
                     .unwrap_or_else(|| "no original name".into())
             ));
         }
+        if let Some(container) = probe.container {
+            lines.push(format!("Container: {container} (read-only format)"));
+        }
         if let Some(split) = &probe.split {
             lines.push(format!(
                 "Split volume: {} ({})",
@@ -783,6 +786,15 @@ impl App {
         }
         let health = analyze_listing(&self.doc.entries);
         lines.push(format!("Listing health: {}", health.summary()));
+        for name in health.nested_archives.iter().take(3) {
+            lines.push(format!("{}: {name}", tr(self.locale, "nested_archive")));
+        }
+        for name in health.extreme_ratio.iter().take(3) {
+            lines.push(format!("Extreme compression ratio: {name}"));
+        }
+        for name in health.windows_hostile.iter().take(3) {
+            lines.push(format!("Windows-hostile name: {name}"));
+        }
         for (name, size) in health.largest.iter().take(3) {
             lines.push(format!("Largest: {name} ({})", format_size(*size)));
         }
@@ -1657,7 +1669,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     {
         let (filter, sort_b, preview_b, overwrite_b) = listing_controls(w);
         let filter_label = if app.filter.is_empty() {
-            "Filter entries".to_string()
+            tr(app.locale, "filter_hint").to_string()
         } else {
             format!("Filter entries: {}", app.filter)
         };
@@ -2037,7 +2049,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             if app.filter_focused { CRAB } else { t.border },
         );
         let shown = if app.filter.is_empty() {
-            "Filter entries (Ctrl+F)".to_string()
+            tr(app.locale, "filter_hint").to_string()
         } else {
             format!("{}|", app.filter)
         };
@@ -2781,6 +2793,39 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
             );
             true
         }
+        Some("deb-inspect") => {
+            // Screenshot QA: synthetic .deb (ar container with
+            // nested tar.xz members) through the real parser,
+            // inspect dialog showing container + nested lines.
+            app.doc = sample_deb_archive();
+            app.is_sample = false;
+            app.inspect = true;
+            app.status = format!(
+                "Opened {} — {}",
+                app.doc.display_name,
+                app.doc.listing_summary()
+            );
+            true
+        }
+        Some("tarxz-create") => {
+            // Screenshot QA: create queue aimed at TAR.XZ.
+            app.inspect = false;
+            app.spec.format = CreateFormat::TarXz;
+            let dir = std::env::temp_dir().join("crabby-archive-tarxz-qa");
+            let _ = std::fs::create_dir_all(&dir);
+            let file = dir.join("notes.txt");
+            let _ = std::fs::write(&file, "tar.xz create queue (sample)\n".repeat(10));
+            app.queue.clear();
+            app.drop_files(vec![file]);
+            app.status = "New archives will be TAR.XZ.".into();
+            true
+        }
+        Some("filtered-glob") => {
+            app.inspect = false;
+            app.filter = "*.txt type:file".into();
+            app.filter_focused = true;
+            true
+        }
         Some("drag-over") => {
             // Screenshot QA: the drop-target state the window
             // shows while files hover over it (crab border +
@@ -2829,6 +2874,7 @@ fn main() {
         Ok("zip") => app.spec.format = CreateFormat::Zip,
         Ok("tar") => app.spec.format = CreateFormat::Tar,
         Ok("tar.gz") => app.spec.format = CreateFormat::TarGz,
+        Ok("tar.xz") => app.spec.format = CreateFormat::TarXz,
         Ok("7z") => app.spec.format = CreateFormat::SevenZip,
         _ => {}
     }
@@ -3516,6 +3562,29 @@ mod gui_wiring_tests {
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
         assert!(apply_render_state(&mut app, Some("no-matches")));
         assert!(app.visible().is_empty());
+
+        // Leap-2 states: deb inspect, TAR.XZ create, glob filter.
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("deb-inspect")));
+        assert!(app.inspect);
+        assert_eq!(app.doc.entries.len(), 3);
+        let lines = app.inspect_lines().join("\n");
+        assert!(lines.contains("Container: ar"), "{lines}");
+        assert!(lines.contains("Nested archive"), "{lines}");
+        assert!(lines.contains("data.tar.xz"), "{lines}");
+
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("tarxz-create")));
+        assert_eq!(app.spec.format, CreateFormat::TarXz);
+        assert_eq!(app.queue.ready_count(), 1);
+
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        assert!(apply_render_state(&mut app, Some("filtered-glob")));
+        let visible = app.visible();
+        assert!(!visible.is_empty());
+        assert!(visible
+            .iter()
+            .all(|e| !e.is_dir && e.name.ends_with(".txt")));
 
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
         assert!(!apply_render_state(&mut app, Some("bogus")));
