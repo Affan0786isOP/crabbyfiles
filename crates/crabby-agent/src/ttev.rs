@@ -1499,8 +1499,23 @@ impl SemanticApp for TextEditorApp {
                 // it is confined to the host write roots like
                 // save_as/rename: a tab opened from a read-only
                 // root cannot be overwritten through the bus.
+                // If the file was deleted since opening, save
+                // recreates it: fall back to confining the
+                // parent directory (still root-checked) rather
+                // than failing NotFound on the missing file.
+                // Only NotFound falls back — an existing file
+                // outside the roots (incl. a symlink pointing
+                // out) stays PermissionDenied, and a dangling
+                // symlink is refused by the facade's atomic
+                // write, so the fallback cannot escape a root.
                 if let Some(path) = &previous_path {
-                    confine_existing(path, &self.write_roots, "editor save")?;
+                    match confine_existing(path, &self.write_roots, "editor save") {
+                        Ok(_) => {}
+                        Err(BusError::NotFound { .. }) => {
+                            confine_parent(path, &self.write_roots, "editor save")?;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 let previous = previous_path.as_deref().and_then(snapshot_capped);
                 let path = self.api.save(tab, confirmed, now).map_err(classify)?;

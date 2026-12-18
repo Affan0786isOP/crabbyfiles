@@ -4,7 +4,7 @@
 //! Synthetic entries only.
 
 use crabby_agent::apps::ClipboardApp;
-use crabby_agent::bus::SemanticApp;
+use crabby_agent::bus::{BusError, SemanticApp};
 use crabby_agent::Json;
 use crabby_clipboard::{History, Source};
 
@@ -43,9 +43,11 @@ fn descriptors_classify_new_verbs() {
     let find = |name: &str| descs.iter().find(|d| d.name == name).unwrap();
     assert!(find("pin").mutates && !find("pin").requires_confirmation);
     assert!(find("clear_sensitive").mutates && find("clear_sensitive").requires_confirmation);
-    // stats carries the sensitive count: sensitive-class.
+    // stats carries the sensitive count and full totals:
+    // sensitive-class.
     assert!(find("stats").sensitive && !find("stats").mutates);
-    // health: counts/posture only, plain read.
+    // health: plain read, safe only because its totals
+    // exclude sensitive entries entirely (asserted below).
     assert!(!find("health").sensitive && !find("health").mutates);
 }
 
@@ -80,6 +82,118 @@ fn pin_round_trip_and_undo() {
 }
 
 #[test]
+fn pin_malformed_pinned_is_invalid_input_not_unpin() {
+    let (mut history, ordinary_id, _) = tampered_history();
+    history.set_pin(ordinary_id, true);
+    let mut app = ClipboardApp::new(history, false);
+    // Every non-boolean shape (and a missing flag) must be
+    // InvalidInput and must leave the entry pinned; the old
+    // opt_bool default silently unpinned it.
+    let malformed = [
+        Json::s("true"),
+        Json::Num(1.0),
+        Json::Num(0.0),
+        Json::Null,
+        Json::Arr(vec![Json::Bool(true)]),
+    ];
+    for (i, pinned) in malformed.into_iter().enumerate() {
+        let err = app
+            .call(
+                "pin",
+                &Json::obj(vec![
+                    ("id", Json::Num(ordinary_id as f64)),
+                    ("pinned", pinned),
+                ]),
+                false,
+                200 + i as i64,
+            )
+            .err()
+            .expect("call must fail");
+        assert!(
+            matches!(err, BusError::InvalidInput { .. }),
+            "case {i}: {err:?}"
+        );
+    }
+    let err = app
+        .call(
+            "pin",
+            &Json::obj(vec![("id", Json::Num(ordinary_id as f64))]),
+            false,
+            210,
+        )
+        .err()
+        .expect("call must fail");
+    assert!(matches!(err, BusError::InvalidInput { .. }), "{err:?}");
+    // Still pinned: prove it via a well-formed unpin + undo.
+    let out = app
+        .call(
+            "pin",
+            &Json::obj(vec![
+                ("id", Json::Num(ordinary_id as f64)),
+                ("pinned", Json::Bool(false)),
+            ]),
+            false,
+            211,
+        )
+        .unwrap();
+    assert_eq!(
+        out.result.get("pinned").and_then(Json::as_bool),
+        Some(false)
+    );
+    let token = out.undo.expect("ordinary unpin is undoable");
+    assert!(
+        token.description.contains("Re-pin"),
+        "{}",
+        token.description
+    );
+}
+
+#[test]
+fn pin_refuses_sensitive_and_sensitive_unpin_has_no_undo() {
+    // Secret's flag is cleared in tampered_history: refusal
+    // must use effective sensitivity, not the stored flag.
+    let (history, _, secret_id) = tampered_history();
+    let mut app = ClipboardApp::new(history, false);
+    let err = app
+        .call(
+            "pin",
+            &Json::obj(vec![
+                ("id", Json::Num(secret_id as f64)),
+                ("pinned", Json::Bool(true)),
+            ]),
+            false,
+            200,
+        )
+        .err()
+        .expect("call must fail");
+    assert!(matches!(err, BusError::PermissionDenied { .. }), "{err:?}");
+    assert!(!format!("{err:?}").contains("ghp_"));
+
+    // Pinned outside the facade: unpin works, but no undo
+    // token is offered (re-pinning would be refused).
+    let (mut history, _, secret_id) = tampered_history();
+    history.set_pin(secret_id, true);
+    let mut app = ClipboardApp::new(history, false);
+    let out = app
+        .call(
+            "pin",
+            &Json::obj(vec![
+                ("id", Json::Num(secret_id as f64)),
+                ("pinned", Json::Bool(false)),
+            ]),
+            false,
+            201,
+        )
+        .unwrap();
+    assert_eq!(
+        out.result.get("pinned").and_then(Json::as_bool),
+        Some(false)
+    );
+    assert!(out.undo.is_none(), "sensitive unpin must not offer undo");
+    assert!(out.note.unwrap().contains("cannot re-pin"));
+}
+
+#[test]
 fn clear_sensitive_needs_confirmation_and_retains_nothing() {
     let (history, _, _) = tampered_history();
     let mut app = ClipboardApp::new(history, false);
@@ -107,7 +221,18 @@ fn health_has_no_sensitive_count_or_content() {
     let (history, _, _) = tampered_history();
     let mut app = ClipboardApp::new(history, false);
     let out = app.call("health", &Json::obj(vec![]), false, 200).unwrap();
-    assert_eq!(out.result.get("total").and_then(Json::as_u64), Some(2));
+    // Totals exclude the sensitive entry entirely (1 ordinary
+    // entry, not 2), so a readonly caller cannot infer the
+    // sensitive count or size from health.
+    assert_eq!(out.result.get("total").and_then(Json::as_u64), Some(1));
+    assert_eq!(
+        out.result.get("total_bytes").and_then(Json::as_u64),
+        Some("ordinary note".len() as u64)
+    );
+    assert_eq!(
+        out.result.get("unpinned_bytes").and_then(Json::as_u64),
+        Some("ordinary note".len() as u64)
+    );
     assert!(out.result.get("sensitive").is_none());
     assert_eq!(
         out.result

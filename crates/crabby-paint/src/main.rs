@@ -6925,28 +6925,41 @@ struct Args {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(
+        std::env::args().skip(1),
+        std::env::var("CRABBY_PAINT_VIEW").unwrap_or_default(),
+    )
+}
+
+fn parse_args_from<I: IntoIterator<Item = String>>(args: I, view: String) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         render: None,
         demo: false,
         help: false,
         open: None,
-        view: std::env::var("CRABBY_PAINT_VIEW").unwrap_or_default(),
+        view,
         locale: None,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter();
     while let Some(arg) = it.next() {
-        let (key, inline) = match arg.split_once('=') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (arg.clone(), None),
+        // Only `--flag=value` splits on '=': a positional
+        // path may itself contain '=' (photo=final.png) and
+        // must reach the opener whole, not truncated at it.
+        let (key, inline) = if arg.starts_with("--") {
+            match arg.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (arg.clone(), None),
+            }
+        } else {
+            (arg.clone(), None)
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
-            };
+        let value = |it: &mut I::IntoIter, name: &str| -> Result<String, String> {
+            inline
+                .clone()
+                .or_else(|| it.next())
+                .ok_or_else(|| format!("{name} needs a value"))
+        };
         match key.as_str() {
             "--help" | "-h" => a.help = true,
             "--demo" => a.demo = true,
@@ -6958,7 +6971,18 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--open" => a.open = Some(value(&mut it, "--open")?),
+            "--open" => {
+                let path = value(&mut it, "--open")?;
+                // Same one-file guard as the positional arm,
+                // in either order: `a.png --open b.png` must
+                // not silently overwrite the first file.
+                if a.open.is_some() {
+                    return Err(format!(
+                        "multiple files given ({path:?}); open one at a time (try --help)"
+                    ));
+                }
+                a.open = Some(path);
+            }
             "--view" => a.view = value(&mut it, "--view")?,
             "--locale" => {
                 // Strict: missing value (value() errors) or
@@ -6982,6 +7006,52 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod parse_args_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args_from(args.iter().map(|s| s.to_string()), String::new())
+    }
+
+    #[test]
+    fn positional_path_with_equals_is_not_truncated() {
+        // Only `--flag=value` splits on '='; a bare path is
+        // passed to the opener whole.
+        let a = parse(&["photo=final.png"]).unwrap();
+        assert_eq!(a.open.as_deref(), Some("photo=final.png"));
+        let a = parse(&["/tmp/a=b/c=d.png"]).unwrap();
+        assert_eq!(a.open.as_deref(), Some("/tmp/a=b/c=d.png"));
+        // `--open` values keep their '=' too, inline or not.
+        let a = parse(&["--open=photo=final.png"]).unwrap();
+        assert_eq!(a.open.as_deref(), Some("photo=final.png"));
+        let a = parse(&["--open", "photo=final.png"]).unwrap();
+        assert_eq!(a.open.as_deref(), Some("photo=final.png"));
+    }
+
+    #[test]
+    fn duplicate_open_refused_in_either_order() {
+        for args in [
+            vec!["a.png", "--open", "b.png"],
+            vec!["--open", "a.png", "b.png"],
+            vec!["--open=a.png", "--open=b.png"],
+            vec!["a.png", "b.png"],
+        ] {
+            let err = parse(&args).err().expect("second file must be refused");
+            assert!(err.contains("multiple files"), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn flag_equals_values_still_parse() {
+        let a = parse(&["--theme=dark", "--render=out=1.png", "--locale=fr"]).unwrap();
+        assert_eq!(a.theme, Some(ThemeKind::Dark));
+        assert_eq!(a.render.as_deref(), Some("out=1.png"));
+        assert_eq!(a.locale.as_deref(), Some("fr"));
+        assert_eq!(a.open, None);
+    }
 }
 
 const HELP: &str = "\

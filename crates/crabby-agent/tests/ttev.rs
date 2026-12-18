@@ -406,6 +406,73 @@ fn editor_flow_with_host_capabilities_and_prompt() {
 }
 
 #[test]
+fn editor_save_recreates_deleted_file_but_stays_root_confined() {
+    let base = temp_workspace("editor-save-deleted");
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        // outside.txt is readable (openable) but not writable.
+        read_only_roots: vec![base.clone()],
+        grants: vec!["text_editor.*".into()],
+        allow_editor_body: true,
+        allow_editor_save: true,
+        // No trash_dir: base itself is a granted root, and
+        // the trash must live outside granted roots.
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut reg = opts.build_registry().unwrap();
+    reg.set_prompt(Box::new(|_| true));
+    let open = |reg: &mut Registry, path: &PathBuf, now: i64| {
+        reg.call(
+            "test",
+            "text_editor.open_path",
+            &args(vec![("path", Json::s(path.to_string_lossy()))]),
+            CallOptions::default(),
+            now,
+        )
+        .unwrap()
+        .get("index")
+        .unwrap()
+        .as_f64()
+        .unwrap()
+    };
+
+    // Deleted since opening: in-place save recreates it
+    // (parent directory is inside the write root).
+    let note = base.join("workspace/note.txt");
+    let tab = open(&mut reg, &note, 100);
+    std::fs::remove_file(&note).unwrap();
+    reg.call(
+        "test",
+        "text_editor.save",
+        &args(vec![("tab", Json::Num(tab))]),
+        CallOptions::default(),
+        101,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&note).unwrap(), b"secret body text");
+
+    // Same deletion outside the write roots: the parent
+    // fallback is still root-checked, so save is denied
+    // and the file is not recreated.
+    let outside = base.join("outside.txt");
+    let tab = open(&mut reg, &outside, 102);
+    std::fs::remove_file(&outside).unwrap();
+    let err = reg
+        .call(
+            "test",
+            "text_editor.save",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            103,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    assert!(!outside.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn agent_args_cannot_carry_authority() {
     let base = temp_workspace("authority");
     let mut reg = registry(&base, &["*"]);

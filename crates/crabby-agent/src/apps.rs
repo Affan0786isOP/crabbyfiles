@@ -533,6 +533,98 @@ impl CalculatorApp {
     }
 }
 
+/// Largest integer this bus's JSON number (f64) holds exactly:
+/// 2^53. Above it, adjacent integers collapse to the same f64,
+/// so a numeric programmer operand would already be corrupted
+/// before it reaches the calculator — the full u64 range is
+/// only reachable as a decimal string.
+const MAX_EXACT_JSON_INT: f64 = 9_007_199_254_740_992.0;
+
+/// One `calculator.programmer` operand (`a`/`b`): an integer
+/// number up to 2^53, or a decimal string covering the full
+/// u64 range. `Ok(None)` only when the key is absent; a
+/// present-but-invalid value (fraction, negative, >2^53 number,
+/// non-decimal/overflowing string, null, bool, …) is an error,
+/// never silently defaulted.
+fn programmer_operand(args: &Json, key: &str) -> Result<Option<u64>, BusError> {
+    let invalid = |reason: String| BusError::InvalidInput { reason };
+    match args.get(key) {
+        None => Ok(None),
+        Some(Json::Num(n)) => {
+            if !n.is_finite() || n.fract() != 0.0 || *n < 0.0 {
+                Err(invalid(format!(
+                    "{key} must be a non-negative integer or a decimal string"
+                )))
+            } else if *n > MAX_EXACT_JSON_INT {
+                Err(invalid(format!(
+                    "{key} exceeds 2^53, where JSON numbers stop being exact; \
+                     pass it as a decimal string"
+                )))
+            } else {
+                Ok(Some(*n as u64))
+            }
+        }
+        Some(Json::Str(s)) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid(format!(
+                    "{key} string must be decimal digits only (0..=18446744073709551615)"
+                )));
+            }
+            s.parse::<u64>().map(Some).map_err(|_| {
+                invalid(format!(
+                    "{key} string exceeds the u64 range (max 18446744073709551615)"
+                ))
+            })
+        }
+        Some(_) => Err(invalid(format!(
+            "{key} must be a non-negative integer or a decimal string"
+        ))),
+    }
+}
+
+/// Input schema for `calculator.programmer`: operands are an
+/// exact-range integer or a full-range decimal string (see
+/// [`programmer_operand`]); the result `value` is likewise a
+/// decimal string, since a 64-bit result does not survive f64.
+fn programmer_schema() -> Json {
+    let operand = || {
+        Json::obj(vec![(
+            "anyOf",
+            Json::Arr(vec![
+                Json::obj(vec![
+                    ("type", Json::s("integer")),
+                    ("minimum", Json::Num(0.0)),
+                    ("maximum", Json::Num(MAX_EXACT_JSON_INT)),
+                ]),
+                Json::obj(vec![
+                    ("type", Json::s("string")),
+                    ("pattern", Json::s("^[0-9]+$")),
+                    (
+                        "description",
+                        Json::s("Decimal u64; required above 2^53, where JSON numbers lose integer precision"),
+                    ),
+                ]),
+            ]),
+        )])
+    };
+    Json::obj(vec![
+        ("type", Json::s("object")),
+        (
+            "properties",
+            Json::obj(vec![
+                ("op", Json::obj(vec![("type", Json::s("string"))])),
+                ("a", operand()),
+                ("b", operand()),
+                ("bits", Json::obj(vec![("type", Json::s("integer"))])),
+            ]),
+        ),
+        (
+            "required",
+            Json::Arr(vec![Json::s("op"), Json::s("a"), Json::s("bits")]),
+        ),
+    ])
+}
+
 impl SemanticApp for CalculatorApp {
     fn app_id(&self) -> &'static str {
         "calculator"
@@ -590,7 +682,7 @@ impl SemanticApp for CalculatorApp {
             desc(
                 "calculator",
                 "stats",
-                "Summary statistics for a typed dataset",
+                "Summary statistics for a typed dataset (refuses overflow/non-finite results)",
                 false,
                 false,
                 schema(&[("dataset", "string", true)]),
@@ -630,15 +722,10 @@ impl SemanticApp for CalculatorApp {
             desc(
                 "calculator",
                 "programmer",
-                "Bitwise operation within a word size (8/16/32/64)",
+                "Bitwise operation within a word size (8/16/32/64); a/b are integers up to 2^53 or decimal strings (full u64), value is a decimal string",
                 false,
                 false,
-                schema(&[
-                    ("op", "string", true),
-                    ("a", "integer", true),
-                    ("b", "integer", false),
-                    ("bits", "integer", true),
-                ]),
+                programmer_schema(),
             ),
             desc(
                 "calculator",
@@ -740,6 +827,41 @@ impl SemanticApp for CalculatorApp {
                     .api
                     .stats(arg_str(args, "dataset")?, now)
                     .map_err(classify)?;
+                // JSON has no infinity/NaN: a non-finite field
+                // would serialize as a silent null, indistinct
+                // from a legitimately absent sample statistic.
+                // Refuse the whole result and name the fields
+                // that overflowed instead.
+                let fields: [(&str, Option<f64>); 14] = [
+                    ("sum", Some(s.sum)),
+                    ("mean", Some(s.mean)),
+                    ("median", Some(s.median)),
+                    ("min", Some(s.min)),
+                    ("max", Some(s.max)),
+                    ("range", Some(s.range)),
+                    ("variance_population", Some(s.variance_population)),
+                    ("variance_sample", s.variance_sample),
+                    ("stdev_population", Some(s.stdev_population)),
+                    ("stdev_sample", s.stdev_sample),
+                    ("q1", Some(s.q1)),
+                    ("q3", Some(s.q3)),
+                    ("iqr", Some(s.iqr)),
+                    ("modes", s.modes.iter().copied().find(|m| !m.is_finite())),
+                ];
+                let overflowed: Vec<&str> = fields
+                    .iter()
+                    .filter(|(_, v)| v.is_some_and(|v| !v.is_finite()))
+                    .map(|(name, _)| *name)
+                    .collect();
+                if !overflowed.is_empty() {
+                    return Err(BusError::InvalidInput {
+                        reason: format!(
+                            "statistics overflow: {} not finite for this dataset; \
+                             refusing to report null",
+                            overflowed.join(", ")
+                        ),
+                    });
+                }
                 let opt = |v: Option<f64>| v.map(Json::Num).unwrap_or(Json::Null);
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("count", Json::Num(s.count as f64)),
@@ -835,19 +957,22 @@ impl SemanticApp for CalculatorApp {
                 let bits = u32::try_from(bits).map_err(|_| BusError::InvalidInput {
                     reason: "bits must be 8, 16, 32 or 64".into(),
                 })?;
+                // Absent `b` defaults to 0 (unary ops); a
+                // present-but-invalid `b` is an error, never a
+                // silent 0. The result is a decimal string: as
+                // an f64 JSON number a 64-bit value above 2^53
+                // would come back corrupted.
+                let a = programmer_operand(args, "a")?.ok_or_else(|| BusError::InvalidInput {
+                    reason: "missing integer argument \"a\"".into(),
+                })?;
+                let b = programmer_operand(args, "b")?.unwrap_or(0);
                 let v = self
                     .api
-                    .programmer(
-                        arg_str(args, "op")?,
-                        arg_u64(args, "a")?,
-                        opt_u64(args, "b").unwrap_or(0),
-                        bits,
-                        now,
-                    )
+                    .programmer(arg_str(args, "op")?, a, b, bits, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "value",
-                    Json::Num(v as f64),
+                    Json::s(v.to_string()),
                 )])))
             }
             "health" => {
@@ -1441,6 +1566,18 @@ impl ClipboardApp {
     }
 }
 
+/// Required boolean argument. A missing or non-boolean value
+/// is `InvalidInput`, never a default: defaulting `pinned`
+/// to false turned a malformed `clipboard.pin` call into a
+/// silent unpin.
+fn arg_bool(args: &Json, key: &str) -> Result<bool, BusError> {
+    args.get(key)
+        .and_then(Json::as_bool)
+        .ok_or_else(|| BusError::InvalidInput {
+            reason: format!("{key} (boolean) is required"),
+        })
+}
+
 fn entry_view_json(v: &crabby_clipboard::EntryView) -> Json {
     Json::obj(vec![
         ("id", Json::Num(v.id as f64)),
@@ -1497,16 +1634,18 @@ impl SemanticApp for ClipboardApp {
             // Leap-1 wiring of facade verbs that existed but
             // were unreachable from the bus. Pin is reversible
             // (undo pins back) so no confirmation; the facade
-            // audits it. clear_sensitive destroys pinned
-            // secrets too and retains nothing for undo, so it
-            // requires confirmation. stats includes the
-            // sensitive-entry count, so it is sensitive-class;
-            // health is counts/posture with no sensitive count
-            // and no content, so it is a plain read.
+            // audits it, refuses to pin sensitive entries, and
+            // refuses an unpin that would evict entries.
+            // clear_sensitive destroys pinned secrets too and
+            // retains nothing for undo, so it requires
+            // confirmation. stats includes the sensitive-entry
+            // count and full totals, so it is sensitive-class;
+            // health totals exclude sensitive entries entirely
+            // and carry no content, so it is a plain read.
             desc(
                 "clipboard",
                 "pin",
-                "Pin or unpin an entry by id",
+                "Pin or unpin an entry by id (sensitive entries cannot be pinned; an unpin that would evict is refused)",
                 true,
                 false,
                 schema(&[("id", "integer", true), ("pinned", "boolean", true)]),
@@ -1528,7 +1667,7 @@ impl SemanticApp for ClipboardApp {
             desc(
                 "clipboard",
                 "health",
-                "Counts, caps and masking posture (no content, no sensitive count)",
+                "Non-sensitive counts, caps and masking posture (no content, sensitive entries excluded from totals)",
                 false,
                 false,
                 schema(&[]),
@@ -1674,18 +1813,23 @@ impl ClipboardApp {
             }
             "pin" => {
                 let id = arg_u64(args, "id")?;
-                if args.get("pinned").is_none() {
-                    return Err(classify("pinned (boolean) is required".to_string()));
-                }
-                let pinned = opt_bool(args, "pinned", false);
+                // Strict: missing/non-boolean is InvalidInput,
+                // never a defaulted unpin.
+                let pinned = arg_bool(args, "pinned")?;
                 let previous = self.api.history.get(id).map(|e| e.pinned);
+                // Effective sensitivity, never the flag alone.
+                // Unpinning a sensitive entry cannot be undone
+                // (the facade refuses to pin sensitive entries),
+                // so offer no undo token that would only fail.
+                let sensitive = self.api.history.get(id).is_some_and(|e| e.is_sensitive());
                 let now_pinned = self.api.pin(id, pinned, now).map_err(classify)?;
+                let undoable = previous.filter(|prev| !(*prev && sensitive));
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![
                         ("id", Json::Num(id as f64)),
                         ("pinned", Json::Bool(now_pinned)),
                     ]),
-                    previous.map(|prev| UndoToken {
+                    undoable.map(|prev| UndoToken {
                         description: format!(
                             "{} clipboard entry {id}",
                             if prev { "Re-pin" } else { "Unpin" }
@@ -1696,7 +1840,9 @@ impl ClipboardApp {
                             ("pinned", Json::Bool(prev)),
                         ]),
                     }),
-                    None,
+                    (sensitive && previous == Some(true) && !now_pinned).then(|| {
+                        "sensitive entry unpinned; agents cannot re-pin it, so no undo".to_string()
+                    }),
                 ))
             }
             "clear_sensitive" => {
@@ -1755,7 +1901,9 @@ impl ClipboardApp {
             }
             Some("pin") => {
                 let id = arg_u64(&token.payload, "id")?;
-                let pinned = opt_bool(&token.payload, "pinned", false);
+                // Same strictness as the call path: a malformed
+                // token must not default to unpin.
+                let pinned = arg_bool(&token.payload, "pinned")?;
                 let now_pinned = self.api.pin(id, pinned, now).map_err(classify)?;
                 Ok(Json::obj(vec![
                     ("id", Json::Num(id as f64)),
@@ -1984,12 +2132,15 @@ impl SemanticApp for PaintApp {
                     u32::try_from(arg_u64(args, "color")?).map_err(|_| BusError::InvalidInput {
                         reason: "argument \"color\" out of range (ARGB u32)".into(),
                     })?;
-                let depth_before = self.api.health().map_err(classify)?.undo_depth;
-                self.api.clear(color, confirmed, now).map_err(classify)?;
-                // A no-op clear (already that colour) pushes no
-                // history; issuing a token would let undo revert
-                // an earlier, unrelated change.
-                let changed = self.api.health().map_err(classify)?.undo_depth > depth_before;
+                // The facade reports whether it changed: a
+                // no-op clear (already that colour) pushes no
+                // history, and issuing a token would let undo
+                // revert an earlier, unrelated change. Never
+                // infer this from an undo-depth delta — at the
+                // history byte cap a push trims the oldest
+                // snapshot, so depth stays flat across a real
+                // change and the token would be wrongly withheld.
+                let changed = self.api.clear(color, confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("color", Json::Num(color as f64))]),
                     changed.then(|| UndoToken {
@@ -2477,5 +2628,195 @@ mod paint_tests {
         let out = clear(&mut app, 0xffff_ffffu32 as f64, 2);
         assert!(out.undo.is_none());
         assert!(out.note.is_some());
+    }
+}
+
+#[cfg(test)]
+mod calculator_tests {
+    use super::*;
+    use crate::bus::{CallOptions, Registry};
+
+    fn registry() -> Registry {
+        let mut reg = Registry::new();
+        reg.register(Box::new(CalculatorApp::new(
+            crabby_calculator::Calculator::new(),
+        )));
+        reg.grant("readonly");
+        reg
+    }
+
+    fn dispatch(reg: &mut Registry, action: &str, args: Json) -> Result<Json, BusError> {
+        reg.call("test", action, &args, CallOptions::default(), 100)
+    }
+
+    fn programmer(reg: &mut Registry, args: Vec<(&str, Json)>) -> Result<Json, BusError> {
+        dispatch(reg, "calculator.programmer", Json::obj(args))
+    }
+
+    #[test]
+    fn programmer_64bit_value_is_exact_decimal_string() {
+        let mut reg = registry();
+        // NOT 0 in 64 bits is u64::MAX; as an f64 JSON number
+        // it would round-trip as 18446744073709552000.
+        let out = programmer(
+            &mut reg,
+            vec![
+                ("op", Json::s("NOT")),
+                ("a", Json::Num(0.0)),
+                ("bits", Json::Num(64.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out.get("value").and_then(Json::as_str),
+            Some("18446744073709551615")
+        );
+        // Full-range string operands: (2^64 - 2) | 1 = u64::MAX.
+        let out = programmer(
+            &mut reg,
+            vec![
+                ("op", Json::s("OR")),
+                ("a", Json::s("18446744073709551614")),
+                ("b", Json::Num(1.0)),
+                ("bits", Json::Num(64.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out.get("value").and_then(Json::as_str),
+            Some("18446744073709551615")
+        );
+        // 2^53 + 1 has no exact f64; as a string it round-trips.
+        let out = programmer(
+            &mut reg,
+            vec![
+                ("op", Json::s("XOR")),
+                ("a", Json::s("9007199254740993")),
+                ("b", Json::s("0")),
+                ("bits", Json::Num(64.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out.get("value").and_then(Json::as_str),
+            Some("9007199254740993")
+        );
+        // Numeric operands at exactly 2^53 are still exact.
+        let out = programmer(
+            &mut reg,
+            vec![
+                ("op", Json::s("OR")),
+                ("a", Json::Num(9_007_199_254_740_992.0)),
+                ("b", Json::Num(0.0)),
+                ("bits", Json::Num(64.0)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out.get("value").and_then(Json::as_str),
+            Some("9007199254740992")
+        );
+    }
+
+    #[test]
+    fn programmer_rejects_inexact_and_invalid_operands() {
+        let mut reg = registry();
+        // A numeric operand above 2^53 is already corrupted by
+        // f64 parsing; refuse it and point at the string form.
+        let err = programmer(
+            &mut reg,
+            vec![
+                ("op", Json::s("OR")),
+                ("a", Json::Num(9_007_199_254_740_994.0)),
+                ("bits", Json::Num(64.0)),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert!(err.to_string().contains("decimal string"), "{err}");
+        // Present-but-invalid `b` must error, never default to 0.
+        for b in [
+            Json::s("x"),
+            Json::s("-1"),
+            Json::s("18446744073709551616"), // u64::MAX + 1
+            Json::Num(-1.0),
+            Json::Num(1.5),
+            Json::Num(9_007_199_254_740_994.0),
+            Json::Null,
+            Json::Bool(true),
+        ] {
+            let err = programmer(
+                &mut reg,
+                vec![
+                    ("op", Json::s("AND")),
+                    ("a", Json::Num(255.0)),
+                    ("b", b.clone()),
+                    ("bits", Json::Num(64.0)),
+                ],
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "b={b:?}");
+        }
+        // Same for a present-but-invalid `a`.
+        let err = programmer(
+            &mut reg,
+            vec![
+                ("op", Json::s("AND")),
+                ("a", Json::s("0xff")),
+                ("bits", Json::Num(64.0)),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+    }
+
+    #[test]
+    fn stats_overflow_is_refused_not_null() {
+        let mut reg = registry();
+        // Finite dataset, infinite sum.
+        let err = dispatch(
+            &mut reg,
+            "calculator.stats",
+            Json::obj(vec![("dataset", Json::s("1e308, 1e308"))]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert!(err.to_string().contains("sum"), "{err}");
+        // Sum/mean/stdev finite, variance overflows f64.
+        let err = dispatch(
+            &mut reg,
+            "calculator.stats",
+            Json::obj(vec![("dataset", Json::s("0, 1e200"))]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        assert!(err.to_string().contains("variance_population"), "{err}");
+        // Opposite extremes: range/variance overflow.
+        let err = dispatch(
+            &mut reg,
+            "calculator.stats",
+            Json::obj(vec![("dataset", Json::s("-1e308, 1e308"))]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_input");
+        // Ordinary dataset still reports numbers, and a single
+        // value keeps its legitimately-absent sample statistics
+        // as null (not confused with overflow).
+        let out = dispatch(
+            &mut reg,
+            "calculator.stats",
+            Json::obj(vec![("dataset", Json::s("1, 2, 3, 4"))]),
+        )
+        .unwrap();
+        assert_eq!(out.get("sum").and_then(Json::as_f64), Some(10.0));
+        assert_eq!(out.get("mean").and_then(Json::as_f64), Some(2.5));
+        let out = dispatch(
+            &mut reg,
+            "calculator.stats",
+            Json::obj(vec![("dataset", Json::s("5"))]),
+        )
+        .unwrap();
+        assert_eq!(out.get("variance_sample"), Some(&Json::Null));
+        assert_eq!(out.get("sum").and_then(Json::as_f64), Some(5.0));
     }
 }
