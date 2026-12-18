@@ -26,6 +26,11 @@ pub const MAX_AUDIT_ENTRIES: usize = 1024;
 pub const MAX_AGENT_CANVAS_DIM: u32 = 8192;
 const MAX_AUDIT_DETAIL_CHARS: usize = 256;
 const MAX_PATH_DISPLAY_CHARS: usize = 128;
+/// Caller-supplied strings are capped before any allocation or
+/// filesystem work: the longest canonical filter name is 15
+/// bytes, and no real export path approaches PATH_MAX.
+const MAX_FILTER_NAME_BYTES: usize = 64;
+const MAX_EXPORT_PATH_BYTES: usize = 4096;
 
 /// Strip control characters (ESC above all: export paths and
 /// filter names are caller-supplied and land in host logs)
@@ -90,12 +95,38 @@ pub struct CanvasInfo {
     pub can_redo: bool,
 }
 
+/// Counts and flags only: no pixel content, no paths. Safe to
+/// surface wherever `info` is, and readable even when the
+/// canvas is inconsistent (that is what `consistent` reports;
+/// health never indexes the pixel buffer).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasHealth {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: usize,
+    pub undo_depth: usize,
+    pub redo_depth: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub audit_entries: usize,
+    pub audit_dropped: usize,
+    pub can_read: bool,
+    pub can_control: bool,
+    pub require_confirmation: bool,
+    pub consistent: bool,
+}
+
 pub struct AgentApi {
     pub canvas: Canvas,
     pub history: History,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
+    /// Mirror of the history redo stack depth (`History`
+    /// exposes no redo depth), maintained by every facade
+    /// verb that pushes/undoes/redoes. Driving `history`
+    /// directly around the facade can desync it.
+    redo_depth: usize,
 }
 
 /// The canvas invariant every facade verb relies on. `Canvas`
@@ -129,7 +160,14 @@ impl AgentApi {
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
+            redo_depth: 0,
         }
+    }
+
+    /// Snapshot before a change; a fresh change clears redo.
+    fn push_history(&mut self) {
+        self.history.push(&self.canvas);
+        self.redo_depth = 0;
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -174,6 +212,31 @@ impl AgentApi {
         })
     }
 
+    /// Read-gated like `info`, but unlike `info` an
+    /// inconsistent canvas is reported (`consistent: false`),
+    /// not refused: health is the diagnostic for that state.
+    /// Counts/flags only, never pixel content or paths.
+    pub fn health(&self) -> Result<CanvasHealth, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        Ok(CanvasHealth {
+            width: self.canvas.width,
+            height: self.canvas.height,
+            pixels: self.canvas.pixels.len(),
+            undo_depth: self.history.undo_depth(),
+            redo_depth: self.redo_depth,
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+            audit_entries: self.audit.len(),
+            audit_dropped: self.audit_dropped,
+            can_read: self.permissions.can_read,
+            can_control: self.permissions.can_control,
+            require_confirmation: self.permissions.require_confirmation,
+            consistent: canvas_consistent(&self.canvas),
+        })
+    }
+
     pub fn pick(&self, x: i32, y: i32) -> Result<u32, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the canvas".into());
@@ -214,6 +277,14 @@ impl AgentApi {
             ActionInfo {
                 name: "pick",
                 description: "Read one pixel colour (ARGB)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "health",
+                description:
+                    "Canvas/history/audit counts and permission flags (no pixels or paths)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -334,6 +405,16 @@ impl AgentApi {
     /// leaving it behind while claiming nothing was written.
     pub fn export(&mut self, path: &Path, confirmed: bool, now: i64) -> Result<usize, String> {
         self.gate("export", confirmed, now)?;
+        if path.as_os_str().len() > MAX_EXPORT_PATH_BYTES {
+            self.log(
+                now,
+                "export",
+                "refused: path too long".into(),
+                false,
+                "no file written",
+            );
+            return Err("export path too long".into());
+        }
         if path.to_string_lossy().chars().any(|c| c.is_control()) {
             self.log(
                 now,
@@ -425,7 +506,7 @@ impl AgentApi {
             );
             return Ok(());
         }
-        self.history.push(&self.canvas);
+        self.push_history();
         self.canvas.clear(color);
         self.log(
             now,
@@ -455,6 +536,7 @@ impl AgentApi {
         }
         // A host-pushed history entry may be inconsistent.
         sanitize_canvas(&mut self.canvas);
+        self.redo_depth = self.redo_depth.saturating_add(1);
         self.log(
             now,
             "undo",
@@ -478,6 +560,7 @@ impl AgentApi {
             return Err("nothing to redo".into());
         }
         sanitize_canvas(&mut self.canvas);
+        self.redo_depth = self.redo_depth.saturating_sub(1);
         self.log(
             now,
             "redo",
@@ -490,6 +573,16 @@ impl AgentApi {
 
     pub fn apply_filter(&mut self, name: &str, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("apply_filter", confirmed, now)?;
+        if name.len() > MAX_FILTER_NAME_BYTES {
+            self.log(
+                now,
+                "apply_filter",
+                "refused: filter name too long".into(),
+                false,
+                "no state changed",
+            );
+            return Err("filter name too long".into());
+        }
         // Normalise spelling only; the canonical name is what
         // is audited. Unknown names are refused with a capped,
         // sanitised echo (a hostile name must not bloat or
@@ -517,7 +610,7 @@ impl AgentApi {
             );
             return Err(format!("unknown filter {shown}"));
         }
-        self.history.push(&self.canvas);
+        self.push_history();
         match canonical.as_str() {
             "invert" => self.canvas.invert(),
             "grayscale" => self.canvas.grayscale(),
@@ -560,7 +653,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<(), String> {
         self.gate("draw_rect", confirmed, now)?;
-        self.history.push(&self.canvas);
+        self.push_history();
         self.canvas.rect_shape(x0, y0, x1, y1, 1.0, color, filled);
         self.log(
             now,
@@ -594,7 +687,7 @@ impl AgentApi {
             );
             return Err("line width must be finite and within 0..=512".into());
         }
-        self.history.push(&self.canvas);
+        self.push_history();
         self.canvas
             .line_shape(x0 as f32, y0 as f32, x1 as f32, y1 as f32, width, color);
         self.log(
@@ -628,11 +721,13 @@ impl AgentApi {
             );
             return Err(format!("({x}, {y}) is outside the canvas"));
         }
-        self.history.push(&self.canvas);
+        self.push_history();
         let changed = self.canvas.flood_fill(x, y, color, tolerance);
         if changed == 0 {
-            // No-op fill: drop the phantom undo step.
+            // No-op fill: drop the phantom undo step. The
+            // snapshot lands on the redo stack, so mirror it.
             self.history.undo(&mut self.canvas);
+            self.redo_depth = self.redo_depth.saturating_add(1);
         }
         self.log(
             now,
@@ -679,7 +774,7 @@ impl AgentApi {
         } else {
             (0, 0)
         };
-        self.history.push(&self.canvas);
+        self.push_history();
         self.canvas
             .resize_anchored(width, height, background, ox, oy);
         self.log(
@@ -878,5 +973,78 @@ mod tests {
         );
         assert_eq!(api.audit().len(), audit_before + 1);
         assert!(api.actions().iter().any(|a| a.name == "draw_rect"));
+    }
+
+    #[test]
+    fn health_counts_flags_and_gating() {
+        let mut api = control_api(); // 4x3
+        let h = api.health().unwrap();
+        assert_eq!((h.width, h.height, h.pixels), (4, 3, 12));
+        assert_eq!((h.undo_depth, h.redo_depth), (0, 0));
+        assert!(!h.can_undo && !h.can_redo);
+        assert_eq!((h.audit_entries, h.audit_dropped), (0, 0));
+        assert!(h.can_read && h.can_control && h.require_confirmation);
+        assert!(h.consistent);
+        // Depth tracking follows push/undo/redo/a fresh push.
+        api.clear(0xffff_ffff, true, 1).unwrap();
+        api.clear(0xff00_0000, true, 2).unwrap();
+        assert_eq!(api.health().unwrap().undo_depth, 2);
+        api.undo(true, 3).unwrap();
+        let h = api.health().unwrap();
+        assert_eq!((h.undo_depth, h.redo_depth), (1, 1));
+        assert!(h.can_undo && h.can_redo);
+        assert_eq!(h.audit_entries, 3);
+        api.redo(true, 4).unwrap();
+        assert_eq!(api.health().unwrap().redo_depth, 0);
+        api.undo(true, 5).unwrap();
+        api.clear(0xff00_ff00, true, 6).unwrap();
+        let h = api.health().unwrap();
+        assert_eq!(h.redo_depth, 0);
+        assert!(!h.can_redo);
+        // Listed as a read action, no confirmation.
+        let a = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "health")
+            .unwrap();
+        assert!(a.allowed && !a.requires_confirmation);
+        // can_read=false refuses, like info/pick.
+        let denied = AgentApi::new(
+            Canvas::new(2, 2, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: true,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.health().is_err());
+        assert!(
+            !denied
+                .actions()
+                .iter()
+                .find(|a| a.name == "health")
+                .unwrap()
+                .allowed
+        );
+        // Inconsistent canvas: reported, not refused, no panic.
+        let mut api = control_api();
+        api.canvas.width = 65_536;
+        let h = api.health().unwrap();
+        assert!(!h.consistent);
+        assert_eq!(h.pixels, 12);
+    }
+
+    #[test]
+    fn oversized_filter_and_export_path_refused() {
+        let mut api = control_api();
+        let long_filter = "x".repeat(MAX_FILTER_NAME_BYTES + 1);
+        let err = api.apply_filter(&long_filter, true, 1).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        // The hostile name is not echoed into audit or error.
+        assert!(!api.audit().last().unwrap().detail.contains(&long_filter));
+        let long_path = format!("{}.png", "a".repeat(MAX_EXPORT_PATH_BYTES));
+        let err = api.export(Path::new(&long_path), true, 2).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        assert!(api.audit().iter().all(|e| !e.ok));
     }
 }

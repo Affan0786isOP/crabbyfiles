@@ -4,9 +4,12 @@
 //! vector shapes).
 //!
 //!   crabby-paint [--theme light|dark|glass] [--demo]
-//!                [--open PATH]
+//!                [--open PATH] [--locale en|es|fr|de]
 //!   crabby-paint --render out.png   (headless screenshot)
-//! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
+//! Env equivalents: CRABBY_PAINT_THEME / _RENDER. Chrome
+//! locale: --locale > CRABBY_PAINT_LOCALE > CRABBY_LOCALE
+//! > CRABBY_LANG > LC_ALL > LANG > en (regional tags like
+//! fr_FR.UTF-8 accepted; --locale is strict, env lenient).
 //! The chosen text font family persists across sessions in
 //! the per-OS config dir (crabby-paint/settings.txt);
 //! CRABBY_PAINT_SETTINGS=<path> relocates it and
@@ -833,15 +836,21 @@ impl App {
 
     /// Slider rows of the Brush panel: (label, value, min, max).
     fn dynamics_sliders(&self) -> [(&'static str, f32, f32, f32); 8] {
+        let tr = |key: &str| crabby_paint::strings::tr(&self.lang, key);
         [
-            ("Opacity", self.dynamics.opacity, 0.05, 1.0),
-            ("Velocity thin", self.dynamics.velocity_thinning, 0.0, 1.0),
-            ("Taper in", self.dynamics.taper_in, 0.0, 0.5),
-            ("Taper out", self.dynamics.taper_out, 0.0, 0.5),
-            ("Stabilizer", self.stabilizer_smoothing, 0.0, 0.9),
-            ("Spacing", self.dynamics.spacing, 0.05, 0.8),
-            ("Fill tolerance", self.fill_tolerance as f32, 0.0, 96.0),
-            ("Gradient angle", self.gradient_angle, 0.0, 360.0),
+            (tr("opacity"), self.dynamics.opacity, 0.05, 1.0),
+            (
+                tr("velocity_thin"),
+                self.dynamics.velocity_thinning,
+                0.0,
+                1.0,
+            ),
+            (tr("taper_in"), self.dynamics.taper_in, 0.0, 0.5),
+            (tr("taper_out"), self.dynamics.taper_out, 0.0, 0.5),
+            (tr("stabilizer"), self.stabilizer_smoothing, 0.0, 0.9),
+            (tr("spacing"), self.dynamics.spacing, 0.05, 0.8),
+            (tr("fill_tolerance"), self.fill_tolerance as f32, 0.0, 96.0),
+            (tr("gradient_angle"), self.gradient_angle, 0.0, 360.0),
         ]
     }
 
@@ -4295,13 +4304,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         // Zoom controls under the canvas.
         let zy = canvas_area.y() + canvas_area.height() - 40.0;
         let mut zx = canvas_area.x() + 14.0;
-        for (label, id) in [("-", "zoom-out"), ("Fit", "zoom-fit"), ("+", "zoom-in")] {
+        let fit_label = crabby_paint::strings::tr(&app.lang, "fit");
+        for (label, id) in [("-", "zoom-out"), (fit_label, "zoom-fit"), ("+", "zoom-in")] {
             let a11y_label = match id {
                 "zoom-out" => "Zoom out",
                 "zoom-in" => "Zoom in",
                 _ => "Zoom to fit",
             };
-            let bw = if label == "Fit" { 52.0 } else { 40.0 };
+            // Fit label widens with its translation
+            // (Ajustar/Ajuster/Einpassen), never truncates.
+            let bw = if id == "zoom-fit" {
+                (text.width(label, 11.5) + 24.0).max(52.0)
+            } else {
+                40.0
+            };
             let r = Rect::new(zx, zy, bw, 32.0);
             small_button(
                 text,
@@ -4329,7 +4345,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             false,
         );
         if app.demo {
-            let label = "DEMO ARTWORK";
+            let label = crabby_paint::strings::tr(&app.lang, "demo_artwork");
             let cw = text.width(label, 11.0) + 18.0;
             let r = Rect::new(canvas_area.x() + 14.0, canvas_area.y() + 12.0, cw, 22.0);
             p.rounded_rect(r, 11.0, CRAB.with_alpha(40));
@@ -4440,8 +4456,12 @@ fn small_button(
         p.rounded_rect(r, 8.0, fill);
         p.border(r, 8.0, 1.0, pal.border);
     }
-    let size = if text.width(label, 11.5) > r.width() - 4.0 {
-        10.0
+    // Shrink long (translated) labels to fit the cell
+    // instead of truncating/overflowing it; 8pt floor
+    // keeps dense-grid abbreviations legible.
+    let label_w = text.width(label, 11.5);
+    let size = if label_w > r.width() - 4.0 {
+        (11.5 * (r.width() - 4.0) / label_w).clamp(8.0, 10.0)
     } else {
         11.5
     };
@@ -4632,10 +4652,15 @@ fn draw_image_panel(
     text.draw(
         p,
         &format!(
-            "Canvas {} x {} px{}",
+            "{} {} x {} px{}",
+            crabby_paint::strings::tr(&app.lang, "canvas"),
             app.doc.width,
             app.doc.height,
-            if app.dirty { " · unsaved" } else { "" }
+            if app.dirty {
+                format!(" · {}", crabby_paint::strings::tr(&app.lang, "unsaved"))
+            } else {
+                String::new()
+            }
         ),
         panel.x() + 16.0,
         panel.y() + 48.0,
@@ -4644,8 +4669,18 @@ fn draw_image_panel(
     );
     // Resize steppers: label, -, value, + per axis.
     for (row, (label, value, minus, plus)) in [
-        ("Width", app.resize_w, "resize-w-minus", "resize-w-plus"),
-        ("Height", app.resize_h, "resize-h-minus", "resize-h-plus"),
+        (
+            crabby_paint::strings::tr(&app.lang, "width"),
+            app.resize_w,
+            "resize-w-minus",
+            "resize-w-plus",
+        ),
+        (
+            crabby_paint::strings::tr(&app.lang, "height"),
+            app.resize_h,
+            "resize-h-minus",
+            "resize-h-plus",
+        ),
     ]
     .iter()
     .enumerate()
@@ -4661,7 +4696,11 @@ fn draw_image_panel(
                 HitMeta::button(format!(
                     "{} canvas {} by 10 pixels",
                     if *btn == "-" { "Decrease" } else { "Increase" },
-                    label.to_ascii_lowercase()
+                    if *minus == "resize-w-minus" {
+                        "width"
+                    } else {
+                        "height"
+                    }
                 ))
                 .group("Canvas size"),
             );
@@ -4679,15 +4718,22 @@ fn draw_image_panel(
     let y = panel.y() + 146.0;
     for (i, (label, id, selected)) in [
         (
-            if app.resize_centre {
-                "Anchor: centre"
-            } else {
-                "Anchor: top-left"
-            },
+            crabby_paint::strings::tr(
+                &app.lang,
+                if app.resize_centre {
+                    "anchor_centre"
+                } else {
+                    "anchor_top_left"
+                },
+            ),
             "resize-anchor",
             app.resize_centre,
         ),
-        ("Apply resize", "resize-apply", false),
+        (
+            crabby_paint::strings::tr(&app.lang, "apply_resize"),
+            "resize-apply",
+            false,
+        ),
     ]
     .iter()
     .enumerate()
@@ -4751,7 +4797,7 @@ fn draw_image_panel(
         text,
         p,
         r,
-        "Rename",
+        crabby_paint::strings::tr(&app.lang, "rename"),
         Btn::Normal,
         pal,
         r.contains(app.hover),
@@ -4926,12 +4972,22 @@ fn draw_tools(
             Point::new(r.x() + cell_w / 2.0, r.y() + 14.0),
             if active { CRAB } else { pal.muted },
         );
+        // Long tool names (Seleccionar/Sélectionner/
+        // Cuentagotas) shrink to the cell instead of
+        // spilling into the neighbouring tool.
+        let tool_label = tool.label_i18n(&app.lang);
+        let tool_w = text.width(tool_label, 11.0);
+        let tool_size = if tool_w > cell_w - 4.0 {
+            (11.0 * (cell_w - 4.0) / tool_w).clamp(8.0, 11.0)
+        } else {
+            11.0
+        };
         text.draw_center(
             p,
-            tool.label_i18n(&app.lang),
+            tool_label,
             r.x() + cell_w / 2.0,
             r.y() + 34.0,
-            11.0,
+            tool_size,
             if active { pal.ink } else { pal.muted },
             active,
         );
@@ -4963,8 +5019,16 @@ fn draw_tools(
     // Fill/soft toggles side by side (small_button: chrome
     // button padding would truncate these half-width labels).
     for (i, (label, id, on)) in [
-        ("Fill shapes", "fill-toggle", app.fill_shapes),
-        ("Soft brush", "soft-toggle", app.soft_brush),
+        (
+            crabby_paint::strings::tr(&app.lang, "fill_shapes"),
+            "fill-toggle",
+            app.fill_shapes,
+        ),
+        (
+            crabby_paint::strings::tr(&app.lang, "soft_brush"),
+            "soft-toggle",
+            app.soft_brush,
+        ),
     ]
     .iter()
     .enumerate()
@@ -5055,13 +5119,14 @@ fn draw_tools(
             pal,
         );
         cy += 24.0;
+        let tr = |key: &str| crabby_paint::strings::tr(&app.lang, key);
         let actions: [(&str, &str); 6] = [
-            ("Copy", "sel-copy"),
-            ("Cut", "sel-cut"),
-            ("Paste", "sel-paste"),
-            ("Delete", "sel-delete"),
-            ("Crop", "sel-crop"),
-            ("Clear", "sel-none"),
+            (tr("sel_copy"), "sel-copy"),
+            (tr("sel_cut"), "sel-cut"),
+            (tr("sel_paste"), "sel-paste"),
+            (tr("sel_delete"), "sel-delete"),
+            (tr("sel_crop"), "sel-crop"),
+            (tr("sel_clear"), "sel-none"),
         ];
         for (i, (label, id)) in actions.iter().enumerate() {
             let col = i % 3;
@@ -5182,7 +5247,14 @@ fn draw_text_controls(
     w: f32,
     pal: &Pal,
 ) {
-    chrome::heading(text, p, "Text", x + 14.0, cy + 14.0, pal);
+    chrome::heading(
+        text,
+        p,
+        crabby_paint::strings::tr(&app.lang, "tool_text"),
+        x + 14.0,
+        cy + 14.0,
+        pal,
+    );
     text.draw_right(
         p,
         &format!("{:.0} px", app.text_size),
@@ -5251,7 +5323,7 @@ fn draw_text_controls(
         text,
         p,
         bold_r,
-        "Bold",
+        crabby_paint::strings::tr(&app.lang, "bold"),
         if app.text_bold {
             Btn::Selected
         } else {
@@ -5286,15 +5358,16 @@ fn draw_text_controls(
     cy += 38.0;
     // Commit / cancel while typing; Edit / Delete for a
     // selected object; honest hints otherwise.
+    let tr = |key: &str| crabby_paint::strings::tr(&app.lang, key);
     let actions: Option<[(&str, &str, Btn); 2]> = if app.text_entry.is_some() {
         Some([
-            ("Commit", "text-commit", Btn::Accent),
-            ("Cancel", "text-cancel", Btn::Normal),
+            (tr("commit"), "text-commit", Btn::Accent),
+            (tr("cancel"), "text-cancel", Btn::Normal),
         ])
     } else if app.selected_text.is_some() {
         Some([
-            ("Edit", "text-edit", Btn::Accent),
-            ("Delete", "text-delete", Btn::Normal),
+            (tr("edit"), "text-edit", Btn::Accent),
+            (tr("sel_delete"), "text-delete", Btn::Normal),
         ])
     } else {
         None
@@ -5853,7 +5926,14 @@ fn draw_palette(
 ) {
     let panel = Rect::new(x, y, w, h);
     chrome::card(p, panel, pal, glass);
-    chrome::heading(text, p, "Colour", x + 16.0, y + 28.0, pal);
+    chrome::heading(
+        text,
+        p,
+        crabby_paint::strings::tr(&app.lang, "colour"),
+        x + 16.0,
+        y + 28.0,
+        pal,
+    );
     // Primary / secondary swatches (gradient ends) + swap.
     let swatch = Rect::new(x + 16.0, y + 36.0, 52.0, 30.0);
     p.rounded_rect(swatch, 9.0, Color::from_argb_u32(app.color));
@@ -5870,15 +5950,16 @@ fn draw_palette(
         )),
     );
     let swap = Rect::new(x + 136.0, y + 36.0, w - 152.0, 30.0);
-    chrome::button(
+    // small_button (shrink-to-fit): chrome::button padding
+    // would truncate Échanger/Tauschen in this width.
+    small_button(
         text,
         p,
         swap,
-        "Swap",
+        crabby_paint::strings::tr(&app.lang, "swap"),
         Btn::Normal,
         pal,
         swap.contains(app.hover),
-        12.5,
     );
     app.hits.push_semantic(
         swap,
@@ -5887,7 +5968,7 @@ fn draw_palette(
     );
     text.draw(
         p,
-        "Primary / secondary",
+        crabby_paint::strings::tr(&app.lang, "primary_secondary"),
         x + 16.0,
         y + 80.0,
         11.0,
@@ -5910,7 +5991,7 @@ fn draw_palette(
     text.draw(p, &shown, field.x() + 12.0, y + 106.0, 14.5, pal.ink);
     text.draw_right(
         p,
-        "click to type",
+        crabby_paint::strings::tr(&app.lang, "click_to_type"),
         x + w - 28.0,
         y + 106.0,
         11.0,
@@ -5955,7 +6036,14 @@ fn draw_palette(
     }
     let mut cy = gy + 5.0 * 21.0 + 2.0;
     // Harmonies of the current colour.
-    text.draw(p, "Harmonies", x + 16.0, cy + 12.0, 12.0, pal.muted);
+    text.draw(
+        p,
+        crabby_paint::strings::tr(&app.lang, "harmonies"),
+        x + 16.0,
+        cy + 12.0,
+        12.0,
+        pal.muted,
+    );
     for (i, color) in harmonies(app.color).iter().enumerate() {
         let r = Rect::new(x + 88.0 + i as f32 * 27.0, cy, 23.0, 20.0);
         p.rounded_rect(r, 6.0, Color::from_argb_u32(*color));
@@ -5969,11 +6057,18 @@ fn draw_palette(
     }
     cy += 23.0;
     // Recent colours.
-    text.draw(p, "Recent", x + 16.0, cy + 12.0, 12.0, pal.muted);
+    text.draw(
+        p,
+        crabby_paint::strings::tr(&app.lang, "recent"),
+        x + 16.0,
+        cy + 12.0,
+        12.0,
+        pal.muted,
+    );
     if app.recent.is_empty() {
         text.draw(
             p,
-            "picked colours land here",
+            crabby_paint::strings::tr(&app.lang, "picked_colours_hint"),
             x + 72.0,
             cy + 12.0,
             11.5,
@@ -6006,13 +6101,14 @@ fn draw_palette(
         cy + 14.0,
         pal,
     );
+    let tr = |key: &str| crabby_paint::strings::tr(&app.lang, key);
     let layer_btns: [(&str, &str); 6] = [
-        ("Add", "layer:add"),
-        ("Dup", "layer:dup"),
-        ("Del", "layer:del"),
-        ("Up", "layer:up"),
-        ("Down", "layer:down"),
-        ("Merge", "layer:merge"),
+        (tr("layer_add"), "layer:add"),
+        (tr("layer_dup"), "layer:dup"),
+        (tr("layer_del"), "layer:del"),
+        (tr("layer_up"), "layer:up"),
+        (tr("layer_down"), "layer:down"),
+        (tr("layer_merge"), "layer:merge"),
     ];
     let bw = (w - 32.0 - 5.0 * 6.0) / 6.0;
     for (i, (label, id)) in layer_btns.iter().enumerate() {
@@ -6154,14 +6250,20 @@ fn draw_palette(
         .control_h
         .clamp(26.0, 28.0);
     let third = (w - 32.0 - 16.0) / 3.0;
+    // Blend-mode names come from the document crate and
+    // stay English for now; the no-blend state is chrome.
     let blend_label = if app.doc.active_layer().is_adjustment() {
-        "No blend"
+        crabby_paint::strings::tr(&app.lang, "no_blend")
     } else {
         app.doc.active_layer().blend.label()
     };
+    let opacity_label = crabby_paint::strings::tr(&app.lang, "opacity");
     for (i, (label, id)) in [
-        ("Opacity -".to_string(), "layer:opacity-down".to_string()),
-        ("Opacity +".to_string(), "layer:opacity-up".to_string()),
+        (
+            format!("{opacity_label} -"),
+            "layer:opacity-down".to_string(),
+        ),
+        (format!("{opacity_label} +"), "layer:opacity-up".to_string()),
         (
             blend_label.to_string(),
             format!("layer:blend:{}", app.doc.active),
@@ -6190,22 +6292,21 @@ fn draw_palette(
     let has_mask = app.doc.active_layer().has_mask();
     text.draw(
         p,
-        if has_mask {
-            "Mask: on active layer"
-        } else {
-            "Mask: none on active layer"
-        },
+        crabby_paint::strings::tr(&app.lang, if has_mask { "mask_on" } else { "mask_none" }),
         x + 16.0,
         cy + 12.0,
         12.0,
         pal.muted,
     );
     cy += 14.0;
-    let paint_label = match app.mask_paint {
-        None => "Paint: off",
-        Some(0) => "Paint: Hide",
-        Some(_) => "Paint: Reveal",
-    };
+    let paint_label = crabby_paint::strings::tr(
+        &app.lang,
+        match app.mask_paint {
+            None => "mask_paint_off",
+            Some(0) => "mask_paint_hide",
+            Some(_) => "mask_paint_reveal",
+        },
+    );
     let mask_btns: [(&str, &str, bool, bool); 6] = [
         (
             paint_label,
@@ -6213,21 +6314,21 @@ fn draw_palette(
             true,
             app.mask_paint.is_some(),
         ),
-        ("Add", "layer:mask-add", true, false),
-        ("Invert", "layer:mask-invert", has_mask, false),
+        (tr("layer_add"), "layer:mask-add", true, false),
+        (tr("invert"), "layer:mask-invert", has_mask, false),
         (
-            "Apply",
+            tr("apply"),
             "layer:mask-apply",
             has_mask && !app.doc.active_layer().is_adjustment(),
             false,
         ),
-        ("Remove", "layer:mask-remove", has_mask, false),
+        (tr("remove"), "layer:mask-remove", has_mask, false),
         (
-            if app.gradient_radial {
-                "Radial"
+            tr(if app.gradient_radial {
+                "radial"
             } else {
-                "Linear"
-            },
+                "linear"
+            }),
             "gradient-kind",
             true,
             app.gradient_radial,
@@ -6286,12 +6387,14 @@ fn draw_palette(
         );
         // Heading-row controls: Hue (no grid slot left) and
         // the destructive / adjustment-layer mode toggle.
-        let hue_r = Rect::new(x + w - 16.0 - 150.0, cy - 4.0, 62.0, 24.0);
+        // Widths leave the heading (Anpassen/Ajuster)
+        // clear; labels shrink-to-fit inside them.
+        let hue_r = Rect::new(x + w - 16.0 - 128.0, cy - 4.0, 46.0, 24.0);
         small_button(
             text,
             p,
             hue_r,
-            "Hue+30",
+            &format!("{}+30", tr("hue")),
             Btn::Ghost,
             pal,
             hue_r.contains(app.hover),
@@ -6301,16 +6404,16 @@ fn draw_palette(
             "hue",
             HitMeta::button("Adjust Hue+30").group("Adjustments"),
         );
-        let toggle_r = Rect::new(x + w - 16.0 - 82.0, cy - 4.0, 82.0, 24.0);
+        let toggle_r = Rect::new(x + w - 16.0 - 76.0, cy - 4.0, 76.0, 24.0);
         small_button(
             text,
             p,
             toggle_r,
-            if app.adjust_as_layer {
-                "As layer: on"
+            tr(if app.adjust_as_layer {
+                "as_layer_on"
             } else {
-                "As layer: off"
-            },
+                "as_layer_off"
+            }),
             if app.adjust_as_layer {
                 Btn::Selected
             } else {
@@ -6328,19 +6431,20 @@ fn draw_palette(
                 .group("Adjustments"),
         );
         cy += 24.0;
+        // Sepia is the same word in all four locales.
         let actions: [(&str, &str); 12] = [
-            ("Invert", "invert"),
-            ("Gray", "gray"),
+            (tr("invert"), "invert"),
+            (tr("gray"), "gray"),
             ("Sepia", "sepia"),
-            ("Blur", "blur"),
-            ("Sharpen", "sharpen"),
-            ("Bright+", "bright"),
-            ("Contrast+", "contrast"),
-            ("Saturate+", "saturate"),
-            ("Flip H", "flip-h"),
-            ("Flip V", "flip-v"),
-            ("Rotate", "rotate"),
-            ("Clear", "clear"),
+            (tr("blur"), "blur"),
+            (tr("sharpen"), "sharpen"),
+            (tr("bright"), "bright"),
+            (tr("contrast"), "contrast"),
+            (tr("saturate"), "saturate"),
+            (tr("flip_h"), "flip-h"),
+            (tr("flip_v"), "flip-v"),
+            (tr("rotate"), "rotate"),
+            (tr("sel_clear"), "clear"),
         ];
         for (i, (label, id)) in actions.iter().enumerate() {
             let col = i % 4;
@@ -6814,6 +6918,10 @@ struct Args {
     help: bool,
     open: Option<String>,
     view: String,
+    /// Resolved chrome language from an explicit
+    /// `--locale` (strictly validated in `parse_args`);
+    /// `None` leaves the environment chain in charge.
+    locale: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -6824,6 +6932,7 @@ fn parse_args() -> Result<Args, String> {
         help: false,
         open: None,
         view: std::env::var("CRABBY_PAINT_VIEW").unwrap_or_default(),
+        locale: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -6851,6 +6960,24 @@ fn parse_args() -> Result<Args, String> {
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--open" => a.open = Some(value(&mut it, "--open")?),
             "--view" => a.view = value(&mut it, "--view")?,
+            "--locale" => {
+                // Strict: missing value (value() errors) or
+                // an unsupported/malformed tag exits 2 via
+                // main's parse_args error path. Regional
+                // tags (fr_FR.UTF-8) resolve to their
+                // primary subtag. Env sources stay lenient.
+                let v = value(&mut it, "--locale")?;
+                a.locale = Some(crabby_paint::strings::resolve_language(Some(&v), |_| None)?);
+            }
+            other if !other.starts_with('-') => {
+                // Positional path: desktop-entry %F open.
+                if a.open.is_some() {
+                    return Err(format!(
+                        "multiple files given ({other:?}); open one at a time (try --help)"
+                    ));
+                }
+                a.open = Some(other.to_string());
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -6861,17 +6988,27 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                     [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus|zoom|pan]
-                    [--open PATH] [--view dynamics|text|text-edit|text-selected|text-ime|font|layers|selection|picker|blank|rotate-doc|mask-paint|zoom|pan]
+                     [--open PATH | PATH] [--locale en|es|fr|de]
+                     [--view dynamics|text|text-edit|text-selected|text-ime|font|font-no-match|gradient|shapes|selection|rotate|a11y-focus|zoom|pan|i18n-es|locale-fr]
                     [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_PAINT_THEME works too)
   --demo           Seeded demo artwork, labelled
   --open <path>    Open an image file (PNG/JPEG/GIF/WebP/BMP
-                   via the engine decoder)
+                   via the engine decoder) or .crabbypaint
+                   project; a bare positional PATH does the
+                   same (desktop-entry %F)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo artwork; env CRABBY_PAINT_RENDER too)
+  --locale <tag>   Chrome language en|es|fr|de; regional
+                   tags accepted (fr_FR.UTF-8 = fr).
+                   Unsupported/malformed values exit 2.
+                   Precedence: --locale >
+                   CRABBY_PAINT_LOCALE > CRABBY_LOCALE >
+                   CRABBY_LANG > LC_ALL > LANG > en
+                   (env values lenient: unknown falls
+                   through to the next source, then en)
   --help           This text
 
 The chosen text font family persists across sessions
@@ -6906,8 +7043,11 @@ gradient angle. Image panel: canvas resize (centre/top-left
 anchor), layer rename, recent files. Unsaved changes guard
 New/Open; export over an existing file confirms first.
 Settings (tool/colours/brush/text/recents/font family)
-persist atomically; chrome labels follow CRABBY_LANG/LANG
-(en/es/fr/de, status copy English). Save Project writes
+persist atomically; chrome labels follow --locale /
+CRABBY_PAINT_LOCALE / CRABBY_LOCALE / CRABBY_LANG /
+LC_ALL / LANG (en/es/fr/de; status copy, blend-mode and
+preset names and font-picker copy stay English).
+Save Project writes
 layered .crabbypaint;
 Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
 Zoom (+/-/Fit under the canvas) pans with Space+drag,
@@ -6959,6 +7099,16 @@ fn apply_screenshot_view(app: &mut App, view: &str) -> bool {
             // Image panel open; status copy stays English.
             app.lang = "es".into();
             app.note_recent_file("obra.crabbypaint");
+            app.activate("image");
+            true
+        }
+        "locale-fr" => {
+            // French chrome (toolbar/tools/panels) with the
+            // Image panel open, mirroring i18n-es; status
+            // copy stays English. An explicit --locale
+            // still wins over this screenshot state.
+            app.lang = "fr".into();
+            app.note_recent_file("oeuvre.crabbypaint");
             app.activate("image");
             true
         }
@@ -7105,6 +7255,9 @@ fn main() {
         app.restore_settings(settings);
     }
     apply_screenshot_view(&mut app, &args.view);
+    if let Some(locale) = &args.locale {
+        app.lang = locale.clone();
+    }
     if args.view == "dynamics" {
         // Brush panel open with the Ink preset and a real dynamic
         // stroke on the demo Highlights layer, so screenshots

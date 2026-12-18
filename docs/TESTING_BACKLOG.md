@@ -451,6 +451,18 @@ app, the testing still owed before the app can be called done.
 
 ### Paint (Remy)
 
+- [x] Leap-1 manifest/docs: hand-written listing copy,
+      associations aligned to actually-openable
+      PNG/JPEG/GIF/WebP/BMP + .crabbypaint (proposed-
+      owner-confirm, default_for empty), generated
+      listing/website data — app_manifest check 19
+      manifests, 0 errors, 0 warnings
+- [ ] Leap-1 bundle end gate (coordinator verifies):
+      i18n locale flags, paint.health verb, screenshot
+      trios, fmt/test gate; desktop MimeType/%F open
+      proof — CLI currently rejects bare file arguments,
+      so positional-open handling must land before the
+      association registration ships
 - [ ] Standard end gate for the completed app
 - [ ] IME composition on real Windows/Mac input methods
 - [ ] Stylus pressure/tilt on real hardware if claimed
