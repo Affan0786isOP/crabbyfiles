@@ -11,9 +11,12 @@
 //! results parse differently in other tools, so only chrome
 //! text is translated and that limit is stated in the README.
 //!
-//! Language selection mirrors the suite: `--lang` flag, then
-//! `CRABBY_CALCULATOR_LANG`, then `CRABBY_LANG`, then the OS
-//! locale variables (`LC_ALL`/`LC_MESSAGES`/`LANG`), parsed
+//! Language selection mirrors the suite: `--locale`/`--lang`
+//! flag (an unsupported explicit tag is an error, never a
+//! silent English fallback), then `CRABBY_CALCULATOR_LANG` /
+//! `CRABBY_CALCULATOR_LOCALE`, then `CRABBY_LANG` /
+//! `CRABBY_LOCALE`, then the OS locale variables
+//! (`LC_ALL`/`LC_MESSAGES`/`LANG`, lenient), parsed
 //! with `foundation::i18n::Locale` so region tags (`es-MX`,
 //! `de_DE.UTF-8`) resolve to their language.
 
@@ -33,12 +36,26 @@ impl Lang {
     /// `fr_FR@euro`) to a catalog language. Anything without a
     /// complete catalog is English.
     pub fn from_tag(tag: &str) -> Lang {
-        let locale = Locale::parse(tag);
+        Lang::try_from_tag(tag).unwrap_or(Lang::En)
+    }
+
+    /// Strict tag resolution for explicit flags: only languages
+    /// with a complete catalog (en/es/fr/de, region tags ok)
+    /// resolve; anything else is `None` so the caller can exit
+    /// with an error instead of silently showing English.
+    pub fn try_from_tag(tag: &str) -> Option<Lang> {
+        // Locale::parse("") defaults to English; an explicit
+        // empty/blank tag is unsupported, not English.
+        if tag.trim().is_empty() {
+            return None;
+        }
+        let locale = Locale::parse(tag.trim());
         match locale.language.as_str() {
-            "es" => Lang::Es,
-            "fr" => Lang::Fr,
-            "de" => Lang::De,
-            _ => Lang::En,
+            "en" => Some(Lang::En),
+            "es" => Some(Lang::Es),
+            "fr" => Some(Lang::Fr),
+            "de" => Some(Lang::De),
+            _ => None,
         }
     }
 
@@ -47,7 +64,9 @@ impl Lang {
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Lang {
         for var in [
             "CRABBY_CALCULATOR_LANG",
+            "CRABBY_CALCULATOR_LOCALE",
             "CRABBY_LANG",
+            "CRABBY_LOCALE",
             "LC_ALL",
             "LC_MESSAGES",
             "LANG",
@@ -248,6 +267,22 @@ mod tests {
             _ => None,
         };
         assert_eq!(Lang::from_env(both), Lang::Fr);
+        // Locale-named vars work too; app-specific beats generic.
+        let loc = |name: &str| match name {
+            "CRABBY_CALCULATOR_LOCALE" => Some("de_DE.UTF-8".into()),
+            "CRABBY_LOCALE" => Some("fr".into()),
+            _ => None,
+        };
+        assert_eq!(Lang::from_env(loc), Lang::De);
+    }
+
+    #[test]
+    fn strict_tag_rejects_unsupported() {
+        assert_eq!(Lang::try_from_tag("fr_FR.UTF-8"), Some(Lang::Fr));
+        assert_eq!(Lang::try_from_tag("en-US"), Some(Lang::En));
+        assert_eq!(Lang::try_from_tag("ja"), None);
+        assert_eq!(Lang::try_from_tag(""), None);
+        assert_eq!(Lang::try_from_tag("klingon"), None);
     }
 
     #[test]

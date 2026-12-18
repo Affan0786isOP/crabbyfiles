@@ -688,41 +688,60 @@ pub fn save_full(
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
     }
-    let tmp = path.with_extension("tmp");
-    let write_tmp = |tmp: &Path| -> Result<(), String> {
+    // Unique create_new temp beside the target: a predictable
+    // temp name would let a pre-planted symlink redirect the
+    // write (history/memory) onto another file. create_new
+    // refuses any existing path, symlink included; 0600 from
+    // creation on Unix. Bounded retries on collision.
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "calc.store".into());
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(".{stem}.tmp-{}-{nanos}-{attempt}", std::process::id());
+        let tmp = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => PathBuf::from(tmp_name),
+        };
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // Private from creation, not just after the write:
-            // history/memory are the user's own numbers.
             options.mode(0o600);
         }
-        let mut file = options
-            .open(tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        let mut file = match options.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = format!("cannot create {}: {e}", tmp.display());
+                continue;
+            }
+            Err(e) => return Err(format!("cannot write {}: {e}", tmp.display())),
+        };
         use std::io::Write;
-        file.write_all(serialize_full(calc, graph, ui).as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // A pre-existing temp file keeps its old mode on
-            // open; tighten it before the rename either way.
-            let _ = std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o600));
+        let written = file
+            .write_all(serialize_full(calc, graph, ui).as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write {}: {e}", tmp.display()));
         }
-        Ok(())
-    };
-    if let Err(e) = write_tmp(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("cannot rename to {}: {e}", path.display())
+        });
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("cannot rename to {}: {e}", path.display())
-    })
+    Err(format!(
+        "cannot create a unique temp file beside {}: {last_err}",
+        path.display()
+    ))
 }
 
 pub fn load_into(calc: &mut Calculator, path: &Path) -> Result<(), String> {
@@ -745,6 +764,20 @@ pub fn load_full_into(
     ui: &mut UiState,
     path: &Path,
 ) -> Result<(), String> {
+    // Refuse non-regular files (FIFO/device/dir) BEFORE
+    // opening: opening a FIFO for read blocks until a writer
+    // appears, which would hang the GUI. fs::metadata follows
+    // symlinks, so a symlinked regular store still loads.
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "crabby-calculator store {} is not a regular file",
+                path.display()
+            ))
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    }
     let file =
         std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     // Read at most one byte past the cap: an oversized (or
@@ -1078,6 +1111,35 @@ mod tests {
         assert_eq!(back, graph);
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[cfg(unix)]
+    #[test]
+    fn save_never_follows_planted_temp_symlink_and_load_refuses_fifo() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-calc-persist-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        // The old predictable temp name, pre-planted as a symlink.
+        let path = dir.join("calc.store");
+        std::os::unix::fs::symlink(&victim, path.with_extension("tmp")).unwrap();
+        save(&Calculator::demo(), &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        let mut back = Calculator::new();
+        load_into(&mut back, &path).unwrap();
+        assert!(!back.history.is_empty());
+        // FIFO store: refused, not blocked on.
+        let fifo = dir.join("fifo.store");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let err = load_into(&mut Calculator::new(), &fifo).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ui_state_roundtrip_and_strictness() {
         let calc = Calculator::new();

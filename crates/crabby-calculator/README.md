@@ -183,8 +183,10 @@ right; click an entry to reuse its result.
 - No currency conversion: live exchange rates need a network
   service, and invented rates would be dishonest.
 - The agent API is a library facade with permissions,
-  confirmation and audit; it is not a network endpoint until
-  a suite agent bus with caller authentication exists.
+  confirmation and audit, exposed on the suite agent bus as
+  `calculator.*` verbs (reads incl. content-free `health`;
+  `clear_history`/`set_memory` confirmation-gated); it is not
+  itself a network endpoint.
 - Accessibility is wired and audit-tested (every tab
   publishes named controls with no semantics errors) but has
   not been verified with a real screen reader. Every status
@@ -211,9 +213,10 @@ right; click an entry to reuse its result.
 - `analysis` — dataset statistics, linear regression, date
   arithmetic, loan/compound-growth maths.
 - `strings` — UI message catalog (en/es/fr/de complete for
-  tabs, headings, status and spoken key names; `--lang`,
-  `CRABBY_CALCULATOR_LANG`/`CRABBY_LANG`/`LC_ALL`/`LANG`
-  selection, other languages fall back to English whole).
+  tabs, headings, status and spoken key names; `--locale`
+  (`--lang` alias; unsupported explicit tags exit 2),
+  `CRABBY_CALCULATOR_LANG`/`CRABBY_LOCALE`/`LC_ALL`/`LANG`
+  env selection stays lenient).
   Expressions, unit symbols and numbers stay canonical ASCII
   in every language so copied results parse identically.
 - `graph` — discontinuity-aware sampling, roots (sign-change
@@ -231,8 +234,10 @@ right; click an entry to reuse its result.
   Persistence is on by default in the per-OS config dir
   (`~/.config/crabby-calculator/store.txt` and equivalents);
   `--store` relocates, `CRABBY_CALCULATOR_STORE=off`
-  disables, demo/render never write. Atomic save, private
-  0600 temp file on Unix). Loads are size-capped (256 KiB,
+  disables, demo/render never write. Atomic save via a unique
+  `create_new` 0600 temp file on Unix (a planted temp
+  symlink is never followed); non-regular store files
+  (FIFO/device/dir) are refused on load. Loads are size-capped (256 KiB,
   enforced while reading), duplicate or trailing-junk
   singleton records fail the whole load with state untouched,
   and serializing never writes a store the loader would
@@ -246,7 +251,8 @@ right; click an entry to reuse its result.
 - `agent` — semantic facade: `evaluate` / `convert` /
   `convert_typed` / `stats` / `graph_roots` /
   `graph_integrate` / `date_diff` / `programmer` /
-  `history` / `memory` reads, `clear_history` / `set_memory`
+  `history` / `memory` / `health` (counts/caps/flags,
+  no content) reads, `clear_history` / `set_memory`
   control behind permissions + confirmation, bounded audit
   trail (1024 entries, dropped count, caller text sanitised
   and capped). Agent expressions are capped at 4 KiB and a
