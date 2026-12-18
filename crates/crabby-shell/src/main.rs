@@ -6589,18 +6589,42 @@ fn settings_cli(args: &[String]) -> i32 {
             }
         },
         Some("pages") => {
-            for page in settings_registry::PAGES {
+            // The 42 core pages (settings_core catalog) with
+            // honest backend status; `--ext` lists the 19
+            // registered extension modules instead.
+            if args.get(1).copied() == Some("--ext") {
+                for page in settings_registry::PAGES {
+                    println!(
+                        "{}\t{}\t{}\t{} rows\tsettings://{}/ext.{}",
+                        page.module,
+                        page.title,
+                        page.category.label(),
+                        settings_registry::module_rows(page).len(),
+                        page.category.label().to_ascii_lowercase().replace(' ', "-"),
+                        page.module
+                    );
+                }
+                return 0;
+            }
+            let problems = crabby_shell::settings_core::audit_catalog();
+            for page in crabby_shell::settings_core::CORE_PAGES {
                 println!(
-                    "{}\t{}\t{}\t{} rows\tsettings://{}/ext.{}",
-                    page.module,
+                    "{}\t{}\t{}\t{}\t{}",
+                    page.id,
+                    page.bundle.label(),
                     page.title,
-                    page.category.label(),
-                    settings_registry::module_rows(page).len(),
-                    page.category.label().to_ascii_lowercase().replace(' ', "-"),
-                    page.module
+                    page.status.label(),
+                    crabby_shell::settings_core::deep_link(page)
                 );
             }
-            0
+            if problems.is_empty() {
+                0
+            } else {
+                for problem in &problems {
+                    eprintln!("catalog problem: {problem}");
+                }
+                1
+            }
         }
         Some("search") => match args.get(1) {
             Some(query) => {
