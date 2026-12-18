@@ -19,10 +19,15 @@
 
 pub mod agent;
 pub mod model;
+pub mod persist;
 pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LockSnapshot};
+pub use persist::{
+    IdleDecision, IdleTracker, LockInhibitor, LockPrefs, MAX_INHIBITOR_SECS,
+    WARN_BEFORE_LOCK_SECS,
+};
 pub use model::{
     caps_lock_hint, format_media_time, preview_notification, relative_age, shake_offset_ms,
     should_lock, AccessibilitySettings, AuthOutcome, Authenticator, AutoLockPolicy, BatteryState,
