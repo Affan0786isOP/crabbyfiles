@@ -225,3 +225,22 @@ prunes past values), with `skip_occurrence` /
 (bus catalog wiring owed outside this crate). Honest
 limits: tasks remain a library model — no GUI surface, no
 CalDAV task-collection wiring, no real-server proof.
+
+## Leap-7: task dependencies + CalDAV task sync planner (2026-12-18)
+
+`src/tasks.rs`: `RELATED-TO` modelled (RFC 5545 `PARENT`
+default, RFC 9253 `CHILD`/`DEPENDS-ON`; unknown RELTYPE
+stays verbatim in `extra`), with `task_blocked_by` (missing
+or open dependencies block, named), `ready_tasks`, and
+`task_dependency_cycles` (bounded DFS). CalDAV
+task-collection sync planner `plan_task_sync`: conditional
+upload (If-Match ETag / create-only), download, delete only
+for previously-synced uids, both-changed conflict, and
+unchanged decisions from local tasks, remote resources, and
+last-synced content hashes (`task_content_hash`, FNV-1a
+change detection only); resource hrefs percent-encode uids.
+Agent verb `task_dependencies` previews ICS text statelessly
+(bus catalog wiring owed outside this crate). Honest
+limits: planner performs no I/O — live CalDAV task transport
+round and real-server proof owed; no task GUI surface or
+screenshots yet.

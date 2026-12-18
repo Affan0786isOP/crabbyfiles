@@ -717,6 +717,112 @@ impl AgentApi {
         Ok(entry)
     }
 
+    /// Run the automatic vacation trigger (Leap-7) over the
+    /// store's Inbox mail using the stored
+    /// [`crate::sieve::VacationConfig`]. Needs `can_send` and
+    /// always explicit confirmation (it queues replies);
+    /// queued replies go to the Outbox, never sent here, and
+    /// the suppression ledger makes re-runs idempotent.
+    /// Returns the trigger report naming every decision.
+    pub fn run_vacation_trigger(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::sieve::VacationTriggerReport, String> {
+        if !self.permissions.can_send {
+            self.log(
+                now,
+                "run_vacation_trigger",
+                "refused: no send permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not send or queue mail".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "run_vacation_trigger",
+                "refused: confirmation required (always for sending)".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        let inbox_ids: Vec<String> = self
+            .store
+            .folders
+            .iter()
+            .filter(|f| f.kind == FolderKind::Inbox)
+            .map(|f| f.id.clone())
+            .collect();
+        let messages: Vec<crate::Message> = self
+            .store
+            .messages
+            .iter()
+            .filter(|m| inbox_ids.contains(&m.folder_id))
+            .cloned()
+            .collect();
+        let own: Vec<String> = self
+            .store
+            .accounts
+            .iter()
+            .map(|a| a.email.clone())
+            .collect();
+        let own_refs: Vec<&str> = own.iter().map(|e| e.as_str()).collect();
+        let account_id = self
+            .store
+            .accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
+        let config = self.store.vacation.clone();
+        let mut ledger = std::mem::take(&mut self.store.vacation_replies);
+        let mut next = self.next_draft;
+        let (drafts, mut report) = crate::sieve::run_vacation_trigger(
+            &config,
+            &messages,
+            &own_refs,
+            &mut ledger,
+            &account_id,
+            now,
+            || {
+                next += 1;
+                format!("agent-vacation-{next}")
+            },
+        );
+        self.next_draft = next;
+        self.store.vacation_replies = ledger;
+        let mut queued = 0usize;
+        for draft in drafts {
+            let id = draft.id.clone();
+            let recipient = draft.to.first().cloned().unwrap_or_default();
+            self.store.drafts.push(draft);
+            match self.queue_draft(&id, true, now) {
+                Ok(_) => queued += 1,
+                Err(e) => {
+                    // Never claim queued when queueing failed;
+                    // the ledger entry stands (conservative:
+                    // no duplicate auto-reply), named here.
+                    report.queued.retain(|(_, to)| to != &recipient);
+                    report.suppressed.push((id, format!("queue failed: {e}")));
+                }
+            }
+        }
+        self.log(
+            now,
+            "run_vacation_trigger",
+            format!(
+                "vacation trigger: {queued} queued to Outbox (not sent), {} suppressed, {} skipped{}",
+                report.suppressed.len(), report.skipped,
+                report.inactive.as_deref().map(|r| format!("; inactive: {r}")).unwrap_or_default()
+            ),
+            true,
+            "trash queued Outbox messages to undo",
+        );
+        Ok(report)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -906,6 +1012,13 @@ impl AgentApi {
             info(
                 "queue_vacation_reply",
                 "Queue a vacation reply to the Outbox and record the suppression ledger (queued, not sent)",
+                p.can_send,
+                true,
+                send_reason.clone(),
+            ),
+            info(
+                "run_vacation_trigger",
+                "Run the stored vacation auto-reply trigger over Inbox mail (queues to Outbox, never sends; idempotent via suppression ledger)",
                 p.can_send,
                 true,
                 send_reason,
@@ -1939,5 +2052,54 @@ mod tests {
             .actions()
             .iter()
             .any(|a| a.name == "queue_vacation_reply" && a.allowed));
+    }
+
+    #[test]
+    fn leap7_vacation_trigger_agent_verb() {
+        let mut store = MailStore::new();
+        let acc = store.add_account("Me", "me@example.com");
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let now = 1_800_000_000i64;
+        let raw = "From: alice@example.com\r\nTo: me@example.com\r\nSubject: Hi\r\nMessage-ID: <a1@example.com>\r\n\r\nhello\r\n";
+        let mut msg = crate::parse_mime_message(raw).into_message(&acc, &inbox, now);
+        msg.id = "m1".into();
+        msg.date_unix = now - 60;
+        store.messages.push(msg);
+        store.vacation = crate::sieve::VacationConfig {
+            enabled: true,
+            days: 7,
+            subject: None,
+            message: "Away.".into(),
+            from_unix: now - 3600,
+            until_unix: 0,
+            addresses: vec![],
+        };
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_body: false,
+            can_control: true,
+            can_send: true,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(store, perms);
+        assert!(
+            api.run_vacation_trigger(false, now).is_err(),
+            "confirmation required"
+        );
+        let report = api.run_vacation_trigger(true, now).unwrap();
+        assert_eq!(report.queued.len(), 1);
+        assert_eq!(api.outbox.len(), 1, "queued, not sent");
+        assert!(api.store.drafts.is_empty(), "draft materialized to Outbox");
+        // Re-run is idempotent via the ledger.
+        let report2 = api.run_vacation_trigger(true, now + 60).unwrap();
+        assert!(report2.queued.is_empty() && report2.suppressed.len() == 1);
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "run_vacation_trigger" && a.allowed && a.requires_confirmation));
     }
 }
