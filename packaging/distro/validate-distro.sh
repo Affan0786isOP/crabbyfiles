@@ -298,6 +298,48 @@ for bad_inc in "" "/" "/usr" "/usr/local" "/etc/skel" "-x" \
   rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" "$bad_inc" 2>/dev/null || rc=$?
   [ "$rc" = 2 ] || err "stage-suite.sh accepted unsafe includes dir '$bad_inc' rc=$rc"
 done
+# Symlinks defeat the spelled-path guard: a linked includes dir or
+# usr/ component must refuse rc2 with the target untouched, a
+# linked release binary counts as missing before anything stages,
+# and a linked desktop destination is never written through.
+printf '#!/bin/sh\nexit 0\n' > "$STAGE_TMP/release/crabby-agent-mcp"
+chmod 755 "$STAGE_TMP/release/crabby-agent-mcp"
+mkdir -p "$STAGE_TMP/victim"
+ln -s "$STAGE_TMP/victim" "$STAGE_TMP/inc-link"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-link" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh staged through symlinked includes dir rc=$rc"
+[ -z "$(ls -A "$STAGE_TMP/victim")" ] \
+  || err "stage-suite.sh wrote through symlinked includes dir"
+mkdir -p "$STAGE_TMP/inc-usr-link"
+ln -s "$STAGE_TMP/victim" "$STAGE_TMP/inc-usr-link/usr"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-usr-link" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh staged through symlinked usr/ rc=$rc"
+[ -z "$(ls -A "$STAGE_TMP/victim")" ] \
+  || err "stage-suite.sh wrote through symlinked usr/"
+mv "$STAGE_TMP/release/crabby-agent" "$STAGE_TMP/crabby-agent.real"
+ln -s "$STAGE_TMP/crabby-agent.real" "$STAGE_TMP/release/crabby-agent"
+mkdir -p "$STAGE_TMP/inc-bin-link"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-bin-link" 2>/dev/null || rc=$?
+[ "$rc" = 1 ] || err "stage-suite.sh accepted symlinked binary rc=$rc"
+[ ! -e "$STAGE_TMP/inc-bin-link/usr" ] \
+  || err "stage-suite.sh staged a partial suite before refusing"
+rm "$STAGE_TMP/release/crabby-agent"
+mv "$STAGE_TMP/crabby-agent.real" "$STAGE_TMP/release/crabby-agent"
+mkdir -p "$STAGE_TMP/inc-desk-link/usr/share/applications" \
+         "$STAGE_TMP/inc-desk-link/etc/skel/.config"
+cp "$CFG/includes.chroot/etc/skel/.config/mimeapps.list" \
+   "$STAGE_TMP/inc-desk-link/etc/skel/.config/mimeapps.list"
+echo victim > "$STAGE_TMP/victim.desktop"
+ln -s "$STAGE_TMP/victim.desktop" \
+  "$STAGE_TMP/inc-desk-link/usr/share/applications/crabby-agent.desktop"
+rc=0; sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+  "$STAGE_TMP/inc-desk-link" 2>/dev/null || rc=$?
+[ "$rc" = 2 ] || err "stage-suite.sh wrote through symlinked desktop rc=$rc"
+[ "$(cat "$STAGE_TMP/victim.desktop")" = victim ] \
+  || err "stage-suite.sh truncated symlinked desktop target"
 rc=0; sh "$DISTRO/qemu-boot-test.sh" a b c 2>/dev/null || rc=$?
 [ "$rc" = 2 ] || err "qemu-boot-test.sh extra arg rc=$rc, want 2"
 rc=0; QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-boot-test.sh" a 2>/dev/null || rc=$?

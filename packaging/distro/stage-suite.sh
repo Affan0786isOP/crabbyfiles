@@ -35,6 +35,45 @@ case "$INC_TRIM" in
   /lib|/lib/*|/lib64|/lib64/*|/var|/var/*|/opt|/opt/*|/home|/root|/root/*|/boot|/boot/*)
     echo "FAIL: refusing to stage into system dir: '$INC'" >&2; exit 2 ;;
 esac
+# The spelled-path guard above is defeated by symlinks: a linked
+# includes dir, or a linked component inside it (usr -> /usr),
+# stages straight through the link into the target. Refuse any
+# symlinked component of the tree this script creates or writes,
+# before mkdir. (Unrelated links elsewhere in the tree, e.g. the
+# systemd wants symlink, are not touched and stay allowed.)
+check_no_symlink() { # path
+  if [ -L "$1" ]; then
+    echo "FAIL: refusing to stage through symlink: '$1'" >&2; exit 2
+  fi
+}
+for comp in "" usr usr/local usr/local/bin usr/share \
+            usr/share/applications usr/share/icons \
+            usr/share/icons/hicolor \
+            usr/share/icons/hicolor/256x256 \
+            usr/share/icons/hicolor/256x256/apps \
+            usr/share/icons/hicolor/scalable \
+            usr/share/icons/hicolor/scalable/apps \
+            etc etc/skel etc/skel/.config etc/skel/.config/openbox; do
+  check_no_symlink "$INC${comp:+/$comp}"
+done
+# Preflight every catalog binary before staging anything, so a
+# missing or linked binary never leaves a partial suite behind.
+# A symlinked release binary would be copied by content: whatever
+# it points at would ship in the ISO under the catalog name.
+MISSING=""
+while IFS="$(printf '\037')" read -r id bin _rest; do
+  case "$id" in ''|'#'*|id) continue ;; esac
+  if [ -L "$BIN_DIR/$bin" ] || [ ! -f "$BIN_DIR/$bin" ] \
+     || [ ! -x "$BIN_DIR/$bin" ]; then
+    MISSING="$MISSING $bin"
+  fi
+done <<EOF
+$(tr '\t' '\037' < "$MANIFEST")
+EOF
+if [ -n "$MISSING" ]; then
+  echo "missing suite binaries in $BIN_DIR:$MISSING" >&2
+  exit 1
+fi
 
 mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/usr/share/icons/hicolor/256x256/apps" \
@@ -56,7 +95,6 @@ icon_asset_for() { # binary -> suite SVG basename (no ext), or empty
   return 0
 }
 
-MISSING=""
 # \037 separator: tab is IFS whitespace and would collapse the
 # catalog's empty MimeType/ExecArgs fields.
 while IFS="$(printf '\037')" read -r id bin name group cats comment \
@@ -65,10 +103,11 @@ while IFS="$(printf '\037')" read -r id bin name group cats comment \
   # In the ISO crabby-shell is the session, not a launchable app,
   # so it is hidden here even though user installs show it.
   [ "$bin" = crabby-shell ] && nodisplay=true
-  if [ ! -x "$BIN_DIR/$bin" ]; then
-    MISSING="$MISSING $bin"
-    continue
-  fi
+  # A pre-existing symlinked destination must never be written
+  # through (the desktop entry redirect truncates its target).
+  check_no_symlink "$INC/usr/local/bin/$bin"
+  check_no_symlink "$INC/usr/share/applications/$bin.desktop"
+  check_no_symlink "$INC/usr/share/icons/hicolor/scalable/apps/$bin.svg"
   install -m755 "$BIN_DIR/$bin" "$INC/usr/local/bin/$bin"
   # Per-app icon when a suite SVG exists, installed under the
   # binary name the desktop entry uses; otherwise the shared icon.
@@ -101,23 +140,26 @@ while IFS="$(printf '\037')" read -r id bin name group cats comment \
 done <<EOF
 $(tr '\t' '\037' < "$MANIFEST")
 EOF
-if [ -n "$MISSING" ]; then
-  echo "missing suite binaries in $BIN_DIR:$MISSING" >&2
-  exit 1
-fi
 
+check_no_symlink "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
 install -m644 "$ROOT/assets/icons/crabbyfiles-256.png" \
         "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
 # Default applications: checked-in skel mimeapps.list is the source;
 # mirror it system-wide so defaults hold for any user, not just skel.
+# A symlinked source would copy an outside file into the ISO.
+check_no_symlink "$INC/etc/skel/.config/mimeapps.list"
+check_no_symlink "$INC/usr/share/applications/mimeapps.list"
 install -m644 "$INC/etc/skel/.config/mimeapps.list" \
         "$INC/usr/share/applications/mimeapps.list"
-[ -f "$INC/usr/local/bin/crabby-first-boot" ] && \
-  chmod 755 "$INC/usr/local/bin/crabby-first-boot"
-[ -f "$INC/usr/local/bin/crabby-persistence-setup" ] && \
-  chmod 755 "$INC/usr/local/bin/crabby-persistence-setup"
-[ -f "$INC/usr/local/bin/crabby-update-check" ] && \
-  chmod 755 "$INC/usr/local/bin/crabby-update-check"
+# chmod follows symlinks, and a linked helper would ship in the
+# ISO pointing outside the tree: refuse, never chmod through.
+for helper in crabby-first-boot crabby-persistence-setup \
+              crabby-update-check; do
+  check_no_symlink "$INC/usr/local/bin/$helper"
+  [ -f "$INC/usr/local/bin/$helper" ] && \
+    chmod 755 "$INC/usr/local/bin/$helper"
+done
+check_no_symlink "$INC/etc/skel/.config/openbox/autostart"
 [ -f "$INC/etc/skel/.config/openbox/autostart" ] && \
   chmod 755 "$INC/etc/skel/.config/openbox/autostart"
 exit 0
