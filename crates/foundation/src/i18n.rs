@@ -18,19 +18,58 @@ pub struct Locale {
 
 impl Locale {
     pub fn parse(tag: &str) -> Locale {
+        // POSIX forms: en_US.UTF-8, de_DE@euro, sr_RS@latin, C, POSIX.
+        let tag = tag.trim();
+        let (tag, modifier) = match tag.split_once('@') {
+            Some((t, m)) => (t, Some(m.split('.').next().unwrap_or(""))),
+            None => (tag, None),
+        };
+        let tag = tag.split('.').next().unwrap_or("");
+        if tag.is_empty() || tag.eq_ignore_ascii_case("c") || tag.eq_ignore_ascii_case("posix") {
+            return Locale::english();
+        }
         let mut parts = tag.split(['-', '_']).filter(|p| !p.is_empty());
-        let language = parts.next().unwrap_or("en").to_ascii_lowercase();
+        let raw_language = parts.next().unwrap_or("en");
+        // Language subtag: 2-8 ASCII letters; anything else (digits,
+        // punctuation, a bare region) degrades to English rather
+        // than propagating a nonsense tag into catalogs.
+        let language = if (2..=8).contains(&raw_language.len())
+            && raw_language.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            raw_language.to_ascii_lowercase()
+        } else {
+            "en".to_string()
+        };
         let mut script = None;
         let mut region = None;
         for part in parts {
-            if part.len() == 4 && part.chars().all(|c| c.is_ascii_alphabetic()) && script.is_none()
+            if part.len() == 4
+                && part.chars().all(|c| c.is_ascii_alphabetic())
+                && script.is_none()
+                && region.is_none()
             {
                 let mut s = part.to_ascii_lowercase();
                 s[..1].make_ascii_uppercase();
                 script = Some(s);
-            } else if region.is_none() {
+            } else if region.is_none()
+                && ((part.len() == 2 && part.chars().all(|c| c.is_ascii_alphabetic()))
+                    || (part.len() == 3 && part.chars().all(|c| c.is_ascii_digit())))
+            {
                 region = Some(part.to_ascii_uppercase());
             }
+            // Variants/extensions (1901, u-ca-buddhist, x-private)
+            // are accepted and ignored: catalogs key on
+            // language/script/region only.
+            if part.eq_ignore_ascii_case("u") || part.eq_ignore_ascii_case("x") {
+                break;
+            }
+        }
+        if script.is_none() {
+            script = match modifier.map(|m| m.to_ascii_lowercase()).as_deref() {
+                Some("latin") => Some("Latn".to_string()),
+                Some("cyrillic") => Some("Cyrl".to_string()),
+                _ => None,
+            };
         }
         Locale {
             language,
@@ -77,7 +116,12 @@ impl Locale {
     }
 
     pub fn is_rtl(&self) -> bool {
-        is_rtl_language(&self.language)
+        // Script wins over language: az-Arab is RTL, ar-Latn is not.
+        match self.script.as_deref() {
+            Some("Arab" | "Hebr" | "Thaa" | "Syrc" | "Nkoo" | "Mand" | "Samr" | "Adlm") => true,
+            Some("Latn" | "Cyrl" | "Grek" | "Armn" | "Geor") => false,
+            _ => is_rtl_language(&self.language),
+        }
     }
 
     pub fn direction(&self) -> Direction {
@@ -114,6 +158,13 @@ pub fn is_rtl_language(language: &str) -> bool {
             | "ug"
             | "ur"
             | "yi"
+            | "nqo"
+            | "rhg"
+            | "prs"
+            | "mzn"
+            | "glk"
+            | "lrc"
+            | "azb"
     )
 }
 
@@ -151,18 +202,34 @@ impl PluralCategory {
 /// counts, with non-integers falling to `other` where CLDR says so.
 pub fn plural_category(language: &str, count: f64) -> PluralCategory {
     use PluralCategory::*;
+    if !count.is_finite() {
+        return Other;
+    }
     let n = count.abs();
+    // Digit rules use f64 remainders, exact for integer-valued f64
+    // at any magnitude; a saturating i64 cast would give wrong last
+    // digits past i64::MAX. `i` is only for small comparisons.
     let i = n.trunc() as i64;
-    let is_int = (n - i as f64).abs() < f64::EPSILON;
+    let is_int = n.fract() == 0.0;
+    let mod10 = (n % 10.0) as i64;
+    let mod100 = (n % 100.0) as i64;
     match language {
         // No-plural languages: always other.
         "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" | "lo" | "km" | "my" | "bo" | "dz"
         | "jv" | "su" | "yo" | "ig" => Other,
-        // French/Portuguese/Hindi: 0 and 1 are "one"
-        // (CLDR hi: i = 0 or n = 1; fr/pt: i = 0,1).
-        "fr" | "pt" | "hi" | "bn" | "gu" | "kn" | "mr" | "pa" | "ta" | "te" | "as" | "or"
-        | "ml" | "am" | "fa" | "zu" | "ak" | "ln" | "mg" | "ti" | "wa" => {
+        // French/Portuguese family: i = 0,1 is "one".
+        "fr" | "pt" | "am" | "zu" | "ak" | "ln" | "mg" | "ti" | "wa" => {
+            // CLDR: one when i = 0,1 (so 1.5 is "one" in French).
             if i == 0 || i == 1 {
+                One
+            } else {
+                Other
+            }
+        }
+        // Hindi family + Persian: one when i = 0 or n = 1 exactly
+        // (1.5 is "other", unlike French).
+        "hi" | "bn" | "gu" | "kn" | "mr" | "pa" | "ta" | "te" | "as" | "or" | "ml" | "fa" => {
+            if i == 0 || n == 1.0 {
                 One
             } else {
                 Other
@@ -172,7 +239,7 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
         "es" | "it" | "ca" => {
             if n == 1.0 {
                 One
-            } else if is_int && i != 0 && i % 1_000_000 == 0 {
+            } else if is_int && i != 0 && n % 1_000_000.0 == 0.0 {
                 Many
             } else {
                 Other
@@ -183,7 +250,6 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
             if !is_int {
                 return Other;
             }
-            let (mod10, mod100) = (i % 10, i % 100);
             if i == 1 {
                 One
             } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
@@ -216,7 +282,6 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
             if !is_int {
                 return Many;
             }
-            let (mod10, mod100) = (i % 10, i % 100);
             if mod10 == 1 && !(11..=19).contains(&mod100) {
                 One
             } else if (2..=9).contains(&mod10) && !(11..=19).contains(&mod100) {
@@ -230,7 +295,6 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
             if !is_int {
                 return Other;
             }
-            let (mod10, mod100) = (i % 10, i % 100);
             if mod10 == 0 || (11..=19).contains(&mod100) {
                 Zero
             } else if mod10 == 1 && mod100 != 11 {
@@ -244,7 +308,6 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
             if !is_int {
                 return Few;
             }
-            let mod100 = i % 100;
             if i == 1 {
                 One
             } else if i == 0 || (1..=19).contains(&mod100) {
@@ -259,7 +322,7 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
                 One
             } else if n == 2.0 {
                 Two
-            } else if is_int && i > 10 && i % 10 == 0 {
+            } else if is_int && n > 10.0 && mod10 == 0 {
                 Many
             } else {
                 Other
@@ -270,7 +333,7 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
             if !is_int {
                 return Other;
             }
-            match i % 100 {
+            match mod100 {
                 1 => One,
                 2 => Two,
                 3 | 4 => Few,
@@ -288,7 +351,6 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
                     Other
                 };
             }
-            let (mod10, mod100) = (i % 10, i % 100);
             if mod10 == 1 && mod100 != 11 {
                 One
             } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
@@ -302,8 +364,6 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
             if !is_int {
                 return Other;
             }
-            let mod10 = i % 10;
-            let mod100 = i % 100;
             if mod10 == 1 && mod100 != 11 {
                 One
             } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
@@ -323,7 +383,6 @@ pub fn plural_category(language: &str, count: f64) -> PluralCategory {
             } else if n == 2.0 {
                 Two
             } else if is_int {
-                let mod100 = i % 100;
                 if (3..=10).contains(&mod100) {
                     Few
                 } else if (11..=99).contains(&mod100) {
@@ -430,6 +489,24 @@ impl MessageCatalog {
         key.to_string()
     }
 
+    pub fn contains(&self, locale: &Locale, key: &str) -> bool {
+        self.lookup(locale, key).is_some()
+    }
+    /// Message keys for one exact locale tag, sorted.
+    pub fn keys(&self, locale: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .messages
+            .get(&Locale::parse(locale).tag())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        keys
+    }
+    pub fn remove(&mut self, locale: &str, key: &str) -> bool {
+        self.messages
+            .get_mut(&Locale::parse(locale).tag())
+            .map_or(false, |m| m.remove(key).is_some())
+    }
     pub fn locales(&self) -> Vec<String> {
         let mut tags: Vec<String> = self.messages.keys().cloned().collect();
         tags.sort();
@@ -460,7 +537,12 @@ fn render_template(template: &str, args: &[(&str, &str)]) -> String {
                     }
                     name.push(c);
                 }
-                if closed {
+                if closed
+                    && !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                {
                     match args.iter().find(|(k, _)| *k == name) {
                         Some((_, value)) => out.push_str(value),
                         None => {
@@ -472,6 +554,9 @@ fn render_template(template: &str, args: &[(&str, &str)]) -> String {
                 } else {
                     out.push('{');
                     out.push_str(&name);
+                    if closed {
+                        out.push('}');
+                    }
                 }
             }
             _ => out.push(c),
@@ -572,6 +657,9 @@ fn group_integer(int_part: &str, style: &NumberStyle) -> String {
 /// Format with thousands grouping and exactly `decimals` fraction digits,
 /// using the locale's separators (and Arabic-Indic digits for `ar`).
 pub fn format_number(locale: &Locale, value: f64, decimals: usize) -> String {
+    // Cap fraction digits: an unbounded `decimals` from hostile
+    // settings would force a giant allocation.
+    let decimals = decimals.min(100);
     let style = number_style(locale);
     if !value.is_finite() {
         return if value.is_nan() {
@@ -582,8 +670,9 @@ pub fn format_number(locale: &Locale, value: f64, decimals: usize) -> String {
             "-\u{221e}".to_string()
         };
     }
-    let negative = value < 0.0;
     let rendered = format!("{:.*}", decimals, value.abs());
+    // Suppress "-0" when the rounded magnitude is zero.
+    let negative = value < 0.0 && rendered.chars().any(|c| ('1'..='9').contains(&c));
     let (int_part, frac_part) = match rendered.split_once('.') {
         Some((i, f)) => (i.to_string(), Some(f.to_string())),
         None => (rendered, None),
@@ -602,7 +691,47 @@ pub fn format_number(locale: &Locale, value: f64, decimals: usize) -> String {
 }
 
 pub fn format_integer(locale: &Locale, value: i64) -> String {
-    format_number(locale, value as f64, 0)
+    // Exact path: routing through f64 loses digits past 2^53.
+    let style = number_style(locale);
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::new();
+    if value < 0 {
+        out.push('-');
+    }
+    out.push_str(&group_integer(&digits, &style));
+    shape_digits(&out, style.digits)
+}
+
+/// Percentage: `format_percent(en, 0.1234, 1)` = "12.3%".
+pub fn format_percent(locale: &Locale, fraction: f64, decimals: usize) -> String {
+    format!("{}%", format_number(locale, fraction * 100.0, decimals))
+}
+
+/// Byte-size style compact count: 1234 -> "1.2K", 5_600_000 -> "5.6M"
+/// (locale decimal separator, Latin suffixes).
+pub fn format_compact(locale: &Locale, value: f64) -> String {
+    if !value.is_finite() {
+        return format_number(locale, value, 0);
+    }
+    let abs = value.abs();
+    const UNITS: [(f64, &str); 4] = [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")];
+    let Some(mut idx) = UNITS.iter().position(|(unit, _)| abs >= *unit) else {
+        return format_number(locale, value, 0);
+    };
+    loop {
+        let (unit, suffix) = UNITS[idx];
+        let scaled = value / unit;
+        let decimals = if scaled.abs() >= 100.0 { 0 } else { 1 };
+        // 999_999 must read "1.0M", not "1000K": if rounding pushes
+        // the scaled value to 1000, promote to the next unit.
+        let rounded =
+            (scaled.abs() * 10f64.powi(decimals as i32)).round() / 10f64.powi(decimals as i32);
+        if rounded >= 1000.0 && idx > 0 {
+            idx -= 1;
+            continue;
+        }
+        return format!("{}{suffix}", format_number(locale, scaled, decimals));
+    }
 }
 
 // ---------- Date formatting ----------
@@ -633,15 +762,99 @@ impl Date {
         Some(Date { year, month, day })
     }
 
-    /// 0 = Sunday .. 6 = Saturday (Sakamoto's algorithm).
-    pub fn weekday(&self) -> u32 {
-        const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-        let mut y = self.year;
-        if self.month < 3 {
+    pub fn is_leap_year(year: i32) -> bool {
+        (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    }
+    pub fn days_in_month(year: i32, month: u32) -> u32 {
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if Self::is_leap_year(year) => 29,
+            2 => 28,
+            _ => 0,
+        }
+    }
+    pub fn is_valid(&self) -> bool {
+        Date::new(self.year, self.month, self.day).is_some()
+    }
+    /// Days since 1970-01-01 (civil-from-days algorithm, exact for
+    /// negative years too). Invalid fields are clamped into range
+    /// rather than panicking: `Date` fields are public.
+    pub fn to_epoch_days(&self) -> i64 {
+        let month = self.month.clamp(1, 12) as i64;
+        let day = self
+            .day
+            .clamp(1, Self::days_in_month(self.year, month as u32)) as i64;
+        let mut y = self.year as i64;
+        if month <= 2 {
             y -= 1;
         }
-        ((y + y / 4 - y / 100 + y / 400 + T[(self.month - 1) as usize] + self.day as i32) % 7)
-            as u32
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = (month + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+    pub fn from_epoch_days(days: i64) -> Date {
+        // Clamp to the range whose year fits i32 (about +-2.1e9
+        // years) instead of overflowing/truncating on hostile input.
+        let days = days.clamp(-784_000_000_000, 784_000_000_000);
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        Date {
+            year: (if month <= 2 { y + 1 } else { y }) as i32,
+            month,
+            day,
+        }
+    }
+    pub fn add_days(&self, days: i64) -> Date {
+        Date::from_epoch_days(self.to_epoch_days().saturating_add(days))
+    }
+    /// Signed days from `other` to `self`.
+    pub fn days_since(&self, other: Date) -> i64 {
+        self.to_epoch_days() - other.to_epoch_days()
+    }
+    pub fn day_of_year(&self) -> u32 {
+        let jan1 = Date {
+            year: self.year,
+            month: 1,
+            day: 1,
+        };
+        (self.days_since(jan1) + 1).clamp(1, 366) as u32
+    }
+    /// `2026-12-13` (ISO 8601 calendar date).
+    pub fn to_iso(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+    pub fn from_iso(s: &str) -> Option<Date> {
+        let s = s.trim();
+        let (sign, s) = match s.strip_prefix('-') {
+            Some(rest) => (-1i32, rest),
+            None => (1, s.strip_prefix('+').unwrap_or(s)),
+        };
+        let mut parts = s.split('-');
+        let year: i32 = sign.checked_mul(parts.next()?.parse().ok()?)?;
+        let month: u32 = parts.next()?.parse().ok()?;
+        let day: u32 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Date::new(year, month, day)
+    }
+    /// 0 = Sunday .. 6 = Saturday. Epoch day 0 (1970-01-01) was a
+    /// Thursday; rem_euclid keeps pre-1970/negative years correct
+    /// (the old Sakamoto form returned huge values there and
+    /// panicked on out-of-range public fields).
+    pub fn weekday(&self) -> u32 {
+        (self.to_epoch_days() + 4).rem_euclid(7) as u32
     }
 }
 
@@ -964,6 +1177,9 @@ pub fn weekday_name_short(locale: &Locale, weekday: u32) -> &'static str {
 pub fn has_date_names(language: &str) -> bool {
     MONTHS_SHORT.iter().any(|(lang, _)| *lang == language)
 }
+pub fn has_weekday_names(language: &str) -> bool {
+    WEEKDAYS_SHORT.iter().any(|(lang, _)| *lang == language)
+}
 
 /// Short numeric date in the locale's field order:
 /// en-US `12/13/2026`, most of Europe `13.12.2026` / `13/12/2026`,
@@ -1210,5 +1426,91 @@ mod tests {
         assert_eq!(weekday_name_short(&Locale::parse("xx"), 6), "Sat");
         assert!(has_date_names("pt"));
         assert!(!has_date_names("xx"));
+    }
+    #[test]
+    fn weekday_english_and_negative_years() {
+        // Unknown languages fall back to English names.
+        assert_eq!(weekday_name_short(&Locale::parse("en"), 0), "Sun");
+        assert_eq!(weekday_name_short(&Locale::parse("xx"), 6), "Sat");
+        assert_eq!(Date::new(1970, 1, 1).unwrap().weekday(), 4); // Thu
+        assert_eq!(Date::new(1969, 12, 31).unwrap().weekday(), 3); // Wed
+        assert_eq!(Date::new(1, 1, 1).unwrap().weekday(), 1); // Mon (proleptic)
+                                                              // Public-field garbage must not panic.
+        let _ = Date {
+            year: 2026,
+            month: 0,
+            day: 0,
+        }
+        .weekday();
+        let _ = Date {
+            year: -44,
+            month: 99,
+            day: 99,
+        }
+        .weekday();
+    }
+
+    #[test]
+    fn date_arithmetic_round_trip() {
+        for days in [-719_468, -1, 0, 1, 20_000, 100_000, -100_000] {
+            assert_eq!(Date::from_epoch_days(days).to_epoch_days(), days);
+        }
+        let d = Date::new(2024, 2, 28).unwrap();
+        assert_eq!(d.add_days(1), Date::new(2024, 2, 29).unwrap());
+        assert_eq!(d.add_days(366), Date::new(2025, 2, 28).unwrap());
+        assert_eq!(Date::new(2026, 12, 13).unwrap().days_since(d), 1019);
+        assert_eq!(Date::new(2024, 12, 31).unwrap().day_of_year(), 366);
+        assert_eq!(Date::from_iso("2026-12-13"), Date::new(2026, 12, 13));
+        assert_eq!(Date::from_iso("2026-02-30"), None);
+        assert_eq!(Date::from_iso("2026-12-13-x"), None);
+        assert_eq!(d.to_iso(), "2024-02-28");
+        assert!(!Date::is_leap_year(1900) && Date::is_leap_year(2000));
+    }
+
+    #[test]
+    fn locale_hostile_and_posix() {
+        assert_eq!(Locale::parse("en_US.UTF-8").tag(), "en-US");
+        assert_eq!(Locale::parse("de_DE@euro").tag(), "de-DE");
+        assert_eq!(Locale::parse("C").tag(), "en");
+        assert_eq!(Locale::parse("POSIX").tag(), "en");
+        assert_eq!(Locale::parse("123-!!!").language, "en");
+        assert_eq!(Locale::parse("de-1901").tag(), "de");
+        assert_eq!(Locale::parse("en-US-u-ca-buddhist").tag(), "en-US");
+        assert_eq!(Locale::parse("es-419").region.as_deref(), Some("419"));
+        assert!(Locale::parse("az-Arab").is_rtl());
+        assert!(!Locale::parse("ar-Latn").is_rtl());
+    }
+
+    #[test]
+    fn numbers_exact_and_hostile() {
+        let en = Locale::parse("en-US");
+        assert_eq!(format_integer(&en, i64::MAX), "9,223,372,036,854,775,807");
+        assert_eq!(format_integer(&en, i64::MIN), "-9,223,372,036,854,775,808");
+        assert_eq!(format_number(&en, -0.001, 0), "0");
+        assert_eq!(format_number(&en, 1.5, usize::MAX).len() < 120, true);
+        assert_eq!(format_percent(&en, 0.1234, 1), "12.3%");
+        assert_eq!(format_compact(&en, 1234.0), "1.2K");
+        assert_eq!(format_compact(&en, 5_600_000.0), "5.6M");
+        assert_eq!(plural_category("fr", 1.5), PluralCategory::One);
+        assert_eq!(plural_category("hi", 1.5), PluralCategory::Other);
+        assert_eq!(plural_category("en", f64::NAN), PluralCategory::Other);
+        assert_eq!(plural_category("ru", 1e20), PluralCategory::Many);
+        // 2^60+256 ends in 32: Few by last digits (a saturating i64
+        // cast would end in 07 and wrongly give Many).
+        assert_eq!(
+            plural_category("ru", (1u64 << 60) as f64 + 256.0),
+            PluralCategory::Few
+        );
+        assert_eq!(format_compact(&en, 999_999.0), "1.0M");
+        assert_eq!(format_compact(&en, 999.0), "999");
+        assert_eq!(Locale::parse("sr_RS@latin").tag(), "sr-Latn-RS");
+        assert_eq!(Date::from_iso("-0044-03-15").map(|d| d.year), Some(-44));
+        let _ = Date::from_epoch_days(i64::MAX).add_days(i64::MAX);
+        let _ = Date {
+            year: 2026,
+            month: 1,
+            day: 99,
+        }
+        .to_epoch_days();
     }
 }

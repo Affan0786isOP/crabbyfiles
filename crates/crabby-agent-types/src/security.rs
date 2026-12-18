@@ -1,0 +1,1846 @@
+//! Host-owned security primitives shared by every facade: bounded
+//! hostile-input validation, audit redaction, grant narrowing, a
+//! single-use plan-bound confirmation state machine, and stateful
+//! quota admission.
+//!
+//! Design rules:
+//! - Nothing here trusts a caller-asserted boolean as approval.
+//!   Approval is a state transition on a host-owned
+//!   [`ConfirmationRecord`], bound to one session and one plan
+//!   digest, expiring, and consumed exactly once.
+//! - Every check fails closed: malformed ids, expired grants,
+//!   exhausted quotas, mismatched digests, and oversized text are
+//!   denials, never "best effort" passes.
+//! - Text that reaches an audit sink or a human prompt is bounded
+//!   and redacted first; truncation is always labelled so nobody
+//!   mistakes a cut value for the whole value.
+//!
+//! This module deliberately contains no hash function: plan digests
+//! are computed by the host with its audited hash implementation
+//! over [`Plan::canonical_bytes`], and stored here as opaque bytes.
+
+use crate::{AgentError, AgentPermissions, AuditEntry, PermissionLevel, Plan, SessionQuota};
+use std::path::Path;
+
+/// Bounds for agent-influenced text. Generous for real labels,
+/// small enough that a hostile caller cannot grow host memory or
+/// an audit file without limit through one field.
+pub const MAX_ACTOR_BYTES: usize = 128;
+pub const MAX_ACTION_ID_BYTES: usize = 256;
+pub const MAX_AUDIT_DETAIL_BYTES: usize = 2_048;
+pub const MAX_AUDIT_PATHS: usize = 64;
+pub const MAX_AUDIT_PATH_BYTES: usize = 1_024;
+pub const MAX_PLAN_PATHS: usize = 256;
+pub const MAX_PLAN_PATH_BYTES: usize = 4_096;
+pub const MAX_PLAN_TEXT_BYTES: usize = 8_192;
+/// Largest text the redactor will scan; beyond this the value is
+/// truncated (labelled) before scanning, never scanned unbounded.
+pub const MAX_REDACT_SCAN_BYTES: usize = 65_536;
+
+/// Confirmation token lifetime bounds, matching the host policy in
+/// `crabby-agent` so facades cannot mint longer-lived approvals.
+pub const MIN_CONFIRMATION_TTL_SECS: i64 = 5;
+pub const MAX_CONFIRMATION_TTL_SECS: i64 = 600;
+
+// ----------------------------------------------------------------
+// Bounded text
+// ----------------------------------------------------------------
+
+/// Truncate `text` to at most `max_bytes` on a char boundary.
+/// Returns the (possibly shortened) text and whether anything was
+/// cut. When cut, a labelled marker with the exact original byte
+/// count is appended *inside* the budget, so the result never
+/// exceeds `max_bytes` and truncation is idempotent: re-truncating
+/// a stored audit line (hash-chain re-serialization) is a no-op
+/// instead of stacking a second marker with a different total.
+pub fn truncate_labelled(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let marker = format!("... [TRUNCATED: {} bytes total]", text.len());
+    if marker.len() >= max_bytes {
+        // Budget too small for prefix + marker: emit as much of
+        // the marker as fits (still labelled, still idempotent).
+        let mut cut = max_bytes;
+        while cut > 0 && !marker.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return (marker[..cut].to_string(), true);
+    }
+    let mut cut = max_bytes - marker.len();
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (format!("{}{marker}", &text[..cut]), true)
+}
+
+/// Validate agent-influenced text: bounded, no control characters
+/// (including DEL and the line/paragraph separators that forge
+/// extra prompt or log lines). Returns the text unchanged on
+/// success so callers can use it inline.
+pub fn validate_bounded_text<'a>(
+    field: &str,
+    text: &'a str,
+    max_bytes: usize,
+) -> Result<&'a str, AgentError> {
+    if text.len() > max_bytes {
+        return Err(AgentError::LimitExceeded {
+            reason: format!("{field} exceeds {max_bytes} bytes"),
+        });
+    }
+    if text.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{034f}'
+                    | '\u{061c}'
+                    | '\u{115f}'..='\u{1160}'
+                    | '\u{17b4}'..='\u{17b5}'
+                    | '\u{180e}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{3164}'
+                    | '\u{feff}'
+                    | '\u{ffa0}'
+                    | '\u{fff9}'..='\u{fffb}'
+                    | '\u{fffc}'
+            )
+    }) {
+        return Err(AgentError::InvalidInput {
+            reason: format!("{field} contains control characters"),
+        });
+    }
+    Ok(text)
+}
+
+/// Validate an actor/session label: non-empty, bounded, printable,
+/// no whitespace padding that could visually impersonate another
+/// actor in a prompt or audit row.
+pub fn validate_actor_id(actor: &str) -> Result<&str, AgentError> {
+    let actor = validate_bounded_text("actor", actor, MAX_ACTOR_BYTES)?;
+    if actor.is_empty() || actor.trim() != actor {
+        return Err(AgentError::InvalidInput {
+            reason: "actor must be non-empty without surrounding whitespace".into(),
+        });
+    }
+    Ok(actor)
+}
+
+/// Validate a dotted action id (`files.copy`): lowercase ASCII
+/// segments of `[a-z0-9_-]` joined by single dots. Wildcards are
+/// grant syntax, never action ids, and are rejected here so a
+/// caller cannot smuggle a grant pattern in as an action name.
+pub fn validate_action_id(action: &str) -> Result<&str, AgentError> {
+    if action.is_empty() || action.len() > MAX_ACTION_ID_BYTES {
+        return Err(AgentError::InvalidInput {
+            reason: "action id empty or too long".into(),
+        });
+    }
+    let valid = action.split('.').all(|segment| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    });
+    if !valid {
+        return Err(AgentError::InvalidInput {
+            reason: format!("malformed action id: {}", truncate_labelled(action, 64).0),
+        });
+    }
+    Ok(action)
+}
+
+/// Validate a grant pattern: `*`, `readonly`, an exact action id,
+/// or `app.*`. Anything else (partial wildcards like `files.c*`,
+/// empty segments, uppercase, whitespace) is rejected so a grant
+/// can never silently mean more than the operator typed.
+pub fn validate_grant_pattern(pattern: &str) -> Result<&str, AgentError> {
+    match pattern {
+        "*" | "readonly" => return Ok(pattern),
+        _ => {}
+    }
+    if let Some(app) = pattern.strip_suffix(".*") {
+        // Single-segment app wildcard only.
+        if !app.contains('.') {
+            validate_action_id(app)?;
+            return Ok(pattern);
+        }
+        return Err(AgentError::InvalidInput {
+            reason: format!(
+                "grant wildcard must be app.*: {}",
+                truncate_labelled(pattern, 64).0
+            ),
+        });
+    }
+    validate_action_id(pattern)
+}
+
+/// Does `pattern` grant `action_id`? Assumes a validated pattern;
+/// unvalidated patterns simply match nothing beyond exact text.
+/// `readonly` is a host-level class, not an action match, and
+/// returns false here.
+pub fn grant_pattern_matches(pattern: &str, action_id: &str) -> bool {
+    // A malformed action id matches nothing, wildcard or not:
+    // `files.*` must not authorize `files.***` or `files. copy`.
+    if validate_action_id(action_id).is_err() || validate_grant_pattern(pattern).is_err() {
+        return false;
+    }
+    if pattern == "readonly" {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    if let Some(app) = pattern.strip_suffix(".*") {
+        return action_id
+            .strip_prefix(app)
+            .is_some_and(|rest| rest.starts_with('.') && rest.len() > 1);
+    }
+    pattern == action_id
+}
+
+// ----------------------------------------------------------------
+// Redaction
+// ----------------------------------------------------------------
+
+const REDACTED: &str = "[REDACTED]";
+
+/// Keys whose `key=value` / `key: value` values are always secret,
+/// matched case-insensitively as whole key tokens.
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "auth",
+    "authorization",
+    "credential",
+    "credentials",
+    "private_key",
+    "client_secret",
+    "session",
+    "cookie",
+    "otp",
+    "pin",
+];
+
+/// Well-known credential prefixes; the whole token is redacted.
+const SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "glpat-",
+    "npm_",
+    "pypi-",
+    "dop_v1_",
+    "shpat_",
+    "hf_",
+];
+
+fn is_token_char(c: char) -> bool {
+    // `=` is deliberately excluded: it is the key/value separator
+    // the redactor keys on (`password=...` must split there).
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '~')
+}
+
+/// Is this key naming a secret? Whole-token match, or any
+/// `-`/`_`-separated segment (`my_password`, `aws_secret_access_key`,
+/// `X-Api-Key` via its `api`+`key` segments is covered by the
+/// explicit `api-key`/`api_key` entries). Conservative: a
+/// `token_count=5` is redacted too, which is the safe direction
+/// for an audit sink.
+fn is_secret_key(key: &str) -> bool {
+    // Compare segment sequences with `-`/`_` unified, so
+    // multi-word keys match at segment boundaries anywhere in a
+    // compound key: `x-api-key` contains `api-key`,
+    // `my_client_secret_v2` contains `client_secret`.
+    let segments: Vec<&str> = key.split(['-', '_', '.']).collect();
+    SECRET_KEYS.iter().any(|secret| {
+        let secret_segments: Vec<&str> = secret.split(['-', '_']).collect();
+        !secret_segments.is_empty()
+            && segments
+                .windows(secret_segments.len())
+                .any(|window| window == secret_segments.as_slice())
+    })
+}
+
+/// Characters a secret *value* may contain. Broader than token
+/// chars: `password=p@ss!word` must redact whole, not just `p`.
+/// Stops at whitespace and structural delimiters so surrounding
+/// prose/JSON survives.
+fn is_secret_value_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !c.is_control()
+        && !matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>')
+}
+
+/// Consume one secret value at `chars[*i..]`, appending
+/// `[REDACTED]` (preserving surrounding quotes) to `out`.
+fn redact_value(chars: &[char], i: &mut usize, out: &mut String) {
+    while *i < chars.len() && chars[*i] == ' ' {
+        out.push(' ');
+        *i += 1;
+    }
+    if *i < chars.len() && (chars[*i] == '"' || chars[*i] == '\'') {
+        let quote = chars[*i];
+        out.push(quote);
+        *i += 1;
+        while *i < chars.len() && chars[*i] != quote {
+            // Escaped quote inside a JSON string does not end it.
+            if chars[*i] == '\\' && *i + 1 < chars.len() {
+                *i += 1;
+            }
+            *i += 1;
+        }
+        out.push_str(REDACTED);
+        if *i < chars.len() {
+            out.push(quote);
+            *i += 1;
+        }
+    } else {
+        while *i < chars.len() && is_secret_value_char(chars[*i]) {
+            *i += 1;
+        }
+        out.push_str(REDACTED);
+    }
+}
+
+/// Redact secrets and personal paths from text destined for an
+/// audit sink, export, or agent-visible error. Conservative by
+/// design: it would rather redact a long opaque token than leak a
+/// credential. Handles `key=value` pairs, `Bearer`/`Basic` auth,
+/// URL userinfo, PEM blocks, JWT-shaped tokens, known credential
+/// prefixes, long hex/base64 runs, and home-directory paths
+/// (`/home/<user>/...`, `/Users/<user>/...`, `C:\Users\<user>\...`
+/// become `~/...`). Input is bounded before scanning.
+pub fn redact_secrets(text: &str) -> String {
+    let (bounded, truncated) = truncate_labelled(text, MAX_REDACT_SCAN_BYTES);
+    // A secret straddling the scan cap would otherwise leak its
+    // scanned prefix (too short to match a credential shape):
+    // drop the partial trailing token before scanning. A quoted
+    // secret cut mid-value is still consumed whole by the
+    // key=value path below.
+    let bounded = if truncated {
+        match bounded.rfind("... [TRUNCATED:") {
+            Some(marker_at) => {
+                let head = &bounded[..marker_at];
+                let keep = head.rfind(char::is_whitespace).unwrap_or(0);
+                format!("{}{}", &head[..keep], &bounded[marker_at..])
+            }
+            None => bounded,
+        }
+    } else {
+        bounded
+    };
+    let mut out = String::with_capacity(bounded.len());
+    let chars: Vec<char> = bounded.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // PEM block: redact through the END marker (or to the end).
+        if starts_with(&chars, i, "-----BEGIN") {
+            out.push_str(REDACTED);
+            match find_subslice(&chars, i, "-----END") {
+                Some(end) => {
+                    let mut j = end + "-----END".len();
+                    while j < chars.len() && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    i = j;
+                }
+                None => break,
+            }
+            continue;
+        }
+        // Word-ish token starting here?
+        if chars[i].is_ascii_alphanumeric() || chars[i] == '_' {
+            let start = i;
+            while i < chars.len() && is_token_char(chars[i]) {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            // key=value / key: value, including JSON spelling
+            // `"password": "value"` (closing quote before the
+            // separator) and compound keys (`my_password=`).
+            let key = token.to_ascii_lowercase();
+            let mut sep_at = i;
+            if sep_at < chars.len() && (chars[sep_at] == '"' || chars[sep_at] == '\'') {
+                sep_at += 1;
+            }
+            let sep = if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
+                Some(chars[sep_at])
+            } else {
+                None
+            };
+            if is_secret_key(&key) && sep.is_some() {
+                out.push_str(&token);
+                // Preserve a JSON closing quote, then the separator.
+                out.extend(&chars[i..sep_at]);
+                out.push(sep.unwrap());
+                i = sep_at + 1;
+                // `Authorization: Bearer <credential>`: the scheme
+                // word is not the secret; keep it visible and
+                // redact the credential after it.
+                let mut probe = i;
+                while probe < chars.len() && chars[probe] == ' ' {
+                    probe += 1;
+                }
+                let scheme: String = chars[probe..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if key == "authorization" && (scheme == "bearer" || scheme == "basic") {
+                    out.extend(&chars[i..probe + scheme.len()]);
+                    i = probe + scheme.len();
+                }
+                redact_value(&chars, &mut i, &mut out);
+                continue;
+            }
+            if (key == "bearer" || key == "basic")
+                && i < chars.len()
+                && chars[i] == ' '
+                && chars[i..].iter().any(|c| !c.is_whitespace())
+            {
+                out.push_str(&token);
+                redact_value(&chars, &mut i, &mut out);
+                continue;
+            }
+            if token_is_secret(&token) {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(&token);
+            }
+            continue;
+        }
+        // URL userinfo: scheme://user:pass@host
+        if chars[i] == ':' && starts_with(&chars, i, "://") {
+            out.push_str("://");
+            i += 3;
+            let user_start = i;
+            while i < chars.len() && !matches!(chars[i], '@' | '/' | ' ' | '"' | '\'') {
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '@' && i > user_start {
+                out.push_str(REDACTED);
+                out.push('@');
+                i += 1;
+            } else {
+                // Not userinfo; emit what we scanned.
+                out.extend(&chars[user_start..i]);
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    redact_home_paths(&out)
+}
+
+fn starts_with(chars: &[char], at: usize, pat: &str) -> bool {
+    let pat: Vec<char> = pat.chars().collect();
+    chars.len() >= at + pat.len() && chars[at..at + pat.len()] == pat[..]
+}
+
+fn find_subslice(chars: &[char], from: usize, pat: &str) -> Option<usize> {
+    let pat: Vec<char> = pat.chars().collect();
+    if pat.is_empty() || chars.len() < pat.len() {
+        return None;
+    }
+    (from..=chars.len() - pat.len()).find(|&at| chars[at..at + pat.len()] == pat[..])
+}
+
+fn token_is_secret(token: &str) -> bool {
+    if SECRET_PREFIXES.iter().any(|p| token.starts_with(p)) && token.len() > 8 {
+        return true;
+    }
+    // JWT shape: three base64url segments, header starts eyJ.
+    if token.starts_with("eyJ") && token.matches('.').count() == 2 && token.len() >= 30 {
+        return true;
+    }
+    // Long hex (keys, hashes of secrets, session ids). 40+ hex
+    // chars is never prose; audit hashes live in their own field.
+    if token.len() >= 40 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Long base64/base64url with mixed case and digits.
+    if token.len() >= 48
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/' | b'='))
+        && token.bytes().any(|b| b.is_ascii_lowercase())
+        && token.bytes().any(|b| b.is_ascii_uppercase())
+        && token.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn redact_home_paths(text: &str) -> String {
+    let mut out = text.to_string();
+    for prefix in ["/home/", "/Users/", "\\Users\\", "/root/"] {
+        // Scan with an offset so one malformed occurrence
+        // (`/home//x`) cannot shield a later real home path.
+        let mut from = 0;
+        while let Some(rel) = out[from..].find(prefix) {
+            let at = from + rel;
+            if prefix == "/root/" {
+                out.replace_range(at..at + prefix.len(), "~/");
+                from = at + 2;
+                continue;
+            }
+            let rest = &out[at + prefix.len()..];
+            let sep = if prefix.contains('\\') { '\\' } else { '/' };
+            let user_len = rest.find(sep).unwrap_or(rest.len());
+            if user_len == 0 {
+                from = at + prefix.len();
+                continue;
+            }
+            out.replace_range(at..at + prefix.len() + user_len, "~");
+            from = at + 1;
+        }
+    }
+    out
+}
+
+/// Escape control/format characters visibly (`\\n`, `\\u{202e}`)
+/// so a redacted audit line cannot forge extra log lines or
+/// reorder text when an operator tails it in a terminal.
+/// Idempotent: the escapes contain no control characters.
+fn escape_audit_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{00ad}'
+                        | '\u{034f}'
+                        | '\u{061c}'
+                        | '\u{180e}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}'
+                        | '\u{fff9}'..='\u{fffb}'
+                        | '\u{fffc}'
+                ) =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl AuditEntry {
+    /// A copy safe to persist/export/show an agent: actor, target,
+    /// detail, undo note, and paths are redacted and bounded, and
+    /// the path list is capped with the overflow counted in the
+    /// detail. The hash field is a chain commitment, not a secret,
+    /// and is preserved.
+    pub fn redacted(&self) -> AuditEntry {
+        let mut paths: Vec<std::path::PathBuf> = self
+            .paths
+            .iter()
+            .take(MAX_AUDIT_PATHS)
+            .map(|p| {
+                let shown = p.to_string_lossy();
+                std::path::PathBuf::from(
+                    truncate_labelled(
+                        &escape_audit_text(&redact_secrets(&shown)),
+                        MAX_AUDIT_PATH_BYTES,
+                    )
+                    .0,
+                )
+            })
+            .collect();
+        if self.paths.len() > MAX_AUDIT_PATHS {
+            paths.push(std::path::PathBuf::from(format!(
+                "[{} more paths omitted]",
+                self.paths.len() - MAX_AUDIT_PATHS
+            )));
+        }
+        AuditEntry {
+            seq: self.seq,
+            at_unix: self.at_unix,
+            actor: truncate_labelled(
+                &escape_audit_text(&redact_secrets(&self.actor)),
+                MAX_ACTOR_BYTES,
+            )
+            .0,
+            action: truncate_labelled(
+                &escape_audit_text(&redact_secrets(&self.action)),
+                MAX_ACTION_ID_BYTES,
+            )
+            .0,
+            target: truncate_labelled(
+                &escape_audit_text(&redact_secrets(&self.target)),
+                MAX_AUDIT_PATH_BYTES,
+            )
+            .0,
+            paths,
+            outcome: self.outcome,
+            ok: self.ok,
+            detail: truncate_labelled(
+                &escape_audit_text(&redact_secrets(&self.detail)),
+                MAX_AUDIT_DETAIL_BYTES,
+            )
+            .0,
+            undo_note: truncate_labelled(&redact_secrets(&self.undo_note), MAX_AUDIT_DETAIL_BYTES)
+                .0,
+            // A chain hash is short hex; anything else is hostile
+            // or corrupt and must not ride unbounded into a sink.
+            hash: self.hash.clone().filter(|h| {
+                h.len() <= 128 && !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())
+            }),
+        }
+    }
+
+    /// Complete JSON object (all fields, including `target`, `ok`,
+    /// and `undo_note`, which the historical [`AuditEntry::to_json`]
+    /// omits), over the redacted/bounded copy. New sinks should use
+    /// this; `to_json` stays byte-stable for existing hash chains.
+    pub fn to_json_v2(&self) -> String {
+        let e = self.redacted();
+        let paths: Vec<String> = e
+            .paths
+            .iter()
+            .map(|p| format!("\"{}\"", crate::json_escape(&p.to_string_lossy())))
+            .collect();
+        let hash = match &e.hash {
+            Some(h) => format!("\"{}\"", crate::json_escape(h)),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"target\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"ok\":{},\"detail\":\"{}\",\"undo_note\":\"{}\",\"hash\":{}}}",
+            e.seq,
+            e.at_unix,
+            crate::json_escape(&e.actor),
+            crate::json_escape(&e.action),
+            crate::json_escape(&e.target),
+            paths.join(","),
+            e.outcome.label(),
+            e.ok,
+            crate::json_escape(&e.detail),
+            crate::json_escape(&e.undo_note),
+            hash,
+        )
+    }
+}
+
+// ----------------------------------------------------------------
+// Plan canonical encoding (for host plan-digest binding)
+// ----------------------------------------------------------------
+
+/// Raw bytes of an `OsStr` for plan-digest binding: exact on
+/// Unix, UTF-16LE code units on Windows (where paths are
+/// wide-string native), lossy only on other platforms.
+fn os_str_bytes(text: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        text.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        text.encode_wide().flat_map(|u| u.to_le_bytes()).collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        text.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+impl Plan {
+    /// Unambiguous length-prefixed encoding of everything a human
+    /// approves: action, description, mutation/confirmation flags,
+    /// and every path in order. The host hashes these bytes with
+    /// its audited hash; two different plans cannot encode alike
+    /// (no separator-injection ambiguity), so an approval bound to
+    /// the digest cannot be replayed onto a different plan.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut field = |bytes: &[u8]| {
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        };
+        field(b"crabby-plan-v2");
+        field(self.action.as_bytes());
+        field(self.description.as_bytes());
+        field(&[u8::from(self.mutates), u8::from(self.requires_confirmation)]);
+        field(&(self.paths.len() as u64).to_le_bytes());
+        for path in &self.paths {
+            // The raw OS string first (captures Windows prefix /
+            // verbatim spelling components alone would lose),
+            // then component-wise with a kind tag and the component's
+            // raw OS bytes (never lossy UTF-8: two distinct
+            // non-UTF-8 names must not encode alike, or an
+            // approval could replay onto a different file).
+            let mut encoded = Vec::new();
+            let raw = os_str_bytes(path.as_os_str());
+            encoded.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+            encoded.extend_from_slice(&raw);
+            for component in path.components() {
+                use std::path::Component;
+                let kind: u8 = match component {
+                    Component::Prefix(_) => 0,
+                    Component::RootDir => 1,
+                    Component::CurDir => 2,
+                    Component::ParentDir => 3,
+                    Component::Normal(_) => 4,
+                };
+                encoded.push(kind);
+                let bytes = os_str_bytes(component.as_os_str());
+                encoded.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                encoded.extend_from_slice(&bytes);
+            }
+            field(&encoded);
+        }
+        out
+    }
+
+    /// Fail-closed structural validation before a plan is shown to
+    /// a human or bound to a token: bounded text and path count, a
+    /// well-formed action id, and a mutating plan must require
+    /// confirmation unless the host explicitly built it otherwise
+    /// through `allow_unconfirmed_mutation`.
+    pub fn validate(&self) -> Result<(), AgentError> {
+        self.validate_inner(false)
+    }
+
+    pub fn validate_inner(&self, allow_unconfirmed_mutation: bool) -> Result<(), AgentError> {
+        validate_action_id(&self.action)?;
+        validate_bounded_text("plan description", &self.description, MAX_PLAN_TEXT_BYTES)?;
+        if self.paths.len() > MAX_PLAN_PATHS {
+            return Err(AgentError::LimitExceeded {
+                reason: format!("plan has more than {MAX_PLAN_PATHS} paths"),
+            });
+        }
+        if self.paths.iter().any(|p| p.as_os_str().is_empty()) {
+            return Err(AgentError::InvalidInput {
+                reason: "plan contains an empty path".into(),
+            });
+        }
+        if self
+            .paths
+            .iter()
+            .any(|p| p.as_os_str().len() > MAX_PLAN_PATH_BYTES)
+        {
+            return Err(AgentError::LimitExceeded {
+                reason: format!("plan path exceeds {MAX_PLAN_PATH_BYTES} bytes"),
+            });
+        }
+        if self.mutates && self.description.trim().is_empty() {
+            return Err(AgentError::InvalidInput {
+                reason: "mutating plan has no description for the approver".into(),
+            });
+        }
+        if self.mutates && !self.requires_confirmation && !allow_unconfirmed_mutation {
+            return Err(AgentError::PermissionDenied {
+                reason: "mutating plan without confirmation gate".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------------------
+// Grant narrowing / scoped grants
+// ----------------------------------------------------------------
+
+impl PermissionLevel {
+    /// The weaker of two levels: narrowing a grant by a cap can
+    /// never strengthen it.
+    pub fn narrowed_to(self, cap: PermissionLevel) -> PermissionLevel {
+        self.min(cap)
+    }
+}
+
+impl AgentPermissions {
+    /// Intersection of two grants (e.g. registry grant narrowed by
+    /// a session grant): every capability must be present in both,
+    /// and confirmation is required if either side requires it.
+    /// Narrowing can never widen.
+    pub fn intersect(self, other: AgentPermissions) -> AgentPermissions {
+        AgentPermissions {
+            can_read: self.can_read && other.can_read,
+            can_read_sensitive: self.can_read_sensitive && other.can_read_sensitive,
+            can_control: self.can_control && other.can_control,
+            require_confirmation: self.require_confirmation || other.require_confirmation,
+        }
+    }
+
+    /// Is `self` no stronger than `cap` in every dimension?
+    pub fn is_subset_of(self, cap: AgentPermissions) -> bool {
+        (!self.can_read || cap.can_read)
+            && (!self.can_read_sensitive || cap.can_read_sensitive)
+            && (!self.can_control || cap.can_control)
+            && (!cap.require_confirmation || self.require_confirmation)
+    }
+
+    /// Sensitive reads need both the ordinary read grant and the
+    /// sensitive grant: revoking read revokes sensitive with it.
+    pub fn allows_sensitive_read(&self) -> bool {
+        self.can_read && self.can_read_sensitive
+    }
+
+    /// Control needs the control grant; whether it also needs a
+    /// host confirmation is `require_confirmation`, decided by the
+    /// host, never asserted by the caller.
+    pub fn allows_control(&self) -> bool {
+        self.can_control
+    }
+}
+
+/// A host-issued scoped grant: a level, an optional expiry, and an
+/// optional remaining-use budget. Deny-by-default: `Deny`, expired,
+/// and exhausted grants authorize nothing.
+/// Fields are private: a holder cannot widen the level, extend
+/// the expiry, or refill the use budget after issue; narrowing
+/// (`narrowed_by`) and spending (`consume`) are the only moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScopedGrant {
+    level: PermissionLevel,
+    expires_at_unix: Option<i64>,
+    /// `None` = no use budget (host opt-out); `Some(0)` = spent.
+    remaining_uses: Option<u64>,
+}
+
+impl Default for ScopedGrant {
+    fn default() -> Self {
+        Self::denied()
+    }
+}
+
+impl ScopedGrant {
+    pub fn denied() -> Self {
+        Self {
+            level: PermissionLevel::Deny,
+            expires_at_unix: None,
+            remaining_uses: Some(0),
+        }
+    }
+
+    pub fn new(level: PermissionLevel, expires_at_unix: Option<i64>, uses: Option<u64>) -> Self {
+        Self {
+            level,
+            expires_at_unix,
+            remaining_uses: uses,
+        }
+    }
+
+    pub fn level(&self) -> PermissionLevel {
+        self.level
+    }
+
+    pub fn expires_at_unix(&self) -> Option<i64> {
+        self.expires_at_unix
+    }
+
+    pub fn remaining_uses(&self) -> Option<u64> {
+        self.remaining_uses
+    }
+
+    pub fn is_live(&self, now_unix: i64) -> bool {
+        self.level != PermissionLevel::Deny
+            && self.expires_at_unix.is_none_or(|e| now_unix < e)
+            && self.remaining_uses.is_none_or(|u| u > 0)
+    }
+
+    /// Check (without spending) whether this grant authorizes
+    /// `needed` at `now_unix`.
+    pub fn check(&self, needed: PermissionLevel, now_unix: i64) -> Result<(), AgentError> {
+        if self.expires_at_unix.is_some_and(|e| now_unix >= e) {
+            return Err(AgentError::Expired);
+        }
+        if self.remaining_uses == Some(0) {
+            return Err(AgentError::QuotaExceeded {
+                reason: "grant use budget exhausted".into(),
+            });
+        }
+        if !self.level.allows(needed) {
+            return Err(AgentError::PermissionDenied {
+                reason: format!(
+                    "grant level {} does not allow {}",
+                    self.level.label(),
+                    needed.label()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check and spend one use atomically (single-threaded host
+    /// state; hosts sharing a grant across threads hold it behind
+    /// their session lock). A failed check spends nothing.
+    pub fn consume(&mut self, needed: PermissionLevel, now_unix: i64) -> Result<(), AgentError> {
+        self.check(needed, now_unix)?;
+        if let Some(uses) = &mut self.remaining_uses {
+            *uses = uses.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Narrow by another grant (session grant narrowed by registry
+    /// cap): weakest level, earliest expiry, smallest budget.
+    pub fn narrowed_by(self, cap: ScopedGrant) -> ScopedGrant {
+        ScopedGrant {
+            level: self.level.narrowed_to(cap.level),
+            expires_at_unix: match (self.expires_at_unix, cap.expires_at_unix) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            },
+            remaining_uses: match (self.remaining_uses, cap.remaining_uses) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            },
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// Confirmation state machine (host-owned, plan-bound, single-use)
+// ----------------------------------------------------------------
+
+/// Lifecycle of one host-issued confirmation. Terminal states
+/// (`Denied`, `Consumed`, `Expired`) never transition again, so a
+/// token cannot be replayed, un-denied, or revived after expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenState {
+    Pending,
+    Approved,
+    Denied,
+    Consumed,
+    Expired,
+}
+
+impl TokenState {
+    pub fn label(self) -> &'static str {
+        match self {
+            TokenState::Pending => "pending",
+            TokenState::Approved => "approved",
+            TokenState::Denied => "denied",
+            TokenState::Consumed => "consumed",
+            TokenState::Expired => "expired",
+        }
+    }
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            TokenState::Denied | TokenState::Consumed | TokenState::Expired
+        )
+    }
+}
+
+/// Why a confirmation transition was refused. Distinct codes let
+/// hosts audit replay/tamper attempts differently from expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenError {
+    Unknown,
+    NotPending,
+    NotApproved,
+    Denied,
+    Replay,
+    Expired,
+    WrongSession,
+    PlanMismatch,
+    InvalidTtl,
+}
+
+impl TokenError {
+    pub fn code(self) -> &'static str {
+        match self {
+            TokenError::Unknown => "confirmation_unknown",
+            TokenError::NotPending => "confirmation_not_pending",
+            TokenError::NotApproved => "confirmation_not_approved",
+            TokenError::Denied => "confirmation_denied",
+            TokenError::Replay => "confirmation_replay",
+            TokenError::Expired => "confirmation_expired",
+            TokenError::WrongSession => "confirmation_wrong_session",
+            TokenError::PlanMismatch => "confirmation_plan_mismatch",
+            TokenError::InvalidTtl => "confirmation_invalid_ttl",
+        }
+    }
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.code())
+    }
+}
+impl std::error::Error for TokenError {}
+
+/// One host-owned confirmation record. The host stores these; the
+/// agent only ever holds an opaque token naming one. Approval is
+/// a transition here, performed by the host after a human (or an
+/// explicit host policy) decides — there is no caller-supplied
+/// "confirmed" input anywhere in this type.
+/// Deliberately not `Clone`: cloning an approved record would
+/// clone the single use with it and defeat replay protection.
+/// `Debug` is redacted for the same reason tokens are.
+#[derive(PartialEq, Eq)]
+pub struct ConfirmationRecord {
+    // Fields are private on purpose: the only way to reach
+    // `Approved` is `issue` + host `approve`, and a consumed or
+    // denied record cannot be mutated back to life by a caller
+    // holding a reference. Hosts read state via the accessors.
+    /// Session this approval is bound to; another session
+    /// presenting the token is refused (and burns it, below).
+    session_binding: String,
+    /// Host-computed digest of `Plan::canonical_bytes`.
+    plan_digest: [u8; 32],
+    issued_at_unix: i64,
+    expires_at_unix: i64,
+    state: TokenState,
+}
+
+impl std::fmt::Debug for ConfirmationRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfirmationRecord")
+            .field("state", &self.state)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfirmationRecord {
+    /// Issue a pending record. TTL is clamped to policy bounds by
+    /// rejection, not silently: a host asking for a day-long token
+    /// has a bug and should hear about it.
+    pub fn issue(
+        session_binding: &str,
+        plan_digest: [u8; 32],
+        now_unix: i64,
+        ttl_secs: i64,
+    ) -> Result<Self, TokenError> {
+        if !(MIN_CONFIRMATION_TTL_SECS..=MAX_CONFIRMATION_TTL_SECS).contains(&ttl_secs) {
+            return Err(TokenError::InvalidTtl);
+        }
+        if validate_actor_id(session_binding).is_err() {
+            return Err(TokenError::WrongSession);
+        }
+        Ok(Self {
+            session_binding: session_binding.to_string(),
+            plan_digest,
+            issued_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(ttl_secs),
+            state: TokenState::Pending,
+        })
+    }
+
+    pub fn state(&self) -> TokenState {
+        self.state
+    }
+
+    pub fn session_binding(&self) -> &str {
+        &self.session_binding
+    }
+
+    pub fn plan_digest(&self) -> &[u8; 32] {
+        &self.plan_digest
+    }
+
+    pub fn issued_at_unix(&self) -> i64 {
+        self.issued_at_unix
+    }
+
+    pub fn expires_at_unix(&self) -> i64 {
+        self.expires_at_unix
+    }
+
+    fn refresh_expiry(&mut self, now_unix: i64) {
+        // Expired at the boundary, and a clock reading before
+        // issuance (rollback / forged time) never extends or
+        // revives a token: it expires it, fail-closed.
+        if !self.state.is_terminal()
+            && (now_unix >= self.expires_at_unix || now_unix < self.issued_at_unix)
+        {
+            self.state = TokenState::Expired;
+        }
+    }
+
+    /// Host approves. Only a live pending record can be approved;
+    /// approving twice, after denial, or after expiry fails.
+    pub fn approve(&mut self, now_unix: i64) -> Result<(), TokenError> {
+        self.refresh_expiry(now_unix);
+        match self.state {
+            TokenState::Pending => {
+                self.state = TokenState::Approved;
+                Ok(())
+            }
+            TokenState::Expired => Err(TokenError::Expired),
+            TokenState::Denied => Err(TokenError::Denied),
+            TokenState::Consumed => Err(TokenError::Replay),
+            TokenState::Approved => Err(TokenError::NotPending),
+        }
+    }
+
+    /// Host denies. Denial is terminal and also valid from
+    /// `Approved` (revoke before execution).
+    pub fn deny(&mut self, now_unix: i64) -> Result<(), TokenError> {
+        self.refresh_expiry(now_unix);
+        match self.state {
+            TokenState::Pending | TokenState::Approved => {
+                self.state = TokenState::Denied;
+                Ok(())
+            }
+            TokenState::Expired => Err(TokenError::Expired),
+            TokenState::Denied => Err(TokenError::Denied),
+            TokenState::Consumed => Err(TokenError::Replay),
+        }
+    }
+
+    /// Agent re-presents the token to execute. Succeeds exactly
+    /// once: approved, unexpired, same session, same plan digest
+    /// (constant-time compare). A session/digest mismatch burns
+    /// the record (terminal `Denied`) so a stolen token cannot be
+    /// probed repeatedly against other plans or sessions.
+    pub fn consume(
+        &mut self,
+        session_binding: &str,
+        plan_digest: &[u8; 32],
+        now_unix: i64,
+    ) -> Result<(), TokenError> {
+        self.refresh_expiry(now_unix);
+        match self.state {
+            TokenState::Consumed => return Err(TokenError::Replay),
+            TokenState::Denied => return Err(TokenError::Denied),
+            TokenState::Expired => return Err(TokenError::Expired),
+            TokenState::Pending => return Err(TokenError::NotApproved),
+            TokenState::Approved => {}
+        }
+        if !constant_time_eq(session_binding.as_bytes(), self.session_binding.as_bytes()) {
+            self.state = TokenState::Denied;
+            return Err(TokenError::WrongSession);
+        }
+        if !constant_time_eq(plan_digest, &self.plan_digest) {
+            self.state = TokenState::Denied;
+            return Err(TokenError::PlanMismatch);
+        }
+        self.state = TokenState::Consumed;
+        Ok(())
+    }
+}
+
+/// Constant-time equality for digests/tokens of equal length.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ----------------------------------------------------------------
+// Stateful quota admission + rate window
+// ----------------------------------------------------------------
+
+/// Stateful companion to [`SessionQuota`]: check-and-count in one
+/// step, so a host cannot check, run, and forget to count (or
+/// count a denied request). Counters saturate instead of wrapping.
+/// Counters are private: a holder cannot reset them to mint
+/// fresh budget; `admit` is the only way they move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuotaCounter {
+    quota: SessionQuota,
+    requests_done: u64,
+    mutations_done: u64,
+    bytes_done: u64,
+    /// Optional total byte budget (`None` = host opt-out).
+    max_bytes: Option<u64>,
+}
+
+impl QuotaCounter {
+    /// Bounded by default: `0` caps in `quota` (the historical
+    /// "unlimited" spelling) become the finite defaults, so a
+    /// zeroed config cannot silently mean unbounded. Hosts that
+    /// truly want no caps say so via
+    /// [`QuotaCounter::new_allowing_unlimited`].
+    pub fn new(quota: SessionQuota) -> Self {
+        Self::new_allowing_unlimited(quota.bounded())
+    }
+
+    pub fn new_allowing_unlimited(quota: SessionQuota) -> Self {
+        Self {
+            quota,
+            requests_done: 0,
+            mutations_done: 0,
+            bytes_done: 0,
+            max_bytes: None,
+        }
+    }
+
+    pub fn quota(&self) -> SessionQuota {
+        self.quota
+    }
+
+    pub fn requests_done(&self) -> u64 {
+        self.requests_done
+    }
+
+    pub fn mutations_done(&self) -> u64 {
+        self.mutations_done
+    }
+
+    pub fn bytes_done(&self) -> u64 {
+        self.bytes_done
+    }
+
+    pub fn with_byte_budget(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Admit one request of `bytes` size, counting it only if
+    /// admitted. Expiry is checked first and at the boundary
+    /// (`now == expiry` is expired).
+    pub fn admit(&mut self, mutating: bool, bytes: u64, now_unix: i64) -> Result<(), AgentError> {
+        self.quota
+            .check(self.requests_done, self.mutations_done, mutating, now_unix)?;
+        if let Some(cap) = self.max_bytes {
+            if bytes > cap.saturating_sub(self.bytes_done) {
+                return Err(AgentError::QuotaExceeded {
+                    reason: format!("session byte cap {cap} reached"),
+                });
+            }
+        }
+        self.requests_done = self.requests_done.saturating_add(1);
+        if mutating {
+            self.mutations_done = self.mutations_done.saturating_add(1);
+        }
+        self.bytes_done = self.bytes_done.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub fn remaining_requests(&self) -> Option<u64> {
+        (self.quota.max_requests > 0)
+            .then(|| self.quota.max_requests.saturating_sub(self.requests_done))
+    }
+}
+
+/// Fixed-window rate limiter for one session/actor. A backwards
+/// clock never resets the window early (that would let clock skew
+/// mint fresh budget); it is treated as still inside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateWindow {
+    window_secs: i64,
+    max_per_window: u64,
+    window_start_unix: i64,
+    count: u64,
+}
+
+impl RateWindow {
+    pub fn new(window_secs: i64, max_per_window: u64, now_unix: i64) -> Self {
+        Self {
+            window_secs: window_secs.max(1),
+            max_per_window,
+            window_start_unix: now_unix,
+            count: 0,
+        }
+    }
+
+    pub fn admit(&mut self, now_unix: i64) -> Result<(), AgentError> {
+        if now_unix >= self.window_start_unix.saturating_add(self.window_secs) {
+            self.window_start_unix = now_unix;
+            self.count = 0;
+        }
+        // `max_per_window == 0` denies everything: a zeroed cap
+        // must fail closed, never read as "unlimited".
+        if self.count >= self.max_per_window {
+            return Err(AgentError::QuotaExceeded {
+                reason: format!(
+                    "rate cap {} per {}s reached",
+                    self.max_per_window, self.window_secs
+                ),
+            });
+        }
+        self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn window_secs(&self) -> i64 {
+        self.window_secs
+    }
+
+    pub fn max_per_window(&self) -> u64 {
+        self.max_per_window
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+}
+
+// ----------------------------------------------------------------
+// Sensitive-path classification
+// ----------------------------------------------------------------
+
+/// Classification of one file name for agent access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameClass {
+    Normal,
+    Sensitive,
+    WindowsUnsafe,
+    SensitiveAndWindowsUnsafe,
+}
+
+pub fn classify_file_name(name: &str) -> NameClass {
+    match (
+        is_sensitive_path(Path::new(name)),
+        crate::windows_unsafe_name_reason(name).is_some(),
+    ) {
+        (true, true) => NameClass::SensitiveAndWindowsUnsafe,
+        (true, false) => NameClass::Sensitive,
+        (false, true) => NameClass::WindowsUnsafe,
+        (false, false) => NameClass::Normal,
+    }
+}
+
+/// Sensitive check over every component of a path, so
+/// `notes/.ssh/config`, `a/.env`, and `x/id_rsa.bak` are judged by
+/// their sensitive component even when the leaf looks benign.
+/// Components are also judged after stripping an NTFS
+/// alternate-data-stream suffix (`id_rsa:stream`).
+pub fn is_sensitive_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        // A Windows-spelled path judged on Unix arrives as one
+        // component with backslashes; judge each segment too, so
+        // `notes\.ssh\config` cannot slip past a Linux host.
+        name.split(['\\', '/']).any(crate::is_sensitive_file_name)
+    })
+}
+
+impl AgentError {
+    /// Agent-visible message with paths and secret-shaped values
+    /// removed: safe to return over MCP/IPC and to audit. The
+    /// full `Display` stays for the operator's own logs.
+    pub fn safe_message(&self) -> String {
+        match self {
+            AgentError::OutsideRoot { .. } => "outside granted roots".into(),
+            AgentError::NotFound { .. } => "not found".into(),
+            AgentError::Conflict { .. } => "destination already exists".into(),
+            AgentError::PermissionDenied { reason }
+            | AgentError::InvalidInput { reason }
+            | AgentError::LimitExceeded { reason }
+            | AgentError::QuotaExceeded { reason }
+            | AgentError::NotImplemented { reason }
+            | AgentError::Io { reason } => truncate_labelled(&redact_secrets(reason), 512).0,
+            AgentError::ConfirmationRequired { action } => {
+                format!(
+                    "confirmation required: {}",
+                    truncate_labelled(&redact_secrets(action), MAX_ACTION_ID_BYTES).0
+                )
+            }
+            AgentError::Expired => "agent session grant has expired".into(),
+            AgentError::NothingToUndo => "nothing to undo".into(),
+            AgentError::NothingToRedo => "nothing to redo".into(),
+        }
+    }
+
+    /// Whether retrying unchanged could plausibly succeed. Policy
+    /// denials, expiry, and quota exhaustion are not retryable
+    /// without a host/grant change; conflicts and missing paths
+    /// are state, not transience.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, AgentError::Io { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AuditOutcome;
+    use std::path::PathBuf;
+
+    #[test]
+    fn grant_patterns_fail_closed() {
+        for ok in [
+            "*",
+            "readonly",
+            "files.*",
+            "files.copy",
+            "security.checks.list",
+        ] {
+            assert!(validate_grant_pattern(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "files.c*",
+            "files.**",
+            "*.copy",
+            "files.",
+            ".files",
+            "Files.*",
+            "files.*.*",
+            "",
+        ] {
+            assert!(validate_grant_pattern(bad).is_err(), "{bad}");
+        }
+        assert!(grant_pattern_matches("*", "files.copy"));
+        assert!(grant_pattern_matches("files.*", "files.copy"));
+        assert!(!grant_pattern_matches("files.*", "notes.copy"));
+        assert!(!grant_pattern_matches("files.*", "filesx.copy"));
+        assert!(grant_pattern_matches("files.copy", "files.copy"));
+        assert!(!grant_pattern_matches("readonly", "files.list"));
+        assert!(!grant_pattern_matches("*", "not an id"));
+        assert!(!grant_pattern_matches("files.*", "files.***"));
+        assert!(!grant_pattern_matches("files.*", "files. copy"));
+        assert!(!grant_pattern_matches("files.c*", "files.copy"));
+        assert!(!grant_pattern_matches("readonly", "readonly"));
+    }
+
+    #[test]
+    fn bounded_text_rejects_controls_and_overflow() {
+        assert!(validate_bounded_text("x", "fine text", 16).is_ok());
+        assert!(validate_bounded_text("x", "a\nb", 16).is_err());
+        assert!(validate_bounded_text("x", "a\u{2028}b", 16).is_err());
+        assert!(validate_bounded_text("x", "a\u{7f}b", 16).is_err());
+        assert!(validate_bounded_text("x", &"y".repeat(17), 16).is_err());
+        assert!(validate_actor_id("agent-1").is_ok());
+        assert!(validate_actor_id(" agent").is_err());
+        assert!(validate_actor_id("").is_err());
+        assert!(validate_action_id("files.copy").is_ok());
+        assert!(validate_action_id("files.*").is_err());
+        assert!(validate_action_id("Files.Copy").is_err());
+        assert!(validate_action_id("files..copy").is_err());
+        assert!(validate_action_id(".files").is_err());
+        assert!(validate_action_id("files.copy ").is_err());
+        assert!(validate_action_id(&"a".repeat(300)).is_err());
+    }
+
+    #[test]
+    fn truncate_is_labelled_and_char_safe() {
+        let (cut, truncated) = truncate_labelled(&"é".repeat(100), 51);
+        assert!(truncated);
+        assert!(cut.contains("TRUNCATED: 200 bytes"), "{cut}");
+        let (same, truncated) = truncate_labelled("short", 51);
+        assert!(!truncated && same == "short");
+        // Hostile sizes never panic.
+        let _ = truncate_labelled("abc", 0);
+        let _ = truncate_labelled("", 0);
+        // Hard cap + idempotent (audit hash-chain re-serialization).
+        let (once, _) = truncate_labelled(&"y".repeat(5_000), 2_048);
+        assert!(once.len() <= 2_048, "{}", once.len());
+        let (twice, truncated) = truncate_labelled(&once, 2_048);
+        assert!(!truncated && twice == once);
+    }
+
+    #[test]
+    fn redaction_covers_credential_shapes() {
+        let cases = [
+            ("password=hunter2 done", "hunter2"),
+            ("api_key: abcdef123456", "abcdef123456"),
+            ("Authorization: Bearer abc.def.ghi", "abc.def.ghi"),
+            ("token=\"quoted secret value\"", "quoted secret"),
+            ("see https://user:p4ss@example.com/x", "p4ss"),
+            ("key ghp_1234567890abcdef end", "ghp_1234567890abcdef"),
+            ("aws AKIAIOSFODNN7EXAMPLE end", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart",
+                "eyJhbGciOiJIUzI1NiJ9",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIabc\n-----END PRIVATE KEY-----",
+                "MIIabc",
+            ),
+            ("path /home/alice/Documents/x.txt", "alice"),
+            ("path C:\\Users\\alice\\x.txt", "alice"),
+            ("{\"password\": \"jsonsecret1\"}", "jsonsecret1"),
+            ("my_password=compoundsecret", "compoundsecret"),
+            ("aws_secret_access_key=wJalrXUtnFEMI", "wJalrXUtnFEMI"),
+            ("password=p@ss!word done", "p@ss!word"),
+            ("X-Api-Key: headerkey123", "headerkey123"),
+            ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ];
+        for (input, secret) in cases {
+            let shown = redact_secrets(input);
+            assert!(!shown.contains(secret), "{input:?} -> {shown:?}");
+            assert!(shown.contains(REDACTED) || shown.contains('~'), "{shown}");
+        }
+        // Ordinary prose and short ids survive.
+        assert_eq!(
+            redact_secrets("copied report.txt to archive"),
+            "copied report.txt to archive"
+        );
+        // Bounded scan: huge input is truncated, not scanned whole.
+        let big = redact_secrets(&"x".repeat(200_000));
+        assert!(big.len() < MAX_REDACT_SCAN_BYTES + 64);
+    }
+
+    #[test]
+    fn audit_redacted_and_v2_json() {
+        let mut e = AuditEntry::new(
+            7,
+            "files.read_text",
+            "password=hunter2 at /home/alice/.env".into(),
+            false,
+            "undo with token=abc123",
+        );
+        e.actor = "agent".into();
+        e.target = "/home/alice/secret.txt".into();
+        e.paths = (0..100).map(|i| PathBuf::from(format!("/x/{i}"))).collect();
+        e.outcome = AuditOutcome::Denied;
+        let r = e.redacted();
+        assert!(!r.detail.contains("hunter2"), "{}", r.detail);
+        assert!(!r.detail.contains("alice"), "{}", r.detail);
+        assert!(!r.target.contains("alice"), "{}", r.target);
+        assert_eq!(r.paths.len(), MAX_AUDIT_PATHS + 1);
+        // Hostile hash/action cannot ride into a sink unbounded.
+        e.hash = Some("not-hex!!".repeat(100));
+        e.action = "token=actionsecret".into();
+        let r2 = e.redacted();
+        assert_eq!(r2.hash, None);
+        assert!(!r2.action.contains("actionsecret"), "{}", r2.action);
+        e.hash = Some("ab12cd".into());
+        assert_eq!(e.redacted().hash.as_deref(), Some("ab12cd"));
+        let j = e.to_json_v2();
+        assert!(j.contains("\"target\""), "{j}");
+        assert!(j.contains("\"ok\":false"), "{j}");
+        assert!(j.contains("\"undo_note\""), "{j}");
+        assert!(!j.contains("hunter2"), "{j}");
+    }
+
+    #[test]
+    fn plan_canonical_encoding_is_unambiguous() {
+        let base = Plan {
+            action: "files.copy".into(),
+            description: "copy a to b".into(),
+            mutates: true,
+            requires_confirmation: true,
+            paths: vec![PathBuf::from("a"), PathBuf::from("b")],
+        };
+        // Separator injection: same concatenated text, different plan.
+        let mut injected = base.clone();
+        injected.description = "copy a to b".into();
+        injected.paths = vec![PathBuf::from("ab")];
+        assert_ne!(base.canonical_bytes(), injected.canonical_bytes());
+        let mut swapped = base.clone();
+        swapped.paths.reverse();
+        assert_ne!(base.canonical_bytes(), swapped.canonical_bytes());
+        let mut flag = base.clone();
+        flag.requires_confirmation = false;
+        assert_ne!(base.canonical_bytes(), flag.canonical_bytes());
+        assert!(base.validate().is_ok());
+        let mut blank = base.clone();
+        blank.description = "  ".into();
+        assert!(blank.validate().is_err());
+        let mut long_path = base.clone();
+        long_path.paths = vec![PathBuf::from("x".repeat(MAX_PLAN_PATH_BYTES + 1))];
+        assert!(long_path.validate().is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let a = Plan {
+                paths: vec![PathBuf::from(std::ffi::OsString::from_vec(vec![
+                    b'a', 0xff,
+                ]))],
+                ..base.clone()
+            };
+            let b = Plan {
+                paths: vec![PathBuf::from(std::ffi::OsString::from_vec(vec![
+                    b'a', 0xfe,
+                ]))],
+                ..base.clone()
+            };
+            assert_ne!(a.canonical_bytes(), b.canonical_bytes());
+        }
+        assert!(flag.validate().is_err());
+        assert!(flag.validate_inner(true).is_ok());
+    }
+
+    #[test]
+    fn grant_narrowing_never_widens() {
+        let wide = AgentPermissions {
+            can_read: true,
+            can_read_sensitive: true,
+            can_control: true,
+            require_confirmation: false,
+        };
+        let cap = AgentPermissions {
+            can_read: true,
+            can_read_sensitive: false,
+            can_control: true,
+            require_confirmation: true,
+        };
+        let narrowed = wide.intersect(cap);
+        assert!(!narrowed.can_read_sensitive);
+        assert!(narrowed.require_confirmation);
+        assert!(narrowed.is_subset_of(cap));
+        assert!(!wide.is_subset_of(cap));
+        assert!(!AgentPermissions {
+            can_read: false,
+            can_read_sensitive: true,
+            ..AgentPermissions::denied()
+        }
+        .allows_sensitive_read());
+
+        let grant = ScopedGrant::new(PermissionLevel::ReadWrite, Some(100), Some(5));
+        let capped = grant.narrowed_by(ScopedGrant::new(
+            PermissionLevel::ReadOnly,
+            Some(50),
+            Some(2),
+        ));
+        assert_eq!(capped.level(), PermissionLevel::ReadOnly);
+        assert_eq!(capped.expires_at_unix(), Some(50));
+        assert_eq!(capped.remaining_uses(), Some(2));
+        assert!(ScopedGrant::denied()
+            .check(PermissionLevel::ReadOnly, 0)
+            .is_err());
+    }
+
+    #[test]
+    fn scoped_grant_expiry_and_budget() {
+        let mut grant = ScopedGrant::new(PermissionLevel::ReadOnly, Some(100), Some(1));
+        assert!(grant.consume(PermissionLevel::ReadWrite, 10).is_err());
+        // Failed check spent nothing.
+        assert_eq!(grant.remaining_uses(), Some(1));
+        assert!(grant.consume(PermissionLevel::ReadOnly, 99).is_ok());
+        assert!(matches!(
+            grant.consume(PermissionLevel::ReadOnly, 99),
+            Err(AgentError::QuotaExceeded { .. })
+        ));
+        let mut expiring = ScopedGrant::new(PermissionLevel::Admin, Some(100), None);
+        assert!(matches!(
+            expiring.consume(PermissionLevel::ReadOnly, 100),
+            Err(AgentError::Expired)
+        ));
+    }
+
+    fn record() -> ConfirmationRecord {
+        ConfirmationRecord::issue("session-1", [7u8; 32], 1_000, 120).unwrap()
+    }
+
+    #[test]
+    fn confirmation_happy_path_is_single_use() {
+        let mut r = record();
+        // Cannot execute before approval (no caller-asserted yes).
+        assert_eq!(
+            r.consume("session-1", &[7u8; 32], 1_010),
+            Err(TokenError::NotApproved)
+        );
+        r.approve(1_010).unwrap();
+        assert_eq!(r.approve(1_011), Err(TokenError::NotPending));
+        r.consume("session-1", &[7u8; 32], 1_020).unwrap();
+        // Replay refused forever.
+        assert_eq!(
+            r.consume("session-1", &[7u8; 32], 1_021),
+            Err(TokenError::Replay)
+        );
+        assert_eq!(r.approve(1_022), Err(TokenError::Replay));
+        assert_eq!(r.deny(1_022), Err(TokenError::Replay));
+    }
+
+    #[test]
+    fn confirmation_expiry_denial_and_ttl_bounds() {
+        assert_eq!(
+            ConfirmationRecord::issue("s", [0; 32], 0, 4),
+            Err(TokenError::InvalidTtl)
+        );
+        assert_eq!(
+            ConfirmationRecord::issue("s", [0; 32], 0, 601),
+            Err(TokenError::InvalidTtl)
+        );
+        let mut r = record();
+        assert_eq!(r.approve(1_120), Err(TokenError::Expired));
+        assert_eq!(r.state(), TokenState::Expired);
+        let mut r = record();
+        r.approve(1_010).unwrap();
+        assert_eq!(
+            r.consume("session-1", &[7u8; 32], 1_120),
+            Err(TokenError::Expired)
+        );
+        let mut r = record();
+        r.deny(1_010).unwrap();
+        assert_eq!(r.approve(1_011), Err(TokenError::Denied));
+        assert_eq!(
+            r.consume("session-1", &[7u8; 32], 1_011),
+            Err(TokenError::Denied)
+        );
+        // Clock before issuance expires, never extends.
+        let mut r = record();
+        assert_eq!(r.approve(999), Err(TokenError::Expired));
+        assert_eq!(r.state(), TokenState::Expired);
+        // Revoke after approval, before execution.
+        let mut r = record();
+        r.approve(1_010).unwrap();
+        r.deny(1_011).unwrap();
+        assert_eq!(
+            r.consume("session-1", &[7u8; 32], 1_012),
+            Err(TokenError::Denied)
+        );
+    }
+
+    #[test]
+    fn confirmation_tamper_burns_record() {
+        let mut r = record();
+        r.approve(1_010).unwrap();
+        assert_eq!(
+            r.consume("session-2", &[7u8; 32], 1_011),
+            Err(TokenError::WrongSession)
+        );
+        // Burned: even the right session/plan cannot revive it.
+        assert_eq!(
+            r.consume("session-1", &[7u8; 32], 1_012),
+            Err(TokenError::Denied)
+        );
+        let mut r = record();
+        r.approve(1_010).unwrap();
+        let mut tampered = [7u8; 32];
+        tampered[31] = 8;
+        assert_eq!(
+            r.consume("session-1", &tampered, 1_011),
+            Err(TokenError::PlanMismatch)
+        );
+        assert_eq!(r.state(), TokenState::Denied);
+    }
+
+    #[test]
+    fn quota_counter_admits_atomically() {
+        let mut counter = QuotaCounter::new(SessionQuota {
+            max_requests: 2,
+            max_mutations: 1,
+            expires_at_unix: Some(100),
+        })
+        .with_byte_budget(10);
+        assert!(counter.admit(true, 6, 99).is_ok());
+        // Mutation cap: denied and not counted.
+        assert!(counter.admit(true, 1, 99).is_err());
+        assert_eq!(counter.requests_done(), 1);
+        // Byte cap.
+        assert!(counter.admit(false, 5, 99).is_err());
+        assert!(counter.admit(false, 4, 99).is_ok());
+        assert_eq!(counter.remaining_requests(), Some(0));
+        assert!(matches!(
+            counter.admit(false, 0, 100),
+            Err(AgentError::Expired)
+        ));
+    }
+
+    #[test]
+    fn quota_counter_zero_caps_are_bounded_by_default() {
+        let counter = QuotaCounter::new(SessionQuota {
+            max_requests: 0,
+            max_mutations: 0,
+            expires_at_unix: None,
+        });
+        assert_eq!(counter.remaining_requests(), Some(100_000));
+        let unlimited = QuotaCounter::new_allowing_unlimited(SessionQuota::unlimited());
+        assert_eq!(unlimited.remaining_requests(), None);
+        // Zero rate cap denies, never silently unlimited.
+        let mut window = RateWindow::new(60, 0, 1_000);
+        assert!(window.admit(1_000).is_err());
+    }
+
+    #[test]
+    fn rate_window_and_clock_rollback() {
+        let mut window = RateWindow::new(60, 2, 1_000);
+        assert!(window.admit(1_000).is_ok());
+        assert!(window.admit(1_001).is_ok());
+        assert!(window.admit(1_002).is_err());
+        // Clock going backwards does not mint a fresh window.
+        assert!(window.admit(500).is_err());
+        assert!(window.admit(1_060).is_ok());
+        assert_eq!(window.count(), 1);
+    }
+
+    #[test]
+    fn sensitive_path_components() {
+        assert!(is_sensitive_path(Path::new("notes/.ssh/config")));
+        assert!(is_sensitive_path(Path::new("a/b/.env")));
+        assert!(is_sensitive_path(Path::new("x/id_rsa:stream")));
+        assert!(!is_sensitive_path(Path::new("a/b/notes.txt")));
+        assert!(is_sensitive_path(Path::new("notes\\.ssh\\config")));
+        assert_eq!(
+            classify_file_name("notes/.ssh/config"),
+            NameClass::SensitiveAndWindowsUnsafe
+        );
+        assert_eq!(classify_file_name("notes.txt"), NameClass::Normal);
+        assert_eq!(classify_file_name(".env"), NameClass::Sensitive);
+        assert_eq!(classify_file_name("CON.txt"), NameClass::WindowsUnsafe);
+    }
+
+    #[test]
+    fn redaction_boundary_and_home_path_shielding() {
+        // Secret straddling the scan cap must not leak its prefix.
+        let mut text = "x ".repeat(40_000);
+        text.push_str("ghp_1234567890abcdef");
+        let shown = redact_secrets(&text);
+        assert!(!shown.contains("ghp_"), "partial secret leaked");
+        // A malformed home path cannot shield a later real one.
+        let shown = redact_secrets("/home//x then /home/alice/secret");
+        assert!(!shown.contains("alice"), "{shown}");
+        // Dotted compound keys are secret keys too.
+        assert!(!redact_secrets("db.password=hunter2").contains("hunter2"));
+        // Bidi/zero-width rejected by bounded-text validation.
+        assert!(validate_bounded_text("x", "a\u{202e}b", 16).is_err());
+        assert!(validate_actor_id("agent\u{200b}").is_err());
+    }
+
+    #[test]
+    fn audit_redacted_escapes_forgery_chars() {
+        let mut e = AuditEntry::new(1, "files.copy", "line1\nforged\u{202e}row".into(), true, "");
+        e.actor = "a\nb".into();
+        let r = e.redacted();
+        assert!(
+            !r.detail.contains('\n') && !r.detail.contains('\u{202e}'),
+            "{}",
+            r.detail
+        );
+        assert!(!r.actor.contains('\n'), "{}", r.actor);
+        // Idempotent for hash-chain re-serialization.
+        assert_eq!(r.redacted().detail, r.detail);
+        assert_eq!(r.to_json(), r.redacted().to_json());
+    }
+
+    #[test]
+    fn error_safe_message_hides_paths_and_secrets() {
+        let e = AgentError::OutsideRoot {
+            path: PathBuf::from("/home/alice/.ssh/id_rsa"),
+        };
+        assert!(!e.safe_message().contains("alice"));
+        let e = AgentError::Io {
+            reason: "open /home/alice/x failed password=hunter2".into(),
+        };
+        let shown = e.safe_message();
+        assert!(
+            !shown.contains("alice") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        assert!(e.is_retryable());
+        assert!(!AgentError::Expired.is_retryable());
+    }
+}

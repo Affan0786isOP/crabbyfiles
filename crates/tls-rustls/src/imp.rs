@@ -59,13 +59,13 @@ pub fn confidentiality_limit(suite: rustls::CipherSuite) -> u64 {
         | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
         | TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
         | TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 1 << 24,
-        _ => u64::MAX,
+        _ => 1 << 24,
     }
 }
 
 /// The upstream provider's suites with corrected
 /// `confidentiality_limit`s. rustls-rustcrypto 0.1.0-pre.0 sets
-/// `u64::MAX` on every suite, including AES-GCM, which would
+/// `1 << 24` on every suite, including AES-GCM, which would
 /// let a long-lived connection encrypt past the AEAD limit
 /// under one key instead of KeyUpdating (TLS 1.3) or failing
 /// (TLS 1.2, which has no rekey). Suites are `&'static`, so the
@@ -126,7 +126,7 @@ fn corrected_suites() -> Vec<SupportedCipherSuite> {
 /// two deliberate changes from its defaults — TLS 1.3 suites
 /// are offered before TLS 1.2 suites (upstream lists TLS 1.2
 /// first), and AES-GCM suites carry the RFC 8446 §5.5
-/// confidentiality limit instead of `u64::MAX` (see
+/// confidentiality limit instead of `1 << 24` (see
 /// [`corrected_suites`]). Only ECDHE + AEAD suites exist in the
 /// provider at all; there is no RSA key exchange, no CBC, no
 /// static DH to accidentally enable. Key-exchange groups are
@@ -144,7 +144,14 @@ pub fn provider() -> CryptoProvider {
 pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
     let mut roots = RootCertStore::empty();
     let (mut added, mut skipped) = (0, 0);
-    for der in pem_blocks(pem, "CERTIFICATE") {
+    if pem.len() > 4 * 1024 * 1024 {
+        return (roots, 0, 1);
+    }
+    for der in pem_blocks(pem, "CERTIFICATE").into_iter().take(512) {
+        if der.len() > 64 * 1024 {
+            skipped += 1;
+            continue;
+        }
         match roots.add(CertificateDer::from(der)) {
             Ok(()) => added += 1,
             Err(_) => skipped += 1,
@@ -159,7 +166,11 @@ pub fn roots_from_pem_bundle(pem: &[u8]) -> (RootCertStore, usize, usize) {
 pub fn roots_from_foundation(store: &RootStore) -> (RootCertStore, usize, usize) {
     let mut roots = RootCertStore::empty();
     let (mut added, mut skipped) = (0, 0);
-    for cert in store.certificates() {
+    for cert in store.certificates().iter().take(512) {
+        if cert.raw.len() > 64 * 1024 {
+            skipped += 1;
+            continue;
+        }
         match roots.add(CertificateDer::from(cert.raw.clone())) {
             Ok(()) => added += 1,
             Err(_) => skipped += 1,
@@ -208,11 +219,19 @@ pub fn client_config_with_versions(
     // root store can only ever reject (or, worse, tempt a caller
     // into a no-verify fallback), and malformed ALPN ids would
     // produce a ClientHello no server can answer sensibly.
-    if roots.roots.is_empty() {
-        return Err(Error::Invalid("empty root store".into()));
+    if roots.roots.is_empty() || roots.roots.len() > 512 {
+        return Err(Error::Invalid("root store size out of bounds".into()));
     }
-    for proto in alpn {
-        if proto.is_empty() || proto.len() > 255 {
+    validate_versions(versions)?;
+    if alpn.len() > 16 {
+        return Err(Error::Invalid("too many ALPN protocol ids".into()));
+    }
+    for (i, proto) in alpn.iter().enumerate() {
+        if proto.is_empty()
+            || proto.len() > 255
+            || proto.iter().any(|b| *b < 0x20 || *b == 0x7f)
+            || alpn[..i].contains(proto)
+        {
             return Err(Error::Invalid("invalid ALPN protocol id".into()));
         }
     }
@@ -244,17 +263,32 @@ pub fn server_config_from_pem(
     key_pem: &[u8],
     versions: &[&'static SupportedProtocolVersion],
 ) -> Result<Arc<ServerConfig>> {
+    validate_versions(versions)?;
+    if cert_chain_pem.len() > 1024 * 1024 || key_pem.len() > 256 * 1024 {
+        return Err(Error::Invalid("PEM input oversized".into()));
+    }
     let certs: Vec<CertificateDer<'static>> = pem_blocks(cert_chain_pem, "CERTIFICATE")
         .into_iter()
         .map(CertificateDer::from)
         .collect();
-    if certs.is_empty() {
-        return Err(Error::Invalid("no CERTIFICATE blocks in cert PEM".into()));
+    if certs.is_empty() || certs.len() > 16 || certs.iter().any(|c| c.len() > 64 * 1024) {
+        return Err(Error::Invalid("cert chain size out of bounds".into()));
     }
-    let key = ["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"]
+    // Exactly one private-key block: ambiguity about which key
+    // is in use is a fail-closed error, not first-wins.
+    let mut keys: Vec<Vec<u8>> = ["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"]
         .iter()
-        .find_map(|label| pem_blocks(key_pem, label).into_iter().next())
-        .ok_or_else(|| Error::Invalid("no private key block in key PEM".into()))?;
+        .flat_map(|label| pem_blocks(key_pem, label))
+        .collect();
+    if keys.len() != 1 {
+        for k in &mut keys {
+            k.iter_mut().for_each(|b| *b = 0);
+        }
+        return Err(Error::Invalid(
+            "expected exactly one private key block".into(),
+        ));
+    }
+    let key = keys.remove(0);
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(versions)?
         .with_no_client_auth()
@@ -308,9 +342,10 @@ impl PrototypeTlsStream {
     /// cannot be mistaken for a complete response.
     pub fn shutdown(&mut self) -> Result<()> {
         self.inner.conn.send_close_notify();
-        // Flush the alert; ignore a peer that has already gone.
-        let _ = self.inner.conn.complete_io(&mut self.inner.sock);
-        let _ = self.inner.sock.shutdown(std::net::Shutdown::Write);
+        while self.inner.conn.wants_write() {
+            self.inner.conn.write_tls(&mut self.inner.sock)?;
+        }
+        self.inner.sock.shutdown(std::net::Shutdown::Both)?;
         Ok(())
     }
 }
@@ -355,13 +390,21 @@ pub fn connect_with_timeout(
     config: Arc<ClientConfig>,
     timeout: Duration,
 ) -> Result<PrototypeTlsStream> {
-    let deadline = Instant::now() + timeout;
+    validate_host(host)?;
+    if port == 0 {
+        return Err(Error::Invalid("port 0 is not a destination".into()));
+    }
+    let deadline = checked_deadline(timeout)?;
     // Try every resolved address (localhost may resolve to ::1
     // first while the server listens on 127.0.0.1 only), each
     // bounded by the time remaining to the deadline.
     let mut last_err: Option<io::Error> = None;
     let mut sock = None;
-    for addr in (host, port).to_socket_addrs()? {
+    // DNS itself is not deadline-bounded by std; resolved
+    // addresses are capped so a hostile answer cannot make us
+    // dial unbounded endpoints.
+    let addrs: Vec<_> = (host, port).to_socket_addrs()?.take(16).collect();
+    for addr in addrs {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -395,7 +438,8 @@ pub fn connect_over(
     config: Arc<ClientConfig>,
     timeout: Duration,
 ) -> Result<PrototypeTlsStream> {
-    handshake_over(sock, server_name, config, Instant::now() + timeout)
+    validate_host(server_name)?;
+    handshake_over(sock, server_name, config, checked_deadline(timeout)?)
 }
 
 fn handshake_over(
@@ -405,7 +449,7 @@ fn handshake_over(
     deadline: Instant,
 ) -> Result<PrototypeTlsStream> {
     let server_name = ServerName::try_from(server_name.to_string())
-        .map_err(|_| Error::Invalid(format!("invalid server name: {server_name}")))?;
+        .map_err(|_| Error::Invalid("invalid server name".into()))?;
     let conn = ClientConnection::new(config, server_name)?;
     let mut stream = PrototypeTlsStream {
         inner: StreamOwned::new(conn, sock),
@@ -427,4 +471,47 @@ fn handshake_over(
             .map_err(Error::Io)?;
     }
     Ok(stream)
+}
+
+/// SNI host validation: bounded DNS name, no controls/empty
+/// labels; IP literals rejected (name-only prototype, SNI must
+/// not silently disappear).
+fn validate_host(host: &str) -> Result<()> {
+    if host.is_empty() || host.len() > 253 || host.parse::<std::net::IpAddr>().is_ok() {
+        return Err(Error::Invalid("invalid host name".into()));
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::Invalid("invalid host name".into()));
+        }
+    }
+    Ok(())
+}
+
+fn checked_deadline(timeout: Duration) -> Result<Instant> {
+    if timeout.is_zero() || timeout > Duration::from_secs(300) {
+        return Err(Error::Invalid(
+            "timeout out of bounds (<=300s, nonzero)".into(),
+        ));
+    }
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| Error::Invalid("timeout overflow".into()))
+}
+
+fn validate_versions(versions: &[&'static SupportedProtocolVersion]) -> Result<()> {
+    if versions.is_empty() || versions.len() > 2 {
+        return Err(Error::Invalid("protocol version list out of bounds".into()));
+    }
+    if versions.len() == 2 && versions[0].version == versions[1].version {
+        return Err(Error::Invalid("duplicate protocol version".into()));
+    }
+    Ok(())
 }

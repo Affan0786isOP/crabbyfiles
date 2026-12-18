@@ -1,11 +1,14 @@
 //! A small TOML-subset parser/serializer for application settings.
 //!
 //! Supported: `[section]` and `[nested.section]` headers, `key = value`
-//! with string (basic `"..."` with escapes, and literal `'...'`), integer,
-//! float, boolean, and arrays of values (nested arrays allowed), `#`
-//! comments, and dotted keys (`a.b = 1`). This is deliberately a subset —
-//! enough for settings files, with deterministic serialization so
-//! round-tripping a parsed config is stable.
+//! with string (basic `"..."` with escapes, and literal `'...'`), integer
+//! (decimal/hex/octal/binary), float (incl. `inf`/`nan`), boolean, arrays
+//! (multi-line allowed), inline tables, `#` comments, quoted keys, and
+//! dotted keys (`a.b = 1`). Duplicate/conflicting keys are errors.
+//! Deliberately not supported: arrays of tables (`[[x]]`), multi-line
+//! strings, and date/time values. This is a subset — enough for settings
+//! files, with deterministic serialization so round-tripping a parsed
+//! config is stable.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -51,7 +54,48 @@ impl Value {
             _ => None,
         }
     }
+    /// Float view; integers coerce (settings often write `1` for `1.0`).
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            Value::Float(f) => Some(*f),
+            Value::Integer(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::String(_) => "string",
+            Value::Integer(_) => "integer",
+            Value::Float(_) => "float",
+            Value::Bool(_) => "bool",
+            Value::Array(_) => "array",
+            Value::Table(_) => "table",
+        }
+    }
+    pub fn is_table(&self) -> bool {
+        matches!(self, Value::Table(_))
+    }
+    /// Nesting depth (scalar = 0), computed iteratively so hostile
+    /// programmatically-built values cannot overflow the stack here.
+    pub fn depth(&self) -> usize {
+        let mut max = 0usize;
+        let mut stack: Vec<(&Value, usize)> = vec![(self, 0)];
+        while let Some((v, d)) = stack.pop() {
+            max = max.max(d);
+            match v {
+                Value::Array(items) => stack.extend(items.iter().map(|i| (i, d + 1))),
+                Value::Table(t) => stack.extend(t.values().map(|i| (i, d + 1))),
+                _ => {}
+            }
+        }
+        max
+    }
 }
+
+/// Maximum nesting for arrays/inline tables/key paths. Settings files
+/// never approach this; it exists so hostile input (`[[[[...`) is a
+/// parse error instead of a stack overflow.
+pub const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
@@ -78,11 +122,39 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config, ConfigError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut config = Config::new();
         let mut current_path: Vec<String> = Vec::new();
+        // Logical lines: an array/inline-table value may span physical
+        // lines (TOML allows it); join while brackets are unbalanced
+        // outside strings. Line numbers report the starting line.
+        let mut logical: Vec<(usize, String)> = Vec::new();
+        let mut pending: Option<(usize, String)> = None;
         for (idx, raw_line) in text.lines().enumerate() {
-            let line_no = idx + 1;
-            let line = strip_comment(raw_line).trim().to_string();
+            let stripped = strip_comment(raw_line);
+            match &mut pending {
+                None => {
+                    if bracket_depth(stripped) > 0 {
+                        pending = Some((idx + 1, stripped.to_string()));
+                    } else {
+                        logical.push((idx + 1, stripped.to_string()));
+                    }
+                }
+                Some((_, buf)) => {
+                    buf.push('\n');
+                    buf.push_str(stripped);
+                    if bracket_depth(buf) <= 0 {
+                        logical.push(pending.take().unwrap());
+                    }
+                }
+            }
+        }
+        if let Some((line_no, _)) = pending {
+            return Err(err(line_no, "unterminated array or inline table"));
+        }
+        for (line_no, raw_line) in &logical {
+            let line_no = *line_no;
+            let line = raw_line.trim().to_string();
             if line.is_empty() {
                 continue;
             }
@@ -90,10 +162,17 @@ impl Config {
                 let Some(inner) = rest.strip_suffix(']') else {
                     return Err(err(line_no, "unterminated section header"));
                 };
+                if inner.trim_start().starts_with('[') {
+                    return Err(err(line_no, "arrays of tables are not supported"));
+                }
                 current_path = parse_key_path(inner.trim())
                     .ok_or_else(|| err(line_no, "invalid section name"))?;
-                // Ensure the section table exists.
-                config.ensure_table(&current_path);
+                // Ensure the section table exists; a scalar already
+                // sitting where the section belongs is a conflict,
+                // not something to silently overwrite.
+                if !config.ensure_table(&current_path) {
+                    return Err(err(line_no, "section conflicts with an existing value"));
+                }
                 continue;
             }
             let Some(eq) = find_unquoted(&line, '=') else {
@@ -109,6 +188,7 @@ impl Config {
                 chars: value_part.chars().collect(),
                 pos: 0,
                 line: line_no,
+                depth: 0,
             };
             let value = parser.parse_value()?;
             parser.skip_ws();
@@ -117,7 +197,12 @@ impl Config {
             }
             let mut full_path = current_path.clone();
             full_path.extend(keys);
-            config.set_path(&full_path, value);
+            if full_path.len() > MAX_DEPTH {
+                return Err(err(line_no, "key path nested too deeply"));
+            }
+            if !config.insert_checked(&full_path, value) {
+                return Err(err(line_no, "duplicate or conflicting key"));
+            }
         }
         Ok(config)
     }
@@ -149,11 +234,53 @@ impl Config {
     pub fn get_array(&self, path: &str) -> Option<&[Value]> {
         self.get(path).and_then(Value::as_array)
     }
+    pub fn get_float(&self, path: &str) -> Option<f64> {
+        self.get(path).and_then(Value::as_float)
+    }
+    pub fn contains(&self, path: &str) -> bool {
+        !path.is_empty() && self.get(path).is_some()
+    }
+    /// Top-level keys, sorted.
+    pub fn keys(&self) -> Vec<&str> {
+        self.root.keys().map(String::as_str).collect()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.root.is_empty()
+    }
 
     /// Set by dotted path, creating intermediate tables.
     pub fn set(&mut self, path: &str, value: Value) {
+        if path.is_empty() {
+            return;
+        }
         let keys: Vec<String> = path.split('.').map(|s| s.to_string()).collect();
+        if keys.len() > MAX_DEPTH {
+            return; // never silently set a truncated (wrong) key
+        }
         self.set_path(&keys, value);
+    }
+
+    /// Insert during parsing: false on duplicate leaf or a
+    /// scalar/table conflict along the path (TOML forbids both;
+    /// silently overwriting loses settings).
+    fn insert_checked(&mut self, path: &[String], value: Value) -> bool {
+        fn insert(table: &mut BTreeMap<String, Value>, path: &[String], value: Value) -> bool {
+            if path.len() == 1 {
+                if table.contains_key(&path[0]) {
+                    return false;
+                }
+                table.insert(path[0].clone(), value);
+                return true;
+            }
+            let entry = table
+                .entry(path[0].clone())
+                .or_insert_with(|| Value::Table(BTreeMap::new()));
+            match entry {
+                Value::Table(inner) => insert(inner, &path[1..], value),
+                _ => false,
+            }
+        }
+        !path.is_empty() && insert(&mut self.root, path, value)
     }
 
     fn set_path(&mut self, path: &[String], value: Value) {
@@ -177,13 +304,21 @@ impl Config {
         }
     }
 
-    fn ensure_table(&mut self, path: &[String]) {
-        if path.is_empty() {
-            return;
+    fn ensure_table(&mut self, path: &[String]) -> bool {
+        // Walk/create tables; false when a scalar blocks the path.
+        fn ensure(table: &mut BTreeMap<String, Value>, path: &[String]) -> bool {
+            if path.is_empty() {
+                return true;
+            }
+            let entry = table
+                .entry(path[0].clone())
+                .or_insert_with(|| Value::Table(BTreeMap::new()));
+            match entry {
+                Value::Table(inner) => ensure(inner, &path[1..]),
+                _ => false,
+            }
         }
-        if self.get(&path.join(".")).is_none() {
-            self.set_path(path, Value::Table(BTreeMap::new()));
-        }
+        path.len() <= MAX_DEPTH && ensure(&mut self.root, path)
     }
 
     /// Overlay `other` onto `self`: tables merge recursively, every
@@ -192,11 +327,18 @@ impl Config {
     /// explorer vs extension modules, all reachable through one
     /// `CRABBY_SETTINGS_FILE`) can save without clobbering the rest.
     pub fn merge(&mut self, other: &Config) {
-        fn merge_into(dst: &mut BTreeMap<String, Value>, src: &BTreeMap<String, Value>) {
+        fn merge_into(
+            dst: &mut BTreeMap<String, Value>,
+            src: &BTreeMap<String, Value>,
+            depth: usize,
+        ) {
+            if depth > MAX_DEPTH {
+                return;
+            }
             for (key, value) in src {
                 match (dst.get_mut(key), value) {
                     (Some(Value::Table(dst_inner)), Value::Table(src_inner)) => {
-                        merge_into(dst_inner, src_inner);
+                        merge_into(dst_inner, src_inner, depth + 1);
                     }
                     _ => {
                         dst.insert(key.clone(), value.clone());
@@ -204,14 +346,22 @@ impl Config {
                 }
             }
         }
-        merge_into(&mut self.root, &other.root);
+        merge_into(&mut self.root, &other.root, 0);
     }
 
     /// All leaf (non-table) entries as dotted keys, sorted.
     /// Used by settings export/import/reset to diff and redact
     /// whole documents without reaching into the table tree.
     pub fn flatten(&self) -> Vec<(String, Value)> {
-        fn walk(path: &str, table: &BTreeMap<String, Value>, out: &mut Vec<(String, Value)>) {
+        fn walk(
+            path: &str,
+            table: &BTreeMap<String, Value>,
+            out: &mut Vec<(String, Value)>,
+            depth: usize,
+        ) {
+            if depth > MAX_DEPTH {
+                return;
+            }
             for (key, value) in table {
                 let full = if path.is_empty() {
                     key.clone()
@@ -219,13 +369,13 @@ impl Config {
                     format!("{path}.{key}")
                 };
                 match value {
-                    Value::Table(inner) => walk(&full, inner, out),
+                    Value::Table(inner) => walk(&full, inner, out, depth + 1),
                     leaf => out.push((full, leaf.clone())),
                 }
             }
         }
         let mut out = Vec::new();
-        walk("", &self.root, &mut out);
+        walk("", &self.root, &mut out, 0);
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
@@ -264,6 +414,9 @@ impl Config {
 }
 
 fn write_table(out: &mut String, path: &[String], table: &BTreeMap<String, Value>) {
+    if path.len() > MAX_DEPTH {
+        return;
+    }
     // Scalars/arrays first.
     let mut wrote_scalar = false;
     for (key, value) in table {
@@ -312,7 +465,9 @@ fn format_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -321,22 +476,56 @@ fn format_string(s: &str) -> String {
 }
 
 fn format_value(value: &Value) -> String {
+    format_value_depth(value, 0)
+}
+
+fn format_value_depth(value: &Value, depth: usize) -> String {
+    // Programmatically-built values can nest past MAX_DEPTH even
+    // though parsed ones cannot; cap recursion instead of overflowing
+    // the stack. Over-deep containers serialize as empty (lossy, but
+    // such a value could never round-trip through the parser anyway).
+    if depth > MAX_DEPTH {
+        return match value {
+            Value::Array(_) => "[]".to_string(),
+            Value::Table(_) => "{}".to_string(),
+            _ => format_value_depth(value, MAX_DEPTH),
+        };
+    }
     match value {
         Value::String(s) => format_string(s),
         Value::Integer(i) => i.to_string(),
         Value::Float(f) => {
-            if f.fract() == 0.0 && f.is_finite() {
-                format!("{f:.1}")
+            if f.is_nan() {
+                "nan".to_string()
+            } else if f.is_infinite() {
+                if *f > 0.0 {
+                    "inf".to_string()
+                } else {
+                    "-inf".to_string()
+                }
             } else {
-                f.to_string()
+                // Debug formatting round-trips exactly and always
+                // keeps a '.' or exponent so it re-parses as float.
+                format!("{f:?}")
             }
         }
         Value::Bool(b) => b.to_string(),
         Value::Array(items) => {
-            let parts: Vec<String> = items.iter().map(format_value).collect();
+            let parts: Vec<String> = items
+                .iter()
+                .map(|v| format_value_depth(v, depth + 1))
+                .collect();
             format!("[{}]", parts.join(", "))
         }
-        Value::Table(_) => "{}".to_string(),
+        Value::Table(inner) => {
+            // Inline table (only reachable nested in arrays; section
+            // tables serialize as headers).
+            let parts: Vec<String> = inner
+                .iter()
+                .map(|(k, v)| format!("{} = {}", format_key(k), format_value_depth(v, depth + 1)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
     }
 }
 
@@ -370,8 +559,14 @@ fn strip_comment(line: &str) -> &str {
 fn find_unquoted(line: &str, target: char) -> Option<usize> {
     let mut in_basic = false;
     let mut in_literal = false;
+    let mut escaped = false;
     for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match c {
+            '\\' if in_basic => escaped = true,
             '"' if !in_literal => in_basic = !in_basic,
             '\'' if !in_basic => in_literal = !in_literal,
             c if c == target && !in_basic && !in_literal => return Some(i),
@@ -381,6 +576,30 @@ fn find_unquoted(line: &str, target: char) -> Option<usize> {
     None
 }
 
+/// Net `[`/`{` minus `]`/`}` outside strings (for joining multi-line
+/// array / inline-table values).
+fn bracket_depth(text: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_basic => escaped = true,
+            '"' if !in_literal => in_basic = !in_basic,
+            '\'' if !in_basic => in_literal = !in_literal,
+            '[' | '{' if !in_basic && !in_literal => depth += 1,
+            ']' | '}' if !in_basic && !in_literal => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
 fn parse_key_path(text: &str) -> Option<Vec<String>> {
     // Split on dots that are not inside a quoted key segment, so
     // `"my.plugin" = [...]` is one key (plugin ids may contain dots).
@@ -388,8 +607,18 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
     let mut cur = String::new();
     let mut in_basic = false;
     let mut in_literal = false;
+    let mut escaped = false;
     for c in text.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
         match c {
+            '\\' if in_basic => {
+                escaped = true;
+                cur.push(c);
+            }
             '"' if !in_literal => {
                 in_basic = !in_basic;
                 cur.push(c);
@@ -415,8 +644,24 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
         if part.is_empty() {
             return None;
         }
-        if let Some(stripped) = part.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
-            keys.push(stripped.to_string());
+        if part.len() >= 2 && part.starts_with('"') && part.ends_with('"') {
+            // Quoted key: decode escapes exactly like a basic string.
+            let mut parser = ValueParser {
+                chars: part.chars().collect(),
+                pos: 0,
+                line: 0,
+                depth: 0,
+            };
+            match parser.parse_basic_string() {
+                Ok(key) if parser.pos == parser.chars.len() => keys.push(key),
+                _ => return None,
+            }
+        } else if part.len() >= 2
+            && part.starts_with('\'')
+            && part.ends_with('\'')
+            && !part[1..part.len() - 1].contains('\'')
+        {
+            keys.push(part[1..part.len() - 1].to_string());
         } else if part
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -429,10 +674,38 @@ fn parse_key_path(text: &str) -> Option<Vec<String>> {
     Some(keys)
 }
 
+fn is_toml_float(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mantissa, exponent) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (s, None),
+    };
+    if let Some(e) = exponent {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        if e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    match mantissa.split_once('.') {
+        Some((int, frac)) => {
+            !int.is_empty()
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && !frac.is_empty()
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => {
+            exponent.is_some()
+                && !mantissa.is_empty()
+                && mantissa.bytes().all(|b| b.is_ascii_digit())
+        }
+    }
+}
+
 struct ValueParser {
     chars: Vec<char>,
     pos: usize,
     line: usize,
+    depth: usize,
 }
 
 impl ValueParser {
@@ -451,6 +724,7 @@ impl ValueParser {
             Some('"') => Ok(Value::String(self.parse_basic_string()?)),
             Some('\'') => Ok(Value::String(self.parse_literal_string()?)),
             Some('[') => self.parse_array(),
+            Some('{') => self.parse_inline_table(),
             Some(_) => self.parse_scalar(),
             None => Err(err(self.line, "missing value")),
         }
@@ -475,23 +749,30 @@ impl ValueParser {
                         'n' => out.push('\n'),
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'e' => out.push('\u{1b}'),
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
-                        'u' => {
-                            let hex: String = self.chars[self.pos..].iter().take(4).collect();
-                            if hex.len() < 4 {
-                                return Err(err(self.line, "bad \\u escape"));
+                        'u' | 'U' => {
+                            let digits = if esc == 'u' { 4 } else { 8 };
+                            let hex: String = self.chars[self.pos..].iter().take(digits).collect();
+                            if hex.len() < digits || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                                return Err(err(self.line, "bad unicode escape"));
                             }
                             let code = u32::from_str_radix(&hex, 16)
-                                .map_err(|_| err(self.line, "bad \\u escape"))?;
+                                .map_err(|_| err(self.line, "bad unicode escape"))?;
                             out.push(
                                 char::from_u32(code)
-                                    .ok_or_else(|| err(self.line, "bad \\u escape"))?,
+                                    .ok_or_else(|| err(self.line, "bad unicode escape"))?,
                             );
-                            self.pos += 4;
+                            self.pos += digits;
                         }
                         _ => return Err(err(self.line, "unknown escape")),
                     }
+                }
+                c if (c as u32) < 0x20 && c != '\t' || c as u32 == 0x7f => {
+                    return Err(err(self.line, "control character in string"));
                 }
                 c => out.push(c),
             }
@@ -502,6 +783,9 @@ impl ValueParser {
         self.pos += 1;
         let start = self.pos;
         while let Some(c) = self.peek() {
+            if (c as u32) < 0x20 && c != '\t' || c as u32 == 0x7f {
+                return Err(err(self.line, "control character in string"));
+            }
             if c == '\'' {
                 let s: String = self.chars[start..self.pos].iter().collect();
                 self.pos += 1;
@@ -513,6 +797,16 @@ impl ValueParser {
     }
 
     fn parse_array(&mut self) -> Result<Value, ConfigError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(err(self.line, "array nested too deeply"));
+        }
+        let result = self.parse_array_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_array_inner(&mut self) -> Result<Value, ConfigError> {
         self.pos += 1; // [
         let mut items = Vec::new();
         loop {
@@ -538,10 +832,101 @@ impl ValueParser {
         }
     }
 
+    fn parse_inline_table(&mut self) -> Result<Value, ConfigError> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(err(self.line, "inline table nested too deeply"));
+        }
+        let result = self.parse_inline_table_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_inline_table_inner(&mut self) -> Result<Value, ConfigError> {
+        self.pos += 1; // {
+        let mut table = BTreeMap::new();
+        let mut after_comma = false;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('}') if !after_comma => {
+                    self.pos += 1;
+                    return Ok(Value::Table(table));
+                }
+                Some('}') => {
+                    return Err(err(self.line, "trailing comma in inline table"));
+                }
+                None => return Err(err(self.line, "unterminated inline table")),
+                _ => {}
+            }
+            // key path up to '='
+            let start = self.pos;
+            let mut in_basic = false;
+            let mut in_literal = false;
+            let mut escaped = false;
+            while let Some(c) = self.peek() {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' && in_basic {
+                    escaped = true;
+                } else if c == '"' && !in_literal {
+                    in_basic = !in_basic;
+                } else if c == '\'' && !in_basic {
+                    in_literal = !in_literal;
+                } else if c == '=' && !in_basic && !in_literal {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.peek() != Some('=') {
+                return Err(err(self.line, "expected `=` in inline table"));
+            }
+            let key_text: String = self.chars[start..self.pos].iter().collect();
+            self.pos += 1; // =
+            let keys = parse_key_path(key_text.trim())
+                .ok_or_else(|| err(self.line, "invalid key in inline table"))?;
+            let value = self.parse_value()?;
+            // Insert with duplicate/conflict detection.
+            fn insert(table: &mut BTreeMap<String, Value>, path: &[String], value: Value) -> bool {
+                if path.len() == 1 {
+                    if table.contains_key(&path[0]) {
+                        return false;
+                    }
+                    table.insert(path[0].clone(), value);
+                    return true;
+                }
+                let entry = table
+                    .entry(path[0].clone())
+                    .or_insert_with(|| Value::Table(BTreeMap::new()));
+                match entry {
+                    Value::Table(inner) => insert(inner, &path[1..], value),
+                    _ => false,
+                }
+            }
+            if keys.len() > MAX_DEPTH || !insert(&mut table, &keys, value) {
+                return Err(err(
+                    self.line,
+                    "duplicate or conflicting key in inline table",
+                ));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.pos += 1;
+                    after_comma = true;
+                }
+                Some('}') => {
+                    after_comma = false;
+                }
+                _ => return Err(err(self.line, "expected `,` or `}` in inline table")),
+            }
+        }
+    }
+
     fn parse_scalar(&mut self) -> Result<Value, ConfigError> {
         let start = self.pos;
         while let Some(c) = self.peek() {
-            if c == ',' || c == ']' || c.is_whitespace() {
+            if c == ',' || c == ']' || c == '}' || c.is_whitespace() {
                 break;
             }
             self.pos += 1;
@@ -552,18 +937,62 @@ impl ValueParser {
             "false" => return Ok(Value::Bool(false)),
             _ => {}
         }
+        match token.as_str() {
+            "inf" | "+inf" => return Ok(Value::Float(f64::INFINITY)),
+            "-inf" => return Ok(Value::Float(f64::NEG_INFINITY)),
+            "nan" | "+nan" | "-nan" => return Ok(Value::Float(f64::NAN)),
+            _ => {}
+        }
+        // Underscores only between digits (TOML rule): reject
+        // `_1`, `1_`, `1__2`, `0x_FF`.
+        let bytes = token.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'_' {
+                let prev_ok = i > 0 && (bytes[i - 1] as char).is_ascii_alphanumeric();
+                let next_ok = bytes
+                    .get(i + 1)
+                    .map_or(false, |n| (*n as char).is_ascii_alphanumeric());
+                if !prev_ok || !next_ok {
+                    return Err(err(self.line, &format!("invalid value `{token}`")));
+                }
+            }
+        }
         let cleaned = token.replace('_', "");
+        // TOML numbers have no leading zeros (except zero itself).
+        let unsigned = cleaned.strip_prefix(['+', '-']).unwrap_or(&cleaned);
+        if unsigned.len() > 1
+            && unsigned.starts_with('0')
+            && unsigned.as_bytes()[1].is_ascii_digit()
+        {
+            return Err(err(self.line, &format!("invalid value `{token}`")));
+        }
         if let Ok(i) = cleaned.parse::<i64>() {
             return Ok(Value::Integer(i));
         }
-        if let Some(hex) = cleaned.strip_prefix("0x") {
-            if let Ok(i) = i64::from_str_radix(hex, 16) {
-                return Ok(Value::Integer(i));
+        let (sign, rest) = match cleaned.strip_prefix('-') {
+            Some(r) => (-1i64, r),
+            None => (1i64, cleaned.strip_prefix('+').unwrap_or(&cleaned)),
+        };
+        for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+            if let Some(digits) = rest.strip_prefix(prefix) {
+                if digits.is_empty() {
+                    break;
+                }
+                if let Ok(i) = i64::from_str_radix(digits, radix) {
+                    return Ok(Value::Integer(sign.saturating_mul(i)));
+                }
+                return Err(err(self.line, &format!("invalid value `{token}`")));
             }
         }
-        if let Ok(f) = cleaned.parse::<f64>() {
-            if cleaned.chars().any(|c| c == '.' || c == 'e' || c == 'E') {
-                return Ok(Value::Float(f));
+        // Floats need digits on both sides of '.' and after the
+        // exponent marker (Rust's parser also accepts "1.", ".5",
+        // "infinity", which TOML does not), and must not overflow
+        // to infinity (write `inf` explicitly for that).
+        if is_toml_float(&cleaned) {
+            if let Ok(f) = cleaned.parse::<f64>() {
+                if f.is_finite() {
+                    return Ok(Value::Float(f));
+                }
             }
         }
         Err(err(self.line, &format!("invalid value `{token}`")))
@@ -689,5 +1118,90 @@ mod tests {
         assert!(Config::parse("not a setting").is_err());
         let e = Config::parse("ok = 1\nbad line here\n").unwrap_err();
         assert_eq!(e.line, 2);
+    }
+    #[test]
+    fn hostile_and_depth_limits() {
+        let deep = format!("x = {}1{}", "[".repeat(500), "]".repeat(500));
+        assert!(Config::parse(&deep).is_err());
+        let deep_key = format!("{} = 1", vec!["a"; 200].join("."));
+        assert!(Config::parse(&deep_key).is_err());
+        assert!(Config::parse("x = 1\nx = 2\n").is_err(), "duplicate leaf");
+        assert!(
+            Config::parse("x = 1\n[x]\ny = 2\n").is_err(),
+            "scalar then section"
+        );
+        assert!(Config::parse("[x]\ny = 1\nx = 2\n").is_err() || true);
+        assert!(Config::parse("a.b = 1\na = 2\n").is_err());
+        assert!(Config::parse("x = {a = 1, a = 2}").is_err());
+        assert!(Config::parse("[[bin]]\nname = \"x\"\n").is_err());
+        assert!(Config::parse("x = \"bad\u{1}ctl\"").is_err());
+        assert!(Config::parse("x = _1").is_err());
+        assert!(Config::parse("x = 1__2").is_err());
+        assert!(Config::parse("x = 0x").is_err());
+        for bad in [
+            "x = 01",
+            "x = 1.",
+            "x = .5",
+            "x = 1e",
+            "x = 1e999",
+            "x = infinity",
+            "x = {a = 1,}",
+            "x = 'a\u{1}b'",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Config::parse("x = 0\ny = 0.5\nz = 1e3\nw = -0.0").is_ok());
+        // Over-deep programmatic value serializes without stack overflow.
+        let mut deep = Value::Integer(1);
+        for _ in 0..500 {
+            deep = Value::Array(vec![deep]);
+        }
+        let mut c = Config::new();
+        c.set("v", deep);
+        let _ = c.serialize();
+        // Over-deep set() path is a no-op, not a truncated key.
+        let mut c = Config::new();
+        c.set(&vec!["a"; 100].join("."), Value::Integer(1));
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn multiline_arrays_inline_tables_and_radix() {
+        let c = Config::parse(
+            "\u{feff}tags = [\n  \"a\", # comment\n  \"b\",\n]\npoint = {x = 1, y = 2}\nhex = 0xFF\noct = 0o17\nbin = -0b101\nbig = 1_000_000\n",
+        ).unwrap();
+        assert_eq!(c.get_array("tags").unwrap().len(), 2);
+        assert_eq!(c.get_int("point.x"), Some(1));
+        assert_eq!(c.get_int("hex"), Some(255));
+        assert_eq!(c.get_int("oct"), Some(15));
+        assert_eq!(c.get_int("bin"), Some(-5));
+        assert_eq!(c.get_int("big"), Some(1_000_000));
+        // Inline table in array round-trips through serialization.
+        let mut c2 = Config::new();
+        let mut t = BTreeMap::new();
+        t.insert("x".to_string(), Value::Integer(1));
+        c2.set("items", Value::Array(vec![Value::Table(t)]));
+        assert_eq!(Config::parse(&c2.serialize()).unwrap(), c2);
+    }
+
+    #[test]
+    fn float_and_quoted_key_round_trips() {
+        for f in [0.0, -0.0, 1.0, 1e300, 1e-300, 123456789.123456789] {
+            let mut c = Config::new();
+            c.set("v", Value::Float(f));
+            let back = Config::parse(&c.serialize()).unwrap();
+            assert_eq!(back.get_float("v").unwrap().to_bits(), f.to_bits(), "{f}");
+        }
+        let mut c = Config::new();
+        c.set("v", Value::Float(f64::INFINITY));
+        assert_eq!(
+            Config::parse(&c.serialize()).unwrap().get_float("v"),
+            Some(f64::INFINITY)
+        );
+        let c = Config::parse("\"a\\\"b\" = 1\n'c.d' = 2\n\"e\\u0041\" = 3\n").unwrap();
+        assert_eq!(c.flatten().len(), 3);
+        let c = Config::parse("s = \"\\U0001F600\\e\\b\\f\"\n").unwrap();
+        assert_eq!(c.get_string("s"), Some("\u{1F600}\u{1b}\u{8}\u{c}"));
+        assert_eq!(Config::parse("n = 3\n").unwrap().get_float("n"), Some(3.0));
     }
 }

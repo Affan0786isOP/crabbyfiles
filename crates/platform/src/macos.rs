@@ -35,7 +35,7 @@
 //!   file URLs on the pasteboard; our own copy marker stays text.
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -184,7 +184,19 @@ fn rust_string(ns: Id) -> Option<String> {
         if p.is_null() {
             None
         } else {
-            Some(CStr::from_ptr(p).to_string_lossy().into_owned())
+            // Bounded scan: peer/AppKit strings must not be copied
+            // without limit. Over-cap strings are refused whole.
+            let mut len = 0usize;
+            while len <= crate::clipboard::MAX_CLIPBOARD_BYTES && *p.add(len) != 0 {
+                len += 1;
+            }
+            if len > crate::clipboard::MAX_CLIPBOARD_BYTES {
+                return None;
+            }
+            Some(
+                String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, len))
+                    .into_owned(),
+            )
         }
     }
 }
@@ -243,7 +255,7 @@ fn state() -> &'static Mutex<State> {
 }
 
 fn push(event: Event) {
-    state().lock().unwrap().queue.push_back(event);
+    crate::push_bounded(&mut state().lock().unwrap().queue, event);
 }
 
 fn modifiers_from_flags(flags: u64) -> Modifiers {
@@ -397,10 +409,13 @@ extern "C" fn imp_set_frame_size(this: Id, cmd: Sel, size: NSSize) {
     let mut st = state().lock().unwrap();
     if st.size != (w, h) {
         st.size = (w, h);
-        st.queue.push_back(Event::Resize {
-            width: w,
-            height: h,
-        });
+        crate::push_bounded(
+            &mut st.queue,
+            Event::Resize {
+                width: w,
+                height: h,
+            },
+        );
     }
 }
 
@@ -622,7 +637,7 @@ unsafe fn pasteboard_file_paths(pasteboard: Id) -> Vec<PathBuf> {
         return out;
     }
     let count: u64 = msg!(items, sel("count"), unsafe extern "C" fn(Id, Sel) -> u64);
-    for i in 0..count {
+    for i in 0..count.min(crate::dnd::MAX_DROP_PATHS as u64) {
         let item: Id = msg!(
             items,
             sel("objectAtIndex:"),
@@ -751,10 +766,9 @@ unsafe fn refresh_backing_scale(window: Id) {
     let mut st = state().lock().unwrap();
     if (scale.get() - st.scale.get()).abs() > 0.001 {
         st.scale = scale;
-        st.queue
-            .push_back(Event::ScaleChanged { scale: scale.get() });
+        crate::push_bounded(&mut st.queue, Event::ScaleChanged { scale: scale.get() });
         let (width, height) = st.size;
-        st.queue.push_back(Event::Resize { width, height });
+        crate::push_bounded(&mut st.queue, Event::Resize { width, height });
     }
 }
 
@@ -1479,12 +1493,11 @@ impl Window for MacWindow {
 
     fn present(&mut self, framebuffer: &[u32], width: u32, height: u32) {
         // ARGB8888 -> RGBA bytes for NSBitmapImageRep.
-        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-        for (i, px) in framebuffer
-            .iter()
-            .take((width as usize) * (height as usize))
-            .enumerate()
-        {
+        let Some(pixels) = crate::framebuffer_pixels(width, height, framebuffer.len()) else {
+            return;
+        };
+        let mut rgba = vec![0u8; pixels * 4];
+        for (i, px) in framebuffer.iter().take(pixels).enumerate() {
             rgba[i * 4] = (px >> 16) as u8;
             rgba[i * 4 + 1] = (px >> 8) as u8;
             rgba[i * 4 + 2] = *px as u8;
@@ -1514,7 +1527,7 @@ impl Window for MacWindow {
                 self.window,
                 sel("setTitle:"),
                 unsafe extern "C" fn(Id, Sel, Id),
-                nsstring(title)
+                nsstring(&crate::sanitize_window_title(title))
             );
         }
     }
@@ -1616,6 +1629,9 @@ impl Window for MacWindow {
     }
 
     fn set_clipboard_text(&mut self, text: String) {
+        if text.len() > crate::clipboard::MAX_CLIPBOARD_BYTES {
+            return;
+        }
         unsafe {
             let pb: Id = msg!(
                 cls("NSPasteboard"),
@@ -1691,7 +1707,10 @@ impl Window for MacWindow {
                         sel("bytes"),
                         unsafe extern "C" fn(Id, Sel) -> *const u8
                     );
-                    if len > 0 && !bytes.is_null() {
+                    if len > 0
+                        && len as usize <= crate::clipboard::MAX_CLIPBOARD_BYTES
+                        && !bytes.is_null()
+                    {
                         let vec = std::slice::from_raw_parts(bytes, len as usize).to_vec();
                         push(Event::PasteImage {
                             mime: mime.into(),
@@ -1736,7 +1755,7 @@ impl Window for MacWindow {
                 sel("array"),
                 unsafe extern "C" fn(Id, Sel) -> Id
             );
-            for path in paths {
+            for path in paths.iter().take(crate::dnd::MAX_DROP_PATHS) {
                 let url: Id = msg!(
                     cls("NSURL"),
                     sel("fileURLWithPath:"),
@@ -1809,6 +1828,12 @@ impl Window for MacWindow {
 
 /// NSWorkspace open: file/folder with its default handler.
 pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
+    if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty or NUL-bearing path",
+        ));
+    }
     unsafe {
         let workspace: Id = msg!(
             cls("NSWorkspace"),
@@ -1832,7 +1857,7 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
         } else {
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("NSWorkspace could not open {}", path.display()),
+                "NSWorkspace could not open the path".to_string(),
             ))
         }
     }
@@ -1840,6 +1865,8 @@ pub fn open_path(path: &std::path::Path) -> std::io::Result<()> {
 
 /// NSWorkspace open for an http(s) URL (system browser).
 pub fn open_url(url: &str) -> std::io::Result<()> {
+    crate::shell::validate_http_url(url)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     unsafe {
         let workspace: Id = msg!(
             cls("NSWorkspace"),
@@ -1904,16 +1931,36 @@ pub fn search_path_directory(directory: u64) -> Option<PathBuf> {
             0
         );
         let path: Id = msg!(url, sel("path"), unsafe extern "C" fn(Id, Sel) -> Id);
-        rust_string(path).map(PathBuf::from)
+        rust_string(path)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.as_os_str().len() <= 4096)
     }
 }
 
 pub fn home_directory() -> Option<PathBuf> {
-    unsafe { rust_string(NSHomeDirectory()).map(PathBuf::from) }
+    unsafe {
+        rust_string(NSHomeDirectory())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.as_os_str().len() <= 4096)
+    }
 }
 
 /// NSFileManager trashItemAtURL — the real macOS Trash.
 pub fn trash_paths(paths: &[PathBuf]) -> std::io::Result<()> {
+    if paths.len() > crate::shell::MAX_RECYCLE_PATHS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "too many paths to trash at once",
+        ));
+    }
+    for path in paths {
+        if path.as_os_str().is_empty() || path.parent().is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to trash an empty path or filesystem root",
+            ));
+        }
+    }
     unsafe {
         let fm: Id = msg!(
             cls("NSFileManager"),
@@ -1949,7 +1996,7 @@ pub fn trash_paths(paths: &[PathBuf]) -> std::io::Result<()> {
                 };
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
-                    format!("could not trash {}: {detail}", path.display()),
+                    format!("could not trash a path: {detail}"),
                 ));
             }
         }

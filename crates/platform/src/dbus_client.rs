@@ -30,6 +30,12 @@ use std::time::{Duration, Instant};
 
 /// Default timeout for a synchronous method call.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Caps on peer/env-supplied data: address strings, queued
+/// messages while waiting for a reply, and remote error text.
+pub const MAX_ADDRESS_BYTES: usize = 8192;
+pub const MAX_ADDRESSES: usize = 16;
+pub const MAX_QUEUED_MESSAGES: usize = 1024;
+pub const MAX_REMOTE_ERROR_BYTES: usize = 4096;
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -99,11 +105,11 @@ fn percent_decode(value: &str) -> Result<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = value
-                .get(i + 1..i + 3)
-                .ok_or_else(|| ClientError::InvalidAddress(format!("bad % escape in {value:?}")))?;
+            let hex = value.get(i + 1..i + 3).ok_or_else(|| {
+                ClientError::InvalidAddress("bad % escape in address value".into())
+            })?;
             let byte = u8::from_str_radix(hex, 16)
-                .map_err(|_| ClientError::InvalidAddress(format!("bad % escape in {value:?}")))?;
+                .map_err(|_| ClientError::InvalidAddress("bad % escape in address value".into()))?;
             out.push(byte);
             i += 3;
         } else {
@@ -111,23 +117,60 @@ fn percent_decode(value: &str) -> Result<String> {
             i += 1;
         }
     }
-    String::from_utf8(out)
-        .map_err(|_| ClientError::InvalidAddress(format!("address value {value:?} is not UTF-8")))
+    let decoded = String::from_utf8(out)
+        .map_err(|_| ClientError::InvalidAddress("address value is not UTF-8".into()))?;
+    if decoded.chars().any(|c| c.is_control()) {
+        return Err(ClientError::InvalidAddress(
+            "control character in address value".into(),
+        ));
+    }
+    Ok(decoded)
 }
 
 /// Parse a D-Bus address string such as
 /// `unix:path=/run/user/1000/bus,guid=...` or
 /// `unix:abstract=/tmp/dbus-XXXX,guid=...`.
 pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
+    if address.len() > MAX_ADDRESS_BYTES {
+        return Err(ClientError::InvalidAddress(
+            "address string too long".into(),
+        ));
+    }
     let mut out = Vec::new();
     for part in address.split(';') {
+        if out.len() >= MAX_ADDRESSES {
+            return Err(ClientError::InvalidAddress("too many bus addresses".into()));
+        }
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
         let (transport, params) = part
             .split_once(':')
-            .ok_or_else(|| ClientError::InvalidAddress(format!("{part:?} has no transport")))?;
+            .ok_or_else(|| ClientError::InvalidAddress("address has no transport".into()))?;
+        // Duplicate keys are ambiguous (first-wins previously let
+        // a crafted address hide the real path behind a decoy);
+        // malformed pairs and a bad guid are likewise refused.
+        // Error messages never echo the address (it can contain
+        // paths/credentials a user pasted into the env var).
+        let mut seen: Vec<&str> = Vec::new();
+        for pair in params.split(',').filter(|p| !p.is_empty()) {
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| ClientError::InvalidAddress("malformed address parameter".into()))?;
+            if seen.contains(&k) {
+                return Err(ClientError::InvalidAddress(
+                    "duplicate address parameter".into(),
+                ));
+            }
+            seen.push(k);
+            if k == "guid" {
+                let guid = percent_decode(v)?;
+                if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ClientError::InvalidAddress("bad guid in address".into()));
+                }
+            }
+        }
         let get = |key: &str| -> Result<Option<String>> {
             for pair in params.split(',') {
                 if let Some((k, v)) = pair.split_once('=') {
@@ -141,40 +184,57 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
         match transport {
             "unix" => {
                 if let Some(path) = get("path")? {
-                    out.push(BusAddress::UnixPath(PathBuf::from(path)));
+                    let path = PathBuf::from(path);
+                    if !path.is_absolute() {
+                        return Err(ClientError::InvalidAddress(
+                            "unix bus path must be absolute".into(),
+                        ));
+                    }
+                    out.push(BusAddress::UnixPath(path));
                 } else if let Some(name) = get("abstract")? {
+                    if name.is_empty() || name.len() > 107 {
+                        return Err(ClientError::InvalidAddress(
+                            "bad abstract socket name".into(),
+                        ));
+                    }
                     out.push(BusAddress::UnixAbstract(name));
                 } else if get("runtime")?.as_deref() == Some("yes") {
-                    let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
-                        ClientError::InvalidAddress(
-                            "unix:runtime=yes but XDG_RUNTIME_DIR is unset".into(),
-                        )
-                    })?;
+                    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+                        .filter(|d| PathBuf::from(d).is_absolute())
+                        .ok_or_else(|| {
+                            ClientError::InvalidAddress(
+                                "unix:runtime=yes but XDG_RUNTIME_DIR is unset or relative".into(),
+                            )
+                        })?;
                     out.push(BusAddress::UnixPath(PathBuf::from(dir).join("bus")));
                 } else {
-                    return Err(ClientError::Unsupported(format!(
-                        "unix address {part:?} without path/abstract/runtime"
-                    )));
+                    return Err(ClientError::Unsupported(
+                        "unix address without path/abstract/runtime".into(),
+                    ));
                 }
             }
             "tcp" => {
                 let host = get("host")?.ok_or_else(|| {
-                    ClientError::InvalidAddress(format!("tcp address {part:?} without host"))
+                    ClientError::InvalidAddress("tcp address without host".into())
                 })?;
+                if host.is_empty()
+                    || host.len() > 255
+                    || host.chars().any(|c| c.is_whitespace() || c.is_control())
+                {
+                    return Err(ClientError::InvalidAddress("bad tcp host".into()));
+                }
                 let port = get("port")?
-                    .ok_or_else(|| {
-                        ClientError::InvalidAddress(format!("tcp address {part:?} without port"))
-                    })?
+                    .ok_or_else(|| ClientError::InvalidAddress("tcp address without port".into()))?
                     .parse::<u16>()
-                    .map_err(|_| {
-                        ClientError::InvalidAddress(format!("bad tcp port in {part:?}"))
-                    })?;
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| ClientError::InvalidAddress("bad tcp port".into()))?;
                 out.push(BusAddress::Tcp { host, port });
             }
-            other => {
-                return Err(ClientError::Unsupported(format!(
-                    "D-Bus transport {other:?}"
-                )))
+            _ => {
+                return Err(ClientError::Unsupported(
+                    "unsupported D-Bus transport".into(),
+                ))
             }
         }
     }
@@ -189,11 +249,19 @@ pub fn parse_bus_addresses(address: &str) -> Result<Vec<BusAddress>> {
 pub fn session_bus_addresses() -> Result<Vec<BusAddress>> {
     if let Some(addr) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
         if !addr.is_empty() {
-            return parse_bus_addresses(&addr.to_string_lossy());
+            // Non-UTF8 env is refused, not lossily rewritten into
+            // a different socket path.
+            let addr = addr.into_string().map_err(|_| {
+                ClientError::InvalidAddress("DBUS_SESSION_BUS_ADDRESS is not UTF-8".into())
+            })?;
+            return parse_bus_addresses(&addr);
         }
     }
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return Ok(vec![BusAddress::UnixPath(PathBuf::from(dir).join("bus"))]);
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() {
+            return Ok(vec![BusAddress::UnixPath(dir.join("bus"))]);
+        }
     }
     Err(ClientError::InvalidAddress(
         "DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are both unset".into(),
@@ -293,7 +361,25 @@ impl Connection {
                 }
             }
             BusAddress::Tcp { host, port } => {
-                Stream::Tcp(TcpStream::connect((host.as_str(), *port))?)
+                // Bounded connect: a routable-but-silent host must
+                // not hang startup for the OS TCP timeout (minutes).
+                use std::net::ToSocketAddrs;
+                let mut last_err = None;
+                let mut stream = None;
+                for addr in (host.as_str(), *port).to_socket_addrs()?.take(8) {
+                    match TcpStream::connect_timeout(&addr, DEFAULT_CALL_TIMEOUT) {
+                        Ok(s) => {
+                            stream = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Stream::Tcp(stream.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "tcp host resolved to nothing")
+                    })
+                })?)
             }
         };
         Self::from_stream(stream)
@@ -334,8 +420,9 @@ impl Connection {
                     mechanisms.join(" ")
                 )));
             }
-            dbus::AuthReply::Error(message) => {
-                return Err(ClientError::Auth(format!("bus replied ERROR {message}")));
+            dbus::AuthReply::Error(_message) => {
+                // Peer-supplied text is not echoed into errors/logs.
+                return Err(ClientError::Auth("bus replied ERROR".into()));
             }
             other => {
                 return Err(ClientError::Auth(format!(
@@ -388,7 +475,9 @@ impl Connection {
             &[],
         )?;
         match values.into_iter().next() {
-            Some(Value::String(name)) => {
+            Some(Value::String(name))
+                if dbus::validate_bus_name(&name).is_ok() && name.starts_with(':') =>
+            {
                 self.unique_name = name;
                 Ok(())
             }
@@ -501,6 +590,11 @@ impl Connection {
                 MessageType::MethodReturn | MessageType::Error
             ) && incoming.fields.reply_serial == Some(serial);
             if !is_reply {
+                if self.inbox.len() >= MAX_QUEUED_MESSAGES {
+                    return Err(ClientError::Codec(dbus::Error::InvalidMessage(
+                        "peer flooded queued messages while awaiting reply".into(),
+                    )));
+                }
                 self.inbox.push_back(incoming);
                 continue;
             }
@@ -512,7 +606,16 @@ impl Connection {
                     .clone()
                     .unwrap_or_else(|| "org.freedesktop.DBus.Error.Failed".into());
                 let message = match values.into_iter().next() {
-                    Some(Value::String(s)) => s,
+                    Some(Value::String(s)) => {
+                        let mut out = String::new();
+                        for c in s.chars().filter(|c| !c.is_control()) {
+                            if out.len() + c.len_utf8() > MAX_REMOTE_ERROR_BYTES {
+                                break;
+                            }
+                            out.push(c);
+                        }
+                        out
+                    }
                     _ => String::new(),
                 };
                 return Err(ClientError::Remote { name, message });
@@ -572,6 +675,28 @@ impl Connection {
                         return Ok(Some(message));
                     }
                     Err(dbus::Error::Truncated) => {
+                        // Fail fast on declared lengths instead of
+                        // buffering up to 128 MiB from a hostile peer
+                        // before discovering the message is absurd.
+                        if self.buf.len() >= 16 {
+                            let endian = self.buf[0];
+                            let read_u32 = |off: usize| -> u32 {
+                                let b: [u8; 4] = self.buf[off..off + 4].try_into().unwrap();
+                                if endian == b'B' {
+                                    u32::from_be_bytes(b)
+                                } else {
+                                    u32::from_le_bytes(b)
+                                }
+                            };
+                            let body_len = read_u32(4) as usize;
+                            let header_len = read_u32(12) as usize;
+                            if header_len > dbus::MAX_HEADER_LEN || body_len > dbus::MAX_MESSAGE_LEN
+                            {
+                                return Err(ClientError::Codec(dbus::Error::InvalidMessage(
+                                    "declared message length implausible".into(),
+                                )));
+                            }
+                        }
                         if self.buf.len() > dbus::MAX_MESSAGE_LEN {
                             return Err(ClientError::Codec(dbus::Error::InvalidMessage(
                                 "message exceeds 128 MiB".into(),
@@ -612,11 +737,17 @@ mod tests {
     #[test]
     fn parse_addresses() {
         assert_eq!(
-            parse_bus_addresses("unix:path=/run/user/1000/bus,guid=abc").unwrap(),
+            parse_bus_addresses(
+                "unix:path=/run/user/1000/bus,guid=0123456789abcdef0123456789abcdef"
+            )
+            .unwrap(),
             vec![BusAddress::UnixPath(PathBuf::from("/run/user/1000/bus"))]
         );
         assert_eq!(
-            parse_bus_addresses("unix:abstract=/tmp/dbus-XyZ,guid=abc").unwrap(),
+            parse_bus_addresses(
+                "unix:abstract=/tmp/dbus-XyZ,guid=0123456789abcdef0123456789abcdef"
+            )
+            .unwrap(),
             vec![BusAddress::UnixAbstract("/tmp/dbus-XyZ".into())]
         );
         // Percent-encoded path and multiple addresses.
@@ -751,7 +882,9 @@ mod tests {
             let mut writer = server;
             let mut line = Vec::new();
             reader.read_until(b'\n', &mut line).unwrap();
-            writer.write_all(b"OK aabbcc\r\n").unwrap();
+            writer
+                .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                .unwrap();
             line.clear();
             reader.read_until(b'\n', &mut line).unwrap();
             let mut buf = Vec::new();
@@ -855,5 +988,32 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "Ping never arrived");
         }
+    }
+
+    #[test]
+    fn hostile_bus_addresses_rejected() {
+        for bad in [
+            "unix:path=relative/bus",
+            "unix:path=/run/bus,path=/etc/passwd",
+            "unix:abstract=",
+            "unix:path=/run/bus,guid=xyz",
+            "tcp:host=,port=1234",
+            "tcp:host=example.com,port=0",
+            "tcp:host=exa mple.com,port=1234",
+            "unix:path=/run/%00bus",
+            "unix:path",
+            "nonce-tcp:host=x,port=1",
+        ] {
+            assert!(parse_bus_addresses(bad).is_err(), "{bad}");
+        }
+        assert!(parse_bus_addresses(&"unix:path=/x;".repeat(100)).is_err());
+        assert!(parse_bus_addresses(&"x".repeat(MAX_ADDRESS_BYTES + 1)).is_err());
+        // Errors never echo the address contents.
+        let err = parse_bus_addresses("unix:path=relative/secret-token").unwrap_err();
+        assert!(!format!("{err}").contains("secret-token"));
+        assert!(parse_bus_addresses(
+            "unix:path=/run/user/1000/bus,guid=0123456789abcdef0123456789abcdef"
+        )
+        .is_ok());
     }
 }

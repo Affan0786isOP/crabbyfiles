@@ -28,6 +28,22 @@ use crate::font::{Font, GlyphId};
 use crate::segment::graphemes;
 use crate::shaping::{ShapedGlyph, Shaper};
 
+/// Scan/load caps: a font directory is user-controlled input; a
+/// symlink cycle or a multi-GB "font" must not hang/OOM startup.
+pub const MAX_SCAN_DEPTH: usize = 12;
+pub const MAX_SCAN_FILES: usize = 50_000;
+pub const MAX_FONT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_FACES: usize = 8192;
+const MAX_RESOLVE_CACHE: usize = 8192;
+
+fn read_font_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FONT_FILE_BYTES {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
 /// One probed font face (a plain file, or one face of a collection).
 pub struct FontFace {
     pub path: PathBuf,
@@ -59,7 +75,7 @@ impl FontFace {
     /// Load (once) and return the font + its shaper.
     pub fn load(&mut self) -> Option<(&Font, &Shaper)> {
         if self.loaded.is_none() {
-            let bytes = std::fs::read(&self.path).ok()?;
+            let bytes = read_font_file(&self.path)?;
             let font = Font::load_face(bytes, self.index).ok()?;
             let shaper = Shaper::from_font(&font);
             self.loaded = Some((font, shaper));
@@ -120,19 +136,56 @@ impl FontDatabase {
     /// `.ttc` collection contributes one face per loadable member).
     /// Returns how many faces were added (0 for corrupt files).
     pub fn add_file(&mut self, path: &Path) -> usize {
-        let Ok(bytes) = std::fs::read(path) else {
+        let Some(bytes) = read_font_file(path) else {
             return 0;
         };
+        self.add_faces_from(bytes, path.to_path_buf(), false)
+    }
+
+    /// Register faces from in-memory bytes (embedded fonts, tests).
+    /// `label` is used as the face path; the parsed faces are kept
+    /// loaded, so shaping works even though no such file exists.
+    pub fn add_bytes(&mut self, bytes: Vec<u8>, label: &Path) -> usize {
+        if bytes.len() as u64 > MAX_FONT_FILE_BYTES {
+            return 0;
+        }
+        self.add_faces_from(bytes, label.to_path_buf(), true)
+    }
+
+    fn add_faces_from(&mut self, bytes: Vec<u8>, path: PathBuf, retain: bool) -> usize {
         let mut added = 0;
         for font in Font::load_faces(bytes) {
+            if self.faces.len() >= MAX_FACES {
+                break;
+            }
+            // Same file+face registered twice (overlapping scan
+            // dirs) adds nothing but resolution cost.
+            if self
+                .faces
+                .iter()
+                .any(|f| f.path == path && f.index == font.face_index())
+            {
+                continue;
+            }
+            let family = font.family_name();
+            let coverage = font.coverage();
+            let is_color_bitmap = font.is_color_bitmap();
+            let is_variable = font.is_variable();
+            let index = font.face_index();
+            let loaded = if retain {
+                let shaper = Shaper::from_font(&font);
+                Some((font, shaper))
+            } else {
+                None
+            };
             self.faces.push(FontFace {
-                path: path.to_path_buf(),
-                index: font.face_index(),
-                family: font.family_name(),
-                coverage: font.coverage(),
-                is_color_bitmap: font.is_color_bitmap(),
-                is_variable: font.is_variable(),
-                loaded: None,
+                path: path.clone(),
+                index,
+                family,
+                coverage,
+                is_color_bitmap,
+                is_variable,
+                loaded,
             });
             added += 1;
         }
@@ -142,22 +195,52 @@ impl FontDatabase {
         added
     }
 
+    pub fn clear(&mut self) {
+        self.faces.clear();
+        self.resolve_cache.clear();
+    }
+
+    /// Faces whose coverage includes `ch` (before exact verification).
+    pub fn covering_faces(&self, ch: char) -> Vec<usize> {
+        self.faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.covers(ch as u32))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     /// Recursively scan a directory for `.ttf`/`.otf`/`.ttc`/`.otc`
     /// files.
     /// Returns how many faces were added.
     pub fn scan_dir(&mut self, dir: &Path) -> usize {
         let mut added = 0;
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(current) = stack.pop() {
+        let mut seen_files = 0usize;
+        // Canonical visited set: symlinked font directories are
+        // followed (common on Linux), cycles are not.
+        let mut visited: std::collections::HashSet<PathBuf> = Default::default();
+        let mut stack = vec![(dir.to_path_buf(), 0usize)];
+        while let Some((current, depth)) = stack.pop() {
+            if depth > MAX_SCAN_DEPTH || seen_files >= MAX_SCAN_FILES {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&current) {
+                if !visited.insert(canon) {
+                    continue;
+                }
+            }
             let Ok(entries) = std::fs::read_dir(&current) else {
                 continue;
             };
-            let mut paths: Vec<PathBuf> =
-                entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            paths.sort();
-            for path in paths {
+            let mut entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            entries.sort_by_key(|e| e.path());
+            for entry in entries {
+                if seen_files >= MAX_SCAN_FILES {
+                    break;
+                }
+                let path = entry.path();
                 if path.is_dir() {
-                    stack.push(path);
+                    stack.push((path, depth + 1));
                 } else if path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -167,6 +250,7 @@ impl FontDatabase {
                             .any(|ext| e.eq_ignore_ascii_case(ext))
                     })
                 {
+                    seen_files += 1;
                     added += self.add_file(&path);
                 }
             }
@@ -221,6 +305,9 @@ impl FontDatabase {
                 break;
             }
         }
+        if self.resolve_cache.len() >= MAX_RESOLVE_CACHE {
+            self.resolve_cache.clear();
+        }
         self.resolve_cache.insert(ch, result);
         result
     }
@@ -237,7 +324,9 @@ impl FontDatabase {
         for cluster in graphemes(text) {
             let start = byte;
             byte += cluster.len();
-            let face = self.resolve_cluster(cluster);
+            let face = self
+                .resolve_cluster(cluster)
+                .or_else(|| (!self.faces.is_empty()).then_some(0));
             match assignments.last_mut() {
                 Some(last) if Some(last.0) == face && last.2 == start => {
                     last.2 = byte;
@@ -298,8 +387,20 @@ impl FontDatabase {
                 .map(|(i, _)| i)
                 .collect();
             candidates.sort_by_key(|&i| (self.preference_rank(&self.faces[i]), i));
-            if let Some(&idx) = candidates.first() {
-                return Some(idx);
+            for idx in candidates {
+                // Coverage ranges can over-report; verify exactly.
+                let exact =
+                    self.faces
+                        .get_mut(idx)
+                        .and_then(|f| f.load())
+                        .map_or(false, |(font, _)| {
+                            chars
+                                .iter()
+                                .all(|&c| matches!(c, '\u{200D}' | '\u{FE0F}') || font.has_glyph(c))
+                        });
+                if exact {
+                    return Some(idx);
+                }
             }
         }
         chars.first().and_then(|&c| self.resolve(c))
@@ -308,6 +409,9 @@ impl FontDatabase {
     /// Total shaped width in pixels, summing runs (each scaled by its
     /// own units-per-em).
     pub fn measure(&mut self, text: &str, pixel_size: f32) -> f32 {
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
+            return 0.0;
+        }
         let runs = self.shape(text);
         let mut total = 0.0;
         for run in runs {
@@ -376,8 +480,13 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(home).join(".local/share/fonts"));
         }
     }
-    dirs.dedup();
-    dirs
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        if !unique.contains(&dir) {
+            unique.push(dir);
+        }
+    }
+    unique
 }
 
 /// `<entry>/fonts` for each absolute entry of an `XDG_DATA_DIRS`
@@ -400,16 +509,44 @@ pub fn fontconfig_dirs_from_conf(
     xdg_data_home: Option<&str>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut rest = xml;
+    // Strip XML comments so commented-out <dir> entries stay out.
+    let mut cleaned = String::with_capacity(xml.len());
+    let mut rest0 = xml;
+    while let Some(start) = rest0.find("<!--") {
+        cleaned.push_str(&rest0[..start]);
+        match rest0[start..].find("-->") {
+            Some(end) => rest0 = &rest0[start + end + 3..],
+            None => {
+                rest0 = "";
+                break;
+            }
+        }
+    }
+    cleaned.push_str(rest0);
+    let mut rest = cleaned.as_str();
     while let Some(start) = rest.find("<dir") {
+        // "<directory" etc. are not fontconfig dir elements.
+        let after = &rest[start + 4..];
+        if after
+            .chars()
+            .next()
+            .map_or(false, |c| c.is_ascii_alphanumeric())
+        {
+            rest = after;
+            continue;
+        }
         rest = &rest[start + 4..];
         let Some(tag_end) = rest.find('>') else { break };
         let attrs = &rest[..tag_end];
         rest = &rest[tag_end + 1..];
+        if attrs.trim_end().ends_with('/') {
+            continue; // self-closing <dir/> carries no path
+        }
         let Some(end) = rest.find("</dir>") else {
             break;
         };
-        let raw = rest[..end].trim();
+        let raw_owned = xml_unescape(rest[..end].trim());
+        let raw = raw_owned.as_str();
         rest = &rest[end + 6..];
         if raw.is_empty() {
             continue;
@@ -434,6 +571,46 @@ pub fn fontconfig_dirs_from_conf(
             }
         }
     }
+    out
+}
+
+fn xml_unescape(s: &str) -> String {
+    let s = s
+        .strip_prefix("<![CDATA[")
+        .and_then(|t| t.strip_suffix("]]>"))
+        .unwrap_or(s);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let Some(semi) = rest[amp..].find(';') else {
+            break;
+        };
+        let entity = &rest[amp + 1..amp + semi];
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "amp" => Some('&'),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[amp + semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[amp + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -640,7 +817,7 @@ pub fn discover_font_in_dirs(dirs: &[PathBuf], kind: FontKind) -> Option<Font> {
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     candidates.dedup_by(|a, b| a.1 == b.1);
     for (_, path) in candidates.into_iter().take(64) {
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(bytes) = read_font_file(&path) else {
             continue;
         };
         for font in Font::load_faces(bytes) {
@@ -658,8 +835,13 @@ pub fn discover_font_in_dirs(dirs: &[PathBuf], kind: FontKind) -> Option<Font> {
 fn discovery_dirs() -> Vec<PathBuf> {
     if let Ok(value) = std::env::var("CRABBY_FONT_DIRS") {
         if !value.trim().is_empty() {
+            let sep = if cfg!(target_os = "windows") {
+                ';'
+            } else {
+                ':'
+            };
             return value
-                .split(':')
+                .split(sep)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect();
@@ -960,6 +1142,55 @@ mod tests {
                 PathBuf::from("/home/zelenin/.fonts"),
                 PathBuf::from("/home/zelenin/extra-fonts"),
             ]
+        );
+    }
+    #[test]
+    fn fontconfig_entities_comments_and_dedup() {
+        let xml = "<!-- <dir>/nope</dir> --><dir>/usr/share/fonts</dir>\
+                   <dir>/a&amp;b/fonts</dir><directory>/no</directory>\
+                   <dir prefix=\"xdg\">fonts</dir><dir>~/myfonts</dir>";
+        let dirs = fontconfig_dirs_from_conf(xml, Some("/home/u"), None);
+        assert!(dirs.contains(&PathBuf::from("/usr/share/fonts")));
+        assert!(dirs.contains(&PathBuf::from("/a&b/fonts")));
+        assert!(!dirs.iter().any(|d| d.to_string_lossy().contains("nope")));
+        assert!(dirs.contains(&PathBuf::from("/home/u/.local/share/fonts")));
+        assert!(dirs.contains(&PathBuf::from("/home/u/myfonts")));
+    }
+
+    #[test]
+    fn embedded_font_database_round_trip() {
+        let mut db = FontDatabase::new();
+        let bytes = include_bytes!("../assets/crabby-fallback-sans.ttf").to_vec();
+        // Write to a temp file so lazy load works, register twice:
+        // dedup keeps one face.
+        let dir = std::env::temp_dir().join(format!("crabby-fallback-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("embedded.ttf");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(db.add_file(&path), 1);
+        assert_eq!(db.add_file(&path), 0);
+        assert_eq!(db.face_count(), 1);
+        assert_eq!(db.resolve('A'), Some(0));
+        let runs = db.shape("Hello");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].glyphs.len(), 5);
+        assert!(db.measure("Hello", 16.0) > 0.0);
+        assert!(!db.covering_faces('A').is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        // add_bytes keeps faces loaded: no file at the label path.
+        let mut db = FontDatabase::new();
+        let bytes = include_bytes!("../assets/crabby-fallback-sans.ttf").to_vec();
+        assert_eq!(db.add_bytes(bytes, Path::new("embedded-label")), 1);
+        assert_eq!(db.shape("Hello")[0].glyphs.len(), 5);
+        assert!(db.measure("Hello", f32::NAN) == 0.0);
+        let dirs = fontconfig_dirs_from_conf(
+            "<dir/><dir>/a&#38;b</dir><dir><![CDATA[/cdata/fonts]]></dir>",
+            Some("/home/u"),
+            None,
+        );
+        assert_eq!(
+            dirs,
+            vec![PathBuf::from("/a&b"), PathBuf::from("/cdata/fonts")]
         );
     }
 }

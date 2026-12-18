@@ -1,0 +1,848 @@
+//! Native X11/EWMH window enumerator (Leap 8): the in-guest
+//! display-protocol enumerator the windows seam was missing.
+//!
+//! Until now the feed file was produced by piping an external
+//! enumerator (`wmctrl -l`, `swaymsg`, `hyprctl`) through
+//! [`crate::window_feed`]. This module speaks the X11 wire
+//! protocol directly over the display's Unix socket — pure
+//! std, no spawn, no libX11 — and reads the EWMH properties a
+//! window manager maintains: `_NET_CLIENT_LIST` for the window
+//! set, `_NET_ACTIVE_WINDOW` for focus (real focus, which
+//! `wmctrl -l` cannot report), `_NET_WM_NAME`/`WM_NAME` for
+//! titles. Hidden (minimized) windows and desktop/dock window
+//! types are skipped, matching the Sway/Hyprland producers.
+//!
+//! Honesty rules:
+//! - Local displays only (`:0`, `unix/:0`). A TCP display is
+//!   refused by name, never silently dialled.
+//! - `MIT-MAGIC-COOKIE-1` auth comes from `$XAUTHORITY` or
+//!   `~/.Xauthority` (bounded regular-file read); the cookie
+//!   is never printed or logged.
+//! - No EWMH client list means the WM does not maintain one:
+//!   that is an error naming the gap, not an empty desktop.
+//! - Every read is bounded and timed; a hostile or broken
+//!   server can refuse or stall the enumeration, never hang
+//!   it or grow it without limit.
+//! - Untitled windows are skipped (the protocol requires a
+//!   title); titles are sanitized exactly like the piped
+//!   producers.
+
+use crate::guest_agent::MAX_WINDOWS;
+use crate::guest_agent_daemon::GuestWindow;
+use crate::window_feed::{sanitize_title, validate_windows};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+
+/// Default per-read timeout for the X connection.
+pub const DEFAULT_X11_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MAX_XAUTHORITY_BYTES: usize = 1024 * 1024;
+const MAX_SETUP_BYTES: usize = 1024 * 1024;
+const MAX_TITLE_READ_BYTES: u32 = 4096;
+const MAX_ATOM_LIST: u32 = 64;
+
+// Predefined atoms (X11 protocol appendix).
+#[cfg(test)]
+const XA_ATOM: u32 = 4;
+const XA_STRING: u32 = 31;
+#[cfg(test)]
+const XA_WINDOW: u32 = 33;
+const XA_WM_NAME: u32 = 39;
+
+const OP_INTERN_ATOM: u8 = 16;
+const OP_GET_PROPERTY: u8 = 20;
+
+/// A parsed local display name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct X11Display {
+    pub number: u32,
+    pub screen: usize,
+    pub socket: PathBuf,
+}
+
+/// Parse a `DISPLAY` value. Only local Unix-socket displays
+/// (`:N`, `unix/:N`, optional `.screen`) are supported; a
+/// named host would mean TCP, which this enumerator refuses
+/// rather than dials.
+pub fn parse_display(spec: &str) -> Result<X11Display, String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("DISPLAY is empty".into());
+    }
+    let (host, rest) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("DISPLAY {spec:?} has no ':' separator"))?;
+    if !host.is_empty() && host != "unix" && host != "unix/" {
+        return Err(format!(
+            "DISPLAY {spec:?} names host {host:?}; only local Unix-socket \
+             displays (:N) are enumerated, TCP displays are refused"
+        ));
+    }
+    let (number, screen) = match rest.split_once('.') {
+        Some((n, s)) => (n, s),
+        None => (rest, "0"),
+    };
+    let number: u32 = number
+        .parse()
+        .map_err(|_| format!("DISPLAY {spec:?} has a non-numeric display number"))?;
+    if number > 999 {
+        return Err(format!(
+            "DISPLAY {spec:?} display number is implausibly large"
+        ));
+    }
+    let screen: usize = screen
+        .parse()
+        .map_err(|_| format!("DISPLAY {spec:?} has a non-numeric screen"))?;
+    if screen > 63 {
+        return Err(format!("DISPLAY {spec:?} screen is implausibly large"));
+    }
+    Ok(X11Display {
+        number,
+        screen,
+        socket: PathBuf::from(format!("/tmp/.X11-unix/X{number}")),
+    })
+}
+
+/// Read the `MIT-MAGIC-COOKIE-1` for `display_number` from an
+/// Xauthority file. `Ok(None)` when the file is absent or has
+/// no matching entry (the server may still accept the
+/// connection); malformed or oversized files are errors, and
+/// the cookie bytes are never included in any message.
+pub fn read_xauthority_cookie(
+    path: &Path,
+    display_number: u32,
+    hostname: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let bytes = match read_bounded_regular(path, MAX_XAUTHORITY_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    parse_xauthority(&bytes, display_number, hostname)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn parse_xauthority(
+    bytes: &[u8],
+    display_number: u32,
+    hostname: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    // Xauthority fields are big-endian CARD16 lengths.
+    let mut pos = 0usize;
+    let field = |bytes: &[u8], pos: &mut usize| -> Result<Vec<u8>, String> {
+        if bytes.len() - *pos < 2 {
+            return Err("truncated Xauthority entry".into());
+        }
+        let len = u16::from_be_bytes([bytes[*pos], bytes[*pos + 1]]) as usize;
+        *pos += 2;
+        if bytes.len() - *pos < len {
+            return Err("truncated Xauthority entry".into());
+        }
+        let out = bytes[*pos..*pos + len].to_vec();
+        *pos += len;
+        Ok(out)
+    };
+    let want_number = display_number.to_string();
+    while pos < bytes.len() {
+        if bytes.len() - pos < 2 {
+            return Err("truncated Xauthority entry".into());
+        }
+        let family = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+        pos += 2;
+        let address = field(bytes, &mut pos)?;
+        let number = field(bytes, &mut pos)?;
+        let name = field(bytes, &mut pos)?;
+        let data = field(bytes, &mut pos)?;
+        // FamilyLocal (256) entries are keyed by hostname,
+        // FamilyWild (65535) matches anything.
+        let family_ok = family == 65535
+            || (family == 256
+                && match hostname {
+                    Some(h) => address == h.as_bytes(),
+                    None => true,
+                });
+        if family_ok && number == want_number.as_bytes() && name == b"MIT-MAGIC-COOKIE-1" {
+            if data.is_empty() || data.len() > 64 {
+                return Err("MIT-MAGIC-COOKIE-1 entry has an implausible length".into());
+            }
+            return Ok(Some(data));
+        }
+    }
+    Ok(None)
+}
+
+fn read_bounded_regular(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc_o_nonblock())
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        let mut buf = Vec::new();
+        Read::by_ref(&mut file)
+            .take(cap as u64 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > cap {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "file over size cap",
+            ));
+        }
+        Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, cap);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "X11 enumeration is Unix-only",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn libc_o_nonblock() -> i32 {
+    // O_NONBLOCK on Linux; the crate is dependency-free, and
+    // this matches the value the rest of the tree uses.
+    0o4000
+}
+
+/// Enumerate windows on the display named by `spec` (a
+/// `DISPLAY` value), reading auth from `$XAUTHORITY` or
+/// `~/.Xauthority`.
+#[cfg(unix)]
+pub fn enumerate_x11_windows(spec: &str) -> Result<Vec<GuestWindow>, String> {
+    let display = parse_display(spec)?;
+    let auth_path = std::env::var_os("XAUTHORITY")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".Xauthority")));
+    let hostname = read_bounded_regular(Path::new("/etc/hostname"), 256)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cookie = match &auth_path {
+        Some(path) => read_xauthority_cookie(path, display.number, hostname.as_deref())?,
+        None => None,
+    };
+    enumerate_x11_windows_at(
+        &display.socket,
+        display.screen,
+        cookie.as_deref(),
+        DEFAULT_X11_TIMEOUT,
+    )
+}
+
+#[cfg(not(unix))]
+pub fn enumerate_x11_windows(_spec: &str) -> Result<Vec<GuestWindow>, String> {
+    Err("X11 enumeration is only available on Unix guests".into())
+}
+
+/// Enumerate windows over an already-located X socket. Split
+/// from [`enumerate_x11_windows`] so tests can point it at a
+/// fixture server.
+#[cfg(unix)]
+pub fn enumerate_x11_windows_at(
+    socket: &Path,
+    screen: usize,
+    cookie: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Vec<GuestWindow>, String> {
+    let stream = UnixStream::connect(socket)
+        .map_err(|e| format!("cannot connect to X display {}: {e}", socket.display()))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("cannot set X read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("cannot set X write timeout: {e}"))?;
+    let mut conn = XConn { stream, seq: 0 };
+    let root = conn.handshake(cookie, screen)?;
+    conn.enumerate(root)
+}
+
+#[cfg(unix)]
+struct XConn {
+    stream: UnixStream,
+    seq: u32,
+}
+
+#[cfg(unix)]
+impl XConn {
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.stream
+            .write_all(bytes)
+            .map_err(|e| format!("X write failed: {e}"))
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        self.stream
+            .read_exact(buf)
+            .map_err(|e| format!("X read failed: {e}"))
+    }
+
+    /// Connection setup; returns the root window of `screen`.
+    fn handshake(&mut self, cookie: Option<&[u8]>, screen: usize) -> Result<u32, String> {
+        let (name, data): (&[u8], &[u8]) = match cookie {
+            Some(c) => (b"MIT-MAGIC-COOKIE-1", c),
+            None => (b"", b""),
+        };
+        let mut req = Vec::with_capacity(12 + pad4(name.len()) + pad4(data.len()));
+        req.push(b'l'); // little-endian
+        req.push(0);
+        req.extend_from_slice(&11u16.to_le_bytes());
+        req.extend_from_slice(&0u16.to_le_bytes());
+        req.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        req.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        req.extend_from_slice(&[0, 0]);
+        req.extend_from_slice(name);
+        req.resize(req.len() + pad4(name.len()) - name.len(), 0);
+        req.extend_from_slice(data);
+        req.resize(req.len() + pad4(data.len()) - data.len(), 0);
+        self.write_all(&req)?;
+
+        let mut head = [0u8; 8];
+        self.read_exact(&mut head)?;
+        let extra_len = u16::from_le_bytes([head[6], head[7]]) as usize * 4;
+        if extra_len > MAX_SETUP_BYTES {
+            return Err("X setup reply is implausibly large".into());
+        }
+        let mut extra = vec![0u8; extra_len];
+        self.read_exact(&mut extra)?;
+        match head[0] {
+            1 => parse_setup_roots(&extra, screen),
+            0 => {
+                let reason_len = head[1] as usize;
+                let reason = String::from_utf8_lossy(&extra[..reason_len.min(extra.len())]);
+                Err(format!("X display refused the connection: {reason}"))
+            }
+            2 => Err("X display requires further authentication".into()),
+            other => Err(format!("X display sent unknown setup status {other}")),
+        }
+    }
+
+    /// Send a request and return its 32-byte reply plus any
+    /// additional data. Events interleaved before the reply
+    /// are skipped (bounded); error replies are errors.
+    fn request(&mut self, req: &[u8]) -> Result<(u8, Vec<u8>), String> {
+        self.seq = self.seq.wrapping_add(1);
+        let want_seq = (self.seq & 0xffff) as u16;
+        self.write_all(req)?;
+        for _ in 0..1024 {
+            let mut head = [0u8; 32];
+            self.read_exact(&mut head)?;
+            let seq = u16::from_le_bytes([head[2], head[3]]);
+            match head[0] {
+                1 => {
+                    if seq != want_seq {
+                        return Err(format!(
+                            "X reply sequence {seq} does not match request {want_seq}"
+                        ));
+                    }
+                    let extra_len =
+                        u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
+                    if extra_len > MAX_SETUP_BYTES {
+                        return Err("X reply is implausibly large".into());
+                    }
+                    let mut body = head.to_vec();
+                    let start = body.len();
+                    body.resize(start + extra_len, 0);
+                    self.read_exact(&mut body[start..])?;
+                    return Ok((head[1], body));
+                }
+                0 => {
+                    return Err(format!(
+                        "X error {} on request opcode {}",
+                        head[1], head[10]
+                    ));
+                }
+                35 => {
+                    // GenericEvent: length field counts extra
+                    // 4-byte units beyond the 32-byte head.
+                    let extra_len =
+                        u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
+                    if extra_len > MAX_SETUP_BYTES {
+                        return Err("X event is implausibly large".into());
+                    }
+                    let mut skip = vec![0u8; extra_len];
+                    self.read_exact(&mut skip)?;
+                }
+                _ => {} // ordinary 32-byte event; skip
+            }
+        }
+        Err("X display sent over 1024 events without a reply".into())
+    }
+
+    fn intern_atom(&mut self, name: &str) -> Result<u32, String> {
+        let mut req = Vec::with_capacity(8 + pad4(name.len()));
+        req.push(OP_INTERN_ATOM);
+        req.push(1); // only-if-exists: never create atoms
+        req.extend_from_slice(&(((8 + pad4(name.len())) / 4) as u16).to_le_bytes());
+        req.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        req.extend_from_slice(&[0, 0]);
+        req.extend_from_slice(name.as_bytes());
+        req.resize(req.len() + pad4(name.len()) - name.len(), 0);
+        let (_, body) = self.request(&req)?;
+        Ok(u32::from_le_bytes([body[8], body[9], body[10], body[11]]))
+    }
+
+    /// GetProperty bounded to `max_bytes` of value. Returns
+    /// (format, type, value bytes); a missing property is
+    /// format 0 with an empty value.
+    fn get_property(
+        &mut self,
+        window: u32,
+        property: u32,
+        max_bytes: u32,
+    ) -> Result<(u8, u32, Vec<u8>), String> {
+        let mut req = Vec::with_capacity(24);
+        req.push(OP_GET_PROPERTY);
+        req.push(0); // delete = false
+        req.extend_from_slice(&6u16.to_le_bytes());
+        req.extend_from_slice(&window.to_le_bytes());
+        req.extend_from_slice(&property.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes()); // AnyPropertyType
+        req.extend_from_slice(&0u32.to_le_bytes()); // long-offset
+        req.extend_from_slice(&(max_bytes.div_ceil(4)).to_le_bytes());
+        let (format, body) = self.request(&req)?;
+        let ty = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+        let value_len = u32::from_le_bytes([body[16], body[17], body[18], body[19]]) as usize;
+        let byte_len = match format {
+            0 => 0,
+            8 => value_len,
+            16 => value_len * 2,
+            32 => value_len * 4,
+            other => return Err(format!("X property has unknown format {other}")),
+        };
+        if byte_len > max_bytes as usize {
+            return Err("X property value exceeds the requested bound".into());
+        }
+        if body.len() < 32 + byte_len {
+            return Err("X property reply is truncated".into());
+        }
+        Ok((format, ty, body[32..32 + byte_len].to_vec()))
+    }
+
+    fn atom_list(&mut self, window: u32, property: u32) -> Result<Vec<u32>, String> {
+        if property == 0 {
+            return Ok(Vec::new());
+        }
+        let (format, _ty, value) = self.get_property(window, property, MAX_ATOM_LIST * 4)?;
+        if format != 32 {
+            return Ok(Vec::new());
+        }
+        Ok(value
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    fn enumerate(&mut self, root: u32) -> Result<Vec<GuestWindow>, String> {
+        let client_list = self.intern_atom("_NET_CLIENT_LIST")?;
+        if client_list == 0 {
+            return Err(
+                "window manager does not maintain _NET_CLIENT_LIST (no EWMH window list)".into(),
+            );
+        }
+        let active_atom = self.intern_atom("_NET_ACTIVE_WINDOW")?;
+        let wm_name_atom = self.intern_atom("_NET_WM_NAME")?;
+        let state_atom = self.intern_atom("_NET_WM_STATE")?;
+        let hidden_atom = self.intern_atom("_NET_WM_STATE_HIDDEN")?;
+        let type_atom = self.intern_atom("_NET_WM_WINDOW_TYPE")?;
+        let desktop_atom = self.intern_atom("_NET_WM_WINDOW_TYPE_DESKTOP")?;
+        let dock_atom = self.intern_atom("_NET_WM_WINDOW_TYPE_DOCK")?;
+
+        let (format, _ty, value) =
+            self.get_property(root, client_list, (MAX_WINDOWS as u32 + 64) * 4)?;
+        if format != 32 {
+            return Err(
+                "window manager does not maintain _NET_CLIENT_LIST (no EWMH window list)".into(),
+            );
+        }
+        let ids: Vec<u32> = value
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .filter(|id| *id != 0)
+            .collect();
+        if ids.len() > MAX_WINDOWS {
+            return Err(format!(
+                "window manager lists {} windows, over the {MAX_WINDOWS} cap",
+                ids.len()
+            ));
+        }
+
+        let active = if active_atom != 0 {
+            let (format, _ty, value) = self.get_property(root, active_atom, 4)?;
+            if format == 32 && value.len() == 4 {
+                u32::from_le_bytes([value[0], value[1], value[2], value[3]])
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let mut windows = Vec::new();
+        for id in ids {
+            // A window can vanish mid-enumeration; its
+            // property reads then error (BadWindow). That is
+            // a race, not a failure of the whole list: skip
+            // it and keep the rest exact.
+            let title = match self.window_title(id, wm_name_atom) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let Some(title) = title else { continue };
+            if hidden_atom != 0
+                && self
+                    .atom_list(id, state_atom)
+                    .map(|states| states.contains(&hidden_atom))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if type_atom != 0 {
+                let types = self.atom_list(id, type_atom).unwrap_or_default();
+                if (desktop_atom != 0 && types.contains(&desktop_atom))
+                    || (dock_atom != 0 && types.contains(&dock_atom))
+                {
+                    continue;
+                }
+            }
+            windows.push(GuestWindow {
+                id,
+                title,
+                focused: id == active && active != 0,
+            });
+        }
+        validate_windows(windows)
+    }
+
+    fn window_title(&mut self, window: u32, wm_name_atom: u32) -> Result<Option<String>, String> {
+        if wm_name_atom != 0 {
+            let (format, _ty, value) =
+                self.get_property(window, wm_name_atom, MAX_TITLE_READ_BYTES)?;
+            if format == 8 && !value.is_empty() {
+                // _NET_WM_NAME is UTF8_STRING by spec; lossy
+                // conversion keeps a broken title readable
+                // instead of dropping the window.
+                let text = String::from_utf8_lossy(&value);
+                if let Some(title) = sanitize_title(&text) {
+                    return Ok(Some(title));
+                }
+            }
+        }
+        let (format, ty, value) = self.get_property(window, XA_WM_NAME, MAX_TITLE_READ_BYTES)?;
+        if format == 8 && !value.is_empty() {
+            // WM_NAME is STRING (Latin-1) unless typed
+            // otherwise; map bytes 1:1 so nothing is lost.
+            let text: String = if ty == XA_STRING {
+                value.iter().map(|b| *b as char).collect()
+            } else {
+                String::from_utf8_lossy(&value).into_owned()
+            };
+            return Ok(sanitize_title(&text));
+        }
+        Ok(None)
+    }
+}
+
+fn pad4(len: usize) -> usize {
+    len.div_ceil(4) * 4
+}
+
+/// Root window of `screen` from the setup reply body (the
+/// bytes after the 8-byte head).
+fn parse_setup_roots(extra: &[u8], screen: usize) -> Result<u32, String> {
+    // Setup fixed part is 32 bytes: release, rid base/mask,
+    // motion buffer, vendor len, max request len, roots,
+    // formats, byte orders, scanline, keycodes, pad.
+    if extra.len() < 32 {
+        return Err("X setup reply is truncated".into());
+    }
+    let vendor_len = u16::from_le_bytes([extra[16], extra[17]]) as usize;
+    let roots = extra[20] as usize;
+    let formats = extra[21] as usize;
+    if roots == 0 {
+        return Err("X display reports no screens".into());
+    }
+    if screen >= roots {
+        return Err(format!(
+            "X display has {roots} screen(s); screen {screen} does not exist"
+        ));
+    }
+    let roots_at = 32 + pad4(vendor_len) + formats * 8;
+    let root_at = roots_at + screen * 40;
+    if extra.len() < root_at + 4 {
+        return Err("X setup reply is truncated".into());
+    }
+    Ok(u32::from_le_bytes([
+        extra[root_at],
+        extra[root_at + 1],
+        extra[root_at + 2],
+        extra[root_at + 3],
+    ]))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn display_parsing() {
+        let d = parse_display(":0").unwrap();
+        assert_eq!(d.number, 0);
+        assert_eq!(d.screen, 0);
+        assert_eq!(d.socket, PathBuf::from("/tmp/.X11-unix/X0"));
+        let d = parse_display("unix/:2.1").unwrap();
+        assert_eq!((d.number, d.screen), (2, 1));
+        assert!(parse_display("otherhost:0").unwrap_err().contains("TCP"));
+        assert!(parse_display("").is_err());
+        assert!(parse_display(":x").is_err());
+        assert!(parse_display("0").is_err());
+    }
+
+    #[test]
+    fn xauthority_matching() {
+        let entry = |family: u16, addr: &[u8], number: &[u8], name: &[u8], data: &[u8]| {
+            let mut v = family.to_be_bytes().to_vec();
+            for f in [addr, number, name, data] {
+                v.extend_from_slice(&(f.len() as u16).to_be_bytes());
+                v.extend_from_slice(f);
+            }
+            v
+        };
+        let mut bytes = entry(256, b"otherhost", b"0", b"MIT-MAGIC-COOKIE-1", b"wrong");
+        bytes.extend(entry(
+            256,
+            b"guest",
+            b"0",
+            b"MIT-MAGIC-COOKIE-1",
+            b"cookie0",
+        ));
+        bytes.extend(entry(65535, b"", b"1", b"MIT-MAGIC-COOKIE-1", b"cookie1"));
+        assert_eq!(
+            parse_xauthority(&bytes, 0, Some("guest")).unwrap(),
+            Some(b"cookie0".to_vec())
+        );
+        assert_eq!(
+            parse_xauthority(&bytes, 1, Some("guest")).unwrap(),
+            Some(b"cookie1".to_vec())
+        );
+        assert_eq!(parse_xauthority(&bytes, 2, Some("guest")).unwrap(), None);
+        assert!(parse_xauthority(&bytes[..5], 0, None).is_err());
+    }
+
+    /// Minimal fixture X server: setup reply with one screen,
+    /// InternAtom from a fixed table, GetProperty from a fixed
+    /// (window, property) map. Records the auth name/data the
+    /// client offered.
+    struct FakeX {
+        atoms: Vec<(String, u32)>,
+        props: Vec<((u32, u32), (u8, u32, Vec<u8>))>,
+        root: u32,
+    }
+
+    fn run_fake_x(
+        listener: UnixListener,
+        fake: FakeX,
+    ) -> std::thread::JoinHandle<(Vec<u8>, Vec<u8>)> {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut head = [0u8; 12];
+            stream.read_exact(&mut head).unwrap();
+            assert_eq!(head[0], b'l');
+            let name_len = u16::from_le_bytes([head[6], head[7]]) as usize;
+            let data_len = u16::from_le_bytes([head[8], head[9]]) as usize;
+            let mut auth = vec![0u8; pad4(name_len) + pad4(data_len)];
+            stream.read_exact(&mut auth).unwrap();
+            let auth_name = auth[..name_len].to_vec();
+            let auth_data = auth[pad4(name_len)..pad4(name_len) + data_len].to_vec();
+
+            // Setup success: 8-byte head + 32-byte setup +
+            // vendor + 1 format + 1 root (40 bytes).
+            let vendor = b"FakeX";
+            let mut extra = vec![0u8; 32];
+            extra[16..18].copy_from_slice(&(vendor.len() as u16).to_le_bytes());
+            extra[20] = 1; // roots
+            extra[21] = 1; // formats
+            extra.extend_from_slice(vendor);
+            extra.resize(extra.len() + pad4(vendor.len()) - vendor.len(), 0);
+            extra.extend_from_slice(&[0u8; 8]); // one pixmap format
+            let mut root_rec = [0u8; 40];
+            root_rec[0..4].copy_from_slice(&fake.root.to_le_bytes());
+            extra.extend_from_slice(&root_rec);
+            let mut reply = vec![1u8, 0];
+            reply.extend_from_slice(&11u16.to_le_bytes());
+            reply.extend_from_slice(&0u16.to_le_bytes());
+            reply.extend_from_slice(&((extra.len() / 4) as u16).to_le_bytes());
+            reply.extend_from_slice(&extra);
+            stream.write_all(&reply).unwrap();
+
+            let mut seq = 0u16;
+            loop {
+                let mut req_head = [0u8; 4];
+                if stream.read_exact(&mut req_head).is_err() {
+                    break;
+                }
+                seq = seq.wrapping_add(1);
+                let len = u16::from_le_bytes([req_head[2], req_head[3]]) as usize * 4;
+                let mut req = req_head.to_vec();
+                req.resize(len, 0);
+                stream.read_exact(&mut req[4..]).unwrap();
+                let mut out = vec![0u8; 32];
+                out[0] = 1;
+                out[2..4].copy_from_slice(&seq.to_le_bytes());
+                match req[0] {
+                    OP_INTERN_ATOM => {
+                        let name_len = u16::from_le_bytes([req[4], req[5]]) as usize;
+                        let name = String::from_utf8_lossy(&req[8..8 + name_len]);
+                        let atom = fake
+                            .atoms
+                            .iter()
+                            .find(|(n, _)| n == &name)
+                            .map(|(_, a)| *a)
+                            .unwrap_or(0);
+                        out[8..12].copy_from_slice(&atom.to_le_bytes());
+                        stream.write_all(&out).unwrap();
+                    }
+                    OP_GET_PROPERTY => {
+                        let window = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+                        let property = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
+                        match fake
+                            .props
+                            .iter()
+                            .find(|((w, p), _)| *w == window && *p == property)
+                        {
+                            Some((_, (format, ty, value))) => {
+                                out[1] = *format;
+                                out[8..12].copy_from_slice(&ty.to_le_bytes());
+                                let units = match format {
+                                    8 => value.len(),
+                                    16 => value.len() / 2,
+                                    32 => value.len() / 4,
+                                    _ => 0,
+                                };
+                                out[16..20].copy_from_slice(&(units as u32).to_le_bytes());
+                                let padded = pad4(value.len());
+                                out[4..8].copy_from_slice(&((padded / 4) as u32).to_le_bytes());
+                                out.extend_from_slice(value);
+                                out.resize(32 + padded, 0);
+                                stream.write_all(&out).unwrap();
+                            }
+                            None => {
+                                out[1] = 0;
+                                stream.write_all(&out).unwrap();
+                            }
+                        }
+                    }
+                    other => panic!("unexpected opcode {other}"),
+                }
+            }
+            (auth_name, auth_data)
+        })
+    }
+
+    fn u32s(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn enumerates_ewmh_windows_with_focus_and_skips() {
+        let dir = std::env::temp_dir().join(format!("crabby-x11enum-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("X0");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        // Atoms: client list 100, active 101, wm name 102,
+        // state 103, hidden 104, type 105, desktop 106, dock 107.
+        let fake = FakeX {
+            root: 0x100,
+            atoms: vec![
+                ("_NET_CLIENT_LIST".into(), 100),
+                ("_NET_ACTIVE_WINDOW".into(), 101),
+                ("_NET_WM_NAME".into(), 102),
+                ("_NET_WM_STATE".into(), 103),
+                ("_NET_WM_STATE_HIDDEN".into(), 104),
+                ("_NET_WM_WINDOW_TYPE".into(), 105),
+                ("_NET_WM_WINDOW_TYPE_DESKTOP".into(), 106),
+                ("_NET_WM_WINDOW_TYPE_DOCK".into(), 107),
+            ],
+            props: vec![
+                (
+                    (0x100, 100),
+                    (32, XA_WINDOW, u32s(&[0x201, 0x202, 0x203, 0x204])),
+                ),
+                ((0x100, 101), (32, XA_WINDOW, u32s(&[0x202]))),
+                // 0x201: UTF-8 title. 0x202: WM_NAME fallback,
+                // focused. 0x203: hidden. 0x204: desktop type.
+                ((0x201, 102), (8, 999, "Editor — notes".as_bytes().to_vec())),
+                ((0x202, XA_WM_NAME), (8, XA_STRING, b"Terminal".to_vec())),
+                ((0x203, 102), (8, 999, b"Minimized".to_vec())),
+                ((0x203, 103), (32, XA_ATOM, u32s(&[104]))),
+                ((0x204, 102), (8, 999, b"Desktop".to_vec())),
+                ((0x204, 105), (32, XA_ATOM, u32s(&[106]))),
+            ],
+        };
+        let server = run_fake_x(listener, fake);
+        let windows =
+            enumerate_x11_windows_at(&socket, 0, Some(b"sekrit-cookie"), Duration::from_secs(5))
+                .unwrap();
+        assert_eq!(
+            windows,
+            vec![
+                GuestWindow {
+                    id: 0x201,
+                    title: "Editor — notes".into(),
+                    focused: false,
+                },
+                GuestWindow {
+                    id: 0x202,
+                    title: "Terminal".into(),
+                    focused: true,
+                },
+            ]
+        );
+        drop(windows);
+        // Closing the client ends the server loop.
+        let (auth_name, auth_data) = server.join().unwrap();
+        assert_eq!(auth_name, b"MIT-MAGIC-COOKIE-1");
+        assert_eq!(auth_data, b"sekrit-cookie");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_client_list_is_an_honest_error() {
+        let dir = std::env::temp_dir().join(format!("crabby-x11enum-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("X0");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let fake = FakeX {
+            root: 0x100,
+            atoms: vec![],
+            props: vec![],
+        };
+        let server = run_fake_x(listener, fake);
+        let err = enumerate_x11_windows_at(&socket, 0, None, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("_NET_CLIENT_LIST"), "{err}");
+        let _ = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

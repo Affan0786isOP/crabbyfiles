@@ -91,7 +91,8 @@ impl Atlas {
     /// Allocate a `w`x`h` tile with `pad` px of padding on every side
     /// (linear-filter bleed guard). Returns the inner tile origin.
     fn pack(&mut self, w: u32, h: u32, pad: u32) -> Option<(u32, u32)> {
-        let (aw, ah) = (w + pad * 2, h + pad * 2);
+        let aw = w.checked_add(pad.checked_mul(2)?)?;
+        let ah = h.checked_add(pad.checked_mul(2)?)?;
         if aw > self.width || ah > self.max_height {
             return None;
         }
@@ -410,6 +411,14 @@ impl Scene {
     }
 
     fn push_quad(&mut self, quad: GpuQuad, clip: Rect) {
+        // Bounded display list: past the cap the scene reports
+        // overflow (caller redraws on CPU) instead of growing
+        // without limit under a runaway/hostile draw routine.
+        const MAX_QUADS: usize = 131_072;
+        if self.quads.len() >= MAX_QUADS {
+            self.stats.overflow = true;
+            return;
+        }
         let scissor = clip_scissor(clip, self.width, self.height);
         match self.batches.last_mut() {
             Some(batch) if batch.clip == scissor => batch.count += 1,
@@ -438,9 +447,10 @@ impl Scene {
     }
 
     pub(crate) fn rounded_rect(&mut self, rect: Rect, radius: f32, color: Color, clip: Rect) {
-        if rect.is_empty() || color.a == 0 {
+        if !finite_rect(rect) || rect.is_empty() || color.a == 0 {
             return;
         }
+        let radius = sane_nonneg(radius, 4096.0);
         self.push_quad(
             GpuQuad::RoundedRect {
                 rect: [rect.x(), rect.y(), rect.width(), rect.height()],
@@ -452,9 +462,15 @@ impl Scene {
     }
 
     pub(crate) fn border(&mut self, rect: Rect, radius: f32, width: f32, color: Color, clip: Rect) {
-        if rect.is_empty() || width <= 0.0 || color.a == 0 {
+        if !finite_rect(rect)
+            || rect.is_empty()
+            || !(width > 0.0 && width.is_finite())
+            || color.a == 0
+        {
             return;
         }
+        let radius = sane_nonneg(radius, 4096.0);
+        let width = width.min(4096.0);
         self.push_quad(
             GpuQuad::Border {
                 rect: [rect.x(), rect.y(), rect.width(), rect.height()],
@@ -467,9 +483,13 @@ impl Scene {
     }
 
     pub(crate) fn line(&mut self, from: Point, to: Point, width: f32, color: Color, clip: Rect) {
-        if width <= 0.0 || color.a == 0 {
+        if !(width > 0.0 && width.is_finite())
+            || color.a == 0
+            || !(from.x.is_finite() && from.y.is_finite() && to.x.is_finite() && to.y.is_finite())
+        {
             return;
         }
+        let width = width.min(4096.0);
         self.push_quad(
             GpuQuad::Line {
                 from: [from.x, from.y],
@@ -482,9 +502,13 @@ impl Scene {
     }
 
     pub(crate) fn circle(&mut self, center: Point, radius: f32, color: Color, clip: Rect) {
-        if radius <= 0.0 || color.a == 0 {
+        if !(radius > 0.0 && radius.is_finite())
+            || color.a == 0
+            || !(center.x.is_finite() && center.y.is_finite())
+        {
             return;
         }
+        let radius = radius.min(1_000_000.0);
         self.rounded_rect(
             Rect::new(
                 center.x - radius,
@@ -506,9 +530,15 @@ impl Scene {
         color: Color,
         clip: Rect,
     ) {
-        if radius <= 0.0 || width <= 0.0 || color.a == 0 {
+        if !(radius > 0.0 && radius.is_finite())
+            || !(width > 0.0 && width.is_finite())
+            || color.a == 0
+            || !(center.x.is_finite() && center.y.is_finite())
+        {
             return;
         }
+        let radius = radius.min(1_000_000.0);
+        let width = width.min(4096.0);
         // Border whose stroke path is the circle of `radius`:
         // outer rect/radius grow by half the stroke width.
         let outer = radius + width / 2.0;
@@ -529,9 +559,10 @@ impl Scene {
         bottom: Color,
         clip: Rect,
     ) {
-        if rect.is_empty() {
+        if !finite_rect(rect) || rect.is_empty() {
             return;
         }
+        let radius = sane_nonneg(radius, 4096.0);
         self.push_quad(
             GpuQuad::Gradient {
                 rect: [rect.x(), rect.y(), rect.width(), rect.height()],
@@ -552,9 +583,16 @@ impl Scene {
         color: Color,
         clip: Rect,
     ) {
-        if rect.is_empty() || blur <= 0.0 || color.a == 0 {
+        if !finite_rect(rect)
+            || rect.is_empty()
+            || !(blur > 0.0 && blur.is_finite())
+            || color.a == 0
+            || !(offset.x.is_finite() && offset.y.is_finite())
+        {
             return;
         }
+        let radius = sane_nonneg(radius, 4096.0);
+        let blur = blur.min(512.0);
         self.push_quad(
             GpuQuad::Shadow {
                 rect: [rect.x(), rect.y(), rect.width(), rect.height()],
@@ -571,7 +609,10 @@ impl Scene {
     /// tile (deduplicated by relative points + color + size) and draw
     /// it as a 1:1 image quad under the painter clip.
     pub(crate) fn polygon(&mut self, points: &[Point], color: Color, clip: Rect) {
-        if points.len() < 3 || color.a == 0 {
+        if points.len() < 3
+            || color.a == 0
+            || points.iter().any(|p| !(p.x.is_finite() && p.y.is_finite()))
+        {
             return;
         }
         let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
@@ -669,7 +710,11 @@ impl Scene {
     /// Glyph coverage bitmap at integer position. Ignores the painter
     /// clip, matching the legacy CPU blit.
     pub(crate) fn glyph(&mut self, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
-        if bmp.width == 0 || bmp.height == 0 || color.a == 0 {
+        if bmp.width == 0
+            || bmp.height == 0
+            || color.a == 0
+            || (bmp.data.len() as u64) < u64::from(bmp.width) * u64::from(bmp.height)
+        {
             return;
         }
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -739,7 +784,12 @@ impl Scene {
         max_w: f32,
         max_h: f32,
     ) -> f32 {
-        if img.width == 0 || img.height == 0 {
+        if img.is_empty()
+            || !img.is_consistent()
+            || !(x.is_finite() && y.is_finite() && max_w.is_finite() && max_h.is_finite())
+            || max_w <= 0.0
+            || max_h <= 0.0
+        {
             return 0.0;
         }
         let scale = (max_w / img.width as f32)
@@ -825,6 +875,9 @@ impl Scene {
     /// the caller). Identical to direct CPU painting; see module docs.
     /// Requires [`Scene::finish`] first.
     pub fn render_cpu(&self, fb: &mut Framebuffer) {
+        if fb.is_empty() {
+            return;
+        }
         let Some((glyph_atlas, image_atlas)) = &self.finished else {
             debug_assert!(false, "Scene::render_cpu before finish()");
             return;
@@ -838,7 +891,9 @@ impl Scene {
                 batch.clip[3] as f32,
             );
             for _ in 0..batch.count {
-                let quad = self.quads[quad_index];
+                let Some(&quad) = self.quads.get(quad_index) else {
+                    return;
+                };
                 quad_index += 1;
                 match quad {
                     GpuQuad::RoundedRect {
@@ -952,11 +1007,33 @@ impl Scene {
     }
 }
 
+fn finite_rect(rect: Rect) -> bool {
+    rect.x().is_finite()
+        && rect.y().is_finite()
+        && rect.width().is_finite()
+        && rect.height().is_finite()
+}
+
+fn sane_nonneg(v: f32, max: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
 fn uv_to_pixels(uv: [f32; 4], atlas_w: u32, atlas_h: u32) -> (u32, u32, u32, u32) {
-    let x0 = (uv[0] * atlas_w as f32).round() as u32;
-    let y0 = (uv[1] * atlas_h as f32).round() as u32;
-    let x1 = (uv[2] * atlas_w as f32).round() as u32;
-    let y1 = (uv[3] * atlas_h as f32).round() as u32;
+    let px = |v: f32, dim: u32| {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * dim as f32).round() as u32
+        } else {
+            0
+        }
+    };
+    let x0 = px(uv[0], atlas_w);
+    let y0 = px(uv[1], atlas_h);
+    let x1 = px(uv[2], atlas_w);
+    let y1 = px(uv[3], atlas_h);
     (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
 }
 
@@ -973,7 +1050,7 @@ fn blit_glyph_atlas(
     y: i32,
     color: Color,
 ) {
-    if color.a == 0 {
+    if color.a == 0 || fb.is_empty() {
         return;
     }
     let fw = fb.width() as i32;
@@ -1030,7 +1107,7 @@ fn blit_image_atlas(
 ) {
     let (ox, oy) = (rect[0] as i32, rect[1] as i32);
     let (dw, dh) = (rect[2] as i32, rect[3] as i32);
-    if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 {
+    if dw <= 0 || dh <= 0 || sw == 0 || sh == 0 || fb.is_empty() {
         return;
     }
     let sample = |cx: u32, cy: u32| -> Color {
@@ -1392,5 +1469,34 @@ mod tests {
         // anything beyond a few units is a real divergence.
         assert!(max_diff <= 4, "max channel diff {max_diff}");
         assert!(rmse < 0.5, "rmse {rmse}");
+    }
+    #[test]
+    fn scene_quad_cap_reports_overflow_instead_of_growing() {
+        let mut scene = Scene::new(64, 64);
+        {
+            let mut p = Painter::recording(&mut scene);
+            for i in 0..140_000 {
+                p.fill_rect(Rect::new((i % 64) as f32, 0.0, 1.0, 1.0), Color::WHITE);
+            }
+        }
+        assert!(scene.overflow());
+        assert!(scene.quads().len() <= 131_072);
+        assert_eq!(scene.stats().quads, scene.quads().len());
+        scene.finish();
+        // Replay of a capped scene is still safe.
+        let mut fb = Framebuffer::new(64, 64);
+        scene.render_cpu(&mut fb);
+    }
+
+    #[test]
+    fn uv_to_pixels_clamps_hostile_uvs() {
+        assert_eq!(
+            uv_to_pixels([f32::NAN, -1.0, 2.0, f32::INFINITY], 100, 50),
+            (0, 0, 100, 0)
+        );
+        assert_eq!(
+            uv_to_pixels([0.1, 0.2, 0.3, 0.4], 100, 50),
+            (10, 10, 20, 10)
+        );
     }
 }

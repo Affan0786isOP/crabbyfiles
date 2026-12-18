@@ -3239,6 +3239,10 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
                         (wizard-to-helper bridge over the labelled
                         demo state: seal, confirm binding, invoke;
                         --dry-run prints the plan and spawns nothing)
+       crabby-installer --a11y-tree [STEP|all] [--probed]
+                        (screen-reader/keyboard surface of the wizard
+                        as text: roles, labels, focus order, live-region
+                        announcements; demo state unless --probed)
        crabby-installer --demo            (labelled demo disks/requirements; default GUI probes this machine read-only, screenshots render demo unless --probed)
        crabby-installer --probed          (force probed state even when rendering)
 
@@ -3797,6 +3801,68 @@ fn run_wizard_run_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Screen-reader/keyboard surface of the wizard as text
+/// (`a11y` module): roles, labels, focus order and
+/// live-region announcements per step. Demo state by
+/// default (labelled); `--probed` dumps the read-only
+/// probed state instead. Exit codes: 0 ok, 2 usage error.
+/// Nothing is spawned, written or probed destructively.
+fn run_a11y_tree_cli(args: &[String]) -> i32 {
+    use crabby_installer::a11y::{install_a11y, step_a11y};
+    use crabby_installer::model::{InstallerState, Step};
+    use crabby_installer::wizard_run::WizardRun;
+    let usage = "usage: crabby-installer --a11y-tree [welcome|location|keyboard|\
+                 partitions|users|summary|install|finished|all] [--probed]";
+    let mut step: Option<Option<Step>> = None; // None=all
+    let mut probed = false;
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--probed" if !probed => probed = true,
+            "all" if step.is_none() => step = Some(None),
+            name if step.is_none() && !name.starts_with('-') => match Step::from_name(name) {
+                Some(s) => step = Some(Some(s)),
+                None => {
+                    eprintln!("crabby-installer: unknown step {name:?}\n{usage}");
+                    return 2;
+                }
+            },
+            other => {
+                eprintln!("crabby-installer: unknown or repeated argument {other:?}\n{usage}");
+                return 2;
+            }
+        }
+    }
+    let mut state = if probed {
+        crabby_installer::probe::probed_state()
+    } else {
+        InstallerState::demo()
+    };
+    state.erase_acknowledged = true;
+    println!("accessibility tree over {} state", state.data_source);
+    let steps: Vec<Step> = match step {
+        Some(Some(s)) => vec![s],
+        _ => Step::ALL.to_vec(),
+    };
+    for s in steps {
+        if s == Step::Install {
+            // The rendered Install step's real surface comes
+            // from the run view; seal (never dispatch) to get it.
+            match WizardRun::prepare(&state) {
+                Ok(run) => print!("{}", install_a11y(&run.install_step_view()).to_text()),
+                Err(errors) => {
+                    print!("{}", step_a11y(&state, s).to_text());
+                    for e in &errors {
+                        println!("  announce[assertive]: plan cannot be sealed: {e}");
+                    }
+                }
+            }
+        } else {
+            print!("{}", step_a11y(&state, s).to_text());
+        }
+    }
+    0
+}
+
 fn main() {
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -3816,6 +3882,9 @@ fn main() {
     }
     if raw.first().map(|a| a.as_str()) == Some("--wizard-run") {
         std::process::exit(run_wizard_run_cli(&raw));
+    }
+    if raw.first().map(|a| a.as_str()) == Some("--a11y-tree") {
+        std::process::exit(run_a11y_tree_cli(&raw));
     }
     platform::enable_dpi_awareness();
     let args = match parse_args() {

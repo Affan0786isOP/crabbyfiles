@@ -1022,7 +1022,12 @@ app, the testing still owed before the app can be called done.
       PCI hardware (current evidence is VM + fixtures only)
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
-- [x] Keyboard pass over installer wizard + first-boot steps
+- [x] Screen-reader/keyboard model over installer wizard
+      steps with probed (non-demo) data states (2026-12-18,
+      glint): `a11y.rs` per-step roles/labels/focus order/
+      shortcuts/live-region announcements, `--a11y-tree`
+      dump over demo and probed state; installer 148 tests
+- [x] Keyboard pass over installer wizard + first-boot GUI
       (2026-12-18, glint): focus model synced from the
       renderer's semantic hit registry (same ids/order/
       disabled state), Tab/Shift+Tab wrap, arrows select in
@@ -1032,14 +1037,16 @@ app, the testing still owed before the app can be called done.
       entry focus, teal focus ring Light/Dark/Glass,
       label-only status announcements, secrets never echoed;
       exact Tab order asserted per rendered step incl.
-      probed-shaped refused-disk state; installer 155 tests,
-      keyboard/partitions/install/privacy trios refreshed,
-      gallery 1997 exact, offline
-- [ ] Screen-reader pass over installer wizard steps with
-      probed (non-demo) data states: semantic metadata is
-      registered per control, but no AT-SPI/UIA bridge is
-      published and no real screen reader (Orca/NVDA/
-      VoiceOver) has verified the wizard yet
+      probed-shaped refused-disk state; installer 164 tests
+      after union with the a11y model, keyboard/partitions/
+      install/privacy trios refreshed, gallery 1997 exact,
+      offline
+- [ ] Rendered screen-reader pass (Orca/AT-SPI) over the
+      installer wizard on a live session with probed
+      (non-demo) data states; platform accessibility bridge
+      for the Crabby UI engine (semantic metadata and the
+      a11y model exist, no AT-SPI/UIA tree is published and
+      no real screen reader has verified the wizard yet)
 
 ## Explorer Leap-5 group-by + multi-key sort (2026-12-18, chief)
 - [x] Core grouped_visible_order + grouped geometry
@@ -1431,8 +1438,18 @@ app, the testing still owed before the app can be called done.
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
-      snapshot revert; native display-protocol enumerator
-      replacing the feed/clipboard seams
+      snapshot revert; native Wayland enumerator + native
+      clipboard replacing the remaining seams (X11 enumerator
+      landed, see below)
+- [x] Native X11/EWMH enumerator (`x11_enum.rs` +
+      `crabby-guest-agent feed --from x11 [--display DISPLAY]`,
+      2026-12-18, glint): pure-std wire protocol over the
+      display socket, Xauthority cookie auth, real focus from
+      `_NET_ACTIVE_WINDOW`, hidden/desktop/dock skipped,
+      bounded timed reads, TCP displays refused; fixture X
+      server tests (auth offered, title fallback, focus,
+      skips, missing client list honest error); compat 227
+      lib tests. No live guest X session verified
 - [x] Windows-feed producer (`window_feed.rs` +
       `crabby-guest-agent feed --from wmctrl|sway|hyprland`,
       2026-12-18, glint): fixture enumerator output for all

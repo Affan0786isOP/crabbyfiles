@@ -34,17 +34,23 @@ pub mod shaping;
 pub mod variable;
 
 pub use font::{Contour, Font, FontError, GlyphId, Outline, Point};
-pub use raster::AlphaBitmap;
-pub use segment::{grapheme_boundaries, graphemes, word_boundaries, words};
+pub use raster::{rasterize_outline, AlphaBitmap, MAX_BITMAP_DIM, MAX_BITMAP_PIXELS};
+pub use segment::{
+    grapheme_boundaries, grapheme_count, graphemes, is_combining_mark, is_extended_pictographic,
+    reverse_graphemes, snap_to_grapheme_boundary, tail_graphemes, truncate_graphemes,
+    word_boundaries, words,
+};
 
 pub use bidi::{
-    bidi_class, bidi_levels, contains_rtl, reorder_visual, visual_order, BaseDirection, BidiClass,
+    base_direction, bidi_class, bidi_levels, contains_rtl, level_runs, reorder_visual,
+    visual_order, BaseDirection, BidiClass,
 };
 pub use complex::{arabic_forms, indic_reorder, ArabicForm, JoiningType};
 pub use fallback::{
     discover_font_in_dirs, embedded_fallback_font, fontconfig_dirs_from_conf, load_mono_font,
-    load_ui_font, system_font_dirs, FallbackRun, FontDatabase, FontFace, FontKind,
+    load_ui_font, system_font_dirs, xdg_font_dirs, FallbackRun, FontDatabase, FontFace, FontKind,
+    MAX_FACES, MAX_FONT_FILE_BYTES, MAX_SCAN_DEPTH, MAX_SCAN_FILES,
 };
-pub use linebreak::{break_lines, hyphenation_points};
+pub use linebreak::{break_lines, break_lines_with, hyphenation_points, WrapOptions};
 pub use shaping::{ShapedGlyph, Shaper};
 pub use variable::{NamedInstance, VariableInfo, VariationAxis};

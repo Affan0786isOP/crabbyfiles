@@ -69,13 +69,18 @@ pub struct Fixed(pub i32);
 
 impl Fixed {
     pub fn from_int(v: i32) -> Self {
-        Fixed(v << 8)
+        // Saturating: `v << 8` overflowed for |v| >= 2^23 (panic
+        // in debug, silent wrap to a wrong coordinate in release).
+        Fixed(v.saturating_mul(256))
     }
     pub fn to_int(self) -> i32 {
         self.0 >> 8
     }
     pub fn from_f64(v: f64) -> Self {
-        Fixed((v * 256.0).round() as i32)
+        if !v.is_finite() {
+            return Fixed(0);
+        }
+        Fixed((v * 256.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
     }
     pub fn to_f64(self) -> f64 {
         self.0 as f64 / 256.0
@@ -104,17 +109,37 @@ impl Message {
         HEADER_LEN + self.payload.len()
     }
 
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    /// Whether this message can be represented on the wire at all
+    /// (size fits the u16 header field, 4-byte aligned, non-zero
+    /// object id).
+    pub fn is_wire_valid(&self) -> bool {
+        self.object_id != 0 && self.wire_len() <= u16::MAX as usize && self.wire_len() % 4 == 0
+    }
+
+    /// Encode, or `None` without touching `out` when the message
+    /// cannot be represented. Previously an oversize payload was
+    /// silently truncated into the size field in release builds,
+    /// corrupting every following message on the stream.
+    pub fn try_encode(&self, out: &mut Vec<u8>) -> Option<()> {
+        if !self.is_wire_valid() {
+            return None;
+        }
         let size = self.wire_len();
-        debug_assert!(size <= u16::MAX as usize, "Wayland message too large");
         out.extend_from_slice(&self.object_id.to_le_bytes());
         let word = ((size as u32) << 16) | self.opcode as u32;
         out.extend_from_slice(&word.to_le_bytes());
         out.extend_from_slice(&self.payload);
+        Some(())
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        // Best-effort legacy form: an unrepresentable message is
+        // dropped whole rather than emitted corrupt.
+        let _ = self.try_encode(out);
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.wire_len());
+        let mut out = Vec::with_capacity(self.wire_len().min(u16::MAX as usize));
         self.encode(&mut out);
         out
     }
@@ -133,6 +158,9 @@ pub fn decode_message(bytes: &[u8]) -> Option<(Message, usize)> {
         return None;
     }
     let object_id = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    if object_id == 0 {
+        return None; // 0 is the null object, never a sender
+    }
     let word = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
     let opcode = (word & 0xFFFF) as u16;
     Some((
@@ -195,23 +223,50 @@ impl ArgWriter {
         self.uint(version);
         self.uint(id)
     }
-    pub fn string(&mut self, v: Option<&str>) -> &mut Self {
+    /// Largest string/array argument we will encode: a whole
+    /// Wayland message is at most 64 KiB, so anything larger can
+    /// never be sent and is refused instead of truncated.
+    pub const MAX_ARG_BYTES: usize = 60 * 1024;
+
+    pub fn try_string(&mut self, v: Option<&str>) -> Option<&mut Self> {
         match v {
-            None => self.uint(0),
+            None => Some(self.uint(0)),
             Some(s) => {
+                // Interior NUL would truncate the string at the
+                // compositor while we believe we sent it whole.
+                if s.len() > Self::MAX_ARG_BYTES || s.contains('\0') {
+                    return None;
+                }
                 let len = s.len() + 1; // includes NUL
                 self.uint(len as u32);
                 self.buf.extend_from_slice(s.as_bytes());
                 self.buf.push(0);
                 self.pad_to_4(len);
-                self
+                Some(self)
             }
         }
     }
-    pub fn array(&mut self, v: &[u8]) -> &mut Self {
+    pub fn string(&mut self, v: Option<&str>) -> &mut Self {
+        // Legacy infallible form: unencodable strings become null,
+        // never a truncated/corrupt argument.
+        if self.try_string(v).is_none() {
+            self.uint(0);
+        }
+        self
+    }
+    pub fn try_array(&mut self, v: &[u8]) -> Option<&mut Self> {
+        if v.len() > Self::MAX_ARG_BYTES {
+            return None;
+        }
         self.uint(v.len() as u32);
         self.buf.extend_from_slice(v);
         self.pad_to_4(v.len());
+        Some(self)
+    }
+    pub fn array(&mut self, v: &[u8]) -> &mut Self {
+        if self.try_array(v).is_none() {
+            self.uint(0);
+        }
         self
     }
     fn pad_to_4(&mut self, len: usize) {
@@ -263,15 +318,24 @@ impl<'a> ArgReader<'a> {
         if len == 0 {
             return Some(None);
         }
+        if len > ArgWriter::MAX_ARG_BYTES + 1 {
+            return None;
+        }
         let raw = self.take_padded(len)?;
         if raw.last() != Some(&0) {
             return None;
         }
         let s = std::str::from_utf8(&raw[..len - 1]).ok()?;
+        if s.contains('\0') {
+            return None; // interior NUL: not a valid Wayland string
+        }
         Some(Some(s.to_owned()))
     }
     pub fn array(&mut self) -> Option<Vec<u8>> {
         let len = self.uint()? as usize;
+        if len > ArgWriter::MAX_ARG_BYTES {
+            return None;
+        }
         Some(self.take_padded(len)?.to_vec())
     }
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -283,7 +347,9 @@ impl<'a> ArgReader<'a> {
         Some(out)
     }
     fn take_padded(&mut self, len: usize) -> Option<&'a [u8]> {
-        let padded = len.div_ceil(4) * 4;
+        // Checked: on 32-bit, div_ceil*4 overflows for len near
+        // u32::MAX (a hostile length word).
+        let padded = len.checked_add(3)? & !3;
         let raw = self.take(padded)?;
         Some(&raw[..len])
     }
@@ -295,7 +361,14 @@ impl<'a> ArgReader<'a> {
 pub struct IdAllocator {
     next: u32,
     free: Vec<u32>,
+    free_set: std::collections::HashSet<u32>,
 }
+
+/// Cap on remembered reusable ids. A compositor spamming
+/// `delete_id` for distinct ids must not grow this without bound;
+/// ids past the cap are simply leaked (never reused), which is
+/// safe because the client id space is huge.
+pub const MAX_FREE_IDS: usize = 65_536;
 
 impl Default for IdAllocator {
     fn default() -> Self {
@@ -308,22 +381,45 @@ impl IdAllocator {
         Self {
             next: FIRST_CLIENT_ID,
             free: Vec::new(),
+            free_set: std::collections::HashSet::new(),
         }
     }
-    pub fn alloc(&mut self) -> u32 {
+    /// Allocate, or `None` when the client id space is exhausted.
+    /// Exhaustion previously walked into the server id range (and
+    /// eventually wrapped to 0) in release builds.
+    pub fn try_alloc(&mut self) -> Option<u32> {
         if let Some(id) = self.free.pop() {
-            return id;
+            self.free_set.remove(&id);
+            return Some(id);
+        }
+        if self.next >= FIRST_SERVER_ID {
+            return None;
         }
         let id = self.next;
         self.next += 1;
-        debug_assert!(self.next < FIRST_SERVER_ID, "client id space exhausted");
-        id
+        Some(id)
+    }
+    /// Allocate; returns 0 (the null object, unusable on the wire
+    /// and rejected by [`Message::try_encode`]) on exhaustion
+    /// instead of inventing an id in the server's range.
+    pub fn alloc(&mut self) -> u32 {
+        self.try_alloc().unwrap_or(0)
     }
     /// Mark an id reusable (after `wl_display.delete_id` for it).
+    /// Only ids we actually allocated (`id < next`) are accepted:
+    /// a hostile/buggy compositor must not make us "reuse" an id
+    /// that is still live or was never ours.
     pub fn release(&mut self, id: u32) {
-        if id >= FIRST_CLIENT_ID && id < FIRST_SERVER_ID && !self.free.contains(&id) {
+        if id >= FIRST_CLIENT_ID
+            && id < self.next
+            && self.free.len() < MAX_FREE_IDS
+            && self.free_set.insert(id)
+        {
             self.free.push(id);
         }
+    }
+    pub fn free_count(&self) -> usize {
+        self.free.len()
     }
 }
 
@@ -421,6 +517,9 @@ pub fn decode_handshake_event(msg: Message, registry_id: u32, callback_id: u32) 
         }
         _ => None,
     };
+    // Trailing bytes mean the payload was not really this event;
+    // pass it through as Other instead of half-decoding it.
+    let decoded = decoded.filter(|_| r.is_empty());
     decoded.unwrap_or(HandshakeEvent::Other(msg))
 }
 
@@ -593,5 +692,58 @@ mod tests {
         ids.release(3); // double release is harmless
         assert_eq!(ids.alloc(), 3);
         assert_eq!(ids.alloc(), 5);
+    }
+
+    #[test]
+    fn hostile_wire_inputs() {
+        assert_eq!(Fixed::from_int(i32::MAX).0, i32::MAX);
+        assert_eq!(Fixed::from_f64(f64::NAN), Fixed(0));
+        assert_eq!(Fixed::from_f64(1e30).0, i32::MAX);
+        // Oversize / unaligned / null-object messages never encode.
+        let big = Message::new(2, 0, vec![0u8; 70_000]);
+        let mut out = Vec::new();
+        assert_eq!(big.try_encode(&mut out), None);
+        assert!(out.is_empty() && big.to_bytes().is_empty());
+        assert!(!Message::new(0, 0, vec![]).is_wire_valid());
+        assert!(!Message::new(2, 0, vec![0u8; 3]).is_wire_valid());
+        // Null sender id does not decode.
+        let mut bytes = encode_sync(7).to_bytes();
+        bytes[0..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(decode_message(&bytes), None);
+        // Every truncation of a valid message: no panic, no decode
+        // until complete.
+        let full = encode_bind(2, 5, "wl_compositor", 6, 3).to_bytes();
+        for len in 0..full.len() {
+            assert_eq!(decode_message(&full[..len]), None, "len {len}");
+        }
+        // Interior NUL / oversize strings and arrays are refused.
+        let mut w = ArgWriter::new();
+        assert!(w.try_string(Some("a\0b")).is_none());
+        assert!(w
+            .try_array(&vec![0u8; ArgWriter::MAX_ARG_BYTES + 1])
+            .is_none());
+        let mut w = ArgWriter::new();
+        w.string(Some("a\0b"));
+        assert_eq!(ArgReader::new(&w.finish()).string(), Some(None));
+        // Hostile length words in a reader.
+        let mut payload = u32::MAX.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[0u8; 16]);
+        assert_eq!(ArgReader::new(&payload).string(), None);
+        assert_eq!(ArgReader::new(&payload).array(), None);
+    }
+
+    #[test]
+    fn id_allocator_exhaustion_and_forged_release() {
+        let mut ids = IdAllocator::new();
+        ids.release(500); // never allocated: ignored
+        assert_eq!(ids.free_count(), 0);
+        let a = ids.alloc();
+        ids.release(a);
+        ids.release(a); // duplicate release: one copy only
+        assert_eq!(ids.free_count(), 1);
+        assert_eq!(ids.alloc(), a);
+        ids.next = FIRST_SERVER_ID;
+        assert_eq!(ids.try_alloc(), None);
+        assert_eq!(ids.alloc(), 0);
     }
 }

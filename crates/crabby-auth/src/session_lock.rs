@@ -40,6 +40,11 @@
 
 use std::collections::BTreeSet;
 
+/// Upper bound on outputs one lock can cover. A compositor
+/// reporting more is buggy/hostile; collecting an unbounded
+/// iterator would let it exhaust memory before login.
+pub const MAX_OUTPUTS: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockBackend {
     /// `ext-session-lock-v1` (wlroots/KWin): compositor-enforced.
@@ -138,10 +143,17 @@ impl SessionLockMachine {
         if self.backend != LockBackend::ExtSessionLock || self.state != LockState::Unlocked {
             return false;
         }
-        self.outputs = outputs.into_iter().collect();
-        if self.outputs.is_empty() {
+        let mut collected = BTreeSet::new();
+        for output in outputs {
+            collected.insert(output);
+            if collected.len() > MAX_OUTPUTS {
+                return false;
+            }
+        }
+        if collected.is_empty() {
             return false;
         }
+        self.outputs = collected;
         self.covered.clear();
         self.generation = self.generation.wrapping_add(1);
         self.state = LockState::Locking;
@@ -163,6 +175,7 @@ impl SessionLockMachine {
     /// lock immediately.
     pub fn on_compositor_finished(&mut self) {
         self.state = LockState::Unlocked;
+        self.outputs.clear();
         self.covered.clear();
         self.generation = self.generation.wrapping_add(1);
     }
@@ -187,8 +200,25 @@ impl SessionLockMachine {
     /// uncovered; during verification it invalidates the attempt
     /// (generation bump) and returns to `Locked`.
     pub fn on_output_added(&mut self, output: u32) {
-        if self.state == LockState::Unlocked || self.state == LockState::Unlocking {
-            self.outputs.insert(output);
+        if self.state == LockState::Unlocking {
+            // Topology changed after verification but before the
+            // unlock was sent: the new output is uncovered, so
+            // the unlock authorization is revoked (fail closed)
+            // and the user must verify again once it is covered.
+            self.generation = self.generation.wrapping_add(1);
+            self.state = LockState::Locked;
+        }
+        if self.outputs.len() >= MAX_OUTPUTS && !self.outputs.contains(&output) {
+            // Refuse to model more outputs than the cap; stay in
+            // FailedLocked so verification cannot complete into
+            // an unlock over outputs we are not tracking.
+            if matches!(
+                self.state,
+                LockState::Locking | LockState::Locked | LockState::Verifying
+            ) {
+                self.generation = self.generation.wrapping_add(1);
+                self.state = LockState::FailedLocked;
+            }
             return;
         }
         self.outputs.insert(output);
@@ -200,8 +230,16 @@ impl SessionLockMachine {
     }
 
     pub fn on_output_removed(&mut self, output: u32) {
-        self.outputs.remove(&output);
+        let was_present = self.outputs.remove(&output);
         self.covered.remove(&output);
+        if was_present && self.state == LockState::Verifying {
+            // Topology changed mid-verification: stale token.
+            self.generation = self.generation.wrapping_add(1);
+            self.state = LockState::Locked;
+        }
+        if was_present && self.state == LockState::FailedLocked && self.all_outputs_covered() {
+            self.state = LockState::Locked;
+        }
     }
 
     /// Surface/protocol failure while the compositor holds (or
@@ -323,6 +361,36 @@ mod tests {
             assert!(m.begin_verify().is_none());
         }
         assert!(LockBackend::Unavailable.label().contains("NOT locked"));
+    }
+
+    #[test]
+    fn hotplug_after_verify_revokes_unlock_and_caps_outputs() {
+        let mut m = locked_machine();
+        let token = m.begin_verify().unwrap();
+        assert!(m.on_verify_result(token, AuthOutcome::Accepted));
+        assert!(m.may_unlock());
+        m.on_output_added(9);
+        assert!(!m.may_unlock(), "uncovered hotplug revokes unlock");
+        assert_eq!(m.state(), LockState::Locked);
+        // Removal mid-verify also invalidates the token.
+        assert!(m.mark_output_covered(9));
+        let stale = m.begin_verify().unwrap();
+        m.on_output_removed(9);
+        assert_eq!(m.state(), LockState::Locked);
+        assert!(!m.on_verify_result(stale, AuthOutcome::Accepted));
+        // Output cap: an unbounded iterator is refused wholesale.
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(!m.request_lock(0..10_000));
+        assert_eq!(m.state(), LockState::Unlocked);
+        assert!(m.request_lock(0..MAX_OUTPUTS as u32));
+        m.on_compositor_locked();
+        m.on_output_added(10_000);
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert!(m.begin_verify().is_none());
+        // Finished clears topology so a stale output cannot leak
+        // into the next lock.
+        m.on_compositor_finished();
+        assert!(m.uncovered_outputs().is_empty());
     }
 
     #[test]

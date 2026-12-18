@@ -1478,6 +1478,9 @@ def test_guest_agent(tmp):
         "    seam = pathlib.Path(val('--seam'))\n"
         "    sys.exit(0 if seam.is_file() and seam.stat().st_size else 1)\n"
         "src, out = val('--input'), val('--out')\n"
+        "if val('--from') == 'x11':\n"
+        "    pathlib.Path(out).write_text('513\\tNative X11\\tfocused\\n')\n"
+        "    sys.exit(0)\n"
         "data = pathlib.Path(src).read_bytes() if src else sys.stdin.buffer.read()\n"
         "pathlib.Path(out).write_bytes(data)\n")
     fake_agent.chmod(0o755)
@@ -1540,8 +1543,18 @@ def test_guest_agent(tmp):
                 "--agent-bin", str(fake_agent)], env=env)
     check(proc.returncode == 1 and not any(victim.iterdir()),
           "guest sync refuses symlinked state dir, victim intact")
+    # Native X11 feed: no enumerator pipe, agent enumerates.
+    proc = run([str(script), "--once", "--execute",
+                "--state-dir", str(state), "--feed", "x11",
+                "--clipboard", "none",
+                "--agent-bin", str(fake_agent)], env=env)
+    check(proc.returncode == 0
+          and (state / "windows.feed").read_text()
+          == "513\tNative X11\tfocused\n",
+          f"guest sync x11 feed writes native feed rc{proc.returncode} "
+          f"({proc.stderr.strip()})")
     for bad in (["--bogus"], ["--once", "--once"],
-                ["--interval-ms", "5"], ["--feed", "x11"]):
+                ["--interval-ms", "5"], ["--feed", "bogus"]):
         proc = run([str(script), *bad], env=env)
         check(proc.returncode == 2,
               f"guest sync {bad} refused rc2 (got {proc.returncode})")

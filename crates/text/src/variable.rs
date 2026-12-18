@@ -60,6 +60,16 @@ impl VariationAxis {
     }
     /// Normalize a user coordinate to -1..=1 (with avar applied).
     pub fn normalize(&self, value: f32) -> f32 {
+        // Hostile axis (min>max, NaN bounds) or NaN coordinate:
+        // f32::clamp panics on inverted/NaN bounds, so sanitize.
+        if !value.is_finite()
+            || !self.min.is_finite()
+            || !self.max.is_finite()
+            || !self.default.is_finite()
+            || self.min > self.max
+        {
+            return 0.0;
+        }
         let v = value.clamp(self.min, self.max);
         let n = if v < self.default {
             if self.default > self.min {
@@ -76,13 +86,13 @@ impl VariationAxis {
         } else {
             0.0
         };
-        apply_avar(&self.avar, n)
+        apply_avar(&self.avar, n.clamp(-1.0, 1.0))
     }
 }
 
 fn apply_avar(map: &[(f32, f32)], n: f32) -> f32 {
-    if map.len() < 2 {
-        return n;
+    if map.len() < 2 || !n.is_finite() {
+        return if n.is_finite() { n } else { 0.0 };
     }
     for w in map.windows(2) {
         let (x0, y0) = w[0];
@@ -91,7 +101,8 @@ fn apply_avar(map: &[(f32, f32)], n: f32) -> f32 {
             if (x1 - x0).abs() < f32::EPSILON {
                 return y0;
             }
-            return y0 + (y1 - y0) * (n - x0) / (x1 - x0);
+            let v = y0 + (y1 - y0) * (n - x0) / (x1 - x0);
+            return if v.is_finite() { v.clamp(-1.0, 1.0) } else { n };
         }
     }
     n
@@ -132,6 +143,9 @@ impl VariableInfo {
 /// to 1 at peak. A peak of 0 (or start>0 / end<0 malformed) means the
 /// axis does not participate.
 fn axis_scalar(coord: f32, start: f32, peak: f32, end: f32) -> f32 {
+    if !coord.is_finite() || !start.is_finite() || !peak.is_finite() || !end.is_finite() {
+        return 0.0;
+    }
     if peak == 0.0 || start > peak || peak > end {
         return 1.0;
     }
@@ -181,6 +195,15 @@ fn parse_item_variation_store(d: &[u8], off: usize) -> Option<ItemVariationStore
     // VariationRegionList: axisCount(2) regionCount(2) regions[]
     let axis_count = u16be(d, region_list)? as usize;
     let region_count = u16be(d, region_list + 2)? as usize;
+    if axis_count > 64
+        || region_count > 4096
+        || data_count > 4096
+        || region_count
+            .checked_mul(axis_count)
+            .map_or(true, |n| n > 262_144)
+    {
+        return None;
+    }
     let mut regions = Vec::with_capacity(region_count);
     for r in 0..region_count {
         let base = region_list + 4 + r * axis_count * 6;
@@ -201,6 +224,15 @@ fn parse_item_variation_store(d: &[u8], off: usize) -> Option<ItemVariationStore
         let item_count = u16be(d, sub)? as usize;
         let short_delta_count = u16be(d, sub + 2)? as usize;
         let region_index_count = u16be(d, sub + 4)? as usize;
+        if item_count > 65_536
+            || region_index_count > 4096
+            || short_delta_count > region_index_count
+            || item_count
+                .checked_mul(region_index_count)
+                .map_or(true, |n| n > 4_194_304)
+        {
+            return None;
+        }
         let mut region_indices = Vec::with_capacity(region_index_count);
         for j in 0..region_index_count {
             region_indices.push(u16be(d, sub + 6 + j * 2)? as usize);
@@ -261,6 +293,9 @@ impl ItemVariationStore {
 fn delta_set_index(d: &[u8], off: usize, glyph: GlyphId) -> Option<(usize, usize)> {
     let format = *d.get(off)?;
     let entry_format = *d.get(off + 1)?;
+    if entry_format & 0xC0 != 0 {
+        return None; // reserved bits
+    }
     let inner_bits = (entry_format & 0x0F) as u32 + 1;
     let entry_size = ((entry_format >> 4) & 0x03) as usize + 1;
     let count = match format {
@@ -381,7 +416,11 @@ impl Font {
         let axis_size = u16be(fvar, 10)? as usize;
         let instance_count = u16be(fvar, 12)? as usize;
         let instance_size = u16be(fvar, 14)? as usize;
-        if axis_size < 20 {
+        if axis_size < 20
+            || axis_count > 64
+            || instance_count > 4096
+            || (instance_count > 0 && instance_size < 4 + axis_count * 4)
+        {
             return None;
         }
         // avar segment maps, one per axis.
@@ -391,6 +430,9 @@ impl Font {
                 let mut pos = 8usize;
                 for map in avar_maps.iter_mut().take(avar_axes as usize) {
                     let Some(pairs) = u16be(avar, pos) else { break };
+                    if pairs > 1024 {
+                        break;
+                    }
                     pos += 2;
                     for _ in 0..pairs {
                         if let (Some(from), Some(to)) = (f2dot14(avar, pos), f2dot14(avar, pos + 2))
@@ -465,7 +507,12 @@ impl Font {
                 None => return base,
             }
         };
-        base + store.delta(outer, inner, normalized)
+        let varied = base + store.delta(outer, inner, normalized);
+        if varied.is_finite() {
+            varied.max(0.0)
+        } else {
+            base
+        }
     }
 
     /// Glyph outline at normalized variation coordinates (`gvar` deltas
@@ -498,7 +545,7 @@ impl Font {
         else {
             return outline;
         };
-        if glyph as usize >= glyph_count {
+        if glyph as usize >= glyph_count || axis_count > 64 || shared_count > 4096 {
             return outline;
         }
         let long_offsets = flags & 1 != 0;
@@ -524,6 +571,9 @@ impl Font {
         };
         let shared_points = tuple_count_raw & 0x8000 != 0;
         let tuple_count = (tuple_count_raw & 0x0FFF) as usize;
+        if tuple_count > 256 {
+            return outline;
+        }
         let Some(data_offset) = u16be(data, 2).map(|v| v as usize) else {
             return outline;
         };
@@ -1044,5 +1094,45 @@ mod tests {
         assert!(font.family_name().is_some());
         assert!(font.has_glyph('A'));
         assert!(font.coverage().iter().any(|&(s, e)| s <= 0x41 && 0x41 <= e));
+    }
+    #[test]
+    fn hostile_variable_inputs() {
+        let axis = VariationAxis {
+            tag: *b"wght",
+            min: 900.0,
+            default: 400.0,
+            max: 100.0,
+            name_id: 0,
+            name: None,
+            avar: vec![(f32::NAN, 1.0), (1.0, f32::INFINITY)],
+        };
+        assert_eq!(axis.normalize(500.0), 0.0);
+        assert_eq!(axis.normalize(f32::NAN), 0.0);
+        let ok = VariationAxis {
+            tag: *b"wght",
+            min: 100.0,
+            default: 400.0,
+            max: 900.0,
+            name_id: 0,
+            name: None,
+            avar: Vec::new(),
+        };
+        assert_eq!(ok.normalize(f32::INFINITY), 0.0);
+        assert_eq!(ok.normalize(900.0), 1.0);
+        assert_eq!(ok.normalize(100.0), -1.0);
+        // Random soup into store/delta parsers: no panic.
+        let mut state = 5u32;
+        for _ in 0..100 {
+            let data: Vec<u8> = (0..512)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            let _ = parse_item_variation_store(&data, 0);
+            let _ = delta_set_index(&data, 0, 10);
+            let _ = parse_packed_points(&data, 0, 100);
+            let _ = parse_packed_deltas(&data, 0, 100);
+        }
     }
 }

@@ -1,5 +1,25 @@
 //! Tab bar logic: open/close/activate/reorder/pin. Rendering is host-side.
 
+/// Bounded tab count and title length: titles come from paths /
+/// page titles (untrusted), and an unbounded tab strip is a
+/// memory + layout DoS. Opening past the cap returns the active
+/// tab id without creating a new tab.
+pub const MAX_TABS: usize = 512;
+pub const MAX_TAB_TITLE_CHARS: usize = 256;
+
+fn clean_title(title: impl Into<String>) -> String {
+    let raw = title.into();
+    let mut out: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TAB_TITLE_CHARS)
+        .collect();
+    if out.trim().is_empty() {
+        out = "Untitled".to_string();
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     pub id: u64,
@@ -33,13 +53,33 @@ impl TabBar {
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))
     }
 
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+    pub fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
     /// Open a tab (after the active one, pinned tabs stay first) and activate it.
     pub fn open(&mut self, title: impl Into<String>) -> u64 {
-        self.next_id += 1;
+        if self.tabs.len() >= MAX_TABS {
+            return self.active.unwrap_or(0);
+        }
+        // Wrapping id allocation that skips live ids: never a
+        // duplicate, even after 2^64 opens (or a restored state).
+        loop {
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id != 0 && !self.tabs.iter().any(|t| t.id == self.next_id) {
+                break;
+            }
+        }
         let id = self.next_id;
         let tab = Tab {
             id,
-            title: title.into(),
+            title: clean_title(title),
             pinned: false,
         };
         let insert = match self.active_index() {
@@ -131,7 +171,111 @@ impl TabBar {
     pub fn rename(&mut self, id: u64, title: impl Into<String>) -> bool {
         match self.tabs.iter_mut().find(|t| t.id == id) {
             Some(t) => {
-                t.title = title.into();
+                t.title = clean_title(title);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Duplicate a tab next to the original (same title/pin
+    /// state for unpinned; a pinned duplicate joins the pinned
+    /// group) and activate the copy.
+    pub fn duplicate(&mut self, id: u64) -> Option<u64> {
+        let pos = self.tabs.iter().position(|t| t.id == id)?;
+        if self.tabs.len() >= MAX_TABS {
+            return None;
+        }
+        let source = self.tabs[pos].clone();
+        loop {
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.next_id != 0 && !self.tabs.iter().any(|t| t.id == self.next_id) {
+                break;
+            }
+        }
+        let new_id = self.next_id;
+        self.tabs.insert(
+            pos + 1,
+            Tab {
+                id: new_id,
+                title: source.title,
+                pinned: source.pinned,
+            },
+        );
+        self.active = Some(new_id);
+        Some(new_id)
+    }
+
+    /// Close every tab except `id` and pinned tabs (Explorer /
+    /// browser "close other tabs"). Returns how many closed.
+    pub fn close_others(&mut self, id: u64) -> usize {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return 0;
+        }
+        let before = self.tabs.len();
+        self.tabs.retain(|t| t.id == id || t.pinned);
+        self.active = Some(id);
+        before - self.tabs.len()
+    }
+
+    /// Close all unpinned tabs to the right of `id`.
+    pub fn close_to_right(&mut self, id: u64) -> usize {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return 0;
+        };
+        let before = self.tabs.len();
+        let mut kept: Vec<Tab> = self.tabs.drain(..=i).collect();
+        kept.extend(self.tabs.drain(..).filter(|t| t.pinned));
+        self.tabs = kept;
+        if self
+            .active
+            .is_none_or(|a| !self.tabs.iter().any(|t| t.id == a))
+        {
+            self.active = Some(id);
+        }
+        before - self.tabs.len()
+    }
+
+    /// Close every unpinned tab. Active falls to the last
+    /// pinned tab, or None.
+    pub fn close_unpinned(&mut self) -> usize {
+        let before = self.tabs.len();
+        self.tabs.retain(|t| t.pinned);
+        if self
+            .active
+            .is_none_or(|a| !self.tabs.iter().any(|t| t.id == a))
+        {
+            self.active = self.tabs.last().map(|t| t.id);
+        }
+        before - self.tabs.len()
+    }
+
+    /// Move the active tab one slot left/right (keyboard reorder,
+    /// Ctrl+Shift+PageUp/Down), respecting the pinned boundary.
+    pub fn move_active(&mut self, dir: isize) -> bool {
+        let Some(i) = self.active_index() else {
+            return false;
+        };
+        let target = i as isize + dir.signum();
+        if target < 0 || target as usize >= self.tabs.len() {
+            return false;
+        }
+        let id = self.tabs[i].id;
+        self.reorder(id, target as usize);
+        self.active_index() != Some(i)
+    }
+
+    /// Activate the tab at a 1-based position (Ctrl+1..8; Ctrl+9
+    /// is conventionally the last tab, handled by `activate_last`).
+    pub fn activate_position(&mut self, position_1_based: usize) -> bool {
+        position_1_based
+            .checked_sub(1)
+            .is_some_and(|i| self.activate_index(i))
+    }
+    pub fn activate_last(&mut self) -> bool {
+        match self.tabs.last() {
+            Some(t) => {
+                self.active = Some(t.id);
                 true
             }
             None => false,
@@ -187,5 +331,63 @@ mod tests {
         assert!(b.tabs().iter().all(|t| !t.pinned));
         assert!(b.rename(c, "C2"));
         assert_eq!(b.tabs().iter().find(|t| t.id == c).unwrap().title, "C2");
+    }
+    #[test]
+    fn bulk_close_duplicate_and_keyboard_ops() {
+        let mut b = TabBar::new();
+        let a = b.open("A");
+        let c = b.open("C");
+        let d = b.open("D");
+        let e = b.open("E");
+        b.set_pinned(a, true);
+        assert_eq!(b.pinned_count(), 1);
+        // Duplicate lands next to source and activates.
+        let c2 = b.duplicate(c).unwrap();
+        assert_ne!(c2, c);
+        assert_eq!(b.active_id(), Some(c2));
+        assert_eq!(b.close_to_right(c), 3); // order A C c2 D E -> closes c2, D, E
+        assert_eq!(b.len(), 2);
+        let _ = (d, e);
+        // close_others keeps pinned.
+        let f = b.open("F");
+        assert_eq!(b.close_others(f), 1); // C
+        assert_eq!(
+            b.tabs()
+                .iter()
+                .map(|t| t.title.as_str())
+                .collect::<Vec<_>>(),
+            ["A", "F"]
+        );
+        // Keyboard reorder cannot cross the pinned boundary.
+        assert!(!b.move_active(-1));
+        b.activate(a);
+        assert!(!b.move_active(1)); // pinned cannot move into unpinned
+                                    // Position activation.
+        assert!(b.activate_position(2));
+        assert_eq!(b.active_id(), Some(f));
+        assert!(!b.activate_position(0));
+        assert!(b.activate_last());
+        assert_eq!(b.close_unpinned(), 1);
+        assert_eq!(b.active_id(), Some(a));
+    }
+
+    #[test]
+    fn titles_are_bounded_and_sanitized() {
+        let mut b = TabBar::new();
+        let id = b.open("x".repeat(10_000));
+        assert_eq!(
+            b.active_tab().unwrap().title.chars().count(),
+            MAX_TAB_TITLE_CHARS
+        );
+        assert!(b.rename(id, "a\nb\u{0}c"));
+        assert_eq!(b.active_tab().unwrap().title, "abc");
+        assert!(b.rename(id, "   "));
+        assert_eq!(b.active_tab().unwrap().title, "Untitled");
+        // Cap: opening past MAX_TABS does not grow the strip.
+        let mut b = TabBar::new();
+        for _ in 0..(MAX_TABS + 50) {
+            b.open("t");
+        }
+        assert_eq!(b.len(), MAX_TABS);
     }
 }

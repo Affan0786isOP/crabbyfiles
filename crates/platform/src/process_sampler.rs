@@ -44,6 +44,22 @@ pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 /// cannot make us allocate unboundedly. Real snapshots are a few
 /// MiB even with thousands of processes.
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+/// Caps on parsed rows/cores: buffers are kernel-supplied, but a
+/// corrupt length must not turn into millions of heap rows.
+pub const MAX_PROCESSES: usize = 262_144;
+pub const MAX_CORES: usize = 4096;
+
+/// Strip control/bidi characters from a kernel-supplied process
+/// name before it reaches UI/logs (terminal-escape injection via
+/// a crafted image name), and cap its length.
+pub fn sanitize_process_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(256)
+        .collect()
+}
 
 /// One process from a `SystemProcessInformation` snapshot.
 /// Times are cumulative 100 ns units since process start, as the
@@ -263,6 +279,7 @@ pub fn parse_system_process_information(
         return Err("empty process snapshot buffer".into());
     }
     let mut out = Vec::new();
+    let mut seen_pids = std::collections::HashSet::new();
     let mut off = 0usize;
     loop {
         let entry = buf
@@ -307,7 +324,10 @@ pub fn parse_system_process_information(
             let start = usize::try_from(start).map_err(|_| {
                 format!("process entry at offset {off}: ImageName pointer outside snapshot")
             })?;
-            let bytes = buf.get(start..start + name_len as usize).ok_or_else(|| {
+            let name_end = start.checked_add(name_len as usize).ok_or_else(|| {
+                format!("process entry at offset {off}: ImageName outside snapshot buffer")
+            })?;
+            let bytes = buf.get(start..name_end).ok_or_else(|| {
                 format!("process entry at offset {off}: ImageName outside snapshot buffer")
             })?;
             let units: Vec<u16> = bytes
@@ -318,7 +338,7 @@ pub fn parse_system_process_information(
                 .collect();
             // Lossy: a lone surrogate in an image name should not
             // sink the whole snapshot; the pid is what actions use.
-            String::from_utf16_lossy(&units)
+            sanitize_process_name(&String::from_utf16_lossy(&units))
         };
 
         // Thread records follow the header inside this entry.
@@ -355,6 +375,11 @@ pub fn parse_system_process_information(
             *slot = read_time(entry, lay.io_counters + i * 8).ok_or_else(|| bad("I/O counters"))?;
         }
 
+        if !seen_pids.insert(pid) {
+            return Err(format!(
+                "process entry at offset {off}: duplicate pid {pid} in snapshot"
+            ));
+        }
         out.push(WindowsProcessSample {
             pid,
             ppid,
@@ -392,8 +417,8 @@ pub fn parse_system_process_information(
             ));
         }
         off += next;
-        if out.len() > 1_000_000 {
-            return Err("process snapshot claims over a million processes".into());
+        if out.len() > MAX_PROCESSES {
+            return Err("process snapshot claims implausibly many processes".into());
         }
     }
     Ok(out)
@@ -413,6 +438,9 @@ pub fn parse_processor_performance_information(
             buf.len()
         ));
     }
+    if buf.len() / RECORD > MAX_CORES {
+        return Err("processor performance buffer claims implausibly many cores".into());
+    }
     let mut out = Vec::with_capacity(buf.len() / RECORD);
     for rec in buf.as_chunks::<RECORD>().0 {
         out.push(WindowsCpuSample {
@@ -429,11 +457,17 @@ pub fn parse_memory_status_ex(buf: &[u8]) -> Option<WindowsMemoryStatus> {
     if buf.len() < 64 {
         return None;
     }
+    // dwLength must describe at least the struct we decode.
+    if read_u32(buf, 0)? < 64 {
+        return None;
+    }
+    let total_phys = read_u64(buf, 8)?;
+    let total_pagefile = read_u64(buf, 24)?;
     Some(WindowsMemoryStatus {
-        total_phys_bytes: read_u64(buf, 8)?,
-        avail_phys_bytes: read_u64(buf, 16)?,
-        total_pagefile_bytes: read_u64(buf, 24)?,
-        avail_pagefile_bytes: read_u64(buf, 32)?,
+        total_phys_bytes: total_phys,
+        avail_phys_bytes: read_u64(buf, 16)?.min(total_phys),
+        total_pagefile_bytes: total_pagefile,
+        avail_pagefile_bytes: read_u64(buf, 32)?.min(total_pagefile),
     })
 }
 
@@ -447,7 +481,9 @@ pub fn next_snapshot_capacity(current: usize, reported_needed: u32) -> Option<us
     };
     // Slack: the process list can grow between the two calls.
     let wanted = wanted.saturating_add(64 * 1024);
-    (wanted <= MAX_SNAPSHOT_BYTES).then_some(wanted)
+    // Must make progress and stay under the cap; at the cap the
+    // caller fails honestly instead of retrying the same size.
+    (wanted > current && wanted <= MAX_SNAPSHOT_BYTES).then_some(wanted)
 }
 
 /// Sample every process. Windows only; elsewhere an honest
@@ -689,17 +725,17 @@ pub fn parse_proc_taskallinfo(
 
     // proc_bsdinfo offsets (see PROC_TASKALLINFO_SIZE).
     let name32 = c_string_field(&buf[64..96]);
-    let name = if name32.is_empty() {
+    let name = sanitize_process_name(&if name32.is_empty() {
         c_string_field(&buf[48..64])
     } else {
         name32
-    };
+    });
     // proc_taskinfo starts at 136.
     let threads = i32_at(136 + 84, "pti_threadnum")?;
     let running = i32_at(136 + 88, "pti_numrunning")?;
-    if threads < 0 || running < 0 {
+    if threads < 0 || running < 0 || running > threads {
         return Err(format!(
-            "proc_taskallinfo: negative thread counts ({threads}/{running})"
+            "proc_taskallinfo: implausible thread counts ({threads}/{running})"
         ));
     }
     let to_ns = |ticks: u64| {
@@ -769,6 +805,9 @@ pub fn parse_processor_cpu_load(buf: &[u8]) -> Result<Vec<MacosCpuSample>, Strin
             buf.len()
         ));
     }
+    if buf.len() / RECORD > MAX_CORES {
+        return Err("processor cpu load buffer claims implausibly many cores".into());
+    }
     let mut out = Vec::with_capacity(buf.len() / RECORD);
     for rec in buf.as_chunks::<RECORD>().0 {
         out.push(MacosCpuSample {
@@ -793,7 +832,12 @@ pub fn parse_vm_statistics64(
     swap_total_bytes: u64,
     swap_free_bytes: u64,
 ) -> Option<MacosMemoryStatus> {
-    if buf.len() < VM_STATISTICS64_SIZE || page_size == 0 {
+    if buf.len() < VM_STATISTICS64_SIZE
+        || page_size == 0
+        || !page_size.is_power_of_two()
+        || page_size > 1024 * 1024
+        || total_bytes == 0
+    {
         return None;
     }
     // natural_t fields: free, active, inactive, wire, ...,
@@ -1710,5 +1754,34 @@ mod tests {
         assert!(me.threads >= 1);
         assert!(me.handles >= 1);
         assert!(!me.name.is_empty());
+    }
+
+    #[test]
+    fn hostile_sampler_inputs() {
+        assert_eq!(sanitize_process_name("a\u{1b}[31mb\u{202e}c"), "a[31mbc");
+        // Memory status: bad dwLength, avail clamped to total.
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(&64u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&100u64.to_le_bytes());
+        buf[16..24].copy_from_slice(&999u64.to_le_bytes());
+        let mem = parse_memory_status_ex(&buf).unwrap();
+        assert_eq!(mem.avail_phys_bytes, 100);
+        buf[0..4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(parse_memory_status_ex(&buf).is_none());
+        // Capacity always progresses or refuses.
+        assert!(next_snapshot_capacity(0, 0).unwrap() > 0);
+        assert_eq!(next_snapshot_capacity(MAX_SNAPSHOT_BYTES, u32::MAX), None);
+        // Core-count caps.
+        assert!(parse_processor_performance_information(&vec![0u8; 48 * (MAX_CORES + 1)]).is_err());
+        assert!(parse_processor_cpu_load(&vec![0u8; 16 * (MAX_CORES + 1)]).is_err());
+        // vm statistics validation.
+        assert!(parse_vm_statistics64(&vec![0u8; VM_STATISTICS64_SIZE], 3, 100, 0, 0).is_none());
+        assert!(parse_vm_statistics64(&vec![0u8; VM_STATISTICS64_SIZE], 4096, 0, 0, 0).is_none());
+        // Truncation/mutation sweep on the process parser: no panic.
+        let buf = vec![0xffu8; 512];
+        for len in 0..buf.len() {
+            let _ = parse_system_process_information(&buf[..len], 0, 8);
+            let _ = parse_system_process_information(&buf[..len], u64::MAX - 10, 8);
+        }
     }
 }

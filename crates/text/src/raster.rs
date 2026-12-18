@@ -40,7 +40,67 @@ impl AlphaBitmap {
         if x >= self.width || y >= self.height {
             return 0;
         }
-        self.data[(y * self.width + x) as usize]
+        // Public fields may be inconsistent; never panic.
+        let idx = (y as u64 * self.width as u64 + x as u64) as usize;
+        self.data.get(idx).copied().unwrap_or(0)
+    }
+    /// Fraction of pixels with any coverage, 0..=1.
+    pub fn ink_ratio(&self) -> f32 {
+        if self.data.is_empty() {
+            return 0.0;
+        }
+        self.data.iter().filter(|&&a| a > 0).count() as f32 / self.data.len() as f32
+    }
+    /// Mean coverage 0..=1 (total ink).
+    pub fn mean_coverage(&self) -> f32 {
+        if self.data.is_empty() {
+            return 0.0;
+        }
+        self.data.iter().map(|&a| a as f32).sum::<f32>() / (255.0 * self.data.len() as f32)
+    }
+    /// Tight bounding box `(x, y, width, height)` of nonzero pixels.
+    pub fn ink_bounds(&self) -> Option<(u32, u32, u32, u32)> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        // Iterate the data actually present, not width*height: the
+        // public fields may be inconsistent (hostile dimensions must
+        // not turn this into an effectively unbounded loop).
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        let width = self.width as usize;
+        for (idx, &a) in self.data.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let (x, y) = ((idx % width) as u32, (idx / width) as u32);
+            if y >= self.height {
+                break;
+            }
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x + 1);
+            y1 = y1.max(y + 1);
+        }
+        (x0 != u32::MAX).then(|| (x0, y0, x1 - x0, y1 - y0))
+    }
+    /// Crop to ink, adjusting left/top accordingly.
+    pub fn cropped(&self) -> AlphaBitmap {
+        let Some((x, y, w, h)) = self.ink_bounds() else {
+            return AlphaBitmap::empty();
+        };
+        let mut data = Vec::with_capacity((w as u64 * h as u64) as usize);
+        for row in y..y + h {
+            for col in x..x + w {
+                data.push(self.at(col, row));
+            }
+        }
+        AlphaBitmap {
+            width: w,
+            height: h,
+            left: self.left.saturating_add(x as i32),
+            top: self.top.saturating_sub(y as i32),
+            data,
+        }
     }
 }
 
@@ -50,7 +110,7 @@ impl Font {
     /// Rasterize a glyph at `pixel_size` (em size in pixels) into an
     /// alpha-coverage bitmap. Empty glyphs return an empty bitmap.
     pub fn rasterize(&self, glyph: GlyphId, pixel_size: f32) -> AlphaBitmap {
-        if pixel_size <= 0.0 {
+        if !pixel_size.is_finite() || pixel_size <= 0.0 {
             return AlphaBitmap::empty();
         }
         let outline = self.outline(glyph);
@@ -59,19 +119,46 @@ impl Font {
 }
 
 /// Rasterize an outline given a font-units→pixels scale.
+/// Hard caps so a hostile font / absurd pixel size cannot force a
+/// multi-gigabyte allocation: 8192px per side, 16M pixels total
+/// (far beyond any UI glyph; display-size text still fits).
+pub const MAX_BITMAP_DIM: u32 = 8192;
+pub const MAX_BITMAP_PIXELS: u64 = 16 * 1024 * 1024;
+
 pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
+    if !scale.is_finite() || scale <= 0.0 {
+        return AlphaBitmap::empty();
+    }
     let Some((x_min, y_min, x_max, y_max)) = outline.bounds() else {
         return AlphaBitmap::empty();
     };
-    let left = (x_min * scale).floor() as i32;
-    let right = (x_max * scale).ceil() as i32;
-    let top = (y_max * scale).ceil() as i32;
-    let bottom = (y_min * scale).floor() as i32;
-    let width = (right - left).max(0) as u32;
-    let height = (top - bottom).max(0) as u32;
-    if width == 0 || height == 0 {
+    if ![x_min, y_min, x_max, y_max].iter().all(|v| v.is_finite()) {
         return AlphaBitmap::empty();
     }
+    let left_f = (x_min * scale).floor();
+    let right_f = (x_max * scale).ceil();
+    let top_f = (y_max * scale).ceil();
+    let bottom_f = (y_min * scale).floor();
+    let width_f = right_f - left_f;
+    let height_f = top_f - bottom_f;
+    if !(width_f > 0.0 && height_f > 0.0)
+        || width_f > MAX_BITMAP_DIM as f32
+        || height_f > MAX_BITMAP_DIM as f32
+        || width_f as u64 * height_f as u64 > MAX_BITMAP_PIXELS
+        // Offset must be representable; a far-away tiny outline
+        // would otherwise saturate left/top to a wrong position.
+        || left_f.abs() > i32::MAX as f32
+        || top_f.abs() > i32::MAX as f32
+        // Flattening work cap for hostile outlines.
+        || outline.point_count() > 262_144
+        || outline.contours.len() > 16_384
+    {
+        return AlphaBitmap::empty();
+    }
+    let left = left_f as i32;
+    let top = top_f as i32;
+    let width = width_f as u32;
+    let height = height_f as u32;
 
     // Flatten to polygons in bitmap pixel coordinates (y down).
     let polygons: Vec<Vec<(f32, f32)>> = outline
@@ -112,7 +199,7 @@ pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
         if crossings.is_empty() {
             continue;
         }
-        crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
         let row = (sub_y / ss) as usize;
         let mut winding = 0i32;
         for pair in crossings.windows(2) {
@@ -153,7 +240,14 @@ fn flatten_contour(points: &[Point], scale: f32, left: f32, top: f32) -> Vec<(f3
     if points.is_empty() {
         return Vec::new();
     }
-    let conv = |p: Point| (p.x * scale - left, top - p.y * scale);
+    let conv = |p: Point| {
+        let x = p.x * scale - left;
+        let y = top - p.y * scale;
+        (
+            if x.is_finite() { x } else { 0.0 },
+            if y.is_finite() { y } else { 0.0 },
+        )
+    };
 
     // Build the segment list: sequence of (start, Option<control>, end),
     // inserting implied on-curve midpoints between consecutive off-curve
@@ -221,4 +315,87 @@ fn subdivide_quadratic(
     let m = ((q0.0 + q1.0) / 2.0, (q0.1 + q1.1) / 2.0);
     subdivide_quadratic(p0, q0, m, depth + 1, out);
     subdivide_quadratic(m, q1, p2, depth + 1, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::{Contour, Point};
+
+    fn square() -> Outline {
+        Outline {
+            contours: vec![Contour {
+                points: vec![
+                    Point {
+                        x: 0.0,
+                        y: 0.0,
+                        on_curve: true,
+                    },
+                    Point {
+                        x: 100.0,
+                        y: 0.0,
+                        on_curve: true,
+                    },
+                    Point {
+                        x: 100.0,
+                        y: 100.0,
+                        on_curve: true,
+                    },
+                    Point {
+                        x: 0.0,
+                        y: 100.0,
+                        on_curve: true,
+                    },
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn hostile_raster_inputs() {
+        for scale in [f32::NAN, f32::INFINITY, -1.0, 0.0, 1e30] {
+            assert!(rasterize_outline(&square(), scale).is_empty(), "{scale}");
+        }
+        let nan_outline = Outline {
+            contours: vec![Contour {
+                points: vec![
+                    Point {
+                        x: f32::NAN,
+                        y: 0.0,
+                        on_curve: true,
+                    },
+                    Point {
+                        x: 10.0,
+                        y: 10.0,
+                        on_curve: true,
+                    },
+                ],
+            }],
+        };
+        let _ = rasterize_outline(&nan_outline, 1.0); // no panic
+                                                      // Inconsistent public bitmap.
+        let bad = AlphaBitmap {
+            width: u32::MAX,
+            height: u32::MAX,
+            left: 0,
+            top: 0,
+            data: vec![7],
+        };
+        assert_eq!(bad.at(100, 100), 0);
+        assert_eq!(bad.at(0, 0), 7);
+        // ink_bounds/crop on hostile dimensions terminate.
+        assert_eq!(bad.ink_bounds(), Some((0, 0, 1, 1)));
+        assert_eq!(bad.cropped().data, vec![7]);
+    }
+
+    #[test]
+    fn coverage_helpers() {
+        let bmp = rasterize_outline(&square(), 0.1);
+        assert_eq!((bmp.width, bmp.height), (10, 10));
+        assert!(bmp.ink_ratio() > 0.9);
+        assert!(bmp.mean_coverage() > 0.9);
+        assert_eq!(bmp.ink_bounds(), Some((0, 0, 10, 10)));
+        assert_eq!(bmp.cropped().data.len(), 100);
+        assert!(AlphaBitmap::empty().ink_bounds().is_none());
+    }
 }
