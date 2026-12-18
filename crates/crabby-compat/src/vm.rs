@@ -488,14 +488,15 @@ pub fn build_vm_plan(
         }
     }
     if let Some(socket) = &spec.guest_agent_socket {
-        // server=on,wait=off: QEMU creates the listening socket;
-        // the host validator (`guest-agent serve`) connects as
-        // client, or the guest agent connects first — hello-first
-        // applies regardless of connect order. Unix socket only:
-        // a TCP chardev would expose the channel to the network.
+        // server=off: QEMU connects as client to the socket the
+        // host validator (`guest-agent serve`) binds at 0600;
+        // server=on would collide with that bind on the same
+        // path (Remy cross-review, #399). Start the listener
+        // before QEMU. Unix socket only: a TCP chardev would
+        // expose the channel to the network.
         argv.push("-chardev".into());
         argv.push(format!(
-            "socket,id=crabby-agent,path={},server=on,wait=off",
+            "socket,id=crabby-agent,path={},server=off",
             socket.display()
         ));
         argv.push("-device".into());
@@ -600,7 +601,9 @@ pub fn build_vm_plan(
     if let Some(socket) = &spec.guest_agent_socket {
         steps.push(format!(
             "Guest-agent channel planned on {} ({}); start the host \
-             listener with: crabby-compat guest-agent serve {} — the \
+             listener BEFORE QEMU with: crabby-compat guest-agent \
+             serve {} (it binds the socket; QEMU connects as \
+             client) — the \
              guest-side agent binary is still owed, so no live session \
              is claimed",
             socket.display(),
@@ -1076,7 +1079,7 @@ mod tests {
         let joined = plan.argv.join(" ");
         assert!(
             joined.contains(
-                "socket,id=crabby-agent,path=/run/user/1000/crabby-agent.sock,server=on,wait=off"
+                "socket,id=crabby-agent,path=/run/user/1000/crabby-agent.sock,server=off"
             ),
             "{joined}"
         );

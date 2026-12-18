@@ -137,15 +137,8 @@ impl VmRegistry {
     pub fn to_text(&self) -> String {
         let mut out = String::from("# crabby-compat VM registry v1\n");
         for vm in &self.vms {
-            // Optional 10th field: guest-agent socket, written
-            // only when set so socket-less registries keep the
-            // exact legacy 9-field shape.
-            let socket = match &vm.guest_agent_socket {
-                Some(p) => format!("\t{}", esc(&p.to_string_lossy())),
-                None => String::new(),
-            };
             out.push_str(&format!(
-                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}{socket}\n",
+                "vm\t{}\t{}\t{}\t{}\t{}\t{}\t{}{}{}{}\t{}\n",
                 esc(&vm.name),
                 guest_word(vm.guest),
                 vm.vcpus,
@@ -158,6 +151,17 @@ impl VmRegistry {
                 flag(vm.want_kvm),
                 esc(&vm.disk_path.to_string_lossy()),
             ));
+            // Named line, not a 10th vm field: #396's qmp socket
+            // claimed that position too, and a positional union
+            // would make field 10 ambiguous (Remy, #399). Named
+            // lines union cleanly, as #402's looking-glass line.
+            if let Some(socket) = &vm.guest_agent_socket {
+                out.push_str(&format!(
+                    "guest-agent-socket\t{}\t{}\n",
+                    esc(&vm.name),
+                    esc(&socket.to_string_lossy()),
+                ));
+            }
             for folder in &vm.shared_folders {
                 out.push_str(&format!(
                     "share\t{}\t{}\t{}\t{}\t{}\n",
@@ -194,6 +198,11 @@ impl VmRegistry {
                     }
                     _ => skipped += 1,
                 },
+                Some("guest-agent-socket") => {
+                    if !parse_guest_agent_socket_line(&fields, &mut registry) {
+                        skipped += 1;
+                    }
+                }
                 Some("share") => {
                     if !parse_share_line(&fields, &mut registry) {
                         skipped += 1;
@@ -215,8 +224,7 @@ impl VmRegistry {
 }
 
 fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
-    // 9 fields legacy; optional 10th is the guest-agent socket.
-    if fields.len() != 9 && fields.len() != 10 {
+    if fields.len() != 9 {
         return None;
     }
     let guest = match fields[2] {
@@ -248,11 +256,26 @@ fn parse_vm_line(fields: &[&str]) -> Option<SeamlessVmSpec> {
         network,
         want_kvm: flag_at(3)?,
         disk_path: PathBuf::from(unesc(fields[8])),
-        guest_agent_socket: match fields.get(9) {
-            Some(raw) if !raw.is_empty() => Some(PathBuf::from(unesc(raw))),
-            _ => None,
-        },
+        guest_agent_socket: None,
     })
+}
+
+fn parse_guest_agent_socket_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
+    if fields.len() != 3 {
+        return false;
+    }
+    let name = unesc(fields[1]);
+    let Some(vm) = registry.vms.iter_mut().find(|v| v.name == name) else {
+        return false;
+    };
+    // One channel per VM; a second line is corruption, not an
+    // override. Path rules are re-checked by the structural
+    // validation pass after parsing.
+    if vm.guest_agent_socket.is_some() || fields[2].is_empty() {
+        return false;
+    }
+    vm.guest_agent_socket = Some(PathBuf::from(unesc(fields[2])));
+    true
 }
 
 fn parse_share_line(fields: &[&str], registry: &mut VmRegistry) -> bool {
@@ -433,14 +456,29 @@ mod tests {
             Some(PathBuf::from("/run/user/1000/crabby-agent.sock"))
         );
         assert_eq!(loaded.get("plain-vm").unwrap().guest_agent_socket, None);
-        // A hand-edited relative socket path is structurally
-        // invalid and the entry is skipped, never repaired.
+        // Named line, never a 10th vm field (field 10 was also
+        // claimed by #396's qmp socket).
+        assert!(text.lines().any(
+            |l| l.starts_with("guest-agent-socket\tagent-vm\t/run/user/1000/crabby-agent.sock")
+        ));
+        assert!(text
+            .lines()
+            .filter(|l| l.starts_with("vm\t"))
+            .all(|l| l.split('\t').count() == 9));
+        // Hand-edited hostile lines are skipped, never repaired:
+        // relative path (structural), duplicate line, ghost VM.
         let hostile = format!(
-            "{text}vm\tsneaky\twindows\t4\t8192\t64\tnat\t1111\t/vm/s.qcow2\trelative.sock\n"
+            "{text}guest-agent-socket\tplain-vm\trelative.sock\n\
+             guest-agent-socket\tagent-vm\t/run/user/1000/other.sock\n\
+             guest-agent-socket\tghost\t/run/user/1000/g.sock\n"
         );
         let (loaded, skipped) = VmRegistry::parse(&hostile);
-        assert_eq!(loaded.vms.len(), 2);
-        assert_eq!(skipped, 1);
+        assert_eq!(loaded.vms.len(), 1);
+        assert_eq!(skipped, 3);
+        assert_eq!(
+            loaded.get("agent-vm").unwrap().guest_agent_socket,
+            Some(PathBuf::from("/run/user/1000/crabby-agent.sock"))
+        );
     }
 
     #[test]

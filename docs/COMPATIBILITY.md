@@ -292,13 +292,15 @@ refuse to launch, and `assoc decide` stays decision-only.
   is planned (`virtio_serial.rs`, CLI
   `guest-agent channel-plan`): chardev Unix-socket +
   virtio-serial-pci + virtserialport
-  (`org.crabbyfiles.guest-agent.0`) fragments with socket-path
+  (`org.crabbyfiles.guest-agent.0`) fragments (`server=off`:
+  QEMU connects as client to the socket `guest-agent serve`
+  binds — start the listener first) with socket-path
   validation and per-OS guest steps — dry-run only, no QEMU
   spawned. The channel is also wired into the VM spec/plan:
   an optional `guest_agent_socket` (`vm-plan`/`vm-run
   --guest-agent-socket PATH`, `vm registry add
-  --guest-agent-socket PATH`, persisted as an optional registry
-  field) plans the chardev + virtserialport on the same single
+  --guest-agent-socket PATH`, persisted as a named
+  `guest-agent-socket` registry line) plans the chardev + virtserialport on the same single
   virtio-serial bus as the vdagent port, with the same
   absolute/argv-safe/sun_path validation; unset (the default)
   plans no guest-agent surface at all. What remains owed: the guest-side agent
