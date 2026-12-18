@@ -224,6 +224,8 @@ const STRINGS: &[(&str, [&str; 4])] = &[
     ("graph.add", ["+ Add function", "+ Añadir función", "+ Ajouter une fonction", "+ Funktion hinzufügen"]),
     ("graph.empty", ["(empty)", "(vacía)", "(vide)", "(leer)"]),
     ("stats.dataset", ["Dataset", "Datos", "Jeu de données", "Datensatz"]),
+    ("stats.skew_kurtosis", ["Skewness / excess kurtosis", "Asimetría / curtosis en exceso", "Asymétrie / kurtosis en excès", "Schiefe / Exzess-Kurtosis"]),
+    ("stats.harmonic_rms", ["Harmonic mean / RMS", "Media armónica / RMS", "Moyenne harmonique / RMS", "Harmonisches Mittel / RMS"]),
     ("stats.empty", [
         "Enter numbers separated by commas to see statistics.",
         "Introduce números separados por comas para ver estadísticas.",

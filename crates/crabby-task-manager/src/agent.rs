@@ -64,6 +64,10 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::insights::{
+    ancestor_chain, evaluate_health, subtree_summary, AlertThresholds, HealthReport, SubtreeSummary,
+};
+use crate::resource::{sample_resources, CounterSource, ResourceSnapshot, ResourceTracker};
 use crate::startup::{scan_startup, StartupScan};
 use crate::{
     ancestors_of, filter_rows, kill_guard, sample_system, sort_rows, KillSignal, ProcRow, SortKey,
@@ -188,6 +192,36 @@ pub struct StartupSummary {
     pub note: Option<String>,
 }
 
+/// Network/disk counter summary. Rates are `None` when not
+/// measured yet (first sample, reset, source unavailable) —
+/// never a fabricated zero. Per-source state and reasons are
+/// carried so an agent can tell "unsupported" from "unreadable".
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResourceSummary {
+    pub available: bool,
+    pub net_source: &'static str,
+    pub disk_source: &'static str,
+    pub net_reason: Option<String>,
+    pub disk_reason: Option<String>,
+    pub rx_bps: Option<f64>,
+    pub tx_bps: Option<f64>,
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
+    pub interface_count: usize,
+    pub disk_count: usize,
+    pub cpu_pressure_pct: Option<f32>,
+    pub mem_pressure_pct: Option<f32>,
+    pub io_pressure_pct: Option<f32>,
+}
+
+/// One process's subtree rollup plus its ancestor chain
+/// (nearest parent first, bounded).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessTreeSummary {
+    pub subtree: SubtreeSummary,
+    pub ancestors: Vec<(u32, String)>,
+}
+
 type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String> + Send>;
 
 /// Priority backend: returns `(previous_nice, message)`.
@@ -237,6 +271,9 @@ pub struct AgentApi {
     stepper: Stepper,
     /// Injected startup scan (tests/hosts); `None` scans live.
     startup_scan: Option<StartupScan>,
+    /// Injected resource state (tests/hosts); `None` samples
+    /// live on a live facade, unavailable on an injected one.
+    resources: Option<(ResourceTracker, ResourceSnapshot)>,
     audit: Vec<AuditEntry>,
 }
 
@@ -264,6 +301,7 @@ impl AgentApi {
                     .map(|msg| (previous, crate::process_nice(pid), msg))
             }),
             startup_scan: None,
+            resources: None,
             audit: Vec::new(),
         }
     }
@@ -313,6 +351,13 @@ impl AgentApi {
     /// it, each call scans the live autostart directories.
     pub fn with_startup_scan(mut self, scan: StartupScan) -> Self {
         self.startup_scan = Some(scan);
+        self
+    }
+
+    /// Inject the resource-monitor state `resource_summary`
+    /// reports (tests, hosts sampling counters themselves).
+    pub fn with_resources(mut self, tracker: ResourceTracker, snapshot: ResourceSnapshot) -> Self {
+        self.resources = Some((tracker, snapshot));
         self
     }
 
@@ -369,6 +414,91 @@ impl AgentApi {
             thread_count: self.snapshot.thread_count(),
             running_count: self.snapshot.running_count(),
         })
+    }
+
+    /// Threshold health report over the latest snapshot.
+    /// Read-only under `can_read`; findings name processes but
+    /// never act on them. `None` thresholds = defaults.
+    pub fn health(&self, thresholds: Option<AlertThresholds>) -> Result<HealthReport, String> {
+        self.read_gate()?;
+        Ok(evaluate_health(
+            &self.rows,
+            &self.snapshot,
+            self.tracker.cpu_pct,
+            thresholds.unwrap_or_default(),
+        ))
+    }
+
+    /// Subtree rollup + ancestor chain for one pid.
+    /// Read-only under `can_read`; descendant pids capped.
+    pub fn process_tree(&self, pid: u32) -> Result<ProcessTreeSummary, String> {
+        self.read_gate()?;
+        let subtree = subtree_summary(&self.rows, pid, MAX_RESULTS)
+            .ok_or_else(|| format!("no process with pid {pid} in the latest snapshot"))?;
+        Ok(ProcessTreeSummary {
+            subtree,
+            ancestors: ancestor_chain(&self.rows, pid, 32),
+        })
+    }
+
+    /// Network/disk rates and pressure. Read-only under
+    /// `can_read`. A live facade samples counters on each call
+    /// (two samples a short interval apart, so rates are
+    /// measured); an injected facade reports its injected
+    /// state, or an honest unavailable summary when it has none.
+    pub fn resource_summary(&mut self) -> Result<ResourceSummary, String> {
+        self.read_gate()?;
+        if self.resources.is_none() && self.resample_before_kill {
+            let mut tracker = ResourceTracker::new();
+            tracker.update(&sample_resources(), 1.0);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let snap = sample_resources();
+            tracker.update(&snap, 0.2);
+            self.resources = Some((tracker, snap));
+        }
+        let label = |src: CounterSource| match src {
+            CounterSource::Available => "available",
+            CounterSource::UnsupportedPlatform => "unsupported",
+            CounterSource::Unreadable => "unreadable",
+        };
+        match &self.resources {
+            Some((tracker, snap)) => Ok(ResourceSummary {
+                available: tracker.available,
+                net_source: label(tracker.net_source),
+                disk_source: label(tracker.disk_source),
+                net_reason: tracker.net_reason.clone(),
+                disk_reason: tracker.disk_reason.clone(),
+                rx_bps: tracker.total_rx_bps(),
+                tx_bps: tracker.total_tx_bps(),
+                read_bps: tracker.total_read_bps(),
+                write_bps: tracker.total_write_bps(),
+                interface_count: tracker.net_rates.len(),
+                disk_count: tracker.disk_rates.len(),
+                cpu_pressure_pct: snap.cpu_pressure.map(|p| p.some_avg10),
+                mem_pressure_pct: snap.mem_pressure.map(|p| p.some_avg10),
+                io_pressure_pct: snap.io_pressure.map(|p| p.some_avg10),
+            }),
+            None => Ok(ResourceSummary {
+                available: false,
+                net_source: "unreadable",
+                disk_source: "unreadable",
+                net_reason: Some(
+                    "no resource state injected into this facade; use a live facade".into(),
+                ),
+                disk_reason: Some(
+                    "no resource state injected into this facade; use a live facade".into(),
+                ),
+                rx_bps: None,
+                tx_bps: None,
+                read_bps: None,
+                write_bps: None,
+                interface_count: 0,
+                disk_count: 0,
+                cpu_pressure_pct: None,
+                mem_pressure_pct: None,
+                io_pressure_pct: None,
+            }),
+        }
     }
 
     fn summary(&self, row: &ProcRow) -> ProcessSummary {
@@ -639,6 +769,27 @@ impl AgentApi {
             info(
                 "list_startup_apps",
                 "List startup apps (Exec lines need the cmdline grant; no enable/disable verb)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "health",
+                "Threshold health findings (CPU/memory/swap/load, hot processes, zombies); read-only, never acts",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "process_tree",
+                "Subtree rollup (CPU/RSS/threads/IO) and ancestor chain for one pid",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "resource_summary",
+                "Network/disk rates and pressure stall; unmeasured rates are null, never zero",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -1299,6 +1450,12 @@ mod tests {
         let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
         assert!(find("list_processes").allowed);
         assert!(find("list_startup_apps").allowed);
+        for verb in ["health", "process_tree", "resource_summary"] {
+            assert!(
+                find(verb).allowed && !find(verb).requires_confirmation,
+                "{verb}"
+            );
+        }
         assert!(!find("read_cmdline").allowed);
         assert!(!find("kill_process").allowed && find("kill_process").requires_confirmation);
         assert!(!find("kill_by_name").allowed);
@@ -1721,5 +1878,50 @@ mod tests {
         assert!(api.list_startup_apps(now).is_err());
         assert_eq!(api.audit().len(), 1);
         assert!(!api.audit()[0].ok);
+    }
+
+    #[test]
+    fn health_tree_and_resource_verbs_are_read_gated_and_honest() {
+        let mut api = AgentApi::new(snapshot(), AgentPermissions::default());
+        let report = api.health(None).unwrap();
+        assert!(report.assessable);
+        // Stricter thresholds surface findings without acting.
+        let strict = AlertThresholds {
+            mem_pct: 10.0,
+            ..Default::default()
+        };
+        let report = api.health(Some(strict)).unwrap();
+        assert!(report.findings.iter().any(|f| f.code == "memory_high"));
+        let tree = api.process_tree(4242).unwrap();
+        assert_eq!(tree.subtree.pid, 4242);
+        assert!(api.process_tree(999_999).is_err());
+        // Injected facade with no resource state: unavailable,
+        // rates None, never zero.
+        let res = api.resource_summary().unwrap();
+        assert!(!res.available);
+        assert_eq!(res.rx_bps, None);
+        assert!(res.net_reason.is_some());
+        // Injected resource state is reported as-is.
+        let mut tracker = ResourceTracker::new();
+        let snap = ResourceSnapshot {
+            net_source: CounterSource::UnsupportedPlatform,
+            disk_source: CounterSource::UnsupportedPlatform,
+            ..Default::default()
+        };
+        tracker.update(&snap, 1.0);
+        let mut api =
+            AgentApi::new(snapshot(), AgentPermissions::default()).with_resources(tracker, snap);
+        let res = api.resource_summary().unwrap();
+        assert_eq!(res.net_source, "unsupported");
+        assert_eq!(res.read_bps, None);
+        // No read grant: all three refuse.
+        let perms = AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms);
+        assert!(api.health(None).is_err());
+        assert!(api.process_tree(4242).is_err());
+        assert!(api.resource_summary().is_err());
     }
 }

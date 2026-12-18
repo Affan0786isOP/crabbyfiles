@@ -38,6 +38,19 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
   (unique temp, fsync, rename, preserved-or-owner-only
   permissions) and entries outside the expected startup
   folders are refused.
+- **Insights** — threshold health findings over the live
+  snapshot (total CPU/memory/swap/load-per-core, pressure
+  stall where PSI exists, single-process CPU/RSS hot spots,
+  zombies named with the parent that has not reaped them,
+  disk-sleep pile-ups), a process-state census, and per-user
+  / per-name rollups. Thresholds step stricter/looser in the
+  tab and persist; findings are capped per kind with the
+  overflow counted, clicking a finding jumps to its process
+  row, and nothing is ever ended automatically. When the
+  sampler is unavailable the tab says health cannot be
+  assessed instead of reporting a clean bill. Pause and the
+  1s/2s/5s auto-refresh interval are on every tab and persist
+  too (manual F5 still samples once while paused).
 - **Resource Monitor** — network down/up and disk read/write rates
   with 60-sample history graphs, per-interface and per-disk rows
   (rate, busy %, cumulative kernel totals, error/drop counts).
@@ -87,6 +100,8 @@ entries. Pure Rust on the Crabby UI engine, no frameworks.
 cargo run -p crabby-task-manager                  # window (Glass)
 cargo run -p crabby-task-manager -- --theme dark  # light | dark | glass
 cargo run -p crabby-task-manager -- --once        # text table, then exit
+cargo run -p crabby-task-manager -- --health      # findings; exit 0/1/2 = ok/findings/cannot-assess
+cargo run -p crabby-task-manager -- --export-insights findings.csv  # never overwrites
 cargo run -p crabby-task-manager -- --render out.png  # headless screenshot
 ```
 
@@ -170,6 +185,9 @@ DEFLATE) is in the crate — no image dependencies.
   with reasons, `Option` rates (unmeasured is `None`, not zero),
   history ring buffers. The Windows FFI + pure parsers live in
   the platform crate (`platform::system_io`).
+- `src/insights.rs` — health findings, state census,
+  per-name/per-user rollups, cycle-safe subtree rollup and
+  ancestor chain, findings CSV. Pure snapshot analysis.
 - `src/main.rs` — the window: Light/Dark/Glass themes from the `ui`
   crate, KPI cards, process table, input.
 
@@ -185,7 +203,11 @@ separate `can_kill` grant plus explicit confirmation on
 every call and an exact pid+name match against the latest
 snapshot (re-sampled first on a live facade); PID 0/1,
 kernel threads and the task manager itself are refused.
-Suspend/resume and priority set/step are separate
+`health` (threshold findings), `process_tree` (subtree
+rollup + ancestors) and `resource_summary` (network/disk
+rates, unmeasured = null) are read-only bus verbs, as is
+`list_startup_apps` (Exec lines still need the cmdline
+grant). Suspend/resume and priority set/step are separate
 default-off grants (`can_suspend`/`can_priority`; `can_kill`
 implies both, never the converse), each confirmation-gated
 with exact pid+name and ancestor refusal. No

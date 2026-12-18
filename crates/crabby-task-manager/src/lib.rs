@@ -27,6 +27,7 @@
 //! Windows via the platform layer (`platform::process_control`).
 
 pub mod agent;
+pub mod insights;
 pub mod resource;
 pub mod startup;
 
@@ -62,9 +63,16 @@ pub use resource::{
     RingBuffer,
 };
 
+pub use insights::{
+    ancestor_chain, evaluate_health, export_findings_csv, rollup_by_name, rollup_by_user,
+    state_counts, subtree_summary, AlertThresholds, Finding, HealthReport, Rollup, Severity,
+    StateCounts, SubtreeSummary, MAX_FINDINGS_PER_KIND,
+};
+
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    PriorityChange, PriorityStep, ProcessSummary, StartupSummary, SystemSummary,
+    PriorityChange, PriorityStep, ProcessSummary, ProcessTreeSummary, ResourceSummary,
+    StartupSummary, SystemSummary,
 };
 
 pub use startup::{
@@ -1740,6 +1748,7 @@ pub enum TabChoice {
     Performance,
     Resource,
     Startup,
+    Insights,
 }
 impl TabChoice {
     pub fn label(self) -> &'static str {
@@ -1748,6 +1757,7 @@ impl TabChoice {
             Self::Performance => "Performance",
             Self::Resource => "Resource Monitor",
             Self::Startup => "Startup",
+            Self::Insights => "Insights",
         }
     }
     /// Stable machine-readable name, as persisted in the
@@ -1759,6 +1769,7 @@ impl TabChoice {
             Self::Performance => "performance",
             Self::Resource => "resource",
             Self::Startup => "startup",
+            Self::Insights => "insights",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -1767,6 +1778,7 @@ impl TabChoice {
             "performance" | "perf" => Some(Self::Performance),
             "resource" | "resources" | "monitor" => Some(Self::Resource),
             "startup" | "autostart" => Some(Self::Startup),
+            "insights" | "health" => Some(Self::Insights),
             _ => None,
         }
     }
@@ -1775,7 +1787,8 @@ impl TabChoice {
             Self::Processes => Self::Performance,
             Self::Performance => Self::Resource,
             Self::Resource => Self::Startup,
-            Self::Startup => Self::Processes,
+            Self::Startup => Self::Insights,
+            Self::Insights => Self::Processes,
         }
     }
 }
@@ -1788,6 +1801,11 @@ pub struct Args {
     pub help: bool,
     pub export_csv: Option<String>,
     pub export_json: Option<String>,
+    /// `--export-insights <path>`: findings CSV, never overwrites.
+    pub export_insights: Option<String>,
+    /// `--health`: print the health report and exit (0 = no
+    /// warning/critical finding, 1 = findings, 2 = cannot assess).
+    pub health: bool,
     pub tab: TabChoice,
 }
 
@@ -1797,6 +1815,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
+            "--health" => a.health = true,
+            "--export-insights" => {
+                a.export_insights = Some(it.next().ok_or("--export-insights needs a path")?);
+            }
             "--export-csv" => {
                 a.export_csv = Some(it.next().ok_or("--export-csv needs a path")?);
             }
@@ -1806,7 +1828,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
             "--tab" => {
                 let v = it
                     .next()
-                    .ok_or("--tab needs processes|performance|resource|startup")?;
+                    .ok_or("--tab needs processes|performance|resource|startup|insights")?;
                 a.tab = TabChoice::parse(&v).ok_or(format!("unknown tab {v:?}"))?;
             }
             "--theme" => {
@@ -1859,7 +1881,7 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
 /// pruned (see [`age_collapsed_names`]), so one-off process
 /// names from long ago cannot accumulate or unexpectedly
 /// collapse a future same-named process.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TreePrefs {
     pub tree_mode: bool,
     pub collapsed_names: std::collections::BTreeSet<String>,
@@ -1879,6 +1901,13 @@ pub struct TreePrefs {
     /// Persisted tab to open on; `None` likewise means no
     /// stored choice and no `tab=` line.
     pub tab: Option<TabChoice>,
+    /// Persisted alert thresholds; `None` = defaults, no lines.
+    pub thresholds: Option<AlertThresholds>,
+    /// Persisted auto-refresh interval in seconds (1, 2 or 5);
+    /// `None` = the 1s default, no line.
+    pub refresh_secs: Option<u64>,
+    /// Persisted paused state; `None` = running, no line.
+    pub paused: Option<bool>,
     /// `key=value` lines this build does not recognise (a
     /// newer version's settings, a hand-added note), kept
     /// verbatim so saving never silently deletes them.
@@ -1932,6 +1961,65 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
                     prefs.tab = Some(t);
                 }
             }
+            ("alert_cpu_pct", v) => {
+                if let Ok(n) = v.parse::<f32>() {
+                    prefs
+                        .thresholds
+                        .get_or_insert_with(Default::default)
+                        .cpu_pct = n;
+                }
+            }
+            ("alert_mem_pct", v) => {
+                if let Ok(n) = v.parse::<f32>() {
+                    prefs
+                        .thresholds
+                        .get_or_insert_with(Default::default)
+                        .mem_pct = n;
+                }
+            }
+            ("alert_swap_pct", v) => {
+                if let Ok(n) = v.parse::<f32>() {
+                    prefs
+                        .thresholds
+                        .get_or_insert_with(Default::default)
+                        .swap_pct = n;
+                }
+            }
+            ("alert_load_per_core", v) => {
+                if let Ok(n) = v.parse::<f32>() {
+                    prefs
+                        .thresholds
+                        .get_or_insert_with(Default::default)
+                        .load_per_core = n;
+                }
+            }
+            ("alert_proc_cpu_pct", v) => {
+                if let Ok(n) = v.parse::<f32>() {
+                    prefs
+                        .thresholds
+                        .get_or_insert_with(Default::default)
+                        .proc_cpu_pct = n;
+                }
+            }
+            ("alert_proc_mem_pct", v) => {
+                if let Ok(n) = v.parse::<f32>() {
+                    prefs
+                        .thresholds
+                        .get_or_insert_with(Default::default)
+                        .proc_mem_pct = n;
+                }
+            }
+            // Only the intervals the GUI offers; anything else is
+            // ignored rather than guessed into a refresh storm.
+            ("refresh_secs", v) => match v.parse::<u64>() {
+                Ok(n @ (1 | 2 | 5)) => prefs.refresh_secs = Some(n),
+                _ => {}
+            },
+            ("paused", v) => match v.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => prefs.paused = Some(true),
+                "false" | "0" | "no" | "off" => prefs.paused = Some(false),
+                _ => {}
+            },
             ("collapsed", name)
                 if !name.is_empty()
                     && name.chars().count() <= 128
@@ -1976,6 +2064,9 @@ pub fn parse_tree_prefs(text: &str) -> TreePrefs {
     prefs
         .collapsed_unseen
         .retain(|name, _| prefs.collapsed_names.contains(name));
+    if let Some(t) = prefs.thresholds {
+        prefs.thresholds = Some(t.sanitized());
+    }
     prefs
 }
 
@@ -2033,6 +2124,23 @@ pub fn serialize_tree_prefs(prefs: &TreePrefs) -> String {
     }
     if let Some(tab) = prefs.tab {
         out.push_str(&format!("tab={}\n", tab.name()));
+    }
+    if let Some(t) = prefs.thresholds {
+        let t = t.sanitized();
+        out.push_str(&format!(
+            "alert_cpu_pct={:.1}\nalert_mem_pct={:.1}\nalert_swap_pct={:.1}\nalert_load_per_core={:.2}\nalert_proc_cpu_pct={:.1}\nalert_proc_mem_pct={:.1}\n",
+            t.cpu_pct, t.mem_pct, t.swap_pct, t.load_per_core, t.proc_cpu_pct, t.proc_mem_pct
+        ));
+    }
+    if let Some(secs) = prefs.refresh_secs {
+        out.push_str(&format!("refresh_secs={secs}\n"));
+    }
+    if let Some(paused) = prefs.paused {
+        out.push_str(if paused {
+            "paused=true\n"
+        } else {
+            "paused=false\n"
+        });
     }
     for name in &prefs.collapsed_names {
         // Names come from the process table; a newline in one
@@ -2774,6 +2882,46 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Schnittstelle oder Datenträger…",
             "Filtrar interfaz o disco…",
         ),
+        ("insights", "Insights", "Aperçu", "Einblicke", "Análisis"),
+        ("health", "Health", "Santé", "Zustand", "Salud"),
+        ("findings", "Findings", "Constats", "Befunde", "Hallazgos"),
+        (
+            "no_findings",
+            "No findings at current thresholds",
+            "Aucun constat aux seuils actuels",
+            "Keine Befunde bei aktuellen Schwellen",
+            "Sin hallazgos con los umbrales actuales",
+        ),
+        ("pause", "Pause", "Pause", "Pause", "Pausar"),
+        ("paused", "Paused", "En pause", "Pausiert", "En pausa"),
+        (
+            "alert_sooner",
+            "Alert sooner",
+            "Alerter plus tôt",
+            "Früher warnen",
+            "Alertar antes",
+        ),
+        (
+            "alert_later",
+            "Alert later",
+            "Alerter plus tard",
+            "Später warnen",
+            "Alertar después",
+        ),
+        (
+            "top_by_user",
+            "Top by user",
+            "Par utilisateur",
+            "Nach Benutzer",
+            "Por usuario",
+        ),
+        (
+            "state_census",
+            "Process states",
+            "États des processus",
+            "Prozesszustände",
+            "Estados de procesos",
+        ),
     ];
     for (k, en, fr, de, es) in TABLE {
         if *k == key {
@@ -2791,7 +2939,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
 pub const HELP: &str = "\
 Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
 
-Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource|startup]
+Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]\n                           [--tab processes|performance|resource|startup|insights]
 
   --theme <name>   Start in Light, Dark or Glass (default: glass;
                    env CRABBY_TM_THEME works too)
@@ -2810,7 +2958,7 @@ Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once
                    =startup renders the Startup tab with sample
                    entries and =startup-empty a supported scan with
                    no entries, labelled as sample data in the status line)
-  --once           Print a one-shot process + resource table and exit\n  --tab <name>     Start on Processes, Performance, Resource Monitor or Startup\n                   (F6 cycles tabs in the window)
+  --once           Print a one-shot process + resource table and exit\n  --health         Print the health report (findings at default thresholds)\n                   and exit: 0 = no warning/critical finding,\n                   1 = findings present, 2 = sampler cannot assess\n  --export-insights <path>  Write findings CSV (never overwrites)\n  --tab <name>     Start on Processes, Performance, Resource Monitor,\n                   Startup or Insights\n                   (F6 cycles tabs in the window)
   --help           This text
 
 Tree view (on/off and collapsed subtrees, by process name) is
@@ -3421,6 +3569,41 @@ mod tests {
         assert_eq!(tr(Locale::Fr, "no_such_key"), "?");
         assert_eq!(Locale::default(), Locale::En);
         assert_eq!(Locale::Fr.code(), "fr");
+    }
+
+    #[test]
+    fn prefs_thresholds_refresh_paused_round_trip() {
+        let prefs = TreePrefs {
+            thresholds: Some(AlertThresholds {
+                cpu_pct: 80.0,
+                mem_pct: 85.0,
+                swap_pct: 40.0,
+                load_per_core: 1.5,
+                proc_cpu_pct: 120.0,
+                proc_mem_pct: 20.0,
+            }),
+            refresh_secs: Some(5),
+            paused: Some(true),
+            tab: Some(TabChoice::Insights),
+            ..Default::default()
+        };
+        let text = serialize_tree_prefs(&prefs);
+        assert!(text.contains("tab=insights\n"), "{text}");
+        assert!(text.contains("refresh_secs=5\n"), "{text}");
+        assert_eq!(parse_tree_prefs(&text), prefs);
+        // Junk intervals/thresholds are ignored or sanitized,
+        // never guessed; defaults serialize without new lines.
+        let parsed = parse_tree_prefs(
+            "refresh_secs=0\nrefresh_secs=99\nalert_cpu_pct=banana\npaused=maybe\n",
+        );
+        assert_eq!(parsed.refresh_secs, None);
+        assert_eq!(parsed.thresholds, None);
+        assert_eq!(parsed.paused, None);
+        let clamped = parse_tree_prefs("alert_cpu_pct=500\n");
+        assert_eq!(clamped.thresholds.unwrap().cpu_pct, 100.0);
+        assert_eq!(TabChoice::parse("health"), Some(TabChoice::Insights));
+        assert_eq!(tr(Locale::Fr, "insights"), "Aperçu");
+        assert_eq!(tr(Locale::De, "paused"), "Pausiert");
     }
 
     #[test]
