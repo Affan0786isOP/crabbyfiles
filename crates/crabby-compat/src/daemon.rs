@@ -194,6 +194,12 @@ impl DaemonSupervisor {
         let mut supervisor = Self::default();
         for argv in daemons {
             let spec = parse_daemon_argv(argv)?;
+            if let Some(parent) = spec.socket_path.parent() {
+                crate::detection::refuse_symlinked_dir_components(
+                    parent,
+                    "daemon socket parent directory",
+                )?;
+            }
             if std::fs::symlink_metadata(&spec.socket_path).is_ok() {
                 return Err(format!(
                     "daemon socket {:?} already exists; refusing to replace it \
@@ -259,7 +265,17 @@ impl DaemonSupervisor {
         for (child, socket) in &mut self.children {
             let _ = child.kill();
             let _ = child.wait();
-            if socket_ready(socket) {
+            let parent_plain = socket
+                .parent()
+                .map(|parent| {
+                    crate::detection::refuse_symlinked_dir_components(
+                        parent,
+                        "daemon socket parent directory",
+                    )
+                    .is_ok()
+                })
+                .unwrap_or(false);
+            if parent_plain && socket_ready(socket) {
                 let _ = std::fs::remove_file(socket);
             }
         }
@@ -385,6 +401,19 @@ mod tests {
         )
         .is_err());
         assert!(!socket.exists());
+        // Symlinked socket parent refuses before any spawn: the
+        // daemon must not create its socket in the link target.
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("linked")).unwrap();
+        let err = DaemonSupervisor::spawn_all(
+            &[argv(&dir.join("linked/v.sock"), &shared, false)],
+            &bin,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("symlinked component"), "{err}");
+        assert!(!target.join("v.sock").exists());
         // Empty plan is a no-op, binary not consulted.
         assert!(
             DaemonSupervisor::spawn_all(&[], Path::new("virtiofsd"), Duration::ZERO)

@@ -185,7 +185,9 @@ fn serve_loop<R: Read, W: Write>(
 /// to. An existing path (socket, file, or symlink) is
 /// refused rather than unlinked — a stale socket is the
 /// operator's to remove, and silently replacing a path is
-/// how a channel gets hijacked. The socket is mode 0600:
+/// how a channel gets hijacked. A symlinked parent component
+/// is refused too: the socket (and its 0600 chmod) would
+/// otherwise land in the link target. The socket is mode 0600:
 /// only the host user may talk to the session loop.
 #[cfg(unix)]
 pub fn bind_guest_socket(
@@ -199,11 +201,8 @@ pub fn bind_guest_socket(
         ));
     }
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.is_dir() {
-            return Err(format!(
-                "parent directory {} does not exist",
-                parent.display()
-            ));
+        if !parent.as_os_str().is_empty() {
+            crate::detection::refuse_symlinked_dir_components(parent, "socket parent directory")?;
         }
     }
     let listener = std::os::unix::net::UnixListener::bind(path)
@@ -218,6 +217,14 @@ pub fn bind_guest_socket(
 #[cfg(unix)]
 pub fn remove_guest_socket(path: &std::path::Path) {
     use std::os::unix::fs::FileTypeExt;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty()
+            && crate::detection::refuse_symlinked_dir_components(parent, "socket parent directory")
+                .is_err()
+        {
+            return;
+        }
+    }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_socket() {
             let _ = std::fs::remove_file(path);
@@ -367,6 +374,14 @@ mod tests {
         assert!(bind_guest_socket(&path).is_err());
         // Missing parent is refused.
         assert!(bind_guest_socket(&dir.join("nope/agent.sock")).is_err());
+        // Symlinked parent is refused: the socket must not land
+        // in the link target.
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("linked")).unwrap();
+        let err = bind_guest_socket(&dir.join("linked/agent.sock")).unwrap_err();
+        assert!(err.contains("symlinked component"), "{err}");
+        assert!(!target.join("agent.sock").exists());
 
         let client_path = path.clone();
         let guest = std::thread::spawn(move || {

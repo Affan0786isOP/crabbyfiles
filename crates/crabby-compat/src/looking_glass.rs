@@ -345,8 +345,9 @@ pub struct WrittenConfig {
 /// exist (never an implicit real home or /etc); both targets
 /// are preflighted before either is written, so a refusal
 /// leaves no partial config; a symlinked or non-file target is
-/// refused; an existing file with different contents is
-/// refused, never clobbered (it may be the user's own config);
+/// refused, as is a symlinked config directory (or parent
+/// component) and a pre-existing temp path; an existing file
+/// with different contents is refused, never clobbered (it may be the user's own config);
 /// an identical file is left untouched. Writes are atomic
 /// (temp + rename, mode 0644). Installs nothing else: no
 /// tmpfiles reload, no shm creation, no client spawn.
@@ -368,14 +369,23 @@ pub fn write_looking_glass_config(
             errors.push(format!("config dir {} is not absolute", dir.display()));
             continue;
         }
-        if !dir.is_dir() {
-            errors.push(format!(
-                "config dir {} does not exist; create it first",
-                dir.display()
-            ));
+        if let Err(e) = crate::detection::refuse_symlinked_dir_components(dir, "config dir") {
+            errors.push(e);
             continue;
         }
         let path = dir.join(name);
+        // The atomic-write temp name is predictable (pid-based);
+        // a pre-planted symlink there would be written through
+        // by fs::write. Any existing temp path refuses here, in
+        // preflight, so no partial config is written.
+        let tmp = path.with_extension(format!("crabby-tmp-{}", std::process::id()));
+        if std::fs::symlink_metadata(&tmp).is_ok() {
+            errors.push(format!(
+                "config temp path {} already exists; refusing to write through it",
+                tmp.display()
+            ));
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 errors.push(format!(
@@ -1007,6 +1017,32 @@ mod tests {
                 write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap_err();
             assert!(errors[0].contains("symlink"), "{errors:?}");
             assert!(!dir.join("elsewhere.ini").exists());
+            // Symlinked config dir is refused, not written through.
+            std::fs::remove_file(&written.client_ini_path).unwrap();
+            let target = dir.join("target");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("linked")).unwrap();
+            let errors =
+                write_looking_glass_config(&req, "crabby", &dir.join("linked"), &tmpfiles_dir)
+                    .unwrap_err();
+            assert!(errors[0].contains("symlinked component"), "{errors:?}");
+            assert!(!target.join("client.ini").exists());
+            // A pre-planted symlink at the predictable temp path
+            // is refused in preflight; its target stays intact
+            // and no partial config is written.
+            let victim = dir.join("victim.ini");
+            std::fs::write(&victim, "keep\n").unwrap();
+            let tmp = written
+                .client_ini_path
+                .with_extension(format!("crabby-tmp-{}", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+            let errors =
+                write_looking_glass_config(&req, "crabby", &client_dir, &tmpfiles_dir).unwrap_err();
+            assert!(errors[0].contains("temp path"), "{errors:?}");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+            assert!(!written.client_ini_path.exists());
+            assert!(!written.tmpfiles_path.exists());
+            std::fs::remove_file(&tmp).unwrap();
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
