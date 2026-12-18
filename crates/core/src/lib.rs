@@ -21,6 +21,10 @@
 //! - [`ntfs_acl`]: Windows NTFS DACL model (allow/deny, inheritance,
 //!   validation, SDDL) with a cfg(windows) read/apply path
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
+//! - [`transfer_plan`]: transfer-queue/copy-engine dry-run planner
+//!   (batch conflict pre-resolution, validated resume checkpoints,
+//!   worker-lane IO scheduling with bandwidth ETAs, verification
+//!   plan, free-space gate, confirmation token; pure metadata)
 //! - [`organize_plan`]: organize-by-rules dry-run planner
 //!   (validated rules, collision policies, chain/cycle ordering,
 //!   dry-run diff, undo plan, confirmation token; pure metadata)
@@ -117,6 +121,7 @@ pub mod speedtest;
 pub mod storage;
 pub mod tar;
 pub mod thumb_cache;
+pub mod transfer_plan;
 pub mod trash;
 pub mod update;
 pub mod viewport;
@@ -300,6 +305,16 @@ pub use preview::{
     parse_flac, parse_id3v2, parse_pdf, preview_document, preview_document_file,
     preview_handler_for, preview_hex, preview_text, preview_text_file, wav_metadata, Metadata,
     PreviewDocument, PreviewHandlerKind, TextEncoding, TextPreview,
+};
+pub use transfer_plan::{
+    format_transfer_plan_text, plan_transfer, resume_offset, sampled_ranges, ExistingDest,
+    PlannedTransfer, ResumeRejectReason, ResumeState, TransferAction, TransferBlockReason,
+    TransferCandidate, TransferConflict, TransferExcludeReason, TransferKind, TransferOptions,
+    TransferOrder, TransferPlanReport, TransferSummary, VerifyMode, VerifyStep, WorkerLane,
+    DEFAULT_TRANSFER_CHECKPOINT_BYTES, DEFAULT_TRANSFER_CHUNK_BYTES, MAX_TRANSFER_CHECKPOINTS,
+    MAX_TRANSFER_DEPTH, MAX_TRANSFER_EXISTING, MAX_TRANSFER_ITEMS, MAX_TRANSFER_LISTED,
+    MAX_TRANSFER_PATH_BYTES, MAX_TRANSFER_RENAME_SUFFIX, MAX_TRANSFER_WORKERS,
+    MAX_TRANSFER_CHUNK_BYTES, MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
 pub use trash::{Trash, TrashItem};
 pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
