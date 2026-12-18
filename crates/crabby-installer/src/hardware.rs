@@ -88,7 +88,10 @@ pub fn categorize(class: u32) -> Category {
         (0x0d, _) => Category::NetworkWireless,
         (0x02, _) => Category::NetworkWired,
         (0x03, _) => Category::Display,
-        (0x04, _) => Category::Audio,
+        // Only 0401 (audio device) / 0403 (HD audio) are
+        // audio; 0400 is video capture, 0402 telephony and
+        // 0480 other multimedia -- not Audio.
+        (0x04, 0x01) | (0x04, 0x03) => Category::Audio,
         (0x09, _) | (0x0c, 0x03) => Category::Input, // input devices + USB host
         _ => Category::Other,
     }
@@ -131,7 +134,9 @@ pub fn firmware_package_hint(driver: &str) -> Option<&'static str> {
         "brcmfmac" | "brcmsmac" => "firmware-brcm80211",
         "amdgpu" | "radeon" => "firmware-amd-graphics",
         "i915" | "nouveau" | "xe" => "firmware-misc-nonfree",
-        "snd_hda_intel" | "sof-audio-pci-intel-tgl" => "firmware-sof-signed",
+        // Generic snd_hda_intel needs no SOF blob; only the
+        // SOF driver maps to the signed SOF firmware package.
+        "sof-audio-pci-intel-tgl" => "firmware-sof-signed",
         "btusb" | "btintel" | "btbcm" => "firmware-misc-nonfree",
         _ => return None,
     })
@@ -159,17 +164,46 @@ pub fn parse_modalias(text: &str) -> Option<Modalias> {
         let (head, tail) = s.split_at_checked(width)?;
         u32::from_str_radix(head, 16).ok().map(|v| (v, tail))
     }
-    let (vendor, rest) = field(rest, 8)?;
+    // Vendor/device are u16 in 8-hex-digit fields: a value
+    // above 0xFFFF (e.g. v00018086) is malformed, never
+    // truncated into a guessed 0x8086.
+    fn id_field<'a>(s: &'a str) -> Option<(u16, &'a str)> {
+        let (v, tail) = field(s, 8)?;
+        u16::try_from(v).ok().map(|v| (v, tail))
+    }
+    let (vendor, rest) = id_field(rest)?;
     let rest = rest.strip_prefix('d')?;
-    let (device, rest) = field(rest, 8)?;
-    // Skip sv/sd fields up to the bc marker; require it.
-    let bc = rest.find("bc")?;
-    let (base, rest) = field(&rest[bc + 2..], 2)?;
+    let (device, rest) = id_field(rest)?;
+    // Fixed offsets only: optional sv/sd pair, then bc/sc,
+    // then optional i<prog-if>. Searching for "bc" would
+    // match inside the sv/sd hex fields.
+    let rest = match rest.strip_prefix("sv") {
+        Some(r) => {
+            let (_subvendor, r) = id_field(r)?;
+            let r = r.strip_prefix("sd")?;
+            let (_subdevice, r) = id_field(r)?;
+            r
+        }
+        None => rest,
+    };
+    let rest = rest.strip_prefix("bc")?;
+    let (base, rest) = field(rest, 2)?;
     let rest = rest.strip_prefix("sc")?;
-    let (sub, _rest) = field(rest, 2)?;
+    let (sub, rest) = field(rest, 2)?;
+    // Trailing prog-if is the only permitted tail.
+    match rest {
+        "" => {}
+        r => {
+            let r = r.strip_prefix('i')?;
+            let (_prog_if, tail) = field(r, 2)?;
+            if !tail.is_empty() {
+                return None;
+            }
+        }
+    }
     Some(Modalias {
-        vendor: vendor as u16,
-        device: device as u16,
+        vendor,
+        device,
         base_class: base as u8,
         sub_class: sub as u8,
     })
@@ -270,6 +304,27 @@ pub fn parse_efivar_bool(bytes: &[u8]) -> Option<bool> {
     }
 }
 
+/// Exact efivars filename for SecureBoot under the EFI
+/// global-variable GUID. A same-name variable under any
+/// other GUID is a different variable and must never flip
+/// the reported Secure Boot state.
+pub const SECURE_BOOT_EFIVAR_NAME: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8f";
+
+pub fn is_secure_boot_efivar(name: &str) -> bool {
+    name == SECURE_BOOT_EFIVAR_NAME
+}
+
+/// Read an efivar bool with a hard cap: at most 6 bytes are
+/// read (4 attribute + 1 value + 1 to prove oversize), so
+/// a hostile/huge file is rejected by the exact-length
+/// check without ever being read whole.
+pub fn read_efivar_bool<R: std::io::Read>(reader: R) -> Option<bool> {
+    use std::io::Read as _;
+    let mut buf = Vec::with_capacity(6);
+    reader.take(6).read_to_end(&mut buf).ok()?;
+    parse_efivar_bool(&buf)
+}
+
 /// Parse `/sys/class/tpm/tpm0/tpm_version_major` ("2\n").
 /// Only 1/2 are real; anything else is unknown, not a TPM.
 pub fn parse_tpm_major(text: &str) -> Option<u8> {
@@ -342,15 +397,15 @@ pub fn probe_hardware() -> HardwareReport {
         // value byte; never write efivars.
         let sb_path = std::fs::read_dir("/sys/firmware/efi/efivars").ok().and_then(|rd| {
             rd.flatten()
-                .find(|e| e.file_name().to_string_lossy().starts_with("SecureBoot-"))
+                .find(|e| is_secure_boot_efivar(&e.file_name().to_string_lossy()))
                 .map(|e| e.path())
         });
         let firmware = FirmwareFacts {
             uefi: std::path::Path::new("/sys/firmware/efi").is_dir(),
             secure_boot_var_present: sb_path.is_some(),
             secure_boot_enabled: sb_path
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| parse_efivar_bool(&b)),
+                .and_then(|p| std::fs::File::open(p).ok())
+                .and_then(read_efivar_bool),
             tpm_major: std::fs::read_to_string("/sys/class/tpm/tpm0/tpm_version_major")
                 .ok()
                 .and_then(|t| parse_tpm_major(&t)),
@@ -476,6 +531,10 @@ mod tests {
     #[test]
     fn audio_and_bluetooth_categories() {
         assert_eq!(categorize(0x040300), Category::Audio); // HD audio
+        assert_eq!(categorize(0x040100), Category::Audio); // audio device
+        assert_eq!(categorize(0x040000), Category::Other); // video capture
+        assert_eq!(categorize(0x040200), Category::Other); // telephony
+        assert_eq!(categorize(0x048000), Category::Other); // other multimedia
         assert_eq!(categorize(0x0d1100), Category::Bluetooth);
         assert!(!Category::Audio.install_critical());
         assert!(!Category::Bluetooth.install_critical());
@@ -495,6 +554,12 @@ mod tests {
         assert_eq!(firmware_package_hint("iwlwifi"), Some("firmware-iwlwifi"));
         assert_eq!(firmware_package_hint("amdgpu"), Some("firmware-amd-graphics"));
         assert_eq!(firmware_package_hint("nvme"), None);
+        // Generic HDA needs no SOF blob; only SOF maps to it.
+        assert_eq!(firmware_package_hint("snd_hda_intel"), None);
+        assert_eq!(
+            firmware_package_hint("sof-audio-pci-intel-tgl"),
+            Some("firmware-sof-signed")
+        );
         assert_eq!(firmware_package_hint(""), None);
         assert_eq!(firmware_package_hint("../../etc/passwd"), None);
         let inv = inventory(&[dev(0x028000, Some("iwlwifi"))]);
@@ -527,6 +592,70 @@ mod tests {
         assert_eq!(parse_efivar_bool(&[7, 0, 0, 0, 2]), None);
         assert_eq!(parse_efivar_bool(&[7, 0, 0, 0, 1, 1]), None);
         assert_eq!(parse_efivar_bool(&[]), None);
+    }
+
+    #[test]
+    fn modalias_rejects_oversized_ids_and_bc_in_sv_sd() {
+        // v00018086 must not truncate to vendor 0x8086.
+        assert_eq!(
+            parse_modalias("pci:v00018086d00002723sv00008086sd00000000bc02sc80i00"),
+            None
+        );
+        assert_eq!(
+            parse_modalias("pci:v00008086d00012723sv00008086sd00000000bc02sc80i00"),
+            None
+        );
+        assert_eq!(
+            parse_modalias("pci:v00008086d00002723sv00018086sd00000000bc02sc80i00"),
+            None
+        );
+        // "bc" inside sv/sd hex is data, not the bc marker:
+        // this valid modalias was falsely rejected by find().
+        let m = parse_modalias(
+            "pci:v00008086d00002723sv0000bc86sd0000bc00bc02sc80i00",
+        )
+        .unwrap();
+        assert_eq!((m.vendor, m.device, m.base_class, m.sub_class), (0x8086, 0x2723, 0x02, 0x80));
+        // Fixed offsets: junk between fields, missing sd,
+        // and trailing garbage are all rejected.
+        assert_eq!(parse_modalias("pci:v00008086d00002723xxbc02sc80"), None);
+        assert_eq!(
+            parse_modalias("pci:v00008086d00002723sv00008086bc02sc80i00"),
+            None
+        );
+        assert_eq!(parse_modalias("pci:v00008086d00002723bc02sc80i00junk"), None);
+        assert_eq!(parse_modalias("pci:v00008086d00002723bc02sc80x00"), None);
+        // No sv/sd pair and no prog-if remain acceptable.
+        assert!(parse_modalias("pci:v00008086d00002723bc02sc80").is_some());
+    }
+
+    #[test]
+    fn secure_boot_efivar_name_and_capped_read() {
+        assert!(is_secure_boot_efivar(
+            "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8f"
+        ));
+        // Same name, wrong GUID; prefixes/suffixes; case.
+        assert!(!is_secure_boot_efivar(
+            "SecureBoot-00000000-0000-0000-0000-000000000000"
+        ));
+        assert!(!is_secure_boot_efivar("SecureBoot-"));
+        assert!(!is_secure_boot_efivar(
+            "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8f.bak"
+        ));
+        assert!(!is_secure_boot_efivar(
+            "secureboot-8be4df61-93ca-11d2-aa0d-00e098032b8f"
+        ));
+        assert!(!is_secure_boot_efivar(
+            "SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8f"
+        ));
+        // Capped read: exact 5 bytes parse, oversized input
+        // is rejected (never truncated into acceptance).
+        assert_eq!(read_efivar_bool(&[7u8, 0, 0, 0, 1][..]), Some(true));
+        assert_eq!(read_efivar_bool(&[7u8, 0, 0, 0, 0][..]), Some(false));
+        assert_eq!(read_efivar_bool(&[7u8, 0, 0, 0, 1, 1][..]), None);
+        let huge = vec![1u8; 1_000_000];
+        assert_eq!(read_efivar_bool(&huge[..]), None);
+        assert_eq!(read_efivar_bool(&[][..]), None);
     }
 
     #[test]
