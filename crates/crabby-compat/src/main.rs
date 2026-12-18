@@ -10,6 +10,7 @@ use crabby_compat::exec::{
 };
 use crabby_compat::gaming::{gaming_import_to_store, parse_gaming_compat};
 use crabby_compat::guest_agent::{decode_stream, AgentSession};
+use crabby_compat::guest_transport::{serve_session, DEFAULT_MAX_MESSAGES};
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::classify_failure;
 use crabby_compat::lifecycle::observed_state;
@@ -39,7 +40,7 @@ use std::time::Duration;
 fn usage() -> ExitCode {
     eprintln!(
         "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe>   (association target; dry-run plan only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)
-  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat classify <exit-code> <stderr text...>"
+  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw]  (dry-run plan only; nothing is created)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat gaming import <settings.txt> [--program <exe>]  (dry-run print; nothing written)\n  crabby-compat vm-plan [name]\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; nothing spawned)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N]  (bind a 0600 Unix socket, serve one guest-agent session; guest binary/virtio-serial still owed)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat classify <exit-code> <stderr text...>"
     );
     ExitCode::from(2)
 }
@@ -317,6 +318,103 @@ fn image_op(args: &[String], roots: &ProbeRoots) -> ExitCode {
             eprintln!("{e}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// `guest-agent serve <socket-path> [--timeout-secs N]
+/// [--max-messages N]`: bind a 0600 Unix socket and serve
+/// one guest-agent session over it — the host end of the
+/// channel a virtio-serial/vdagent link presents. The guest
+/// binary and virtio-serial wiring remain owed; this proves
+/// the host loop against whatever connects. The socket file
+/// is removed on exit; an existing path is refused.
+fn guest_agent_serve(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        return usage();
+    };
+    if path.starts_with("--") {
+        return usage();
+    }
+    let mut timeout_secs: u64 = 30;
+    let mut max_messages = DEFAULT_MAX_MESSAGES;
+    let mut i = 1;
+    while i < args.len() {
+        let value = args.get(i + 1).and_then(|v| v.parse::<u64>().ok());
+        match (args[i].as_str(), value) {
+            ("--timeout-secs", Some(v)) if (1..=3600).contains(&v) => timeout_secs = v,
+            ("--max-messages", Some(v)) if (1..=10_000_000).contains(&v) => {
+                max_messages = v as usize
+            }
+            _ => return usage(),
+        }
+        i += 2;
+    }
+    #[cfg(unix)]
+    {
+        use crabby_compat::guest_transport::{bind_guest_socket, remove_guest_socket};
+        let path = PathBuf::from(path);
+        let listener = match bind_guest_socket(&path) {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("refused: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        println!(
+            "listening on {} (one session, {timeout_secs}s io timeout)",
+            path.display()
+        );
+        let code = match listener.accept() {
+            Ok((mut sock, _)) => {
+                let timeout = Some(std::time::Duration::from_secs(timeout_secs));
+                let _ = sock.set_read_timeout(timeout);
+                let _ = sock.set_write_timeout(timeout);
+                let policy = ClipboardPolicy::from_spec(&SeamlessVmSpec::windows_default(
+                    "serve",
+                    PathBuf::from("serve.qcow2"),
+                ));
+                match sock.try_clone() {
+                    Ok(mut reader) => match serve_session(
+                        &mut reader,
+                        &mut sock,
+                        &policy,
+                        max_messages,
+                        &mut |msg| println!("{}", msg.describe()),
+                    ) {
+                        Ok(report) => {
+                            println!(
+                                "ok: {} frame(s), caps 0x{:08x}, peak {} window(s), clean close {}",
+                                report.messages,
+                                report.negotiated_caps,
+                                report.peak_windows,
+                                report.clean_close
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("refused: {e}");
+                            ExitCode::from(1)
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("cannot clone socket: {e}");
+                        ExitCode::from(1)
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                ExitCode::from(1)
+            }
+        };
+        remove_guest_socket(&path);
+        code
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (timeout_secs, max_messages);
+        eprintln!("refused: guest-agent serve needs a Unix socket host");
+        ExitCode::from(1)
     }
 }
 
@@ -709,6 +807,9 @@ fn main() -> ExitCode {
             // against the protocol + default clipboard policy.
             // No socket is opened and nothing is spawned; this
             // is the host-side contract check only.
+            if args.get(1).map(String::as_str) == Some("serve") {
+                return guest_agent_serve(&args[2..]);
+            }
             if args.get(1).map(String::as_str) != Some("check") || args.len() != 3 {
                 return usage();
             }
