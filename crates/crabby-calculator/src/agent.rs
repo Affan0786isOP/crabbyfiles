@@ -1800,6 +1800,77 @@ impl AgentApi {
         result
     }
 
+    /// Arbitrary-precision decimal square root (Leap-13) of
+    /// a decimal literal, to `scale` fractional digits,
+    /// returned as exact decimal text.
+    pub fn decimal_sqrt(&mut self, text: &str, scale: usize, now: i64) -> Result<String, String> {
+        self.read_gate("decimal_sqrt", now)?;
+        let result = (|| {
+            if text.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let value = crate::leap13::BigDecimal::parse(text)
+                .ok_or_else(|| "not a decimal literal".to_string())?;
+            value
+                .sqrt(scale, crate::leap13::RoundingMode::HalfEven)
+                .map(|v| v.to_plain_string())
+                .ok_or_else(|| "sqrt undefined (negative or scale over cap)".to_string())
+        })();
+        self.log(
+            now,
+            "decimal_sqrt",
+            format!("decimal text len {}, scale {scale}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Symbolic derivative (Leap-13) of an expression in
+    /// `x`, returned as simplified expression text.
+    pub fn symbolic_derivative(&mut self, expr: &str, now: i64) -> Result<String, String> {
+        self.read_gate("symbolic_derivative", now)?;
+        let result = crate::leap13::Expr::parse(expr)
+            .and_then(|e| e.differentiate())
+            .map(|d| d.to_string())
+            .ok_or_else(|| "cannot parse/differentiate expression".to_string());
+        self.log(
+            now,
+            "symbolic_derivative",
+            format!("expression text len {}", expr.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Singular values (Leap-13 SVD, descending) of a
+    /// matrix typed as `;`-separated rows of
+    /// comma-separated entries, e.g. `"1,2;3,4"`.
+    pub fn singular_values(&mut self, text: &str, now: i64) -> Result<Vec<f64>, String> {
+        self.read_gate("singular_values", now)?;
+        let result = (|| {
+            if text.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let rows: Vec<Vec<f64>> = text
+                .split(';')
+                .map(|r| parse_dataset(r.trim()))
+                .collect::<Result<_, _>>()?;
+            crate::leap13::svd(&rows)
+                .map(|s| s.s)
+                .ok_or_else(|| "invalid matrix (ragged, non-finite, or oversized)".to_string())
+        })();
+        self.log(
+            now,
+            "singular_values",
+            format!("matrix text len {}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -2375,6 +2446,39 @@ impl AgentApi {
             ActionInfo::new(
                 "ar_forecast",
                 "OLS autoregression forecast of comma-separated data",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "decimal_sqrt",
+                "Arbitrary-precision decimal square root as exact text",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "symbolic_derivative",
+                "Symbolic derivative of an expression in x",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "singular_values",
+                "Singular values of a matrix (SVD, descending)",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -3203,5 +3307,34 @@ mod tests {
         assert!(denied.hmm_log_likelihood("1 | 1 | 1 | 0", 3).is_err());
         assert!(denied.global_minimize("x^2", -1.0, 1.0, 1, 100, 4).is_err());
         assert!(denied.ar_forecast("1,2,3,4,5,6", 1, 1, 5).is_err());
+    }
+
+    #[test]
+    fn leap13_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(
+            api.decimal_sqrt("2", 20, 1).unwrap(),
+            "1.4142135623730950488"
+        );
+        assert!(api.decimal_sqrt("-2", 20, 2).is_err());
+        assert_eq!(api.symbolic_derivative("x^3 + 2x", 3).unwrap(), "3*x^2 + 2");
+        assert!(api.symbolic_derivative("foo(x)", 4).is_err());
+        let values = api.singular_values("3,0;0,-1", 5).unwrap();
+        assert_eq!(values.len(), 2);
+        assert!((values[0] - 3.0).abs() < 1e-12);
+        assert!((values[1] - 1.0).abs() < 1e-12);
+        assert!(api.singular_values("1,2;3", 6).is_err());
+        assert_eq!(api.audit().len(), 6);
+        let actions = api.actions();
+        for name in ["decimal_sqrt", "symbolic_derivative", "singular_values"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.decimal_sqrt("2", 10, 1).is_err());
+        assert!(denied.symbolic_derivative("x^2", 2).is_err());
+        assert!(denied.singular_values("1,0;0,1", 3).is_err());
     }
 }

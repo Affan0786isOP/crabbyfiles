@@ -84,6 +84,16 @@
 //! Yule–Walker/OLS autoregression, Ljung–Box,
 //! Holt–Winters, GARCH(1,1), EWMA volatility, seasonal
 //! decomposition).
+//! decomposition). Leap-13 adds `leap13`:
+//! arbitrary-precision decimal arithmetic (exact
+//! add/sub/mul, scaled division/roots with rounding modes,
+//! exp/ln/pi), symbolic calculus (expression parser,
+//! simplifier, differentiation, elementary integration,
+//! Taylor coefficients), LU factorisation with iterative
+//! refinement, one-sided Jacobi SVD (pseudoinverse,
+//! null-space, rank-k approximation), the matrix
+//! exponential, and stiff ODE solvers (adaptive implicit
+//! trapezoidal, BDF2).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -99,6 +109,7 @@ pub mod graph;
 pub mod leap10;
 pub mod leap11;
 pub mod leap12;
+pub mod leap13;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -311,4 +322,11 @@ pub use leap12::{
     MAX_GLOBAL_OPT_EVALUATIONS, MAX_HMM_EM_ITERATIONS, MAX_HMM_OBSERVATIONS, MAX_HMM_STATES,
     MAX_HMM_SYMBOLS, MAX_LEAP12_WORK, MAX_PDE_GRID_DIM, MAX_PDE_POINTS, MAX_PDE_STEPS,
     MAX_SEASONAL_PERIOD, MAX_TS_LAG, MAX_TS_LEN,
+};
+
+pub use leap13::{
+    decimal_e, decimal_pi, lu_factor, matrix_exp, stiff_bdf2, stiff_trapezoidal, svd, BigDecimal,
+    Expr, FuncKind, LuFactorization, RoundingMode, StiffSolution, Svd, MAX_DECIMAL_DIGITS,
+    MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
+    MAX_LEAP13_MATRIX_DIM, MAX_NEWTON_ITERATIONS, MAX_STIFF_DIM, MAX_STIFF_STEPS, MAX_SVD_SWEEPS,
 };
