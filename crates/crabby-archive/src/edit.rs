@@ -35,7 +35,7 @@
 //!   over for kept entries; permissions, ownership, and
 //!   comments do not (same as convert).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -354,6 +354,22 @@ impl ArchiveDoc {
                 EditOp::Add(item) => additions.push(item.clone()),
             }
         }
+        // Two directory renames whose subtrees overlap both
+        // claim the shared entries; name it instead of letting
+        // one rename silently win.
+        {
+            let mut rename_seen: HashSet<usize> = HashSet::new();
+            for (index, _) in &renames {
+                if !rename_seen.insert(*index) {
+                    if let Some(entry) = self.entries.get(*index) {
+                        plan.problems.push(format!(
+                            "{} is renamed by more than one folder rename",
+                            entry.name
+                        ));
+                    }
+                }
+            }
+        }
         plan.deleted = deleted.len();
         plan.renamed = renames.len();
         plan.replaced = replacements.len();
@@ -361,12 +377,16 @@ impl ArchiveDoc {
 
         // Build the resulting set in output order, judging
         // kept entries by the convert rules.
-        let rename_of = |index: usize| {
-            renames
-                .iter()
-                .find(|(i, _)| *i == index)
-                .map(|(_, n)| n.clone())
-        };
+        // Index maps, not per-entry linear scans: a directory
+        // rename over a 100k-entry listing was quadratic.
+        let rename_map: HashMap<usize, &str> =
+            renames.iter().map(|(i, n)| (*i, n.as_str())).collect();
+        let replacement_map: HashMap<usize, usize> = replacements
+            .iter()
+            .enumerate()
+            .map(|(pos, (i, _, _))| (*i, pos))
+            .collect();
+        let rename_of = |index: usize| rename_map.get(&index).map(|n| n.to_string());
         let mut resulting: Vec<Resulting> = Vec::new();
         let mut shells: Vec<CreateItem> = Vec::new();
         let mut budget = ExtractionBudget::default();
@@ -375,10 +395,9 @@ impl ArchiveDoc {
             if deleted.contains(&entry.index) {
                 continue;
             }
-            let replacement = replacements
-                .iter()
-                .find(|(i, _, _)| *i == entry.index)
-                .map(|(_, d, m)| (d.clone(), *m));
+            let replacement = replacement_map
+                .get(&entry.index)
+                .map(|&pos| (replacements[pos].1.clone(), replacements[pos].2));
             let name = rename_of(entry.index).unwrap_or_else(|| entry.name.clone());
             let size = match &replacement {
                 Some((data, _)) => data.len() as u64,
@@ -443,6 +462,15 @@ impl ArchiveDoc {
             });
         }
         for item in additions {
+            if item.is_dir && !item.data.is_empty() {
+                // The writer refuses this; the plan must not
+                // call it ready and count bytes that would drop.
+                plan.problems.push(format!(
+                    "{} is a folder carrying {} byte(s) that would be dropped",
+                    item.archive_name,
+                    item.data.len()
+                ));
+            }
             plan.total_unpacked = plan.total_unpacked.saturating_add(item.data.len() as u64);
             plan.resulting.push((
                 item.archive_name.clone(),
@@ -472,13 +500,15 @@ impl ArchiveDoc {
             // Whole-archive bomb ratio over the kept original
             // bytes (additions/replacements are already in
             // memory and judged by the cap below).
+            // Saturating: declared sizes are attacker-chosen;
+            // a wrapping sum could launder a bomb past the
+            // whole-archive ratio (and panicked in debug).
             let kept_original: u64 = self
                 .entries
                 .iter()
                 .filter(|e| !deleted.contains(&e.index) && !e.is_dir)
-                .filter(|e| !replacements.iter().any(|(i, _, _)| *i == e.index))
-                .map(|e| e.size)
-                .sum();
+                .filter(|e| !replacement_map.contains_key(&e.index))
+                .fold(0u64, |acc, e| acc.saturating_add(e.size));
             if let Err(e) =
                 ExtractionBudget::default().check_archive_ratio(kept_original, self.archive_size)
             {
@@ -840,5 +870,99 @@ mod tests {
         // Sample archive edits too (GUI demo surface).
         let sample = sample_archive();
         assert!(sample.edit_plan(&[EditOp::Delete { index: 0 }]).is_ready());
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+    use crate::{CompressionLevel, Encryption, EntryView};
+
+    fn entry(index: usize, name: &str, size: u64) -> EntryView {
+        EntryView {
+            index,
+            name: name.into(),
+            size,
+            packed_size: Some(1),
+            is_dir: name.ends_with('/'),
+            modified_unix: None,
+            method: "Stored".into(),
+            encryption: Encryption::No,
+            decryptable: false,
+            is_link: false,
+            link_kind: None,
+            link_target: None,
+            special: None,
+            crc32: None,
+            solid: false,
+            split: false,
+            detail: String::new(),
+        }
+    }
+
+    fn forged_doc(entries: Vec<EntryView>) -> ArchiveDoc {
+        ArchiveDoc {
+            path: None,
+            display_name: "forged.zip".into(),
+            format: ArchiveFormat::Zip,
+            entries,
+            archive_size: 100,
+            volume_count: 1,
+            probe: Default::default(),
+            data: Vec::new(),
+            rar_set: None,
+        }
+    }
+
+    #[test]
+    fn edit_plan_forged_sizes_do_not_overflow() {
+        // Two entries whose declared sizes sum past u64::MAX:
+        // the kept-original ratio sum used to wrap (panic in
+        // debug) and could launder the bomb check.
+        let doc = forged_doc(vec![
+            entry(0, "a.bin", u64::MAX - 1),
+            entry(1, "b.bin", u64::MAX - 1),
+        ]);
+        let plan = doc.edit_plan(&[EditOp::Add(CreateItem {
+            archive_name: "c.txt".into(),
+            data: b"x".to_vec(),
+            is_dir: false,
+            modified_unix: None,
+        })]);
+        assert!(!plan.is_ready(), "{}", plan.summary());
+    }
+
+    #[test]
+    fn edit_plan_add_dir_with_data_not_ready() {
+        let doc = forged_doc(vec![entry(0, "a.txt", 1)]);
+        let plan = doc.edit_plan(&[EditOp::Add(CreateItem {
+            archive_name: "dir".into(),
+            data: b"dropped".to_vec(),
+            is_dir: true,
+            modified_unix: None,
+        })]);
+        assert!(!plan.is_ready());
+        assert!(plan.problems.iter().any(|p| p.contains("dropped")));
+    }
+
+    #[test]
+    fn edit_plan_overlapping_folder_renames_named() {
+        let doc = forged_doc(vec![
+            entry(0, "docs/", 0),
+            entry(1, "docs/sub/", 0),
+            entry(2, "docs/sub/a.txt", 1),
+        ]);
+        let plan = doc.edit_plan(&[
+            EditOp::Rename {
+                index: 0,
+                new_name: "papers".into(),
+            },
+            EditOp::Rename {
+                index: 1,
+                new_name: "chapters".into(),
+            },
+        ]);
+        assert!(!plan.is_ready(), "{}", plan.summary());
+        let _ = CompressionLevel::Normal;
     }
 }

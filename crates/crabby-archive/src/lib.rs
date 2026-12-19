@@ -112,8 +112,10 @@ use crabby_core::archive::{
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
 pub mod agent;
-pub mod bzip2_write;
 pub mod analysis;
+pub mod bzip2_write;
+#[cfg(test)]
+mod corpus;
 pub mod edit;
 #[cfg(test)]
 mod hostile;
@@ -121,6 +123,7 @@ mod hostile;
 mod password_sweep;
 pub use crabby_core::password_prompt;
 pub mod probe;
+pub mod strict;
 pub use analysis::{
     analyze_listing, preflight_create, unsafe_entry_name, CreatePreflight, CreateProblem,
     ListingHealth,
@@ -131,6 +134,12 @@ pub use crabby_core::zipcrypto;
 pub use crabby_core::zipcrypto::{decrypt_zip_entry, zip_entry_encryption, ZipEncryption};
 pub use edit::{edit_spec_for, edited_name, EditOp, EditPlan, EditReport};
 pub use probe::{probe_archive, ArchiveProbe};
+pub use strict::{
+    audit_archive_bytes, audit_create_items, audit_destinations, classify_entry_name,
+    declared_totals, find_name_collisions, names_collide_windows, parse_pax_records, windows_fold,
+    CollisionGroup, CreateAudit, DeclaredTotals, DestinationAudit, Finding, NameClass, Severity,
+    StrictAudit,
+};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
@@ -471,6 +480,12 @@ fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
     }
     let eocd = eocd?;
     let total = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        data[eocd + 12],
+        data[eocd + 13],
+        data[eocd + 14],
+        data[eocd + 15],
+    ]) as usize;
     let mut pos = u32::from_le_bytes([
         data[eocd + 16],
         data[eocd + 17],
@@ -480,7 +495,16 @@ fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
     // ZIP64 saturation markers: core's lister rejects ZIP64 as
     // Unsupported before this matters, so report unreadable
     // rather than walking a bogus directory.
-    if total == 0xFFFF || pos == 0xFFFF_FFFF {
+    if total == 0xFFFF || pos == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+        return None;
+    }
+    // The directory must end exactly at the EOCD (or at the
+    // ZIP64 locator/record immediately before it). A forged
+    // offset/size walking a decoy directory inside entry data
+    // would otherwise assign encryption flags to the wrong
+    // entries; unreadable is reported as Unknown instead.
+    let cd_end = pos.checked_add(cd_size)?;
+    if cd_end > eocd {
         return None;
     }
     let mut meta = Vec::with_capacity(total);
@@ -497,6 +521,12 @@ fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
         let extra = u16at(30)? as usize;
         let comment = u16at(32)? as usize;
         pos += 46 + name + extra + comment;
+        if pos > cd_end {
+            return None;
+        }
+    }
+    if pos != cd_end {
+        return None;
     }
     Some(meta)
 }
@@ -981,6 +1011,11 @@ impl ArchiveDoc {
             .filter(|e| !e.is_dir)
             .fold(0u64, |acc, e| acc.saturating_add(e.size))
     }
+    /// Bytes retained for entry reads (empty for RAR volume
+    /// sets, whose reads go through the set session).
+    pub(crate) fn retained_bytes(&self) -> &[u8] {
+        &self.data
+    }
     pub fn file_count(&self) -> usize {
         self.entries.iter().filter(|e| !e.is_dir).count()
     }
@@ -1017,13 +1052,17 @@ impl ArchiveDoc {
     /// One-line listing summary for the status bar, e.g.
     /// `7z: 12 files, 3.1 MB unpacked, methods LZMA2 (10), Copy (2), 4 solid`.
     pub fn listing_summary(&self) -> String {
-        let mut methods: Vec<(String, usize)> = Vec::new();
+        // Method strings are attacker-chosen (Method NNNN):
+        // count in a map, not a linear scan per entry.
+        let mut method_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
         for e in self.entries.iter().filter(|e| !e.is_dir) {
-            match methods.iter_mut().find(|(m, _)| *m == e.method) {
-                Some((_, n)) => *n += 1,
-                None => methods.push((e.method.clone(), 1)),
-            }
+            *method_counts.entry(e.method.as_str()).or_default() += 1;
         }
+        let mut methods: Vec<(String, usize)> = method_counts
+            .into_iter()
+            .map(|(m, n)| (m.to_string(), n))
+            .collect();
         methods.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let method_text = methods
             .iter()
@@ -1072,19 +1111,13 @@ impl ArchiveDoc {
             .collect();
         match sort {
             SortKey::ArchiveOrder => {}
-            SortKey::Name => out.sort_by(|a, b| {
-                b.is_dir
-                    .cmp(&a.is_dir)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            }),
+            SortKey::Name => out.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase())),
             SortKey::SizeDesc => out.sort_by_key(|e| std::cmp::Reverse(e.size)),
             SortKey::SizeAsc => out.sort_by_key(|e| e.size),
             // Newest first; entries without a timestamp last,
             // ties broken by name for a stable table.
-            SortKey::ModifiedDesc => out.sort_by(|a, b| {
-                b.modified_unix
-                    .cmp(&a.modified_unix)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            SortKey::ModifiedDesc => out.sort_by_cached_key(|e| {
+                (std::cmp::Reverse(e.modified_unix), e.name.to_lowercase())
             }),
         }
         out
@@ -1200,6 +1233,24 @@ impl ArchiveDoc {
                     }
                 }
             }
+        } else if matches!(
+            self.format,
+            ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso
+        ) {
+            // Read through the same container listing the user
+            // saw. Core's generic reader re-detects a .deb (ar
+            // with debian-binary) as a package and interprets
+            // indexes as payload entries, so listing index 0
+            // (debian-binary) used to fail as "not an xz
+            // stream" and other indexes read the wrong member.
+            let entries = crabby_core::archive::list_container(self.format, &self.data)?;
+            let listed = entries
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            if listed.is_link() {
+                return Err(link_refusal(entry));
+            }
+            crabby_core::containers::read_container_entry(&self.data, listed)?
         } else {
             read_archive_entry(&self.data, index)?
         };
@@ -1575,38 +1626,46 @@ impl ArchiveDoc {
         // can never extract cleanly; refuse before writing. The
         // ancestor test is case-insensitive for the same reason
         // as the destination collision check.
+        // Ancestor-set lookup, not plan x plan with a fresh
+        // lowercase allocation per pair (quadratic at the
+        // 100k-entry cap on attacker-chosen names).
         let fold_of = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
-        for (entry, path, _) in &plan {
-            if !entry.is_dir {
-                let prefix = format!("{}/", fold_of(path));
-                if plan
-                    .iter()
-                    .any(|(_, other, _)| other != path && fold_of(other).starts_with(&prefix))
-                {
+        let file_folds: HashSet<String> = plan
+            .iter()
+            .filter(|(e, _, _)| !e.is_dir)
+            .map(|(_, p, _)| fold_of(p))
+            .collect();
+        for (_, path, _) in &plan {
+            let folded = fold_of(path);
+            let mut ancestor = folded.as_str();
+            while let Some((parent, _)) = ancestor.rsplit_once('/') {
+                if file_folds.contains(parent) {
                     return Err(ArchiveError::Invalid(
                         "archive entry is both a file and a parent directory",
                     ));
                 }
+                ancestor = parent;
             }
         }
         // Directories this extraction may create (explicit dir
         // entries plus implicit parents) that do not exist yet:
         // rollback candidates, deepest first.
         let mut new_dirs: Vec<PathBuf> = Vec::new();
+        let mut new_dir_set: HashSet<PathBuf> = HashSet::new();
         for (_, path, _) in &plan {
             let mut cur = path.parent().map(|p| p.to_path_buf());
             while let Some(dir) = cur {
                 if dir == dest || !dir.starts_with(&dest) {
                     break;
                 }
-                if fs::symlink_metadata(&dir).is_err() && !new_dirs.contains(&dir) {
+                if fs::symlink_metadata(&dir).is_err() && new_dir_set.insert(dir.clone()) {
                     new_dirs.push(dir.clone());
                 }
                 cur = dir.parent().map(|p| p.to_path_buf());
             }
         }
         for (entry, path, existed) in &plan {
-            if entry.is_dir && !existed && !new_dirs.contains(path) {
+            if entry.is_dir && !existed && new_dir_set.insert(path.clone()) {
                 new_dirs.push(path.clone());
             }
         }
@@ -1774,8 +1833,17 @@ impl IntegrityReport {
             .filter(|(_, s)| matches!(s, EntryStatus::Failed(_)))
             .collect()
     }
+    /// Entries not tested (encrypted without a usable
+    /// password, links/specials): a report with skips is not
+    /// a clean bill of health, however many entries passed.
+    pub fn skipped_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|(_, s)| matches!(s, EntryStatus::EncryptedSkipped | EntryStatus::LinkSkipped))
+            .count()
+    }
     pub fn is_clean(&self) -> bool {
-        self.failed().is_empty()
+        self.failed().is_empty() && self.skipped_count() == 0
     }
     pub fn summary(&self) -> String {
         let failed = self.failed().len();
@@ -1790,6 +1858,14 @@ impl IntegrityReport {
         }
         if encrypted > 0 {
             s += &format!(", {encrypted} password-protected (not tested)");
+        }
+        let links = self
+            .results
+            .iter()
+            .filter(|(_, s)| *s == EntryStatus::LinkSkipped)
+            .count();
+        if links > 0 {
+            s += &format!(", {links} link/special (not tested)");
         }
         s
     }
@@ -1988,8 +2064,13 @@ fn build_entries(
 ) -> Result<Vec<EntryView>> {
     match format {
         ArchiveFormat::Zip => {
-            let meta = zip_entry_meta(data);
-            Ok(list_zip(data)?
+            let listed = list_zip(data)?;
+            // Flags are only trustworthy when the directory we
+            // walked has exactly the entries core listed; a
+            // count mismatch means misalignment, so every
+            // entry's encryption is Unknown, never guessed No.
+            let meta = zip_entry_meta(data).filter(|m| m.len() == listed.len());
+            Ok(listed
                 .into_iter()
                 .enumerate()
                 .map(|(index, e)| {
@@ -2373,6 +2454,7 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
             }
             CreateProblem::FileIsParent(_) => "archive entry is both a file and a parent directory",
             CreateProblem::WindowsHostile(_) => "entry name Windows cannot extract as-is",
+            CreateProblem::DirWithData(_) => "directory entry carries data that would be dropped",
         }));
     }
     for item in items {
@@ -2454,11 +2536,13 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                     CompressionLevel::Maximum => 64 << 20,
                 };
                 crabby_core::xz::encode_xz(&tar, dict, spec.level.compresses())
-            } else if spec.format == CreateFormat::TarGz && spec.level.compresses() {
+            } else if spec.format == CreateFormat::TarGz {
+                // Store level still emits a real gzip member
+                // (stored DEFLATE blocks): plain tar bytes under
+                // a .tar.gz name would be a mislabeled archive
+                // every other tool rejects.
                 Ok(gzip_level(&tar, 0, None, spec.level.effort()))
             } else {
-                // TAR.GZ at Store level returns plain tar rather than
-                // silently compressing anyway.
                 Ok(tar)
             }
         }
@@ -3000,12 +3084,16 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                 };
             }
             ("recent", path) => {
-                if path.is_empty() {
+                if path.is_empty()
+                    || prefs.recent.len() >= MAX_RECENT_ARCHIVES
+                    || prefs.recent.iter().any(|p| p == Path::new(path))
+                {
+                    // Over-cap/duplicate recents fail closed like
+                    // every other strict violation, instead of
+                    // silently dropping the tail on next save.
                     return failed();
                 }
-                if prefs.recent.len() < MAX_RECENT_ARCHIVES {
-                    prefs.recent.push(PathBuf::from(path));
-                }
+                prefs.recent.push(PathBuf::from(path));
             }
             _ => {
                 if prefs.unknown_lines.len() >= MAX_PRESERVED_PREF_LINES {
@@ -3048,9 +3136,11 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
     let mut out = format!(
         "# Crabby Archive preferences\nformat={format}\nlevel={level}\nsort={sort}\noverwrite={overwrite}\n"
     );
-    for path in &prefs.recent {
+    for path in prefs.recent.iter().take(MAX_RECENT_ARCHIVES) {
         let text = path.to_string_lossy();
-        if !text.contains(['\n', '\r']) {
+        // A path the strict parser would reject or trim must
+        // not be written: it would poison the next load.
+        if !text.is_empty() && text.trim() == text && !text.chars().any(|c| c.is_control()) {
             out.push_str(&format!("recent={text}\n"));
         }
     }
@@ -3058,7 +3148,20 @@ pub fn serialize_archive_prefs(prefs: &ArchivePrefs) -> String {
     // they are single-line key=value with an unknown key, so they
     // can never masquerade as a known setting on re-load.
     for line in prefs.unknown_lines.iter().take(MAX_PRESERVED_PREF_LINES) {
-        if !line.contains(['\n', '\r']) {
+        // Fields are public, so re-validate at serialize time:
+        // an unknown line must never masquerade as a known
+        // setting or carry control bytes into the file.
+        let known = line.split_once('=').is_some_and(|(k, _)| {
+            matches!(
+                k.trim(),
+                "format" | "level" | "sort" | "overwrite" | "recent"
+            )
+        });
+        if !known
+            && line.contains('=')
+            && line.trim() == line
+            && !line.chars().any(|c| c.is_control())
+        {
             out.push_str(line);
             out.push('\n');
         }
@@ -4920,7 +5023,7 @@ mod tests {
         let err = ArchiveDoc::open_bytes("x.bin".into(), b"not an archive".to_vec()).unwrap_err();
         assert!(matches!(err, ArchiveError::Unsupported(_)));
     }
-        #[test]
+    #[test]
     fn tar_bz2_create_round_trip_all_levels() {
         let items = vec![CreateItem {
             archive_name: "docs/readme.txt".into(),
@@ -4935,7 +5038,10 @@ mod tests {
             CompressionLevel::Maximum,
         ] {
             let bytes = create_archive(
-                CreateSpec { format: CreateFormat::TarBz2, level },
+                CreateSpec {
+                    format: CreateFormat::TarBz2,
+                    level,
+                },
                 &items,
             )
             .unwrap();
@@ -4950,7 +5056,7 @@ mod tests {
         assert_eq!(CreateFormat::TarXz.next(), CreateFormat::TarBz2);
     }
 
-#[test]
+    #[test]
     fn tar_xz_create_round_trip_all_levels() {
         let items = vec![
             CreateItem {
@@ -6232,5 +6338,125 @@ mod agent_audit_tests {
             assert!(!dest.join("good.txt").exists(), "preflight wrote a file");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod chunk4_lib_tests {
+    use super::*;
+
+    fn file(name: &str, data: &[u8]) -> CreateItem {
+        CreateItem {
+            archive_name: name.into(),
+            data: data.to_vec(),
+            is_dir: false,
+            modified_unix: None,
+        }
+    }
+
+    #[test]
+    fn targz_store_is_real_gzip_not_plain_tar() {
+        let bytes = create_archive(
+            CreateSpec {
+                format: CreateFormat::TarGz,
+                level: CompressionLevel::Store,
+            },
+            &[file("a.txt", b"stored but gzipped")],
+        )
+        .unwrap();
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "gzip magic");
+        let doc = ArchiveDoc::open_bytes("x.tar.gz".into(), bytes).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::Gzip);
+        assert_eq!(doc.read_entry(0).unwrap(), b"stored but gzipped");
+    }
+
+    #[test]
+    fn integrity_skipped_is_not_clean() {
+        // Tar with a symlink: integrity skips it, so the report
+        // must not claim clean.
+        let mut tar = Vec::new();
+        let block = |name: &str, typeflag: u8, link: &str| {
+            let mut b = vec![0u8; 512];
+            b[..name.len()].copy_from_slice(name.as_bytes());
+            b[124..136].copy_from_slice(b"00000000000\0");
+            b[156] = typeflag;
+            b[157..157 + link.len()].copy_from_slice(link.as_bytes());
+            b[257..263].copy_from_slice(b"ustar\0");
+            for i in 148..156 {
+                b[i] = b' ';
+            }
+            let sum: u64 = b.iter().map(|&x| x as u64).sum();
+            b[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            b
+        };
+        tar.extend(block("a.txt", b'0', ""));
+        tar.extend(block("link", b'2', "a.txt"));
+        tar.extend_from_slice(&[0u8; 1024]);
+        let doc = ArchiveDoc::open_bytes("x.tar".into(), tar).unwrap();
+        let report = doc.test_integrity();
+        assert_eq!(report.ok_count(), 1);
+        assert_eq!(report.skipped_count(), 1);
+        assert!(!report.is_clean());
+        assert!(report.summary().contains("not tested"));
+    }
+
+    #[test]
+    fn zip_forged_cd_size_encryption_unknown() {
+        let mut bytes = create_archive(CreateSpec::default(), &[file("a.txt", b"hi")]).unwrap();
+        let doc = ArchiveDoc::open_bytes("x.zip".into(), bytes.clone()).unwrap();
+        assert_eq!(doc.entries[0].encryption, Encryption::No);
+        let eocd = bytes.len() - 22;
+        bytes[eocd + 12..eocd + 16].copy_from_slice(&4u32.to_le_bytes());
+        // Core may refuse the forged directory outright; if it
+        // lists, encryption must be Unknown, never guessed No.
+        if let Ok(doc) = ArchiveDoc::open_bytes("x.zip".into(), bytes) {
+            assert!(matches!(doc.entries[0].encryption, Encryption::Unknown(_)));
+        }
+    }
+
+    #[test]
+    fn prefs_strict_recent_and_serialize_injection() {
+        assert!(parse_archive_prefs("recent=/a.zip\nrecent=/a.zip\n").load_failed);
+        let many: String = (0..11).map(|i| format!("recent=/x{i}.zip\n")).collect();
+        assert!(parse_archive_prefs(&many).load_failed);
+        // Public fields cannot inject known settings via
+        // unknown_lines or poison the next load via recents.
+        let mut prefs = ArchivePrefs::default();
+        prefs.unknown_lines = vec![
+            "format=tar".into(),
+            "future=on".into(),
+            "bad\u{7}line=x".into(),
+        ];
+        prefs.recent = vec![
+            PathBuf::from("/tmp/has\ttab.zip"),
+            PathBuf::from("/tmp/ok.zip"),
+        ];
+        let text = serialize_archive_prefs(&prefs);
+        assert!(!text.contains("format=tar"), "{text}");
+        assert!(text.contains("future=on"));
+        let round = parse_archive_prefs(&text);
+        assert!(!round.load_failed, "{text}");
+        assert_eq!(round.recent, vec![PathBuf::from("/tmp/ok.zip")]);
+    }
+
+    #[test]
+    fn extract_file_is_parent_case_insensitive_refused() {
+        let bytes = create_archive(
+            CreateSpec::default(),
+            &[file("Docs", b"file"), file("docs/a.txt", b"child")],
+        );
+        // Create itself may refuse the case collision; either
+        // way the shape never extracts.
+        match bytes {
+            Err(_) => {}
+            Ok(bytes) => {
+                let doc = ArchiveDoc::open_bytes("x.zip".into(), bytes).unwrap();
+                let dir = std::env::temp_dir()
+                    .join(format!("crabby-archive-chunk4-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                assert!(doc.extract_all(&dir, Overwrite::Replace).is_err());
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
     }
 }
