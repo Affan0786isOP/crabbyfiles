@@ -2592,7 +2592,14 @@ fn extract_container(
         // Validate every destination before writing anything.
         safe_join(dest, &entry.name)?;
     }
-    let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+    // Checked: declared sizes are hostile input, and a wrapping
+    // total would corrupt progress/cancellation accounting.
+    let mut total: u64 = 0;
+    for entry in entries.iter().filter(|e| !e.is_dir) {
+        total = total
+            .checked_add(entry.size)
+            .ok_or(ArchiveError::Invalid("container total size overflow"))?;
+    }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
