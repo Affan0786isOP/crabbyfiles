@@ -602,7 +602,7 @@ struct SetupState {
 }
 
 /// Result of a background OAuth sign-in: provider, email,
-/// display name, tokens, client id.
+/// display name, tokens, client id, granted scope set.
 type OAuthResult = Result<
     (
         oauth::OAuthProvider,
@@ -610,6 +610,7 @@ type OAuthResult = Result<
         String,
         oauth::TokenSet,
         String,
+        oauth::ScopeSet,
     ),
     String,
 >;
@@ -1188,7 +1189,7 @@ impl App {
     /// Only completes when a client id is configured for the
     /// provider guessed from the email; otherwise the dialog
     /// says exactly what is missing instead of faking a flow.
-    fn start_oauth_sign_in(&mut self) {
+    fn start_oauth_sign_in(&mut self, scope_set: oauth::ScopeSet) {
         let Some(state) = &mut self.setup else {
             return;
         };
@@ -1205,6 +1206,13 @@ impl App {
             ];
             return;
         };
+        let plan = match oauth::sign_in_plan(&provider, scope_set) {
+            Ok(plan) => plan,
+            Err(e) => {
+                state.form.errors = vec![e];
+                return;
+            }
+        };
         let Some(client_id) = oauth::client_id_from_env(&provider) else {
             state.form.errors.clear();
             state.form.notice = format!(
@@ -1216,8 +1224,10 @@ impl App {
         };
         state.form.errors.clear();
         state.form.notice = format!(
-            "Opening your browser for {} sign-in; waiting for the redirect...",
-            provider.name
+            "Opening your browser for {} sign-in ({}); waiting for the redirect... {}",
+            provider.name,
+            scope_set.label(),
+            plan.notice
         );
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_thread = cancel.clone();
@@ -1225,8 +1235,9 @@ impl App {
         self.oauth_rx = Some(rx);
         self.oauth_cancel = Some(cancel);
         std::thread::spawn(move || {
-            let result = complete_oauth_sign_in(
+            let result = complete_oauth_sign_in_for_scopes(
                 provider,
+                scope_set,
                 client_id.clone(),
                 Some(&email),
                 &|url| {
@@ -1237,7 +1248,7 @@ impl App {
                 &cancel_thread,
                 now_unix(),
             )
-            .map(|tokens| (provider, email, display_name, tokens, client_id));
+            .map(|tokens| (provider, email, display_name, tokens, client_id, scope_set));
             let _ = tx.send(result);
         });
     }
@@ -1248,7 +1259,7 @@ impl App {
             return false;
         };
         match rx.try_recv() {
-            Ok(Ok((provider, email, display_name, tokens, client_id))) => {
+            Ok(Ok((provider, email, display_name, tokens, client_id, scope_set))) => {
                 self.oauth_rx = None;
                 self.oauth_cancel = None;
                 let existing = self.account_id.clone();
@@ -1312,8 +1323,10 @@ impl App {
                         self.refresh_session();
                         self.save();
                         self.status = format!(
-                            "Signed in with {}{} - syncing to verify",
-                            provider.name, note
+                            "Signed in with {} ({}){} - syncing to verify",
+                            provider.name,
+                            scope_set.label(),
+                            note
                         );
                         self.start_sync();
                     }
@@ -5335,7 +5348,7 @@ fn setup_card(w: f32, h: f32) -> Rect {
 /// Field rects in SetupState::field order, plus the two TLS
 /// cycle buttons (IMAP, SMTP) and footer buttons
 /// (Cancel, Save, Save + Sync).
-fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 2]) {
+fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 3]) {
     let x = card.x() + 28.0;
     let w = card.width() - 56.0;
     let half = (w - 16.0) / 2.0;
@@ -5364,11 +5377,25 @@ fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 2]) {
     );
     let save = Rect::new(sync.x() - 12.0 - 104.0, card.bottom() - 58.0, 104.0, 38.0);
     let cancel = Rect::new(x, card.bottom() - 58.0, 104.0, 38.0);
-    // OAuth sign-in + remember-in-keychain row, between the
-    // password field and the notes.
-    let oauth_btn = Rect::new(x, row(486.0), 360.0, 38.0);
-    let remember_btn = Rect::new(x + 376.0, row(486.0), w - 376.0, 38.0);
-    (fields, tls, [cancel, save, sync], [oauth_btn, remember_btn])
+    // OAuth sign-in row (Leap-21): mail-only and combined
+    // mail + calendar grants side by side, then the
+    // remember-in-keychain toggle. Between the password
+    // field and the notes.
+    let oauth_w = (w - 24.0) * 0.36;
+    let oauth_btn = Rect::new(x, row(486.0), oauth_w, 38.0);
+    let combined_btn = Rect::new(x + oauth_w + 12.0, row(486.0), oauth_w, 38.0);
+    let remember_btn = Rect::new(
+        x + 2.0 * oauth_w + 24.0,
+        row(486.0),
+        w - 2.0 * oauth_w - 24.0,
+        38.0,
+    );
+    (
+        fields,
+        tls,
+        [cancel, save, sync],
+        [oauth_btn, combined_btn, remember_btn],
+    )
 }
 
 fn tls_label(tls: TlsMode) -> &'static str {
@@ -6774,25 +6801,30 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
     }
 
-    // OAuth sign-in (only completable with a configured client
-    // id; the label says so when it is not) + keychain opt-in.
+    // OAuth sign-in: mail-only and combined mail + calendar
+    // buttons (Leap-21). Only completable with a configured
+    // client id; labels say so when it is not, and the
+    // combined label is honest per provider (Graph for
+    // Microsoft, unsupported for Yahoo).
     let provider = oauth::provider_for_email(&form.email);
-    let oauth_label = if app.oauth_rx.is_some() {
-        "Waiting for browser sign-in...".to_string()
-    } else {
+    let plan_label = |scope_set: oauth::ScopeSet, generic: &str| -> String {
+        if app.oauth_rx.is_some() {
+            return "Waiting for browser sign-in...".to_string();
+        }
         match provider {
-            Some(p) if oauth::sign_in_available(&p) => {
-                format!("Sign in with {} (OAuth)", p.name)
-            }
-            Some(p) => format!("{} sign-in: client id needed", p.name),
-            None => "OAuth sign-in (Gmail / Outlook / Yahoo)".to_string(),
+            Some(p) => match oauth::sign_in_plan(&p, scope_set) {
+                Ok(plan) if oauth::sign_in_available(&p) => plan.button_label,
+                Ok(plan) => format!("{} (client id needed)", plan.button_label),
+                Err(_) => "Calendar grant: unsupported".to_string(),
+            },
+            None => generic.to_string(),
         }
     };
     button(
         text,
         p,
         auth_btns[0],
-        &oauth_label,
+        &plan_label(oauth::ScopeSet::Mail, "OAuth sign-in: mail only"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -6801,10 +6833,19 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text,
         p,
         auth_btns[1],
+        &plan_label(oauth::ScopeSet::MailAndCalendar, "OAuth: mail + calendar"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        auth_btns[2],
         if state.remember_keychain {
-            "Remember in OS keychain: On"
+            "Remember in keychain: On"
         } else {
-            "Remember in OS keychain: Off"
+            "Remember in keychain: Off"
         },
         suite::Btn::Normal,
         app.hover,
@@ -6836,9 +6877,9 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         note_y += 19.0;
     }
-    let limits = "Password/app-password (PLAIN/CRAM-MD5) or OAuth (OAUTHBEARER/XOAUTH2) auth over TLS. Credentials go to \
-                  the OS keychain only when remembered above, never to the mailbox file. \
-                  IDLE push, incremental sync, Sent APPEND and draft upload are wired.";
+    let limits = "Password or OAuth auth over TLS. Mail + calendar grants one shared sign-in \
+                  Calendar mints from the OS keychain (Google CalDAV, Microsoft Graph; Yahoo unsupported). \
+                  Credentials are never written to the mailbox file.";
     for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {
         text.draw(p, line, card.x() + 28.0, note_y, 12.0, t.text_faint);
         note_y += 17.0;
@@ -6923,11 +6964,17 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             &mut hits,
             auth_btns[0],
             "setup-oauth".into(),
-            "Sign in with OAuth".into(),
+            "Sign in with OAuth, mail only".into(),
         );
         btn(
             &mut hits,
             auth_btns[1],
+            "setup-oauth-combined".into(),
+            "Sign in with OAuth, mail and calendar".into(),
+        );
+        btn(
+            &mut hits,
+            auth_btns[2],
             "setup-remember".into(),
             "Remember in OS keychain".into(),
         );
@@ -7519,10 +7566,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         if auth_btns[0].contains(pt) {
-            app.start_oauth_sign_in();
+            app.start_oauth_sign_in(oauth::ScopeSet::Mail);
             return;
         }
         if auth_btns[1].contains(pt) {
+            app.start_oauth_sign_in(oauth::ScopeSet::MailAndCalendar);
+            return;
+        }
+        if auth_btns[2].contains(pt) {
             if let Some(state) = &mut app.setup {
                 state.remember_keychain = !state.remember_keychain;
             }
