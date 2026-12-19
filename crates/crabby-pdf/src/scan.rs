@@ -2084,18 +2084,20 @@ pub(crate) fn decode_stream_strict_capped(
     let filters = filter_names(dict)?;
     let parms = decode_parms_list(dict)?;
     let over_cap = || format!("decoded stream exceeds the {cap}-byte cap");
+    // DecodeParms entries past the filter list have no stage
+    // to apply to: misalignment is corruption, and a
+    // predictor with no filter must not invent a transform
+    // on raw bytes.
+    if parms.iter().skip(filters.len()).any(|p| p.is_some()) {
+        return Err(
+            "/DecodeParms has entries with no matching /Filter stage".into(),
+        );
+    }
     if filters.is_empty() {
         if stream.len() > cap {
             return Err(over_cap());
         }
-        let mut data = stream.to_vec();
-        if let Some(Some(parm)) = parms.first() {
-            data = apply_predictor(data, parm)?;
-        }
-        if data.len() > cap {
-            return Err(over_cap());
-        }
-        return Ok(data);
+        return Ok(stream.to_vec());
     }
     if filters.len() > MAX_STREAM_FILTERS {
         return Err(format!(
@@ -2193,6 +2195,18 @@ fn decode_one_filter(
             if out.len() > cap {
                 return Err(over_cap());
             }
+        }
+    } else if let Some(parm) = parm {
+        // Predictors are defined only after Flate/LZW
+        // (§7.4.4.3); one declared on another filter would
+        // otherwise be silently dropped, passing transformed
+        // bytes off as the decoded stream.
+        if key_value_rest(parm, "Predictor").is_some()
+            && dict_number(parm, "Predictor") != Some(1)
+        {
+            return Err(format!(
+                "/Predictor declared on /{filter}, which has no predictor stage"
+            ));
         }
     }
     Ok(out)
@@ -2505,14 +2519,36 @@ fn filter_names(dict: &str) -> Result<Vec<String>, String> {
         let Some(end) = arr.find(']') else {
             return Err("/Filter array is unterminated".into());
         };
+        // Names are delimiter-separated, not necessarily
+        // whitespace-separated: [/ASCIIHexDecode/RunLengthDecode]
+        // is two names.
+        let body = &arr[..end];
+        let bytes = body.as_bytes();
         let mut names = Vec::new();
-        for token in arr[..end].split_whitespace() {
-            match token.strip_prefix('/') {
-                Some(name) if !name.is_empty() => names.push(unescape_name(name)),
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b if b.is_ascii_whitespace() => i += 1,
+                b'%' => {
+                    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                        i += 1;
+                    }
+                }
+                b'/' => {
+                    let start = i + 1;
+                    i = start;
+                    while i < bytes.len() && !is_name_delimiter(bytes[i]) {
+                        i += 1;
+                    }
+                    if i == start {
+                        return Err("/Filter array entry is an empty name".into());
+                    }
+                    names.push(unescape_name(&body[start..i]));
+                }
                 _ => {
-                    return Err(format!(
-                        "/Filter array entry {token:?} is not a filter name"
-                    ))
+                    return Err(
+                        "/Filter array entry is not a filter name".into()
+                    );
                 }
             }
         }
@@ -2609,13 +2645,40 @@ fn decode_parms_list(dict: &str) -> Result<Vec<Option<String>>, String> {
 /// real producers commonly use predictor 12 with `/Columns`
 /// equal to the entry length.
 fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
-    let predictor = dict_number(parms, "Predictor").unwrap_or(1);
-    if predictor <= 1 {
+    // A present-but-unreadable parameter (negative, fraction,
+    // indirect reference) is corruption: defaulting it to
+    // "no predictor" / 1 column decodes garbage as the stream.
+    let parm_number = |key: &str, default: usize| -> Result<usize, String> {
+        if key_value_rest(parms, key).is_none() {
+            return Ok(default);
+        }
+        dict_number(parms, key)
+            .ok_or_else(|| format!("/{key} is not a non-negative integer"))
+    };
+    let predictor = parm_number("Predictor", 1)?;
+    if predictor == 1 {
         return Ok(data);
     }
-    let columns = dict_number(parms, "Columns").unwrap_or(1).max(1);
-    let colors = dict_number(parms, "Colors").unwrap_or(1).max(1);
-    let bpc = dict_number(parms, "BitsPerComponent").unwrap_or(8).max(1);
+    if predictor != 2 && !(10..=15).contains(&predictor) {
+        return Err(format!("unknown predictor {predictor}"));
+    }
+    let columns = parm_number("Columns", 1)?;
+    let colors = parm_number("Colors", 1)?;
+    let bpc = parm_number("BitsPerComponent", 8)?;
+    if columns == 0 {
+        return Err("/Columns is zero".into());
+    }
+    if colors == 0 || colors > 64 {
+        return Err(format!("/Colors {colors} is out of range"));
+    }
+    if !matches!(bpc, 1 | 2 | 4 | 8 | 16) {
+        return Err(format!("/BitsPerComponent {bpc} is not 1/2/4/8/16"));
+    }
+    if data.is_empty() {
+        // Zero rows decode to zero bytes whatever the row
+        // width claims.
+        return Ok(data);
+    }
     // Hostile /Columns etc. must not overflow the row-size
     // arithmetic (panic in debug, wrap in release) or make
     // the PNG branch allocate a `prev` row far larger than
@@ -2640,6 +2703,12 @@ fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
         if bpc != 8 {
             return Err(format!("TIFF predictor with {bpc} bits per component"));
         }
+        if !data.len().is_multiple_of(row_bytes) {
+            return Err(format!(
+                "TIFF predictor rows of {row_bytes} bytes do not divide {} decoded bytes",
+                data.len()
+            ));
+        }
         let mut out = data;
         for row in out.chunks_mut(row_bytes) {
             for i in bpp..row.len() {
@@ -2647,9 +2716,6 @@ fn apply_predictor(data: Vec<u8>, parms: &str) -> Result<Vec<u8>, String> {
             }
         }
         return Ok(out);
-    }
-    if !(10..=15).contains(&predictor) {
-        return Err(format!("unknown predictor {predictor}"));
     }
     // PNG: each row is prefixed with a filter-type byte.
     if !data.len().is_multiple_of(row_bytes + 1) {
@@ -3694,7 +3760,8 @@ fn winansi_char(code: u8) -> char {
 fn glyph_name_unicode(name: &str) -> Option<String> {
     let name = name.split('.').next().unwrap_or(name);
     if name.len() == 1 {
-        return Some(name.to_string());
+        let c = name.chars().next().unwrap();
+        return (!c.is_control()).then(|| name.to_string());
     }
     if let Some(hex) = name.strip_prefix("uni") {
         if !hex.is_empty()
@@ -3704,7 +3771,13 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
             let mut out = String::new();
             for chunk in hex.as_bytes().chunks(4) {
                 let v = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
-                out.push(char::from_u32(v)?);
+                let c = char::from_u32(v)?;
+                // A Differences entry must not inject NUL /
+                // control characters into extracted text.
+                if c.is_control() {
+                    return None;
+                }
+                out.push(c);
             }
             return Some(out);
         }
@@ -3715,7 +3788,9 @@ fn glyph_name_unicode(name: &str) -> Option<String> {
             && hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
             let v = u32::from_str_radix(hex, 16).ok()?;
-            return char::from_u32(v).map(|c| c.to_string());
+            return char::from_u32(v)
+                .filter(|c| !c.is_control())
+                .map(|c| c.to_string());
         }
     }
     // Latin-1 supplement names in codepoint order 0xC0..=0xFF.
@@ -3973,21 +4048,52 @@ fn font_encoding_map(
         .map(|c| (c as u8, winansi_char(c as u8).to_string()))
         .collect();
     if let Some(diffs) = &differences {
+        // Tokens are delimiter-separated, not necessarily
+        // whitespace-separated: [65/Alpha/Beta] remaps too.
+        // The running code saturates instead of overflowing
+        // on a hostile starting code near u32::MAX.
+        let bytes = diffs.as_bytes();
         let mut code: Option<u32> = None;
-        for token in diffs.split_whitespace().take(4096) {
-            if let Some(name) = token.strip_prefix('/') {
-                if let Some(c) = code {
-                    if c <= 255 {
-                        if let Some(text) =
-                            glyph_name_unicode(&unescape_name(name))
-                        {
-                            entries[c as usize].1 = text;
-                        }
+        let mut i = 0;
+        let mut tokens = 0usize;
+        while i < bytes.len() && tokens < 4096 {
+            match bytes[i] {
+                b if b.is_ascii_whitespace() => i += 1,
+                b'/' => {
+                    tokens += 1;
+                    let start = i + 1;
+                    i = start;
+                    while i < bytes.len() && !is_name_delimiter(bytes[i]) {
+                        i += 1;
                     }
-                    code = Some(c + 1);
+                    if let Some(c) = code {
+                        if c <= 255 {
+                            if let Some(text) = glyph_name_unicode(
+                                &unescape_name(&diffs[start..i]),
+                            ) {
+                                entries[c as usize].1 = text;
+                            }
+                        }
+                        code = Some(c.saturating_add(1));
+                    }
                 }
-            } else if let Ok(n) = token.parse::<u32>() {
-                code = Some(n);
+                b if b.is_ascii_digit() => {
+                    tokens += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    // A digit run glued to junk (65abc) is not
+                    // a starting code.
+                    if i >= bytes.len() || is_name_delimiter(bytes[i]) {
+                        // Out-of-range code: park past the
+                        // byte range so names are skipped.
+                        code = Some(
+                            diffs[start..i].parse::<u32>().unwrap_or(u32::MAX),
+                        );
+                    }
+                }
+                _ => i += 1,
             }
         }
     }
@@ -6928,6 +7034,97 @@ mod tests {
             apply_predictor(vec![0, 10, 20, 0, 30, 40], ok).unwrap(),
             vec![10, 20, 30, 40]
         );
+    }
+
+    #[test]
+    fn proof_filter_parms_and_predictor_validation() {
+        // Predictor parms on a non-Flate/LZW filter must not be
+        // silently dropped (decoded bytes would be garbage
+        // claimed as the stream).
+        assert!(decode_stream_strict(
+            "<< /Filter /ASCIIHexDecode /DecodeParms << /Predictor 12 /Columns 2 >> >>",
+            b"00010203>"
+        ).is_err());
+        // More DecodeParms entries than filters: misalignment
+        // is corruption, not extra decoration.
+        assert!(decode_stream_strict(
+            "<< /Filter /ASCIIHexDecode /DecodeParms [null << /Predictor 12 >>] >>",
+            b"4869>"
+        ).is_err());
+        // DecodeParms with no Filter at all: strict path must
+        // not invent a predictor transform on raw bytes.
+        assert!(decode_stream_strict(
+            "<< /DecodeParms << /Predictor 12 /Columns 2 >> >>",
+            &[0, 10, 20]
+        ).is_err());
+        // Filter array names need no whitespace separators.
+        assert_eq!(
+            decode_stream_strict(
+                "<< /Filter [/ASCIIHexDecode/RunLengthDecode] >>",
+                b"0448656c6c6f80"
+            ).unwrap(),
+            b"Hello"
+        );
+        // Present-but-invalid predictor parameters refuse
+        // instead of defaulting to "no predictor"/1 column.
+        for parms in [
+            "<< /Predictor 0 /Columns 2 >>",
+            "<< /Predictor 3 /Columns 2 >>",
+            "<< /Predictor 16 /Columns 2 >>",
+            "<< /Predictor -12 /Columns 2 >>",
+            "<< /Predictor 12.0 /Columns 2 >>",
+            "<< /Predictor 12 /Columns 0 >>",
+            "<< /Predictor 12 /Columns -2 >>",
+            "<< /Predictor 12 /Columns 2 /Colors 0 >>",
+            "<< /Predictor 12 /Columns 2 /BitsPerComponent 3 >>",
+            "<< /Predictor 12 /Columns 2 /BitsPerComponent 0 >>",
+        ] {
+            assert!(apply_predictor(vec![0, 10, 20], parms).is_err(), "{parms}");
+        }
+        // TIFF predictor: a partial final row is truncation.
+        assert!(apply_predictor(
+            vec![1, 2, 3],
+            "<< /Predictor 2 /Columns 2 /Colors 1 /BitsPerComponent 8 >>"
+        ).is_err());
+        assert_eq!(
+            apply_predictor(
+                vec![1, 2, 3, 4],
+                "<< /Predictor 2 /Columns 2 /Colors 1 /BitsPerComponent 8 >>"
+            ).unwrap(),
+            vec![1, 3, 3, 7]
+        );
+        // Empty decoded data has zero rows: valid, not refused
+        // for a row wider than the (empty) data.
+        assert_eq!(
+            apply_predictor(
+                Vec::new(),
+                "<< /Predictor 12 /Columns 7 /Colors 1 /BitsPerComponent 8 >>"
+            ).unwrap(),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn proof_differences_hostile_codes_and_spacing() {
+        // No-whitespace Differences tokens still remap.
+        let objs: HashMap<u32, Object> = HashMap::new();
+        let map = font_encoding_map(
+            "<< /Subtype /Type1 /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65/Alpha/Beta] >> >>",
+            &objs,
+        ).unwrap();
+        assert_eq!(map.decode(&[65, 66]), "\u{391}\u{392}");
+        // A starting code at u32::MAX must not overflow the
+        // running code counter (debug panic).
+        let map = font_encoding_map(
+            "<< /Subtype /Type1 /Encoding << /Differences [4294967295 /Alpha /Beta] >> >>",
+            &objs,
+        ).unwrap();
+        assert_eq!(map.decode(&[65]), "A");
+        // Control/NUL glyph names do not inject controls into
+        // extracted text; the base mapping is kept.
+        assert_eq!(glyph_name_unicode("uni0000"), None);
+        assert_eq!(glyph_name_unicode("u0001"), None);
+        assert_eq!(glyph_name_unicode("uni00410000"), None);
     }
 
     #[test]
