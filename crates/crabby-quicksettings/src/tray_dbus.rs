@@ -385,6 +385,27 @@ pub fn host_registration(arg: &str, sender: &str) -> Option<String> {
     }
 }
 
+/// Apply a host registration to the host list. Returns true
+/// only when the host is accepted (newly added) or was
+/// already present — the only cases where the caller may
+/// reply success and emit `StatusNotifierHostRegistered`.
+/// A rejected third-party name, or a new host beyond the
+/// cap, returns false and leaves the list unchanged, so
+/// the caller must reply with an error and emit nothing.
+pub fn register_host(hosts: &mut Vec<String>, arg: &str, sender: &str) -> bool {
+    let Some(host) = host_registration(arg, sender) else {
+        return false;
+    };
+    if hosts.contains(&host) {
+        return true;
+    }
+    if hosts.len() >= 64 {
+        return false;
+    }
+    hosts.push(host);
+    true
+}
+
 /// Whether a menu click may be sent: the entry must exist in
 /// the fetched layout and be clickable there. A stale/forged
 /// id must not activate a disabled, invisible or separator
@@ -629,15 +650,22 @@ impl SniTransport {
                 true
             }
             (Some(WATCHER_SERVICE), "RegisterStatusNotifierHost") => {
-                let arg = args.first().and_then(as_str).unwrap_or("");
-                if let Some(host) = host_registration(arg, &sender) {
-                    if !self.hosts.contains(&host) && self.hosts.len() < 64 {
-                        self.hosts.push(host);
-                    }
+                let arg = args.first().and_then(as_str).unwrap_or("").to_string();
+                // Success reply + signal only on accept /
+                // already-present; a rejected name gets an
+                // error and no StatusNotifierHostRegistered.
+                if register_host(&mut self.hosts, &arg, &sender) {
+                    self.reply(msg, &[]);
+                    self.emit("StatusNotifierHostRegistered", &[]);
+                    self.last_event = "A tray host registered with Crabby's watcher.".into();
+                } else {
+                    self.reply_error(
+                        msg,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "RegisterStatusNotifierHost needs the sender's own bus name",
+                    );
+                    self.last_event = "Refused a tray host registration for another name.".into();
                 }
-                self.reply(msg, &[]);
-                self.emit("StatusNotifierHostRegistered", &[]);
-                self.last_event = "A tray host registered with Crabby's watcher.".into();
                 true
             }
             (Some(PROPS), "Get") => {
@@ -1347,6 +1375,29 @@ mod proof_tests2 {
         );
         assert_eq!(host_registration("org.example.Host", ":1.42"), None);
         assert_eq!(host_registration(":1.99", ":1.42"), None);
+    }
+
+    #[test]
+    fn register_host_rejected_name_not_accepted() {
+        // Only accept / already-present may succeed (and thus
+        // emit StatusNotifierHostRegistered); a rejected
+        // third-party name must not be recorded or accepted.
+        let mut hosts: Vec<String> = Vec::new();
+        assert!(!register_host(&mut hosts, "org.example.Host", ":1.42"));
+        assert!(!register_host(&mut hosts, ":1.99", ":1.42"));
+        assert!(hosts.is_empty(), "rejected hosts recorded: {hosts:?}");
+        assert!(register_host(&mut hosts, "", ":1.42"));
+        assert_eq!(hosts, vec![":1.42".to_string()]);
+        // Already-present succeeds without duplicating.
+        assert!(register_host(&mut hosts, ":1.42", ":1.42"));
+        assert_eq!(hosts.len(), 1);
+        // A new host beyond the cap is refused, but an
+        // already-present host still succeeds.
+        let mut full: Vec<String> = (0..64).map(|i| format!(":1.{}", i + 100)).collect();
+        assert!(!register_host(&mut full, ":1.42", ":1.42"));
+        assert_eq!(full.len(), 64);
+        assert!(register_host(&mut full, ":1.100", ":1.100"));
+        assert_eq!(full.len(), 64);
     }
 
     #[test]

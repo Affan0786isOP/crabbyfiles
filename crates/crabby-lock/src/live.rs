@@ -629,7 +629,12 @@ pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
         let category = unescape_field(f[9]).unwrap_or_default().to_lowercase();
         // Sensitivity is judged on the content too, not only
         // the category an app chose: an OTP in the title is
-        // sensitive whatever category it arrived under.
+        // sensitive whatever category it arrived under. The
+        // bare "verification"/"security" terms are kept (not
+        // narrowed to "... code" phrases): a category-only
+        // `security` notification like "Sign-in attempt /
+        // Approve on your phone" must stay sensitive.
+        // Fail-closed on the lock screen.
         let haystack = format!("{category} {} {} {}", app, title, body).to_lowercase();
         let sensitive = [
             "auth",
@@ -638,8 +643,8 @@ pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
             "one time code",
             "password",
             "passcode",
-            "verification code",
-            "security code",
+            "verification",
+            "security",
             "2fa",
             "two-factor",
         ]
@@ -1467,6 +1472,25 @@ mod proof_tests {
         let by_id = |id: u64| items.iter().find(|n| n.id == id).unwrap();
         assert!(by_id(1).sensitive, "OTP in title must be sensitive");
         assert!(by_id(2).sensitive, "password in title must be sensitive");
+        assert!(!by_id(3).sensitive);
+    }
+
+    #[test]
+    fn notifications_category_only_security_verification_sensitive() {
+        // Regression: bare category terms must mark sensitive
+        // even when title/body contain no "... code" phrase.
+        let content = "crabby-shell-notifications 1\n\
+            1\t1700000000\t1\t0\t0\tAccounts\tSign-in attempt\tApprove on your phone\t\tsecurity\t\n\
+            2\t1700000001\t1\t0\t0\tAccounts\tConfirm it is you\tTap to continue\t\tverification\t\n\
+            3\t1700000002\t1\t0\t0\tMail\tLunch tomorrow?\tSee you at noon\t\tchat\t\n";
+        let items = parse_notifications(content);
+        assert_eq!(items.len(), 3);
+        let by_id = |id: u64| items.iter().find(|n| n.id == id).unwrap();
+        assert!(by_id(1).sensitive, "security category alone is sensitive");
+        assert!(
+            by_id(2).sensitive,
+            "verification category alone is sensitive"
+        );
         assert!(!by_id(3).sensitive);
     }
 
