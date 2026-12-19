@@ -349,6 +349,17 @@ struct PendingSharedGc {
     fingerprint: String,
 }
 
+/// Approver-facing identity of a pending shared-store plan:
+/// exactly the jobs, destination and fingerprint the matching
+/// execute verb will re-plan and check. No chunk inventory or
+/// donor paths leave the facade through this view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSharedPlanView {
+    pub job_ids: Vec<String>,
+    pub shared_store: PathBuf,
+    pub fingerprint: String,
+}
+
 /// Build a bundle trust policy from hex trusted keys
 /// (bounded like `verify_signatures`).
 fn bundle_policy(
@@ -2002,6 +2013,30 @@ impl AgentApi {
         }
     }
 
+    /// The pending shared-store migration plan, if any, so an
+    /// approver sees exactly what `execute_shared_store` runs.
+    pub fn pending_shared_store_summary(&self) -> Option<PendingSharedPlanView> {
+        self.pending_shared_store
+            .as_ref()
+            .map(|p| PendingSharedPlanView {
+                job_ids: p.job_ids.clone(),
+                shared_store: p.shared_store.clone(),
+                fingerprint: p.fingerprint.clone(),
+            })
+    }
+
+    /// The pending shared-store GC plan, if any, so an approver
+    /// sees exactly what `execute_shared_gc` runs.
+    pub fn pending_shared_gc_summary(&self) -> Option<PendingSharedPlanView> {
+        self.pending_shared_gc
+            .as_ref()
+            .map(|p| PendingSharedPlanView {
+                job_ids: p.job_ids.clone(),
+                shared_store: p.shared_store.clone(),
+                fingerprint: p.fingerprint.clone(),
+            })
+    }
+
     /// Plan a cross-job shared chunk-store migration for
     /// `job_ids` into `shared_store` (Leap-20). Writes nothing
     /// and stores the plan fingerprint for a later confirmed
@@ -2809,9 +2844,12 @@ impl AgentApi {
                     now,
                     "run_backup",
                     format!(
-                        "{job_id}: snapshot {} ({} files)",
+                        "{job_id}: snapshot {} ({} files; {} new chunk bytes stored as {} after {} compression saving)",
                         report.snapshot_id,
-                        report.manifest.files.len()
+                        report.manifest.files.len(),
+                        report.new_chunk_bytes,
+                        report.stored_chunk_bytes,
+                        report.compression_saved_bytes
                     ),
                     true,
                     "the new snapshot can be pruned by retention; sources were not modified",

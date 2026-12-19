@@ -4476,7 +4476,7 @@ impl SemanticApp for OfficeApp {
             desc_sensitive(
                 "office",
                 "writer_contents",
-                "Writer table of contents from headings (bounded rows, exact total, no page numbers: no true pagination) (sensitive: document content, explicit grant)",
+                "Writer table of contents from headings with model-pagination page numbers, Letter 1-inch margins (bounded rows, exact total) (sensitive: document content, explicit grant)",
                 schema(&[]),
             ),
             desc(
@@ -5474,11 +5474,17 @@ mod catalog_pin_tests {
             "store.remote_status",
             "store.import_preview",
             "store.uninstall_plan",
+            // Leap-29 BOS shared-store bus wiring
+            // (746 measured on chief/bos-next13 + 4 = 750).
+            "backup.plan_shared_store",
+            "backup.execute_shared_store",
+            "backup.plan_shared_gc",
+            "backup.execute_shared_gc",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 746; // 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 750; // Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

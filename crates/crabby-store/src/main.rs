@@ -199,6 +199,16 @@ struct App {
     /// downloads and installs nothing.
     host_dialog: bool,
     host_probe: Option<HostProbe>,
+    /// Artifact picker dialog (Leap-29): install the selected
+    /// app from a local file that verifies exactly against
+    /// the signature-verified manifest entry. Two-step:
+    /// Verify arms the confirm, Confirm installs through the
+    /// journaled verified path. Never executes the artifact.
+    artifact_dialog: bool,
+    artifact_path: String,
+    artifact_note: String,
+    /// (app id, path) verified and awaiting Confirm install.
+    artifact_pending: Option<(String, String)>,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -479,6 +489,10 @@ impl App {
             channel_dialog: false,
             host_dialog: false,
             host_probe: None,
+            artifact_dialog: false,
+            artifact_path: String::new(),
+            artifact_note: String::new(),
+            artifact_pending: None,
             rollback_consent: None,
             rollback_demo: false,
             plan_demo: false,
@@ -799,6 +813,79 @@ impl App {
     /// register, over a disabled Dialog node for the surface.
     fn register_hits(&mut self, w: f32, h: f32) {
         self.hits.clear();
+        if self.artifact_dialog {
+            let d = artifact_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "artifact-dialog",
+                HitMeta::button(self.t("artifact_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 76.0),
+                "artifact-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.artifact_manifest_line(),
+                    self.t("artifact_note")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let (candidates, _total) = self.artifact_candidates();
+            for (i, rect) in artifact_picker_rects(d, candidates.len())
+                .into_iter()
+                .enumerate()
+            {
+                let path = &candidates[i];
+                self.hits.push_semantic(
+                    rect,
+                    format!("artifact-pick:{i}"),
+                    HitMeta::button(format!("Pick artifact file {path}"))
+                        .role(ui::Role::ListItem)
+                        .group(self.t("artifact_path_label"))
+                        .selected(path == self.artifact_path.trim()),
+                );
+            }
+            self.hits.push_semantic(
+                artifact_field_rect(d),
+                "artifact-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("artifact_path_label"),
+                    self.artifact_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            if !self.artifact_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.bottom() - 118.0, d.width() - 48.0, 52.0),
+                    "artifact-note",
+                    HitMeta::button(self.artifact_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = artifact_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "artifact-verify",
+                HitMeta::button(self.t("artifact_verify")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "artifact-confirm",
+                HitMeta::button(self.t("artifact_confirm"))
+                    .disabled(self.artifact_pending.is_none()),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "artifact-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.host_dialog {
             let d = host_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1065,6 +1152,14 @@ impl App {
                             );
                         }
                     }
+                    if let Some(btn) = lay.detail_artifact {
+                        self.hits.push_semantic(
+                            btn,
+                            "artifact-open",
+                            HitMeta::button(format!("{} {}", self.t("artifact_open"), entry.name))
+                                .access_key('f'),
+                        );
+                    }
                     self.hits.push_semantic(
                         Rect::new(cx, header.bottom() + 16.0, (cw - 280.0).max(80.0), 220.0),
                         "detail-about",
@@ -1304,6 +1399,24 @@ impl App {
                 self.host_dialog = false;
                 self.pending_focus = Some("host-open".into());
             }
+            "artifact-open" => self.open_artifact_dialog(),
+            "artifact-close" => {
+                self.artifact_dialog = false;
+                self.artifact_pending = None;
+                self.pending_focus = Some("artifact-open".into());
+            }
+            "artifact-verify" => self.artifact_verify_action(),
+            "artifact-confirm" => self.artifact_confirm_action(),
+            _ if id.starts_with("artifact-pick:") => {
+                if let Ok(i) = id["artifact-pick:".len()..].parse::<usize>() {
+                    let (candidates, _) = self.artifact_candidates();
+                    if let Some(path) = candidates.get(i) {
+                        self.artifact_path = path.clone();
+                        self.artifact_pending = None;
+                        self.pending_focus = Some("artifact-path".into());
+                    }
+                }
+            }
             "channel-open" => {
                 self.open_channel_dialog();
                 self.pending_focus = Some(
@@ -1390,7 +1503,9 @@ impl App {
         let search_focused = self.a11y.focused_id() == Some("search");
         match key {
             Key::Escape => {
-                if self.host_dialog {
+                if self.artifact_dialog {
+                    self.activate("artifact-close");
+                } else if self.host_dialog {
                     self.activate("host-close");
                 } else if self.channel_dialog {
                     self.activate("channel-close");
@@ -1402,6 +1517,11 @@ impl App {
                 true
             }
             Key::Backspace => {
+                if self.artifact_dialog && self.a11y.focused_id() == Some("artifact-path") {
+                    self.artifact_path.pop();
+                    self.artifact_pending = None;
+                    return true;
+                }
                 let mut query = self.query.clone();
                 query.pop();
                 self.set_query(query);
@@ -1431,7 +1551,8 @@ impl App {
                 if (modifiers.ctrl || modifiers.meta)
                     && c.eq_ignore_ascii_case(&'f')
                     && !self.channel_dialog
-                    && !self.host_dialog =>
+                    && !self.host_dialog
+                    && !self.artifact_dialog =>
             {
                 if self.a11y.focus("search") {
                     self.view = View::Home;
@@ -1445,9 +1566,39 @@ impl App {
             // still leave it for the lists.
             Key::Left | Key::Right | Key::Home | Key::End if search_focused => false,
             Key::PageUp | Key::PageDown
-                if !self.channel_dialog && !self.host_dialog && self.view != View::Detail =>
+                if !self.channel_dialog
+                    && !self.host_dialog
+                    && !self.artifact_dialog
+                    && self.view != View::Detail =>
             {
                 self.scroll_by(if key == Key::PageDown { 3 } else { -3 });
+                true
+            }
+            Key::Down | Key::Up
+                if self.artifact_dialog && self.a11y.focused_id() == Some("artifact-path") =>
+            {
+                let (candidates, _) = self.artifact_candidates();
+                if !candidates.is_empty() {
+                    let current = candidates
+                        .iter()
+                        .position(|c| c == self.artifact_path.trim());
+                    let next = match (key, current) {
+                        (Key::Down, Some(i)) => (i + 1) % candidates.len(),
+                        (Key::Down, None) => 0,
+                        (_, Some(0)) | (_, None) => candidates.len() - 1,
+                        (_, Some(i)) => i - 1,
+                    };
+                    self.artifact_path = candidates[next].clone();
+                    self.artifact_pending = None;
+                }
+                true
+            }
+            Key::Enter
+                if self.artifact_dialog && self.a11y.focused_id() == Some("artifact-path") =>
+            {
+                // Safe default in the path field: verify
+                // (installs nothing), never confirm.
+                self.artifact_verify_action();
                 true
             }
             Key::Left
@@ -1522,7 +1673,18 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if action_id == "search" && !self.channel_dialog && !self.host_dialog {
+                    if action_id == "artifact-path" && self.artifact_dialog {
+                        self.artifact_path = text
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(1024)
+                            .collect();
+                        self.artifact_pending = None;
+                    } else if action_id == "search"
+                        && !self.channel_dialog
+                        && !self.host_dialog
+                        && !self.artifact_dialog
+                    {
                         self.set_query(text);
                         self.view = View::Home;
                         self.a11y.focus("search");
@@ -2038,6 +2200,375 @@ impl App {
         self.host_dialog = true;
         self.status = self.t("host_open_status").to_string();
         self.pending_focus = Some("host-refresh".into());
+    }
+
+    fn artifact_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.artifact_note = note;
+    }
+
+    fn artifact_downloads_dir() -> Option<PathBuf> {
+        // HOME on Unix/macOS, USERPROFILE on Windows.
+        ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .find(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join("Downloads"))
+    }
+
+    fn open_artifact_dialog(&mut self) {
+        self.artifact_pending = None;
+        self.artifact_note = String::new();
+        if self.artifact_path.trim().is_empty() {
+            if let Some(downloads) = Self::artifact_downloads_dir() {
+                self.artifact_path = downloads.display().to_string();
+            }
+        }
+        self.artifact_dialog = true;
+        self.status = self.t("artifact_open_status").to_string();
+        self.pending_focus = Some("artifact-path".into());
+    }
+
+    /// What the verified manifest says about the selected
+    /// app, or the honest blocker when there is none.
+    fn artifact_manifest_line(&self) -> String {
+        let name = self
+            .catalog
+            .get(&self.selected)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| self.selected.clone());
+        match self
+            .remote_manifest
+            .as_ref()
+            .and_then(|m| m.entry(&self.selected))
+        {
+            Some(entry) => format!(
+                "{name} v{}: {} byte(s), sha256 {}…",
+                entry.version,
+                entry.size_bytes,
+                &entry.sha256_hex[..entry.sha256_hex.len().min(16)]
+            ),
+            None => format!(
+                "{name}: no signature-verified manifest entry yet (check for updates first); a local file alone is never trusted."
+            ),
+        }
+    }
+
+    /// Picker candidates: regular files in ~/Downloads,
+    /// newest first, filtered by the typed text when it does
+    /// not already name an existing file. Bounded scan.
+    fn artifact_candidates(&self) -> (Vec<String>, usize) {
+        let Some(downloads) = Self::artifact_downloads_dir() else {
+            return (Vec::new(), 0);
+        };
+        let typed = self.artifact_path.trim().to_string();
+        let filter = if typed.is_empty()
+            || std::path::Path::new(&typed).is_file()
+            || typed == downloads.display().to_string()
+        {
+            String::new()
+        } else {
+            // Filter on the last path component typed.
+            typed
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let mut rows: Vec<(std::time::SystemTime, String)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&downloads) {
+            for entry in entries.flatten().take(512) {
+                let path = entry.path();
+                let Ok(md) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if md.file_type().is_symlink() || !md.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !filter.is_empty() && !name.to_ascii_lowercase().contains(&filter) {
+                    continue;
+                }
+                rows.push((
+                    md.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    path.display().to_string(),
+                ));
+            }
+        }
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let total = rows.len();
+        (
+            rows.into_iter().take(5).map(|(_, path)| path).collect(),
+            total,
+        )
+    }
+
+    /// Verify the picked file against the signed manifest
+    /// entry and every install gate. Installs nothing; a
+    /// pass arms Confirm install for exactly this app+path.
+    fn artifact_verify_action(&mut self) {
+        self.artifact_pending = None;
+        let app_id = self.selected.clone();
+        let path_text = self.artifact_path.trim().to_string();
+        if path_text.is_empty() {
+            self.artifact_set_note("artifact refused: the file path is empty".into());
+            return;
+        }
+        let Some(manifest) = self.remote_manifest.clone() else {
+            self.artifact_set_note(
+                "artifact refused: no signature-verified manifest loaded; check for updates first. A local file alone is never trusted."
+                    .into(),
+            );
+            return;
+        };
+        let Some(entry) = manifest.entry(&app_id).cloned() else {
+            self.artifact_set_note(format!(
+                "artifact refused: the verified manifest does not list {app_id}."
+            ));
+            return;
+        };
+        if entry.offered_revoked() {
+            self.artifact_set_note(format!(
+                "artifact refused: {} v{} was revoked by the publisher.",
+                app_id, entry.version
+            ));
+            return;
+        }
+        if let Some(installed) = self.state.installed.get(&app_id) {
+            if entry.version <= *installed {
+                self.artifact_set_note(format!(
+                    "artifact refused: manifest v{} is not newer than installed v{installed} (no downgrade or reinstall from file).",
+                    entry.version
+                ));
+                return;
+            }
+            // Pin/skip/hold/rollout gate updates here too.
+            let offer = UpdateOffer {
+                app_id: app_id.clone(),
+                installed: installed.clone(),
+                available: entry.version.clone(),
+                size_bytes: entry.size_bytes,
+                release_notes: entry.release_notes.clone(),
+                delta_size_bytes: None,
+                security_floor: entry.security_floor.clone(),
+                installed_revocation: entry.revocation(installed).map(|r| r.reason.clone()),
+            };
+            let mut policy = self.state.update_policy_for_manifest(&manifest);
+            policy.channel = self.channel.clone();
+            let decision = evaluate_offer(
+                &offer,
+                &Channel::parse(&manifest.channel),
+                &policy,
+                now_unix(),
+            );
+            if !decision.is_offer() {
+                self.artifact_set_note(format!(
+                    "artifact refused: update held by policy: {}",
+                    decision.label()
+                ));
+                return;
+            }
+        }
+        let installed_set: Vec<(String, Version)> = self
+            .state
+            .installed
+            .iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let blockers = signed_install_blockers(&entry, &installed_set);
+        if !blockers.is_empty() {
+            self.artifact_set_note(format!(
+                "artifact refused: signed relations block install: {}",
+                blockers.join("; ")
+            ));
+            return;
+        }
+        let path = PathBuf::from(&path_text);
+        let md = match std::fs::symlink_metadata(&path) {
+            Ok(md) => md,
+            Err(e) => {
+                self.artifact_set_note(format!("artifact refused: cannot stat {path_text}: {e}"));
+                return;
+            }
+        };
+        if md.file_type().is_symlink() || !md.is_file() {
+            self.artifact_set_note(format!(
+                "artifact refused: {path_text} is not a regular file (symlinks are not followed)."
+            ));
+            return;
+        }
+        if md.len() != entry.size_bytes {
+            self.artifact_set_note(format!(
+                "artifact refused: {path_text} is {} byte(s), manifest entry is {} byte(s).",
+                md.len(),
+                entry.size_bytes
+            ));
+            return;
+        }
+        // Stream the hash: a signed entry may name a large
+        // artifact, and verification must not load it whole.
+        let digest = match (|| -> std::io::Result<(String, u64)> {
+            use std::io::Read as _;
+            let mut file = std::fs::File::open(&path)?;
+            let mut hasher = foundation::crypto::Sha256::new();
+            let mut buffer = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                total = total.saturating_add(read as u64);
+                if total > entry.size_bytes {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            Ok((hex_encode(&hasher.finalize()), total))
+        })() {
+            Ok((digest, total)) if total == entry.size_bytes => digest,
+            Ok((_, total)) => {
+                self.artifact_set_note(format!(
+                    "artifact refused: {path_text} changed while reading ({total} byte(s) read, manifest entry is {} byte(s)).",
+                    entry.size_bytes
+                ));
+                return;
+            }
+            Err(e) => {
+                self.artifact_set_note(format!("artifact refused: cannot read {path_text}: {e}"));
+                return;
+            }
+        };
+        if digest != entry.sha256_hex.to_ascii_lowercase() {
+            self.artifact_set_note(format!(
+                "artifact refused: SHA-256 mismatch for {path_text} (file {digest}, manifest {}).",
+                entry.sha256_hex.to_ascii_lowercase()
+            ));
+            return;
+        }
+        self.artifact_pending = Some((app_id.clone(), path_text.clone()));
+        self.artifact_set_note(format!(
+            "verified: {path_text} matches {app_id} v{} ({} byte(s), SHA-256 ok). Press Confirm install to install it; the file is re-verified before staging and is never executed.",
+            entry.version, entry.size_bytes
+        ));
+    }
+
+    fn artifact_confirm_action(&mut self) {
+        let Some((app_id, path_text)) = self.artifact_pending.clone() else {
+            self.artifact_set_note(
+                "verify the file first; confirm installs only a verified file.".into(),
+            );
+            return;
+        };
+        if app_id != self.selected || path_text != self.artifact_path.trim() {
+            self.artifact_pending = None;
+            self.artifact_set_note("app or file changed since verification; verify again.".into());
+            return;
+        }
+        // Re-run every gate at confirm time: manifest, policy,
+        // relations, version and file bytes may have changed
+        // since the first verification armed this confirm.
+        self.artifact_verify_action();
+        if self.artifact_pending.as_ref() != Some(&(app_id.clone(), path_text.clone())) {
+            return;
+        }
+        self.artifact_pending = None;
+        if self.plan_demo || self.rollback_demo {
+            self.artifact_set_note(
+                "artifact preview only: nothing was installed or persisted.".into(),
+            );
+            return;
+        }
+        let Some(entry) = self
+            .remote_manifest
+            .as_ref()
+            .and_then(|m| m.entry(&app_id))
+            .cloned()
+        else {
+            self.artifact_set_note(
+                "artifact refused: the verified manifest entry is gone; check for updates again."
+                    .into(),
+            );
+            return;
+        };
+        if self.start_verified_local_file(entry, PathBuf::from(&path_text)) {
+            self.artifact_dialog = false;
+            self.pending_focus = Some("detail-action".into());
+        }
+    }
+
+    /// Journaled verified install from a local file: same
+    /// transaction journal, state machine and completion
+    /// recording as the download path; the worker re-reads
+    /// and re-verifies the file before staging.
+    fn start_verified_local_file(&mut self, entry: ManifestEntry, path: PathBuf) -> bool {
+        if self.checking || !self.real_downloading.is_empty() {
+            self.artifact_set_note(
+                "another store operation is already in progress; wait for it to finish.".into(),
+            );
+            return false;
+        }
+        if self.state_blocked {
+            self.artifact_set_note(
+                "store state file is malformed; refusing to install until it is fixed.".into(),
+            );
+            return false;
+        }
+        let app_id = entry.app_id.clone();
+        let target = entry.version.clone();
+        let journal_from = self.state.installed.get(&app_id).cloned();
+        let txn = InstallTxn {
+            app_id: app_id.clone(),
+            from_version: journal_from,
+            to_version: target.clone(),
+            sha256_hex: entry.sha256_hex.to_ascii_lowercase(),
+            size_bytes: entry.size_bytes,
+            started_unix: now_unix(),
+        };
+        if let Err(e) = begin_install(&self.home, &txn) {
+            self.artifact_set_note(format!(
+                "refusing to start install for {app_id} v{target}: {e}"
+            ));
+            return false;
+        }
+        if let Err(e) = self.store.apply(
+            &app_id,
+            StoreEvent::RequestInstall {
+                target: target.clone(),
+                total_bytes: entry.size_bytes,
+            },
+        ) {
+            let _ = abort_install(&self.home, &app_id, &target);
+            self.artifact_set_note(format!(
+                "refusing to start install for {app_id} v{target}: {e}"
+            ));
+            return false;
+        }
+        let _ = self.store.apply(&app_id, StoreEvent::DownloadStarted);
+        self.download_secs.insert(app_id.clone(), 0.0);
+        self.real_downloading.insert(app_id.clone());
+        self.cancel_download.store(false, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel();
+        self.remote_rx = Some(rx);
+        let home = self.home.clone();
+        self.status = format!(
+            "Installing {app_id} v{target} from local file (SHA-256 re-verified before staging)"
+        );
+        std::thread::spawn(move || {
+            let result = std::fs::read(&path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))
+                .and_then(|bytes| {
+                    stage_artifact_bytes(&entry, &bytes, &home.join("stage"), "local-file")
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|_staged| {
+                    install_staged(&home.join("stage"), &home.join("install"), &entry)
+                        .map(|i| i.installed_path.display().to_string())
+                        .map_err(|e| e.to_string())
+                });
+            let _ = tx.send(RemoteMsg::Downloaded(app_id, DownloadKind::Install, result));
+        });
+        true
     }
 
     fn open_channel_dialog(&mut self) {
@@ -3263,6 +3794,7 @@ struct Layout {
     back: Option<Rect>,
     detail_action: Option<Rect>,
     detail_uninstall: Option<Rect>,
+    detail_artifact: Option<Rect>,
     check_updates: Option<Rect>,
     channel_btn: Option<Rect>,
     host_btn: Option<Rect>,
@@ -3307,6 +3839,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut back = None;
     let mut detail_action = None;
     let mut detail_uninstall = None;
+    let mut detail_artifact = None;
     let mut check_updates = None;
     let mut channel_btn = None;
     let mut host_btn = None;
@@ -3321,6 +3854,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         back = Some(Rect::new(cx, top_h() + 14.0, 86.0, 32.0));
         detail_action = Some(Rect::new(cx + 128.0, top_h() + 158.0, 168.0, 38.0));
         detail_uninstall = Some(Rect::new(cx + 308.0, top_h() + 158.0, 128.0, 38.0));
+        detail_artifact = Some(Rect::new(cx + 448.0, top_h() + 158.0, 176.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -3390,6 +3924,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         back,
         detail_action,
         detail_uninstall,
+        detail_artifact,
         check_updates,
         channel_btn,
         host_btn,
@@ -3655,6 +4190,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.host_dialog {
         draw_host_dialog(app, text, &mut p, w, h);
     }
+    if app.artifact_dialog {
+        draw_artifact_dialog(app, text, &mut p, w, h);
+    }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
     let suite_pal = app.a11y.palette(app.theme.kind);
@@ -3662,6 +4200,170 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if let (Some(node), _issues) = app.a11y.publish("Crabby Store", Rect::new(0.0, 0.0, w, h)) {
         app.a11y_shared.set(node);
     }
+}
+
+fn artifact_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let candidates = app.artifact_candidates().0.len().max(1);
+    let dw = (w - 160.0).min(740.0);
+    let dh = (360.0 + candidates as f32 * 32.0).min(h - 40.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn artifact_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 172.0, d.width() - 48.0, 38.0)
+}
+fn artifact_picker_rects(d: Rect, count: usize) -> Vec<Rect> {
+    let field = artifact_field_rect(d);
+    let count = count.min(5);
+    let start = field.y() - 36.0 - count as f32 * 32.0;
+    (0..count)
+        .map(|i| {
+            Rect::new(
+                d.x() + 24.0,
+                start + i as f32 * 32.0,
+                d.width() - 48.0,
+                28.0,
+            )
+        })
+        .collect()
+}
+fn artifact_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 150.0, 36.0),
+        Rect::new(d.x() + 186.0, y, 170.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+
+fn draw_artifact_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = artifact_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("artifact_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 74.0;
+    for line in text.wrap(&app.artifact_manifest_line(), 13.0, d.width() - 48.0, 2) {
+        text.draw(p, &line, d.x() + 24.0, ly, 13.0, theme.text);
+        ly += 20.0;
+    }
+    for line in text.wrap(app.t("artifact_note"), 12.0, d.width() - 48.0, 3) {
+        text.draw(p, &line, d.x() + 24.0, ly, 12.0, theme.text_muted);
+        ly += 19.0;
+    }
+    // Picker rows above the path field.
+    let (candidates, _total) = app.artifact_candidates();
+    let rects = artifact_picker_rects(d, candidates.len());
+    if candidates.is_empty() {
+        text.draw(
+            p,
+            app.t("artifact_pick_none"),
+            d.x() + 24.0,
+            artifact_field_rect(d).y() - 44.0,
+            12.5,
+            theme.text_muted,
+        );
+    }
+    for (i, rect) in rects.iter().enumerate() {
+        let path = &candidates[i];
+        let selected = path == app.artifact_path.trim();
+        p.rounded_rect(
+            *rect,
+            7.0,
+            if selected {
+                theme.accent.with_alpha(36)
+            } else {
+                pal.paper
+            },
+        );
+        p.border(
+            *rect,
+            7.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { theme.accent } else { theme.border },
+        );
+        let shown = text.wrap(path, 12.5, rect.width() - 24.0, 1);
+        if let Some(line) = shown.first() {
+            text.draw(
+                p,
+                line,
+                rect.x() + 12.0,
+                rect.center().y + 4.0,
+                12.5,
+                theme.text,
+            );
+        }
+    }
+    let field = artifact_field_rect(d);
+    text.draw(
+        p,
+        app.t("artifact_path_label"),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        theme.text_muted,
+    );
+    let focused = app.a11y.focused_id() == Some("artifact-path");
+    p.rounded_rect(field, 8.0, pal.paper);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { theme.accent } else { theme.border },
+    );
+    let shown = text.wrap(&app.artifact_path, 13.0, field.width() - 24.0, 1);
+    if let Some(line) = shown.first() {
+        text.draw(
+            p,
+            line,
+            field.x() + 12.0,
+            field.center().y + 5.0,
+            13.0,
+            theme.text,
+        );
+    }
+    if !app.artifact_note.is_empty() {
+        let mut ny = d.bottom() - 104.0;
+        for line in text.wrap(&app.artifact_note, 12.5, d.width() - 48.0, 2) {
+            text.draw(p, &line, d.x() + 24.0, ny, 12.5, theme.text);
+            ny += 19.0;
+        }
+    }
+    let rects = artifact_button_rects(d);
+    draw_button(p, text, app, rects[0], app.t("artifact_verify"), false);
+    draw_button(
+        p,
+        text,
+        app,
+        rects[1],
+        app.t("artifact_confirm"),
+        app.artifact_pending.is_some(),
+    );
+    draw_button(p, text, app, rects[2], app.t("host_close"), false);
 }
 
 fn host_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -4438,6 +5140,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             draw_button(p, text, app, btn, app.t("uninstall"), false);
         }
     }
+    if let Some(btn) = lay.detail_artifact {
+        draw_button(p, text, app, btn, app.t("artifact_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -4660,7 +5365,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -6592,6 +7297,7 @@ fn main() {
                     Some("rollout") => View::Updates,
                     Some("security") => View::Updates,
                     Some("host") => View::Updates,
+                    Some("artifact") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -6695,6 +7401,12 @@ fn main() {
     app.view = start_view;
     if args.iter().any(|a| a == "channel") {
         app.channel_dialog = true;
+    }
+    if args.iter().any(|a| a == "artifact") {
+        // Labeled demo fixture (test-signed manifest) plus the
+        // picker; execution refuses in demo mode.
+        app.seed_plan_demo();
+        app.open_artifact_dialog();
     }
     if args.iter().any(|a| a == "host") {
         // Real probe of this host (read-only sysfs); the
@@ -6816,8 +7528,18 @@ fn main() {
                 // Legacy: typing filters from Home. Typing with
                 // the search field focused brings Home forward;
                 // the modal dialog swallows text.
-                if !app.channel_dialog
+                if app.artifact_dialog && app.a11y.focused_id() == Some("artifact-path") {
+                    app.artifact_path.push_str(&s);
+                    app.artifact_path = app
+                        .artifact_path
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(1024)
+                        .collect();
+                    app.artifact_pending = None;
+                } else if !app.channel_dialog
                     && !app.host_dialog
+                    && !app.artifact_dialog
                     && (app.view == View::Home || app.a11y.focused_id() == Some("search"))
                 {
                     app.view = View::Home;
@@ -8295,5 +9017,80 @@ mod gui_wiring_tests {
         assert!(app.handle_key(Key::Escape, Modifiers::NONE));
         assert!(!app.host_dialog);
         assert!(matches!(app.view, View::Updates));
+    }
+    #[test]
+    fn artifact_picker_verify_confirm_installs_local_file() {
+        let (mut app, dir) = a11y_app("artifact-picker");
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        let artifact = b"crabbyfiles-local-artifact-bytes".to_vec();
+        let file = dir.join("files-0.1.4.bin");
+        std::fs::write(&file, &artifact).unwrap();
+        app.view = View::Detail;
+        app.selected = "com.crabbyfiles.files".into();
+        app.state
+            .installed
+            .insert("com.crabbyfiles.files".into(), v("0.1.3"));
+        app.store.set_installed("com.crabbyfiles.files", v("0.1.3"));
+        app.remote_manifest = Some(Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-19T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: v("0.1.4"),
+                size_bytes: artifact.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(&artifact)),
+                url: "https://example.invalid/files.bin".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
+            }],
+        });
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "artifact-open"));
+        app.activate("artifact-open");
+        assert!(app.artifact_dialog);
+        // Wrong file: size/hash refusal, confirm stays disarmed.
+        let wrong = dir.join("wrong.bin");
+        std::fs::write(&wrong, b"nope").unwrap();
+        app.artifact_path = wrong.display().to_string();
+        app.activate("artifact-verify");
+        assert!(app.artifact_pending.is_none(), "{}", app.status);
+        assert!(app.status.contains("refused"), "{}", app.status);
+        // Right file verifies and arms confirm; modal registry.
+        app.artifact_path = file.display().to_string();
+        app.activate("artifact-verify");
+        assert!(app.artifact_pending.is_some(), "{}", app.status);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"artifact-path"), "{ids:?}");
+        assert!(ids.contains(&"artifact-confirm"), "{ids:?}");
+        assert!(!ids.contains(&"detail-action"), "modal: {ids:?}");
+        // Confirm installs through the journaled path.
+        app.activate("artifact-confirm");
+        assert!(!app.artifact_dialog, "{}", app.status);
+        for _ in 0..200 {
+            app.tick(0.01);
+            if app.real_downloading.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.real_downloading.is_empty(), "{}", app.status);
+        assert_eq!(
+            app.state.installed.get("com.crabbyfiles.files"),
+            Some(&v("0.1.4")),
+            "{}",
+            app.status
+        );
+        let installed = dir.join("install/com.crabbyfiles.files/0.1.4/artifact.bin");
+        assert_eq!(std::fs::read(&installed).unwrap(), artifact);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

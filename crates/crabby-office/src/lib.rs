@@ -83,7 +83,10 @@ pub use sheet::{
 };
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use spill::{is_spill_function, ArrayGrid, MAX_SPILL_CELLS};
-pub use writer::{Block, Document, DocumentStats, Paragraph, Run};
+pub use writer::{
+    model_text_width_pt, Block, Document, DocumentStats, PageGeometry, PageSpan, Pagination,
+    Paragraph, Run,
+};
 
 /// Escape a field for the line-oriented own formats
 /// (`\` -> `\\`, newline -> `\n`, tab -> `\t`, `|` -> `\|`).

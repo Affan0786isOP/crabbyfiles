@@ -178,8 +178,9 @@ pub use bundle::{
 };
 pub mod dedup;
 pub use dedup::{
-    chunk_path, chunk_ranges, chunk_refs, execute_gc, plan_gc, ChunkRef, GcChunk, GcPlan, GcReport,
-    CHUNK_MAX_LEN, CHUNK_MIN_LEN,
+    chunk_path, chunk_present, chunk_ranges, chunk_refs, decode_stored_chunk,
+    encode_chunk_for_store, execute_gc, plan_gc, read_chunk_plain, store_chunk_plain, ChunkRef,
+    GcChunk, GcPlan, GcReport, CHUNK_CONTAINER_MAGIC, CHUNK_MAX_LEN, CHUNK_MIN_LEN,
 };
 pub mod encryption;
 pub use encryption::{
@@ -2533,6 +2534,11 @@ pub struct RunReport {
     pub new_chunks: usize,
     pub reused_chunks: usize,
     pub new_chunk_bytes: u64,
+    /// Bytes actually written for new chunks (Leap-29
+    /// compression; <= `new_chunk_bytes`).
+    pub stored_chunk_bytes: u64,
+    /// What Leap-29 chunk compression saved on new chunks.
+    pub compression_saved_bytes: u64,
     /// Chunk bytes referenced but not rewritten because the store
     /// already held them: what deduplication saved this run.
     pub reused_chunk_bytes: u64,
@@ -2779,6 +2785,8 @@ pub fn run_backup_with_progress(
             stats.reused_chunks += file_stats.reused_chunks;
             stats.new_bytes += file_stats.new_bytes;
             stats.reused_bytes += file_stats.reused_bytes;
+            stats.stored_new_bytes += file_stats.stored_new_bytes;
+            stats.compression_saved_bytes += file_stats.compression_saved_bytes;
             if file_stats.new_chunks > 0 {
                 *copied_files += 1;
             } else {
@@ -2925,6 +2933,8 @@ pub fn run_backup_with_progress(
         new_chunks: stats.new_chunks,
         reused_chunks: stats.reused_chunks,
         new_chunk_bytes: stats.new_bytes,
+        stored_chunk_bytes: stats.stored_new_bytes,
+        compression_saved_bytes: stats.compression_saved_bytes,
         reused_chunk_bytes: stats.reused_bytes,
         empty_dirs: scan.empty_dirs.len(),
         symlinks: symlinks.len(),

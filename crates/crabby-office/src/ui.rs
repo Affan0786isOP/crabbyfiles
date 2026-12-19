@@ -1140,24 +1140,24 @@ impl OfficeApp {
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
-    pub fn insert_contents(&mut self) {
+    pub fn insert_contents(&mut self) -> usize {
         if self.mode != AppMode::Writer {
-            self.status = "Contents is a Writer action.".into();
-            return;
+            self.status = self.locale.t("writer.contents_writer_only").into();
+            return 0;
         }
         let at = (self.writer_block + 1).min(self.doc.blocks.len());
         let n = self.doc.insert_table_of_contents(at);
         if n == 0 {
             // Action dispatch armed dirty; caller restores it
             // via was_dirty when nothing was inserted (below).
-            self.status =
-                "Contents: no Heading 1-3 paragraphs yet, so nothing was inserted.".into();
+            self.status = self.locale.t("writer.contents_no_headings").into();
         } else {
             self.writer_block = at;
-            self.status = format!(
-                "Inserted table of contents ({n} heading(s), no page numbers - no true pagination; undo reverts)."
-            );
+            self.status = self
+                .locale
+                .tf("writer.contents_inserted", &[&n.to_string()]);
         }
+        n
     }
 
     /// Writer Review > Stats: document statistics panel
@@ -2304,8 +2304,7 @@ impl OfficeApp {
             (AppMode::Sheets, "dv-pick") => self.begin_dv_picker(),
             (_, "dv-pick-close") => self.escape(),
             (AppMode::Writer, "contents") => {
-                self.insert_contents();
-                if self.status.starts_with("Contents: no") {
+                if self.insert_contents() == 0 {
                     self.dirty = was_dirty;
                 }
             }
@@ -4123,11 +4122,15 @@ fn draw_writer(
         })
         .collect();
     let total_h: f32 = block_heights.iter().sum();
-    let pages = ((total_h / avail_h).ceil() as usize).max(1);
+    // Leap-29: page count / current page / thumbnail jumps
+    // come from the model pagination engine (the same layout
+    // TOC page numbers use), not from window-height division.
+    let pagination = app.doc.paginate(crate::writer::PageGeometry::default());
+    let pages = pagination.page_count();
     let cur_block = app.writer_block.min(block_heights.len().saturating_sub(1));
     let cur_top: f32 = block_heights[..cur_block].iter().sum();
     let cur_bottom = cur_top + block_heights.get(cur_block).copied().unwrap_or(0.0);
-    let current_page = ((cur_top / avail_h) as usize).min(pages - 1);
+    let current_page = pagination.page_of_block(cur_block).saturating_sub(1);
     // Scroll only enough to keep the current paragraph visible.
     let scroll_offset = if cur_bottom <= avail_h {
         0.0
@@ -4138,7 +4141,14 @@ fn draw_writer(
     // Navigation pane.
     let nav = Rect::new(area.x(), area.y(), nav_w, area.height());
     chrome::card(p, nav, pal, glass);
-    chrome::heading(text, p, "Navigation", nav.x() + 16.0, nav.y() + 30.0, pal);
+    chrome::heading(
+        text,
+        p,
+        app.locale.t("writer.navigation"),
+        nav.x() + 16.0,
+        nav.y() + 30.0,
+        pal,
+    );
     let mut ny = nav.y() + 52.0;
     for (block, style, title) in app.doc.headings() {
         let indent = match style {
@@ -4156,7 +4166,7 @@ fn draw_writer(
             pal.info
         };
         p.circle(Point::new(r.x() + 12.0 + indent, r.center().y), 3.0, dot);
-        let label = text.fit(&title, 12.0, nav_w - 56.0 - indent);
+        let label = text.fit(&title, 12.0, nav_w - 84.0 - indent);
         text.draw(
             p,
             &label,
@@ -4165,13 +4175,23 @@ fn draw_writer(
             12.0,
             pal.ink,
         );
+        // Model-pagination page number for this heading.
+        text.draw_right(
+            p,
+            &format!("{}", pagination.page_of_block(block)),
+            r.right() - 10.0,
+            r.center().y + 4.0,
+            11.0,
+            pal.muted,
+            false,
+        );
         app.hits.push_semantic(
             r,
             format!("nav:{block}"),
-            HitMeta::button(format!("Go to {title}"))
+            HitMeta::button(app.locale.tf("writer.go_to", &[&title]))
                 .role(ui::Role::ListItem)
                 .selected(selected)
-                .group("Document navigation"),
+                .group(app.locale.t("writer.document_navigation")),
         );
         ny += 34.0;
         if ny > nav.bottom() - 150.0 {
@@ -4183,7 +4203,7 @@ fn draw_writer(
     let thumb_y = nav.bottom() - 138.0;
     text.draw_bold(
         p,
-        &format!("Pages ({pages})"),
+        &app.locale.tf("writer.pages", &[&pages.to_string()]),
         nav.x() + 16.0,
         thumb_y,
         12.0,
@@ -4224,14 +4244,17 @@ fn draw_writer(
         );
         // Mini lines from the actual blocks on this page.
         let mut acc = 0.0f32;
-        let mut first_block = app.doc.blocks.len().saturating_sub(1);
+        let first_block = pagination.first_block_on_page(page_no + 1);
         let mut li = 0usize;
         for (bi, block) in app.doc.blocks.iter().enumerate() {
             let hgt = block_heights.get(bi).copied().unwrap_or(0.0);
-            if acc + hgt > page_no as f32 * avail_h && acc < (page_no + 1) as f32 * avail_h {
-                if li == 0 {
-                    first_block = bi;
-                }
+            let _ = acc;
+            if pagination
+                .pages
+                .get(page_no)
+                .map(|spans| spans.iter().any(|span| span.block == bi))
+                .unwrap_or(false)
+            {
                 if li < 7 {
                     let len = block.plain_text().chars().count();
                     let lw = (18.0 + (len % 40) as f32).min(58.0);
@@ -4262,10 +4285,13 @@ fn draw_writer(
         app.hits.push_semantic(
             r,
             format!("nav:{first_block}"),
-            HitMeta::button(format!("Go to page {}", page_no + 1))
-                .role(ui::Role::ListItem)
-                .selected(active)
-                .group("Pages"),
+            HitMeta::button(
+                app.locale
+                    .tf("writer.go_to_page", &[&(page_no + 1).to_string()]),
+            )
+            .role(ui::Role::ListItem)
+            .selected(active)
+            .group(app.locale.t("writer.pages_group")),
         );
     }
 

@@ -583,15 +583,17 @@ impl OfficeAgent {
                 ))
             }
             OfficeAction::WriterContents => {
-                let toc = models.doc.table_of_contents();
+                let toc = models.doc.table_of_contents_paged();
                 let total = toc.len();
                 let rows: Vec<String> = toc
                     .iter()
                     .take(200)
-                    .map(|(block, level, text)| format!("block {block} h{level}: {text}"))
+                    .map(|(block, level, text, page)| {
+                        format!("block {block} h{level} page {page}: {text}")
+                    })
                     .collect();
                 Ok(format!(
-                    "contents: {total} heading(s), {} returned (no page numbers: no true pagination){}",
+                    "contents: {total} heading(s), {} returned (model pagination, Letter 1-inch margins){}",
                     rows.len(),
                     if rows.is_empty() {
                         String::new()
@@ -957,7 +959,8 @@ mod tests {
                 OfficeAction::WriterContents,
             )
             .unwrap();
-        assert!(contents.contains("no page numbers"), "{contents}");
+        assert!(contents.contains("model pagination"), "{contents}");
+        assert!(contents.contains("h1 page 1:"), "{contents}");
         let stats = agent
             .execute(
                 &mut models(&mut doc, &mut sheets, &mut deck),

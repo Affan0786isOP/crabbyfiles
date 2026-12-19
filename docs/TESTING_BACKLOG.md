@@ -2339,3 +2339,53 @@ app, the testing still owed before the app can be called done.
 - [ ] Bus end-to-end with a live host grant/confirmation
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
+
+## Backup + Office + Store Leap-29 compression/shared/pagination/host/artifact (2026-12-19, chief/bos-next14)
+- [x] Offline evidence (2026-12-19, cargo --offline):
+      crabby-backup 268 lib + 19 bin passed; crabby-office
+      221 lib + 3 bin passed; crabby-store 195 lib + 28 bin
+      passed (artifact-picker test re-run after the dialog
+      height fix); crabby-agent --lib 58/60 with catalog
+      pin 750 and the shared-store dispatch test passing —
+      the 2 failures are pre-existing/environmental on the
+      base (calculator u64-max string typo; undo-tokens
+      test needs nmcli/rfkill, absent on this VM).
+      crabby-store cross-checks pass for
+      x86_64-pc-windows-gnu and aarch64-apple-darwin
+      (compile only, no real-hardware proof).
+      Light/Dark/Glass renders visually read:
+      backup-shared, office-contents, store-artifact new
+      trios, store-host recaptured in place (honest
+      metered/user-active unknown lines on this VM);
+      gallery recount exact: header == refs == disk ==
+      TOC sum == 2181 (Backup 63, Office 72, Store 48)
+- [ ] Backup compression interop: read a Leap-29 compressed
+      chunk store with a pre-Leap-29 binary and prove it
+      fails closed without restoring wrong bytes; large
+      real-file corpus ratio/CPU/memory, sparse-file
+      allocation on real Windows/macOS/Linux filesystems,
+      interrupted ingest and bit-rot in compressed payloads
+- [ ] Backup shared store: real multi-job migration/GC on
+      Windows/macOS/Linux filesystems, retire after healthy
+      verify, changed-inventory refusal under concurrent
+      jobs, real pointer/screen reader/high-DPI, native
+      speaker review of es/de/fr dialog strings; live-host
+      bus grant/confirmation for the four shared verbs
+- [ ] Office pagination: compare model page breaks with
+      real font metrics and LibreOffice/Word print/PDF
+      output across styles, tables, lists, quotes and long
+      documents; repeated table headers and live TOC field
+      refresh remain unimplemented; real pointer/screen
+      reader/high-DPI and native-speaker proof
+- [ ] Store host legs: real Linux NetworkManager metered/
+      guessed-metered and logind idle/active sessions,
+      Windows last-input idle transitions, macOS HID idle;
+      Windows/macOS metered sources remain unwired and must
+      stay named unknown until a real source is proven
+- [ ] Store artifact picker: production signed manifest and
+      real Downloads folder on Linux/Windows/macOS, large
+      artifact verify/install interruption, symlink/race
+      cases on real filesystems, real pointer/screen
+      reader/high-DPI and native-speaker review; GUI batch
+      install/uninstall dialogs and batch bus registration
+      remain owed and were not part of Leap-29

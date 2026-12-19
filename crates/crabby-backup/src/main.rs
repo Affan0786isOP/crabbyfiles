@@ -17,7 +17,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress|bundle|rotate|timeline picks the rendered state,
+//!     backup-progress|bundle|rotate|timeline|shared picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -433,6 +433,53 @@ fn signed_suffix(report: &RunReport) -> String {
     }
 }
 
+/// Localized Leap-29 compression suffix, empty when this run
+/// stored no compressible new chunk.
+fn compression_suffix(locale: &BackupLocale, report: &RunReport) -> String {
+    if report.compression_saved_bytes == 0 {
+        return String::new();
+    }
+    format!(
+        "; {}",
+        tr(
+            locale,
+            "status.compression_saved",
+            &[
+                ("saved", &human_bytes(report.compression_saved_bytes)),
+                ("stored", &human_bytes(report.stored_chunk_bytes)),
+            ],
+        )
+    )
+}
+
+fn compression_suffix_en(report: &RunReport) -> String {
+    if report.compression_saved_bytes == 0 {
+        String::new()
+    } else {
+        format!(
+            "; chunk compression saved {}; new chunks stored as {}",
+            human_bytes(report.compression_saved_bytes),
+            human_bytes(report.stored_chunk_bytes)
+        )
+    }
+}
+
+/// A reviewed shared-store plan awaiting its confirming
+/// second press, bound to the exact path (and retire choice)
+/// it was planned for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SharedPending {
+    Migrate {
+        path: String,
+        fingerprint: String,
+        retire: bool,
+    },
+    Gc {
+        path: String,
+        fingerprint: String,
+    },
+}
+
 struct App {
     pal: Palette,
     jobs: Vec<JobView>,
@@ -478,6 +525,14 @@ struct App {
     /// file-history path. Nothing is restored from here.
     timeline_dialog: bool,
     timeline_file: String,
+    /// Shared chunk-store dialog (Leap-29 GUI wiring of the
+    /// Leap-20/21 engine): plan migration / plan GC over all
+    /// loaded jobs, then confirm exactly that fingerprint.
+    shared_dialog: bool,
+    shared_path: String,
+    shared_note: String,
+    shared_retire: bool,
+    shared_pending: Option<SharedPending>,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -566,6 +621,11 @@ impl App {
             rotate_pending: None,
             timeline_dialog: false,
             timeline_file: String::new(),
+            shared_dialog: false,
+            shared_path: String::new(),
+            shared_note: String::new(),
+            shared_retire: false,
+            shared_pending: None,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -911,6 +971,7 @@ impl App {
                             ("empty", &report.empty_dirs.to_string()),
                             ("links", &report.symlinks.to_string()),
                             ("diff", &report.diff.summary()),
+                            ("compression", &compression_suffix(&self.locale, &report)),
                         ],
                     );
                     self.demo_summary = Some(format!(
@@ -932,6 +993,7 @@ impl App {
                             ("empty", &report.empty_dirs.to_string()),
                             ("links", &report.symlinks.to_string()),
                             ("diff", &report.diff.summary()),
+                            ("compression", &compression_suffix(&self.locale, &report)),
                         ],
                     ) + &signed_suffix(&report);
                     self.refresh_real();
@@ -1277,6 +1339,73 @@ impl App {
             );
             return;
         }
+        if self.shared_dialog {
+            let d = shared_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "shared-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.shared_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 84.0),
+                "shared-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.shared_jobs_line(),
+                    tr(&self.locale, "shared.note", &[])
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                shared_field_rect(d),
+                "shared-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "shared.path_label", &[]),
+                    self.shared_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            self.hits.push_semantic(
+                shared_retire_rect(d),
+                "shared-retire",
+                HitMeta::button(tr(&self.locale, "shared.retire", &[]))
+                    .role(ui::Role::CheckBox)
+                    .checked(self.shared_retire),
+            );
+            if !self.shared_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 262.0, d.width() - 48.0, 76.0),
+                    "shared-note",
+                    HitMeta::button(self.shared_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = shared_button_rects(d);
+            let (plan_key, gc_key) = match &self.shared_pending {
+                Some(SharedPending::Migrate { .. }) => ("shared.confirm", "shared.gc_plan"),
+                Some(SharedPending::Gc { .. }) => ("shared.plan", "shared.gc_confirm"),
+                None => ("shared.plan", "shared.gc_plan"),
+            };
+            for (rect, id, key) in [
+                (rects[0], "shared-plan", plan_key),
+                (rects[1], "shared-gc", gc_key),
+                (rects[2], "shared-close", "action.close"),
+            ] {
+                let meta = HitMeta::button(tr(&self.locale, key, &[]));
+                let meta = if id == "shared-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.health_dialog {
             let d = health_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1517,6 +1646,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.timeline", &[])).access_key('t'),
         );
         self.hits.push_semantic(
+            l.shared_btn,
+            "shared-open",
+            HitMeta::button(tr(&self.locale, "action.shared_store", &[])).access_key('s'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1710,6 +1844,22 @@ impl App {
                         self.status = tr(&self.locale, "status.timeline_picked", &[("path", path)]);
                         self.pending_focus = Some("timeline-file".into());
                     }
+                }
+            }
+            "shared-open" => self.open_shared(),
+            "shared-close" => {
+                self.shared_dialog = false;
+                self.shared_pending = None;
+                self.pending_focus = Some("shared-open".into());
+            }
+            "shared-plan" => self.shared_plan_action(),
+            "shared-gc" => self.shared_gc_action(),
+            "shared-retire" => {
+                self.shared_retire = !self.shared_retire;
+                // The retire choice is part of the reviewed
+                // plan; changing it voids the pending confirm.
+                if matches!(self.shared_pending, Some(SharedPending::Migrate { .. })) {
+                    self.shared_pending = None;
                 }
             }
             "timeline-refresh" => {
@@ -1911,6 +2061,50 @@ impl App {
                 _ => {}
             }
         }
+        if self.shared_dialog {
+            let in_field = self.a11y.focused_id() == Some("shared-path");
+            match key {
+                Key::Escape => {
+                    self.activate("shared-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.shared_path.push(c);
+                    self.shared_pending = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.shared_path.push(' ');
+                    self.shared_pending = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.shared_path.pop();
+                    self.shared_pending = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the path field: plan
+                    // (writes nothing), never confirm.
+                    if matches!(self.shared_pending, Some(SharedPending::Migrate { .. })) {
+                        self.shared_pending = None;
+                    }
+                    self.shared_plan_action();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if self.timeline_dialog {
             let in_field = self.a11y.focused_id() == Some("timeline-file");
             match key {
@@ -2012,6 +2206,7 @@ impl App {
                     && !self.dialog
                     && !self.bundle_dialog
                     && !self.rotate_dialog
+                    && !self.shared_dialog
                     && !self.timeline_dialog =>
             {
                 if self.health_dialog {
@@ -2026,6 +2221,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.rotate_dialog
+                    && !self.shared_dialog
                     && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
@@ -2090,6 +2286,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.rotate_dialog
+                    && !self.shared_dialog
                     && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
@@ -2117,6 +2314,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.rotate_dialog
+                    && !self.shared_dialog
                     && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
@@ -2217,6 +2415,9 @@ impl App {
                     } else if action_id == "rotate-path" && self.rotate_dialog {
                         self.rotate_path = text;
                         self.rotate_pending = None;
+                    } else if action_id == "shared-path" && self.shared_dialog {
+                        self.shared_path = text;
+                        self.shared_pending = None;
                     } else if let Some(editor) = &mut self.editor {
                         if let Some(field) = editor.field_mut(&action_id) {
                             *field = text;
@@ -2257,6 +2458,7 @@ impl App {
                         ("empty", &report.empty_dirs.to_string()),
                         ("links", &report.symlinks.to_string()),
                         ("diff", &report.diff.summary()),
+                        ("compression", &compression_suffix(&self.locale, &report)),
                     ],
                 ) + &signed_suffix(&report);
                 self.refresh_real();
@@ -2349,6 +2551,7 @@ impl App {
                         ("empty", &report.empty_dirs.to_string()),
                         ("links", &report.symlinks.to_string()),
                         ("diff", &report.diff.summary()),
+                        ("compression", &compression_suffix(&self.locale, &report)),
                     ],
                 );
                 self.demo_summary = Some(format!(
@@ -2683,6 +2886,227 @@ impl App {
                 self.rotate_set_note(note);
             }
             Err(e) => self.rotate_set_note(format!("rotation failed: {e}")),
+        }
+    }
+
+    /// Every loaded job, for shared-store operations: the
+    /// shared store and its GC are only sound over the whole
+    /// job set, so the dialog never subsets it.
+    fn shared_jobs(&self) -> Vec<BackupJob> {
+        if self.real {
+            self.jobs.iter().map(|v| v.job.clone()).collect()
+        } else {
+            Self::demo_shared_jobs()
+        }
+    }
+
+    /// Two temp-only demo jobs with overlapping content, so
+    /// the shared-store dialog is a real plan/confirm surface
+    /// in demo mode instead of a one-job refusal.
+    fn demo_shared_jobs() -> Vec<BackupJob> {
+        let root = Self::demo_root();
+        vec![
+            BackupJob::new(
+                "Alpha",
+                vec![root.join("shared-alpha")],
+                root.join("backups-alpha"),
+            ),
+            BackupJob::new(
+                "Beta",
+                vec![root.join("shared-beta")],
+                root.join("backups-beta"),
+            ),
+        ]
+    }
+
+    /// Seed the temp demo shared jobs (sources + one snapshot
+    /// each) when the dialog first opens in demo mode. Writes
+    /// stay under the system temp demo folder, like the demo
+    /// backup itself.
+    fn ensure_demo_shared_jobs(&self) -> std::result::Result<(), String> {
+        let shared_text = "shared quarterly report body. ".repeat(3000);
+        for (index, job) in Self::demo_shared_jobs().iter().enumerate() {
+            let source = &job.sources[0];
+            std::fs::create_dir_all(source).map_err(|e| e.to_string())?;
+            let report = source.join("report.txt");
+            if !report.exists() {
+                std::fs::write(&report, &shared_text).map_err(|e| e.to_string())?;
+            }
+            if index == 1 {
+                let own = source.join("own.txt");
+                if !own.exists() {
+                    std::fs::write(&own, "only in Beta\n").map_err(|e| e.to_string())?;
+                }
+            }
+            if list_snapshots(job).is_empty() {
+                run_backup(job, now_unix()).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    fn shared_jobs_line(&self) -> String {
+        let jobs = self.shared_jobs();
+        tr(
+            &self.locale,
+            "shared.jobs_line",
+            &[
+                ("count", &jobs.len().to_string()),
+                (
+                    "jobs",
+                    &jobs
+                        .iter()
+                        .map(|j| j.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+            ],
+        )
+    }
+    fn shared_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.shared_note = note;
+    }
+    fn open_shared(&mut self) {
+        let seed_error = if self.real {
+            None
+        } else {
+            self.ensure_demo_shared_jobs().err()
+        };
+        let job = self.bundle_job();
+        // Default beside the selected job's destination parent,
+        // like the CLI examples; the operator can retype it.
+        let base = job
+            .destination
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.shared_path = base.join("shared-chunks").display().to_string();
+        self.shared_pending = None;
+        self.shared_note = String::new();
+        self.shared_dialog = true;
+        self.status = tr(&self.locale, "status.shared_open", &[]);
+        if let Some(error) = seed_error {
+            self.shared_set_note(format!("demo shared jobs could not be seeded: {error}"));
+        }
+        self.pending_focus = Some("shared-path".into());
+    }
+    /// Two-step migration: first press plans (writes nothing),
+    /// second press executes exactly that fingerprint/path/
+    /// retire choice; execution re-plans under every job lock
+    /// and refuses a changed inventory.
+    fn shared_plan_action(&mut self) {
+        let path = self.shared_path.trim().to_string();
+        if path.is_empty() {
+            self.shared_set_note("shared store refused: the shared store folder is empty".into());
+            return;
+        }
+        if let Some(SharedPending::Migrate {
+            path: planned,
+            fingerprint,
+            retire,
+        }) = self.shared_pending.take()
+        {
+            if planned != path || retire != self.shared_retire {
+                self.shared_set_note(
+                    "shared store path or retire choice changed since planning; plan again".into(),
+                );
+                return;
+            }
+            let jobs = self.shared_jobs();
+            match execute_shared_store_migration(
+                &jobs,
+                std::path::Path::new(&path),
+                &SharedStorePolicy::default(),
+                &fingerprint,
+                retire,
+            ) {
+                Ok(report) => {
+                    let note = report.summary();
+                    if self.real {
+                        self.refresh_real();
+                    }
+                    self.shared_set_note(note);
+                }
+                Err(e) => self.shared_set_note(format!("shared store migration failed: {e}")),
+            }
+            return;
+        }
+        let jobs = self.shared_jobs();
+        match plan_shared_store_for_jobs(
+            &jobs,
+            std::path::Path::new(&path),
+            &SharedStorePolicy::default(),
+        ) {
+            Ok(plan) => {
+                let summary = plan.summary();
+                if plan.verdict == SharedStoreVerdict::Blocked {
+                    self.shared_pending = None;
+                    self.shared_set_note(summary);
+                } else {
+                    self.shared_pending = Some(SharedPending::Migrate {
+                        path: path.clone(),
+                        fingerprint: plan.fingerprint.clone(),
+                        retire: self.shared_retire,
+                    });
+                    self.shared_set_note(format!(
+                        "{summary} — press Confirm migration to copy, verify and repoint every job{} (fingerprint {})",
+                        if self.shared_retire {
+                            ", then retire per-job copies after a healthy verify"
+                        } else {
+                            " (per-job copies are kept)"
+                        },
+                        plan.fingerprint
+                    ));
+                }
+            }
+            Err(e) => {
+                self.shared_pending = None;
+                self.shared_set_note(format!("shared store plan failed: {e}"));
+            }
+        }
+    }
+    /// Two-step shared GC: first press plans (deletes
+    /// nothing), second executes exactly that fingerprint;
+    /// execution locks every job and re-plans.
+    fn shared_gc_action(&mut self) {
+        let path = self.shared_path.trim().to_string();
+        if path.is_empty() {
+            self.shared_set_note("shared GC refused: the shared store folder is empty".into());
+            return;
+        }
+        if let Some(SharedPending::Gc {
+            path: planned,
+            fingerprint,
+        }) = self.shared_pending.take()
+        {
+            if planned != path {
+                self.shared_set_note("shared store path changed since planning; plan again".into());
+                return;
+            }
+            let jobs = self.shared_jobs();
+            match execute_shared_store_gc(&jobs, std::path::Path::new(&path), &fingerprint) {
+                Ok(report) => self.shared_set_note(report.summary()),
+                Err(e) => self.shared_set_note(format!("shared GC failed: {e}")),
+            }
+            return;
+        }
+        // Planning GC while a migration confirm is armed
+        // replaces it: only one destructive confirm at a time.
+        self.shared_pending = None;
+        let jobs = self.shared_jobs();
+        match plan_shared_store_gc(&jobs, std::path::Path::new(&path)) {
+            Ok(plan) => {
+                let summary = plan.summary();
+                self.shared_pending = Some(SharedPending::Gc {
+                    path: path.clone(),
+                    fingerprint: plan.fingerprint.clone(),
+                });
+                self.shared_set_note(format!(
+                    "{summary} — press Confirm GC to delete only the unreferenced chunks (fingerprint {})",
+                    plan.fingerprint
+                ));
+            }
+            Err(e) => self.shared_set_note(format!("shared GC plan failed: {e}")),
         }
     }
 
@@ -3115,6 +3539,7 @@ struct Layout {
     bundle_btn: Rect,
     rotate_btn: Rect,
     timeline_btn: Rect,
+    shared_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -3147,12 +3572,15 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        new_job_btn: Rect::new(340.0, 448.0, 132.0, 36.0),
-        edit_job_btn: Rect::new(484.0, 448.0, 124.0, 36.0),
-        toggle_job_btn: Rect::new(620.0, 448.0, 132.0, 36.0),
-        repair_btn: Rect::new(764.0, 448.0, 140.0, 36.0),
-        timeline_btn: Rect::new(916.0, 448.0, 116.0, 36.0),
-        rotate_btn: Rect::new(1044.0, 448.0, 112.0, 36.0),
+        // Second button row, seven actions (Leap-29 added
+        // Shared store): widths fit 340..1156 at 1180 wide.
+        new_job_btn: Rect::new(340.0, 448.0, 110.0, 36.0),
+        edit_job_btn: Rect::new(458.0, 448.0, 104.0, 36.0),
+        toggle_job_btn: Rect::new(570.0, 448.0, 112.0, 36.0),
+        repair_btn: Rect::new(690.0, 448.0, 120.0, 36.0),
+        timeline_btn: Rect::new(818.0, 448.0, 100.0, 36.0),
+        shared_btn: Rect::new(926.0, 448.0, 118.0, 36.0),
+        rotate_btn: Rect::new(1052.0, 448.0, 104.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -3234,6 +3662,25 @@ fn bundle_button_rects(d: Rect) -> [Rect; 4] {
         Rect::new(d.x() + 24.0, y, 176.0, 36.0),
         Rect::new(d.x() + 212.0, y, 130.0, 36.0),
         Rect::new(d.x() + 354.0, y, 160.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn shared_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(720.0);
+    Rect::new((w - dw) / 2.0, (h - 440.0) / 2.0, dw, 440.0)
+}
+fn shared_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 176.0, d.width() - 48.0, 38.0)
+}
+fn shared_retire_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 224.0, d.width() - 48.0, 28.0)
+}
+/// Plan/confirm migration, Plan/confirm GC, Close.
+fn shared_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 226.0, y, 150.0, 36.0),
         Rect::new(d.right() - 134.0, y, 110.0, 36.0),
     ]
 }
@@ -3530,6 +3977,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.shared_btn,
+        &tr(&app.locale, "action.shared_store", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.new_job_btn,
         &tr(&app.locale, "action.new_job", &[]),
         false,
@@ -3660,6 +4115,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.rotate_dialog {
         draw_rotate_dialog(app, text, &mut p, w, h);
+    }
+    if app.shared_dialog {
+        draw_shared_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -4243,6 +4701,177 @@ fn wrap_prefix<'a>(rest: &'a str, fitted: &str) -> &'a str {
     match rest[..end].rfind(' ') {
         Some(space) if space > end / 2 => &rest[..space],
         _ => &rest[..end],
+    }
+}
+
+fn draw_wrapped_note(
+    text: &Text,
+    p: &mut Painter,
+    note: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    size: f32,
+    color: Color,
+    max_lines: usize,
+) {
+    let mut rest = note;
+    for i in 0..max_lines {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, size, max_w);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(p, shown, x, y + i as f32 * 20.0, size, color);
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+}
+
+fn draw_shared_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = shared_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.shared_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.shared_jobs_line(), 13.0, dw - 48.0),
+        d.x() + 24.0,
+        d.y() + 74.0,
+        13.0,
+        pal.text,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "shared.note", &[]),
+        d.x() + 24.0,
+        d.y() + 100.0,
+        dw - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    let field = shared_field_rect(d);
+    text.draw(
+        p,
+        &tr(&app.locale, "shared.path_label", &[]),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        pal.muted,
+    );
+    let focused = app.a11y.focused_id() == Some("shared-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let value = &app.shared_path;
+    let shown = text.fit(value, 13.5, field.width() - 24.0);
+    let shown = if shown.ends_with("...") && value.len() > shown.len() {
+        let tail: String = value
+            .chars()
+            .skip(value.chars().count().saturating_sub(shown.chars().count()))
+            .collect();
+        format!("...{tail}")
+    } else {
+        shown
+    };
+    text.draw(
+        p,
+        &shown,
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        pal.text,
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    // Retire checkbox row.
+    let retire = shared_retire_rect(d);
+    let box_r = Rect::new(retire.x(), retire.y() + 4.0, 20.0, 20.0);
+    p.rounded_rect(box_r, 5.0, pal.panel_alt);
+    p.border(box_r, 5.0, 1.0, pal.border);
+    if app.shared_retire {
+        text.draw_center(p, "x", box_r.center().x, box_r.center().y + 5.0, 14.0, CRAB);
+    }
+    text.draw(
+        p,
+        &tr(&app.locale, "shared.retire", &[]),
+        retire.x() + 30.0,
+        retire.center().y + 5.0,
+        13.0,
+        pal.text,
+    );
+    if !app.shared_note.is_empty() {
+        draw_wrapped_note(
+            text,
+            p,
+            &app.shared_note,
+            d.x() + 24.0,
+            d.y() + 282.0,
+            dw - 48.0,
+            12.5,
+            pal.text,
+            4,
+        );
+    }
+    let rects = shared_button_rects(d);
+    let (plan_key, gc_key) = match &app.shared_pending {
+        Some(SharedPending::Migrate { .. }) => ("shared.confirm", "shared.gc_plan"),
+        Some(SharedPending::Gc { .. }) => ("shared.plan", "shared.gc_confirm"),
+        None => ("shared.plan", "shared.gc_plan"),
+    };
+    for (rect, key, primary) in [
+        (
+            rects[0],
+            plan_key,
+            matches!(app.shared_pending, Some(SharedPending::Migrate { .. })),
+        ),
+        (
+            rects[1],
+            gc_key,
+            matches!(app.shared_pending, Some(SharedPending::Gc { .. })),
+        ),
+        (rects[2], "action.close", false),
+    ] {
+        button(app, text, p, rect, &tr(&app.locale, key, &[]), primary);
     }
 }
 
@@ -4946,6 +5575,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             if app.editor.is_some() {
             } else if app.timeline_dialog {
                 app.activate("timeline-close");
+            } else if app.shared_dialog {
+                app.activate("shared-close");
             } else if app.bundle_dialog {
                 app.activate("bundle-close");
             } else if app.health_dialog {
@@ -5007,6 +5638,7 @@ enum RenderState {
     Bundle,
     Rotate,
     Timeline,
+    Shared,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -5026,6 +5658,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "bundle" => Some(RenderState::Bundle),
         "rotate" => Some(RenderState::Rotate),
         "timeline" => Some(RenderState::Timeline),
+        "shared" => Some(RenderState::Shared),
         _ => None,
     }
 }
@@ -5187,6 +5820,14 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 app.run_demo_backup_at(base + 3600);
             }
             app.open_timeline();
+        }
+        RenderState::Shared => {
+            // Demo mode seeds two temp shared jobs on open;
+            // real mode plans over every loaded job.
+            app.open_shared();
+            // Plan only (writes nothing) so the shot shows the
+            // reviewed plan and the armed confirm.
+            app.shared_plan_action();
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -5370,13 +6011,14 @@ fn main() {
         };
         match run_backup(job, now_unix()) {
             Ok(report) => println!(
-                "{}: snapshot {} ({} copied, {} deduplicated; {}){}",
+                "{}: snapshot {} ({} copied, {} deduplicated; {}){}{}",
                 job.id,
                 report.snapshot_id,
                 report.copied_files,
                 report.fully_deduped_files,
                 report.diff.summary(),
-                signed_suffix(&report)
+                signed_suffix(&report),
+                compression_suffix_en(&report)
             ),
             Err(e) => {
                 eprintln!("crabby-backup: backup of {} failed: {e}", job.id);
@@ -7495,5 +8137,85 @@ mod gui_wiring_tests {
         assert!(app.handle_key(Key::Escape, Modifiers::NONE));
         assert!(!app.timeline_dialog);
         assert_eq!(parse_render_state("timeline"), Some(RenderState::Timeline));
+    }
+    #[test]
+    fn shared_store_dialog_plan_confirm_and_gc() {
+        // Two real jobs sharing compressible content.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_a = dir.join("a-docs");
+        let src_b = dir.join("b-docs");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::create_dir_all(&src_b).unwrap();
+        let shared_text = "shared quarterly report body. ".repeat(3000);
+        std::fs::write(src_a.join("report.txt"), &shared_text).unwrap();
+        std::fs::write(src_b.join("report.txt"), &shared_text).unwrap();
+        std::fs::write(src_b.join("own.txt"), "only in b").unwrap();
+        let job_a = BackupJob::new("Alpha", vec![src_a], dir.join("backups-a"));
+        let job_b = BackupJob::new("Beta", vec![src_b], dir.join("backups-b"));
+        run_backup(&job_a, now_unix()).unwrap();
+        run_backup(&job_b, now_unix()).unwrap();
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, &[job_a.clone(), job_b.clone()]).unwrap();
+
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        assert!(app.real);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "shared-open"));
+        app.activate("shared-open");
+        assert!(app.shared_dialog);
+        let shared_dir = dir.join("shared-chunks");
+        app.shared_path = shared_dir.display().to_string();
+        // Plan: writes nothing, arms the confirm.
+        app.activate("shared-plan");
+        assert!(
+            matches!(app.shared_pending, Some(SharedPending::Migrate { .. })),
+            "{}",
+            app.status
+        );
+        assert!(!shared_dir.exists(), "planning wrote nothing");
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "shared-plan")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("shared-plan semantic");
+        assert_eq!(label, "Confirm migration");
+        // Retire toggle voids the armed confirm.
+        app.activate("shared-retire");
+        assert!(app.shared_retire);
+        assert!(app.shared_pending.is_none());
+        app.activate("shared-plan");
+        assert!(matches!(
+            app.shared_pending,
+            Some(SharedPending::Migrate { retire: true, .. })
+        ));
+        // Confirm: copies, verifies, repoints, retires.
+        app.activate("shared-plan");
+        assert!(app.shared_pending.is_none(), "{}", app.status);
+        assert!(app.status.contains("repointed"), "{}", app.status);
+        assert!(shared_store_for_job_dir(&job_a.job_dir()).is_some());
+        assert!(shared_store_for_job_dir(&job_b.job_dir()).is_some());
+        for job in [&job_a, &job_b] {
+            for snapshot in list_snapshots(job) {
+                assert!(verify_snapshot(&snapshot.dir).unwrap().is_healthy());
+            }
+        }
+        // GC plan then confirm: no unreferenced chunks, so
+        // nothing deletes and the report says so.
+        app.activate("shared-gc");
+        assert!(
+            matches!(app.shared_pending, Some(SharedPending::Gc { .. })),
+            "{}",
+            app.status
+        );
+        app.activate("shared-gc");
+        assert!(app.status.contains("0 chunk(s) deleted"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.shared_dialog);
+        assert_eq!(parse_render_state("shared"), Some(RenderState::Shared));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

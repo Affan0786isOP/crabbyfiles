@@ -131,10 +131,12 @@ pub use rollout_plan::{
 };
 pub mod schedule;
 pub use schedule::{
-    backoff_secs, probe_from_pmset_batt, probe_from_windows_power_status, probe_host_conditions,
-    probe_real_host_conditions, AutoUpdateMode, AutoUpdatePolicy, DeferReason, DeviceConditions,
-    HostProbe, MaintenanceWindow, PendingUpdate, QueuePlan, UpdateAction, UpdateDecision,
-    BASE_BACKOFF_SECS, MAX_BACKOFF_SECS, MAX_PENDING_UPDATES, MAX_WINDOWS,
+    backoff_secs, parse_ioreg_idle_active, parse_loginctl_idle_at, parse_loginctl_sessions,
+    parse_nmcli_metered, probe_from_pmset_batt, probe_from_windows_power_status,
+    probe_host_conditions, probe_real_host_conditions, user_active_from_idle_ms, AutoUpdateMode,
+    AutoUpdatePolicy, DeferReason, DeviceConditions, HostProbe, MaintenanceWindow, PendingUpdate,
+    QueuePlan, UpdateAction, UpdateDecision, BASE_BACKOFF_SECS, MAX_BACKOFF_SECS,
+    MAX_PENDING_UPDATES, MAX_WINDOWS, USER_ACTIVE_IDLE_SECS,
 };
 pub mod state;
 pub use channels::{

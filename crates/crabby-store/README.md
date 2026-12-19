@@ -116,10 +116,21 @@ GetSystemPowerStatus (AC/battery/charging) +
 GetDiskFreeSpaceExW free disk, macOS allowlisted
 `/usr/bin/pmset -g batt` + statvfs free disk (also closing
 the macOS preflight free-space unknown), Linux sysfs +
-statvfs free disk; metered/user-active have no allowlisted
-unprivileged source on any leg and stay named unknown.
-Pure decoders are unit-tested everywhere; the Windows/macOS
-legs have not run on real hardware (owed). Leap-28 also
+statvfs free disk. Leap-29 adds honest metered/user-active
+legs where an allowlisted unprivileged source exists, with
+a 300-second user-active idle threshold: Linux metered via
+`/usr/bin/nmcli -g connection.metered connection show
+--active` (NetworkManager guesses are named as guesses) and
+user-active via `/usr/bin/loginctl` session IdleHint/
+IdleSinceHint; Windows user-active via GetLastInputInfo/
+GetTickCount; macOS user-active via `/usr/sbin/ioreg -c
+IOHIDSystem -d 1` HIDIdleTime. Commands use absolute paths
+and fixed argv, no shell, bounded output; absence, failure
+or unparseable output leaves the field named unknown.
+Windows/macOS metered remains unknown (WinRT network cost
+and NWPathMonitor expensive-path are not wired). Pure
+parsers are unit-tested; real NetworkManager/logind,
+Windows and macOS hardware proof is still owed. Leap-28 also
 wires bus reads `store.remote_status` (no fetch),
 `store.import_preview` (applies nothing) and
 `store.uninstall_plan` (removes nothing); batch execution
@@ -446,8 +457,9 @@ the journal pin, otherwise rolls the unrecorded items back
 (the batch lands whole or not at all), and refuses with the
 journal kept on version drift, a recorded item whose
 artifact no longer verifies, or unknown files in a rollback
-target. GUI batch install and bus registration are still
-owed. Nothing downloads or executes an installer.
+target. GUI batch install dialogs and batch bus registration are
+still owed. Leap-29 adds the single-app GUI artifact picker
+below; nothing downloads or executes an installer.
 
 ## Agent on-disk batch verbs + GUI batch recovery (Leap-25)
 
@@ -475,9 +487,28 @@ install, install batch, uninstall batch) before reading
 state, naming the recovery in the status line. More than
 one pending journal recovers none and keeps all for a human
 decision (executors refuse while another journal is pending,
-so multiples were not written by them). Still owed: GUI
-batch install/uninstall dialogs (artifact picking), bus
-registration.
+so multiples were not written by them).
+
+Leap-29 adds a single-app **Install from file...** dialog on
+the detail page: bounded newest-first picker over regular
+non-symlink files in `~/Downloads` (typed filter, click or
+Up/Down to pick, typed paths elsewhere allowed, AT SetText),
+then Verify before Confirm can arm. Verification requires a
+signature-verified manifest entry for the selected app, no
+revocation, a strictly newer version (no downgrade or
+same-version reinstall), update policy and signed
+dependency/conflict gates, and an existing regular
+non-symlink file whose exact size and SHA-256 match the
+signed entry. Confirm re-checks app/path, then installs
+through the existing journaled staging path, which
+re-verifies before landing; the artifact is never executed.
+Demo/plan/rollback demo modes refuse execution and persist
+nothing. With no production server/key configured, the
+shipped GUI will often honestly refuse until a verified
+manifest is loaded. Still owed: GUI batch install/uninstall
+dialogs and batch bus registration (deliberately untouched
+in Leap-29), plus real signed-manifest/Downloads and
+Windows/macOS proof for the picker.
 
 ## Tests
 

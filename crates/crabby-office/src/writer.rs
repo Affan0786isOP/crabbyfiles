@@ -369,6 +369,144 @@ impl Block {
 
 const UNDO_CAP: usize = 100;
 
+/// Leap-29 pagination geometry: US Letter with 1-inch margins
+/// by default. Pagination is a deterministic model layout
+/// (documented character-width estimates, greedy word wrap,
+/// widow/orphan and heading keep-with-next rules, table rows
+/// split across pages) — it is the layout TOC page numbers
+/// and the Writer page count/thumbnails are computed from.
+/// It is not a print renderer: a real font's metrics will
+/// differ slightly, so page numbers are labelled as model
+/// pagination wherever they surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageGeometry {
+    pub text_width_pt: f32,
+    pub text_height_pt: f32,
+}
+
+impl Default for PageGeometry {
+    fn default() -> Self {
+        // Letter 612x792pt, 72pt margins all round.
+        Self {
+            text_width_pt: 468.0,
+            text_height_pt: 648.0,
+        }
+    }
+}
+
+/// One block's slice on one page (a paragraph or table that
+/// splits across pages yields one span per page).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSpan {
+    pub block: usize,
+    /// First line (paragraph) or row (table) of the block on
+    /// this page, 0-based.
+    pub first_line: usize,
+    pub line_count: usize,
+    /// Offset from the top of the text area, points.
+    pub top_pt: f32,
+    pub height_pt: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pagination {
+    pub geometry: PageGeometry,
+    /// Spans per page, in order; always at least one page.
+    pub pages: Vec<Vec<PageSpan>>,
+    /// 1-based start page per block index.
+    pub block_page: Vec<usize>,
+}
+
+impl Pagination {
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+    pub fn page_of_block(&self, block: usize) -> usize {
+        self.block_page.get(block).copied().unwrap_or(1)
+    }
+    /// First block starting on 1-based `page` (thumbnail jump).
+    pub fn first_block_on_page(&self, page: usize) -> usize {
+        self.pages
+            .get(page.saturating_sub(1))
+            .and_then(|spans| spans.first())
+            .map(|span| span.block)
+            .unwrap_or(0)
+    }
+}
+
+/// Estimated advance width of `text` at `size_pt`. Factors are
+/// average-glyph fractions of the point size (narrow/wide/
+/// uppercase/digit classes); bold widens by 4%. This is the
+/// documented model metric — deterministic across hosts,
+/// unlike a platform font.
+pub fn model_text_width_pt(text: &str, size_pt: f32, bold: bool) -> f32 {
+    let mut units = 0.0f32;
+    for ch in text.chars() {
+        units += match ch {
+            ' ' => 0.28,
+            'i' | 'l' | 'j' | 't' | 'f' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' | '(' | ')'
+            | '[' | ']' => 0.30,
+            'm' | 'w' | 'M' | 'W' => 0.85,
+            'A'..='Z' => 0.68,
+            '0'..='9' => 0.55,
+            '-' => 0.36,
+            _ => 0.50,
+        };
+    }
+    units * size_pt * if bold { 1.04 } else { 1.0 }
+}
+
+/// Greedy word wrap under the model metric; a word wider than
+/// the line is split by characters. Returns line texts.
+fn model_wrap(text: &str, size_pt: f32, bold: bool, max_w: f32) -> Vec<String> {
+    let max_w = max_w.max(size_pt);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if model_text_width_pt(&candidate, size_pt, bold) <= max_w {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if model_text_width_pt(word, size_pt, bold) <= max_w {
+            line = word.to_string();
+        } else {
+            // Split an over-wide word by characters.
+            let mut chunk = String::new();
+            for ch in word.chars() {
+                let next = format!("{chunk}{ch}");
+                if model_text_width_pt(&next, size_pt, bold) > max_w && !chunk.is_empty() {
+                    lines.push(std::mem::take(&mut chunk));
+                    chunk = ch.to_string();
+                } else {
+                    chunk = next;
+                }
+            }
+            line = chunk;
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+/// One TOC line: indent, heading text, dot leaders to a
+/// fixed column, page number. Long headings truncate the
+/// leaders, never the page number.
+fn toc_line(level: u8, text: &str, page: usize) -> String {
+    let indent = "  ".repeat((level - 1) as usize);
+    let page = page.to_string();
+    let used = indent.chars().count() + text.chars().count() + 1 + page.chars().count();
+    let dots = 72usize.saturating_sub(used).max(3);
+    format!("{indent}{text} {} {page}", ".".repeat(dots))
+}
+
 /// Counts from [`Document::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DocumentStats {
@@ -739,46 +877,309 @@ impl Document {
             })
             .collect()
     }
-    /// TOC as indented plain text (two spaces per level past
-    /// the first), one entry per line. No page numbers: the
-    /// model has no true pagination, so inventing them would
-    /// be dishonest.
-    pub fn table_of_contents_text(&self) -> String {
-        self.table_of_contents()
+    /// Paginate under the model layout (Leap-29). Paragraphs
+    /// split across pages with widow/orphan control (a split
+    /// keeps at least two lines on each side when possible;
+    /// a short paragraph moves whole rather than stranding
+    /// one line), headings keep with
+    /// the next block's first lines, and tables split by row
+    /// (a repeated header row is not modelled). Space before
+    /// a heading is dropped at the top of a page.
+    pub fn paginate(&self, geometry: PageGeometry) -> Pagination {
+        // Per-block line/row heights and space-before.
+        struct BlockLayout {
+            line_heights: Vec<f32>,
+            space_before: f32,
+            space_after: f32,
+            keep_with_next: bool,
+        }
+        let layouts: Vec<BlockLayout> = self
+            .blocks
             .iter()
-            .map(|(_, level, text)| format!("{}{}", "  ".repeat((*level - 1) as usize), text))
+            .enumerate()
+            .map(|(bi, block)| match block {
+                Block::Para(para) => {
+                    let (base_pt, style_bold) = para.style.defaults();
+                    let indent = match para.list {
+                        ListKind::None => 0.0,
+                        _ => 20.0 + para.level as f32 * 14.0,
+                    } + if para.style == ParaStyle::Quote {
+                        14.0
+                    } else {
+                        0.0
+                    };
+                    // Wrap per run-size: use the largest run
+                    // size/boldness as the paragraph metric so
+                    // a styled run never under-counts lines.
+                    let size_pt = para
+                        .runs
+                        .iter()
+                        .map(|r| {
+                            if r.style.size_pt == 11.0 {
+                                base_pt
+                            } else {
+                                r.style.size_pt
+                            }
+                        })
+                        .fold(base_pt, f32::max);
+                    let bold = style_bold || para.runs.iter().any(|r| r.style.bold);
+                    let lines =
+                        model_wrap(&para.text(), size_pt, bold, geometry.text_width_pt - indent);
+                    BlockLayout {
+                        line_heights: vec![size_pt * 1.24; lines.len()],
+                        space_before: if bi == 0 {
+                            0.0
+                        } else {
+                            match para.style {
+                                ParaStyle::Heading1 => 14.0,
+                                ParaStyle::Heading2 => 12.0,
+                                ParaStyle::Heading3 => 10.0,
+                                ParaStyle::Title => 12.0,
+                                _ => 0.0,
+                            }
+                        },
+                        space_after: para.space_after_pt,
+                        keep_with_next: matches!(
+                            para.style,
+                            ParaStyle::Title
+                                | ParaStyle::Heading1
+                                | ParaStyle::Heading2
+                                | ParaStyle::Heading3
+                        ),
+                    }
+                }
+                Block::Table(table) => {
+                    let cols = table.cols().max(1);
+                    let weights: Vec<f32> = (0..cols)
+                        .map(|c| table.col_weights.get(c).copied().unwrap_or(1.0).max(0.05))
+                        .collect();
+                    let total_weight: f32 = weights.iter().sum();
+                    let row_heights = table
+                        .cells
+                        .iter()
+                        .map(|row| {
+                            let lines = row
+                                .iter()
+                                .enumerate()
+                                .map(|(c, cell)| {
+                                    let col_w =
+                                        geometry.text_width_pt * weights[c] / total_weight - 12.0;
+                                    model_wrap(cell, 11.0, false, col_w).len()
+                                })
+                                .max()
+                                .unwrap_or(1);
+                            lines as f32 * 11.0 * 1.24 + 8.0
+                        })
+                        .collect();
+                    BlockLayout {
+                        line_heights: row_heights,
+                        space_before: if bi == 0 { 0.0 } else { 6.0 },
+                        space_after: 6.0,
+                        keep_with_next: false,
+                    }
+                }
+            })
+            .collect();
+
+        let page_h = geometry.text_height_pt.max(48.0);
+        let mut pages: Vec<Vec<PageSpan>> = vec![Vec::new()];
+        let mut block_page = vec![1usize; self.blocks.len()];
+        let mut y = 0.0f32; // used height on the current page
+        for (bi, layout) in layouts.iter().enumerate() {
+            let total_lines = layout.line_heights.len();
+            let mut first = 0usize;
+            let mut started = false;
+            while first < total_lines {
+                let space_before = if y == 0.0 { 0.0 } else { layout.space_before };
+                // Heading keep-with-next: a heading that fits
+                // alone at the page bottom but leaves no room
+                // for the next block's first two lines (or its
+                // first row) moves to the next page.
+                if layout.keep_with_next && first == 0 && y > 0.0 {
+                    let own: f32 =
+                        layout.line_heights.iter().sum::<f32>() + space_before + layout.space_after;
+                    let next_need = layouts
+                        .get(bi + 1)
+                        .map(|next| {
+                            next.line_heights.iter().take(2).sum::<f32>() + next.space_before
+                        })
+                        .unwrap_or(0.0);
+                    if y + own <= page_h && y + own + next_need > page_h {
+                        pages.push(Vec::new());
+                        y = 0.0;
+                        continue;
+                    }
+                }
+                let avail = page_h - y - space_before;
+                // How many lines fit in the remaining space?
+                let mut fit = 0usize;
+                let mut used = 0.0f32;
+                while first + fit < total_lines && used + layout.line_heights[first + fit] <= avail
+                {
+                    used += layout.line_heights[first + fit];
+                    fit += 1;
+                }
+                if fit == 0 {
+                    if y == 0.0 {
+                        // A single line taller than the page:
+                        // place it anyway (overflow named by
+                        // the span height), never loop.
+                        fit = 1;
+                        used = layout.line_heights[first];
+                    } else {
+                        pages.push(Vec::new());
+                        y = 0.0;
+                        continue;
+                    }
+                }
+                let remaining_after = total_lines - (first + fit);
+                if remaining_after > 0 {
+                    // Widow/orphan: keep >= 2 lines on each
+                    // side of a split when possible.
+                    if remaining_after == 1 && fit >= 3 {
+                        // Widow: pull one line to the next page.
+                        fit -= 1;
+                        used -= layout.line_heights[first + fit];
+                    } else if y > 0.0 && fit == 1 && remaining_after >= 2 {
+                        // Orphan: move the whole start (or
+                        // continuation) to the next page.
+                        pages.push(Vec::new());
+                        y = 0.0;
+                        continue;
+                    } else if y > 0.0 && remaining_after == 1 && fit < 3 {
+                        // Short paragraph would strand a widow
+                        // line: move it whole when it fits on
+                        // one page.
+                        let whole: f32 =
+                            layout.line_heights[first..].iter().sum::<f32>() + space_before;
+                        if whole <= page_h {
+                            pages.push(Vec::new());
+                            y = 0.0;
+                            continue;
+                        }
+                    }
+                }
+                if !started {
+                    block_page[bi] = pages.len();
+                    started = true;
+                }
+                pages.last_mut().unwrap().push(PageSpan {
+                    block: bi,
+                    first_line: first,
+                    line_count: fit,
+                    top_pt: y + space_before,
+                    height_pt: used,
+                });
+                y += space_before + used;
+                first += fit;
+                if first < total_lines {
+                    pages.push(Vec::new());
+                    y = 0.0;
+                } else {
+                    y += layout.space_after;
+                    if y > page_h {
+                        // Space-after alone overflowed: the
+                        // next block starts a fresh page; do
+                        // not emit a trailing blank page here.
+                        y = page_h;
+                    }
+                }
+            }
+            if total_lines == 0 {
+                block_page[bi] = pages.len();
+            }
+        }
+        Pagination {
+            geometry,
+            pages,
+            block_page,
+        }
+    }
+
+    /// TOC entries with model-pagination page numbers
+    /// (Leap-29): (block, level, text, 1-based page).
+    pub fn table_of_contents_paged(&self) -> Vec<(usize, u8, String, usize)> {
+        let pagination = self.paginate(PageGeometry::default());
+        self.table_of_contents()
+            .into_iter()
+            .map(|(block, level, text)| {
+                let page = pagination.page_of_block(block);
+                (block, level, text, page)
+            })
+            .collect()
+    }
+
+    /// TOC as indented plain text with dot leaders and model
+    /// page numbers (Letter, 1-inch margins; see
+    /// [`PageGeometry`]).
+    pub fn table_of_contents_text(&self) -> String {
+        self.table_of_contents_paged()
+            .iter()
+            .map(|(_, level, text, page)| toc_line(*level, text, *page))
             .collect::<Vec<_>>()
             .join("\n")
     }
+
     /// Insert a generated TOC (a "Contents" Heading 1 plus one
-    /// Normal paragraph per entry, indented by level) at block
-    /// `at`, as one undo step. Returns entries inserted; 0 and
-    /// no change when the document has no headings. The TOC
-    /// paragraphs are ordinary text afterwards (no live field),
-    /// so re-running after edits is the refresh path.
+    /// Normal paragraph per entry with dot leaders and page
+    /// numbers) at block `at`, as one undo step. Page numbers
+    /// are iterated to a fixed point: inserting the TOC
+    /// itself shifts later headings, so the entry pages are
+    /// recomputed against a clone carrying the TOC until they
+    /// stop moving (bounded; the last computed pages win).
+    /// Returns entries inserted; 0 and no change when the
+    /// document has no headings. The TOC paragraphs are
+    /// ordinary text afterwards (no live field), so re-running
+    /// after edits is the refresh path.
     pub fn insert_table_of_contents(&mut self, at: usize) -> usize {
         let entries = self.table_of_contents();
         if entries.is_empty() {
             return 0;
         }
-        self.checkpoint();
         let at = at.min(self.blocks.len());
+        // Fixed-point page numbers.
+        let mut pages: Vec<usize> = self
+            .table_of_contents_paged()
+            .iter()
+            .map(|(_, _, _, page)| *page)
+            .collect();
+        for _ in 0..8 {
+            let mut probe = self.clone();
+            probe.insert_toc_blocks(at, &entries, &pages);
+            let pagination = probe.paginate(PageGeometry::default());
+            // Headings at/after `at` shifted by the TOC size.
+            let shift = entries.len() + 1;
+            let next: Vec<usize> = entries
+                .iter()
+                .map(|(block, _, _)| {
+                    let shifted = if *block >= at { block + shift } else { *block };
+                    pagination.page_of_block(shifted)
+                })
+                .collect();
+            if next == pages {
+                break;
+            }
+            pages = next;
+        }
+        self.checkpoint();
+        self.insert_toc_blocks(at, &entries, &pages);
+        entries.len()
+    }
+
+    fn insert_toc_blocks(&mut self, at: usize, entries: &[(usize, u8, String)], pages: &[usize]) {
         let mut blocks: Vec<Block> = Vec::with_capacity(entries.len() + 1);
         blocks.push(Block::Para(Paragraph::styled(
             "Contents",
             ParaStyle::Heading1,
         )));
-        for (_, level, text) in &entries {
-            let mut para =
-                Paragraph::new(format!("{}{}", "  ".repeat((*level - 1) as usize), text));
+        for ((_, level, text), page) in entries.iter().zip(pages.iter()) {
+            let mut para = Paragraph::new(toc_line(*level, text, *page));
             para.level = level - 1;
             blocks.push(Block::Para(para));
         }
-        let count = entries.len();
         for (offset, block) in blocks.into_iter().enumerate() {
             self.blocks.insert(at + offset, block);
         }
-        count
     }
     /// Document statistics for a status bar / properties panel.
     /// Sentences split on `.`/`!`/`?` runs followed by space or
@@ -1471,7 +1872,10 @@ mod tests {
         assert_eq!(toc.len(), 2);
         assert_eq!(toc[0].1, 1);
         assert_eq!(toc[1], (4, 2, "Details".to_string()));
-        assert_eq!(doc.table_of_contents_text(), "Intro\n  Details");
+        let toc_text = doc.table_of_contents_text();
+        assert!(toc_text.starts_with("Intro "), "{toc_text}");
+        assert!(toc_text.contains("Details"), "{toc_text}");
+        assert!(toc_text.trim_end().ends_with('1'), "{toc_text}");
         let st = doc.stats();
         assert_eq!(st.headings, 3);
         assert_eq!(st.titles, 1);
@@ -1486,5 +1890,105 @@ mod tests {
         assert_eq!(doc.blocks.len(), before);
         let empty = Document::new("x");
         assert_eq!(empty.stats().reading_minutes, 0);
+    }
+    #[test]
+    fn pagination_pages_toc_and_keep_rules() {
+        // A long document paginates to several pages and TOC
+        // page numbers match the pagination of the document
+        // carrying the inserted TOC (fixed point).
+        let mut doc = Document::new("Long");
+        doc.append_para(Paragraph::styled("Long", ParaStyle::Title));
+        for section in 0..6 {
+            doc.append_para(Paragraph::styled(
+                format!("Section {section}"),
+                ParaStyle::Heading1,
+            ));
+            for _ in 0..14 {
+                doc.append_para(Paragraph::new(
+                    "The quick brown fox jumps over the lazy dog near the river bank. \
+                     Pack my box with five dozen liquor jugs before the show starts.",
+                ));
+            }
+        }
+        let pagination = doc.paginate(PageGeometry::default());
+        assert!(pagination.page_count() >= 3, "{}", pagination.page_count());
+        let paged = doc.table_of_contents_paged();
+        assert_eq!(paged.len(), 6);
+        assert_eq!(paged[0].3, 1);
+        assert!(paged.windows(2).all(|w| w[0].3 <= w[1].3));
+        assert!(paged[5].3 >= 3, "{paged:?}");
+        // Insert at the top: entry pages must equal the pages
+        // the headings land on afterwards.
+        let inserted = doc.insert_table_of_contents(1);
+        assert_eq!(inserted, 6);
+        let after = doc.paginate(PageGeometry::default());
+        for (i, entry) in (0..6).enumerate() {
+            let line = doc.para(2 + i).unwrap().text();
+            let page: usize = line.rsplit(' ').next().unwrap().parse().unwrap();
+            // Heading block: default empty block + Title,
+            // shifted by the 7 TOC blocks, 15 blocks/section.
+            let heading_block = 2 + 7 + entry * 15;
+            assert_eq!(
+                page,
+                after.page_of_block(heading_block),
+                "entry {i}: {line}"
+            );
+        }
+        // Empty document is one page, block 0 page 1.
+        let empty = Document::new("x");
+        assert_eq!(empty.paginate(PageGeometry::default()).page_count(), 1);
+    }
+
+    #[test]
+    fn pagination_widow_orphan_and_heading_keep() {
+        // 11pt * 1.24 = 13.64pt per body line. The first
+        // paragraph wraps to 7 lines (+6pt space after =
+        // 101.48pt); at 141.4pt the short second paragraph
+        // (3 lines) would split 2/1, stranding a widow.
+        let geo = PageGeometry {
+            text_width_pt: 468.0,
+            text_height_pt: 13.64 * 10.0 + 5.0,
+        };
+        let line = "word ".repeat(12); // one model line at 468pt
+        let mut doc = Document::new("W");
+        doc.blocks.clear();
+        // Long paragraph, then a short one that would split
+        // with a stranded line: it must move whole to page 2.
+        doc.blocks.push(Block::Para(Paragraph::new(
+            (0..9).map(|_| line.trim()).collect::<Vec<_>>().join(" "),
+        )));
+        doc.blocks.push(Block::Para(Paragraph::new(
+            (0..4).map(|_| line.trim()).collect::<Vec<_>>().join(" "),
+        )));
+        let pagination = doc.paginate(geo);
+        assert_eq!(pagination.page_of_block(0), 1);
+        assert_eq!(pagination.page_of_block(1), 2, "{pagination:?}");
+        // Heading at a page bottom keeps with the next
+        // block: at 150pt the heading fits alone after the
+        // first paragraph but leaves no room for the next
+        // block's first two lines, so it moves with it.
+        let geo = PageGeometry {
+            text_width_pt: 468.0,
+            text_height_pt: 150.0,
+        };
+        let mut doc2 = Document::new("H");
+        doc2.blocks.clear();
+        doc2.blocks.push(Block::Para(Paragraph::new(
+            (0..9).map(|_| line.trim()).collect::<Vec<_>>().join(" "),
+        )));
+        doc2.blocks.push(Block::Para(Paragraph::styled(
+            "Late heading",
+            ParaStyle::Heading1,
+        )));
+        doc2.blocks.push(Block::Para(Paragraph::new(
+            (0..3).map(|_| line.trim()).collect::<Vec<_>>().join(" "),
+        )));
+        let pagination2 = doc2.paginate(geo);
+        assert_eq!(pagination2.page_of_block(1), 2, "{pagination2:?}");
+        assert_eq!(
+            pagination2.page_of_block(1),
+            pagination2.page_of_block(2),
+            "{pagination2:?}"
+        );
     }
 }

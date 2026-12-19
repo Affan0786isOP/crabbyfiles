@@ -412,8 +412,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-28: timeline report lines carry paths;
                 // daemon/orchestration rows carry job ids and
                 // schedule state; repair plan carries paths.
+                // Leap-29: shared-store plans carry job ids,
+                // store/job paths and chunk hashes.
                 | "timeline_report" | "daemon_status"
                 | "orchestration_plan" | "plan_repair"
+                | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
             // Leap-28: remote URLs/source label, import
@@ -10277,6 +10280,21 @@ impl SemanticApp for BackupApp {
                     &[("job_id", "string", true), ("snapshot_id", "string", true)],
                 ),
                 destructive("execute_repair", &[]),
+                // Leap-29: shared-store migration/GC bus wiring.
+                // Plans are stateful (facade stores the exact
+                // fingerprint); executes are destructive and
+                // confirmation-gated, with approver plan text
+                // naming jobs/store/fingerprint (and retire).
+                stateful(
+                    "plan_shared_store",
+                    &[("job_ids", "array", true), ("shared_store", "string", true)],
+                ),
+                destructive("execute_shared_store", &[("retire", "boolean", false)]),
+                stateful(
+                    "plan_shared_gc",
+                    &[("job_ids", "array", true), ("shared_store", "string", true)],
+                ),
+                destructive("execute_shared_gc", &[]),
                 verb(
                     "compare",
                     false,
@@ -10489,7 +10507,7 @@ impl SemanticApp for BackupApp {
             ],
         )
     }
-    fn plan(&mut self, action: &str, _args: &Json) -> Result<String, BusError> {
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
         // `execute_restore*` takes no arguments: the plan text
         // is the only thing binding approval to the pending
         // restore, so it names the exact snapshot, target,
@@ -10530,6 +10548,25 @@ impl SemanticApp for BackupApp {
                     p.unrecoverable_total
                 ),
                 None => "Repair: no pending plan (execute will refuse)".to_string(),
+            },
+            "execute_shared_store" => match self.api.pending_shared_store_summary() {
+                Some(p) => format!(
+                    "Migrate jobs [{}] to shared chunk store {} (plan fingerprint {}; retire per-job copies: {}; engine re-plans under every job lock and refuses a changed inventory)",
+                    p.job_ids.join(", "),
+                    p.shared_store.display(),
+                    p.fingerprint,
+                    opt_bool(args, "retire", false)
+                ),
+                None => "Shared-store migration: no pending plan (execute will refuse)".to_string(),
+            },
+            "execute_shared_gc" => match self.api.pending_shared_gc_summary() {
+                Some(p) => format!(
+                    "Collect shared chunk store {} for jobs [{}] (plan fingerprint {}; only union-unreferenced chunks are deleted, referenced/corrupt/unrecognized entries are kept)",
+                    p.shared_store.display(),
+                    p.job_ids.join(", "),
+                    p.fingerprint
+                ),
+                None => "Shared-store GC: no pending plan (execute will refuse)".to_string(),
             },
             other => format!("backup.{other}"),
         })
@@ -11882,6 +11919,268 @@ impl SemanticApp for BackupApp {
                     "repaired bytes match manifest hashes; unlisted content was not deleted; no undo",
                 )
             }
+            "plan_shared_store" => {
+                let job_ids = str_arr(args, "job_ids")?;
+                let shared_store = PathBuf::from(arg_str(args, "shared_store")?);
+                let plan = self
+                    .api
+                    .plan_shared_store(&job_ids, &shared_store, now)
+                    .map_err(classify)?;
+                let jobs: Vec<Json> = plan
+                    .jobs
+                    .iter()
+                    .map(|j| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&j.job_id)),
+                            ("snapshots", Json::Num(j.snapshots as f64)),
+                            ("unique_chunks", Json::Num(j.unique_chunks as f64)),
+                            ("stored_bytes", Json::Num(j.stored_bytes as f64)),
+                            ("shared_chunks", Json::Num(j.shared_chunks as f64)),
+                            ("shared_bytes", Json::Num(j.shared_bytes as f64)),
+                            ("exclusive_bytes", Json::Num(j.exclusive_bytes as f64)),
+                            ("reclaimable_bytes", Json::Num(j.reclaimable_bytes as f64)),
+                            ("legacy_files", Json::Num(j.legacy_files as f64)),
+                            ("legacy_bytes", Json::Num(j.legacy_bytes as f64)),
+                        ])
+                    })
+                    .collect();
+                let top_shared: Vec<Json> = plan
+                    .top_shared
+                    .iter()
+                    .map(|(hash, len, holders)| {
+                        Json::obj(vec![
+                            ("sha256_hex", Json::s(hash)),
+                            ("len", Json::Num(f64::from(*len))),
+                            ("holding_jobs", Json::Num(*holders as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("job_ids", strs_json(&job_ids)),
+                    (
+                        "shared_store",
+                        Json::s(shared_store.to_string_lossy()),
+                    ),
+                    ("verdict", Json::s(format!("{:?}", plan.verdict))),
+                    ("summary", Json::s(plan.summary())),
+                    ("jobs", Json::Arr(jobs)),
+                    ("stored_bytes", Json::Num(plan.stored_bytes as f64)),
+                    (
+                        "shared_store_bytes",
+                        Json::Num(plan.shared_store_bytes as f64),
+                    ),
+                    (
+                        "shared_store_chunks",
+                        Json::Num(plan.shared_store_chunks as f64),
+                    ),
+                    ("saving_bytes", Json::Num(plan.saving_bytes as f64)),
+                    (
+                        "saving_basis_points",
+                        Json::Num(f64::from(plan.saving_basis_points)),
+                    ),
+                    (
+                        "cross_job_chunks",
+                        Json::Num(plan.cross_job_chunks as f64),
+                    ),
+                    (
+                        "cross_job_bytes",
+                        Json::Num(plan.cross_job_bytes as f64),
+                    ),
+                    ("top_shared", Json::Arr(top_shared)),
+                    ("legacy_files", Json::Num(plan.legacy_files as f64)),
+                    ("legacy_bytes", Json::Num(plan.legacy_bytes as f64)),
+                    ("steps", Json::Num(plan.steps.len() as f64)),
+                    (
+                        "blockers",
+                        strs_json(&plan.blockers[..plan.blockers.len().min(1_000)]),
+                    ),
+                    ("blockers_total", Json::Num(plan.blockers.len() as f64)),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    (
+                        "note",
+                        Json::s(
+                            "plan only, nothing copied, repointed or deleted; execute_shared_store runs the pending plan once",
+                        ),
+                    ),
+                ]))
+            }
+            "execute_shared_store" => {
+                let retire = opt_bool(args, "retire", false);
+                let report = self
+                    .api
+                    .execute_shared_store(confirmed, retire, now)
+                    .map_err(classify)?;
+                let jobs: Vec<Json> = report
+                    .jobs
+                    .iter()
+                    .map(|j| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&j.job_id)),
+                            ("snapshots", Json::Num(j.snapshots as f64)),
+                            ("repointed", Json::Bool(j.repointed)),
+                            ("retired_chunks", Json::Num(j.retired_chunks as f64)),
+                            ("retired_bytes", Json::Num(j.retired_bytes as f64)),
+                            (
+                                "kept_reason",
+                                j.kept_reason.as_deref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![
+                        ("fingerprint", Json::s(&report.fingerprint)),
+                        (
+                            "shared_store",
+                            Json::s(report.shared_store.to_string_lossy()),
+                        ),
+                        ("retire_requested", Json::Bool(retire)),
+                        ("union_chunks", Json::Num(report.union_chunks as f64)),
+                        ("union_bytes", Json::Num(report.union_bytes as f64)),
+                        (
+                            "copied_chunks",
+                            Json::Num(report.copied_chunks as f64),
+                        ),
+                        ("copied_bytes", Json::Num(report.copied_bytes as f64)),
+                        (
+                            "already_present_chunks",
+                            Json::Num(report.already_present_chunks as f64),
+                        ),
+                        ("saving_bytes", Json::Num(report.saving_bytes as f64)),
+                        ("jobs", Json::Arr(jobs)),
+                        ("summary", Json::s(report.summary())),
+                    ]),
+                    "jobs repointed only after the shared store verified; per-job copies retired only when requested, granted and post-repoint verify was healthy; no undo",
+                )
+            }
+            "plan_shared_gc" => {
+                let job_ids = str_arr(args, "job_ids")?;
+                let shared_store = PathBuf::from(arg_str(args, "shared_store")?);
+                let plan = self
+                    .api
+                    .plan_shared_gc(&job_ids, &shared_store, now)
+                    .map_err(classify)?;
+                let unreferenced: Vec<Json> = plan
+                    .unreferenced
+                    .iter()
+                    .map(|c| {
+                        Json::obj(vec![
+                            ("sha256_hex", Json::s(&c.sha256_hex)),
+                            ("len", Json::Num(c.len as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    (
+                        "shared_store",
+                        Json::s(plan.shared_store.to_string_lossy()),
+                    ),
+                    ("job_ids", strs_json(&plan.job_ids)),
+                    (
+                        "job_dirs",
+                        Json::Arr(
+                            plan.job_dirs
+                                .iter()
+                                .map(|d| Json::s(d.to_string_lossy()))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "snapshots_scanned",
+                        Json::Num(plan.snapshots_scanned as f64),
+                    ),
+                    (
+                        "referenced_chunks",
+                        Json::Num(plan.referenced_chunks as f64),
+                    ),
+                    (
+                        "referenced_bytes",
+                        Json::Num(plan.referenced_bytes as f64),
+                    ),
+                    (
+                        "missing_referenced",
+                        strs_json(&plan.missing_referenced),
+                    ),
+                    (
+                        "missing_referenced_total",
+                        Json::Num(
+                            plan.missing_referenced_total
+                                .max(plan.missing_referenced.len())
+                                as f64,
+                        ),
+                    ),
+                    (
+                        "corrupt_referenced",
+                        strs_json(&plan.corrupt_referenced),
+                    ),
+                    (
+                        "corrupt_referenced_total",
+                        Json::Num(
+                            plan.corrupt_referenced_total
+                                .max(plan.corrupt_referenced.len())
+                                as f64,
+                        ),
+                    ),
+                    ("unreferenced", Json::Arr(unreferenced)),
+                    (
+                        "unreferenced_total",
+                        Json::Num(
+                            plan.unreferenced_total.max(plan.unreferenced.len()) as f64,
+                        ),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(plan.reclaimable_bytes as f64),
+                    ),
+                    ("invalid_entries", strs_json(&plan.invalid_entries)),
+                    (
+                        "invalid_entries_total",
+                        Json::Num(
+                            plan.invalid_entries_total
+                                .max(plan.invalid_entries.len())
+                                as f64,
+                        ),
+                    ),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    ("summary", Json::s(plan.summary())),
+                    (
+                        "note",
+                        Json::s(
+                            "plan only, nothing deleted; lists are bounded, totals exact; execute_shared_gc runs the pending plan once",
+                        ),
+                    ),
+                ]))
+            }
+            "execute_shared_gc" => {
+                let report = self
+                    .api
+                    .execute_shared_gc(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("fingerprint", Json::s(&report.fingerprint)),
+                        (
+                            "deleted_chunks",
+                            Json::Num(report.deleted_chunks as f64),
+                        ),
+                        (
+                            "reclaimed_bytes",
+                            Json::Num(report.reclaimed_bytes as f64),
+                        ),
+                        ("kept_chunks", Json::Num(report.kept_chunks as f64)),
+                        (
+                            "missing_referenced",
+                            Json::Num(report.missing_referenced as f64),
+                        ),
+                        (
+                            "corrupt_referenced",
+                            Json::Num(report.corrupt_referenced as f64),
+                        ),
+                        ("summary", Json::s(report.summary())),
+                    ]),
+                    "only union-unreferenced chunks deleted after a fresh locked re-plan; referenced, corrupt and unrecognized entries kept; no undo",
+                )
+            }
             "inspect_bundle" => {
                 let bundle = PathBuf::from(arg_str(args, "bundle")?);
                 let info = self.api.inspect_bundle(&bundle, now).map_err(classify)?;
@@ -12000,6 +12299,21 @@ impl SemanticApp for BackupApp {
                         ),
                         ("copied_files", Json::Num(report.copied_files as f64)),
                         ("copied_bytes", Json::Num(report.copied_bytes as f64)),
+                        ("new_chunks", Json::Num(report.new_chunks as f64)),
+                        ("reused_chunks", Json::Num(report.reused_chunks as f64)),
+                        ("new_chunk_bytes", Json::Num(report.new_chunk_bytes as f64)),
+                        (
+                            "stored_chunk_bytes",
+                            Json::Num(report.stored_chunk_bytes as f64),
+                        ),
+                        (
+                            "compression_saved_bytes",
+                            Json::Num(report.compression_saved_bytes as f64),
+                        ),
+                        (
+                            "reused_chunk_bytes",
+                            Json::Num(report.reused_chunk_bytes as f64),
+                        ),
                         (
                             "fully_deduped_files",
                             Json::Num(report.fully_deduped_files as f64),
@@ -14054,6 +14368,122 @@ mod pdf_leap3_bus_tests {
         );
         assert_eq!(done.result.get("removed").and_then(Json::as_u64), Some(1));
         assert!(out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backup_leap29_shared_bus_tests {
+    use super::*;
+
+    #[test]
+    fn shared_store_verbs_described_planned_and_executed() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-agent-backup-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared_text = "shared quarterly report body. ".repeat(3000);
+        let mut jobs = Vec::new();
+        for name in ["Alpha", "Beta"] {
+            let source = dir.join(format!("src-{name}"));
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(source.join("report.txt"), &shared_text).unwrap();
+            let job =
+                crabby_backup::BackupJob::new(name, vec![source], dir.join(format!("dest-{name}")));
+            crabby_backup::run_backup(&job, 1_767_744_000).unwrap();
+            jobs.push(job);
+        }
+        let job_ids: Vec<String> = jobs.iter().map(|j| j.id.clone()).collect();
+        let shared_store = dir.join("shared-chunks");
+        let mut app = BackupApp::new(jobs, true, true);
+        let descriptors = app.descriptors();
+        for verb in [
+            "plan_shared_store",
+            "execute_shared_store",
+            "plan_shared_gc",
+            "execute_shared_gc",
+        ] {
+            let d = descriptors
+                .iter()
+                .find(|d| d.id == format!("backup.{verb}"))
+                .unwrap_or_else(|| panic!("descriptor backup.{verb}"));
+            if verb.starts_with("plan_") {
+                assert!(d.sensitive, "backup.{verb} carries paths/hashes");
+            } else {
+                assert!(d.mutates && d.requires_confirmation, "backup.{verb}");
+            }
+        }
+        let now = 1_767_744_100i64;
+        let plan_args = Json::obj(vec![
+            (
+                "job_ids",
+                Json::Arr(job_ids.iter().map(|id| Json::s(id)).collect()),
+            ),
+            ("shared_store", Json::s(shared_store.to_string_lossy())),
+        ]);
+        let plan = app
+            .call("plan_shared_store", &plan_args, false, now)
+            .unwrap();
+        let fingerprint = plan
+            .result
+            .get("fingerprint")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_string();
+        assert!(!fingerprint.is_empty());
+        assert!(!shared_store.exists(), "plan writes nothing");
+        // Approver text binds jobs, store, fingerprint, retire.
+        let text = app
+            .plan(
+                "execute_shared_store",
+                &Json::obj(vec![("retire", Json::Bool(true))]),
+            )
+            .unwrap();
+        assert!(text.contains(&fingerprint), "{text}");
+        assert!(text.contains("retire per-job copies: true"), "{text}");
+        // Unconfirmed execute refuses and keeps the pending plan.
+        assert!(app
+            .call(
+                "execute_shared_store",
+                &Json::obj(vec![("retire", Json::Bool(true))]),
+                false,
+                now,
+            )
+            .is_err());
+        let done = app
+            .call(
+                "execute_shared_store",
+                &Json::obj(vec![("retire", Json::Bool(true))]),
+                true,
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            done.result.get("fingerprint").and_then(Json::as_str),
+            Some(fingerprint.as_str())
+        );
+        for name in ["Alpha", "Beta"] {
+            let marker = dir
+                .join(format!("dest-{name}"))
+                .join(name.to_ascii_lowercase())
+                .join("shared-store.txt");
+            assert!(marker.is_file(), "{}", marker.display());
+        }
+        // GC over the migrated store: nothing unreferenced.
+        let gc_plan = app.call("plan_shared_gc", &plan_args, false, now).unwrap();
+        assert_eq!(
+            gc_plan
+                .result
+                .get("unreferenced_total")
+                .and_then(Json::as_u64),
+            Some(0)
+        );
+        let gc = app
+            .call("execute_shared_gc", &Json::obj(vec![]), true, now)
+            .unwrap();
+        assert_eq!(
+            gc.result.get("deleted_chunks").and_then(Json::as_u64),
+            Some(0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -676,6 +676,14 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "État de l'appareil vérifié (lecture seule). Échap ferme.",
         "Gerätezustand geprüft (nur Lesen). Esc schließt.",
     ),
+    ("artifact_open", "Install from file...", "Instalar desde archivo...", "Installer depuis un fichier...", "Aus Datei installieren..."),
+    ("artifact_title", "Install from a local artifact file", "Instalar desde un archivo local", "Installer depuis un fichier local", "Aus lokaler Artefaktdatei installieren"),
+    ("artifact_path_label", "Artifact file path (type to filter Downloads, click or Up/Down)", "Ruta del archivo (escribe para filtrar Descargas, clic o flechas)", "Chemin du fichier (tapez pour filtrer Téléchargements, clic ou flèches)", "Dateipfad (tippen filtert Downloads, Klick oder Pfeile)"),
+    ("artifact_note", "The file must match the signature-verified manifest entry exactly (size and SHA-256). Nothing installs until you verify, then confirm. The artifact is never executed.", "El archivo debe coincidir exactamente con el manifiesto verificado (tamaño y SHA-256). Nada se instala hasta verificar y confirmar. El artefacto nunca se ejecuta.", "Le fichier doit correspondre exactement au manifeste vérifié (taille et SHA-256). Rien ne s'installe avant vérification puis confirmation. L'artefact n'est jamais exécuté.", "Die Datei muss exakt zum signaturgeprüften Manifest passen (Größe und SHA-256). Nichts installiert sich vor Prüfen und Bestätigen. Das Artefakt wird nie ausgeführt."),
+    ("artifact_verify", "Verify file", "Verificar archivo", "Vérifier le fichier", "Datei prüfen"),
+    ("artifact_confirm", "Confirm install", "Confirmar instalación", "Confirmer l'installation", "Installation bestätigen"),
+    ("artifact_pick_none", "No file in Downloads matches. Type a full path instead.", "Ningún archivo en Descargas coincide. Escribe la ruta completa.", "Aucun fichier dans Téléchargements ne correspond. Tapez le chemin complet.", "Keine Datei in Downloads passt. Vollständigen Pfad eingeben."),
+    ("artifact_open_status", "Artifact picker open. Verify first; nothing installs until you confirm.", "Selector abierto. Verifica primero; nada se instala hasta confirmar.", "Sélecteur ouvert. Vérifiez d'abord ; rien ne s'installe avant confirmation.", "Artefakt-Auswahl offen. Zuerst prüfen; nichts installiert sich vor Bestätigung."),
 ];
 
 /// Translate a catalog key. Unknown keys return the key itself

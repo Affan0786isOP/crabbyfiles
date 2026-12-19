@@ -536,6 +536,31 @@ fn main() {
         app.sheet.selected = at(5, 1);
         app.begin_dv_picker();
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("contents") {
+        // Screenshot QA: a multi-page demo Writer document with
+        // an inserted table of contents. The TOC dot leaders,
+        // navigation page numbers, page count and thumbnails
+        // all come from the Leap-29 model pagination engine.
+        app.mode = AppMode::Writer;
+        app.ribbon_tab = 1;
+        let body = "Model pagination estimates line breaks from documented character widths, keeps headings with the following paragraph, and applies widow and orphan control before a table of contents page number is printed. "
+            .repeat(18);
+        for heading in ["Pagination model", "Contents and navigation"] {
+            app.doc.blocks.push(crabby_office::Block::Para(
+                crabby_office::Paragraph::styled(
+                    heading,
+                    crabby_office::writer::ParaStyle::Heading1,
+                ),
+            ));
+            app.doc
+                .blocks
+                .push(crabby_office::Block::Para(crabby_office::Paragraph::new(
+                    &body,
+                )));
+        }
+        app.writer_block = 1;
+        app.insert_contents();
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
         app.activate("act:new");

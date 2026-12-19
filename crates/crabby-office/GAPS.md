@@ -415,8 +415,7 @@ external dependencies, no telemetry):
   FLOOR.MATH/ISFORMULA/FORMULATEXT/CONCAT carry `_xlfn.` in
   .xlsx and strip back on import; MOD now takes the divisor's
   sign as in Excel). Writer gained table-of-contents
-  generation/insertion (no page numbers — no true pagination)
-  and document statistics (words/chars/sentences/reading and
+  generation/insertion and document statistics (words/chars/sentences/reading and
   speaking minutes). Slides gained deck-wide find/replace
   (shape text + notes, one undo step) and a presenter timing
   plan from notes word counts. Leap-27 wires the GUI:
@@ -431,6 +430,17 @@ external dependencies, no telemetry):
   `office.sheets_pivot`; reads are sensitive, writes are
   confirmation-gated and audited, catalog pin measured on
   the bos-next12 base (730 measured on base, stale 691 pin corrected, + 16 BOS verbs = 746).
+  Leap-29 adds deterministic model pagination for Writer:
+  US Letter, 1-inch margins, documented glyph-class width
+  estimates, greedy wrap, heading space/keep-with-next,
+  widow/orphan control and row-wise table splits. TOC
+  entries and navigation headings carry model page numbers;
+  inserted TOC lines use dot leaders and iterate to a fixed
+  point because the TOC itself shifts later headings. This
+  is explicitly not print/PDF pagination: real font metrics,
+  printer output and repeated table headers are not modelled,
+  and the inserted TOC remains ordinary text refreshed by
+  re-running Contents.
   ROW()/COLUMN() with no argument and bracket-relative R1C1
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
@@ -669,9 +679,11 @@ What does **not** exist — no compatibility is claimed:
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
   check, no images, no headers/footers beyond the drawn hints,
-  no true pagination engine (page count/thumbnails are computed
-  from laid-out block heights, but pages do not break the text
-  flow), no print/PDF export, no track changes or comments.
+  no print-fidelity pagination or print/PDF export (Leap-29
+  page count, current page, thumbnails, navigation and TOC
+  page numbers come from the model pagination engine above,
+  while the editing canvas remains a scrolling block flow),
+  no track changes or comments.
   Find and Replace are wired (Ctrl+F / Ctrl+H, two-field
   replace-all prompt with match count, one undo step).
 - Sheets cross-sheet formulas landed in Leap-23 (below);

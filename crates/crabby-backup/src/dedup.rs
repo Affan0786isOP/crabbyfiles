@@ -42,9 +42,18 @@
 //!   filesystem's call (ext4/APFS yes; NTFS needs a sparse flag
 //!   std cannot set, tmpfs stores pages either way), and holes
 //!   are chunk-granular (16-256 KiB), not extent-exact.
-//! - Chunks are plain (not encrypted, not compressed), like the
-//!   snapshot folders before them; `.crabenc` remains the
-//!   encryption layer for exports.
+//! - Chunks are not encrypted; `.crabenc` remains the
+//!   encryption layer for exports. Leap-29: a chunk whose
+//!   bytes compress smaller is stored as a `CRABCK1` container
+//!   (own LZ77 token stream, header carries the plain length);
+//!   incompressible and all-zero chunks stay plain (zero chunks
+//!   sparse). The chunk name is always the SHA-256 of the
+//!   *plain* bytes and every reader decodes through
+//!   [`read_chunk_plain`], so manifests, bundles and shared
+//!   stores keep carrying plain chunk identity; a pre-Leap-29
+//!   plain chunk reads exactly as before, and a compressed
+//!   chunk read by a pre-Leap-29 reader fails its hash check
+//!   closed instead of restoring wrong bytes.
 //! - Chunk existence is trusted by size at ingest time (a present
 //!   chunk with the right length is reused without re-hashing);
 //!   [`crate::verify_snapshot`] re-hashes every chunk, which is
@@ -213,33 +222,248 @@ pub fn store_for_snapshot(snapshot_dir: &Path) -> Option<PathBuf> {
 pub struct IngestStats {
     pub new_chunks: usize,
     pub reused_chunks: usize,
+    /// Plain bytes of newly written chunks.
     pub new_bytes: u64,
     pub reused_bytes: u64,
+    /// Bytes actually written for new chunks (Leap-29
+    /// compression: <= `new_bytes`, equal when nothing
+    /// compressed smaller).
+    pub stored_new_bytes: u64,
+    /// `new_bytes - stored_new_bytes`: what compression saved
+    /// on newly written chunks this ingest.
+    pub compression_saved_bytes: u64,
 }
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// Store one chunk if absent. A present chunk must be a regular
-/// non-symlink file of exactly the chunk length; anything else is
-/// a corrupt store and is reported, never silently overwritten
-/// (overwriting could mask the corruption verify should catch).
-/// Returns true when the chunk was newly written.
-fn store_chunk(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<bool> {
+/// Leap-29 compressed-chunk container magic. A stored chunk
+/// file is either the plain bytes (legacy, incompressible, or
+/// all-zero sparse) or `CRABCK1\0` + u32-LE plain length + an
+/// LZ77 token stream that is strictly smaller than the plain
+/// bytes. The file name stays the plain bytes' SHA-256.
+pub const CHUNK_CONTAINER_MAGIC: &[u8; 8] = b"CRABCK1\0";
+const CHUNK_CONTAINER_HEADER: usize = 12;
+/// Below this a container header cannot pay for itself.
+const COMPRESS_MIN_LEN: usize = 1024;
+
+/// Encode plain chunk bytes for storage: the container when it
+/// is strictly smaller, otherwise the plain bytes unchanged.
+/// All-zero chunks stay plain so they can be stored sparse.
+pub fn encode_chunk_for_store(chunk: &[u8]) -> Vec<u8> {
+    // Oversized input is not a chunk this store can name in a
+    // container (plain length is u32 and chunks are bounded by
+    // CHUNK_MAX_LEN); return it plain rather than truncating.
+    if chunk.len() < COMPRESS_MIN_LEN
+        || chunk.len() > CHUNK_MAX_LEN
+        || chunk.iter().all(|&b| b == 0)
+    {
+        return chunk.to_vec();
+    }
+    let payload = lz_compress(chunk);
+    if payload.len() + CHUNK_CONTAINER_HEADER >= chunk.len() {
+        return chunk.to_vec();
+    }
+    let mut out = Vec::with_capacity(CHUNK_CONTAINER_HEADER + payload.len());
+    out.extend_from_slice(CHUNK_CONTAINER_MAGIC);
+    out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+/// Decode a stored chunk file back to plain bytes, verifying
+/// length and SHA-256 against the chunk name. Plain files are
+/// recognised by exact length + hash first, so a plain chunk
+/// that happens to start with the container magic still reads
+/// as itself; anything else must be a well-formed container
+/// whose decoded bytes hash to the name. `None` is corrupt.
+pub fn decode_stored_chunk(raw: &[u8], sha256_hex: &str, plain_len: u32) -> Option<Vec<u8>> {
+    if raw.len() == plain_len as usize
+        && hex(&foundation::crypto::sha256(raw)) == sha256_hex.to_ascii_lowercase()
+    {
+        return Some(raw.to_vec());
+    }
+    if raw.len() >= plain_len as usize
+        || raw.len() < CHUNK_CONTAINER_HEADER
+        || &raw[..8] != CHUNK_CONTAINER_MAGIC
+        || u32::from_le_bytes(raw[8..12].try_into().ok()?) != plain_len
+    {
+        return None;
+    }
+    let plain = lz_decompress(&raw[CHUNK_CONTAINER_HEADER..], plain_len as usize)?;
+    if hex(&foundation::crypto::sha256(&plain)) != sha256_hex.to_ascii_lowercase() {
+        return None;
+    }
+    Some(plain)
+}
+
+/// LZ77 token stream: tag < 128 is a literal run of tag+1
+/// bytes; tag >= 128 is a match of (tag-128)+4 bytes at the
+/// u16-LE offset-1 that follows (offset 1..=65536 back).
+fn lz_compress(data: &[u8]) -> Vec<u8> {
+    const HASH_BITS: u32 = 15;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    fn hash4(data: &[u8], at: usize) -> usize {
+        let v = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+    }
+    let mut table = vec![usize::MAX; HASH_SIZE];
+    let mut out = Vec::with_capacity(data.len() / 2);
+    let mut literal_start = 0usize;
+    let mut i = 0usize;
+    let flush_literals = |out: &mut Vec<u8>, from: usize, to: usize| {
+        let mut at = from;
+        while at < to {
+            let run = (to - at).min(128);
+            out.push((run - 1) as u8);
+            out.extend_from_slice(&data[at..at + run]);
+            at += run;
+        }
+    };
+    while i + 4 <= data.len() {
+        let h = hash4(data, i);
+        let candidate = table[h];
+        table[h] = i;
+        if candidate != usize::MAX
+            && candidate < i
+            && i - candidate <= 65536
+            && data[candidate..candidate + 4] == data[i..i + 4]
+        {
+            let max_len = (data.len() - i).min(131);
+            let mut len = 4usize;
+            while len < max_len && data[candidate + len] == data[i + len] {
+                len += 1;
+            }
+            flush_literals(&mut out, literal_start, i);
+            out.push((128 + (len - 4)) as u8);
+            out.extend_from_slice(&((i - candidate - 1) as u16).to_le_bytes());
+            // Index the tail of the match so following matches
+            // can anchor inside it.
+            let end = i + len;
+            let mut j = i + 1;
+            while j + 4 <= end.min(data.len()) {
+                table[hash4(data, j)] = j;
+                j += 1;
+            }
+            i = end;
+            literal_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    flush_literals(&mut out, literal_start, data.len());
+    out
+}
+
+fn lz_decompress(payload: &[u8], plain_len: usize) -> Option<Vec<u8>> {
+    if plain_len > CHUNK_MAX_LEN {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(plain_len);
+    let mut at = 0usize;
+    while at < payload.len() {
+        let tag = payload[at];
+        at += 1;
+        if tag < 128 {
+            let run = tag as usize + 1;
+            if at + run > payload.len() || out.len() + run > plain_len {
+                return None;
+            }
+            out.extend_from_slice(&payload[at..at + run]);
+            at += run;
+        } else {
+            let len = (tag as usize - 128) + 4;
+            if at + 2 > payload.len() || out.len() + len > plain_len {
+                return None;
+            }
+            let offset = u16::from_le_bytes(payload[at..at + 2].try_into().ok()?) as usize + 1;
+            at += 2;
+            if offset > out.len() {
+                return None;
+            }
+            let start = out.len() - offset;
+            for k in 0..len {
+                let b = out[start + k];
+                out.push(b);
+            }
+        }
+    }
+    if out.len() != plain_len {
+        return None;
+    }
+    Some(out)
+}
+
+/// True when a stored chunk file plausibly holds the named
+/// plain chunk without decoding it: a regular non-symlink
+/// file that is either exactly the plain length (legacy /
+/// incompressible / sparse) or a container header naming the
+/// plain length in a strictly smaller file. This is the
+/// trust-by-size ingest check; verify re-hashes decoded bytes.
+pub fn chunk_present(store: &Path, sha256_hex: &str, plain_len: u32) -> bool {
+    let Ok(path) = chunk_path(store, sha256_hex) else {
+        return false;
+    };
+    let Ok(md) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return false;
+    }
+    if md.len() == u64::from(plain_len) {
+        return true;
+    }
+    if md.len() >= u64::from(plain_len) || md.len() < CHUNK_CONTAINER_HEADER as u64 {
+        return false;
+    }
+    let mut header = [0u8; CHUNK_CONTAINER_HEADER];
+    fs::File::open(&path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map(|()| {
+            &header[..8] == CHUNK_CONTAINER_MAGIC
+                && u32::from_le_bytes(header[8..12].try_into().unwrap()) == plain_len
+        })
+        .unwrap_or(false)
+}
+
+/// Read and hash-verify one chunk's plain bytes (decoding a
+/// Leap-29 container when present). `None` covers missing,
+/// symlinked, malformed and hash-mismatched alike; callers
+/// that must distinguish missing from corrupt check
+/// existence first (see `assemble_inner`).
+pub fn read_chunk_plain(store: &Path, sha256_hex: &str, plain_len: u32) -> Option<Vec<u8>> {
+    let path = chunk_path(store, sha256_hex).ok()?;
+    let md = fs::symlink_metadata(&path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() || md.len() > u64::from(plain_len) {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    decode_stored_chunk(&raw, sha256_hex, plain_len)
+}
+
+/// Store one chunk if absent, compressing when smaller.
+/// A present chunk must pass [`chunk_present`]; anything else
+/// is a corrupt store and is reported, never silently
+/// overwritten (overwriting could mask the corruption verify
+/// should catch). Returns (newly written, stored byte count).
+pub fn store_chunk_plain(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<(bool, u64)> {
     let path = chunk_path(store, sha256_hex)?;
     match fs::symlink_metadata(&path) {
         Ok(md) => {
-            if md.file_type().is_symlink() || !md.is_file() || md.len() != chunk.len() as u64 {
+            if !chunk_present(store, sha256_hex, chunk.len() as u32) {
                 return invalid(format!(
-                    "chunk store corrupt: {} exists but is not a {}-byte regular file",
+                    "chunk store corrupt: {} exists ({} bytes) but is not a plain or compressed {}-byte chunk",
                     path.display(),
+                    md.len(),
                     chunk.len()
                 ));
             }
-            return Ok(false);
+            return Ok((false, md.len()));
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    let encoded = encode_chunk_for_store(chunk);
+    let stored_len = encoded.len() as u64;
     let fanout = path.parent().expect("chunk path has a fanout parent");
     fs::create_dir_all(fanout)?;
     // Write-then-rename in the same directory: a crash leaves a
@@ -255,21 +479,19 @@ fn store_chunk(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<bool> {
             // filesystem supports sparse files.
             f.set_len(chunk.len() as u64)?;
         } else {
-            f.write_all(chunk)?;
+            f.write_all(&encoded)?;
         }
         f.sync_all()?;
     }
     match fs::rename(&temp, &path) {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok((true, stored_len)),
         Err(e) => {
             let _ = fs::remove_file(&temp);
             // Lost a race with a concurrent ingest of the same
             // chunk: the winner's bytes are the same content.
-            if fs::symlink_metadata(&path)
-                .map(|md| md.is_file() && md.len() == chunk.len() as u64)
-                .unwrap_or(false)
-            {
-                Ok(false)
+            if chunk_present(store, sha256_hex, chunk.len() as u32) {
+                let len = fs::symlink_metadata(&path).map(|md| md.len()).unwrap_or(0);
+                Ok((false, len))
             } else {
                 Err(e.into())
             }
@@ -295,9 +517,12 @@ pub fn ingest_file(
     let emitted_bytes = std::cell::Cell::new(0u64);
     let mut sink = |chunk: Vec<u8>| -> Result<()> {
         let hash = hex(&foundation::crypto::sha256(&chunk));
-        if store_chunk(store, &chunk, &hash)? {
+        let (is_new, stored_len) = store_chunk_plain(store, &chunk, &hash)?;
+        if is_new {
             stats.new_chunks += 1;
             stats.new_bytes += chunk.len() as u64;
+            stats.stored_new_bytes += stored_len;
+            stats.compression_saved_bytes += (chunk.len() as u64).saturating_sub(stored_len);
         } else {
             stats.reused_chunks += 1;
             stats.reused_bytes += chunk.len() as u64;
@@ -325,19 +550,14 @@ pub fn ingest_file(
     Ok((refs, total, hex(&file_hasher.finalize()), stats))
 }
 
-/// True when every referenced chunk is present as a regular
-/// non-symlink file of the recorded length. Lets an unchanged
-/// file reuse the previous manifest's references without
-/// re-reading the source; a missing chunk falls back to ingest,
-/// which re-creates it from the source (self-healing).
+/// True when every referenced chunk is present (plain or
+/// Leap-29 compressed). Lets an unchanged file reuse the
+/// previous manifest's references without re-reading the
+/// source; a missing chunk falls back to ingest, which
+/// re-creates it from the source (self-healing).
 pub fn chunks_present(store: &Path, refs: &[ChunkRef]) -> bool {
-    refs.iter().all(|r| {
-        chunk_path(store, &r.sha256_hex)
-            .ok()
-            .and_then(|p| fs::symlink_metadata(p).ok())
-            .map(|md| !md.file_type().is_symlink() && md.is_file() && md.len() == r.len as u64)
-            .unwrap_or(false)
-    })
+    refs.iter()
+        .all(|r| chunk_present(store, &r.sha256_hex, r.len))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,16 +632,18 @@ fn assemble_inner(
         {
             return Err(ChunkFault::Corrupt);
         }
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ChunkFault::Missing),
-            Err(_) => return Err(ChunkFault::Corrupt),
+        // Leap-29: decode plain or compressed container; the
+        // decoded bytes must hash to the chunk name either way.
+        let bytes = match read_chunk_plain(store, &r.sha256_hex, r.len) {
+            Some(b) => b,
+            None => {
+                return Err(if path.exists() {
+                    ChunkFault::Corrupt
+                } else {
+                    ChunkFault::Missing
+                });
+            }
         };
-        if bytes.len() != r.len as usize
-            || hex(&foundation::crypto::sha256(&bytes)) != r.sha256_hex.to_ascii_lowercase()
-        {
-            return Err(ChunkFault::Corrupt);
-        }
         file_hasher.update(&bytes);
         total += bytes.len() as u64;
         holes += sink(&bytes)?;
@@ -1010,6 +1232,82 @@ mod tests {
         assert_eq!(
             assemble_chunks_sparse(&store, &refs, &mut sink),
             Err(ChunkFault::Corrupt)
+        );
+    }
+    #[test]
+    fn leap29_compressed_chunks_round_trip_and_fail_closed() {
+        let tmp = TempDir::new("compress");
+        let store = tmp.path().join("chunks");
+        // Highly compressible text: stored far smaller than plain.
+        let text = "the quick brown fox jumps over the lazy dog. ".repeat(4000);
+        let src = tmp.path().join("fox.txt");
+        fs::write(&src, &text).unwrap();
+        let (refs, size, _hash, stats) = ingest_file(&store, &src).unwrap();
+        assert_eq!(size, text.len() as u64);
+        assert_eq!(stats.new_bytes, text.len() as u64);
+        assert!(
+            stats.stored_new_bytes < stats.new_bytes / 4,
+            "stored {} of {}",
+            stats.stored_new_bytes,
+            stats.new_bytes
+        );
+        assert_eq!(
+            stats.compression_saved_bytes,
+            stats.new_bytes - stats.stored_new_bytes
+        );
+        assert!(chunks_present(&store, &refs));
+        let mut out = Vec::new();
+        assemble_chunks(&store, &refs, Some(&mut out)).unwrap();
+        assert_eq!(out, text.as_bytes());
+        // Re-ingest reuses compressed chunks, writes nothing.
+        let (_refs2, _, _, stats2) = ingest_file(&store, &src).unwrap();
+        assert_eq!(stats2.new_chunks, 0);
+        // Corrupt a compressed container payload: corrupt,
+        // never wrong bytes.
+        let victim = chunk_path(&store, &refs[0].sha256_hex).unwrap();
+        let mut raw = fs::read(&victim).unwrap();
+        assert_eq!(&raw[..8], CHUNK_CONTAINER_MAGIC);
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&victim, &raw).unwrap();
+        assert_eq!(
+            assemble_chunks(&store, &refs, None),
+            Err(ChunkFault::Corrupt)
+        );
+        // Incompressible data stays plain (no container).
+        let random = sample_bytes(200 * 1024, 11);
+        let src2 = tmp.path().join("rand.bin");
+        fs::write(&src2, &random).unwrap();
+        let (refs3, _, _, stats3) = ingest_file(&store, &src2).unwrap();
+        assert_eq!(stats3.stored_new_bytes, stats3.new_bytes);
+        assert_eq!(stats3.compression_saved_bytes, 0);
+        let mut out3 = Vec::new();
+        assemble_chunks(&store, &refs3, Some(&mut out3)).unwrap();
+        assert_eq!(out3, random);
+        // A plain chunk starting with the container magic
+        // still reads as itself (exact length + hash wins).
+        let mut magic_plain = CHUNK_CONTAINER_MAGIC.to_vec();
+        magic_plain.extend_from_slice(&sample_bytes(4096, 13));
+        let hash = hex(&foundation::crypto::sha256(&magic_plain));
+        assert_eq!(
+            decode_stored_chunk(&magic_plain, &hash, magic_plain.len() as u32),
+            Some(magic_plain.clone())
+        );
+        // Truncated / oversized containers refuse.
+        let encoded = encode_chunk_for_store(text.as_bytes());
+        assert!(encoded.len() < text.len());
+        let text_hash = hex(&foundation::crypto::sha256(text.as_bytes()));
+        assert_eq!(
+            decode_stored_chunk(&encoded, &text_hash, text.len() as u32),
+            Some(text.as_bytes().to_vec())
+        );
+        assert_eq!(
+            decode_stored_chunk(&encoded[..encoded.len() - 2], &text_hash, text.len() as u32),
+            None
+        );
+        assert_eq!(
+            decode_stored_chunk(&encoded, &text_hash, (text.len() + 1) as u32),
+            None
         );
     }
 }

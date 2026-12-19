@@ -920,6 +920,230 @@ pub fn probe_from_pmset_batt(text: &str) -> HostProbe {
     }
 }
 
+/// Idle time under which the user counts as active for
+/// update deferral (Leap-29 host legs).
+pub const USER_ACTIVE_IDLE_SECS: u64 = 300;
+
+/// Leap-29: merge metered / user-active facts into a probe.
+/// `None` leaves the field named unknown — never guessed.
+fn with_metered_user_active(
+    mut probe: HostProbe,
+    metered: Option<(bool, String)>,
+    user_active: Option<(bool, String)>,
+) -> HostProbe {
+    if let Some((value, source)) = metered {
+        probe.conditions.metered_connection = value;
+        probe.unknown.retain(|u| *u != "metered_connection");
+        probe.observed.push(source);
+    }
+    if let Some((value, source)) = user_active {
+        probe.conditions.user_active = value;
+        probe.unknown.retain(|u| *u != "user_active");
+        probe.observed.push(source);
+    }
+    probe
+}
+
+/// Parse `nmcli -g connection.metered connection show
+/// --active` output (one value per active connection:
+/// yes/no/unknown, older NetworkManager also guess-yes /
+/// guess-no). Any metered (or guessed-metered) active
+/// connection makes the host metered; all-no is unmetered;
+/// unknown-only or empty stays unknown. Pure; tested
+/// everywhere. Returns (metered, any value was a guess).
+pub fn parse_nmcli_metered(text: &str) -> Option<(bool, bool)> {
+    let mut saw_no = false;
+    let mut guessed = false;
+    for line in text.lines().take(64) {
+        match line.trim().to_ascii_lowercase().as_str() {
+            "yes" | "1" => return Some((true, guessed)),
+            "guess-yes" | "3" => return Some((true, true)),
+            "no" | "2" => saw_no = true,
+            "guess-no" | "4" => {
+                saw_no = true;
+                guessed = true;
+            }
+            _ => {}
+        }
+    }
+    if saw_no {
+        Some((false, guessed))
+    } else {
+        None
+    }
+}
+
+/// Parse `loginctl show-session <id> -p IdleHint
+/// -p IdleSinceHint` output against `now_unix_secs`.
+/// IdleHint=no means the session is not idle (user active).
+/// IdleHint=yes only reads inactive once IdleSinceHint
+/// (microseconds since the epoch when idleness began;
+/// 0 = not idle) proves at least [`USER_ACTIVE_IDLE_SECS`]
+/// of idle time; a fresh or unprovable idle hint stays
+/// active rather than claiming the threshold was met.
+/// Anything unparseable stays unknown. Pure; tested
+/// everywhere.
+pub fn parse_loginctl_idle_at(text: &str, now_unix_secs: u64) -> Option<bool> {
+    let mut hint: Option<bool> = None;
+    let mut since_us: Option<u64> = None;
+    for line in text.lines().take(16) {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("IdleHint=") {
+            hint = match value.trim() {
+                "no" => Some(false),
+                "yes" => Some(true),
+                _ => return None,
+            };
+        } else if let Some(value) = line.strip_prefix("IdleSinceHint=") {
+            since_us = value.trim().parse::<u64>().ok();
+        }
+    }
+    match hint {
+        Some(false) => Some(true),
+        Some(true) => match since_us {
+            Some(us) if us > 0 => {
+                let idle_secs = now_unix_secs.saturating_sub(us / 1_000_000);
+                Some(idle_secs < USER_ACTIVE_IDLE_SECS)
+            }
+            // Idle hint with no provable start: do not claim
+            // the inactivity threshold; treat as still active.
+            _ => Some(true),
+        },
+        None => None,
+    }
+}
+
+/// Parse session ids from `loginctl list-sessions
+/// --no-legend` (first column). Bounded, id-shaped only.
+pub fn parse_loginctl_sessions(text: &str) -> Vec<String> {
+    text.lines()
+        .take(16)
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 32
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse macOS `ioreg -c IOHIDSystem` HIDIdleTime
+/// (nanoseconds since last input) into user-active under
+/// [`USER_ACTIVE_IDLE_SECS`]. Pure; tested everywhere.
+pub fn parse_ioreg_idle_active(text: &str) -> Option<(bool, u64)> {
+    for line in text.lines().take(256) {
+        if let Some(rest) = line.split("\"HIDIdleTime\"").nth(1) {
+            let digits: String = rest
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(ns) = digits.parse::<u64>() {
+                let idle_secs = ns / 1_000_000_000;
+                return Some((idle_secs < USER_ACTIVE_IDLE_SECS, idle_secs));
+            }
+        }
+    }
+    None
+}
+
+/// Windows last-input idle milliseconds into user-active
+/// under [`USER_ACTIVE_IDLE_SECS`]. Pure; tested everywhere.
+pub fn user_active_from_idle_ms(idle_ms: u32) -> bool {
+    u64::from(idle_ms) < USER_ACTIVE_IDLE_SECS * 1000
+}
+
+/// Run one allowlisted host probe command: absolute path,
+/// fixed arguments, bounded output, no shell. Any failure
+/// is `None` (the field stays unknown).
+#[cfg(target_os = "linux")]
+fn run_allowlisted(path: &str, args: &[&str]) -> Option<String> {
+    run_allowlisted_bounded(path, args, 16384)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_allowlisted_bounded(path: &str, args: &[&str], max_stdout: usize) -> Option<String> {
+    let out = std::process::Command::new(path).args(args).output().ok()?;
+    if !out.status.success() || out.stdout.len() > max_stdout {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Linux metered/user-active legs (Leap-29): NetworkManager
+/// connection.metered via allowlisted nmcli, session idle
+/// via allowlisted loginctl. Hosts without NetworkManager /
+/// systemd-logind (containers, this VM) honestly report
+/// both unknown.
+#[cfg(target_os = "linux")]
+fn probe_linux_metered_user_active(probe: HostProbe) -> HostProbe {
+    let metered = run_allowlisted(
+        "/usr/bin/nmcli",
+        &["-g", "connection.metered", "connection", "show", "--active"],
+    )
+    .and_then(|text| parse_nmcli_metered(&text))
+    .map(|(value, guessed)| {
+        (
+            value,
+            format!(
+                "nmcli connection.metered: metered={value}{}",
+                if guessed {
+                    " (NetworkManager guess)"
+                } else {
+                    ""
+                }
+            ),
+        )
+    });
+    let mut user_active = None;
+    let now_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Some(sessions) = run_allowlisted("/usr/bin/loginctl", &["list-sessions", "--no-legend"])
+    {
+        for id in parse_loginctl_sessions(&sessions).into_iter().take(8) {
+            if let Some(active) = run_allowlisted(
+                "/usr/bin/loginctl",
+                &["show-session", &id, "-p", "IdleHint", "-p", "IdleSinceHint"],
+            )
+            .and_then(|text| parse_loginctl_idle_at(&text, now_unix_secs))
+            {
+                // Any active session means the user is active;
+                // only sessions idle past the threshold read
+                // as inactive.
+                if active {
+                    user_active = Some((
+                        true,
+                        "loginctl IdleHint: session active or idle under threshold".into(),
+                    ));
+                    break;
+                }
+                user_active = Some((
+                    false,
+                    "loginctl IdleHint: all sessions idle past threshold".into(),
+                ));
+            }
+        }
+    }
+    let mut probe = with_metered_user_active(probe, metered, user_active);
+    if probe.unknown.contains(&"metered_connection") {
+        probe.observed.push(
+            "metered: no NetworkManager answer (nmcli unavailable or unknown); named unknown"
+                .into(),
+        );
+    }
+    if probe.unknown.contains(&"user_active") {
+        probe
+            .observed
+            .push("user_active: no logind session idle hint; named unknown".into());
+    }
+    probe
+}
+
 #[cfg(windows)]
 fn probe_windows_host_conditions() -> HostProbe {
     #[repr(C)]
@@ -945,21 +1169,55 @@ fn probe_windows_host_conditions() -> HostProbe {
     };
     // SAFETY: status is a valid out-pointer for the documented
     // SYSTEM_POWER_STATUS layout; no pointers are retained.
-    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+    let probe = if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
         let mut probe = probe_from_windows_power_status(255, 255, 255);
         probe
             .observed
             .push("GetSystemPowerStatus failed; power fields unknown".into());
-        return with_free_disk(probe, "GetDiskFreeSpaceExW");
-    }
-    with_free_disk(
+        probe
+    } else {
         probe_from_windows_power_status(
             status.ac_line_status,
             status.battery_flag,
             status.battery_life_percent,
-        ),
-        "GetDiskFreeSpaceExW",
-    )
+        )
+    };
+    // Leap-29 user-active leg: GetLastInputInfo idle time.
+    // Metered-ness needs the WinRT network-cost COM API,
+    // which is not wired; it stays named unknown.
+    #[repr(C)]
+    struct LastInputInfo {
+        cb_size: u32,
+        dw_time: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut info = LastInputInfo {
+        cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+        dw_time: 0,
+    };
+    // SAFETY: info is a valid out-pointer with cb_size set to
+    // the documented struct size; GetTickCount takes no args.
+    let user_active = if unsafe { GetLastInputInfo(&mut info) } != 0 {
+        let idle_ms = unsafe { GetTickCount() }.wrapping_sub(info.dw_time);
+        Some((
+            user_active_from_idle_ms(idle_ms),
+            format!("GetLastInputInfo: idle {}s", idle_ms / 1000),
+        ))
+    } else {
+        None
+    };
+    let mut probe = with_metered_user_active(probe, None, user_active);
+    probe
+        .observed
+        .push("metered: WinRT network cost not wired; named unknown".into());
+    with_free_disk(probe, "GetDiskFreeSpaceExW")
 }
 
 #[cfg(target_os = "macos")]
@@ -983,21 +1241,38 @@ fn probe_macos_host_conditions() -> HostProbe {
             probe
         }
     };
+    // Leap-29 user-active leg: HID idle time via allowlisted
+    // ioreg. Metered-ness needs NWPathMonitor's expensive-path
+    // flag, which is not wired; it stays named unknown.
+    let user_active =
+        run_allowlisted_bounded("/usr/sbin/ioreg", &["-c", "IOHIDSystem", "-d", "1"], 65536)
+            .and_then(|text| parse_ioreg_idle_active(&text))
+            .map(|(active, idle_secs)| (active, format!("ioreg HIDIdleTime: idle {idle_secs}s")));
+    let mut probe = with_metered_user_active(probe, None, user_active);
+    probe
+        .observed
+        .push("metered: NWPathMonitor expensive-path not wired; named unknown".into());
     with_free_disk(probe, "statvfs")
 }
 
-/// Probe the real host (Leap-28 legs): Linux sysfs +
-/// statvfs free disk, Windows GetSystemPowerStatus +
-/// GetDiskFreeSpaceExW, macOS allowlisted `pmset -g batt` +
-/// statvfs. Fields with no allowlisted unprivileged source
-/// (metered, user-active everywhere) are named unknown,
-/// never guessed. Other platforms report all-unknown with
+/// Probe the real host (Leap-28 legs + Leap-29
+/// metered/user-active): Linux sysfs + statvfs + allowlisted
+/// nmcli metered + loginctl idle, Windows
+/// GetSystemPowerStatus + GetDiskFreeSpaceExW +
+/// GetLastInputInfo idle (metered unknown: WinRT network
+/// cost not wired), macOS allowlisted `pmset -g batt` +
+/// statvfs + ioreg HID idle (metered unknown: NWPathMonitor
+/// not wired). Fields with no answering source are named
+/// unknown, never guessed. Other platforms report all-unknown with
 /// the reason named. Windows/macOS legs are not yet run on
 /// real hardware (owed, TESTING_BACKLOG).
 pub fn probe_real_host_conditions() -> HostProbe {
     #[cfg(target_os = "linux")]
     {
-        with_free_disk(probe_host_conditions(Path::new("/sys")), "statvfs")
+        with_free_disk(
+            probe_linux_metered_user_active(probe_host_conditions(Path::new("/sys"))),
+            "statvfs",
+        )
     }
     #[cfg(windows)]
     {
@@ -1303,5 +1578,74 @@ mod tests {
         assert!(p.unknown.contains(&"on_battery"));
         assert!(p.unknown.contains(&"battery_percent"));
         assert!(p.unknown.contains(&"charging"));
+    }
+    #[test]
+    fn leap29_metered_user_active_parsers_are_honest() {
+        // nmcli: any yes wins, all-no is unmetered, unknown
+        // alone stays unknown, guesses are flagged.
+        assert_eq!(parse_nmcli_metered("yes\n"), Some((true, false)));
+        assert_eq!(parse_nmcli_metered("no\nyes\n"), Some((true, false)));
+        assert_eq!(parse_nmcli_metered("no\nno\n"), Some((false, false)));
+        assert_eq!(parse_nmcli_metered("unknown\n"), None);
+        assert_eq!(parse_nmcli_metered(""), None);
+        assert_eq!(parse_nmcli_metered("guess-yes\n"), Some((true, true)));
+        assert_eq!(parse_nmcli_metered("guess-no\n"), Some((false, true)));
+        assert_eq!(parse_nmcli_metered("garbage\n"), None);
+        // loginctl idle hint: not idle is active; idle only
+        // reads inactive past the 300s threshold, proven by
+        // IdleSinceHint (microseconds since the epoch).
+        let now = 1_800_000_000u64;
+        assert_eq!(
+            parse_loginctl_idle_at("IdleHint=no\nIdleSinceHint=0\n", now),
+            Some(true)
+        );
+        let since = |idle_secs: u64| (now - idle_secs) * 1_000_000;
+        assert_eq!(
+            parse_loginctl_idle_at(
+                &format!("IdleHint=yes\nIdleSinceHint={}\n", since(900)),
+                now
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            parse_loginctl_idle_at(&format!("IdleHint=yes\nIdleSinceHint={}\n", since(60)), now),
+            Some(true),
+            "fresh idle hint does not prove the threshold"
+        );
+        assert_eq!(
+            parse_loginctl_idle_at("IdleHint=yes\nIdleSinceHint=0\n", now),
+            Some(true)
+        );
+        assert_eq!(parse_loginctl_idle_at("IdleHint=maybe\n", now), None);
+        assert_eq!(parse_loginctl_idle_at("", now), None);
+        assert_eq!(
+            parse_loginctl_sessions("2 1000 user seat0\nc1 1000 user -\n"),
+            vec!["2".to_string(), "c1".to_string()]
+        );
+        assert!(parse_loginctl_sessions("").is_empty());
+        // ioreg HIDIdleTime nanoseconds.
+        assert_eq!(
+            parse_ioreg_idle_active("    \"HIDIdleTime\" = 42000000000\n"),
+            Some((true, 42))
+        );
+        assert_eq!(
+            parse_ioreg_idle_active("    \"HIDIdleTime\" = 900000000000\n"),
+            Some((false, 900))
+        );
+        assert_eq!(parse_ioreg_idle_active("no idle here"), None);
+        // Windows idle ms threshold.
+        assert!(user_active_from_idle_ms(0));
+        assert!(user_active_from_idle_ms(299_999));
+        assert!(!user_active_from_idle_ms(300_000));
+        // Merge: answered fields leave the unknown list,
+        // unanswered stay named.
+        let probe = with_metered_user_active(
+            probe_from_pmset_batt(""),
+            Some((true, "nmcli: metered".into())),
+            None,
+        );
+        assert!(probe.conditions.metered_connection);
+        assert!(!probe.unknown.contains(&"metered_connection"));
+        assert!(probe.unknown.contains(&"user_active"));
     }
 }

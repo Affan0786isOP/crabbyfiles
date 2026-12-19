@@ -50,11 +50,11 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::dedup::{chunk_path, store_chunks, ChunkRef, GcChunk};
-use crate::lock::JobLock;
-use crate::{
-    hex, invalid, read_manifest_text, verify_snapshot, BackupJob, Result, SnapshotManifest,
+use crate::dedup::{
+    chunk_path, chunk_present, read_chunk_plain, store_chunk_plain, store_chunks, ChunkRef, GcChunk,
 };
+use crate::lock::JobLock;
+use crate::{invalid, read_manifest_text, verify_snapshot, BackupJob, Result, SnapshotManifest};
 
 /// Most jobs one shared-store plan will consider.
 pub const MAX_SHARED_JOBS: usize = 1_024;
@@ -770,43 +770,19 @@ impl SharedStoreMigrationReport {
 }
 
 fn read_verified_chunk(store: &Path, hash: &str, len: u32) -> Option<Vec<u8>> {
-    let path = chunk_path(store, hash).ok()?;
-    let md = fs::symlink_metadata(&path).ok()?;
-    if md.file_type().is_symlink() || !md.is_file() || md.len() != u64::from(len) {
-        return None;
-    }
-    let bytes = fs::read(&path).ok()?;
-    if bytes.len() != len as usize || hex(&foundation::crypto::sha256(&bytes)) != hash {
-        return None;
-    }
-    Some(bytes)
+    // Leap-29: plain or compressed container, decoded and
+    // hash-verified against the chunk name either way.
+    read_chunk_plain(store, hash, len)
 }
 
 fn write_chunk_atomic(store: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
-    let path = chunk_path(store, hash)?;
-    let fanout = path.parent().expect("chunk path has a fanout parent");
-    fs::create_dir_all(fanout)?;
-    let temp = fanout.join(format!(".tmp-shared-{hash}-{}", std::process::id()));
-    {
-        let mut f = fs::File::create(&temp)?;
-        if bytes.iter().all(|&b| b == 0) {
-            f.set_len(bytes.len() as u64)?;
-        } else {
-            f.write_all(bytes)?;
-        }
-        f.sync_all()?;
-    }
-    match fs::rename(&temp, &path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&temp);
-            if read_verified_chunk(store, hash, bytes.len() as u32).is_some() {
-                Ok(())
-            } else {
-                Err(e.into())
-            }
-        }
-    }
+    // Leap-29: re-apply store compression on the way in; an
+    // already-present chunk that passes the size/header
+    // presence check is a no-op (full decode+hash proof is
+    // migration's whole-store verification step), and a
+    // corrupt entry is refused, never overwritten.
+    store_chunk_plain(store, bytes, hash)?;
+    Ok(())
 }
 
 fn write_marker(
@@ -1002,14 +978,13 @@ pub fn execute_shared_store_migration(
             }
             let path = chunk_path(&per_job_store, hash)?;
             match fs::symlink_metadata(&path) {
-                Ok(md)
-                    if md.is_file()
-                        && !md.file_type().is_symlink()
-                        && md.len() == u64::from(*len) =>
-                {
+                Ok(md) if chunk_present(&per_job_store, hash, *len) => {
+                    // Leap-29: retired bytes are the stored
+                    // (possibly compressed) bytes reclaimed.
+                    let stored_len = md.len();
                     fs::remove_file(&path)?;
                     row.retired_chunks += 1;
-                    row.retired_bytes += u64::from(*len);
+                    row.retired_bytes += stored_len;
                     if let Some(parent) = path.parent() {
                         let _ = fs::remove_dir(parent);
                     }
@@ -1048,6 +1023,12 @@ pub struct SharedGcPlan {
     /// Store entries that are not well-formed chunk files;
     /// reported only, never deleted.
     pub invalid_entries: Vec<String>,
+    /// Exact list totals. Agent-facing callers may truncate
+    /// the lists above; these counts must not shrink with them.
+    pub missing_referenced_total: usize,
+    pub corrupt_referenced_total: usize,
+    pub unreferenced_total: usize,
+    pub invalid_entries_total: usize,
     pub fingerprint: String,
 }
 
@@ -1060,12 +1041,18 @@ impl SharedGcPlan {
             self.snapshots_scanned,
             self.referenced_chunks,
             self.referenced_bytes,
-            self.unreferenced.len(),
+            self.unreferenced_total.max(self.unreferenced.len()),
             self.reclaimable_bytes,
-            self.missing_referenced.len(),
-            self.corrupt_referenced.len(),
-            self.invalid_entries.len(),
-            if self.invalid_entries.len() == 1 { "y" } else { "ies" }
+            self.missing_referenced_total
+                .max(self.missing_referenced.len()),
+            self.corrupt_referenced_total
+                .max(self.corrupt_referenced.len()),
+            self.invalid_entries_total.max(self.invalid_entries.len()),
+            if self.invalid_entries_total.max(self.invalid_entries.len()) == 1 {
+                "y"
+            } else {
+                "ies"
+            }
         )
     }
     pub fn report_lines(&self) -> Vec<String> {
@@ -1260,7 +1247,13 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
     for (hash, len) in &referenced {
         match on_disk.get(hash) {
             None => missing_referenced.push(hash.clone()),
-            Some(&disk_len) if disk_len != u64::from(*len) => corrupt_referenced.push(hash.clone()),
+            // Leap-29: a compressed container is smaller than
+            // the plain length and is not corrupt.
+            Some(&disk_len)
+                if disk_len != u64::from(*len) && !chunk_present(shared_store, hash, *len) =>
+            {
+                corrupt_referenced.push(hash.clone())
+            }
             _ => {}
         }
     }
@@ -1307,6 +1300,10 @@ pub fn plan_shared_store_gc(jobs: &[BackupJob], shared_store: &Path) -> Result<S
         snapshots_scanned,
         referenced_chunks: referenced.len(),
         referenced_bytes,
+        missing_referenced_total: missing_referenced.len(),
+        corrupt_referenced_total: corrupt_referenced.len(),
+        unreferenced_total: unreferenced.len(),
+        invalid_entries_total: invalid_entries.len(),
         missing_referenced,
         corrupt_referenced,
         unreferenced,
@@ -1343,8 +1340,12 @@ pub fn execute_shared_store_gc(
     }
     let mut report = SharedGcReport {
         fingerprint: plan.fingerprint.clone(),
-        missing_referenced: plan.missing_referenced.len(),
-        corrupt_referenced: plan.corrupt_referenced.len(),
+        missing_referenced: plan
+            .missing_referenced_total
+            .max(plan.missing_referenced.len()),
+        corrupt_referenced: plan
+            .corrupt_referenced_total
+            .max(plan.corrupt_referenced.len()),
         ..Default::default()
     };
     for candidate in &plan.unreferenced {

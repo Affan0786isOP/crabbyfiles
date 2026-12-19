@@ -129,11 +129,24 @@ still runs due jobs sequentially in jobs-file order.
 
 Honest limits / not yet:
 
-- **Local only.** No hosted/cloud backup service, no network
-  destinations, no compression. A snapshot folder alone is not
-  self-contained: move the whole `<job-id>/` folder including
-  `chunks/`, or export a `.crabbundle` (one snapshot, not
-  encrypted/compressed; signed when the snapshot carries a
+- **Local only.** No hosted/cloud backup service and no
+  network destinations. Leap-29 adds chunk-store compression:
+  chunk identity and manifests still name the SHA-256 and
+  length of the plain bytes, while a compressible chunk of at
+  least 1 KiB may be stored as a strictly smaller `CRABCK1`
+  container carrying an own pure-Rust LZ77 stream. Plain,
+  incompressible and sparse all-zero chunks stay plain; every
+  decode is length-bounded and hash-verified, and completion
+  output reports stored bytes and compression saving. Bundle
+  chunk records remain plain bytes (export decodes, import
+  re-compresses), so the bundle format did not change. A
+  pre-Leap-29 reader is expected to fail closed on a
+  compressed store chunk rather than restore wrong bytes;
+  that old-reader interop is still owed proof. A snapshot
+  folder alone is not self-contained: move the whole
+  `<job-id>/` folder including `chunks/`, or export a
+  `.crabbundle` (one snapshot, not encrypted and its chunk
+  records are not compressed; signed when the snapshot carries a
   Leap-23 sidecar, Leap-24 below; parent chain link stays a
   digest reference). Leap-25 wired the bundle GUI: a
   Bundle dialog (path field, Export latest snapshot /
@@ -245,14 +258,26 @@ Honest limits / not yet:
   job, re-plans and refuses a changed fingerprint, reports
   missing/corrupt referenced chunks without deleting them,
   and never deletes unrecognized store entries. Per-job GC
-  still refuses on a repointed job. GUI wiring and bus
-  registration are still owed;
-  legacy unchunked bytes stay per-snapshot and never count
-  toward the saving. Chunk existence is trusted
-  by size at ingest; Verify re-hashes every chunk, which is
-  where store bit-rot is caught. Per-job GC execute is
-  CLI/GUI only, deliberately not an agent verb; shared GC
-  execute is CLI + agent (prune grant).
+  still refuses on a repointed job. Leap-29 wires the GUI
+  and bus: a modal Shared chunk store dialog over every
+  loaded job (demo mode seeds two temp jobs) with two-step
+  Plan/Confirm migration, optional retire, and two-step
+  Plan/Confirm GC; changing the path or retire choice voids
+  an armed confirm, Enter only plans, and the dialog is
+  opaque in Light/Dark/Glass with en/es/de/fr chrome. Bus
+  verbs `backup.plan_shared_store` /
+  `execute_shared_store` / `plan_shared_gc` /
+  `execute_shared_gc` are registered (plans sensitive and
+  stateful; executes destructive, confirmation-gated and
+  bound in approver text to jobs, store, fingerprint and
+  retire choice; catalog 746 -> 750). Legacy unchunked bytes
+  stay per-snapshot and never count toward the saving.
+  Chunk presence at ingest is trusted by plain size or by a
+  well-formed compressed-container header; Verify decodes
+  and re-hashes every chunk, which is where store bit-rot is
+  caught. Per-job GC execute is CLI/GUI only, deliberately
+  not an agent verb; shared GC execute is CLI + GUI + agent
+  (prune grant on the agent path).
 - **Metadata limits.** Ownership and xattrs are not recorded;
   directory mtimes are not applied on Windows; hard-link
   detection is Unix-only; non-UTF-8 link targets and special
@@ -271,8 +296,9 @@ Honest limits / not yet:
   counts/summary, not full path lists. Leap-2 added the
   `health_all` facade verb, Leap-5 five timeline verbs and
   Leap-6 the remaining four timeline verbs plus four bundle
-  verbs (bounded lists/audit); bus wiring for all of them is
-  chief-batch shared work, not yet on the bus.
+  verbs (bounded lists/audit). Leap-29 additionally registers
+  the four shared-store verbs above on the bus; live-host
+  grant/confirmation proof for them is still owed.
 - **Case collisions (Leap-2).** Paths differing only by case,
   Windows reserved device names, and trailing-dot/space
   components are refused at scan and manifest parse, so a

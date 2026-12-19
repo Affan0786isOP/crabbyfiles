@@ -8,6 +8,35 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-29, chief/bos-next14)
+
+- Backup: pure-Rust LZ77 chunk-store compression under the
+  existing plain-byte chunk identity (manifests unchanged;
+  bundle records stay plain and re-compress on import),
+  completion savings in GUI/CLI/agent output, modal
+  shared-store migration/GC GUI over every loaded job, and
+  bus registration for the four shared-store verbs
+  (catalog 746 -> 750). Still open: pre-Leap-29 reader
+  interop on compressed chunks, real multi-job/filesystem,
+  Windows/Mac, screen-reader and native-speaker proof.
+- Office: deterministic Writer model pagination (Letter,
+  1-inch margins, documented width estimates, keep and
+  widow/orphan rules) feeding TOC dot-leader page numbers,
+  navigation page numbers, page count/current page and
+  thumbnail jumps. Still open: real font/print/PDF
+  pagination fidelity, repeated table headers, live TOC
+  fields, real pointer/screen-reader/high-DPI proof.
+- Store: metered/user-active host legs where allowlisted
+  unprivileged sources exist (Linux nmcli/loginctl, Windows
+  last-input, macOS ioreg idle; Windows/macOS metered stays
+  named unknown) and a single-app Install-from-file picker
+  gated by the signature-verified manifest, exact size and
+  SHA-256, policy/relations and two-step Verify/Confirm.
+  Batch GUI dialogs/bus verbs were deliberately untouched.
+  Still open: real NetworkManager/logind/Windows/macOS
+  proof, production signing/server, real Downloads and
+  platform install/screen-reader proof.
+
 ## Closed 2026-12-18 (Mail/Calendar Leap-22, chief)
 
 - Calendar: Microsoft Graph delta sync (persisted
