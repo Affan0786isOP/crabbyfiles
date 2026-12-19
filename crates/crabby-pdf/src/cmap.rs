@@ -190,7 +190,17 @@ impl ToUnicode {
         let text: String = String::from_utf16_lossy(dst_units)
             .chars()
             .map(|c| {
-                if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+                // Bidi overrides/isolates and other format
+                // characters are not `is_control`, but in
+                // extracted text they reorder what a reader
+                // sees versus what search/copy returns.
+                // ZWNJ/ZWJ stay: they are legitimate in
+                // Arabic/Indic-script text.
+                let spoofing_format = matches!(c,
+                    '\u{061c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}');
+                if spoofing_format || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
                     '\u{fffd}'
                 } else {
                     c
@@ -414,6 +424,11 @@ fn read_literal_bounded(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
 pub fn parse_cmap(data: &[u8]) -> ToUnicode {
     let toks = tokenize(data);
     let mut cmap = ToUnicode::default();
+    // Total sequential-range expansion work across the whole
+    // stream: the entry cap bounds distinct codes, but ranges
+    // that overwrite (or whose destination is rejected) must
+    // not each iterate a full codespace.
+    let mut expansion_budget = MAX_ENTRIES * 4;
     let mut i = 0;
     while i < toks.len() {
         let section = match &toks[i] {
@@ -493,12 +508,22 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                             if hi_v < lo_v {
                                 continue;
                             }
-                            // Expand, bounded by the entry cap: a
+                            if base.is_empty() || base.len() > MAX_DST_UNITS {
+                                // Destination rejected wholesale:
+                                // register the code length once,
+                                // do not iterate the range.
+                                cmap.insert(&lo, &base);
+                                continue;
+                            }
+                            // Expand, bounded by the entry cap and
+                            // the stream-wide expansion budget: a
                             // hostile range stops at the cap instead
                             // of looping billions of times.
                             let count = (hi_v - lo_v) as u64 + 1;
                             let room = MAX_ENTRIES.saturating_sub(cmap.map.len()) as u64;
-                            for offset in 0..count.min(room) {
+                            let take = count.min(room).min(expansion_budget as u64);
+                            expansion_budget -= take as usize;
+                            for offset in 0..take {
                                 let src = code_bytes(lo.len(), lo_v + offset as u32);
                                 cmap.insert(&src, &dst_plus(&base, offset as u32));
                             }
@@ -530,6 +555,21 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
             }
         }
     }
+    // Merge duplicate/overlapping/adjacent codespaces:
+    // `decode` scans this list per glyph, so 1024 planted
+    // copies of one range made extraction scan all of them
+    // for every character.
+    cmap.codespaces.sort_unstable();
+    let mut merged: Vec<(u8, u32, u32)> = Vec::with_capacity(cmap.codespaces.len());
+    for (len, lo, hi) in cmap.codespaces.drain(..) {
+        match merged.last_mut() {
+            Some((l, _, h)) if *l == len && lo <= h.saturating_add(1) => {
+                *h = (*h).max(hi);
+            }
+            _ => merged.push((len, lo, hi)),
+        }
+    }
+    cmap.codespaces = merged;
     cmap
 }
 
@@ -682,5 +722,49 @@ mod proof2_tests {
         data.extend_from_slice(b"41> endbfchar");
         let cmap = parse_cmap(&data);
         assert_eq!(cmap.decode(&[0, 1]), "\u{fffd}");
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+
+    #[test]
+    fn proof5_bidi_destination_cannot_spoof_extracted_text() {
+        // <0001> -> U+202E (right-to-left override) + 'A'.
+        let cmap = parse_cmap(b"1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <0001> <202E0041> endbfchar");
+        let text = cmap.decode(&[0, 1]);
+        assert!(
+            !text.contains('\u{202e}'),
+            "bidi override survived: {text:?}"
+        );
+        assert!(text.ends_with('A'));
+    }
+
+    #[test]
+    fn proof5_duplicate_codespaces_are_merged() {
+        let mut data = String::from("1024 begincodespacerange ");
+        for _ in 0..1024 {
+            data.push_str("<0000> <FFFF> ");
+        }
+        data.push_str("endcodespacerange 1 beginbfchar <0001> <0041> endbfchar");
+        let cmap = parse_cmap(data.as_bytes());
+        assert_eq!(cmap.codespaces.len(), 1, "duplicate codespaces retained");
+        assert_eq!(cmap.decode(&[0, 1]), "A");
+    }
+
+    #[test]
+    fn proof5_invalid_destination_range_does_not_expand() {
+        // Destination longer than MAX_DST_UNITS is dropped by
+        // insert, but the range loop must not iterate the full
+        // 65536-code range per planted line anyway.
+        let dst = "00".repeat(80);
+        let mut data = String::from("2000 beginbfrange ");
+        for _ in 0..2000 {
+            data.push_str(&format!("<00000000> <FFFFFFFF> <{dst}> "));
+        }
+        data.push_str("endbfrange");
+        let cmap = parse_cmap(data.as_bytes());
+        assert_eq!(cmap.len(), 0);
     }
 }
