@@ -21,6 +21,14 @@ use crate::archive::{ArchiveError, Result};
 pub const MAX_CONTAINER_ENTRIES: usize = 100_000;
 const MAX_NAME_BYTES: usize = 4096;
 const MAX_ISO_DEPTH: usize = 32;
+/// Cap on extents per entry (ISO multi-extent files). A real
+/// multi-extent file has a handful; thousands of directory
+/// records claiming to be one file is a hostile image.
+pub const MAX_CONTAINER_EXTENTS: usize = 8192;
+/// Cap on a listed link target. Targets longer than any real
+/// path are truncated in the listing (extraction refuses link
+/// entries regardless), never allocated at declared size.
+const MAX_LINK_TARGET_BYTES: usize = 4096;
 
 /// One entry in an ar/cpio/ISO container. Data is addressed as
 /// one or more `(offset, length)` extents into the image (ISO
@@ -54,19 +62,37 @@ impl ContainerEntry {
 /// time; they are re-checked here so a hand-built entry cannot
 /// slice out of range.
 pub fn read_container_entry(data: &[u8], entry: &ContainerEntry) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(entry.size.min(64 << 20) as usize);
-    for &(offset, len) in &entry.extents {
-        let end =
-            offset
-                .checked_add(len)
-                .filter(|&e| e <= data.len())
-                .ok_or(ArchiveError::Invalid(
-                    "container entry extent out of bounds",
-                ))?;
-        out.extend_from_slice(&data[offset..end]);
+    // Validate the whole extent list before allocating anything:
+    // a hand-built or hostile entry must not be able to make us
+    // allocate/copy far beyond its declared size and only then
+    // fail the size check.
+    if entry.extents.len() > MAX_CONTAINER_EXTENTS {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "more than {MAX_CONTAINER_EXTENTS} extents in one container entry"
+        )));
     }
-    if out.len() as u64 != entry.size {
+    let mut total: u64 = 0;
+    for &(offset, len) in &entry.extents {
+        offset
+            .checked_add(len)
+            .filter(|&e| e <= data.len())
+            .ok_or(ArchiveError::Invalid(
+                "container entry extent out of bounds",
+            ))?;
+        total = total
+            .checked_add(len as u64)
+            .ok_or(ArchiveError::Invalid("container entry size overflow"))?;
+    }
+    if total != entry.size {
         return Err(ArchiveError::Invalid("container entry size mismatch"));
+    }
+    let capacity = usize::try_from(entry.size.min(64 << 20))
+        .map_err(|_| ArchiveError::Invalid("container entry size"))?;
+    let mut out = Vec::new();
+    out.try_reserve(capacity)
+        .map_err(|_| ArchiveError::LimitExceeded("container entry allocation".into()))?;
+    for &(offset, len) in &entry.extents {
+        out.extend_from_slice(&data[offset..offset + len]);
     }
     if let Some(expected) = entry.cpio_checksum {
         let actual = out.iter().fold(0u32, |a, &b| a.wrapping_add(b as u32));
@@ -88,6 +114,12 @@ fn parse_decimal(field: &[u8]) -> Option<u64> {
     if text.is_empty() {
         return Some(0);
     }
+    // Digits only: Rust's parser would also accept a leading
+    // '+', which no ar/cpio writer emits and which must not
+    // smuggle a second interpretation past a stricter reader.
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     text.parse().ok()
 }
 
@@ -96,14 +128,32 @@ fn parse_octal(field: &[u8]) -> Option<u64> {
     if text.is_empty() {
         return Some(0);
     }
+    if !text.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
     u64::from_str_radix(text, 8).ok()
+}
+
+/// A listed name must not carry NUL or other C0 controls: they
+/// truncate or corrupt the name in every downstream consumer
+/// (extraction paths, UI, logs) that treats it as a C string or
+/// a terminal line.
+fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > MAX_NAME_BYTES
+        || name.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f)
+    {
+        return Err(ArchiveError::Invalid("container entry name"));
+    }
+    Ok(())
 }
 
 /// List an `ar` archive: System V/GNU variant (symbol table `/`
 /// and string table `//` consumed, `/offset` long names, trailing
 /// `/` stripped) and BSD variant (`#1/len` name prefix). A `.deb`
-/// is an ar archive and lists as its three members; the nested
-/// tar members are opened separately, not silently recursed.
+/// is an ar archive; this lists its raw members, while the
+/// archive facade routes packages through [`crate::deb`] so
+/// users see the payload, not the three members.
 pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     if data.starts_with(b"!<thin>\n") {
         return Err(ArchiveError::Unsupported(
@@ -124,10 +174,12 @@ pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
         let raw_name = std::str::from_utf8(&header[0..16])
             .map_err(|_| ArchiveError::Invalid("ar member name not UTF-8"))?
             .trim_end();
-        let mtime = parse_decimal(&header[16..28]);
-        let mode = parse_octal(&header[40..48]).map(|m| m as u32);
-        let size =
-            parse_decimal(&header[48..58]).ok_or(ArchiveError::Invalid("ar member size"))? as usize;
+        let mtime = parse_decimal(&header[16..28]).and_then(|m| i64::try_from(m).ok());
+        let mode = parse_octal(&header[40..48]).and_then(|m| u32::try_from(m).ok());
+        let size = usize::try_from(
+            parse_decimal(&header[48..58]).ok_or(ArchiveError::Invalid("ar member size"))?,
+        )
+        .map_err(|_| ArchiveError::Invalid("ar member size"))?;
         let data_start = pos + 60;
         let data_end = data_start
             .checked_add(size)
@@ -165,10 +217,21 @@ pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
                 let tail = string_table.get(offset..).ok_or(ArchiveError::Invalid(
                     "ar long-name offset past string table",
                 ))?;
-                let end = tail
-                    .windows(2)
-                    .position(|w| w == b"/\n")
-                    .unwrap_or(tail.len().min(MAX_NAME_BYTES));
+                // The name must be terminated inside the table;
+                // an unterminated tail used to be silently
+                // truncated at the cap, listing a name the
+                // archive does not contain.
+                let line_end = tail
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .ok_or(ArchiveError::Invalid("ar long name not terminated"))?;
+                // GNU terminates with "/\n"; the slash is the
+                // terminator, not part of the name.
+                let end = if line_end > 0 && tail[line_end - 1] == b'/' {
+                    line_end - 1
+                } else {
+                    line_end
+                };
                 if end > MAX_NAME_BYTES {
                     return Err(ArchiveError::Invalid("ar member name too long"));
                 }
@@ -184,14 +247,12 @@ pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
                     size as u64,
                 )
             };
-            if name.is_empty() || name.len() > MAX_NAME_BYTES {
-                return Err(ArchiveError::Invalid("ar member name"));
-            }
+            validate_name(&name)?;
             entries.push(ContainerEntry {
                 name,
                 size: entry_size,
                 is_dir: false,
-                modified_unix: mtime.map(|m| m as i64),
+                modified_unix: mtime,
                 mode,
                 link_target: None,
                 extents,
@@ -206,7 +267,12 @@ pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
         }
         pos = next;
     }
-    if pos != data.len() && data[pos..].iter().any(|&b| b != b'\n' && b != 0) {
+    // `pos` may sit one past the end when the final odd-sized
+    // member is missing its pad byte; that truncated pad is
+    // tolerated (some writers omit it), anything else is not.
+    // Slicing at `pos` without this guard panicked on exactly
+    // that input.
+    if pos < data.len() && data[pos..].iter().any(|&b| b != b'\n' && b != 0) {
         return Err(ArchiveError::Invalid("ar trailing garbage"));
     }
     Ok(entries)
@@ -221,6 +287,9 @@ pub fn is_cpio(data: &[u8]) -> bool {
 fn hex_field(field: &[u8]) -> Result<u64> {
     let text = std::str::from_utf8(field)
         .map_err(|_| ArchiveError::Invalid("cpio header field not ASCII"))?;
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ArchiveError::Invalid("cpio header field"));
+    }
     u64::from_str_radix(text, 16).map_err(|_| ArchiveError::Invalid("cpio header field"))
 }
 
@@ -239,6 +308,11 @@ pub fn list_cpio(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     }
 }
 
+/// Identity of a cpio entry for hardlink resolution:
+/// (device major, device minor, inode). `None` when the
+/// archive does not carry a usable identity (inode 0).
+type CpioId = Option<(u64, u64, u64)>;
+
 fn cpio_entry(
     name: String,
     mode: u32,
@@ -254,8 +328,14 @@ fn cpio_entry(
     let mut detail = String::new();
     let link_target = if kind == 0o120000 {
         let (off, len) = extents.first().copied().unwrap_or((0, 0));
+        // Cap the listed target: a multi-megabyte "symlink"
+        // must not allocate at declared size for a listing.
+        let shown = len.min(MAX_LINK_TARGET_BYTES);
+        if len > shown {
+            detail = "symlink; target truncated in listing".into();
+        }
         Some(
-            String::from_utf8_lossy(data.get(off..off + len).unwrap_or(&[]))
+            String::from_utf8_lossy(data.get(off..off + shown).unwrap_or(&[]))
                 .trim_end_matches('\0')
                 .to_string(),
         )
@@ -281,130 +361,255 @@ fn cpio_entry(
     }
 }
 
+/// Resolve cpio hardlinks. In a multiply-linked set only one
+/// entry carries the data (conventionally the last, but writers
+/// vary); the empty siblings used to list as zero-byte files,
+/// so extracting an initramfs silently produced empty files
+/// where the real content lives under another name. Siblings
+/// now borrow the carrier's extents/size/checksum and say so.
+/// A set with no carrier keeps the honest "data carried by
+/// another entry" note instead of inventing content.
+fn resolve_cpio_hardlinks(entries: &mut [ContainerEntry], ids: &[CpioId]) {
+    use std::collections::HashMap;
+    let mut carrier: HashMap<(u64, u64, u64), usize> = HashMap::new();
+    for (i, (entry, id)) in entries.iter().zip(ids).enumerate() {
+        if let Some(id) = id {
+            if entry.mode.is_some_and(|m| m & 0o170000 == 0o100000) && entry.size > 0 {
+                carrier.entry(*id).or_insert(i);
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let Some(id) = ids.get(i).copied().flatten() else {
+            continue;
+        };
+        let needs = entries[i].size == 0
+            && entries[i].mode.is_some_and(|m| m & 0o170000 == 0o100000)
+            && entries[i].detail.contains("hardlink");
+        if !needs {
+            continue;
+        }
+        if let Some(&c) = carrier.get(&id) {
+            if c != i {
+                let (extents, size, checksum, carrier_name) = {
+                    let src = &entries[c];
+                    (
+                        src.extents.clone(),
+                        src.size,
+                        src.cpio_checksum,
+                        src.name.clone(),
+                    )
+                };
+                entries[i].extents = extents;
+                entries[i].size = size;
+                entries[i].cpio_checksum = checksum;
+                entries[i].detail = format!("hardlink to {carrier_name}; data resolved");
+            }
+        }
+    }
+}
+
+/// After a cpio TRAILER, initramfs images commonly concatenate
+/// further archives (early microcode + main), separated by zero
+/// padding to a 512-byte block. Returns the offset of the next
+/// archive, or `None` when only padding remains. Non-zero,
+/// non-cpio trailing bytes are an error, not silently ignored.
+fn next_cpio_archive(data: &[u8], mut pos: usize) -> Result<Option<usize>> {
+    while pos < data.len() && data[pos] == 0 {
+        pos += 1;
+    }
+    if pos >= data.len() {
+        return Ok(None);
+    }
+    if is_cpio(&data[pos..]) {
+        Ok(Some(pos))
+    } else {
+        Err(ArchiveError::Invalid("cpio trailing garbage"))
+    }
+}
+
+/// The stored cpio name includes its terminating NUL inside
+/// `namesize`. Require that terminator and reject embedded
+/// NULs/controls instead of lossy-trimming whatever is there.
+fn cpio_name(raw: &[u8]) -> Result<String> {
+    if raw.last() != Some(&0) {
+        return Err(ArchiveError::Invalid("cpio name not NUL-terminated"));
+    }
+    let name = String::from_utf8_lossy(&raw[..raw.len() - 1]).into_owned();
+    validate_name(&name)?;
+    Ok(name)
+}
+
 fn list_cpio_newc(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     let mut entries = Vec::new();
+    let mut ids: Vec<CpioId> = Vec::new();
     let mut pos = 0usize;
-    loop {
-        if pos + 110 > data.len() {
-            return Err(ArchiveError::Invalid("cpio header truncated"));
+    'archive: loop {
+        loop {
+            if pos + 110 > data.len() {
+                return Err(ArchiveError::Invalid("cpio header truncated"));
+            }
+            let header = &data[pos..pos + 110];
+            let with_crc = &header[0..6] == b"070702";
+            if !with_crc && &header[0..6] != b"070701" {
+                return Err(ArchiveError::Invalid("cpio magic"));
+            }
+            let field = |i: usize| hex_field(&header[6 + i * 8..6 + (i + 1) * 8]);
+            // Field order: ino, mode, uid, gid, nlink, mtime,
+            // filesize, devMajor, devMinor, rdevMajor,
+            // rdevMinor, namesize, check.
+            let ino = field(0)?;
+            let mode = u32::try_from(field(1)?).map_err(|_| ArchiveError::Invalid("cpio mode"))?;
+            let nlink = field(4)?;
+            let mtime =
+                i64::try_from(field(5)?).map_err(|_| ArchiveError::Invalid("cpio mtime"))?;
+            let size = field(6)?;
+            let dev_major = field(7)?;
+            let dev_minor = field(8)?;
+            let namesize =
+                usize::try_from(field(11)?).map_err(|_| ArchiveError::Invalid("cpio name size"))?;
+            let checksum = if with_crc {
+                Some(
+                    u32::try_from(field(12)?)
+                        .map_err(|_| ArchiveError::Invalid("cpio checksum"))?,
+                )
+            } else {
+                None
+            };
+            if namesize == 0 || namesize > MAX_NAME_BYTES {
+                return Err(ArchiveError::Invalid("cpio name size"));
+            }
+            let name_start = pos + 110;
+            let name_end = name_start
+                .checked_add(namesize)
+                .filter(|&e| e <= data.len())
+                .ok_or(ArchiveError::Invalid("cpio name truncated"))?;
+            let name = cpio_name(&data[name_start..name_end])?;
+            // Name and data are each padded to a 4-byte boundary.
+            let data_start = name_end + ((4 - (name_end % 4)) % 4);
+            let data_len =
+                usize::try_from(size).map_err(|_| ArchiveError::Invalid("cpio data size"))?;
+            let data_end = data_start
+                .checked_add(data_len)
+                .filter(|&e| e <= data.len())
+                .ok_or(ArchiveError::Invalid("cpio data extends past end of file"))?;
+            pos = data_end + ((4 - (data_end % 4)) % 4);
+            if name == "TRAILER!!!" {
+                break;
+            }
+            ids.push((ino != 0).then_some((dev_major, dev_minor, ino)));
+            entries.push(cpio_entry(
+                name,
+                mode,
+                mtime,
+                size,
+                nlink,
+                vec![(data_start, data_len)],
+                checksum,
+                data,
+            ));
+            if entries.len() > MAX_CONTAINER_ENTRIES {
+                return Err(ArchiveError::LimitExceeded(format!(
+                    "more than {MAX_CONTAINER_ENTRIES} entries; refusing possible decompression bomb"
+                )));
+            }
         }
-        let header = &data[pos..pos + 110];
-        let with_crc = &header[0..6] == b"070702";
-        if !with_crc && &header[0..6] != b"070701" {
-            return Err(ArchiveError::Invalid("cpio magic"));
+        // Concatenated archives (initramfs): keep listing.
+        match next_cpio_archive(data, pos.min(data.len()))? {
+            Some(next)
+                if data[next..].starts_with(b"070701") || data[next..].starts_with(b"070702") =>
+            {
+                pos = next;
+                continue 'archive;
+            }
+            Some(_) => return Err(ArchiveError::Invalid("cpio mixed archive variants")),
+            None => break,
         }
-        let field = |i: usize| hex_field(&header[6 + i * 8..6 + (i + 1) * 8]);
-        let mode = field(1)? as u32;
-        let nlink = field(4)?;
-        let mtime = field(5)? as i64;
-        let size = field(6)?;
-        let namesize = field(11)? as usize;
-        let checksum = if with_crc {
-            Some(field(12)? as u32)
-        } else {
-            None
-        };
-        if namesize == 0 || namesize > MAX_NAME_BYTES {
-            return Err(ArchiveError::Invalid("cpio name size"));
-        }
-        let name_start = pos + 110;
-        let name_end = name_start
-            .checked_add(namesize)
-            .filter(|&e| e <= data.len())
-            .ok_or(ArchiveError::Invalid("cpio name truncated"))?;
-        let name = String::from_utf8_lossy(&data[name_start..name_end])
-            .trim_end_matches('\0')
-            .to_string();
-        // Name and data are each padded to a 4-byte boundary.
-        let data_start = name_end + ((4 - (name_end % 4)) % 4);
-        let data_end = data_start
-            .checked_add(size as usize)
-            .filter(|&e| e <= data.len())
-            .ok_or(ArchiveError::Invalid("cpio data extends past end of file"))?;
-        if name == "TRAILER!!!" {
-            break;
-        }
-        if name.is_empty() {
-            return Err(ArchiveError::Invalid("cpio entry name"));
-        }
-        entries.push(cpio_entry(
-            name,
-            mode,
-            mtime,
-            size,
-            nlink,
-            vec![(data_start, size as usize)],
-            checksum,
-            data,
-        ));
-        if entries.len() > MAX_CONTAINER_ENTRIES {
-            return Err(ArchiveError::LimitExceeded(format!(
-                "more than {MAX_CONTAINER_ENTRIES} entries; refusing possible decompression bomb"
-            )));
-        }
-        pos = data_end + ((4 - (data_end % 4)) % 4);
     }
+    resolve_cpio_hardlinks(&mut entries, &ids);
     Ok(entries)
 }
 
 fn list_cpio_odc(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     let mut entries = Vec::new();
+    let mut ids: Vec<CpioId> = Vec::new();
     let mut pos = 0usize;
-    loop {
-        if pos + 76 > data.len() {
-            return Err(ArchiveError::Invalid("cpio header truncated"));
+    'archive: loop {
+        loop {
+            if pos + 76 > data.len() {
+                return Err(ArchiveError::Invalid("cpio header truncated"));
+            }
+            let header = &data[pos..pos + 76];
+            if &header[0..6] != b"070707" {
+                return Err(ArchiveError::Invalid("cpio magic"));
+            }
+            let field = |start: usize, len: usize| -> Result<u64> {
+                parse_octal(&header[start..start + len])
+                    .ok_or(ArchiveError::Invalid("cpio header field"))
+            };
+            // odc layout (octal ASCII): magic 0..6, dev 6..12,
+            // ino 12..18, mode 18..24, uid 24..30, gid 30..36,
+            // nlink 36..42, rdev 42..48, mtime 48..59,
+            // namesize 59..65, filesize 65..76. (nlink was
+            // previously read from the gid field, and the test
+            // fixture encoded the same wrong layout, so real
+            // odc archives listed with wrong mode/link counts.)
+            let dev = field(6, 6)?;
+            let ino = field(12, 6)?;
+            let mode =
+                u32::try_from(field(18, 6)?).map_err(|_| ArchiveError::Invalid("cpio mode"))?;
+            let nlink = field(36, 6)?;
+            let mtime =
+                i64::try_from(field(48, 11)?).map_err(|_| ArchiveError::Invalid("cpio mtime"))?;
+            let namesize = usize::try_from(field(59, 6)?)
+                .map_err(|_| ArchiveError::Invalid("cpio name size"))?;
+            let size = field(65, 11)?;
+            if namesize == 0 || namesize > MAX_NAME_BYTES {
+                return Err(ArchiveError::Invalid("cpio name size"));
+            }
+            let name_start = pos + 76;
+            let name_end = name_start
+                .checked_add(namesize)
+                .filter(|&e| e <= data.len())
+                .ok_or(ArchiveError::Invalid("cpio name truncated"))?;
+            let name = cpio_name(&data[name_start..name_end])?;
+            let data_len =
+                usize::try_from(size).map_err(|_| ArchiveError::Invalid("cpio data size"))?;
+            let data_end = name_end
+                .checked_add(data_len)
+                .filter(|&e| e <= data.len())
+                .ok_or(ArchiveError::Invalid("cpio data extends past end of file"))?;
+            pos = data_end;
+            if name == "TRAILER!!!" {
+                break;
+            }
+            ids.push((ino != 0).then_some((dev, 0, ino)));
+            entries.push(cpio_entry(
+                name,
+                mode,
+                mtime,
+                size,
+                nlink,
+                vec![(name_end, data_len)],
+                None,
+                data,
+            ));
+            if entries.len() > MAX_CONTAINER_ENTRIES {
+                return Err(ArchiveError::LimitExceeded(format!(
+                    "more than {MAX_CONTAINER_ENTRIES} entries; refusing possible decompression bomb"
+                )));
+            }
         }
-        let header = &data[pos..pos + 76];
-        if &header[0..6] != b"070707" {
-            return Err(ArchiveError::Invalid("cpio magic"));
+        match next_cpio_archive(data, pos.min(data.len()))? {
+            Some(next) if data[next..].starts_with(b"070707") => {
+                pos = next;
+                continue 'archive;
+            }
+            Some(_) => return Err(ArchiveError::Invalid("cpio mixed archive variants")),
+            None => break,
         }
-        let field = |start: usize, len: usize| -> Result<u64> {
-            parse_octal(&header[start..start + len])
-                .ok_or(ArchiveError::Invalid("cpio header field"))
-        };
-        let mode = field(18, 6)? as u32;
-        let nlink = field(30, 6)?;
-        let mtime = field(48, 11)? as i64;
-        let namesize = field(59, 6)? as usize;
-        let size = field(65, 11)?;
-        if namesize == 0 || namesize > MAX_NAME_BYTES {
-            return Err(ArchiveError::Invalid("cpio name size"));
-        }
-        let name_start = pos + 76;
-        let name_end = name_start
-            .checked_add(namesize)
-            .filter(|&e| e <= data.len())
-            .ok_or(ArchiveError::Invalid("cpio name truncated"))?;
-        let name = String::from_utf8_lossy(&data[name_start..name_end])
-            .trim_end_matches('\0')
-            .to_string();
-        let data_end = name_end
-            .checked_add(size as usize)
-            .filter(|&e| e <= data.len())
-            .ok_or(ArchiveError::Invalid("cpio data extends past end of file"))?;
-        if name == "TRAILER!!!" {
-            break;
-        }
-        if name.is_empty() {
-            return Err(ArchiveError::Invalid("cpio entry name"));
-        }
-        entries.push(cpio_entry(
-            name,
-            mode,
-            mtime,
-            size,
-            nlink,
-            vec![(name_end, size as usize)],
-            None,
-            data,
-        ));
-        if entries.len() > MAX_CONTAINER_ENTRIES {
-            return Err(ArchiveError::LimitExceeded(format!(
-                "more than {MAX_CONTAINER_ENTRIES} entries; refusing possible decompression bomb"
-            )));
-        }
-        pos = data_end;
     }
+    resolve_cpio_hardlinks(&mut entries, &ids);
     Ok(entries)
 }
 
@@ -435,7 +640,19 @@ fn iso_date(bytes: &[u8]) -> Option<i64> {
         return None;
     }
     let (year, month, day) = (1900 + bytes[0] as i64, bytes[1] as i64, bytes[2] as i64);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    // Real calendar validation: Feb 31 / hour 99 in a hostile
+    // or corrupt record must not become a plausible timestamp.
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day < 1 || day > days_in_month || bytes[3] > 23 || bytes[4] > 59 || bytes[5] > 60 {
         return None;
     }
     let secs = days_from_civil(year, month, day) * 86_400
@@ -496,13 +713,22 @@ fn parse_volume_descriptors(data: &[u8]) -> Result<(IsoTree, Option<IsoTree>)> {
 }
 
 /// Rock Ridge system-use fields we honor: `NM` (alternate name,
-/// with CONTINUE flag), `PX` (POSIX mode). Everything else is
-/// skipped by length; malformed fields stop the walk for that
-/// record rather than failing the whole image.
-fn rock_ridge(record: &[u8], name_len: usize) -> (Option<String>, Option<u32>) {
+/// with CONTINUE flag), `PX` (POSIX mode), `SL` (symlink
+/// target, component-encoded). Everything else is skipped by
+/// length; malformed fields stop the walk for that record
+/// rather than failing the whole image. The module doc always
+/// claimed Rock Ridge symlinks were listed with their target;
+/// `SL` was in fact never parsed, so they listed as regular
+/// files (extraction was still refused via the PX mode).
+fn rock_ridge(record: &[u8], name_len: usize) -> (Option<String>, Option<u32>, Option<String>) {
     let mut pos = 33 + name_len + if name_len % 2 == 0 { 1 } else { 0 };
     let mut nm = String::new();
     let mut mode = None;
+    // SL state: accumulated target plus whether the previous
+    // component record said CONTINUE (no '/' separator yet).
+    let mut sl = String::new();
+    let mut sl_continue = false;
+    let mut sl_seen = false;
     while pos + 4 <= record.len() {
         let sig = &record[pos..pos + 2];
         let len = record[pos + 2] as usize;
@@ -520,12 +746,56 @@ fn rock_ridge(record: &[u8], name_len: usize) -> (Option<String>, Option<u32>) {
             b"PX" if body.len() >= 8 => {
                 mode = Some(u32::from_le_bytes(body[0..4].try_into().unwrap()));
             }
+            b"SL" if !body.is_empty() => {
+                // Body: flags byte (bit0 CONTINUE), then
+                // components of (flags, length, bytes).
+                // Component flags: 1=CURRENT, 2=PARENT,
+                // 4=ROOT, 8=VOLUME ROOT, 16=HOSTNAME.
+                sl_seen = true;
+                let mut cpos = 1usize;
+                while cpos + 2 <= body.len() {
+                    let cflags = body[cpos];
+                    let clen = body[cpos + 1] as usize;
+                    if cpos + 2 + clen > body.len() || sl.len() > MAX_LINK_TARGET_BYTES {
+                        break;
+                    }
+                    let comp = &body[cpos + 2..cpos + 2 + clen];
+                    if !sl.is_empty() && !sl_continue && !sl.ends_with('/') {
+                        sl.push('/');
+                    }
+                    match cflags & 0b11111 {
+                        1 => sl.push('.'),
+                        2 => sl.push_str(".."),
+                        4 | 8 => {
+                            if sl.is_empty() {
+                                sl.push('/');
+                            }
+                        }
+                        16 => sl.push_str(&String::from_utf8_lossy(comp)),
+                        _ => sl.push_str(&String::from_utf8_lossy(comp)),
+                    }
+                    // A component-level CONTINUE (bit0 of the
+                    // SL flags applies to the whole field; the
+                    // component record itself is whole here).
+                    sl_continue = false;
+                    cpos += 2 + clen;
+                }
+                sl_continue = body[0] & 1 != 0;
+            }
             b"ST" => break,
             _ => {}
         }
         pos += len;
     }
-    (if nm.is_empty() { None } else { Some(nm) }, mode)
+    (
+        if nm.is_empty() { None } else { Some(nm) },
+        mode,
+        if sl_seen && !sl.is_empty() {
+            Some(sl)
+        } else {
+            None
+        },
+    )
 }
 
 fn walk_iso_dir(
@@ -536,14 +806,19 @@ fn walk_iso_dir(
     joliet: bool,
     depth: usize,
     entries: &mut Vec<ContainerEntry>,
-    visited: &mut std::collections::HashSet<u32>,
+    ancestors: &mut Vec<u32>,
 ) -> Result<()> {
     if depth > MAX_ISO_DEPTH {
         return Err(ArchiveError::Invalid("ISO directory nesting too deep"));
     }
-    if !visited.insert(extent) {
+    // Cycle check against the ancestor chain only. A global
+    // visited set also rejected legitimate images where two
+    // sibling directories share one extent (hardlinked dirs /
+    // deduplicated trees), failing the whole listing.
+    if ancestors.contains(&extent) {
         return Err(ArchiveError::Invalid("ISO directory extent cycle"));
     }
+    ancestors.push(extent);
     let start = extent as usize * SECTOR;
     let end = start
         .checked_add(size as usize)
@@ -563,6 +838,15 @@ fn walk_iso_dir(
         let record = &data[pos..pos + record_len];
         let entry_extent = u32::from_le_bytes(record[2..6].try_into().unwrap());
         let entry_size = u32::from_le_bytes(record[10..14].try_into().unwrap());
+        // Both-endian fields: the BE twins must agree, or two
+        // readers see two different files in one record.
+        if u32::from_be_bytes(record[6..10].try_into().unwrap()) != entry_extent
+            || u32::from_be_bytes(record[14..18].try_into().unwrap()) != entry_size
+        {
+            return Err(ArchiveError::Invalid(
+                "ISO directory record both-endian mismatch",
+            ));
+        }
         let flags = record[25];
         let name_len = record[32] as usize;
         if 33 + name_len > record_len {
@@ -573,14 +857,19 @@ fn walk_iso_dir(
         if raw_name == [0] || raw_name == [1] {
             continue; // "." and ".."
         }
-        let (rr_name, rr_mode) = if joliet {
-            (None, None)
+        let (rr_name, rr_mode, rr_link) = if joliet {
+            (None, None, None)
         } else {
             rock_ridge(record, name_len)
         };
         let name = if let Some(rr) = rr_name {
             rr
         } else if joliet {
+            if raw_name.len() % 2 != 0 {
+                // Odd byte count: chunks_exact would silently
+                // drop the last byte and list a wrong name.
+                return Err(ArchiveError::Invalid("ISO Joliet name length"));
+            }
             let units: Vec<u16> = raw_name
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -593,7 +882,11 @@ fn walk_iso_dir(
             let base = text.split(';').next().unwrap_or(&text);
             base.strip_suffix('.').unwrap_or(base).to_string()
         };
-        if name.is_empty() || name.len() > MAX_NAME_BYTES {
+        validate_name(&name)?;
+        // One directory record is one path component. A Rock
+        // Ridge/Joliet name smuggling '/' or '..' would forge
+        // a path outside its directory in the listing.
+        if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
             return Err(ArchiveError::Invalid("ISO entry name"));
         }
         let path = if prefix.is_empty() {
@@ -610,7 +903,7 @@ fn walk_iso_dir(
                 is_dir: true,
                 modified_unix: iso_date(&record[18..25]),
                 mode: rr_mode,
-                link_target: None,
+                link_target: rr_link.clone(),
                 extents: Vec::new(),
                 cpio_checksum: None,
                 detail: if joliet {
@@ -620,16 +913,20 @@ fn walk_iso_dir(
                 }
                 .into(),
             });
-            walk_iso_dir(
-                data,
-                entry_extent,
-                entry_size,
-                &path,
-                joliet,
-                depth + 1,
-                entries,
-                visited,
-            )?;
+            // A symlinked directory is listed, never descended
+            // into (its extent is not a directory extent).
+            if rr_link.is_none() {
+                walk_iso_dir(
+                    data,
+                    entry_extent,
+                    entry_size,
+                    &path,
+                    joliet,
+                    depth + 1,
+                    entries,
+                    ancestors,
+                )?;
+            }
         } else {
             let data_start = entry_extent as usize * SECTOR;
             let data_end = data_start
@@ -641,8 +938,16 @@ fn walk_iso_dir(
             // multi-extent flag are one file in several extents.
             if let Some(prev) = entries.last_mut() {
                 if prev.name == path && prev.detail.contains("multi-extent") && !prev.is_dir {
+                    if prev.extents.len() >= MAX_CONTAINER_EXTENTS {
+                        return Err(ArchiveError::LimitExceeded(format!(
+                            "more than {MAX_CONTAINER_EXTENTS} extents in one container entry"
+                        )));
+                    }
                     prev.extents.push((data_start, entry_size as usize));
-                    prev.size += entry_size as u64;
+                    prev.size = prev
+                        .size
+                        .checked_add(entry_size as u64)
+                        .ok_or(ArchiveError::Invalid("ISO file size overflow"))?;
                     if !multi_extent {
                         prev.detail = "ISO file (multi-extent)".into();
                     }
@@ -655,11 +960,17 @@ fn walk_iso_dir(
                 is_dir: false,
                 modified_unix: iso_date(&record[18..25]),
                 mode: rr_mode,
-                link_target: None,
+                link_target: rr_link,
                 extents: vec![(data_start, entry_size as usize)],
                 cpio_checksum: None,
-                detail: if multi_extent {
+                detail: if flags & 0x04 != 0 {
+                    // Associated file (e.g. AppleDouble resource
+                    // fork): listed, never extracted as data.
+                    "ISO associated file; lists only".into()
+                } else if multi_extent {
                     "ISO file (multi-extent, more follows)".into()
+                } else if flags & 0x01 != 0 {
+                    "ISO hidden file".into()
                 } else if joliet {
                     "Joliet file".into()
                 } else {
@@ -673,6 +984,7 @@ fn walk_iso_dir(
             )));
         }
     }
+    ancestors.pop();
     Ok(())
 }
 
@@ -688,7 +1000,7 @@ pub fn list_iso(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     let (primary, joliet) = parse_volume_descriptors(data)?;
     let tree = joliet.as_ref().unwrap_or(&primary);
     let mut entries = Vec::new();
-    let mut visited = std::collections::HashSet::new();
+    let mut ancestors = Vec::new();
     walk_iso_dir(
         data,
         tree.root_extent,
@@ -697,7 +1009,7 @@ pub fn list_iso(data: &[u8]) -> Result<Vec<ContainerEntry>> {
         tree.joliet,
         0,
         &mut entries,
-        &mut visited,
+        &mut ancestors,
     )?;
     if !primary.volume_id.is_empty() {
         if let Some(first) = entries.first_mut() {
@@ -828,15 +1140,17 @@ mod tests {
     fn cpio_odc() {
         let name = "file.txt";
         let data = b"odc!";
+        // Real odc layout: dev, ino, mode, uid, gid, nlink,
+        // rdev, mtime, namesize, filesize.
         let mut img = format!(
             "070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}",
-            1,
-            0o100644,
-            0,
-            0,
-            1,
-            0,
-            0,
+            7,        // dev
+            42,       // ino
+            0o100644, // mode
+            1000,     // uid
+            1000,     // gid
+            3,        // nlink
+            0,        // rdev
             1_700_000_000u64,
             name.len() + 1,
             data.len()
@@ -856,6 +1170,8 @@ mod tests {
         img.extend_from_slice(b"TRAILER!!!\0");
         let entries = list_cpio(&img).unwrap();
         assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].mode, Some(0o100644));
+        assert_eq!(entries[0].modified_unix, Some(1_700_000_000));
         assert_eq!(read_container_entry(&img, &entries[0]).unwrap(), b"odc!");
     }
 
@@ -916,7 +1232,27 @@ mod tests {
         root.extend(iso_record(20, SECTOR as u32, 2, &[0], &[]));
         root.extend(iso_record(20, SECTOR as u32, 2, &[1], &[]));
         root.extend(iso_record(21, SECTOR as u32, 2, b"DOCS", &[]));
+        // Sibling directory sharing DOCS' extent (deduped tree):
+        // must list, not fail as a cycle.
+        root.extend(iso_record(21, SECTOR as u32, 2, b"ALIAS", &[]));
         root.extend(iso_record(22, 5, 0, b"README.TXT;1", &nm));
+        // Rock Ridge symlink LINK -> ../DOCS (PX + SL).
+        let mut rr = Vec::new();
+        rr.extend_from_slice(b"PX");
+        rr.push(12);
+        rr.push(1);
+        rr.extend_from_slice(&0o120777u32.to_le_bytes());
+        rr.extend_from_slice(&1u32.to_le_bytes());
+        rr.extend_from_slice(b"SL");
+        rr.push(13);
+        rr.push(1);
+        rr.push(0); // SL flags: no CONTINUE
+        rr.extend_from_slice(&[2, 0]); // PARENT component
+        rr.extend_from_slice(&[0, 4]);
+        rr.extend_from_slice(b"DOCS");
+        root.extend(iso_record(0, 0, 0, b"LINK;1", &rr));
+        // Associated file (resource fork): lists only.
+        root.extend(iso_record(22, 5, 0x04, b"RES;1", &[]));
         img[20 * SECTOR..20 * SECTOR + root.len()].copy_from_slice(&root);
         let mut sub = Vec::new();
         sub.extend(iso_record(21, SECTOR as u32, 2, &[0], &[]));
@@ -943,11 +1279,30 @@ mod tests {
         assert!(is_iso(&img));
         let entries = list_iso(&img).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["DOCS", "DOCS/INNER.TXT", "Read Me.txt"]);
+        assert_eq!(
+            names,
+            [
+                "DOCS",
+                "DOCS/INNER.TXT",
+                "ALIAS",
+                "ALIAS/INNER.TXT",
+                "Read Me.txt",
+                "LINK",
+                "RES"
+            ]
+        );
         assert!(entries[0].is_dir);
-        assert_eq!(read_container_entry(&img, &entries[2]).unwrap(), b"hello");
-        assert_eq!(entries[2].modified_unix, Some(1_718_452_800)); // 2024-06-15T12:00Z
-                                                                   // Joliet tree is preferred when present.
+        assert_eq!(read_container_entry(&img, &entries[4]).unwrap(), b"hello");
+        assert_eq!(entries[4].modified_unix, Some(1_718_452_800)); // 2024-06-15T12:00Z
+        assert_eq!(entries[5].link_target.as_deref(), Some("../DOCS"));
+        assert!(entries[5].is_link());
+        assert!(entries[6].detail.contains("lists only"));
+        // Both-endian disagreement is refused.
+        let mut bad = img.clone();
+        let at = bad.windows(12).position(|w| w == b"README.TXT;1").unwrap();
+        bad[at - 33 + 14] ^= 0xFF; // BE size twin
+        assert!(list_iso(&bad).is_err());
+        // Joliet tree is preferred when present.
         let img = iso_fixture(true);
         let entries = list_iso(&img).unwrap();
         assert_eq!(entries.len(), 1);
@@ -955,5 +1310,121 @@ mod tests {
         assert_eq!(read_container_entry(&img, &entries[0]).unwrap(), b"hello");
         assert!(!is_iso(b"not an iso"));
         assert!(list_iso(&img[..20 * SECTOR]).is_err());
+    }
+
+    #[test]
+    fn ar_odd_member_missing_pad_and_unterminated_long_name() {
+        // Odd-sized final member without its pad byte used to
+        // panic slicing past the end for the trailing check.
+        let mut img = b"!<arch>\n".to_vec();
+        let mut member = ar_member("a.txt/", 0, 0o100644, b"12345");
+        member.pop(); // drop the pad newline
+        img.extend(member);
+        let entries = list_ar(&img).unwrap();
+        assert_eq!(read_container_entry(&img, &entries[0]).unwrap(), b"12345");
+        // GNU long name with no terminator in the string table
+        // must error, not silently truncate.
+        let mut img = b"!<arch>\n".to_vec();
+        img.extend(ar_member("//", 0, 0o100644, b"unterminated-name"));
+        img.extend(ar_member("/0", 0, 0o100644, b"x"));
+        assert!(list_ar(&img).is_err());
+        // Signed size field is not a size.
+        let mut img = b"!<arch>\n".to_vec();
+        img.extend(ar_member("a.txt/", 0, 0o100644, b"xy"));
+        img[8 + 48] = b'+';
+        assert!(list_ar(&img).is_err());
+    }
+
+    fn cpio_newc_id(name: &str, ino: u64, nlink: u64, data: &[u8]) -> Vec<u8> {
+        let namesize = name.len() + 1;
+        let mut out = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino,
+            0o100644,
+            0,
+            0,
+            nlink,
+            1_700_000_000u64,
+            data.len(),
+            3, // devMajor
+            1, // devMinor
+            0,
+            0,
+            namesize,
+            0,
+        )
+        .into_bytes();
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn cpio_hardlinks_resolve_and_archives_concatenate() {
+        // Empty sibling first, carrier second (writer order
+        // varies); both must read the real content.
+        let mut img = cpio_newc_id("bin/tool", 99, 2, &[]);
+        img.extend(cpio_newc_id("bin/tool-alias", 99, 2, b"real-bytes"));
+        img.extend(cpio_newc("TRAILER!!!", 0, &[], false));
+        while img.len() % 512 != 0 {
+            img.push(0);
+        }
+        // Concatenated second archive (initramfs shape).
+        img.extend(cpio_newc("etc/second", 0o100644, b"two", false));
+        img.extend(cpio_newc("TRAILER!!!", 0, &[], false));
+        let entries = list_cpio(&img).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            read_container_entry(&img, &entries[0]).unwrap(),
+            b"real-bytes"
+        );
+        assert!(entries[0].detail.contains("hardlink to bin/tool-alias"));
+        assert_eq!(entries[2].name, "etc/second");
+        // Trailing non-zero garbage after the trailer errors.
+        let mut bad = img.clone();
+        bad.extend_from_slice(b"garbage!");
+        assert!(list_cpio(&bad).is_err());
+        // Name without its NUL terminator errors.
+        let mut bad = cpio_newc("x", 0o100644, b"d", false);
+        bad[110 + 1] = b'y';
+        assert!(list_cpio(&bad).is_err());
+    }
+
+    #[test]
+    fn read_entry_validates_extents_before_allocating() {
+        let data = vec![7u8; 1024];
+        let entry = ContainerEntry {
+            name: "x".into(),
+            size: 4,
+            is_dir: false,
+            modified_unix: None,
+            mode: None,
+            link_target: None,
+            // Extents total far beyond the declared size.
+            extents: vec![(0, 1024), (0, 1024)],
+            cpio_checksum: None,
+            detail: String::new(),
+        };
+        assert!(read_container_entry(&data, &entry).is_err());
+        let mut many = entry.clone();
+        many.size = (MAX_CONTAINER_EXTENTS as u64) + 1;
+        many.extents = vec![(0, 1); MAX_CONTAINER_EXTENTS + 1];
+        assert!(read_container_entry(&data, &many).is_err());
+    }
+
+    #[test]
+    fn iso_date_rejects_impossible_calendar_values() {
+        assert!(iso_date(&[124, 2, 31, 0, 0, 0, 0]).is_none()); // Feb 31
+        assert!(iso_date(&[123, 2, 29, 0, 0, 0, 0]).is_none()); // 2023 not leap
+        assert!(iso_date(&[124, 2, 29, 0, 0, 0, 0]).is_some()); // 2024 leap
+        assert!(iso_date(&[124, 6, 15, 24, 0, 0, 0]).is_none());
+        assert!(iso_date(&[124, 13, 1, 0, 0, 0, 0]).is_none());
     }
 }
