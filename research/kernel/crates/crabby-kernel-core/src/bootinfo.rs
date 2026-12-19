@@ -120,6 +120,22 @@ impl BootInfo {
         if self.framebuffer_present > 1 {
             return Err(BootInfoError::BadFramebuffer);
         }
+        // Absent means zeroed: a nonzero geometry beside
+        // present=0 is a forged handoff a later reader could
+        // mistake for a real framebuffer.
+        if self.framebuffer_present == 0
+            && self.framebuffer
+                != (FramebufferInfo {
+                    base: 0,
+                    size_bytes: 0,
+                    width: 0,
+                    height: 0,
+                    stride_pixels: 0,
+                    pixel_format: 0,
+                })
+        {
+            return Err(BootInfoError::BadFramebuffer);
+        }
         if self.framebuffer_present != 0 {
             let fb = &self.framebuffer;
             // stride * height * 4 must fit inside the reported size,
@@ -162,6 +178,9 @@ impl BootInfo {
             || self.memory_map_size > 256 * 1024
             || self.memory_descriptor_size < 40
             || self.memory_descriptor_size > 1024
+            // Descriptors carry u64 fields at fixed offsets; a
+            // non-8-multiple stride is corrupt, not extensible.
+            || self.memory_descriptor_size % 8 != 0
             || self.memory_map_size < self.memory_descriptor_size
             // Only descriptor version 1 is understood; a forged
             // version would be parsed with v1 offsets anyway.
@@ -181,6 +200,49 @@ impl BootInfo {
         // forged/corrupt pointer the kernel must not dereference.
         if self.rsdp_addr % 16 != 0 || self.runtime_services_addr % 8 != 0 {
             return Err(BootInfoError::BadPointer);
+        }
+        // Runtime Services is a firmware table in high memory,
+        // never in the low 1 MiB; and neither pointer may wrap.
+        if (self.runtime_services_addr != 0 && self.runtime_services_addr < 0x10_0000)
+            || (self.rsdp_addr != 0 && self.rsdp_addr.checked_add(36).is_none())
+            || (self.runtime_services_addr != 0
+                && self.runtime_services_addr.checked_add(64).is_none())
+        {
+            return Err(BootInfoError::BadPointer);
+        }
+        // Handoff ranges must not overlap: console writes into
+        // a framebuffer that aliases the memory map (or the
+        // RSDP/runtime table) would corrupt what the kernel is
+        // about to walk. Sizes: RSDP is 20/36 bytes, the runtime
+        // table header is well over 64.
+        let mut ranges = [(0u64, 0u64); 4];
+        let mut n = 0;
+        if self.framebuffer_present != 0 {
+            ranges[n] = (
+                self.framebuffer.base,
+                self.framebuffer.base + self.framebuffer.size_bytes,
+            );
+            n += 1;
+        }
+        ranges[n] = (
+            self.memory_map_addr,
+            self.memory_map_addr + self.memory_map_size,
+        );
+        n += 1;
+        if self.rsdp_addr != 0 {
+            ranges[n] = (self.rsdp_addr, self.rsdp_addr + 36);
+            n += 1;
+        }
+        if self.runtime_services_addr != 0 {
+            ranges[n] = (self.runtime_services_addr, self.runtime_services_addr + 64);
+            n += 1;
+        }
+        for i in 0..n {
+            for j in i + 1..n {
+                if ranges[i].0 < ranges[j].1 && ranges[j].0 < ranges[i].1 {
+                    return Err(BootInfoError::BadPointer);
+                }
+            }
         }
         Ok(())
     }
@@ -393,5 +455,71 @@ mod hostile_round4_tests {
                 assert_eq!(b.memory_map_size % b.memory_descriptor_size, 0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    fn valid() -> BootInfo {
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x10_0000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b
+    }
+    fn with_fb() -> BootInfo {
+        let mut b = valid();
+        b.framebuffer_present = 1;
+        b.framebuffer = FramebufferInfo {
+            base: 0x8000_0000,
+            size_bytes: 1024 * 768 * 4,
+            width: 1024,
+            height: 768,
+            stride_pixels: 1024,
+            pixel_format: 1,
+        };
+        b
+    }
+    #[test]
+    fn proof9_absent_framebuffer_must_be_zeroed() {
+        let mut b = valid();
+        b.framebuffer.base = 0x8000_0000;
+        assert!(b.validate().is_err());
+        let mut b = valid();
+        b.framebuffer.width = 1024;
+        assert!(b.validate().is_err());
+    }
+    #[test]
+    fn proof9_handoff_ranges_must_not_overlap() {
+        // Framebuffer over the memory map: console writes would
+        // corrupt the map the kernel is about to walk.
+        let mut b = with_fb();
+        b.framebuffer.base = b.memory_map_addr;
+        assert!(b.validate().is_err());
+        // RSDP inside the memory map / framebuffer.
+        let mut b = valid();
+        b.rsdp_addr = b.memory_map_addr;
+        assert!(b.validate().is_err());
+        let mut b = with_fb();
+        b.rsdp_addr = b.framebuffer.base;
+        assert!(b.validate().is_err());
+        // Runtime services inside the memory map, or in low
+        // memory where no runtime table lives.
+        let mut b = valid();
+        b.runtime_services_addr = b.memory_map_addr;
+        assert!(b.validate().is_err());
+        let mut b = valid();
+        b.runtime_services_addr = 0x8000;
+        assert!(b.validate().is_err());
+        // Non-8-multiple descriptor stride: descriptors carry
+        // u64 fields at fixed offsets; a 41-byte stride is a
+        // corrupt handoff, not a future extension.
+        let mut b = valid();
+        b.memory_descriptor_size = 41;
+        b.memory_map_size = 41 * 16;
+        assert!(b.validate().is_err());
+        assert_eq!(with_fb().validate(), Ok(()));
     }
 }

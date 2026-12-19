@@ -493,11 +493,21 @@ impl UserContext {
     /// check, instead of returning to ring 0 with user selectors
     /// or to a kernel RIP with ring-3 selectors.
     pub fn validate(&self) -> bool {
+        // This model's only executable user window is the image
+        // below the stack guard (stack/brk are NX), and its only
+        // stack is the fixed window under USER_STACK_TOP. A RIP
+        // in the stack/guard or an RSP outside the stack window
+        // is unmapped-or-NX: iretq there is a fault loop, not a
+        // validated context. RSP == USER_STACK_TOP (empty stack)
+        // stays legal.
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let guard_start = stack_start - PAGE_SIZE;
         self.cs == SEL_USER_CODE as u64
             && self.ss == SEL_USER_DATA as u64
-            && (USER_VA_MIN..USER_VA_MAX).contains(&self.rip)
-            && self.rsp >= USER_VA_MIN
-            && self.rsp < USER_VA_MAX
+            && self.rip >= USER_VA_MIN
+            && self.rip < guard_start
+            && self.rsp >= stack_start
+            && self.rsp <= USER_STACK_TOP
             // Exactly the sanitized form: IF on, IOPL 0, VM/RF
             // clear, reserved bit set.
             && self.rflags == sanitize_user_rflags(self.rflags)
@@ -1084,5 +1094,34 @@ mod proof3_tests {
         assert!(AddressSpace::from_image_checked(&img).is_none());
         let mixed = image_with(&[(0x401000, 0x1000, pf::R | pf::X), (hi, 0x1000, pf::R)]);
         assert!(AddressSpace::from_image_checked(&mixed).is_none());
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+    #[test]
+    fn proof9_context_rip_rsp_must_be_in_mapped_windows() {
+        let ctx = UserContext::for_entry(0x400078, USER_STACK_TOP - 64);
+        assert!(ctx.validate());
+        // RIP in the stack / guard / above the stack is NX or
+        // unmapped in this model: iretq there is a fault loop,
+        // not a validated context.
+        for rip in [USER_STACK_TOP - 64, USER_STACK_TOP, USER_STACK_TOP + 0x1000] {
+            let mut bad = ctx;
+            bad.rip = rip;
+            assert!(!bad.validate(), "rip {rip:#x}");
+        }
+        // RSP in the guard page, in text, or above the stack top.
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        for rsp in [stack_start - 8, 0x401000, USER_STACK_TOP + 0x1000] {
+            let mut bad = ctx;
+            bad.rsp = rsp;
+            assert!(!bad.validate(), "rsp {rsp:#x}");
+        }
+        // Exactly the stack top (empty stack) stays legal.
+        let mut ok = ctx;
+        ok.rsp = USER_STACK_TOP;
+        assert!(ok.validate());
     }
 }

@@ -1860,6 +1860,157 @@ pub struct ImageInspection {
     pub warnings: Vec<String>,
 }
 
+/// Little-endian field readers for VDI/VMDK headers.
+fn le_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+fn le_u64(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+/// VDI header geometry check (dynamic/fixed only). This walks
+/// the header fields against the file length; the block map
+/// contents are not walked, and the caller says so. Undo /
+/// differencing images reference a parent this cannot verify,
+/// so they never verify here.
+fn vdi_header_ok(head: &[u8], file_len: u64) -> bool {
+    if head.len() < 0x1C8 || le_u32(head, 0x40) != Some(0xBEDA_107F) {
+        return false;
+    }
+    let (Some(version), Some(cb_header), Some(image_type)) =
+        (le_u32(head, 0x44), le_u32(head, 0x48), le_u32(head, 0x4C))
+    else {
+        return false;
+    };
+    let (Some(off_blocks), Some(off_data), Some(cb_sector)) = (
+        le_u32(head, 0x154),
+        le_u32(head, 0x158),
+        le_u32(head, 0x168),
+    ) else {
+        return false;
+    };
+    let (Some(cb_disk), Some(cb_block), Some(cb_block_extra)) = (
+        le_u64(head, 0x170),
+        le_u32(head, 0x178),
+        le_u32(head, 0x17C),
+    ) else {
+        return false;
+    };
+    let (Some(c_blocks), Some(c_allocated)) = (le_u32(head, 0x180), le_u32(head, 0x184)) else {
+        return false;
+    };
+    let uuid_nonzero = head[0x188..0x198].iter().any(|&x| x != 0);
+    (version >> 16) == 1
+        && (version & 0xFFFF) <= 1
+        && (0x180..=0x1000).contains(&cb_header)
+        && 0x40 + u64::from(cb_header) <= file_len
+        && matches!(image_type, 1 | 2)
+        && cb_sector == 512
+        && cb_disk > 0
+        && cb_disk % 512 == 0
+        && cb_disk <= MAX_IMAGE_BYTES
+        && cb_block >= 512
+        && cb_block <= 16 * 1024 * 1024
+        && cb_block.is_power_of_two()
+        && cb_block_extra == 0
+        && u64::from(c_blocks) == cb_disk.div_ceil(u64::from(cb_block))
+        && c_allocated <= c_blocks
+        && u64::from(off_blocks) >= 0x40 + u64::from(cb_header)
+        && u64::from(off_blocks) + u64::from(c_blocks) * 4 <= u64::from(off_data)
+        && off_data % 512 == 0
+        && u64::from(off_data) <= file_len
+        && (image_type != 2 || u64::from(off_data) + cb_disk <= file_len)
+        && uuid_nonzero
+}
+
+/// VMDK sparse-extent header geometry check. Descriptor-file
+/// VMDKs (text referencing extent files) never verify here:
+/// the extents are not walked, so claiming the disk would be
+/// claiming files nobody checked. Grain tables likewise are
+/// not walked; the caller states that.
+fn vmdk_header_ok(head: &[u8], file_len: u64) -> bool {
+    if head.len() < 512 || &head[0..4] != b"KDMV" || file_len % 512 != 0 {
+        return false;
+    }
+    let (Some(version), Some(flags)) = (le_u32(head, 4), le_u32(head, 8)) else {
+        return false;
+    };
+    let (Some(capacity), Some(grain), Some(desc_off), Some(desc_size)) = (
+        le_u64(head, 12),
+        le_u64(head, 20),
+        le_u64(head, 28),
+        le_u64(head, 36),
+    ) else {
+        return false;
+    };
+    let Some(num_gtes) = le_u32(head, 44) else {
+        return false;
+    };
+    let (Some(rgd_off), Some(gd_off), Some(overhead)) =
+        (le_u64(head, 48), le_u64(head, 56), le_u64(head, 64))
+    else {
+        return false;
+    };
+    let compress = u16::from_le_bytes([head[77], head[78]]);
+    let file_sectors = file_len / 512;
+    let grains = if grain == 0 {
+        u64::MAX
+    } else {
+        capacity.div_ceil(grain)
+    };
+    let grain_tables = if num_gtes == 0 {
+        u64::MAX
+    } else {
+        grains.div_ceil(u64::from(num_gtes))
+    };
+    let gd_sectors = grain_tables.saturating_mul(4).div_ceil(512);
+    (1..=3).contains(&version)
+        // Known flag bits: newline detection, redundant GT,
+        // zeroed-grain, compressed grains, markers.
+        && flags & !0b11_0000_0000_0000_0111 == 0
+        && capacity > 0
+        && capacity.checked_mul(512).is_some_and(|n| n <= MAX_IMAGE_BYTES)
+        && grain > 0
+        && grain <= 1 << 20
+        && grain.is_power_of_two()
+        && (1..=1 << 20).contains(&num_gtes)
+        && ((desc_off == 0 && desc_size == 0)
+            || (desc_off > 0
+                && desc_size > 0
+                && desc_size <= 64
+                && desc_off.checked_add(desc_size).is_some_and(|e| e <= file_sectors)))
+        && gd_off > 0
+        && gd_off.checked_add(gd_sectors).is_some_and(|e| e <= file_sectors)
+        && (rgd_off == 0
+            || (rgd_off != gd_off
+                && rgd_off.checked_add(gd_sectors).is_some_and(|e| e <= file_sectors)))
+        && overhead > 0
+        && overhead <= file_sectors
+        && overhead >= gd_off + gd_sectors
+        && head[72] == 0 // clean shutdown; unclean needs a check we do not run
+        && head[73] == b'\n'
+        && head[74] == b' '
+        && head[75] == b'\r'
+        && head[76] == b'\n'
+        && if flags & (1 << 16) != 0 {
+            compress == 1
+        } else {
+            compress == 0
+        }
+}
+
+fn foreign_magic(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"QFI\xfb") {
+        Some("qcow2")
+    } else if head.starts_with(b"KDMV") || head.starts_with(b"# Disk DescriptorFile") {
+        Some("VMDK")
+    } else if le_u32(head, 0x40) == Some(0xBEDA_107F) {
+        Some("VDI")
+    } else {
+        None
+    }
+}
+
 pub fn inspect_image(path: &Path) -> ImageInspection {
     let mut warnings = Vec::new();
     let ext_format = ImageFormat::from_extension(path);
@@ -1903,6 +2054,8 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     // A parsed header is only verified once its L1/refcount/
     // snapshot tables validate against this same open file, so
     // a header-only fake never reports as a usable image.
+    let mut head: Vec<u8> = Vec::new();
+    let mut opened_len = 0u64;
     let qcow2 = crate::textfmt::open_store_file(path, "disk image")
         .ok()
         .and_then(|mut f| {
@@ -1940,20 +2093,80 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
                 target = want;
             }
             buf.truncate(filled);
+            head = buf.clone();
+            opened_len = file_len;
             let header = parse_qcow2_header(&buf)?;
             validate_qcow2_structure(&mut f, &header, file_len).then_some(header)
         });
-    let (format, format_verified) = match &qcow2 {
-        Some(_) => (ImageFormat::Qcow2, true),
-        None => (ext_format, false),
+    // Non-qcow2 formats: VDI/VMDK headers are geometry-checked
+    // against the file (tables not walked, stated in the
+    // warning); a descriptor VMDK, a fake header, a raw file
+    // carrying foreign magic, or a non-sector-multiple raw
+    // file does not parse as what its name claims. Raw with no
+    // foreign magic stays honestly unverified.
+    let file_len = if opened_len > 0 {
+        opened_len
+    } else {
+        meta.len()
     };
-    if ext_format == ImageFormat::Qcow2 && qcow2.is_none() {
-        warnings.push(
-            "named .qcow2 but the header does not parse or its \
-             tables do not validate — corrupt, truncated, or \
-             not actually qcow2"
-                .into(),
-        );
+    let (format, format_verified) = if qcow2.is_some() {
+        (ImageFormat::Qcow2, true)
+    } else if vdi_header_ok(&head, file_len) {
+        warnings.push("VDI header geometry verified; block map contents not walked".into());
+        (ImageFormat::Vdi, true)
+    } else if vmdk_header_ok(&head, file_len) {
+        warnings.push("VMDK sparse header geometry verified; grain tables not walked".into());
+        (ImageFormat::Vmdk, true)
+    } else {
+        match ext_format {
+            ImageFormat::Qcow2 => warnings.push(
+                "named .qcow2 but the header does not parse or its \
+                 tables do not validate — corrupt, truncated, or \
+                 not actually qcow2"
+                    .into(),
+            ),
+            ImageFormat::Vdi => warnings.push(
+                "named .vdi but the header does not parse as a \
+                 dynamic/fixed VDI — corrupt, truncated, a \
+                 differencing image, or not actually VDI"
+                    .into(),
+            ),
+            ImageFormat::Vmdk => warnings.push(
+                "named .vmdk but the header does not parse as a \
+                 self-contained sparse VMDK — corrupt, truncated, \
+                 a descriptor file whose extents are not walked, \
+                 or not actually VMDK"
+                    .into(),
+            ),
+            ImageFormat::Raw => {
+                if let Some(magic) = foreign_magic(&head) {
+                    warnings.push(format!(
+                        "named raw but the header does not parse as raw: \
+                         it carries {magic} magic — format drift"
+                    ));
+                } else if file_len % 512 != 0 || file_len > MAX_IMAGE_BYTES {
+                    warnings.push(
+                        "named raw but the header does not parse as a \
+                         usable raw disk: size is not a whole number \
+                         of 512-byte sectors within the size cap"
+                            .into(),
+                    );
+                } else {
+                    warnings.push("raw format is unverified: raw has no header to check".into());
+                }
+            }
+            ImageFormat::Unknown => {}
+        }
+        (ext_format, false)
+    };
+    if format_verified && ext_format != ImageFormat::Unknown && format != ext_format {
+        warnings.push(format!(
+            "named {} but the header does not parse as {}: it verifies as {} \
+             — format drift",
+            ext_format.label(),
+            ext_format.label(),
+            format.label()
+        ));
     }
     if let Some(h) = &qcow2 {
         if h.encrypted {
@@ -2028,14 +2241,24 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
         if !inspection.exists {
             return Err(format!("backing image {} is missing", current.display()));
         }
-        // A file claiming qcow2 (extension) whose header does
-        // not parse — including a strict-backing refusal above —
-        // breaks the chain; it does not end it as if standalone.
-        if ImageFormat::from_extension(&current) == ImageFormat::Qcow2 && inspection.qcow2.is_none()
+        // A file claiming a header format (extension) whose
+        // header does not parse — or verifies as a different
+        // format — breaks the chain; it does not end it as if
+        // standalone. Raw carrying foreign magic likewise.
+        let claimed = ImageFormat::from_extension(&current);
+        if (matches!(
+            claimed,
+            ImageFormat::Qcow2 | ImageFormat::Vdi | ImageFormat::Vmdk
+        ) && (!inspection.format_verified || inspection.format != claimed))
+            || inspection
+                .warnings
+                .iter()
+                .any(|w| w.contains("does not parse"))
         {
             return Err(format!(
-                "backing image {} has an unparseable qcow2 header",
-                current.display()
+                "backing image {} has an unparseable {} header",
+                current.display(),
+                claimed.label()
             ));
         }
         chain.push(canonical);
@@ -2749,6 +2972,26 @@ pub fn register_image_path(
             "refusing to register {}: unknown disk-image format \
              (no qcow2 header and no .qcow2/.raw/.img/.vdi/.vmdk extension)",
             absolute.display()
+        ));
+    }
+    // A name claiming a header format must verify as that
+    // format, and raw must not carry foreign magic or a
+    // non-sector size: registering an arbitrary file under a
+    // disk extension is how a later plan points qemu-img at
+    // the user's data. Plain raw stays registerable, with its
+    // unverified warning propagated.
+    let claimed = ImageFormat::from_extension(&absolute);
+    if (matches!(
+        claimed,
+        ImageFormat::Qcow2 | ImageFormat::Vdi | ImageFormat::Vmdk
+    ) && (!got.format_verified || got.format != claimed))
+        || got.warnings.iter().any(|w| w.contains("does not parse"))
+    {
+        return Err(format!(
+            "refusing to register {}: header does not parse as {} ({})",
+            absolute.display(),
+            claimed.label(),
+            got.warnings.join("; ")
         ));
     }
     let base = image_slug(name);
@@ -6596,5 +6839,155 @@ mod proof3_qcow2_tests {
         let material: Vec<u8> = b[h + 4096..h + 4096 + 128_000].to_vec();
         b[h + 264 * 512..h + 264 * 512 + 128_000].copy_from_slice(&material);
         assert_refused(&b, "duplicated AF material across slots");
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+
+    fn dir9(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crabby-proof9-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sparse_vmdk() -> Vec<u8> {
+        let mut b = vec![0u8; 128 * 1024];
+        b[0..4].copy_from_slice(b"KDMV");
+        let p32 =
+            |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let p64 =
+            |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        p32(&mut b, 4, 1); // version
+        p32(&mut b, 8, 1); // flags: valid new-line detection
+        p64(&mut b, 12, 2048); // capacity sectors (1 MiB)
+        p64(&mut b, 20, 128); // grain sectors (64 KiB)
+        p64(&mut b, 28, 1); // descriptor offset (sectors)
+        p64(&mut b, 36, 1); // descriptor size (sectors)
+        p32(&mut b, 44, 512); // GTEs per GT
+        p64(&mut b, 48, 0); // redundant GD offset
+        p64(&mut b, 56, 4); // GD offset (sectors)
+        p64(&mut b, 64, 8); // overhead (sectors)
+        b[72] = 0; // clean shutdown
+        b[73] = b'\n';
+        b[74] = b' ';
+        b[75] = b'\r';
+        b[76] = b'\n';
+        b
+    }
+
+    fn dynamic_vdi() -> Vec<u8> {
+        let mut b = vec![0u8; 1024 * 1024 + 4096];
+        let p32 =
+            |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let p64 =
+            |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        p32(&mut b, 0x40, 0xBEDA_107F); // signature
+        p32(&mut b, 0x44, 0x0001_0001); // version 1.1
+        p32(&mut b, 0x48, 0x190); // header size
+        p32(&mut b, 0x4C, 1); // dynamic
+        p32(&mut b, 0x154, 1024); // block map offset
+        p32(&mut b, 0x158, 1024 * 1024); // data offset
+        p32(&mut b, 0x168, 512); // sector size
+        p64(&mut b, 0x170, 16 * 1024 * 1024); // disk size
+        p32(&mut b, 0x178, 1024 * 1024); // block size
+        p32(&mut b, 0x180, 16); // blocks
+        p32(&mut b, 0x184, 1); // allocated
+        b[0x188] = 0x42; // image UUID nonzero
+        b
+    }
+
+    #[test]
+    fn proof9_fake_vdi_vmdk_qcow2_and_raw_refused_at_register() {
+        let dir = dir9("fake");
+        for (name, bytes) in [
+            ("fake.vmdk", b"not a disk image at all".to_vec()),
+            ("fake.vdi", b"not a disk image at all".to_vec()),
+            ("fake.qcow2", b"not a disk image at all".to_vec()),
+            ("short.raw", vec![0u8; 100]),
+            (
+                "desc.vmdk",
+                b"# Disk DescriptorFile\nversion=1\nRW 2048 SPARSE \"evil.vmdk\"\n".to_vec(),
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let got = inspect_image(&path);
+            assert!(!got.format_verified, "{name}");
+            assert!(
+                got.warnings.iter().any(|w| w.contains("does not parse")),
+                "{name} warnings: {:?}",
+                got.warnings
+            );
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).is_err(),
+                "{name} registered"
+            );
+            assert!(validate_backing_chain(&path).is_err(), "{name} chain");
+        }
+        // Foreign magic under a .raw name is drift, not a raw disk.
+        let path = dir.join("sneaky.raw");
+        std::fs::write(&path, dynamic_vdi()).unwrap();
+        let got = inspect_image(&path);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("does not parse")),
+            "{:?}",
+            got.warnings
+        );
+        let mut reg = VmImageRegistry::new();
+        assert!(register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof9_valid_vdi_vmdk_headers_verify_and_raw_warns() {
+        let dir = dir9("valid");
+        for (name, bytes, format) in [
+            ("ok.vmdk", sparse_vmdk(), ImageFormat::Vmdk),
+            ("ok.vdi", dynamic_vdi(), ImageFormat::Vdi),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let got = inspect_image(&path);
+            assert_eq!(got.format, format, "{name}");
+            assert!(got.format_verified, "{name}: {:?}", got.warnings);
+            // Header geometry only: the unwalked tables must be
+            // stated, not silently implied verified.
+            assert!(
+                got.warnings.iter().any(|w| w.contains("not walked")),
+                "{name}: {:?}",
+                got.warnings
+            );
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).is_ok(),
+                "{name}"
+            );
+        }
+        // Mutated geometry must not verify.
+        let mut bad = sparse_vmdk();
+        bad[20..28].copy_from_slice(&3u64.to_le_bytes()); // grain not power of two
+        let path = dir.join("badgrain.vmdk");
+        std::fs::write(&path, &bad).unwrap();
+        assert!(!inspect_image(&path).format_verified);
+        let mut bad = dynamic_vdi();
+        bad[0x184..0x188].copy_from_slice(&99u32.to_le_bytes()); // allocated > blocks
+        let path = dir.join("badalloc.vdi");
+        std::fs::write(&path, &bad).unwrap();
+        assert!(!inspect_image(&path).format_verified);
+        // Raw: sector-multiple zeros register, with the honest
+        // unverified warning propagated (not silence).
+        let path = dir.join("ok.raw");
+        std::fs::write(&path, vec![0u8; 1024 * 1024]).unwrap();
+        let mut reg = VmImageRegistry::new();
+        let (_, warnings) = register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("unverified")),
+            "{warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
