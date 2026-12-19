@@ -100,13 +100,58 @@ struct Comparator {
     version: Version,
 }
 
+/// One comparator set (AND) of a [`VersionRange`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RangeSet {
+    comparators: Vec<Comparator>,
+    /// Explicit prerelease gate: the `major.minor.patch`
+    /// triples whose prereleases may match this set. `None`
+    /// (every parsed set) derives the gate from the
+    /// comparators, the npm rule. `intersect` sets it
+    /// explicitly, because the intersection of two gates is
+    /// not always the gate of the merged comparators: merging
+    /// `>=1.0.0` with `>=2.0.0-beta <2.0.0` must not start
+    /// admitting `2.0.0-beta.1`, which the first range's gate
+    /// excludes. An empty explicit gate admits no prerelease.
+    gate: Option<BTreeSet<[u64; 3]>>,
+}
+
+impl RangeSet {
+    fn parsed(comparators: Vec<Comparator>) -> Self {
+        Self {
+            comparators,
+            gate: None,
+        }
+    }
+    fn derived_gate(&self) -> BTreeSet<[u64; 3]> {
+        self.comparators
+            .iter()
+            .filter(|c| !c.version.prerelease.is_empty())
+            .map(|c| c.version.parts)
+            .collect()
+    }
+    fn effective_gate(&self) -> BTreeSet<[u64; 3]> {
+        match &self.gate {
+            Some(gate) => gate.clone(),
+            None => self.derived_gate(),
+        }
+    }
+}
+
 /// A parsed version range: a union (`||`) of comparator sets
 /// (AND). An empty set matches any non-prerelease version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VersionRange {
-    alternatives: Vec<Vec<Comparator>>,
+    alternatives: Vec<RangeSet>,
     raw: String,
 }
+
+/// Most alternatives an [`VersionRange::intersect`] result may
+/// carry; beyond it the intersection is refused (`None`)
+/// rather than materialising an unbounded cross product.
+pub const MAX_INTERSECT_ALTERNATIVES: usize = 64;
+/// Most comparators one intersected set may carry.
+pub const MAX_INTERSECT_COMPARATORS: usize = 64;
 
 fn make_version(parts: [u64; 3], prerelease: Vec<String>) -> Version {
     let mut raw = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
@@ -317,7 +362,7 @@ impl VersionRange {
         if raw.is_empty() || raw.len() > MAX_RANGE_TEXT_LEN {
             return None;
         }
-        let mut alternatives: Vec<Vec<Comparator>> = Vec::new();
+        let mut alternatives: Vec<RangeSet> = Vec::new();
         for alt in raw.split("||") {
             if alternatives.len() >= MAX_RANGE_ALTERNATIVES {
                 return None;
@@ -361,7 +406,7 @@ impl VersionRange {
                     }
                 }
             }
-            alternatives.push(comparators);
+            alternatives.push(RangeSet::parsed(comparators));
         }
         if alternatives.is_empty() {
             return None;
@@ -372,7 +417,7 @@ impl VersionRange {
     /// The `*` range (any release version).
     pub fn any() -> Self {
         Self {
-            alternatives: vec![Vec::new()],
+            alternatives: vec![RangeSet::parsed(Vec::new())],
             raw: "*".into(),
         }
     }
@@ -382,23 +427,150 @@ impl VersionRange {
     }
 
     pub fn is_any(&self) -> bool {
-        self.alternatives.iter().all(|a| a.is_empty())
+        self.alternatives.iter().all(|a| a.comparators.is_empty())
     }
 
     pub fn matches(&self, version: &Version) -> bool {
         self.alternatives.iter().any(|set| {
-            if !set.iter().all(|c| c.op.test(version.cmp(&c.version))) {
+            if !set
+                .comparators
+                .iter()
+                .all(|c| c.op.test(version.cmp(&c.version)))
+            {
                 return false;
             }
             // Prerelease gate (npm): a prerelease version only
             // matches a set naming a prerelease of the same
-            // major.minor.patch.
-            if version.prerelease.is_empty() {
-                return true;
-            }
-            set.iter()
-                .any(|c| !c.version.prerelease.is_empty() && c.version.parts == version.parts)
+            // major.minor.patch (or, after `intersect`, a set
+            // whose explicit gate kept that triple).
+            version.prerelease.is_empty() || set.effective_gate().contains(&version.parts)
         })
+    }
+
+    /// Intersection of two ranges: a version matches the
+    /// result exactly when it matches both inputs, prerelease
+    /// gates included (see `RangeSet::gate`). This is the
+    /// operation dependency resolution needs when two apps
+    /// constrain the same dependency: intersect their ranges,
+    /// then ask [`Self::max_satisfying`] over the offered
+    /// catalog. Returns `None` when the cross product would
+    /// exceed [`MAX_INTERSECT_ALTERNATIVES`] sets or
+    /// [`MAX_INTERSECT_COMPARATORS`] comparators in one set —
+    /// refused, never silently truncated. The result is an
+    /// in-memory planner range: its `raw` is the canonical
+    /// text, and it is signable only when
+    /// [`Self::is_signable`] holds.
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        let count = self
+            .alternatives
+            .len()
+            .checked_mul(other.alternatives.len())?;
+        if count > MAX_INTERSECT_ALTERNATIVES {
+            return None;
+        }
+        let mut alternatives = Vec::with_capacity(count);
+        for a in &self.alternatives {
+            for b in &other.alternatives {
+                let mut comparators: Vec<Comparator> = Vec::new();
+                for c in a.comparators.iter().chain(&b.comparators) {
+                    if !comparators.contains(c) {
+                        comparators.push(c.clone());
+                    }
+                }
+                if comparators.len() > MAX_INTERSECT_COMPARATORS {
+                    return None;
+                }
+                let gate: BTreeSet<[u64; 3]> = a
+                    .effective_gate()
+                    .intersection(&b.effective_gate())
+                    .copied()
+                    .collect();
+                let mut set = RangeSet {
+                    comparators,
+                    gate: Some(gate),
+                };
+                // Keep the explicit gate only when it actually
+                // restricts beyond the merged comparators, so
+                // ordinary intersections stay signable.
+                if set.gate.as_ref() == Some(&set.derived_gate()) {
+                    set.gate = None;
+                }
+                alternatives.push(set);
+            }
+        }
+        let mut out = Self {
+            alternatives,
+            raw: String::new(),
+        };
+        out.raw = out.canonical();
+        Some(out)
+    }
+
+    /// Whether this range can be written into a signed
+    /// manifest line and parsed back with identical meaning:
+    /// no explicit prerelease gate that the comparator text
+    /// would lose, and the signed text fits the length cap.
+    /// Every parsed range is signable; an `intersect` result
+    /// may not be.
+    pub fn is_signable(&self) -> bool {
+        self.alternatives.iter().all(|set| set.gate.is_none())
+            && self.signed_text().len() <= MAX_RANGE_TEXT_LEN
+    }
+
+    /// Highest version in `versions` matching this range, or
+    /// `None` when none does. Linear, no allocation; the
+    /// caller owns bounding the candidate list (the offered
+    /// catalog). Ties (equal versions, different spellings)
+    /// keep the first.
+    pub fn max_satisfying<'a>(&self, versions: &'a [Version]) -> Option<&'a Version> {
+        versions
+            .iter()
+            .filter(|v| self.matches(v))
+            .reduce(|best, v| if v > best { v } else { best })
+    }
+
+    /// Lowest version in `versions` matching this range.
+    pub fn min_satisfying<'a>(&self, versions: &'a [Version]) -> Option<&'a Version> {
+        versions
+            .iter()
+            .filter(|v| self.matches(v))
+            .reduce(|best, v| if v < best { v } else { best })
+    }
+
+    /// Why `version` does not match, or `None` when it does.
+    /// Names the failing comparators of the closest
+    /// alternative (fewest failures, first on a tie) and the
+    /// prerelease gate when that is what excludes it, so a
+    /// blocked dependency can say more than "out of range".
+    pub fn explain_mismatch(&self, version: &Version) -> Option<String> {
+        if self.matches(version) {
+            return None;
+        }
+        let mut best: Option<Vec<String>> = None;
+        for set in &self.alternatives {
+            let mut failures: Vec<String> = set
+                .comparators
+                .iter()
+                .filter(|c| !c.op.test(version.cmp(&c.version)))
+                .map(|c| format!("{}{}", c.op.label(), c.version.raw))
+                .collect();
+            if !version.prerelease.is_empty() && !set.effective_gate().contains(&version.parts) {
+                failures.push(format!(
+                    "prerelease of {}.{}.{} not admitted by this range",
+                    version.parts[0], version.parts[1], version.parts[2]
+                ));
+            }
+            if best.as_ref().is_none_or(|b| failures.len() < b.len()) {
+                best = Some(failures);
+            }
+        }
+        let failures = best.unwrap_or_default();
+        Some(format!(
+            "{} does not satisfy {}: fails {}",
+            version.raw,
+            self.canonical(),
+            failures.join(", ")
+        ))
     }
 
     /// Signed-manifest encoding (Leap-19): comparators joined
@@ -410,10 +582,11 @@ impl VersionRange {
         self.alternatives
             .iter()
             .map(|set| {
-                if set.is_empty() {
+                if set.comparators.is_empty() {
                     "*".to_string()
                 } else {
-                    set.iter()
+                    set.comparators
+                        .iter()
                         .map(|c| format!("{}{}", c.op.label(), c.version.raw))
                         .collect::<Vec<_>>()
                         .join(",")
@@ -443,10 +616,11 @@ impl VersionRange {
         self.alternatives
             .iter()
             .map(|set| {
-                if set.is_empty() {
+                if set.comparators.is_empty() {
                     "*".to_string()
                 } else {
-                    set.iter()
+                    set.comparators
+                        .iter()
                         .map(|c| format!("{}{}", c.op.label(), c.version.raw))
                         .collect::<Vec<_>>()
                         .join(" ")
@@ -1342,5 +1516,72 @@ mod tests {
                     .all(|a| a.app_id != "com.example.runtime"),
             "{plan:?}"
         );
+    }
+    #[test]
+    fn intersect_matches_exactly_both_inputs() {
+        let a = VersionRange::parse("^1.2.0 || ^2.0.0").unwrap();
+        let b = VersionRange::parse(">=1.5.0 <2.5.0").unwrap();
+        let both = a.intersect(&b).unwrap();
+        for text in [
+            "1.2.0", "1.5.0", "1.9.9", "2.0.0", "2.4.9", "2.5.0", "3.0.0", "0.9.0",
+        ] {
+            let version = v(text);
+            assert_eq!(
+                both.matches(&version),
+                a.matches(&version) && b.matches(&version),
+                "{text} vs {}",
+                both.canonical()
+            );
+        }
+        assert!(both.is_signable());
+        // Signed round-trip keeps the meaning.
+        let reparsed = VersionRange::parse_signed_text(&both.signed_text()).unwrap();
+        assert_eq!(reparsed.canonical(), both.canonical());
+    }
+
+    #[test]
+    fn intersect_preserves_prerelease_gates() {
+        // The trap: merged comparators name a 2.0.0 prerelease,
+        // but the first range admits no prereleases at all.
+        let a = VersionRange::parse(">=1.0.0").unwrap();
+        let b = VersionRange::parse(">=2.0.0-beta <2.0.0").unwrap();
+        let both = a.intersect(&b).unwrap();
+        assert!(!both.matches(&v("2.0.0-beta.1")));
+        assert!(!both.is_signable(), "gate would be lost in signed text");
+        // When both sides admit the same triple, it survives.
+        let c = VersionRange::parse(">=1.0.0-alpha <3.0.0").unwrap();
+        let d = VersionRange::parse(">=2.0.0-beta <2.0.0").unwrap();
+        // c admits only 1.0.0 prereleases, so 2.0.0-beta.1 is out.
+        assert!(!c.intersect(&d).unwrap().matches(&v("2.0.0-beta.1")));
+        let e = VersionRange::parse(">=2.0.0-alpha <3.0.0").unwrap();
+        assert!(e.intersect(&d).unwrap().matches(&v("2.0.0-beta.1")));
+    }
+
+    #[test]
+    fn intersect_refuses_unbounded_cross_products() {
+        let many = (0..16)
+            .map(|i| format!("={i}.0.0"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let a = VersionRange::parse(&many).unwrap();
+        assert!(a.intersect(&a).is_none(), "16x16 exceeds the cap");
+        assert!(a.intersect(&VersionRange::any()).is_some());
+    }
+
+    #[test]
+    fn extremal_satisfying_and_mismatch_explanation() {
+        let range = VersionRange::parse("^1.2.0").unwrap();
+        let catalog: Vec<Version> = ["1.1.0", "1.2.0", "1.9.0", "2.0.0", "1.10.0-beta"]
+            .iter()
+            .map(|t| v(t))
+            .collect();
+        assert_eq!(range.max_satisfying(&catalog).unwrap().raw, "1.9.0");
+        assert_eq!(range.min_satisfying(&catalog).unwrap().raw, "1.2.0");
+        assert!(range.max_satisfying(&[]).is_none());
+        assert!(range.explain_mismatch(&v("1.5.0")).is_none());
+        let why = range.explain_mismatch(&v("2.0.0")).unwrap();
+        assert!(why.contains("<2.0.0"), "{why}");
+        let why = range.explain_mismatch(&v("1.10.0-beta")).unwrap();
+        assert!(why.contains("prerelease"), "{why}");
     }
 }

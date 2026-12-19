@@ -461,6 +461,17 @@ so multiples were not written by them). Still owed: GUI
 batch install/uninstall dialogs (artifact picking), bus
 registration.
 
+Version ranges also intersect: `VersionRange::intersect`
+cross-products the alternatives and intersects the
+prerelease gates explicitly (merging `>=1.0.0` with
+`>=2.0.0-beta <2.0.0` does not start admitting
+`2.0.0-beta.1`), refuses cross products past the documented
+caps, and reports `is_signable()` when the gate restriction
+would be lost in signed text. `max_satisfying` /
+`min_satisfying` pick from a candidate catalog and
+`explain_mismatch` names the failing comparators (or the
+prerelease gate) of the closest alternative.
+
 ## Tests
 
 ```sh
