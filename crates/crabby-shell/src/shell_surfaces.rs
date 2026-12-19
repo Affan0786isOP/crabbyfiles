@@ -26,6 +26,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::core::{desktop_layout_path, DesktopLayout as CoreDesktopLayout};
+use crate::desktop_icon_layout::{
+    ArrangeMode, Cell as IconCell, DesktopLayout as IconLayout, IconMeta, SortKey,
+};
+use crate::lock_screen_policy::{lock_policy_path, LockPolicy, PreviewMode, RequireSignIn};
 use crate::notification_center_model::{
     group_by_app, search_history, HistoryFilter, NotificationGroup, SnoozePreset, SnoozeStore,
     ToastDecision, ToastQueue,
@@ -35,9 +40,12 @@ use crate::start_menu_model::{
     GridCell, RecentItem, RecentKind, Recommended, StartLayout, StartPins,
 };
 use crate::system_tray_model::{
-    dnd_path, tray_prefs_path, DndRule, DndSchedule, TrayIcon, TrayState, TrayStore, TrayVisibility,
+    agenda_for_day, dnd_path, next_event, tray_prefs_path, AgendaEvent, DndRule, DndSchedule,
+    IndicatorKind, IndicatorState, StatusCluster, StatusIndicator, TrayIcon, TrayState, TrayStore,
+    TrayVisibility,
 };
 use crate::taskbar_progress_model::{AppProgress, ProgressState, TaskbarProgress};
+use crate::workspaces::WorkspaceManager;
 use crate::{Notification, Urgency};
 
 // ---------------------------------------------------------------- outcome
@@ -155,6 +163,55 @@ pub fn weekday_minute(now_unix: i64, tz_offset_secs: i64) -> (u8, u16) {
     let weekday = (days + 3).rem_euclid(7) as u8;
     let minute = (local.rem_euclid(86_400) / 60) as u16;
     (weekday, minute)
+}
+
+/// Real local UTC offset at `now_unix`, no process spawn:
+/// `CRABBY_TZ_OFFSET_SECS` (distro session seam) wins, then the
+/// TZif database at `$TZ` under /usr/share/zoneinfo (zone name
+/// validated, never a path escape), then /etc/localtime. DST is
+/// honoured through `tz_database::offset_at`. 0 (UTC) only when
+/// no source exists, which callers label honestly.
+pub fn local_tz_offset_secs(now_unix: i64) -> i64 {
+    if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
+        if let Ok(n) = v.trim().parse::<i64>() {
+            return n.clamp(-86_400, 86_400);
+        }
+    }
+    if let Ok(tz) = std::env::var("TZ") {
+        if let Some(path) = zoneinfo_path(&tz) {
+            if let Ok(db) = crate::tz_database::TzDatabase::load(&path) {
+                return db.offset_at(now_unix);
+            }
+        }
+    }
+    if let Ok(db) = crate::tz_database::TzDatabase::load(Path::new("/etc/localtime")) {
+        return db.offset_at(now_unix);
+    }
+    0
+}
+
+/// `$TZ` may be a zone name (`America/New_York`, optionally
+/// `:`-prefixed) or an absolute TZif path. Relative escapes and
+/// POSIX rule strings (`EST5EDT,M3.2.0`) are refused: returning
+/// None falls through to /etc/localtime instead of guessing.
+pub fn zoneinfo_path(tz: &str) -> Option<PathBuf> {
+    let tz = tz.trim().trim_start_matches(':');
+    if tz.is_empty() || tz.contains(',') || tz.contains("..") {
+        return None;
+    }
+    if let Some(abs) = tz.strip_prefix('/') {
+        if abs.split('/').any(|p| p == ".." || p.is_empty()) {
+            return None;
+        }
+        return Some(PathBuf::from(tz));
+    }
+    if !tz
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+' | '.'))
+    {
+        return None;
+    }
+    Some(Path::new("/usr/share/zoneinfo").join(tz))
 }
 
 // ---------------------------------------------------------------- Start
@@ -481,6 +538,16 @@ pub enum TraySurfaceAction {
     SetManualDnd {
         on: bool,
     },
+    /// Third-party icon registration (model-validated ids/labels;
+    /// registration never launches anything).
+    RegisterIcon {
+        id: String,
+        app_id: String,
+        label: String,
+    },
+    UnregisterIcon {
+        id: String,
+    },
 }
 
 /// Built-in tray icons the shell itself owns. Third-party icons
@@ -669,6 +736,37 @@ impl TraySurface {
                     Ok(format!("Do Not Disturb {}", if *on { "on" } else { "off" })),
                 )
             }
+            TraySurfaceAction::RegisterIcon { id, app_id, label } => (
+                "register tray icon",
+                self.store
+                    .register(TrayIcon {
+                        id: id.clone(),
+                        app_id: app_id.clone(),
+                        label: label.clone(),
+                        tooltip: label.clone(),
+                        state: TrayState::Passive,
+                        badge: 0,
+                    })
+                    .map(|()| format!("Tray icon {label} registered (overflow until shown)")),
+            ),
+            TraySurfaceAction::UnregisterIcon { id } => {
+                if BUILTIN_TRAY.iter().any(|(b, _, _)| b == id) {
+                    (
+                        "unregister tray icon",
+                        Err(format!("{id} is a built-in tray icon; hide it instead")),
+                    )
+                } else if self.store.unregister(id) {
+                    (
+                        "unregister tray icon",
+                        Ok(format!("Tray icon {id} unregistered (preference kept)")),
+                    )
+                } else {
+                    (
+                        "unregister tray icon",
+                        Err(format!("{id} is not a registered tray icon")),
+                    )
+                }
+            }
         };
         match result {
             Err(e) => SurfaceOutcome::refused(format!("{subject} refused: {e}")),
@@ -718,6 +816,103 @@ impl TraySurface {
             "Do Not Disturb is off".into()
         }
     }
+
+    /// Status-indicator cluster for the taskbar pill + tooltip,
+    /// built from live host inputs through the tray model (the
+    /// pill previously painted fixed glyphs regardless of state).
+    /// Absent hardware stays Absent, never a fake reading.
+    pub fn status_cluster(&self, inputs: &StatusInputs) -> StatusCluster {
+        let mut indicators = vec![
+            match inputs.wifi {
+                None => StatusIndicator {
+                    kind: IndicatorKind::Network,
+                    state: IndicatorState::Absent,
+                    label: "No network adapter".into(),
+                },
+                Some(true) => StatusIndicator {
+                    kind: IndicatorKind::Network,
+                    state: IndicatorState::Ok,
+                    label: "Wi-Fi on".into(),
+                },
+                Some(false) => StatusIndicator {
+                    kind: IndicatorKind::Network,
+                    state: IndicatorState::Problem,
+                    label: "Wi-Fi off".into(),
+                },
+            },
+            StatusIndicator {
+                kind: IndicatorKind::Volume,
+                state: if inputs.muted || inputs.volume_pct == 0 {
+                    IndicatorState::Notice
+                } else {
+                    IndicatorState::Ok
+                },
+                label: if inputs.muted {
+                    "Muted".into()
+                } else {
+                    format!("Volume {}%", inputs.volume_pct.min(100))
+                },
+            },
+            StatusCluster::battery(inputs.battery_pct, inputs.charging),
+        ];
+        if let Some(on) = inputs.bluetooth {
+            indicators.push(StatusIndicator {
+                kind: IndicatorKind::Bluetooth,
+                state: if on {
+                    IndicatorState::Ok
+                } else {
+                    IndicatorState::Notice
+                },
+                label: if on {
+                    "Bluetooth on".into()
+                } else {
+                    "Bluetooth off".into()
+                },
+            });
+        }
+        if inputs.dnd_active {
+            indicators.push(StatusIndicator {
+                kind: IndicatorKind::Focus,
+                state: IndicatorState::Notice,
+                label: "Do Not Disturb on".into(),
+            });
+        }
+        if self.attention_count() > 0 {
+            indicators.push(StatusIndicator {
+                kind: IndicatorKind::Accessibility,
+                state: IndicatorState::Notice,
+                label: format!("{} tray item(s) need attention", self.attention_count()),
+            });
+        }
+        StatusCluster { indicators }
+    }
+
+    /// Clock-flyout agenda for one local day window, merged and
+    /// de-duplicated by the tray model. Events come from the
+    /// caller's real calendar source; empty means none, honestly.
+    pub fn agenda(
+        &self,
+        events: &[AgendaEvent],
+        day_start_unix: i64,
+        day_end_unix: i64,
+    ) -> Vec<AgendaEvent> {
+        agenda_for_day(events, day_start_unix, day_end_unix)
+    }
+    pub fn next_agenda_event(&self, events: &[AgendaEvent], now_unix: i64) -> Option<AgendaEvent> {
+        next_event(events, now_unix)
+    }
+}
+
+/// Live host readings feeding `TraySurface::status_cluster`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusInputs {
+    pub wifi: Option<bool>,
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    pub bluetooth: Option<bool>,
+    pub dnd_active: bool,
 }
 
 // ---------------------------------------------------------------- notifications
@@ -1237,6 +1432,788 @@ struct SeamReport {
     updated_unix: i64,
 }
 
+// ---------------------------------------------------------------- desktop icons
+
+/// One desktop-icon write. `metas` is the live entry set (suite
+/// icons + ~/Desktop entries) the caller scanned; the surface
+/// never scans the filesystem itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DesktopAction {
+    /// Drag drop with swap semantics (core layout rules).
+    DropSwap {
+        id: String,
+        col: u16,
+        row: u16,
+        cols: u16,
+        rows: u16,
+        metas: Vec<IconMeta>,
+    },
+    /// Explicit "sort by": repack in sort order (engine rules).
+    SortBy {
+        key: SortKey,
+        cols: u16,
+        rows: u16,
+        metas: Vec<IconMeta>,
+    },
+    SetMode {
+        mode: ArrangeMode,
+        cols: u16,
+        rows: u16,
+        metas: Vec<IconMeta>,
+    },
+    SetShowIcons {
+        show: bool,
+    },
+    /// Carry a renamed entry's cell to its new name.
+    RenameIcon {
+        old: String,
+        new: String,
+    },
+    /// Prune vanished entries, fit saved cells to the grid.
+    Reconcile {
+        cols: u16,
+        rows: u16,
+        metas: Vec<IconMeta>,
+    },
+    /// Forget every saved position (icons refill column-major).
+    ResetPositions,
+}
+
+pub fn desktop_prefs_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("desktop-prefs.txt")
+}
+
+/// The single desktop-layout entry point, deduplicating the two
+/// models: `core::DesktopLayout` stays the persisted position
+/// store (existing file format, GUI history), and
+/// `desktop_icon_layout` is the arrange/sort engine driven
+/// through here — GUI, agent verbs and CLI all resolve and
+/// write through this surface, so the models cannot drift.
+/// Arrange mode / sort key / show-icons persist beside the
+/// positions (atomic, 0600).
+pub struct DesktopSurface {
+    pub layout: CoreDesktopLayout,
+    pub mode: ArrangeMode,
+    pub sort: SortKey,
+    pub show_icons: bool,
+    data_dir: Option<PathBuf>,
+}
+
+impl DesktopSurface {
+    pub fn load(data_dir: &Path) -> DesktopSurface {
+        let mut surface = DesktopSurface {
+            layout: CoreDesktopLayout::load_from(&desktop_layout_path(data_dir)),
+            mode: ArrangeMode::SnapToGrid,
+            sort: SortKey::Name,
+            show_icons: true,
+            data_dir: Some(data_dir.to_path_buf()),
+        };
+        if let Ok(text) = std::fs::read_to_string(desktop_prefs_path(data_dir)) {
+            for line in text.lines().take(16) {
+                let mut parts = line.split('\t');
+                match (parts.next(), parts.next()) {
+                    (Some("mode"), Some(v)) => {
+                        if let Some(m) = ArrangeMode::from_token(v) {
+                            surface.mode = m;
+                        }
+                    }
+                    (Some("sort"), Some(v)) => {
+                        if let Some(s) = SortKey::from_token(v) {
+                            surface.sort = s;
+                        }
+                    }
+                    (Some("show"), Some(v)) => surface.show_icons = v != "0",
+                    _ => {}
+                }
+            }
+        }
+        surface
+    }
+    pub fn in_memory() -> DesktopSurface {
+        DesktopSurface {
+            layout: CoreDesktopLayout::new(),
+            mode: ArrangeMode::SnapToGrid,
+            sort: SortKey::Name,
+            show_icons: true,
+            data_dir: None,
+        }
+    }
+    pub fn data_dir_attached(&self) -> bool {
+        self.data_dir.is_some()
+    }
+    fn persist(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => {
+                let prefs = format!(
+                    "crabby-desktop-prefs\t1\nmode\t{}\nsort\t{}\nshow\t{}\n",
+                    self.mode.token(),
+                    self.sort.token(),
+                    self.show_icons as u8
+                );
+                let a = write_atomic(&desktop_layout_path(dir), &self.layout.serialize());
+                let b = write_atomic(&desktop_prefs_path(dir), &prefs);
+                match (a, b) {
+                    (Ok(()), Ok(())) => SurfaceLeg {
+                        label: "persist".into(),
+                        ok: true,
+                        detail: "desktop layout + prefs saved".into(),
+                    },
+                    (Err(e), _) | (_, Err(e)) => SurfaceLeg {
+                        label: "persist".into(),
+                        ok: false,
+                        detail: format!("save failed: {e}"),
+                    },
+                }
+            }
+        }
+    }
+    /// Build the arrange engine seeded from saved positions.
+    fn engine(&self, metas: &[IconMeta], cols: u16, rows: u16) -> IconLayout {
+        let mut engine = IconLayout::new(u32::from(cols.max(1)), u32::from(rows.max(1)));
+        engine.mode = self.mode;
+        engine.sort = self.sort;
+        engine.show_icons = self.show_icons;
+        engine.reconcile(metas);
+        // Saved cells win over the engine's first-free fill.
+        for meta in metas {
+            if let Some(&(col, row)) = self.layout.positions.get(&meta.name) {
+                if col < cols && row < rows {
+                    let _ = engine.move_to(
+                        &meta.name,
+                        IconCell {
+                            col: u32::from(col),
+                            row: u32::from(row),
+                        },
+                    );
+                }
+            }
+        }
+        engine
+    }
+    fn adopt_engine(&mut self, engine: &IconLayout, metas: &[IconMeta]) {
+        self.layout.positions.clear();
+        for meta in metas {
+            if let Some(cell) = engine.cell_of(&meta.name) {
+                if cell.col <= u32::from(u16::MAX) && cell.row <= u32::from(u16::MAX) {
+                    self.layout
+                        .positions
+                        .insert(meta.name.clone(), (cell.col as u16, cell.row as u16));
+                }
+            }
+        }
+    }
+    /// Resolved display cells in `metas` order. Auto-arrange
+    /// repacks in sort order through the engine; snap/free keep
+    /// saved positions and fill around them (core rules).
+    pub fn resolve(&self, metas: &[IconMeta], cols: u16, rows: u16) -> Vec<Option<(u16, u16)>> {
+        if !self.show_icons {
+            return vec![None; metas.len()];
+        }
+        if self.mode == ArrangeMode::AutoArrange {
+            let mut engine = self.engine(metas, cols, rows);
+            engine.sort = self.sort;
+            engine.repack();
+            return metas
+                .iter()
+                .map(|m| {
+                    engine.cell_of(&m.name).and_then(|c| {
+                        (c.col < u32::from(cols) && c.row < u32::from(rows))
+                            .then_some((c.col as u16, c.row as u16))
+                    })
+                })
+                .collect();
+        }
+        let ids: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
+        self.layout.resolve_cells(&ids, cols, rows)
+    }
+    /// Rubber-band selection + keyboard navigation through the
+    /// engine over the resolved cells (previously model-only).
+    pub fn select_rect(
+        &self,
+        metas: &[IconMeta],
+        cols: u16,
+        rows: u16,
+        a: (u16, u16),
+        b: (u16, u16),
+    ) -> Vec<String> {
+        let engine = self.engine(metas, cols, rows);
+        engine.select_rect(
+            IconCell {
+                col: u32::from(a.0),
+                row: u32::from(a.1),
+            },
+            IconCell {
+                col: u32::from(b.0),
+                row: u32::from(b.1),
+            },
+        )
+    }
+    pub fn navigate(
+        &self,
+        metas: &[IconMeta],
+        cols: u16,
+        rows: u16,
+        from: &str,
+        dir: crate::desktop_icon_layout::NavDir,
+    ) -> Option<String> {
+        self.engine(metas, cols, rows).navigate(from, dir)
+    }
+
+    /// The single desktop write entry point (GUI, agent, CLI).
+    pub fn apply(&mut self, action: DesktopAction) -> SurfaceOutcome {
+        let (subject, result): (&str, Result<String, String>) = match &action {
+            DesktopAction::DropSwap {
+                id,
+                col,
+                row,
+                cols,
+                rows,
+                metas,
+            } => {
+                if self.mode == ArrangeMode::AutoArrange {
+                    (
+                        "move desktop icon",
+                        Err("auto-arrange owns placement; switch to snap-to-grid to drag".into()),
+                    )
+                } else if !metas.iter().any(|m| &m.name == id) {
+                    (
+                        "move desktop icon",
+                        Err(format!("{id} is not on the desktop")),
+                    )
+                } else {
+                    // Materialize resolved cells first so unsaved
+                    // icons keep their places during the swap.
+                    let cells = self.resolve(metas, *cols, *rows);
+                    for (meta, cell) in metas.iter().zip(cells.iter()) {
+                        if let Some(cell) = cell {
+                            self.layout
+                                .positions
+                                .entry(meta.name.clone())
+                                .or_insert(*cell);
+                        }
+                    }
+                    match self.layout.drop_swap(id, *col, *row, *cols, *rows) {
+                        Some((c, r)) => (
+                            "move desktop icon",
+                            Ok(format!("{id} moved to column {}, row {}", c + 1, r + 1)),
+                        ),
+                        None => ("move desktop icon", Err("desktop grid is full".into())),
+                    }
+                }
+            }
+            DesktopAction::SortBy {
+                key,
+                cols,
+                rows,
+                metas,
+            } => {
+                self.sort = *key;
+                let mut engine = self.engine(metas, *cols, *rows);
+                engine.sort = *key;
+                engine.repack();
+                let overflow = engine.overflow_count();
+                self.adopt_engine(&engine, metas);
+                (
+                    "sort desktop icons",
+                    Ok(format!(
+                        "Desktop sorted by {}{}",
+                        key.token(),
+                        if overflow > 0 {
+                            format!(" ({overflow} icon(s) beyond the visible grid)")
+                        } else {
+                            String::new()
+                        }
+                    )),
+                )
+            }
+            DesktopAction::SetMode {
+                mode,
+                cols,
+                rows,
+                metas,
+            } => {
+                self.mode = *mode;
+                if *mode == ArrangeMode::AutoArrange {
+                    let mut engine = self.engine(metas, *cols, *rows);
+                    engine.set_mode(*mode);
+                    self.adopt_engine(&engine, metas);
+                }
+                (
+                    "desktop arrange mode",
+                    Ok(format!("Desktop arrange mode: {}", mode.token())),
+                )
+            }
+            DesktopAction::SetShowIcons { show } => {
+                self.show_icons = *show;
+                (
+                    "desktop icons visibility",
+                    Ok(format!(
+                        "Desktop icons {}",
+                        if *show { "shown" } else { "hidden" }
+                    )),
+                )
+            }
+            DesktopAction::RenameIcon { old, new } => {
+                if new.trim().is_empty() || new.chars().any(|c| c.is_control() || c == '/') {
+                    ("rename desktop icon", Err("invalid new name".into()))
+                } else if let Some(cell) = self.layout.positions.remove(old) {
+                    self.layout.positions.insert(new.clone(), cell);
+                    (
+                        "rename desktop icon",
+                        Ok(format!("{old} renamed to {new}; position kept")),
+                    )
+                } else {
+                    (
+                        "rename desktop icon",
+                        Ok(format!("{old} renamed to {new} (no saved position)")),
+                    )
+                }
+            }
+            DesktopAction::Reconcile { cols, rows, metas } => {
+                let ids: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
+                let (pruned, moved) = self.layout.reconcile(&ids, *cols, *rows);
+                (
+                    "reconcile desktop layout",
+                    Ok(format!(
+                        "Desktop layout reconciled: {pruned} stale, {moved} refitted"
+                    )),
+                )
+            }
+            DesktopAction::ResetPositions => {
+                let n = self.layout.positions.len();
+                self.layout.positions.clear();
+                (
+                    "reset desktop layout",
+                    Ok(format!("Cleared {n} saved desktop position(s)")),
+                )
+            }
+        };
+        match result {
+            Err(e) => SurfaceOutcome::refused(format!("{subject} refused: {e}")),
+            Ok(message) => {
+                let leg = self.persist();
+                if leg.ok {
+                    SurfaceOutcome::applied(message)
+                } else {
+                    SurfaceOutcome::from_legs(
+                        subject,
+                        vec![
+                            SurfaceLeg {
+                                label: "model".into(),
+                                ok: true,
+                                detail: message,
+                            },
+                            leg,
+                        ],
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- lock policy
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockAction {
+    SetIdleTimeout { secs: i64 },
+    SetLockOnSleep { on: bool },
+    SetRequireSignIn { mode: RequireSignIn },
+    SetPreviewMode { mode: PreviewMode },
+    SetMediaControls { on: bool },
+    SetWidgets { on: bool },
+    SetDynamicLock { on: bool },
+}
+
+/// Lock/sign-in policy surface: the shell-owned policy file
+/// crabby-lock/crabby-login enforce, driven through one entry
+/// point. `allow_weaken=false` (agent verbs) refuses any change
+/// that loosens security — longer/no idle timeout, no lock on
+/// sleep, no sign-in after sleep, wider previews — exactly like
+/// the privacy facade's tighten-only rule. The user in Settings
+/// and a confirmed CLI call may weaken, with warnings surfaced.
+/// No credential material ever passes through here.
+pub struct LockSurface {
+    pub policy: LockPolicy,
+    data_dir: Option<PathBuf>,
+}
+
+impl LockSurface {
+    pub fn load(data_dir: &Path) -> LockSurface {
+        LockSurface {
+            policy: LockPolicy::load_from(&lock_policy_path(data_dir)),
+            data_dir: Some(data_dir.to_path_buf()),
+        }
+    }
+    pub fn in_memory() -> LockSurface {
+        LockSurface {
+            policy: LockPolicy::default(),
+            data_dir: None,
+        }
+    }
+    fn persist(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => match write_atomic(&lock_policy_path(dir), &self.policy.to_text()) {
+                Ok(()) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: true,
+                    detail: "lock policy saved for crabby-lock/login".into(),
+                },
+                Err(e) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: false,
+                    detail: format!("save failed: {e}"),
+                },
+            },
+        }
+    }
+    pub fn warnings(&self) -> Vec<String> {
+        self.policy.warnings()
+    }
+    /// Lock-screen notification redaction per policy preview mode.
+    pub fn redact(&self, sender: &str, title: &str, body: &str) -> (String, String) {
+        match self.policy.preview_mode {
+            PreviewMode::HideAll => ("Notification".into(), String::new()),
+            PreviewMode::ShowSenderOnly => (sender.to_string(), String::new()),
+            PreviewMode::ShowAll => (title.to_string(), body.to_string()),
+        }
+    }
+    fn weakens(&self, action: &LockAction) -> Option<&'static str> {
+        match action {
+            LockAction::SetIdleTimeout { secs } => {
+                let cur = self.policy.idle_timeout_secs;
+                if *secs == 0 && cur != 0 {
+                    Some("disabling auto-lock")
+                } else if cur != 0 && *secs > cur {
+                    Some("lengthening the auto-lock timeout")
+                } else {
+                    None
+                }
+            }
+            LockAction::SetLockOnSleep { on } if !*on && self.policy.lock_on_sleep => {
+                Some("turning off lock on sleep")
+            }
+            LockAction::SetRequireSignIn { mode } => {
+                let rank = |m: RequireSignIn| match m {
+                    RequireSignIn::Always => 2,
+                    RequireSignIn::IfAway => 1,
+                    RequireSignIn::Never => 0,
+                };
+                (rank(*mode) < rank(self.policy.require_sign_in_after_sleep))
+                    .then_some("requiring sign-in less often after sleep")
+            }
+            LockAction::SetPreviewMode { mode } => {
+                let rank = |m: PreviewMode| match m {
+                    PreviewMode::HideAll => 0,
+                    PreviewMode::ShowSenderOnly => 1,
+                    PreviewMode::ShowAll => 2,
+                };
+                (rank(*mode) > rank(self.policy.preview_mode))
+                    .then_some("showing more on the lock screen")
+            }
+            LockAction::SetDynamicLock { on } if !*on && self.policy.dynamic_lock => {
+                Some("turning off dynamic lock")
+            }
+            _ => None,
+        }
+    }
+    pub fn apply(&mut self, action: LockAction, allow_weaken: bool) -> SurfaceOutcome {
+        if !allow_weaken {
+            if let Some(what) = self.weakens(&action) {
+                return SurfaceOutcome::refused(format!(
+                    "lock policy refused: {what} weakens security and needs the user in Settings"
+                ));
+            }
+        }
+        let message = match &action {
+            LockAction::SetIdleTimeout { secs } => {
+                self.policy.idle_timeout_secs =
+                    (*secs).clamp(0, crate::lock_screen_policy::MAX_IDLE_TIMEOUT_SECS);
+                format!(
+                    "Auto-lock after {}",
+                    if self.policy.idle_timeout_secs == 0 {
+                        "never (off)".to_string()
+                    } else {
+                        format!("{}s idle", self.policy.idle_timeout_secs)
+                    }
+                )
+            }
+            LockAction::SetLockOnSleep { on } => {
+                self.policy.lock_on_sleep = *on;
+                format!("Lock on sleep {}", if *on { "on" } else { "off" })
+            }
+            LockAction::SetRequireSignIn { mode } => {
+                self.policy.require_sign_in_after_sleep = *mode;
+                format!("Require sign-in after sleep: {}", mode.as_str())
+            }
+            LockAction::SetPreviewMode { mode } => {
+                self.policy.preview_mode = *mode;
+                format!("Lock-screen previews: {}", mode.as_str())
+            }
+            LockAction::SetMediaControls { on } => {
+                self.policy.media_controls_on_lock = *on;
+                format!(
+                    "Lock-screen media controls {}",
+                    if *on { "on" } else { "off" }
+                )
+            }
+            LockAction::SetWidgets { on } => {
+                self.policy.widgets_on_lock = *on;
+                format!("Lock-screen widgets {}", if *on { "on" } else { "off" })
+            }
+            LockAction::SetDynamicLock { on } => {
+                self.policy.dynamic_lock = *on;
+                format!("Dynamic lock {}", if *on { "on" } else { "off" })
+            }
+        };
+        let leg = self.persist();
+        let warnings = self.warnings();
+        let message = if warnings.is_empty() {
+            message
+        } else {
+            format!("{message}. Warning: {}", warnings.join("; "))
+        };
+        if leg.ok {
+            SurfaceOutcome::applied(message)
+        } else {
+            SurfaceOutcome::from_legs(
+                "lock policy",
+                vec![
+                    SurfaceLeg {
+                        label: "model".into(),
+                        ok: true,
+                        detail: message,
+                    },
+                    leg,
+                ],
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowAction {
+    Focus {
+        id: u64,
+    },
+    Minimize {
+        id: u64,
+    },
+    Restore {
+        id: u64,
+    },
+    MoveToWorkspace {
+        id: u64,
+        workspace: Option<usize>,
+    },
+    SwitchWorkspace {
+        workspace: usize,
+    },
+    /// Close is destructive: confirmation-gated by callers, and
+    /// the outcome is Partial unless the host actually closes
+    /// the real window (`host_closes`).
+    Close {
+        id: u64,
+    },
+    SetUrgent {
+        id: u64,
+    },
+}
+
+pub fn window_session_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("window-session.txt")
+}
+
+/// Window/workspace surface over the single WM model (via
+/// `WorkspaceManager`): Alt-Tab commit/minimize/close, workspace
+/// chips, agent verbs and CLI all write through `apply`, with
+/// honest legs — model state always, real-window effect only
+/// when the host leg runs. Session persists beside the other
+/// surface stores when attached.
+pub struct WindowSurface {
+    pub manager: WorkspaceManager,
+    data_dir: Option<PathBuf>,
+}
+
+/// Read access delegates to the manager; writes go through
+/// `apply` so GUI/agent/CLI cannot drift.
+impl std::ops::Deref for WindowSurface {
+    type Target = WorkspaceManager;
+    fn deref(&self) -> &WorkspaceManager {
+        &self.manager
+    }
+}
+impl std::ops::DerefMut for WindowSurface {
+    fn deref_mut(&mut self) -> &mut WorkspaceManager {
+        &mut self.manager
+    }
+}
+
+impl WindowSurface {
+    pub fn load(data_dir: &Path) -> WindowSurface {
+        let (manager, _summary) = WorkspaceManager::load_session(&window_session_path(data_dir));
+        WindowSurface {
+            manager,
+            data_dir: Some(data_dir.to_path_buf()),
+        }
+    }
+    pub fn in_memory() -> WindowSurface {
+        WindowSurface {
+            manager: WorkspaceManager::default(),
+            data_dir: None,
+        }
+    }
+    pub fn from_manager(manager: WorkspaceManager, data_dir: Option<PathBuf>) -> WindowSurface {
+        WindowSurface { manager, data_dir }
+    }
+    fn persist(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => match self.manager.save_session(&window_session_path(dir)) {
+                Ok(()) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: true,
+                    detail: "window session saved".into(),
+                },
+                Err(e) => SurfaceLeg {
+                    label: "persist".into(),
+                    ok: false,
+                    detail: format!("save failed: {e}"),
+                },
+            },
+        }
+    }
+    pub fn apply(&mut self, action: WindowAction, host_closes: bool) -> SurfaceOutcome {
+        let (subject, result): (&str, Result<String, String>) = match &action {
+            WindowAction::Focus { id } => (
+                "focus window",
+                if self.manager.focus(*id) {
+                    Ok(format!(
+                        "Workspace {} - {}",
+                        self.manager.current() + 1,
+                        self.manager.get(*id).map(|w| w.title).unwrap_or_default()
+                    ))
+                } else {
+                    Err(format!("window {id} is no longer there"))
+                },
+            ),
+            WindowAction::Minimize { id } => {
+                if self.manager.get(*id).is_some() {
+                    self.manager.set_minimized(*id, true);
+                    ("minimize window", Ok(format!("Window {id} minimized")))
+                } else {
+                    (
+                        "minimize window",
+                        Err(format!("window {id} is no longer there")),
+                    )
+                }
+            }
+            WindowAction::Restore { id } => {
+                if self.manager.get(*id).is_some() {
+                    self.manager.set_minimized(*id, false);
+                    self.manager.focus(*id);
+                    ("restore window", Ok(format!("Window {id} restored")))
+                } else {
+                    (
+                        "restore window",
+                        Err(format!("window {id} is no longer there")),
+                    )
+                }
+            }
+            WindowAction::MoveToWorkspace { id, workspace } => (
+                "move window to workspace",
+                if self.manager.move_window(*id, *workspace) {
+                    Ok(match workspace {
+                        Some(ws) => format!("Window {id} moved to workspace {}", ws + 1),
+                        None => format!("Window {id} is sticky (all workspaces)"),
+                    })
+                } else {
+                    Err(format!("window {id} is no longer there"))
+                },
+            ),
+            WindowAction::SwitchWorkspace { workspace } => (
+                "switch workspace",
+                if self.manager.switch_workspace(*workspace) {
+                    Ok(format!("Workspace {}", workspace + 1))
+                } else {
+                    Err(format!("workspace {} does not exist", workspace + 1))
+                },
+            ),
+            WindowAction::Close { id } => {
+                let title = self.manager.get(*id).map(|w| w.title).unwrap_or_default();
+                (
+                    "close window",
+                    if self.manager.close_window(*id) {
+                        Ok(format!("Closed {title}"))
+                    } else {
+                        Err(format!("window {id} is no longer there"))
+                    },
+                )
+            }
+            WindowAction::SetUrgent { id } => {
+                if self.manager.get(*id).is_some() {
+                    self.manager.set_urgent(*id);
+                    (
+                        "mark window urgent",
+                        Ok(format!("Window {id} needs attention")),
+                    )
+                } else {
+                    (
+                        "mark window urgent",
+                        Err(format!("window {id} is no longer there")),
+                    )
+                }
+            }
+        };
+        match result {
+            Err(e) => SurfaceOutcome::refused(format!("{subject} refused: {e}")),
+            Ok(message) => {
+                let leg = self.persist();
+                let mut legs = vec![
+                    SurfaceLeg {
+                        label: "model".into(),
+                        ok: true,
+                        detail: message,
+                    },
+                    leg,
+                ];
+                if matches!(action, WindowAction::Close { .. }) {
+                    legs.push(SurfaceLeg {
+                        label: "host window".into(),
+                        ok: host_closes,
+                        detail: if host_closes {
+                            "host closed the real window".into()
+                        } else {
+                            "model only: no compositor channel closed the real window".into()
+                        },
+                    });
+                }
+                if legs.iter().all(|l| l.ok) {
+                    SurfaceOutcome::applied(legs[0].detail.clone())
+                } else {
+                    SurfaceOutcome::from_legs(subject, legs)
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,5 +2416,202 @@ mod tests {
         let stale = ProgressSurface::load(&dir, 1000 + 10_000);
         assert!(stale.app_progress("crabbyfiles").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn metas(names: &[&str]) -> Vec<IconMeta> {
+        names
+            .iter()
+            .map(|n| IconMeta {
+                name: (*n).into(),
+                kind_rank: 1,
+                modified_unix: 0,
+                size_bytes: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn desktop_surface_dedup_sort_drop_and_persist() {
+        let dir = std::env::temp_dir().join(format!("crabby-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = metas(&["b.txt", "a.txt", "c.txt"]);
+        let mut d = DesktopSurface::load(&dir);
+        let out = d.apply(DesktopAction::SortBy {
+            key: SortKey::Name,
+            cols: 4,
+            rows: 4,
+            metas: m.clone(),
+        });
+        assert!(out.is_applied(), "{}", out.message);
+        // Column-major sort: a,b,c down column 0.
+        let cells = d.resolve(&m, 4, 4);
+        assert_eq!(cells[1], Some((0, 0)), "a.txt first");
+        assert_eq!(cells[0], Some((0, 1)), "b.txt second");
+        // Drop swaps with the occupant.
+        let out = d.apply(DesktopAction::DropSwap {
+            id: "a.txt".into(),
+            col: 0,
+            row: 1,
+            cols: 4,
+            rows: 4,
+            metas: m.clone(),
+        });
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(d.resolve(&m, 4, 4)[1], Some((0, 1)));
+        assert_eq!(d.resolve(&m, 4, 4)[0], Some((0, 0)));
+        // Ghost drop refuses; auto-arrange refuses drags.
+        let out = d.apply(DesktopAction::DropSwap {
+            id: "ghost".into(),
+            col: 0,
+            row: 0,
+            cols: 4,
+            rows: 4,
+            metas: m.clone(),
+        });
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        d.apply(DesktopAction::SetMode {
+            mode: ArrangeMode::AutoArrange,
+            cols: 4,
+            rows: 4,
+            metas: m.clone(),
+        });
+        let out = d.apply(DesktopAction::DropSwap {
+            id: "a.txt".into(),
+            col: 1,
+            row: 1,
+            cols: 4,
+            rows: 4,
+            metas: m.clone(),
+        });
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        // Persisted mode/sort/positions reload.
+        let d2 = DesktopSurface::load(&dir);
+        assert_eq!(d2.mode, ArrangeMode::AutoArrange);
+        assert_eq!(d2.sort, SortKey::Name);
+        // Hidden icons resolve to nothing.
+        let mut d3 = DesktopSurface::in_memory();
+        d3.apply(DesktopAction::SetShowIcons { show: false });
+        assert!(d3.resolve(&m, 4, 4).iter().all(|c| c.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_surface_tighten_only_for_agents() {
+        let mut l = LockSurface::in_memory();
+        // Tightening applies without weaken permission.
+        let out = l.apply(LockAction::SetIdleTimeout { secs: 300 }, false);
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(l.policy.idle_timeout_secs, 300);
+        // Weakening refuses for agents, applies for the user.
+        let out = l.apply(LockAction::SetIdleTimeout { secs: 0 }, false);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        assert_eq!(l.policy.idle_timeout_secs, 300);
+        let out = l.apply(
+            LockAction::SetPreviewMode {
+                mode: PreviewMode::ShowAll,
+            },
+            false,
+        );
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        let out = l.apply(LockAction::SetIdleTimeout { secs: 0 }, true);
+        assert!(out.is_applied());
+        assert!(out.message.contains("Warning"), "{}", out.message);
+        // Redaction follows policy (default hide-all).
+        let l2 = LockSurface::in_memory();
+        assert_eq!(
+            l2.redact("Mail", "Secret subject", "body"),
+            ("Notification".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn window_surface_honest_close_legs() {
+        let mut w = WindowSurface::in_memory();
+        w.manager.add_window(1, "Files", "crabbyfiles", Some(0));
+        w.manager.add_window(2, "Terminal", "xterm", Some(1));
+        let out = w.apply(WindowAction::Focus { id: 1 }, false);
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(w.manager.current(), 0);
+        let out = w.apply(WindowAction::Focus { id: 99 }, false);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        // Close without a host channel is Partial, never Applied.
+        let out = w.apply(WindowAction::Close { id: 2 }, false);
+        assert_eq!(out.status, SurfaceStatus::Partial, "{}", out.message);
+        assert!(w.manager.get(2).is_none());
+        let out = w.apply(WindowAction::SwitchWorkspace { workspace: 9 }, false);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+    }
+
+    #[test]
+    fn tray_register_status_cluster_and_agenda() {
+        let mut t = TraySurface::in_memory();
+        let out = t.apply(TraySurfaceAction::RegisterIcon {
+            id: "sync".into(),
+            app_id: "sync-app".into(),
+            label: "Sync".into(),
+        });
+        assert!(out.is_applied(), "{}", out.message);
+        let (_, over) = t.layout(4);
+        assert!(over.iter().any(|i| i.id == "sync"), "new icons overflow");
+        let out = t.apply(TraySurfaceAction::UnregisterIcon {
+            id: "notifications".into(),
+        });
+        assert_eq!(out.status, SurfaceStatus::Refused, "builtins refuse");
+        let cluster = t.status_cluster(&StatusInputs {
+            wifi: Some(false),
+            volume_pct: 0,
+            muted: true,
+            battery_pct: None,
+            charging: false,
+            bluetooth: None,
+            dnd_active: true,
+        });
+        assert_eq!(cluster.worst(), IndicatorState::Problem);
+        assert!(cluster.summary().contains("Wi-Fi off"));
+        assert!(
+            !cluster.summary().contains("Battery"),
+            "absent battery never faked"
+        );
+        let events = vec![
+            AgendaEvent {
+                id: "1".into(),
+                title: "Standup".into(),
+                start_unix: 1000,
+                end_unix: 2000,
+                all_day: false,
+                calendar: "Work".into(),
+            },
+            AgendaEvent {
+                id: "1".into(),
+                title: "Standup dup".into(),
+                start_unix: 1000,
+                end_unix: 2000,
+                all_day: false,
+                calendar: "Work".into(),
+            },
+            AgendaEvent {
+                id: "2".into(),
+                title: "Holiday".into(),
+                start_unix: 0,
+                end_unix: 86_400,
+                all_day: true,
+                calendar: "Personal".into(),
+            },
+        ];
+        let agenda = t.agenda(&events, 0, 86_400);
+        assert_eq!(agenda.len(), 2, "duplicate id dropped");
+        assert_eq!(agenda[0].title, "Holiday", "all-day first");
+        assert_eq!(t.next_agenda_event(&events, 500).unwrap().id, "2");
+    }
+
+    #[test]
+    fn zoneinfo_path_refuses_escapes() {
+        assert_eq!(
+            zoneinfo_path("America/New_York"),
+            Some(PathBuf::from("/usr/share/zoneinfo/America/New_York"))
+        );
+        assert_eq!(zoneinfo_path("../etc/passwd"), None);
+        assert_eq!(zoneinfo_path("EST5EDT,M3.2.0"), None);
+        assert_eq!(zoneinfo_path(""), None);
     }
 }

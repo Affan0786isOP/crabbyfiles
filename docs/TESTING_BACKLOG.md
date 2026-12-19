@@ -2276,3 +2276,31 @@ app, the testing still owed before the app can be called done.
       real D-Bus toast, progress seam from a real suite app
       reporter, tray overflow/Start folder under real pointer
       input on Windows/macOS/Linux compositors
+
+## Shell surfaces next (2026-12-19, chief/shell-next11)
+- [x] Offline unit tests: shell_surfaces desktop dedup
+      sort/drop/persist, lock tighten-only, window honest
+      close legs, tray register/status-cluster/agenda,
+      zoneinfo escape refusal (10 shell_surfaces tests);
+      crabby-agent shell dispatch (9) + catalog pin 719 (1)
+- [x] Headless Light/Dark/Glass renders visually verified:
+      Start folder rename, letter-jump overlay, notification
+      history search, calendar agenda (12 shots, gallery
+      2163 to 2175 exact)
+- [x] CLI smoke in isolated data dir: desktop/lock/windows/
+      tray status reads, unconfirmed write refused, tray
+      register + lock preview applied, ghost window close
+      refused
+- [ ] Real-host proof: Start drag-to-group/reorder and
+      folder rename under real pointer/keyboard input on
+      Windows/macOS/Linux compositors; desktop icon drag,
+      auto-arrange and show/hide on a real desktop; tray
+      status readings from real battery/network/Bluetooth
+      hardware; agenda from a real synced Calendar account
+      store; lock policy enforced by crabby-lock/login in a
+      real session (idle/sleep/dynamic lock, preview
+      redaction); window focus/close/move against a real
+      compositor/EWMH (model-only close stays Partial until
+      then); DND schedule and tomorrow-morning snooze across
+      a real DST transition; screen-reader and native-speaker
+      i18n pass for the new Chrome strings; high-DPI renders

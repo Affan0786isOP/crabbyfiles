@@ -7,6 +7,50 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell surfaces next: Start drag/rename/letter-jump, desktop/lock/window surfaces (2026-12-19)
+- **Start closes its shell-next10 GUI gaps**: folder rename
+  text entry (Enter commits, Esc cancels, through
+  `StartSurface::apply`), drag-to-group/reorder (press arms a
+  drag and defers launch to release; centre drop groups or
+  adds to a folder, edge drop reorders), and an all-apps
+  letter-jump overlay over the alphabetical group order.
+  Notification history gains a search field plus All/Unread/
+  Critical filter chips through the shared notification
+  surface search.
+- **Tray status cluster + calendar agenda are wired**: the
+  taskbar status pill and its tooltip render the
+  `system_tray_model` status-indicator cluster (absent
+  battery stays absent), tray icons can register/unregister
+  through the surface (built-ins refuse unregister), and the
+  Calendar agenda pane reads real Calendar-store occurrences
+  merged through the tray agenda model (all-day first, next
+  timed event), cached outside draw.
+- **Desktop icons deduplicated**: `DesktopSurface` is the one
+  shared entry point; `core::DesktopLayout` stays the
+  persisted position store and `desktop_icon_layout` the
+  arrange/sort engine. GUI drop/sort/mode/show-icons, agent
+  verbs and CLI all write through it (auto-arrange and ghost
+  drops refuse honestly).
+- **Lock policy and window management surfaces**:
+  `LockSurface` persists the shell lock policy with
+  tighten-only agent writes (weakening needs the user in
+  Settings or a confirmed CLI call, warnings surfaced; no
+  credential/unlock verb exists) and drives lock-preview
+  redaction. `WindowSurface` wraps the single WM model for
+  Alt-Tab/workspace/agent/CLI writes; model-only close is
+  Partial, never fake Applied.
+- **Agent bus host wiring + real timezone**: live shell
+  registration attaches persisted surfaces (not in-memory
+  copies), seven new verbs (`shell.desktop_state/apply`,
+  `shell.lock_policy_state/apply`, `shell.window_state/apply`,
+  `shell.tray_status`; catalog pin 712 to 719), sensitive and
+  host-confirmation classification for the new reads/writes,
+  and DND schedule / tomorrow-morning snooze use the real
+  local UTC offset (TZif zoneinfo, DST-aware, no spawn)
+  instead of 0. `crabby-shell surfaces` CLI gains
+  tray register/unregister/status, desktop, lock and windows
+  commands behind the same confirmation gates.
+
 ### Shell surfaces wiring: Start, tray/DND, notifications, taskbar progress (2026-12-18)
 - **Model-only shell surfaces are now wired end to end**
   through single shared entry points

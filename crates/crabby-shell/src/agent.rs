@@ -30,6 +30,8 @@
 
 use std::path::PathBuf;
 
+use crate::desktop_icon_layout::{ArrangeMode, IconMeta, SortKey};
+use crate::lock_screen_policy::{PreviewMode, RequireSignIn};
 use crate::notification_center_model::{HistoryFilter, SnoozePreset};
 use crate::notification_digest::{
     plan_notification_digest, validate_digest_policy, DigestClock, DigestPlan, DigestPolicy,
@@ -39,10 +41,12 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface, StartAction,
-    StartSurface, SurfaceOutcome, TraySurface, TraySurfaceAction,
+    DesktopAction, DesktopSurface, LockAction, LockSurface, NotificationAction2,
+    NotificationSurface, ProgressAction, ProgressSurface, StartAction, StartSurface, StatusInputs,
+    SurfaceOutcome, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
+use crate::system_tray_model::AgendaEvent;
 use crate::system_tray_model::TrayVisibility;
 use crate::taskbar_progress_model::ProgressState;
 use crate::workspace_layouts::{
@@ -263,6 +267,11 @@ pub struct AgentApi {
     pub tray: TraySurface,
     pub notif_surface: NotificationSurface,
     pub progress: ProgressSurface,
+    /// Desktop icons / lock policy / windows (shell-next11):
+    /// same shared-entry-point pattern, attached with the rest.
+    pub desktop: DesktopSurface,
+    pub lock: LockSurface,
+    pub windows: WindowSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -289,6 +298,9 @@ impl AgentApi {
             tray: TraySurface::in_memory(),
             notif_surface: NotificationSurface::in_memory(),
             progress: ProgressSurface::in_memory(),
+            desktop: DesktopSurface::in_memory(),
+            lock: LockSurface::in_memory(),
+            windows: WindowSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -304,6 +316,15 @@ impl AgentApi {
         self.tray = TraySurface::load(data_dir);
         self.notif_surface = NotificationSurface::load(data_dir);
         self.progress = ProgressSurface::load(data_dir, now);
+        self.desktop = DesktopSurface::load(data_dir);
+        self.lock = LockSurface::load(data_dir);
+        self.windows = WindowSurface::load(data_dir);
+    }
+
+    /// True when surfaces are attached to persisted stores
+    /// (host wiring), false for the in-memory default.
+    pub fn surfaces_attached(&self) -> bool {
+        self.desktop.data_dir_attached()
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -559,6 +580,36 @@ impl AgentApi {
         ));
         v.last_mut().unwrap().name = "report_taskbar_progress";
         v.last_mut().unwrap().requires_confirmation = false;
+        // Shell-next11 surfaces: desktop icons, lock policy
+        // (tighten-only), windows, tray status + agenda.
+        v.push(read(
+            "Desktop icon state: arrange mode, sort, visibility, saved positions (file names)",
+        ));
+        v.last_mut().unwrap().name = "desktop_state";
+        v.push(control(
+            "Apply a desktop icon action: sort/mode/show-hide/rename/reset (confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "desktop_apply";
+        v.push(read(
+            "Lock/sign-in policy state and warnings (no credential material exists here)",
+        ));
+        v.last_mut().unwrap().name = "lock_policy_state";
+        v.push(control(
+            "Tighten lock policy: idle timeout, lock on sleep, sign-in, previews (weakening refused; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "lock_policy_apply";
+        v.push(read(
+            "Window/workspace state: windows, focus, current workspace (titles are personal content)",
+        ));
+        v.last_mut().unwrap().name = "window_state";
+        v.push(control(
+            "Apply a window action: focus/minimize/restore/move/switch/close (close is model-only without a compositor channel; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "window_apply";
+        v.push(read(
+            "Tray status cluster summary plus today's calendar agenda and next event",
+        ));
+        v.last_mut().unwrap().name = "tray_status";
         v
     }
 
@@ -2037,6 +2088,244 @@ impl AgentApi {
             "report state none or let it expire to clear",
         );
         Ok(out)
+    }
+
+    // ----- shell-next11 surfaces -----
+
+    pub fn desktop_state(&self) -> Result<Vec<String>, String> {
+        self.read_gate("desktop icon state")?;
+        let mut out = vec![
+            format!("mode:{}", self.desktop.mode.token()),
+            format!("sort:{}", self.desktop.sort.token()),
+            format!("show_icons:{}", self.desktop.show_icons),
+            format!("attached:{}", self.surfaces_attached()),
+        ];
+        for (id, (col, row)) in &self.desktop.layout.positions {
+            out.push(format!("icon:{id}:{col},{row}"));
+        }
+        Ok(out)
+    }
+
+    /// Desktop write through the shared entry point. `metas` is
+    /// the host-scanned live entry set (bus adapter scans the
+    /// real desktop folder; agents cannot invent entries).
+    pub fn desktop_apply(
+        &mut self,
+        action: DesktopAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("desktop_apply", confirmed, now)?;
+        let out = self.desktop.apply(action);
+        self.log(
+            now,
+            "desktop_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "desktop layout can be changed again from the desktop or this verb",
+        );
+        Ok(out)
+    }
+
+    pub fn lock_policy_state(&self) -> Result<Vec<String>, String> {
+        self.read_gate("lock policy state")?;
+        let p = &self.lock.policy;
+        let mut out = vec![
+            format!("idle_timeout_secs:{}", p.idle_timeout_secs),
+            format!("lock_on_sleep:{}", p.lock_on_sleep),
+            format!(
+                "require_sign_in_after_sleep:{}",
+                p.require_sign_in_after_sleep.as_str()
+            ),
+            format!("preview_mode:{}", p.preview_mode.as_str()),
+            format!("dynamic_lock:{}", p.dynamic_lock),
+            format!("media_controls_on_lock:{}", p.media_controls_on_lock),
+            format!("widgets_on_lock:{}", p.widgets_on_lock),
+            format!(
+                "methods:{}",
+                p.configured_methods
+                    .iter()
+                    .map(|m| m.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ];
+        for w in self.lock.warnings() {
+            out.push(format!("warning:{w}"));
+        }
+        Ok(out)
+    }
+
+    /// Tighten-only lock policy write (weakening refused by the
+    /// surface), control + confirmation gated and audited.
+    pub fn lock_policy_apply(
+        &mut self,
+        action: LockAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("lock_policy_apply", confirmed, now)?;
+        let out = self.lock.apply(action, false);
+        self.log(
+            now,
+            "lock_policy_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "lock policy can be changed by the user in Settings",
+        );
+        Ok(out)
+    }
+
+    pub fn window_state(&self) -> Result<Vec<String>, String> {
+        self.read_gate("window state")?;
+        let m = &self.windows.manager;
+        let mut out = vec![
+            format!("workspaces:{}", m.count()),
+            format!("current_workspace:{}", m.current()),
+            format!(
+                "focused:{}",
+                m.focused().map(|id| id.to_string()).unwrap_or_default()
+            ),
+        ];
+        for w in m.windows() {
+            out.push(format!(
+                "window:{}:{}:{}:{}:{}",
+                w.id,
+                w.title,
+                w.app,
+                w.workspace
+                    .map(|ws| ws.to_string())
+                    .unwrap_or_else(|| "sticky".into()),
+                if w.minimized { "minimized" } else { "normal" }
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn window_apply(
+        &mut self,
+        action: WindowAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("window_apply", confirmed, now)?;
+        // No compositor channel in the agent host: close reports
+        // Partial (model leg only), never a fake Applied.
+        let out = self.windows.apply(action, false);
+        self.log(
+            now,
+            "window_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "window state can be changed again from the shell or this verb",
+        );
+        Ok(out)
+    }
+
+    /// Status cluster + agenda. `events` come from the host's
+    /// real calendar store (bus adapter); the facade merges and
+    /// de-duplicates through the tray model for the local day.
+    pub fn tray_status(
+        &self,
+        inputs: &StatusInputs,
+        events: &[AgendaEvent],
+        now: i64,
+        tz_offset_secs: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("tray status")?;
+        let cluster = self.tray.status_cluster(inputs);
+        let local = now + tz_offset_secs;
+        let day_start = local.div_euclid(86_400) * 86_400 - tz_offset_secs;
+        let agenda = self.tray.agenda(events, day_start, day_start + 86_400);
+        let mut out = vec![
+            format!("summary:{}", cluster.summary()),
+            format!("worst:{:?}", cluster.worst()),
+            format!("tz_offset_secs:{tz_offset_secs}"),
+        ];
+        for e in &agenda {
+            out.push(format!(
+                "agenda:{}:{}:{}:{}:{}",
+                e.id, e.title, e.start_unix, e.end_unix, e.calendar
+            ));
+        }
+        if let Some(next) = self.tray.next_agenda_event(events, now) {
+            out.push(format!(
+                "next:{}:{}:{}",
+                next.id, next.title, next.start_unix
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Parse helpers for the bus adapter (desktop/lock/window).
+    pub fn parse_desktop_action(
+        op: &str,
+        value: &str,
+        metas: Vec<IconMeta>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<DesktopAction, String> {
+        Ok(match op {
+            "sort" => DesktopAction::SortBy {
+                key: SortKey::from_token(value)
+                    .ok_or("sort must be name, kind, modified, or size")?,
+                cols,
+                rows,
+                metas,
+            },
+            "set_mode" => DesktopAction::SetMode {
+                mode: ArrangeMode::from_token(value).ok_or("mode must be snap, auto, or free")?,
+                cols,
+                rows,
+                metas,
+            },
+            "show_icons" => DesktopAction::SetShowIcons { show: true },
+            "hide_icons" => DesktopAction::SetShowIcons { show: false },
+            "reset_positions" => DesktopAction::ResetPositions,
+            "reconcile" => DesktopAction::Reconcile { cols, rows, metas },
+            other => return Err(format!("unknown desktop action {other:?}")),
+        })
+    }
+
+    pub fn parse_lock_action(op: &str, value: &str, on: bool) -> Result<LockAction, String> {
+        Ok(match op {
+            "set_idle_timeout" => LockAction::SetIdleTimeout {
+                secs: value
+                    .parse()
+                    .map_err(|_| "idle timeout must be seconds (integer)".to_string())?,
+            },
+            "set_lock_on_sleep" => LockAction::SetLockOnSleep { on },
+            "set_require_sign_in" => LockAction::SetRequireSignIn {
+                mode: RequireSignIn::parse(value)
+                    .ok_or("require must be always, if-away, or never")?,
+            },
+            "set_preview_mode" => LockAction::SetPreviewMode {
+                mode: PreviewMode::parse(value).ok_or("preview must be hide, sender, or show")?,
+            },
+            "set_media_controls" => LockAction::SetMediaControls { on },
+            "set_widgets" => LockAction::SetWidgets { on },
+            "set_dynamic_lock" => LockAction::SetDynamicLock { on },
+            other => return Err(format!("unknown lock policy action {other:?}")),
+        })
+    }
+
+    pub fn parse_window_action(
+        op: &str,
+        id: u64,
+        workspace: Option<usize>,
+    ) -> Result<WindowAction, String> {
+        Ok(match op {
+            "focus" => WindowAction::Focus { id },
+            "minimize" => WindowAction::Minimize { id },
+            "restore" => WindowAction::Restore { id },
+            "move_to_workspace" => WindowAction::MoveToWorkspace { id, workspace },
+            "switch_workspace" => WindowAction::SwitchWorkspace {
+                workspace: workspace.ok_or("workspace is required")?,
+            },
+            "close" => WindowAction::Close { id },
+            "set_urgent" => WindowAction::SetUrgent { id },
+            other => return Err(format!("unknown window action {other:?}")),
+        })
     }
 
     /// Parse helpers for the bus adapter (stringly args in,

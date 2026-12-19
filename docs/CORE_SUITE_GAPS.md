@@ -1876,3 +1876,28 @@ duplicates core::DesktopLayout (GUI uses core; model is the
 richer arrange/sort engine, unwired), lock/login and window
 management surfaces unchanged, real-host proof in
 TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell surfaces next, chief lane 5)
+
+Shell-next10's named GUI gaps closed: Start folder rename
+text entry, drag-to-group/reorder (centre groups, edge
+reorders, launch deferred to release), all-apps letter-jump
+overlay, notification history search field + filter chips.
+Tray status-indicator cluster drives the taskbar pill/tooltip
+and tray register/unregister; Calendar agenda pane reads the
+real Calendar store through the tray agenda model.
+desktop_icon_layout vs core::DesktopLayout deduplicated
+behind DesktopSurface (core = persisted positions, engine =
+arrange/sort; GUI/agent/CLI share it). Lock policy wired as
+LockSurface (tighten-only agent writes, confirmed user/CLI
+weakening with warnings, preview redaction; still no
+credential/unlock surface) and window management as
+WindowSurface over the single WM model (model-only close is
+Partial). Agent bus: live registration attaches persisted
+surfaces, real TZif local offset for DND/tomorrow-morning,
+seven new verbs (catalog 712 to 719). Remaining shell debt:
+real compositor/EWMH window effects, crabby-lock/login
+enforcement of the policy file on real sessions, WmApp bus
+adapter still empty-model beside shell.window_*, bus desktop
+grid fixed 12x8 and file-only metas (GUI includes suite
+icons), real-host proof in TESTING_BACKLOG.

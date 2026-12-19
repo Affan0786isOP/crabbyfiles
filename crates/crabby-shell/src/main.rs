@@ -76,7 +76,13 @@
 //!     block|unblock|group|ungroup ... |
 //!     tray list|visibility|dnd|dnd-rule ... |
 //!     progress list|report|clear ... |
-//!     notifications groups|snooze|unsnooze ...
+//!     notifications groups|snooze|unsnooze ... |
+//!     tray register|unregister|status ... |
+//!     desktop state|sort|mode|show|hide|reset|reconcile ... |
+//!     lock state|set-idle|lock-on-sleep|require|preview|
+//!       media|widgets|dynamic ... |
+//!     windows state|focus|minimize|restore|close|urgent|
+//!       switch|move ...
 //!
 //! Semantic agent CLI (same row ids as the UI; writes need
 //! Privacy > Agent access, consequential ones need --confirm):
@@ -161,16 +167,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::config_watch::{ConfigReload, ConfigWatcher, CONFIG_POLL_MS};
 use crabby_shell::core::{
-    approvals_path, desktop_layout_path, launch_history_path, shortcuts_path, spatial_next,
-    taskbar_capacity, taskbar_overflow, ApprovalDecision, ApprovalInbox, ApprovalRequest,
-    ApprovalRisk, Chord, DesktopLayout, LaunchHistory, Panel, PanelState, ShellAction, ShellLocale,
-    ShortcutEditSession, ShortcutRegistry, TaskbarItem,
+    approvals_path, launch_history_path, shortcuts_path, spatial_next, taskbar_capacity,
+    taskbar_overflow, ApprovalDecision, ApprovalInbox, ApprovalRequest, ApprovalRisk, Chord,
+    LaunchHistory, Panel, PanelState, ShellAction, ShellLocale, ShortcutEditSession,
+    ShortcutRegistry, TaskbarItem,
 };
 use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, SysSnapshot};
+use crabby_shell::desktop_icon_layout::{ArrangeMode, IconMeta, SortKey};
 use crabby_shell::layer_taskbar::{
     crop_taskbar_strip, requested as layer_taskbar_requested, TaskbarAction, TaskbarLayer,
 };
-use crabby_shell::notification_center_model::SnoozePreset;
+use crabby_shell::notification_center_model::{HistoryFilter, SnoozePreset};
 use crabby_shell::quick_settings_model::{
     self as quick_model, Availability, FooterAction, PanelContext, SliderKey, SliderKind, TileKind,
     TileLayout,
@@ -189,8 +196,9 @@ use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
-    NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface, StartAction,
-    StartSurface, ToastVerdict, TraySurface, TraySurfaceAction,
+    DesktopAction, DesktopSurface, LockSurface, NotificationAction2, NotificationSurface,
+    ProgressAction, ProgressSurface, StartAction, StartSurface, StatusInputs, ToastVerdict,
+    TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -199,7 +207,6 @@ use crabby_shell::switcher::{
 };
 use crabby_shell::system_tray_model::{TrayState, TrayVisibility};
 use crabby_shell::taskbar_progress_model::ProgressState;
-use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
 use crabby_suite_ui::chrome;
 use crabby_suite_ui::os::{self, ChromeText as _, TrayGlyph};
@@ -356,6 +363,17 @@ struct DesktopDrag {
     active: bool,
 }
 
+/// In-progress Start pin drag: press arms it (launch deferred
+/// to release), movement past the threshold makes it a drag;
+/// drop on a cell centre groups, on an edge reorders.
+struct StartDrag {
+    /// Global grid index of the dragged cell.
+    from: usize,
+    start: Point,
+    cur: Point,
+    active: bool,
+}
+
 struct Shell {
     theme: Theme,
     view: View,
@@ -376,7 +394,7 @@ struct Shell {
     pending_clipboard_set: Option<String>,
     want_clipboard_read: bool,
     pending_screenshot: Option<CaptureMode>,
-    workspaces: WorkspaceManager,
+    workspaces: WindowSurface,
     /// Alt-Tab strip session (switcher controller); intents
     /// execute through `workspaces`, never directly.
     alt_tab: Option<SwitcherSession>,
@@ -450,9 +468,9 @@ struct Shell {
     /// Settings back/forward page history (Alt+Left/Right),
     /// persisted across sessions.
     settings_nav: crabby_shell::settings_core::SettingsNavHistory,
-    /// Persisted desktop icon positions (core::DesktopLayout);
-    /// unsaved icons resolve column-major around saved cells.
-    desktop_layout: DesktopLayout,
+    /// Desktop icon surface: core positions + arrange engine
+    /// behind one shared entry point (shell_surfaces).
+    desktop_layout: DesktopSurface,
     /// In-progress desktop icon drag (press candidate until the
     /// pointer moves past the threshold).
     desktop_drag: Option<DesktopDrag>,
@@ -481,6 +499,23 @@ struct Shell {
     start: StartSurface,
     /// Open Start folder overlay, by folder id.
     start_folder_open: Option<String>,
+    /// Folder rename text entry: (folder id, draft name).
+    /// Enter commits through StartSurface, Esc cancels.
+    start_rename: Option<(String, String)>,
+    /// In-progress Start pin drag (group / reorder).
+    start_drag: Option<StartDrag>,
+    /// All-apps letter-jump overlay open.
+    start_letter_jump: bool,
+    /// All-apps grid in alphabetical group order (letter jump).
+    start_all_sorted: bool,
+    /// Notification history search text + filter chips.
+    notif_query: String,
+    notif_filter: HistoryFilter,
+    /// Lock policy surface (Settings/agent/CLI share it).
+    lock: LockSurface,
+    /// Cached agenda events (refreshed on calendar open/day change, never loaded in draw).
+    agenda_cache: Vec<crabby_shell::system_tray_model::AgendaEvent>,
+    agenda_cache_day: (i64, u32, u32),
     /// System tray + DND schedule surface.
     tray: TraySurface,
     tray_overflow_open: bool,
@@ -587,7 +622,7 @@ impl Shell {
             pending_clipboard_set: None,
             want_clipboard_read: false,
             pending_screenshot: None,
-            workspaces: WorkspaceManager::default(),
+            workspaces: WindowSurface::load(&data_dir()),
             alt_tab: None,
             alt_tab_prefs: {
                 let cfg = settings::load_config_file();
@@ -664,7 +699,7 @@ impl Shell {
             settings_nav: crabby_shell::settings_core::SettingsNavHistory::load_from(
                 &crabby_shell::settings_core::settings_nav_path(&data_dir()),
             ),
-            desktop_layout: DesktopLayout::load_from(&desktop_layout_path(&data_dir())),
+            desktop_layout: DesktopSurface::load(&data_dir()),
             desktop_drag: None,
             taskbar_overflow_open: std::env::var("CRABBY_SHELL_OVERFLOW").as_deref() == Ok("1"),
             taskbar_overflow_sel: 0,
@@ -691,6 +726,15 @@ impl Shell {
             search_scroll: 0,
             start: StartSurface::load(&data_dir(), &start_seed),
             start_folder_open: None,
+            start_rename: None,
+            start_drag: None,
+            start_letter_jump: std::env::var("CRABBY_SHELL_LETTER_JUMP").as_deref() == Ok("1"),
+            start_all_sorted: std::env::var("CRABBY_SHELL_LETTER_JUMP").as_deref() == Ok("1"),
+            notif_query: std::env::var("CRABBY_SHELL_NOTIF_QUERY").unwrap_or_default(),
+            notif_filter: HistoryFilter::default(),
+            lock: LockSurface::load(&data_dir()),
+            agenda_cache: Vec::new(),
+            agenda_cache_day: (0, 0, 0),
             tray: TraySurface::load(&data_dir()),
             tray_overflow_open: std::env::var("CRABBY_SHELL_TRAY_OVERFLOW").as_deref() == Ok("1"),
             notif_surface: NotificationSurface::load(&data_dir()),
@@ -751,6 +795,38 @@ impl Shell {
         if std::env::var("CRABBY_SHELL_SURFACES_DEMO").as_deref() == Ok("1") {
             s.seed_surfaces_demo();
         }
+        // Screenshot QA: folder rename text entry open.
+        if std::env::var("CRABBY_SHELL_START_RENAME").as_deref() == Ok("1") {
+            if let Some(folder) = s.start.pins.folders().first().cloned() {
+                s.start_folder_open = Some(folder.id.clone());
+                s.start_rename = Some((folder.id, folder.name));
+                s.view = View::Launcher;
+            }
+        }
+        // Screenshot QA: deterministic agenda (render/demo only,
+        // never written to the real Calendar store).
+        if std::env::var("CRABBY_SHELL_AGENDA_DEMO").as_deref() == Ok("1") {
+            let tz = tz_offset();
+            let day_wall = crabby_calendar::Date::new(s.cal_year as i32, s.cal_month, s.cal_day)
+                .map(|d| d.to_days() * 86_400)
+                .unwrap_or(0);
+            let mk = |id: &str, title: &str, start_h: i64, dur_h: i64, all_day: bool| {
+                crabby_shell::system_tray_model::AgendaEvent {
+                    id: id.into(),
+                    title: title.into(),
+                    start_unix: day_wall + start_h * 3600 - tz,
+                    end_unix: day_wall + (start_h + dur_h) * 3600 - tz,
+                    all_day,
+                    calendar: "Personal".into(),
+                }
+            };
+            s.agenda_cache = vec![
+                mk("demo-allday", "Team offsite", 0, 24, true),
+                mk("demo-standup", "Design review", 10, 1, false),
+                mk("demo-lunch", "Lunch with Priya", 13, 1, false),
+            ];
+            s.agenda_cache_day = (s.cal_year, s.cal_month, s.cal_day);
+        }
         // Screenshot QA: seed the confirmation dialog for one row.
         if let Ok(id) = std::env::var("CRABBY_SETTINGS_CONFIRM") {
             let rows = settings_rows(&s);
@@ -803,12 +879,19 @@ impl Shell {
         // Prune saved positions for entries that no longer exist
         // (renamed/deleted files) so stale cells never block a
         // drop; positions the user chose for live icons stay.
-        let ids = desktop_ids(self);
-        let refs: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
-        if self.desktop_layout.prune(&refs) > 0 {
-            let _ = self
-                .desktop_layout
-                .save_to(&desktop_layout_path(&data_dir()));
+        let metas = desktop_metas(self);
+        let stale = self
+            .desktop_layout
+            .layout
+            .positions
+            .keys()
+            .any(|id| !metas.iter().any(|m| &m.name == id));
+        if stale {
+            let _ = self.desktop_layout.apply(DesktopAction::Reconcile {
+                cols: 64,
+                rows: 64,
+                metas,
+            });
         }
         if let Some(DesktopSel::File(i)) = self.desktop_selected {
             if i >= self.desktop_entries.len() {
@@ -822,12 +905,6 @@ impl Shell {
             .settings_nav
             .save_to(&crabby_shell::settings_core::settings_nav_path(&data_dir()));
     }
-    fn persist_desktop_layout(&self) {
-        let _ = self
-            .desktop_layout
-            .save_to(&desktop_layout_path(&data_dir()));
-    }
-
     fn quick_context(&self) -> PanelContext {
         PanelContext::from_snapshot(&self.snapshot)
     }
@@ -941,8 +1018,18 @@ impl Shell {
             FooterAction::Lock => {
                 let (name, exec, notice) = suite::lock_preview_action();
                 self.launch(name, exec);
-                self.status = notice.into();
-                self.notify("Lock screen preview", notice, Urgency::Normal);
+                // Lock policy surface drives the preview notice:
+                // redaction per preview mode + policy warnings.
+                let (title, body) = self
+                    .lock
+                    .redact("Crabby Shell", "Lock screen preview", notice);
+                let warnings = self.lock.warnings();
+                self.status = if warnings.is_empty() {
+                    notice.into()
+                } else {
+                    format!("{notice} Policy warning: {}", warnings.join("; "))
+                };
+                self.notify(&title, &body, Urgency::Normal);
             }
             FooterAction::Power => {
                 self.category = Category::Power;
@@ -1223,36 +1310,21 @@ impl Shell {
                 self.status = "Window switch cancelled".into();
             }
             SwitcherIntent::Commit(id) => {
-                let title = self
-                    .workspaces
-                    .get(id)
-                    .map(|w| w.title.clone())
-                    .unwrap_or_default();
-                if self.workspaces.focus(id) {
-                    self.status =
-                        format!("Workspace {} - {}", self.workspaces.current() + 1, title);
-                } else {
-                    self.status = "That window is no longer there".into();
-                }
+                let out = self.workspaces.apply(WindowAction::Focus { id }, false);
+                self.status = out.message;
                 self.close_switcher();
             }
             SwitcherIntent::CloseWindow(id) => {
-                let title = self
-                    .workspaces
-                    .get(id)
-                    .map(|w| w.title.clone())
-                    .unwrap_or_default();
-                if self.workspaces.close_window(id) {
-                    self.status = format!("Closed {title}");
-                } else {
-                    self.status = "That window is no longer there".into();
-                }
+                // Model-only close, labelled Partial by the
+                // surface (no compositor channel yet).
+                let out = self.workspaces.apply(WindowAction::Close { id }, false);
+                self.status = out.message;
                 if self.alt_tab.as_ref().is_some_and(|s| s.tiles().is_empty()) {
                     self.close_switcher();
                 }
             }
             SwitcherIntent::MinimizeWindow(id) => {
-                self.workspaces.set_minimized(id, true);
+                let _ = self.workspaces.apply(WindowAction::Minimize { id }, false);
                 if let Some(session) = &mut self.alt_tab {
                     session.mark_minimized(id);
                 }
@@ -1411,12 +1483,19 @@ impl Shell {
                     self.view = View::Desktop;
                 }
                 ShellAction::WorkspacePrev => {
-                    self.workspaces.switch_relative(-1);
+                    let target = (self.workspaces.current() + self.workspaces.count() - 1)
+                        % self.workspaces.count();
+                    let _ = self
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
                     self.view = View::Desktop;
                 }
                 ShellAction::WorkspaceNext => {
-                    self.workspaces.switch_relative(1);
+                    let target = (self.workspaces.current() + 1) % self.workspaces.count();
+                    let _ = self
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
                     self.view = View::Desktop;
                 }
@@ -1456,6 +1535,13 @@ impl Shell {
                 // the overlay, so rebuild corpus + state.
                 self.open_search(&query);
             }
+        }
+    }
+    fn refresh_agenda(&mut self) {
+        let day = (self.cal_year, self.cal_month, self.cal_day);
+        if self.agenda_cache_day != day {
+            self.agenda_cache = calendar_agenda_events(self);
+            self.agenda_cache_day = day;
         }
     }
     fn refresh_sys(&mut self) {
@@ -1582,7 +1668,31 @@ impl Shell {
     fn open_context_menu(&mut self, target: CtxTarget, x: f32, y: f32, w: f32, h: f32) {
         let items = match &target {
             CtxTarget::EmptyDesktop => {
-                desktop::empty_desktop_menu(self.desktop_sort, self.widgets_on)
+                let lang = Lang::from_id(&self.settings.language);
+                let mut items = desktop::empty_desktop_menu(self.desktop_sort, self.widgets_on);
+                items.push(MenuItem::separator());
+                items.push(
+                    MenuItem::new(
+                        "desktop_auto_arrange",
+                        settings_bundle::chrome(Chrome::AutoArrange, lang),
+                    )
+                    .checked(self.desktop_layout.mode == ArrangeMode::AutoArrange),
+                );
+                items.push(
+                    MenuItem::new(
+                        "desktop_snap",
+                        settings_bundle::chrome(Chrome::SnapToGrid, lang),
+                    )
+                    .checked(self.desktop_layout.mode == ArrangeMode::SnapToGrid),
+                );
+                items.push(
+                    MenuItem::new(
+                        "desktop_show_icons",
+                        settings_bundle::chrome(Chrome::DesktopIcons, lang),
+                    )
+                    .checked(self.desktop_layout.show_icons),
+                );
+                items
             }
             CtxTarget::Suite(i) => {
                 let (name, id) = DESKTOP_ICONS[*i];
@@ -1638,10 +1748,20 @@ impl Shell {
                     ),
                 ]
             }
-            CtxTarget::StartFolder(_) => vec![
-                MenuItem::new("open_start_folder", "Open folder"),
-                MenuItem::new("start_ungroup", "Ungroup folder"),
-            ],
+            CtxTarget::StartFolder(_) => {
+                let lang = Lang::from_id(&self.settings.language);
+                vec![
+                    MenuItem::new("open_start_folder", "Open folder"),
+                    MenuItem::new(
+                        "start_rename_folder",
+                        settings_bundle::chrome(Chrome::RenameFolder, lang),
+                    ),
+                    MenuItem::new(
+                        "start_ungroup",
+                        settings_bundle::chrome(Chrome::Ungroup, lang),
+                    ),
+                ]
+            }
             CtxTarget::TrayIcon(id) => {
                 let lang = Lang::from_id(&self.settings.language);
                 let vis = self.tray.store.visibility(id);
@@ -2559,17 +2679,34 @@ fn desktop_ids(shell: &Shell) -> Vec<String> {
     ids.extend(shell.desktop_entries.iter().map(|e| e.name.clone()));
     ids
 }
+/// Live entry metas in display order for the desktop surface.
+fn desktop_metas(shell: &Shell) -> Vec<IconMeta> {
+    let mut metas: Vec<IconMeta> = DESKTOP_ICONS
+        .iter()
+        .map(|(_name, id)| IconMeta {
+            name: (*id).to_string(),
+            kind_rank: 1,
+            modified_unix: 0,
+            size_bytes: 0,
+        })
+        .collect();
+    metas.extend(shell.desktop_entries.iter().map(|e| IconMeta {
+        name: e.name.clone(),
+        kind_rank: if e.is_dir() { 0 } else { 1 },
+        modified_unix: e.modified,
+        size_bytes: e.size,
+    }));
+    metas
+}
 fn desktop_cols(w: f32) -> u16 {
     let s = desktop_cell_scale();
     (((w - 14.0 * s) / (96.0 * s)).floor() as i32).clamp(1, 64) as u16
 }
-/// Resolved display cells: saved positions win, unsaved icons
-/// fill column-major around them (core::DesktopLayout).
+/// Resolved display cells through the shared desktop surface
+/// (auto-arrange repacks; snap/free keep saved positions).
 fn desktop_cells(shell: &Shell, w: f32, h: f32, bh: f32) -> Vec<Option<(u16, u16)>> {
-    let ids = desktop_ids(shell);
-    let refs: Vec<&str> = ids.iter().map(|i| i.as_str()).collect();
-    shell.desktop_layout.resolve_cells(
-        &refs,
+    shell.desktop_layout.resolve(
+        &desktop_metas(shell),
         desktop_cols(w),
         desktop_rows(h, bh).clamp(1, 64) as u16,
     )
@@ -2804,33 +2941,20 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 fn tz_offset() -> i64 {
-    // Cached: spawning `date` per frame made renders take seconds.
-    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(tz_offset_uncached)
-}
-fn tz_offset_uncached() -> i64 {
-    // Local offset via `date +%z` once per call is wasteful; cache in env
-    // is overkill — parse /etc/localtime is out of scope, use TZ offset
-    // from CRABBY_TZ_OFFSET_SECS or fall back to UTC and label honestly
-    // in control center. Distro session sets it from the system.
-    std::env::var("CRABBY_TZ_OFFSET_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| {
-            Command::new("date")
-                .arg("+%z")
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .and_then(|s| {
-                    let s = s.trim();
-                    let sign = if s.starts_with('-') { -1 } else { 1 };
-                    let hh: i64 = s.get(1..3)?.parse().ok()?;
-                    let mm: i64 = s.get(3..5)?.parse().ok()?;
-                    Some(sign * (hh * 3600 + mm * 60))
-                })
-                .unwrap_or(0)
-        })
+    // Real local offset (env seam, then TZif /etc/localtime),
+    // cached per minute so DST transitions land without a
+    // process spawn per frame.
+    static CACHE: std::sync::Mutex<Option<(i64, i64)>> = std::sync::Mutex::new(None);
+    let now = unix_now();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, off)) = *cache {
+        if now - at < 60 {
+            return off;
+        }
+    }
+    let off = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+    *cache = Some((now, off));
+    off
 }
 fn now_clock(shell: &Shell) -> (String, String) {
     let (secs, off) = (unix_now(), tz_offset());
@@ -4097,6 +4221,59 @@ fn draw_context_menu(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTo
     }
 }
 
+/// Live status inputs for the tray cluster (settings + battery).
+fn status_inputs(shell: &Shell) -> StatusInputs {
+    StatusInputs {
+        wifi: Some(shell.settings.wifi),
+        volume_pct: shell.settings.volume_pct,
+        muted: shell.settings.muted,
+        battery_pct: shell.sys.battery_pct,
+        charging: shell
+            .sys
+            .battery
+            .as_deref()
+            .map(|b| b.to_lowercase().contains("charg"))
+            .unwrap_or(false),
+        bluetooth: Some(shell.settings.bluetooth_enabled),
+        dnd_active: shell
+            .tray
+            .dnd_active(unix_now(), tz_offset(), shell.settings.do_not_disturb),
+    }
+}
+
+/// Agenda events from the real Calendar store for the selected
+/// day window (occurrences expanded by the calendar model).
+/// Missing/corrupt store = honestly empty.
+fn calendar_agenda_events(shell: &Shell) -> Vec<crabby_shell::system_tray_model::AgendaEvent> {
+    let Ok(store) = crabby_calendar::load_store(&crabby_calendar::default_store_path()) else {
+        return Vec::new();
+    };
+    let tz = tz_offset();
+    // Selected day as wall time; expand a 3-day window around it.
+    let day_wall =
+        crabby_calendar::Date::new(shell.cal_year as i32, shell.cal_month, shell.cal_day)
+            .map(|d| d.to_days() * 86_400)
+            .unwrap_or(0);
+    let range_start = crabby_calendar::DateTime::from_epoch_seconds_utc(day_wall - 86_400);
+    let range_end = crabby_calendar::DateTime::from_epoch_seconds_utc(day_wall + 2 * 86_400);
+    store
+        .occurrences_between(range_start, range_end)
+        .into_iter()
+        .take(512)
+        .map(|o| crabby_shell::system_tray_model::AgendaEvent {
+            id: format!("{}:{}", o.event_id, o.start.epoch_seconds_as_utc()),
+            title: o.title,
+            start_unix: o.start.epoch_seconds_as_utc() - tz,
+            end_unix: o.end.epoch_seconds_as_utc() - tz,
+            all_day: o.all_day,
+            calendar: store
+                .calendar(&o.calendar_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| o.calendar_id.clone()),
+        })
+        .collect()
+}
+
 /// Taskbar hover tooltip (pinned apps, tray, workspaces, clock…).
 fn draw_taskbar_tooltip(
     shell: &Shell,
@@ -4127,10 +4304,10 @@ fn draw_taskbar_tooltip(
         label = Some(format!("{date} · Calendar"));
         anchor_x = clock_rect(w, h, bh).center().x;
     } else if status_rect(w, h, bh).contains(pt) {
-        label = Some(match &shell.sys.battery {
-            Some(b) => format!("Quick settings · {b}"),
-            None => "Quick settings".into(),
-        });
+        label = Some(format!(
+            "Quick settings · {}",
+            shell.tray.status_cluster(&status_inputs(shell)).summary()
+        ));
         anchor_x = status_rect(w, h, bh).center().x;
     } else {
         let (tray_bar, _) = shell.tray.layout(4);
@@ -4476,27 +4653,52 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         p.circle(c, 5.0, tok.muted);
         p.circle(Point::new(c.x + 2.5, c.y - 1.5), 4.2, tok.acrylic);
     }
-    os::draw_tray_glyph(
-        p,
-        TrayGlyph::Wifi,
-        Point::new(st.x() + 42.0, st.center().y),
-        10.0,
-        tok.text,
-    );
-    os::draw_tray_glyph(
-        p,
-        TrayGlyph::Volume,
-        Point::new(st.x() + 68.0, st.center().y),
-        10.0,
-        tok.text,
-    );
-    os::draw_tray_glyph(
-        p,
-        TrayGlyph::Battery,
-        Point::new(st.x() + 96.0, st.center().y),
-        10.0,
-        tok.text,
-    );
+    // Status-indicator cluster from the tray model: glyph ink
+    // reflects each indicator state; absent battery is faint,
+    // never a fake percentage.
+    {
+        use crabby_shell::system_tray_model::{IndicatorKind, IndicatorState};
+        let cluster = shell.tray.status_cluster(&status_inputs(shell));
+        let ink = |kind: IndicatorKind| match cluster
+            .indicators
+            .iter()
+            .find(|i| i.kind == kind)
+            .map(|i| i.state)
+        {
+            Some(IndicatorState::Problem) => Color::rgb(0xdc, 0x26, 0x26),
+            Some(IndicatorState::Notice) => Color::rgb(0xd9, 0x77, 0x06),
+            Some(IndicatorState::Absent) => tok.faint,
+            _ => tok.text,
+        };
+        os::draw_tray_glyph(
+            p,
+            TrayGlyph::Wifi,
+            Point::new(st.x() + 42.0, st.center().y),
+            10.0,
+            ink(IndicatorKind::Network),
+        );
+        os::draw_tray_glyph(
+            p,
+            TrayGlyph::Volume,
+            Point::new(st.x() + 68.0, st.center().y),
+            10.0,
+            ink(IndicatorKind::Volume),
+        );
+        os::draw_tray_glyph(
+            p,
+            TrayGlyph::Battery,
+            Point::new(st.x() + 96.0, st.center().y),
+            10.0,
+            ink(IndicatorKind::Battery),
+        );
+        if cluster.worst() == IndicatorState::Problem {
+            p.circle(
+                Point::new(st.right() - 6.0, st.y() + 7.0),
+                4.0,
+                Color::rgb(0xdc, 0x26, 0x26),
+            );
+        }
+    }
     // Clock + date.
     if shell.config.show_clock && shell.settings.show_taskbar_clock {
         let (clock, date) = now_clock(shell);
@@ -5556,12 +5758,26 @@ fn notif_panel_layout(
     body: Rect,
     items: &[Notification],
 ) -> (Vec<(usize, Rect)>, Vec<(String, usize, Rect)>) {
-    // Grouping/snooze through the shared notification surface:
-    // critical groups first, snoozed items hidden until wake.
+    // Grouping/snooze/search through the shared notification
+    // surface: critical groups first, snoozed hidden, history
+    // search + filter chips narrow the set before grouping.
+    let filtered: Vec<Notification> = if shell.notif_query.trim().is_empty()
+        && !shell.notif_filter.unread_only
+        && !shell.notif_filter.critical_only
+    {
+        items.to_vec()
+    } else {
+        shell
+            .notif_surface
+            .search(items, &shell.notif_query, shell.notif_filter, unix_now())
+            .into_iter()
+            .cloned()
+            .collect()
+    };
     let mut cards = Vec::new();
     let mut headers = Vec::new();
-    let mut y = body.y() + 48.0;
-    for group in shell.notif_surface.groups(items, unix_now()) {
+    let mut y = body.y() + 96.0;
+    for group in shell.notif_surface.groups(&filtered, unix_now()) {
         if y + 30.0 > body.bottom() - 36.0 {
             break;
         }
@@ -5608,6 +5824,17 @@ fn notif_dismiss_rect(card: Rect) -> Rect {
 /// Snooze (remind in 1 hour) button left of the dismiss X.
 fn notif_snooze_rect(card: Rect) -> Rect {
     Rect::new(card.right() - 124.0, card.y() + 8.0, 76.0, 28.0)
+}
+fn notif_search_rect(body: Rect) -> Rect {
+    Rect::new(body.x(), body.y() + 40.0, body.width() - 260.0, 38.0)
+}
+fn notif_chip_rects(body: Rect) -> [Rect; 3] {
+    let x = body.right() - 244.0;
+    [
+        Rect::new(x, body.y() + 40.0, 72.0, 38.0),
+        Rect::new(x + 80.0, body.y() + 40.0, 80.0, 38.0),
+        Rect::new(x + 168.0, body.y() + 40.0, 76.0, 38.0),
+    ]
 }
 fn clip_row_rect(body: Rect, i: usize) -> Rect {
     Rect::new(
@@ -5667,6 +5894,9 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
 /// over labels) leads, then keyword/category matches from the
 /// launcher catalogue follow, de-duplicated.
 fn launcher_visible_apps(shell: &Shell) -> Vec<LauncherApp> {
+    if shell.start_all_sorted && shell.query.trim().is_empty() {
+        return start_all_apps_sorted(shell);
+    }
     let base: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
         .into_iter()
         .cloned()
@@ -5701,7 +5931,7 @@ fn launcher_visible_apps(shell: &Shell) -> Vec<LauncherApp> {
 /// Pinned mode: All chip + no query shows the Start pins grid
 /// (folders included) instead of the whole suite.
 fn start_pinned_mode(shell: &Shell) -> bool {
-    shell.filter == LauncherFilter::All && shell.query.trim().is_empty()
+    shell.filter == LauncherFilter::All && shell.query.trim().is_empty() && !shell.start_all_sorted
 }
 fn start_layout_rect(menu: Rect) -> Rect {
     Rect::new(menu.x() + 356.0, menu.y() + 118.0, 216.0, 28.0)
@@ -5719,6 +5949,53 @@ fn recommended_action_rects(menu: Rect, i: usize) -> (Rect, Rect) {
         Rect::new(r.right() - 66.0, r.y() + 14.0, 28.0, 28.0),
         Rect::new(r.right() - 34.0, r.y() + 14.0, 28.0, 28.0),
     )
+}
+/// Letter-jump button beside the layout cycle (all-apps mode).
+fn start_letter_btn_rect(menu: Rect) -> Rect {
+    Rect::new(menu.x() + 292.0, menu.y() + 118.0, 56.0, 28.0)
+}
+/// Letter-jump overlay plate over the left pane.
+fn start_letter_rect(menu: Rect) -> Rect {
+    let body = launcher_body(menu);
+    Rect::new(
+        body.x() + 40.0,
+        body.y() + 110.0,
+        body.width() - 80.0,
+        300.0,
+    )
+}
+fn start_letter_cell(menu: Rect, i: usize) -> Rect {
+    let r = start_letter_rect(menu);
+    let cols = 7usize;
+    let cw = (r.width() - 32.0) / cols as f32;
+    Rect::new(
+        r.x() + 16.0 + (i % cols) as f32 * cw,
+        r.y() + 56.0 + (i / cols) as f32 * 56.0,
+        cw - 8.0,
+        48.0,
+    )
+}
+/// All-apps catalogue in alphabetical group order (letter-jump
+/// target order), via the Start surface grouping.
+fn start_all_apps_sorted(shell: &Shell) -> Vec<LauncherApp> {
+    let catalogue: Vec<crabby_shell::start_menu_model::AllApp> = shell
+        .apps
+        .iter()
+        .map(|a| crabby_shell::start_menu_model::AllApp {
+            app_id: a.exec.clone(),
+            label: a.name.clone(),
+        })
+        .collect();
+    let (groups, _) = shell.start.all_apps(catalogue);
+    let mut out = Vec::new();
+    for (_, apps) in groups {
+        for hit in apps {
+            if let Some(app) = shell.apps.iter().find(|a| a.exec == hit.app_id) {
+                out.push(app.clone());
+            }
+        }
+    }
+    out
 }
 /// Folder overlay inside the Start left pane + its buttons.
 fn start_folder_rect(menu: Rect) -> Rect {
@@ -6259,6 +6536,22 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         12.0,
         tok.muted,
     );
+    // Letter-jump entry (all-apps mode): opens the jump overlay.
+    if !pinned_mode && shell.query.trim().is_empty() {
+        let lr = start_letter_btn_rect(menu);
+        if lr.contains(shell.hover) || shell.start_letter_jump {
+            p.rounded_rect(lr, 15.0, tok.hover);
+        }
+        p.border(lr, 15.0, 1.0, tok.stroke);
+        text.draw(
+            p,
+            "A-Z",
+            lr.center().x - text.width("A-Z", 12.0) / 2.0,
+            lr.center().y + 4.0,
+            12.0,
+            tok.muted,
+        );
+    }
     // Grid: pinned cells (apps + folders) in pinned mode, the
     // filtered/ranked catalogue otherwise. Transparent cells,
     // hover/selected plate only.
@@ -6294,6 +6587,32 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
                 p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
             } else if cell.contains(shell.hover) {
                 p.rounded_rect(cell, 14.0, tok.hover);
+            }
+            // Drag drop target: centre groups, edge reorders.
+            if let Some(drag) = &shell.start_drag {
+                if drag.active && cell.contains(drag.cur) && page * per_page + i != drag.from {
+                    let centre = Rect::new(
+                        cell.x() + cell.width() * 0.25,
+                        cell.y() + cell.height() * 0.25,
+                        cell.width() * 0.5,
+                        cell.height() * 0.5,
+                    );
+                    if centre.contains(drag.cur) {
+                        p.rounded_rect(cell, 14.0, tok.accent.with_alpha(70));
+                        p.border(cell, 14.0, 2.0, tok.accent);
+                    } else {
+                        let edge_x = if drag.cur.x < cell.center().x {
+                            cell.x() + 2.0
+                        } else {
+                            cell.right() - 5.0
+                        };
+                        p.rounded_rect(
+                            Rect::new(edge_x, cell.y() + 6.0, 3.0, cell.height() - 12.0),
+                            1.5,
+                            tok.accent,
+                        );
+                    }
+                }
             }
             match cell_item {
                 GridCell::App(pin) => {
@@ -6566,14 +6885,41 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
             );
             p.rounded_rect(fr, 18.0, tok.surface1.with_alpha(252));
             p.border(fr, 18.0, 1.0, tok.stroke);
-            text.draw(
-                p,
-                &text.fit(&folder.name, 16.0, fr.width() - 220.0),
-                fr.x() + 20.0,
-                fr.y() + 34.0,
-                16.0,
-                tok.text,
-            );
+            // Rename text entry: draft + caret in an opaque
+            // field; Enter commits, Esc cancels (key handler).
+            if let Some((rid, draft)) = &shell.start_rename {
+                if rid == folder_id {
+                    let field = Rect::new(fr.x() + 16.0, fr.y() + 12.0, fr.width() - 340.0, 36.0);
+                    // Opaque plate in every theme (Glass surface2 is near-white).
+                    p.rounded_rect(field, 10.0, tok.surface1.with_alpha(252));
+                    p.border(field, 10.0, 1.6, tok.accent);
+                    let shown = text.fit(draft, 16.0, field.width() - 28.0);
+                    text.draw(
+                        p,
+                        &shown,
+                        field.x() + 12.0,
+                        field.center().y + 6.0,
+                        16.0,
+                        tok.text,
+                    );
+                    let caret_x = field.x() + 14.0 + text.width(&shown, 16.0);
+                    p.line(
+                        Point::new(caret_x, field.y() + 8.0),
+                        Point::new(caret_x, field.bottom() - 8.0),
+                        1.6,
+                        tok.accent,
+                    );
+                }
+            } else {
+                text.draw(
+                    p,
+                    &text.fit(&folder.name, 16.0, fr.width() - 320.0),
+                    fr.x() + 20.0,
+                    fr.y() + 34.0,
+                    16.0,
+                    tok.text,
+                );
+            }
             text.draw(
                 p,
                 &format!(
@@ -6582,20 +6928,29 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
                     settings_bundle::chrome(Chrome::AllApps, lang)
                 ),
                 fr.x() + 20.0,
-                fr.y() + 54.0,
+                fr.y() + 64.0,
                 12.0,
                 tok.faint,
             );
             let (ungroup_r, close_r) = start_folder_btn_rects(menu);
-            for (br, label) in [(ungroup_r, "Ungroup"), (close_r, "Close")] {
+            let rename_r = Rect::new(ungroup_r.x() - 112.0, ungroup_r.y(), 104.0, 32.0);
+            let rename_label = settings_bundle::chrome(Chrome::RenameFolder, lang);
+            let ungroup_label = settings_bundle::chrome(Chrome::Ungroup, lang);
+            let close_label = settings_bundle::chrome(Chrome::Close, lang);
+            for (br, label) in [
+                (rename_r, rename_label),
+                (ungroup_r, ungroup_label),
+                (close_r, close_label),
+            ] {
                 if br.contains(shell.hover) {
                     p.rounded_rect(br, 10.0, tok.hover);
                 }
                 p.border(br, 10.0, 1.0, tok.stroke);
+                let fitted = text.fit(label, 12.5, br.width() - 12.0);
                 text.draw(
                     p,
-                    label,
-                    br.center().x - text.width(label, 12.5) / 2.0,
+                    &fitted,
+                    br.center().x - text.width(&fitted, 12.5) / 2.0,
                     br.center().y + 4.5,
                     12.5,
                     tok.text,
@@ -6637,6 +6992,59 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
                     tok.text,
                 );
             }
+        }
+    }
+    // All-apps letter-jump overlay (opaque plate; letters with
+    // no apps render disabled through the model's jump set).
+    if shell.start_letter_jump && !pinned_mode {
+        let catalogue: Vec<crabby_shell::start_menu_model::AllApp> = shell
+            .apps
+            .iter()
+            .map(|a| crabby_shell::start_menu_model::AllApp {
+                app_id: a.exec.clone(),
+                label: a.name.clone(),
+            })
+            .collect();
+        let (_, letters) = shell.start.all_apps(catalogue);
+        let lr = start_letter_rect(menu);
+        p.shadow(
+            lr,
+            18.0,
+            Point::new(0.0, 8.0),
+            24.0,
+            Color::BLACK.with_alpha(100),
+        );
+        p.rounded_rect(lr, 18.0, tok.surface1.with_alpha(252));
+        p.border(lr, 18.0, 1.0, tok.stroke);
+        text.draw(
+            p,
+            settings_bundle::chrome(Chrome::JumpToLetter, lang),
+            lr.x() + 20.0,
+            lr.y() + 36.0,
+            16.0,
+            tok.text,
+        );
+        for i in 0..27usize {
+            let ch = if i == 0 {
+                '#'
+            } else {
+                (b'A' + (i as u8 - 1)) as char
+            };
+            let cell = start_letter_cell(menu, i);
+            let enabled = letters.contains(&ch);
+            if enabled && cell.contains(shell.hover) {
+                p.rounded_rect(cell, 12.0, tok.hover);
+            }
+            p.border(cell, 12.0, 1.0, tok.stroke);
+            let label = ch.to_string();
+            text.draw(
+                p,
+                &label,
+                cell.center().x - text.width(&label, 18.0) / 2.0,
+                cell.center().y + 7.0,
+                18.0,
+                if enabled { tok.text } else { tok.faint },
+            );
         }
     }
     // Footer: user + settings + power.
@@ -6690,6 +7098,105 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
     }
 }
 
+/// Commit the folder rename draft through the Start surface.
+fn commit_start_rename(shell: &mut Shell) {
+    if let Some((folder_id, draft)) = shell.start_rename.take() {
+        let name = draft.trim().to_string();
+        if name.is_empty() {
+            shell.status = "Folder name cannot be empty".into();
+            shell.start_rename = Some((folder_id, draft));
+            return;
+        }
+        shell.start_apply(StartAction::RenameFolder { folder_id, name });
+    }
+}
+
+/// Global pinned-grid index under a point, if any.
+fn start_cell_at(shell: &Shell, pt: Point, w: f32, h: f32) -> Option<usize> {
+    if !start_pinned_mode(shell) || shell.start_folder_open.is_some() {
+        return None;
+    }
+    let menu = start_menu_rect(w, h, bar_h(shell));
+    if !menu.contains(pt) {
+        return None;
+    }
+    let body = launcher_body(menu);
+    let per_page = shell
+        .start
+        .layout()
+        .visible_pins()
+        .min(launcher_per_page(body))
+        .max(1);
+    let page = shell
+        .page
+        .min(shell.start.grid().len().div_ceil(per_page).max(1) - 1);
+    for i in 0..per_page {
+        if launcher_cell(body, i).contains(pt) {
+            let idx = page * per_page + i;
+            if idx < shell.start.grid().len() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Drop a Start pin drag: centre of another cell groups (app
+/// onto app/folder), edge reorders (MoveCell). All writes go
+/// through StartSurface::apply.
+fn drop_start_drag(shell: &mut Shell, drag: StartDrag, w: f32, h: f32) {
+    let Some(target) = start_cell_at(shell, drag.cur, w, h) else {
+        shell.status = "Drag cancelled".into();
+        return;
+    };
+    if target == drag.from {
+        return;
+    }
+    let cells = shell.start.grid();
+    let (Some(from_cell), Some(to_cell)) = (cells.get(drag.from), cells.get(target)) else {
+        return;
+    };
+    let menu = start_menu_rect(w, h, bar_h(shell));
+    let body = launcher_body(menu);
+    let per_page = shell
+        .start
+        .layout()
+        .visible_pins()
+        .min(launcher_per_page(body))
+        .max(1);
+    let cell = launcher_cell(body, target % per_page);
+    let centre = Rect::new(
+        cell.x() + cell.width() * 0.25,
+        cell.y() + cell.height() * 0.25,
+        cell.width() * 0.5,
+        cell.height() * 0.5,
+    );
+    if centre.contains(drag.cur) {
+        match (from_cell, to_cell) {
+            (GridCell::App(pin), GridCell::App(other)) => {
+                let (dragged, target_id) = (pin.app_id.clone(), other.app_id.clone());
+                shell.start_apply(StartAction::Group {
+                    dragged,
+                    target: target_id,
+                });
+            }
+            (GridCell::App(pin), GridCell::Folder(folder)) => {
+                let (app_id, folder_id) = (pin.app_id.clone(), folder.id.clone());
+                shell.start_apply(StartAction::AddToFolder { app_id, folder_id });
+            }
+            _ => {
+                shell.status = "Only an app can be dragged into a folder".into();
+            }
+        }
+    } else {
+        shell.start_apply(StartAction::MoveCell {
+            from: drag.from,
+            to: target,
+        });
+        shell.selected = target;
+    }
+}
+
 fn panel_body_rect(r: Rect) -> Rect {
     let m = crabby_suite_ui::density_metrics();
     Rect::new(
@@ -6720,7 +7227,7 @@ fn panel_subtitle(view: View) -> &'static str {
         View::Clipboard => "Clipboard history",
         View::Calculator => "Standard calculator",
         View::Quick => "Quick settings",
-        View::Calendar => "Month, today and notifications",
+        View::Calendar => "Month, today and agenda",
         View::Approvals => "Agent actions waiting for your decision",
         View::Launcher => "Start",
         View::Search => "Apps, settings, actions and recents",
@@ -7270,12 +7777,88 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 15.0,
                 pal.muted,
             );
+            // History search field + filter chips (shared
+            // notification surface search/filter model).
+            {
+                let lang = Lang::from_id(&shell.settings.language);
+                let sr = notif_search_rect(body);
+                p.rounded_rect(sr, 12.0, pal.card);
+                p.border(sr, 12.0, 1.2, accent(shell).with_alpha(150));
+                os::draw_tray_glyph(
+                    p,
+                    TrayGlyph::Search,
+                    Point::new(sr.x() + 20.0, sr.center().y),
+                    9.0,
+                    pal.muted,
+                );
+                let q = if shell.notif_query.is_empty() {
+                    settings_bundle::chrome(Chrome::SearchNotifications, lang)
+                } else {
+                    &shell.notif_query
+                };
+                text.draw(
+                    p,
+                    &text.fit(q, 14.0, sr.width() - 56.0),
+                    sr.x() + 40.0,
+                    sr.center().y + 5.0,
+                    14.0,
+                    if shell.notif_query.is_empty() {
+                        pal.faint
+                    } else {
+                        pal.text
+                    },
+                );
+                let chips = notif_chip_rects(body);
+                let states = [
+                    !shell.notif_filter.unread_only && !shell.notif_filter.critical_only,
+                    shell.notif_filter.unread_only,
+                    shell.notif_filter.critical_only,
+                ];
+                for (i, label) in ["All", "Unread", "Critical"].iter().enumerate() {
+                    let r = chips[i];
+                    p.rounded_rect(
+                        r,
+                        12.0,
+                        if states[i] {
+                            accent(shell)
+                        } else if r.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    if !states[i] {
+                        p.border(r, 12.0, 1.0, pal.border);
+                    }
+                    text.draw(
+                        p,
+                        label,
+                        r.center().x - text.width(label, 13.0) / 2.0,
+                        r.center().y + 4.5,
+                        13.0,
+                        if states[i] { Color::WHITE } else { pal.muted },
+                    );
+                }
+            }
             if shell.notifications.items().is_empty() {
                 text.draw(
                     p,
                     "No notifications. Launches and screenshots will appear here.",
                     body.x(),
-                    body.y() + 80.0,
+                    body.y() + 128.0,
+                    15.0,
+                    pal.faint,
+                );
+            } else if notif_panel_layout(shell, body, shell.notifications.items())
+                .0
+                .is_empty()
+            {
+                let lang = Lang::from_id(&shell.settings.language);
+                text.draw(
+                    p,
+                    settings_bundle::chrome(Chrome::NoNotificationsMatch, lang),
+                    body.x(),
+                    body.y() + 128.0,
                     15.0,
                     pal.faint,
                 );
@@ -8082,55 +8665,106 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 14.0,
                 pal.muted,
             );
-            text.draw_bold(
-                p,
-                "Notifications",
-                agenda.x() + 20.0,
-                agenda.y() + 104.0,
-                14.0,
-                pal.text,
-            );
-            let items: Vec<_> = shell.notifications.items().iter().rev().take(5).collect();
-            if items.is_empty() {
-                text.draw(
-                    p,
-                    "Nothing new. You're all caught up.",
-                    agenda.x() + 20.0,
-                    agenda.y() + 132.0,
-                    13.5,
-                    pal.muted,
-                );
-            }
-            for (i, n) in items.iter().enumerate() {
-                let row = Rect::new(
-                    agenda.x() + 14.0,
-                    agenda.y() + 118.0 + i as f32 * 58.0,
-                    agenda.width() - 28.0,
-                    50.0,
-                );
-                p.rounded_rect(row, 12.0, pal.panel);
-                p.border(row, 12.0, 1.0, pal.border);
-                p.rounded_rect(
-                    Rect::new(row.x(), row.y() + 10.0, 5.0, 30.0),
-                    2.5,
-                    tok.accent,
-                );
+            {
+                let lang = Lang::from_id(&shell.settings.language);
                 text.draw_bold(
                     p,
-                    &text.fit(&n.title, 13.5, row.width() - 36.0),
-                    row.x() + 16.0,
-                    row.y() + 22.0,
-                    13.5,
+                    settings_bundle::chrome(Chrome::Agenda, lang),
+                    agenda.x() + 20.0,
+                    agenda.y() + 104.0,
+                    14.0,
                     pal.text,
                 );
-                text.draw(
-                    p,
-                    &text.fit(&format!("{} · {}", n.app, n.body), 12.0, row.width() - 36.0),
-                    row.x() + 16.0,
-                    row.y() + 40.0,
-                    12.0,
-                    pal.muted,
-                );
+                // Real Calendar-store events for the selected day,
+                // merged through the tray agenda model.
+                let tz = tz_offset();
+                let day_wall = crabby_calendar::Date::new(
+                    shell.cal_year as i32,
+                    shell.cal_month,
+                    shell.cal_day,
+                )
+                .map(|d| d.to_days() * 86_400)
+                .unwrap_or(0);
+                let events =
+                    shell
+                        .tray
+                        .agenda(&shell.agenda_cache, day_wall - tz, day_wall + 86_400 - tz);
+                if events.is_empty() {
+                    text.draw(
+                        p,
+                        settings_bundle::chrome(Chrome::NoEventsToday, lang),
+                        agenda.x() + 20.0,
+                        agenda.y() + 132.0,
+                        13.5,
+                        pal.muted,
+                    );
+                }
+                for (i, ev) in events.iter().take(5).enumerate() {
+                    let row = Rect::new(
+                        agenda.x() + 14.0,
+                        agenda.y() + 118.0 + i as f32 * 58.0,
+                        agenda.width() - 28.0,
+                        50.0,
+                    );
+                    p.rounded_rect(row, 12.0, pal.panel);
+                    p.border(row, 12.0, 1.0, pal.border);
+                    p.rounded_rect(
+                        Rect::new(row.x(), row.y() + 10.0, 5.0, 30.0),
+                        2.5,
+                        tok.accent,
+                    );
+                    text.draw_bold(
+                        p,
+                        &text.fit(&ev.title, 13.5, row.width() - 36.0),
+                        row.x() + 16.0,
+                        row.y() + 22.0,
+                        13.5,
+                        pal.text,
+                    );
+                    let when = if ev.all_day {
+                        "All day".to_string()
+                    } else {
+                        let local = ev.start_unix + tz;
+                        let mins = local.rem_euclid(86_400) / 60;
+                        format!("{:02}:{:02}", mins / 60, mins % 60)
+                    };
+                    text.draw(
+                        p,
+                        &text.fit(
+                            &format!("{} \u{b7} {}", when, ev.calendar),
+                            12.0,
+                            row.width() - 36.0,
+                        ),
+                        row.x() + 16.0,
+                        row.y() + 40.0,
+                        12.0,
+                        pal.muted,
+                    );
+                }
+                let timed: Vec<_> = shell
+                    .agenda_cache
+                    .iter()
+                    .filter(|e| !e.all_day)
+                    .cloned()
+                    .collect();
+                if let Some(next) = shell.tray.next_agenda_event(&timed, unix_now()) {
+                    text.draw(
+                        p,
+                        &text.fit(
+                            &format!(
+                                "{}: {}",
+                                settings_bundle::chrome(Chrome::NextEvent, lang),
+                                next.title
+                            ),
+                            12.0,
+                            agenda.width() - 40.0,
+                        ),
+                        agenda.x() + 20.0,
+                        agenda.bottom() - 112.0,
+                        12.0,
+                        pal.muted,
+                    );
+                }
             }
             let open_btn = cal_open_app_rect(body);
             p.rounded_rect(open_btn, 11.0, tok.accent);
@@ -8144,7 +8778,11 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                "Events live in the Calendar app; no account is read here.",
+                &text.fit(
+                    "Agenda reads the local Calendar store.",
+                    11.5,
+                    agenda.width() - 40.0,
+                ),
                 agenda.x() + 20.0,
                 agenda.bottom() - 14.0,
                 11.5,
@@ -9261,8 +9899,49 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
     if let Some(mode) = SortMode::from_id(id) {
         shell.desktop_sort = mode;
         shell.refresh_desktop();
-        shell.status = mode.label().to_string();
+        // Sort repacks through the shared desktop surface.
+        let key = match mode {
+            SortMode::Name => SortKey::Name,
+            SortMode::Type => SortKey::KindThenName,
+            SortMode::Date => SortKey::ModifiedDesc,
+            SortMode::Size => SortKey::SizeDesc,
+        };
+        let metas = desktop_metas(shell);
+        let out = shell.desktop_layout.apply(DesktopAction::SortBy {
+            key,
+            cols: 12,
+            rows: 8,
+            metas,
+        });
+        shell.status = out.message;
         return;
+    }
+    match id {
+        "desktop_auto_arrange" | "desktop_snap" => {
+            let mode = if id == "desktop_auto_arrange" {
+                ArrangeMode::AutoArrange
+            } else {
+                ArrangeMode::SnapToGrid
+            };
+            let metas = desktop_metas(shell);
+            let out = shell.desktop_layout.apply(DesktopAction::SetMode {
+                mode,
+                cols: 12,
+                rows: 8,
+                metas,
+            });
+            shell.status = out.message;
+            return;
+        }
+        "desktop_show_icons" => {
+            let show = !shell.desktop_layout.show_icons;
+            let out = shell
+                .desktop_layout
+                .apply(DesktopAction::SetShowIcons { show });
+            shell.status = out.message;
+            return;
+        }
+        _ => {}
     }
     match id {
         "refresh" => {
@@ -9524,7 +10203,24 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
         "start_ungroup" => {
             if let CtxTarget::StartFolder(id) = target {
                 shell.start_folder_open = None;
+                shell.start_rename = None;
                 shell.start_apply(StartAction::Ungroup { folder_id: id });
+            }
+        }
+        "start_rename_folder" => {
+            if let CtxTarget::StartFolder(id) = target {
+                let name = shell
+                    .start
+                    .pins
+                    .folders()
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default();
+                shell.start_folder_open = Some(id.clone());
+                shell.start_rename = Some((id, name));
+                shell.view = View::Launcher;
+                shell.status = "Type a folder name, Enter to save, Esc to cancel".into();
             }
         }
         "open_tray_icon" => {
@@ -9822,7 +10518,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     }
     for i in 0..shell.workspaces.count() {
         if workspace_chip_rect(i, w, h, bh, shell.workspaces.count()).contains(pt) {
-            shell.workspaces.switch_workspace(i);
+            let _ = shell
+                .workspaces
+                .apply(WindowAction::SwitchWorkspace { workspace: i }, false);
             shell.status = format!("Workspace {}", i + 1);
             return;
         }
@@ -10019,16 +10717,80 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             shell.view = View::Desktop;
             return;
         }
+        // Letter-jump overlay consumes clicks while open.
+        if shell.start_letter_jump {
+            let lr = start_letter_rect(menu);
+            if lr.contains(pt) {
+                for i in 0..27usize {
+                    if start_letter_cell(menu, i).contains(pt) {
+                        let ch = if i == 0 {
+                            '#'
+                        } else {
+                            (b'A' + (i as u8 - 1)) as char
+                        };
+                        let apps = start_all_apps_sorted(shell);
+                        if let Some(idx) = apps.iter().position(|a| {
+                            a.name
+                                .trim()
+                                .chars()
+                                .next()
+                                .map(|c| {
+                                    if c.is_ascii_alphabetic() {
+                                        c.to_ascii_uppercase()
+                                    } else {
+                                        '#'
+                                    }
+                                })
+                                .unwrap_or('#')
+                                == ch
+                        }) {
+                            let body = launcher_body(menu);
+                            let per_page = launcher_per_page(body).max(1);
+                            shell.selected = idx;
+                            shell.page = idx / per_page;
+                            shell.start_letter_jump = false;
+                            shell.status = format!("Jumped to {ch}");
+                        } else {
+                            shell.status = format!("No apps start with {ch}");
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
+            shell.start_letter_jump = false;
+            return;
+        }
         // Folder overlay consumes clicks while open.
         if let Some(folder_id) = shell.start_folder_open.clone() {
             let fr = start_folder_rect(menu);
             let (ungroup_r, close_r) = start_folder_btn_rects(menu);
+            let rename_r = Rect::new(ungroup_r.x() - 112.0, ungroup_r.y(), 104.0, 32.0);
+            if rename_r.contains(pt) {
+                if shell.start_rename.is_some() {
+                    commit_start_rename(shell);
+                } else {
+                    let name = shell
+                        .start
+                        .pins
+                        .folders()
+                        .iter()
+                        .find(|f| f.id == folder_id)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_default();
+                    shell.start_rename = Some((folder_id.clone(), name));
+                    shell.status = "Type a folder name, Enter to save, Esc to cancel".into();
+                }
+                return;
+            }
             if close_r.contains(pt) {
                 shell.start_folder_open = None;
+                shell.start_rename = None;
                 return;
             }
             if ungroup_r.contains(pt) {
                 shell.start_folder_open = None;
+                shell.start_rename = None;
                 shell.start_apply(StartAction::Ungroup { folder_id });
                 return;
             }
@@ -10069,6 +10831,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         if search_field.contains(pt) {
             let q = shell.query.clone();
             shell.open_search(&q);
+            return;
+        }
+        if !start_pinned_mode(shell)
+            && shell.query.trim().is_empty()
+            && start_letter_btn_rect(menu).contains(pt)
+        {
+            shell.start_all_sorted = true;
+            shell.start_letter_jump = true;
             return;
         }
         if start_layout_rect(menu).contains(pt) {
@@ -10113,6 +10883,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
             if chip_rects(body)[i].contains(pt) {
                 shell.filter = *chip;
+                shell.start_all_sorted = false;
+                shell.start_letter_jump = false;
                 shell.query.clear();
                 shell.selected = 0;
                 shell.page = 0;
@@ -10512,6 +11284,21 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Notifications => {
+            let chips = notif_chip_rects(body);
+            if chips[0].contains(pt) {
+                shell.notif_filter = HistoryFilter::default();
+                return;
+            }
+            if chips[1].contains(pt) {
+                shell.notif_filter.unread_only = !shell.notif_filter.unread_only;
+                shell.notif_filter.critical_only = false;
+                return;
+            }
+            if chips[2].contains(pt) {
+                shell.notif_filter.critical_only = !shell.notif_filter.critical_only;
+                shell.notif_filter.unread_only = false;
+                return;
+            }
             if clear_btn_rect(body).contains(pt) {
                 for n in shell.notifications.items() {
                     shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
@@ -12760,7 +13547,15 @@ fn surfaces_cli(args: &[String]) -> i32 {
         progress list | progress report <window> <app> <state> <percent> [caption] | \
         progress clear <window> | notifications groups | \
         notifications snooze <id> <15m|1h|3h|tomorrow> --confirm | \
-        notifications unsnooze <id> --confirm";
+        notifications unsnooze <id> --confirm | \
+        tray register <id> <app> <label> --confirm | tray unregister <id> --confirm | \
+        tray status | desktop state | desktop sort <name|kind|modified|size> --confirm | \
+        desktop mode <snap|auto|free> --confirm | desktop show|hide|reset|reconcile --confirm | \
+        lock state | lock set-idle <secs> --confirm | lock lock-on-sleep <on|off> --confirm | \
+        lock require <always|if-away|never> --confirm | lock preview <hide|sender|show> --confirm | \
+        lock media|widgets|dynamic <on|off> --confirm | \
+        windows state | windows focus|minimize|restore|close|urgent <id> --confirm | \
+        windows switch <n> --confirm | windows move <id> <n|sticky> --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -13000,6 +13795,223 @@ fn surfaces_cli(args: &[String]) -> i32 {
             let mut surface = NotificationSurface::load(&dir);
             outcome_code(&surface.apply(NotificationAction2::Unsnooze { id }, &[]))
         }
+        ["tray", "register", id, app, label] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::RegisterIcon {
+                id: (*id).into(),
+                app_id: (*app).into(),
+                label: (*label).into(),
+            }))
+        }
+        ["tray", "unregister", id] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::UnregisterIcon { id: (*id).into() }))
+        }
+        ["tray", "status"] => {
+            let tray = TraySurface::load(&dir);
+            let settings = Settings::load();
+            let battery = desktop::read_battery();
+            let inputs = StatusInputs {
+                wifi: Some(settings.wifi),
+                volume_pct: settings.volume_pct,
+                muted: settings.muted,
+                battery_pct: battery.as_ref().map(|(pct, _)| *pct),
+                charging: battery
+                    .as_ref()
+                    .map(|(_, label)| label.to_lowercase().contains("charg"))
+                    .unwrap_or(false),
+                bluetooth: Some(settings.bluetooth_enabled),
+                dnd_active: tray.dnd_active(now, tz_offset(), settings.do_not_disturb),
+            };
+            let cluster = tray.status_cluster(&inputs);
+            for ind in &cluster.indicators {
+                println!("{:?} {:?} {}", ind.kind, ind.state, ind.label);
+            }
+            println!("summary {}", cluster.summary());
+            0
+        }
+        ["desktop", "state"] => {
+            let desktop = DesktopSurface::load(&dir);
+            println!(
+                "mode {} sort {} show-icons {}",
+                desktop.mode.token(),
+                desktop.sort.token(),
+                desktop.show_icons
+            );
+            for (id, (col, row)) in &desktop.layout.positions {
+                println!("icon {id} {col} {row}");
+            }
+            0
+        }
+        ["desktop", op, rest @ ..] => {
+            if let Some(code) = need_confirm("desktop") {
+                return code;
+            }
+            let entries = desktop::scan_desktop(
+                &desktop::desktop_dir(),
+                crabby_shell::desktop::SortMode::Name,
+            );
+            let metas: Vec<IconMeta> = entries
+                .iter()
+                .map(|e| IconMeta {
+                    name: e.name.clone(),
+                    kind_rank: if e.is_dir() { 0 } else { 1 },
+                    modified_unix: e.modified,
+                    size_bytes: e.size,
+                })
+                .collect();
+            let (op_name, value) = match (*op, rest) {
+                ("sort", [v]) => ("sort", *v),
+                ("mode", [v]) => ("set_mode", *v),
+                ("show", []) => ("show_icons", ""),
+                ("hide", []) => ("hide_icons", ""),
+                ("reset", []) => ("reset_positions", ""),
+                ("reconcile", []) => ("reconcile", ""),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_desktop_action(
+                op_name, value, metas, 12, 8,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces desktop: {e}");
+                    return 2;
+                }
+            };
+            let mut desktop = DesktopSurface::load(&dir);
+            outcome_code(&desktop.apply(action))
+        }
+        ["lock", "state"] => {
+            let lock = LockSurface::load(&dir);
+            let pol = &lock.policy;
+            println!(
+                "idle-timeout {} lock-on-sleep {} require {} preview {} media {} widgets {} dynamic {}",
+                pol.idle_timeout_secs,
+                pol.lock_on_sleep,
+                pol.require_sign_in_after_sleep.as_str(),
+                pol.preview_mode.as_str(),
+                pol.media_controls_on_lock,
+                pol.widgets_on_lock,
+                pol.dynamic_lock
+            );
+            for warning in lock.warnings() {
+                println!("warning {warning}");
+            }
+            0
+        }
+        ["lock", op, value] => {
+            if let Some(code) = need_confirm("lock") {
+                return code;
+            }
+            let (op_name, val, on) = match *op {
+                "set-idle" => ("set_idle_timeout", *value, false),
+                "lock-on-sleep" => ("set_lock_on_sleep", "", *value == "on"),
+                "require" => ("set_require_sign_in", *value, false),
+                "preview" => ("set_preview_mode", *value, false),
+                "media" => ("set_media_controls", "", *value == "on"),
+                "widgets" => ("set_widgets", "", *value == "on"),
+                "dynamic" => ("set_dynamic_lock", "", *value == "on"),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_lock_action(op_name, val, on) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces lock: {e}");
+                    return 2;
+                }
+            };
+            let mut lock = LockSurface::load(&dir);
+            // Confirmed user CLI may weaken; warnings surface.
+            outcome_code(&lock.apply(action, true))
+        }
+        ["windows", "state"] => {
+            let windows = WindowSurface::load(&dir);
+            println!(
+                "workspaces {} current {}",
+                windows.count(),
+                windows.current() + 1
+            );
+            for win in windows.windows() {
+                println!(
+                    "window {} {} {} workspace={:?} minimized={} urgent={}",
+                    win.id, win.app, win.title, win.workspace, win.minimized, win.urgent
+                );
+            }
+            0
+        }
+        ["windows", op, rest @ ..] => {
+            if let Some(code) = need_confirm("windows") {
+                return code;
+            }
+            let (op_name, id, workspace) = match (*op, rest) {
+                ("focus" | "minimize" | "restore" | "close", [id]) => {
+                    let Ok(id) = id.parse::<u64>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    (*op, id, None)
+                }
+                ("urgent", [id]) => {
+                    let Ok(id) = id.parse::<u64>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    ("set_urgent", id, None)
+                }
+                ("switch", [n]) => {
+                    let Ok(n) = n.parse::<usize>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    ("switch_workspace", 0, Some(n.saturating_sub(1)))
+                }
+                ("move", [id, n]) => {
+                    let Ok(id) = id.parse::<u64>() else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    let ws = if *n == "sticky" {
+                        None
+                    } else {
+                        match n.parse::<usize>() {
+                            Ok(n) => Some(n.saturating_sub(1)),
+                            Err(_) => {
+                                eprintln!("{USAGE}");
+                                return 2;
+                            }
+                        }
+                    };
+                    ("move_to_workspace", id, ws)
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_window_action(op_name, id, workspace) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces windows: {e}");
+                        return 2;
+                    }
+                };
+            let mut windows = WindowSurface::load(&dir);
+            // No compositor channel in CLI: close reports Partial.
+            outcome_code(&windows.apply(action, false))
+        }
         _ => {
             eprintln!("{USAGE}");
             2
@@ -13229,6 +14241,7 @@ fn main() {
             shell.toast = Some((900, Instant::now()));
         }
     }
+    shell.refresh_agenda();
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let mut fb = Framebuffer::new(w, h);
@@ -13337,6 +14350,12 @@ fn main() {
                         drag.active = true;
                     }
                 }
+                if let Some(drag) = &mut shell.start_drag {
+                    drag.cur = shell.hover;
+                    if (drag.cur.x - drag.start.x).abs() + (drag.cur.y - drag.start.y).abs() > 8.0 {
+                        drag.active = true;
+                    }
+                }
             }
             Some(Event::Wheel { delta_y, .. }) if shell.view == View::Control => {
                 let lines = delta_y.round() as i32;
@@ -13405,7 +14424,29 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
-                click(&mut shell, x as f32, y as f32, w as f32, h as f32);
+                // Start pin press arms a drag candidate and
+                // defers launch/open to release, so drag-to-
+                // group/reorder never launches the app first.
+                let start_press = if shell.view == View::Launcher
+                    && shell.context_menu.is_none()
+                    && shell.pending_confirm.is_none()
+                    && !shell.start_letter_jump
+                {
+                    start_cell_at(&shell, Point::new(x as f32, y as f32), w as f32, h as f32)
+                } else {
+                    None
+                };
+                if let Some(from) = start_press {
+                    shell.selected = from;
+                    shell.start_drag = Some(StartDrag {
+                        from,
+                        start: Point::new(x as f32, y as f32),
+                        cur: Point::new(x as f32, y as f32),
+                        active: false,
+                    });
+                } else {
+                    click(&mut shell, x as f32, y as f32, w as f32, h as f32);
+                }
                 // Arm a desktop-icon drag candidate (selection /
                 // double-click already handled by click()).
                 if shell.view == View::Desktop
@@ -13440,36 +14481,33 @@ fn main() {
                         }
                     }
                 }
+                if let Some(drag) = shell.start_drag.take() {
+                    if drag.active {
+                        drop_start_drag(&mut shell, drag, w as f32, h as f32);
+                    } else {
+                        // Plain press-release: launch/open as before.
+                        click(&mut shell, x as f32, y as f32, w as f32, h as f32);
+                    }
+                }
                 if let Some(drag) = shell.desktop_drag.take() {
                     if drag.active && shell.view == View::Desktop {
                         let pt = Point::new(x as f32, y as f32);
                         let bh = bar_h(&shell);
                         if pt.y < h as f32 - bh {
-                            // Materialize current resolved cells so
-                            // unsaved icons keep their places, then
-                            // drop (swap on an occupied cell).
                             let ids = desktop_ids(&shell);
-                            let cells = desktop_cells(&shell, w as f32, h as f32, bh);
-                            for (id, cell) in ids.iter().zip(cells.iter()) {
-                                if let Some(cell) = cell {
-                                    shell
-                                        .desktop_layout
-                                        .positions
-                                        .entry(id.clone())
-                                        .or_insert(*cell);
-                                }
-                            }
                             let (col, row) = desktop_cell_at(pt, w as f32, h as f32, bh);
                             let cols = desktop_cols(w as f32);
                             let rows = desktop_rows(h as f32, bh).clamp(1, 64) as u16;
-                            if shell
-                                .desktop_layout
-                                .drop_swap(&ids[drag.index], col, row, cols, rows)
-                                .is_some()
-                            {
-                                shell.persist_desktop_layout();
-                                shell.status = "Desktop layout saved".into();
-                            }
+                            let metas = desktop_metas(&shell);
+                            let out = shell.desktop_layout.apply(DesktopAction::DropSwap {
+                                id: ids[drag.index].clone(),
+                                col,
+                                row,
+                                cols,
+                                rows,
+                                metas,
+                            });
+                            shell.status = out.message;
                         }
                     }
                 }
@@ -13497,8 +14535,19 @@ fn main() {
                     q.push_str(&s);
                     shell.search.set_query(&q);
                     shell.search_scroll = 0;
+                } else if shell.view == View::Launcher && shell.start_rename.is_some() {
+                    if let Some((_, draft)) = &mut shell.start_rename {
+                        for ch in s.chars().filter(|c| !c.is_control()) {
+                            if draft.chars().count() < 48 {
+                                draft.push(ch);
+                            }
+                        }
+                    }
+                } else if shell.view == View::Notifications {
+                    shell.notif_query.push_str(&s);
                 } else if shell.view == View::Launcher {
                     shell.query.push_str(&s);
+                    shell.start_all_sorted = false;
                     shell.selected = 0;
                     shell.page = 0;
                 } else if shell.view == View::Control && shell.shortcut_edit.is_none() {
@@ -13674,7 +14723,11 @@ fn main() {
                         .unwrap(),
                     ) == Some(ShellAction::WorkspacePrev) =>
                 {
-                    shell.workspaces.switch_relative(-1);
+                    let target = (shell.workspaces.current() + shell.workspaces.count() - 1)
+                        % shell.workspaces.count();
+                    let _ = shell
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Right
@@ -13689,7 +14742,10 @@ fn main() {
                         .unwrap(),
                     ) == Some(ShellAction::WorkspaceNext) =>
                 {
-                    shell.workspaces.switch_relative(1);
+                    let target = (shell.workspaces.current() + 1) % shell.workspaces.count();
+                    let _ = shell
+                        .workspaces
+                        .apply(WindowAction::SwitchWorkspace { workspace: target }, false);
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
                 }
                 Key::Char(c @ '1'..='9')
@@ -13707,8 +14763,34 @@ fn main() {
                         Some(ShellAction::Workspace(_))
                     ) =>
                 {
-                    shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
+                    let _ = shell.workspaces.apply(
+                        WindowAction::SwitchWorkspace {
+                            workspace: (c as u8 - b'1') as usize,
+                        },
+                        false,
+                    );
                     shell.status = format!("Workspace {}", shell.workspaces.current() + 1);
+                }
+                // Folder rename text entry is modal in Start.
+                Key::Enter if shell.start_rename.is_some() => commit_start_rename(&mut shell),
+                Key::Escape if shell.start_rename.is_some() => {
+                    shell.start_rename = None;
+                    shell.status = "Rename cancelled".into();
+                }
+                Key::Backspace if shell.start_rename.is_some() => {
+                    if let Some((_, draft)) = &mut shell.start_rename {
+                        draft.pop();
+                    }
+                }
+                Key::Escape if shell.start_letter_jump => shell.start_letter_jump = false,
+                Key::Backspace if shell.view == View::Notifications => {
+                    shell.notif_query.pop();
+                }
+                Key::Escape
+                    if shell.view == View::Notifications && !shell.notif_query.is_empty() =>
+                {
+                    shell.notif_query.clear();
+                    shell.notif_filter = HistoryFilter::default();
                 }
                 Key::Escape if shell.context_menu.is_some() => shell.context_menu = None,
                 Key::F(n)
@@ -14133,6 +15215,9 @@ fn main() {
             }
         }
         if dirty {
+            if shell.view == View::Calendar {
+                shell.refresh_agenda();
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));

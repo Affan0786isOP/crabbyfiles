@@ -128,6 +128,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "start_state"
                 | "tray_state"
                 | "notification_groups"
+                // Desktop file names, window titles and agenda
+                // event titles are personal content/routine.
+                | "desktop_state"
+                | "window_state"
+                | "tray_status"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -181,6 +186,9 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                 "create_rule" | "delete_rule" | "set_enabled" | "set_rule_enabled"
             )
             | ("shell", "launch_app")
+            // Lock-policy and window close/move are system
+            // writes: host confirmation, never client-asserted.
+            | ("shell", "lock_policy_apply" | "window_apply")
             | ("launcher", "launch")
             | ("wm", "close")
             | ("settings", "import")
@@ -1010,6 +1018,56 @@ fn profile_plan_json(plan: &crabby_shell::settings_migration::ProfileMigrationPl
     ])
 }
 
+/// Live desktop entry metas for desktop_apply: suite icons are
+/// shell-owned; file entries come from the real desktop folder
+/// scan (host-side, agent arguments never supply names).
+fn desktop_metas() -> Vec<crabby_shell::desktop_icon_layout::IconMeta> {
+    use crabby_shell::desktop::{scan_desktop, SortMode};
+    scan_desktop(&crabby_shell::desktop::desktop_dir(), SortMode::Name)
+        .into_iter()
+        .map(|e| crabby_shell::desktop_icon_layout::IconMeta {
+            kind_rank: if e.is_dir() { 0 } else { 1 },
+            modified_unix: e.modified,
+            size_bytes: e.size,
+            name: e.name,
+        })
+        .collect()
+}
+
+/// Today's agenda events from the real Calendar store
+/// (occurrences expanded by the calendar model, wall times
+/// converted with the local offset). Missing/corrupt store =
+/// no events, honestly empty rather than invented.
+fn calendar_agenda_events(
+    now: i64,
+    tz_offset_secs: i64,
+) -> Vec<crabby_shell::system_tray_model::AgendaEvent> {
+    let path = crabby_calendar::default_store_path();
+    let Ok(store) = crabby_calendar::load_store(&path) else {
+        return Vec::new();
+    };
+    let local = now + tz_offset_secs;
+    let day_start_local = local.div_euclid(86_400) * 86_400;
+    let range_start = crabby_calendar::DateTime::from_epoch_seconds_utc(day_start_local - 86_400);
+    let range_end = crabby_calendar::DateTime::from_epoch_seconds_utc(day_start_local + 2 * 86_400);
+    store
+        .occurrences_between(range_start, range_end)
+        .into_iter()
+        .take(512)
+        .map(|o| crabby_shell::system_tray_model::AgendaEvent {
+            id: format!("{}:{}", o.event_id, o.start.epoch_seconds_as_utc()),
+            title: o.title,
+            start_unix: o.start.epoch_seconds_as_utc() - tz_offset_secs,
+            end_unix: o.end.epoch_seconds_as_utc() - tz_offset_secs,
+            all_day: o.all_day,
+            calendar: store
+                .calendar(&o.calendar_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| o.calendar_id.clone()),
+        })
+        .collect()
+}
+
 pub struct ShellApp {
     api: crabby_shell::agent::AgentApi,
     undo_notifications: Vec<(u64, Vec<crabby_shell::Notification>)>,
@@ -1038,6 +1096,31 @@ impl ShellApp {
     /// Empty in-process shell state; sensitive clipboard reads
     /// and screenshots stay off (separate permissions the bus
     /// cannot express).
+    /// Live host wiring: persisted surface stores under the
+    /// shell data dir (same files the GUI reads/writes), real
+    /// notifications and discovered apps — agent surface writes
+    /// land in live state, not adapter-local copies.
+    pub fn live() -> ShellApp {
+        let mut api = crabby_shell::agent::AgentApi::new(
+            crabby_shell::NotificationCenter::load_from(&crabby_shell::notifications_path(), 50),
+            crabby_shell::ClipboardHistory::new(200),
+            crabby_shell::discover_apps(),
+            crabby_shell::agent::AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                can_screenshot: false,
+                require_confirmation: true,
+            },
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        api.attach_surfaces(&crabby_shell::data_dir(), now);
+        ShellApp::new(api)
+    }
+
     pub fn empty() -> ShellApp {
         ShellApp::new(crabby_shell::agent::AgentApi::new(
             crabby_shell::NotificationCenter::default(),
@@ -1284,6 +1367,8 @@ impl SemanticApp for ShellApp {
                             ("end_minute", "integer", false),
                             ("enabled", "boolean", false),
                             ("on", "boolean", false),
+                            ("app_id", "string", false),
+                            ("label", "string", false),
                         ]),
                     ),
                     "snooze_notification" => (
@@ -1299,6 +1384,30 @@ impl SemanticApp for ShellApp {
                             ("state", "string", true),
                             ("percent", "integer", false),
                             ("caption", "string", false),
+                        ]),
+                    ),
+                    // Shell-next11 surfaces.
+                    "desktop_state" | "lock_policy_state" | "window_state" | "tray_status" => {
+                        (false, schema(&[]))
+                    }
+                    "desktop_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("value", "string", false)]),
+                    ),
+                    "lock_policy_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    "window_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("id", "integer", false),
+                            ("workspace", "integer", false),
                         ]),
                     ),
                     _ => (true, schema(&[])),
@@ -2481,7 +2590,10 @@ impl SemanticApp for ShellApp {
                 )
             }
             "tray_state" => {
-                let view = self.api.tray_state(now, 0).map_err(err)?;
+                let view = self
+                    .api
+                    .tray_state(now, crabby_shell::shell_surfaces::local_tz_offset_secs(now))
+                    .map_err(err)?;
                 read(Json::obj(vec![
                     (
                         "taskbar",
@@ -2532,6 +2644,14 @@ impl SemanticApp for ShellApp {
                     "set_manual_dnd" => TraySurfaceAction::SetManualDnd {
                         on: opt_bool(args, "on", false),
                     },
+                    "register_icon" => TraySurfaceAction::RegisterIcon {
+                        id: opt_str(args, "id").unwrap_or("").into(),
+                        app_id: opt_str(args, "app_id").unwrap_or("").into(),
+                        label: opt_str(args, "label").unwrap_or("").into(),
+                    },
+                    "unregister_icon" => TraySurfaceAction::UnregisterIcon {
+                        id: opt_str(args, "id").unwrap_or("").into(),
+                    },
                     other => {
                         return Err(BusError::InvalidInput {
                             reason: format!("unknown tray action {other:?}"),
@@ -2565,7 +2685,13 @@ impl SemanticApp for ShellApp {
                 };
                 let out = self
                     .api
-                    .snooze_notification(arg_u64(args, "id")?, preset, confirmed, now, 0)
+                    .snooze_notification(
+                        arg_u64(args, "id")?,
+                        preset,
+                        confirmed,
+                        now,
+                        crabby_shell::shell_surfaces::local_tz_offset_secs(now),
+                    )
                     .map_err(err)?;
                 mutated(
                     Json::obj(vec![
@@ -2625,6 +2751,114 @@ impl SemanticApp for ShellApp {
                     ]),
                     "report state none or let it expire to clear",
                 )
+            }
+            // Shell-next11 surfaces (desktop/lock/windows/tray
+            // status): same shared entry points as the GUI.
+            "desktop_state" => {
+                let rows = self.api.desktop_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "desktop_apply" => {
+                // Host scans the real desktop folder; the agent
+                // supplies only the op, never the entry set.
+                let metas = desktop_metas();
+                let action = crabby_shell::agent::AgentApi::parse_desktop_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value").unwrap_or(""),
+                    metas,
+                    12,
+                    8,
+                )
+                .map_err(err)?;
+                let out = self
+                    .api
+                    .desktop_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "desktop layout can be changed again from the desktop or shell.desktop_apply",
+                )
+            }
+            "lock_policy_state" => {
+                let rows = self.api.lock_policy_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "lock_policy_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_lock_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(err)?;
+                let out = self
+                    .api
+                    .lock_policy_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "lock policy can be changed by the user in Settings; weakening is refused here",
+                )
+            }
+            "window_state" => {
+                let rows = self.api.window_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "window_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_window_action(
+                    arg_str(args, "op")?,
+                    opt_u64(args, "id").unwrap_or(0),
+                    opt_u64(args, "workspace").map(|w| w as usize),
+                )
+                .map_err(err)?;
+                let out = self.api.window_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "window state can be changed again from the shell or shell.window_apply; close is model-only without a compositor channel",
+                )
+            }
+            "tray_status" => {
+                let settings = crabby_shell::settings::Settings::load();
+                let battery = crabby_shell::desktop::read_battery();
+                let tz = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+                let inputs = crabby_shell::shell_surfaces::StatusInputs {
+                    wifi: Some(settings.wifi),
+                    volume_pct: settings.volume_pct,
+                    muted: settings.muted,
+                    battery_pct: battery.as_ref().map(|(pct, _)| *pct),
+                    charging: battery
+                        .as_ref()
+                        .map(|(_, st)| st.to_lowercase().contains("charg"))
+                        .unwrap_or(false),
+                    bluetooth: Some(settings.bluetooth_enabled),
+                    dnd_active: self.api.tray.dnd_active(now, tz, settings.do_not_disturb),
+                };
+                let events = calendar_agenda_events(now, tz);
+                let rows = self
+                    .api
+                    .tray_status(&inputs, &events, now, tz)
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
             }
             other => Err(unknown("shell", other)),
         }
@@ -7693,7 +7927,7 @@ impl SemanticApp for RecoveryApp {
 /// shared settings file; everything else matches
 /// [`register_shell_suite`].
 pub fn register_shell_suite_live(registry: &mut Registry, actor: &str, search: &SearchScope) {
-    registry.register(Box::new(ShellApp::empty()));
+    registry.register(Box::new(ShellApp::live()));
     registry.register(Box::new(SettingsApp::live_persisting()));
     registry.register(Box::new(DevmgrApp::system(actor)));
     registry.register(Box::new(DiskmgrApp::live(actor)));
