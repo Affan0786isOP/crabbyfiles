@@ -13,6 +13,7 @@ pub mod desktop_icon_layout;
 pub mod family_gate;
 pub mod family_session;
 pub mod family_usage;
+pub mod host_deep;
 pub mod host_exec;
 pub mod idle_actuators;
 pub mod idle_watcher;

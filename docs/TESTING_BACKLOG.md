@@ -2522,6 +2522,93 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host-depth legs indexer/D-Bus/IPP/runtime/compositor/session/a11y (2026-12-19, chief/shell-next30)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6) 114 passed (108 base + 6
+      new shell_next30 tests: indexer-deep
+      rename/tombstone/rank/verify/compact/rebuild with
+      index 0600 and pure merge/rank tables; D-Bus wire
+      encode/parse round-trip for Hello/ListNames/
+      GetNameOwner, fixture ListNames reply counts,
+      malformed refusal, no-bus honest unavailable, names
+      never surfaced; IPP encode allowlist + localhost-URI
+      refusals incl. Print-Job/Cancel-Job, fixture parse
+      counts/state, names never surfaced; WASM validation
+      incl. component-model refusal, gate decision table
+      (fuel/memory/revocation/credentials), full gate
+      sequence 1 allowed/6 denied; Wayland fixture
+      encode/parse, DRM mode counts over a scoped
+      sysfs-shaped fixture, window-sync diff + no-op
+      re-sync, logind/AT-SPI fixture counts, session/a11y
+      models; agent assess3 plan-only with every
+      execute-shaped op refused); shell bin 36 passed;
+      crabby-agent shell_apps 11 + catalog_pin 1 passed
+      (catalog pin measured 851 = 849 + 2 from the pin
+      test failure output, then updated and re-run
+      green). CLI smoke in an isolated HOME/scoped state
+      dir only: indexer deep (4 added, 1 renamed, 1
+      changed, 1 removed, 1 same; ranked 3 matches;
+      verify 0 mismatches) + deep-counts, dbus probe
+      (fixture ok, live unavailable: no session bus on
+      this VM), ipp probe (fixture parsed, live
+      unavailable: nothing on 127.0.0.1:631), ext-runtime
+      gate (1 allowed/6 denied), compositor deep
+      (Wayland/X11 unavailable, handshake fixture, DRM 0
+      connectors on this VM, window-sync executed),
+      session deep (fixture + live counts 0/0 + idle
+      model), a11y deep (fixture + bus unavailable +
+      queue/magnify models), assess dbus-plan ok, assess
+      ipp-print/power-off exit 1; index/gate/journal
+      files 0600. What was really executed: everything
+      above inside isolated test HOME / explicitly scoped
+      state dirs, read-only host probes and the
+      localhost-only connect probe; what is modelled/
+      fixture: see CORE_SUITE_GAPS shell-next30 table (no
+      session bus/CUPS/compositor/AT-SPI service on this
+      VM, no IPP sent live, no third-party code, no
+      power/print/compositor/session execution). 21
+      screenshots (hostdeep indexer/dbus/ipp/ext-runtime/
+      compositor/session/a11y x Light/Dark/Glass, real
+      executor results incl. honest unavailable from
+      isolated HOMEs via CRABBY_HOSTEXEC_CARD) read
+      visually (7 full-size + all 21 on contact sheets;
+      opaque Glass, no overlap/tofu; rows shortened and
+      re-rendered once after first reads, deterministic
+      re-seed fixed); gallery header == refs == disk ==
+      2439 (2424 ### headings, 15 pre-existing grouped
+      entries untouched, refs/disk sets identical, no
+      duplicate refs). Pre-existing warnings/failures
+      documented, not chased: dead-code/private-interface
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs/host_exec.rs and the pre-existing
+      crabby-agent calculator expected-value typo failure
+      (not in the scoped filter). Re-runs disclosed:
+      host_deep lib tests after first compile, catalog
+      pin measured then re-run, filtered lib/bin/agent
+      suites, host_deep re-run after row shortening (one
+      assertion-update round), CLI smoke once, renders
+      two rounds as above; one background catalog-pin run
+      was interrupted by a runtime restart with no
+      confirmed result and was re-run in the foreground.
+- [ ] Real-host proof: D-Bus read-only client against a
+      live session bus (Hello/ListNames/GetNameOwner
+      counts); IPP Get-Printer-Attributes/Get-Jobs
+      against a real CUPS with printers/jobs; indexer
+      watch/incremental over a real home directory at
+      scale; extension runtime executing third-party code
+      under sandbox enforcement with cryptographic
+      signature verification; compositor handshake/
+      registry and window sync against a live Wayland/X11
+      session with real monitors; logind properties and
+      display-manager guest/switching; AT-SPI registry/
+      tree and announcements with a real screen reader;
+      GUI pointer/keyboard interaction with the new card
+      buttons; native-speaker i18n review; high-DPI;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement beyond the scoped/fixture execution is
+      claimed until then.
 ## Shell host legs session/CUPS/indexer/IME/compositor/kiosk/sandbox (2026-12-19, chief/shell-next29)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels 35,

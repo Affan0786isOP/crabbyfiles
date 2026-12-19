@@ -1475,6 +1475,13 @@ pub const CHROME_KEYS: &[&str] = &[
     "probe_compositor",
     "kiosk_proof",
     "sandbox_proof",
+    "deep_index",
+    "probe_dbus",
+    "probe_ipp",
+    "runtime_gate",
+    "deep_compositor",
+    "deep_session",
+    "deep_a11y",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1615,6 +1622,13 @@ const EN: &[(&str, &str)] = &[
     ("probe_compositor", "Probe display"),
     ("kiosk_proof", "Kiosk proof"),
     ("sandbox_proof", "Sandbox proof"),
+    ("deep_index", "Deep index"),
+    ("probe_dbus", "Probe D-Bus"),
+    ("probe_ipp", "Probe IPP"),
+    ("runtime_gate", "Runtime gate"),
+    ("deep_compositor", "Deep compositor"),
+    ("deep_session", "Deep session"),
+    ("deep_a11y", "Deep access"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1769,6 +1783,13 @@ const FR: &[(&str, &str)] = &[
     ("probe_compositor", "Sonder écran"),
     ("kiosk_proof", "Preuve kiosque"),
     ("sandbox_proof", "Preuve bac à sable"),
+    ("deep_index", "Index profond"),
+    ("probe_dbus", "Sonder D-Bus"),
+    ("probe_ipp", "Sonder IPP"),
+    ("runtime_gate", "Porte runtime"),
+    ("deep_compositor", "Compositeur profond"),
+    ("deep_session", "Session profonde"),
+    ("deep_a11y", "Accès profond"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1920,6 +1941,13 @@ const ES: &[(&str, &str)] = &[
     ("probe_compositor", "Sondear pantalla"),
     ("kiosk_proof", "Prueba kiosco"),
     ("sandbox_proof", "Prueba sandbox"),
+    ("deep_index", "Índice profundo"),
+    ("probe_dbus", "Sondear D-Bus"),
+    ("probe_ipp", "Sondear IPP"),
+    ("runtime_gate", "Puerta runtime"),
+    ("deep_compositor", "Compositor profundo"),
+    ("deep_session", "Sesión profunda"),
+    ("deep_a11y", "Acceso profundo"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2072,6 +2100,13 @@ const DE: &[(&str, &str)] = &[
     ("probe_compositor", "Anzeige prüfen"),
     ("kiosk_proof", "Kiosk-Nachweis"),
     ("sandbox_proof", "Sandbox-Nachweis"),
+    ("deep_index", "Tiefer Index"),
+    ("probe_dbus", "D-Bus prüfen"),
+    ("probe_ipp", "IPP prüfen"),
+    ("runtime_gate", "Runtime-Gate"),
+    ("deep_compositor", "Tiefer Compositor"),
+    ("deep_session", "Tiefe Sitzung"),
+    ("deep_a11y", "Tiefer Zugang"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2198,6 +2233,13 @@ const AR: &[(&str, &str)] = &[
     ("probe_compositor", "فحص الشاشة"),
     ("kiosk_proof", "إثبات الكشك"),
     ("sandbox_proof", "إثبات العزل"),
+    ("deep_index", "فهرس عميق"),
+    ("probe_dbus", "فحص D-Bus"),
+    ("probe_ipp", "فحص IPP"),
+    ("runtime_gate", "بوابة التشغيل"),
+    ("deep_compositor", "مؤلف عميق"),
+    ("deep_session", "جلسة عميقة"),
+    ("deep_a11y", "وصول عميق"),
 ];
 
 // ---------- shell accessibility tree ----------

@@ -7,6 +7,57 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host-depth legs: indexer/D-Bus/IPP/runtime/compositor/session/a11y (2026-12-19)
+- **Second depth layer** over the shell-next28/29 host legs
+  (new `host_deep` module, all seven depth candidates
+  built, no substitution, no new dependency): indexer
+  depth (scoped v2 index with mtime/size/hash change
+  detection, rename detection by hash, tombstones for
+  removals, compaction execution with backup copy,
+  term-frequency + recency ranked query, integrity
+  re-hash verify and rebuild-plan execution in the scoped
+  demo corpus; queries never logged, agent counts only);
+  a D-Bus read-only client in own-code pure-Rust wire
+  subset over a Unix socket (AUTH EXTERNAL, Hello,
+  ListNames, GetNameOwner of org.freedesktop.DBus only,
+  strict caps/timeouts, counts-only redaction; no mutating
+  method-call encoder exists; absent bus is unavailable,
+  never fake-healthy); CUPS IPP read-only depth
+  (Get-Printer-Attributes/Get-Jobs request encoding and
+  response parsing executed over recorded-shape fixtures,
+  localhost-only 127.0.0.1:631 connect probe, no IPP sent
+  live, printer/job names counted never shown; no
+  print/cancel); extension runtime depth (WASM core-module
+  validation model with component-model refusal, manifest
+  validation, in-process capability gate for first-party
+  test modules only: declared vs granted vs attempted,
+  deny-by-default, fuel/memory/call counter caps,
+  revocation enforced in the gate; third-party code still
+  never executes); compositor protocol depth (Wayland/X11
+  socket stat depth, wl_display get_registry handshake
+  encode/parse over a recorded fixture, DRM connector
+  mode counts from sysfs with no serials, window sync
+  diff execution in scoped state); session depth (logind
+  seat/session property parsing from recorded fixtures
+  plus live read-only counts, idle/inhibitor model
+  execution in scoped state, lock/session action journal;
+  no power/session execution); accessibility depth
+  (AT-SPI registry fixture app-tree counts, screen-reader
+  announcement queue model, magnification/focus tracking
+  model in scoped state; no typed content stored). Card
+  buttons run the legs (Deep index / Probe D-Bus / Probe
+  IPP / Runtime gate / Deep compositor / Deep session /
+  Deep access, chrome i18n en/es/fr/de/ar); CLI `surfaces
+  hostexec indexer deep|deep-counts`, `dbus probe`, `ipp
+  probe`, `ext-runtime gate`, `compositor deep`, `session
+  deep`, `a11y deep`, `assess <deep-plan>`. Two agent
+  verbs `hostlegs3_state` (sensitive, counts/journal tails
+  only) and `hostlegs3_assess` (host-confirmation-only,
+  plan/assess only; catalog 849 to 851, measured from the
+  pin test). On this VM the D-Bus/IPP/Wayland/AT-SPI legs
+  report honest unavailable; no live enforcement beyond
+  the scoped/fixture execution above is claimed.
+
 ### Shell host legs: session/CUPS/indexer/IME/compositor/kiosk/sandbox executors (2026-12-19)
 - **Next executor layer** behind the remaining host legs
   (`host_exec`, all seven legs built, no substitution):

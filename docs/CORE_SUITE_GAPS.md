@@ -2093,6 +2093,48 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host-depth legs, chief/shell-next30)
+
+Audit of base 28e5d5c3 (shell-next29 executors landed;
+remaining depth was indexer watch/incremental, a D-Bus
+client leg, IPP, extension runtime, compositor protocol,
+session and accessibility depth): all seven depth
+candidates built in the new `host_deep` module, no
+substitution, no new dependency (the D-Bus wire subset is
+small enough to own, keeping the pure-Rust audited-dep
+policy intact), existing panels not rebuilt. Executed vs
+modelled/fixture per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| Indexer depth | scoped v2 index (mtime/size/hash) over the scoped demo corpus: build, rename detection by hash, changed/removed/same counts, tombstones, compaction execution with backup copy, term-frequency + recency ranked query, integrity re-hash verify, rebuild-plan execution; index 0600, queries never journalled, agent counts only | inotify/watch on a real home directory at scale, multi-root corpora |
+| D-Bus read-only | own-code wire subset: AUTH EXTERNAL + Hello/ListNames/GetNameOwner(org.freedesktop.DBus) encoder/decoder with caps/timeouts and counts-only redaction; fixture encode/parse executed always; live client executes only when a session-bus socket exists (this VM: unavailable, honestly) | live-bus proof on a real desktop session, other read-only interfaces (only org.freedesktop.DBus is ever called; no mutating-call encoder exists) |
+| CUPS IPP | Get-Printer-Attributes/Get-Jobs encoding (read-only allowlist + ipp://localhost URI enforced, Print-Job/Cancel-Job refused in tests) and response parsing over a recorded-shape fixture (counts only, names never returned); localhost-only 127.0.0.1:631 connect probe (this VM: unavailable) | live IPP against a real CUPS (no IPP is sent live by design), supplies levels, print/cancel execution (does not exist) |
+| Extension runtime | WASM core-module validation (magic/version/section walk, component-model refused), manifest validation against the real verify + grant ledger, in-process capability gate for first-party test modules: declared/granted/attempted, deny-by-default, credentials always denied, fuel/memory/call counter caps, revocation enforced in the gate, counters 0600 | executing third-party code under a real WASM runtime with cryptographic signature verification (nothing executes) |
+| Compositor depth | Wayland socket stat ($XDG_RUNTIME_DIR/$WAYLAND_DISPLAY, path redacted), X11 socket count, wl_display get_registry encode + recorded global-event parse, DRM connector/mode counts from sysfs (no serials), window sync diff execution in scoped state (0600) | live Wayland/X11 handshake and registry against a real compositor, moving/focusing/launching windows |
+| Session depth | logind seat/session property parsing from a recorded fixture (counts only), live read-only seat/runtime-dir counts, idle/inhibitor model execution in scoped state, lock/session action journal (plans only) | live logind D-Bus properties, display-manager sign-in/switching, any power/session action execution (does not exist) |
+| Accessibility depth | AT-SPI registry fixture app-tree counts, announcement queue model (assertive-first drain), magnification/focus tracking model in scoped state; bus presence redacted (this VM: unavailable); no typed content accepted or stored | live AT-SPI registry/tree reads with a screen reader, changing magnifier/contrast live |
+
+Safety: scoped dirs only (absolute, no parent components,
+symlinks refused), caps/timeouts on every socket/file
+read, network limited to a 127.0.0.1 connect probe,
+counts-only journal/agent forms, no
+credential/unlock/power/print/extension-execute verb or
+CLI op exists (asserted in tests). Card buttons run the
+legs (Deep index / Probe D-Bus / Probe IPP / Runtime
+gate / Deep compositor / Deep session / Deep access;
+chrome i18n en/es/fr/de/ar). Agent verbs
+`hostlegs3_state` (sensitive, counts/journal tails) and
+`hostlegs3_assess` (host-confirmation-only, plan/assess
+only). Catalog 849 to 851 measured from the pin test.
+Remaining shell backlog: real-host proof of every leg in
+TESTING_BACKLOG (live session bus, CUPS/IPP, compositor,
+logind/display manager, AT-SPI/screen reader, IME, kiosk
+enforcement, extension runtime with cryptographic
+verification, indexer watch at scale). No live
+enforcement beyond the scoped/fixture execution above is
+claimed.
+
 ## Closed 2026-12-19 (Shell host legs session/CUPS/indexer/IME/compositor/kiosk/sandbox, chief/shell-next29)
 
 Audit of base 3a83fed4 (shell-next28 executors landed;

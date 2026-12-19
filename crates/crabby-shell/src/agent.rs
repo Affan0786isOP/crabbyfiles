@@ -1266,6 +1266,11 @@ impl AgentApi {
         v.last_mut().unwrap().name = "hostlegs2_state";
         v.push(control("Assess a shell-next29 host-leg plan (session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot run probes, power actions, printing, indexing, composition, compositor control, kiosk lockdown or third-party code)"));
         v.last_mut().unwrap().name = "hostlegs2_assess";
+        // Shell-next30 depth legs: same assess-only seam.
+        v.push(read("Host depth executor state: journal tails for indexer-deep/D-Bus/IPP/extension-runtime/compositor-deep/session-deep/accessibility-deep legs (sensitive read; counts and module names only, contents, paths, names and serials never returned)"));
+        v.last_mut().unwrap().name = "hostlegs3_state";
+        v.push(control("Assess a shell-next30 host-depth plan (indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot build/query indexes, call bus methods, print, run extensions, control the compositor, lock sessions or inject input)"));
+        v.last_mut().unwrap().name = "hostlegs3_assess";
         v
     }
 
@@ -4820,6 +4825,46 @@ impl AgentApi {
         Ok(rows)
     }
 
+    pub fn hostlegs3_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Host depth executor state")?;
+        let dir = crate::settings_applet_backends::default_roots().state_dir;
+        let mut rows = vec![
+            "hostlegs3:7 depth leg(s) execute host-side (indexer depth, D-Bus read-only client, IPP read-only, extension runtime gate, compositor depth, session depth, accessibility depth); agent seam is assess-only, counts only".to_string(),
+        ];
+        for leg in [
+            "indexer-deep",
+            "dbus",
+            "ipp",
+            "ext-runtime",
+            "compositor-deep",
+            "session-deep",
+            "a11y-deep",
+        ] {
+            match crate::host_exec::journal_tail(&dir, leg) {
+                Some(entry) => rows.push(format!("executor:{leg}:last run executed: {entry}")),
+                None => rows.push(format!("executor:{leg}:no run recorded yet")),
+            }
+        }
+        rows.extend(crate::host_deep::indexer_deep_counts(&dir));
+        rows.push("privacy:counts and module names only; contents, paths, printer/session/bus names and serials never cross the agent seam".into());
+        Ok(rows)
+    }
+    pub fn hostlegs3_assess(
+        &mut self,
+        op: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("hostlegs3_assess", confirmed, now)?;
+        let rows = crate::host_deep::agent_assess3(op).ok_or_else(|| {
+            format!(
+                "hostlegs3 assess refused: {op:?} is not an assess op (indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan); execution verbs do not exist for agents"
+            )
+        })??;
+        self.log(now, "hostlegs3_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index build/query, bus call, print, extension run, compositor control, session lock or input injection ran");
+        Ok(rows)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -7482,6 +7527,8 @@ mod tests {
             "hostexec_assess",
             "hostlegs2_state",
             "hostlegs2_assess",
+            "hostlegs3_state",
+            "hostlegs3_assess",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
