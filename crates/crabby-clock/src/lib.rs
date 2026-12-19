@@ -186,6 +186,26 @@
 //! yellow/all-red/pedestrian intervals, dilemma zone,
 //! gap-acceptance capacity).
 //!
+//! Leap-22 adds `leap22` and `leap22b`: pharmacokinetic
+//! timing (compartment curves, accumulation, infusion and
+//! oral absorption, loading/maintenance doses), thermal-
+//! process timing (Newton heating/cooling, lumped
+//! capacitance, D/z lethality with F0 and pasteurisation
+//! integrals, Arrhenius/Q10 and mean kinetic temperature),
+//! battery charge/discharge timing (Peukert capacity,
+//! CC-CV taper, Coulomb counting, cycle fade, packs),
+//! acoustic timing (sound speed and alignment delays, SPL
+//! sums/Leq, Sabine/Eyring/Millington-Sette reverberation,
+//! room modes, A-weighting, Haas zones), radar/lidar/FMCW/
+//! sonar ranging (resolution, unambiguous range/velocity,
+//! Doppler, range equation, Mackenzie/Thorp, sonar
+//! margins), and control step-response timing (first- and
+//! second-order metrics and exact step, margins,
+//! Ziegler-Nichols, sampling/aliasing, Bode). The suggested
+//! cron/business-day/computus/planet/eclipse/TZif/NTP/
+//! stopwatch/ISO-week/sunrise areas were already covered by
+//! earlier leaps and are not repeated.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -207,6 +227,8 @@ pub mod leap18;
 pub mod leap19;
 pub mod leap20;
 pub mod leap21;
+pub mod leap22;
+pub mod leap22b;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -684,4 +706,71 @@ pub use leap21::{
     UartConfig21, Weibull21, JULIAN_YEAR_SECS21, MAX_ITEMS21, MAX_REDSHIFT21, MAX_SERVERS21,
     MAX_TEXT21, MAX_UNIX_MAGNITUDE21, PARSEC_M21, PULLDOWN_FIELDS21, PULSAR_CATALOGUE21,
     PULSAR_INERTIA21, SOLAR_GM_OVER_C3_SECS21, SPEED_OF_LIGHT21,
+};
+pub use leap22::{
+    accelerated_aging_factor22, accumulation_ratio22, activation_energy_from_rates22,
+    adjusted_body_weight22, arrhenius_k22, arrhenius_rate_ratio22, auc_tau_steady22, average_css22,
+    battery_pack22, bioavailability_from_auc22, biot_number22, bsa_mosteller22, c_rate_current22,
+    c_rate_of_current22, capacity_after_cycles22, cc_cv_total_time22, charge_time_cc22,
+    charge_time_from_power22, clearance_from_vd_ke22, cockcroft_gault22, conc_after_doses22,
+    conduction_flux_w_m2_22, conduction_time_secs22, coulomb_count_soc22, cv_charge_added_ah22,
+    cv_taper_current22, cv_time_to_current22, cycles_to_capacity_fraction22, d_at_temp22,
+    d_value_time22, degree_minutes_above22, delayed_trough22, depth_of_discharge22,
+    discharge_time_hours22, dose_for_target_peak22, dose_schedule22, dosing_interval_for_ratio22,
+    elimination_rate_from_half_life22, energy_density_wh_l22, energy_wh22,
+    equivalent_full_cycles22, equivalent_time_at_ref22, f0_integral22, flip_flop22,
+    fourier_number22, fraction_steady_state_at22, half_cooling_time22, half_life_from_rate22,
+    half_life_from_two_concs22, heating_time_secs22, hepatic_clearance22,
+    ideal_body_weight_devine22, infusion_conc22, infusion_css22, infusion_stop_conc22,
+    internal_heating_w22, iv_bolus_auc22, iv_bolus_auc_to_time22, iv_bolus_conc22,
+    ke_from_clearance_vd22, ke_from_two_concs22, layer_resistance22, lethality_integral22,
+    lethality_rate22, loading_dose22, log_reduction22, lumped_tau_secs22, lumped_valid22,
+    maintenance_dose_rate22, mean_kinetic_temp_c22, newton_k_from_reading22, newton_rate22,
+    newton_temp22, newton_time_to_temp22, oral_cmax22, oral_conc22, oral_tmax22,
+    pasteurization_units22, peak_trough_ratio22, penetration_depth_m22, peukert_capacity_ah22,
+    peukert_exponent_from_tests22, peukert_runtime_hours22, q10_from_rates22, radiative_power_w22,
+    ragone_time_hours22, round_trip_efficiency22, runtime_from_power22,
+    self_discharge_half_life_months22, self_discharge_soc22, sensible_heat_j22,
+    shelf_life_at_temp_q10_22, slab_centre_ratio22, soc_after_discharge22,
+    soc_exponential_charge22, specific_energy_wh_kg22, specific_power_w_kg22,
+    steady_state_peak_trough22, survivors22, terminal_half_life22, terminal_voltage22,
+    thermal_diffusivity22, time_to_conc_decay22, time_to_fraction_steady_state22,
+    time_to_soc_exponential22, two_compartment_auc22, two_compartment_conc22,
+    two_compartment_mrt22, u_value22, vd_from_clearance_ke22, vss_from_mrt_clearance22,
+    washout_time22, BatteryPack22, PeakTrough22, F0_REFERENCE_C22, F0_Z_C22, GAS_CONSTANT22,
+    MAX_DOSES22, MAX_ITEMS22, MAX_UNIX_MAGNITUDE22, PU_REFERENCE_C22, PU_Z_C22, STEFAN_BOLTZMANN22,
+};
+pub use leap22b::{
+    a_weighting_db22, absorption_for_rt60_22, active_sonar_margin_db22, alias_freq_hz22,
+    aperture_gain22, axial_modes22, bandwidth_for_resolution22, beamwidth_deg22, beat_freq22,
+    blind_range_m22, bode_mag_first_order22, bode_mag_second_order22, bode_phase_first_order_deg22,
+    bode_phase_second_order_deg22, cents_between22, chirp_slope_hz_s22, closed_pipe_freq22,
+    comb_notch_freq22, comb_peak_freq22, critical_distance_m22, damped_freq_rad_s22,
+    db_from_linear22, decay_ratio22, delay_margin_secs22, delay_ms_for_distance22,
+    delay_ms_for_samples22, discrete_pole22, doppler_shift_hz22, doppler_sound22,
+    echo_distance_m22, echo_time_secs22, ess_parabola22, ess_ramp22, ess_step22, eyring_rt60_22,
+    first_order_bandwidth_hz22, first_order_rise_time22, first_order_settling_time22,
+    first_order_step22, first_order_time_to_fraction22, fmcw_beat_hz22, fmcw_range_m22,
+    fopdt_step22, freq_from_wavelength22, gain_crossover_first_order22, gain_margin_db22,
+    haas_zone22, integrator_windup_time22, lead_centre_freq_rad_s22, lead_max_phase_deg22,
+    leq_db22, lidar_tof_ns22, linear_from_db22, log_decrement22, mach_number22,
+    max_unambiguous_range_m22, max_unambiguous_velocity22, mean_free_path_m22, midi_from_freq22,
+    millington_sette_rt60_22, natural_freq_from_damped22, node_spacing_m22, note_freq22,
+    octave_band_edges22, open_pipe_freq22, overshoot_fraction22, passive_sonar_margin_db22,
+    peak_time_secs22, period_ms22, phase_lag_delay_deg22, pressure_from_spl22,
+    prf_for_unambiguous_range22, pulse_compression_gain22, pulse_energy_j22, pulses_in_dwell22,
+    radar_avg_power_w22, radar_duty_cycle22, radar_max_range_m22, radar_range_m22,
+    radar_received_power_w22, radar_two_way_secs22, range_resolution_m22, ratio_from_cents22,
+    reflections_per_sec22, resonant_freq_rad_s22, resonant_peak22, room_constant22,
+    room_mode_freq22, sabine_rt60_22, sabine_rt60_with_speed22, samples_for_delay22,
+    samples_per_time_constant22, schroeder_freq22, second_order_bandwidth_rad_s22,
+    second_order_metrics22, second_order_poles22, second_order_rise_time22,
+    second_order_settling_time22, second_order_step22, slew_limited_position22, slew_time_secs22,
+    sonar_range_m22, sonar_speed_mackenzie22, sonar_transmission_loss_db22, speed_of_sound_air22,
+    speed_of_sound_linear22, spl_at_distance22, spl_from_pressure22, spl_sum22, string_freq22,
+    string_tension22, tau_from_bandwidth_hz22, third_octave_band_edges22, thorp_absorption_db_km22,
+    velocity_from_doppler22, velocity_resolution22, wavelength_m22, zeta_from_log_decrement22,
+    zeta_from_overshoot22, ziegler_nichols_reaction22, ziegler_nichols_ultimate22,
+    zoh_equivalent_delay_secs22, HaasZone22, PidGains22, SecondOrderMetrics22, ZnController22,
+    MAX_ITEMS22B, MAX_MODE22, SPEED_OF_LIGHT22, SPL_REFERENCE_PA22,
 };
