@@ -925,6 +925,27 @@ refuse to launch, and `assoc decide` stays decision-only.
   spec's clipboard policy. Evidence is fixture/socket CLI
   tests including an executed serve against the real
   `guest-agent client`; no live QEMU guest verified.
+  Both serve routes accept `--status-file PATH`: a
+  counts-only status snapshot (`guest_serve_status.rs`,
+  strict fixed-key format, atomic 0600, symlinked
+  target/parent refused) rewritten on listen, each session
+  start/end, and at the end (`listening`/`serving`/`ended`/
+  `failed` plus cumulative session/message/file/window-
+  control counts — never titles, file names, clipboard, or
+  error strings), so a shell/UI consumer can see the
+  channel state while it runs instead of only in the final
+  stdout report. The initial publish is part of starting
+  (an unwritable seam refuses the serve rather than serving
+  silently without it; a bind failure still publishes
+  `failed`/`bind-error`); later publish failures warn and
+  fail the exit code without killing a live session.
+  `guest-agent status <status-file>` strictly parses and
+  prints the snapshot; it is last-reported state, not proof
+  the serve process is alive (a killed serve leaves a stale
+  `serving` snapshot). Evidence is fixture/socket CLI tests
+  (listening-to-ended across a real client session,
+  symlink/bind/corrupt refusals); no live QEMU guest or
+  shell consumer verified yet.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is

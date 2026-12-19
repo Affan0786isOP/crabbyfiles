@@ -25,6 +25,24 @@ version (currently 0.2.0, pre-release; packaging prep on
   still defaulting to `--dry-run`. Fixture/model evidence
   only; a live UI consumer and live-session proof are owed.
 
+### Guest-agent serve status seam (2026-12-18)
+- **Host serve publishes a counts-only status snapshot**:
+  `guest-agent serve --status-file PATH` (and the managed
+  `vm guest serve` bridge, same strict flag parser) rewrites
+  a strict fixed-key snapshot atomically at 0600 on listen,
+  each session start/end, and at the end —
+  listening/serving/ended/failed plus cumulative
+  session/message/file/window-control counts, never titles,
+  file names, clipboard, or error strings — so a shell/UI
+  consumer no longer has to wait for the final stdout
+  report. An unwritable seam refuses the serve up front
+  (bind failures still publish `failed`/`bind-error`);
+  later publish failures warn and fail the exit code
+  without killing a live session. New
+  `guest-agent status <status-file>` strictly parses and
+  prints the snapshot (last-reported state, not proof of
+  life). Fixture/socket evidence only; no live QEMU guest
+  or shell consumer verified.
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new
   `execute_sandbox_resume` and helper

@@ -544,8 +544,53 @@ where
 /// then ended in error, and requests dropped by a sent
 /// close are not re-offered either. An invalid queue is
 /// refused before any accept call, like `max_sessions == 0`.
+/// Lifecycle event from a session sequence, for status
+/// seams that must reflect a run while it is still going.
+/// Counts only by construction: the ended event borrows the
+/// session result, and consumers that publish it must not
+/// publish titles, file names, or error strings from it.
+pub enum ServeSequenceEvent<'a> {
+    SessionStarted {
+        index: usize,
+    },
+    SessionEnded {
+        index: usize,
+        result: &'a Result<TransportReport, String>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn serve_session_sequence_with_window_control<R: Read, W: Write, A>(
+    accept: A,
+    max_sessions: usize,
+    policy: &ClipboardPolicy,
+    files: &ServeFileOptions,
+    window_control: &ServeWindowControlOptions,
+    max_messages: usize,
+    on_session_message: &mut dyn FnMut(usize, &AgentMessage),
+) -> Result<SessionSequenceReport, String>
+where
+    A: FnMut() -> Result<Option<(R, W)>, String>,
+{
+    serve_session_sequence_with_events(
+        accept,
+        max_sessions,
+        policy,
+        files,
+        window_control,
+        max_messages,
+        on_session_message,
+        &mut |_| {},
+    )
+}
+
+/// [`serve_session_sequence_with_window_control`] plus a
+/// lifecycle callback: `on_event` fires when a session
+/// starts (after accept, before the handshake) and when it
+/// ends (clean or failed), so a status seam can track the
+/// run live instead of only at the final report.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_session_sequence_with_events<R: Read, W: Write, A>(
     mut accept: A,
     max_sessions: usize,
     policy: &ClipboardPolicy,
@@ -553,6 +598,7 @@ pub fn serve_session_sequence_with_window_control<R: Read, W: Write, A>(
     window_control: &ServeWindowControlOptions,
     max_messages: usize,
     on_session_message: &mut dyn FnMut(usize, &AgentMessage),
+    on_event: &mut dyn FnMut(ServeSequenceEvent<'_>),
 ) -> Result<SessionSequenceReport, String>
 where
     A: FnMut() -> Result<Option<(R, W)>, String>,
@@ -572,6 +618,7 @@ where
             });
         };
         let index = sessions.len();
+        on_event(ServeSequenceEvent::SessionStarted { index });
         let mut session_files = files.clone();
         session_files.send_files = remaining_send_files.clone();
         let session_window_control = ServeWindowControlOptions {
@@ -593,6 +640,10 @@ where
         if let Ok(report) = &result {
             drop_stored_send_files(&mut remaining_send_files, &report.files_sent);
         }
+        on_event(ServeSequenceEvent::SessionEnded {
+            index,
+            result: &result,
+        });
         sessions.push(result);
     }
     Ok(SessionSequenceReport {
