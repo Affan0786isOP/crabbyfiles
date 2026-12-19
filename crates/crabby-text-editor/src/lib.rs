@@ -47,6 +47,7 @@ pub mod heading_ops;
 pub mod histogram;
 pub mod keymap;
 pub mod largefile;
+pub mod leap15;
 pub mod links;
 pub mod lsp;
 pub mod macros;
@@ -125,6 +126,19 @@ pub use guides::{
     WhitespaceMark, WhitespaceMode,
 };
 pub use largefile::{index_stats, IndexStats, LargeFilePolicy, LineIndex, LineIndexBuilder};
+pub use leap15::{
+    align_columns_width, base64_decode, base64_encode, canonically_equivalent, combining_class,
+    compatibly_equivalent, count_words_uax29, deletion_variants, display_char_width, expand_tabs,
+    hex_decode, hex_encode, idna_decode_domain, idna_decode_label, idna_encode_domain,
+    idna_encode_label, is_normalized, multi_search, next_word_boundary, normalization_report,
+    normalize, pad_to_width, percent_decode, percent_decode_form, percent_decode_utf8,
+    percent_encode, prev_word_boundary, punycode_decode, punycode_encode, segment_words,
+    string_width, to_nfc, to_nfd, to_nfkc, to_nfkd, truncate_to_width, width_report,
+    width_with_tabs, word_at, word_boundaries, word_class, word_segment_report, AcMatch, AcOptions,
+    AcReplace, AcReport, AhoCorasick, Align, AmbiguousWidth, BkTree, DeleteIndex, IndexBuildStats,
+    IndexHit, IndexReport, NormForm, NormalizationReport, PercentSet, SegmentKind, WidthReport,
+    WordClass, WordSegReport, WordSegment,
+};
 pub use lsp::{
     CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
     FormattingOptions as LspFormattingOptions, Hover as LspHover, Location as LspLocation,

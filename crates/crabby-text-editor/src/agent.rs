@@ -59,6 +59,10 @@ use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark,
 use crate::heading_ops::{generate_toc, heading_report, HeadingReport, TocOptions};
 use crate::keymap::{plan_keymap, KeymapPlan};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
+use crate::leap15::{
+    multi_search, normalization_report, width_report, word_segment_report, AcOptions, AcReport,
+    NormalizationReport, WidthReport, WordSegReport,
+};
 use crate::links::{audit_links, link_summary, LinkReport};
 use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
 use crate::merge3::{merge3, MergeOptions, MergeOutcome};
@@ -1018,6 +1022,34 @@ impl AgentApi {
             info(
                 "ts_query_tab",
                 "Tree-sitter-style structural query match counts for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "normalization_report_tab",
+                "Unicode normalization audit of a tab: combining/precomposed/Hangul counts, NFC/NFD state (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "word_segment_report_tab",
+                "UAX #29 word segmentation counts for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "width_report_tab",
+                "Display-width audit of a tab: lines, max width, wide/zero-width chars (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "multi_search_tab",
+                "Aho-Corasick multi-pattern search in a tab: total and per-pattern counts (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -3182,6 +3214,94 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Unicode normalization audit of a tab (Leap-15). Body
+    /// grant; audit counts only, never the text.
+    pub fn normalization_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<NormalizationReport, String> {
+        self.body_gate("normalization_report_tab", tab, now)?;
+        self.doc_or_err("normalization_report_tab", tab, now)?;
+        let report = normalization_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "normalization_report_tab",
+            format!("normalization tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// UAX #29 word segmentation counts for a tab (Leap-15).
+    /// Body grant; audit counts only.
+    pub fn word_segment_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<WordSegReport, String> {
+        self.body_gate("word_segment_report_tab", tab, now)?;
+        self.doc_or_err("word_segment_report_tab", tab, now)?;
+        let report = word_segment_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "word_segment_report_tab",
+            format!("word segments tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Display-width audit of a tab (Leap-15). Body grant;
+    /// audit counts only.
+    pub fn width_report_tab(&mut self, tab: usize, now: i64) -> Result<WidthReport, String> {
+        self.body_gate("width_report_tab", tab, now)?;
+        self.doc_or_err("width_report_tab", tab, now)?;
+        let report = width_report(&self.editor.tabs[tab].text, 4);
+        self.log(
+            now,
+            "width_report_tab",
+            format!("width tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Aho-Corasick multi-pattern search in a tab (Leap-15).
+    /// Body grant; audit counts only, never the patterns or
+    /// matched text.
+    pub fn multi_search_tab(
+        &mut self,
+        tab: usize,
+        patterns: &[&str],
+        now: i64,
+    ) -> Result<AcReport, String> {
+        self.body_gate("multi_search_tab", tab, now)?;
+        self.doc_or_err("multi_search_tab", tab, now)?;
+        let report = multi_search(&self.editor.tabs[tab].text, patterns, AcOptions::default())
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "multi_search_tab",
+                    format!("multi search on tab {tab}: invalid patterns"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "multi_search_tab",
+            format!("multi search tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -4293,7 +4413,7 @@ mod leap9_agent_tests {
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
-        assert_eq!(names.len(), 66);
+        assert_eq!(names.len(), 70);
     }
 
     #[test]
@@ -4373,7 +4493,7 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 66);
+        assert_eq!(names.len(), 70);
     }
 }
 
@@ -4427,7 +4547,7 @@ mod leap11_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 66);
+        assert_eq!(names.len(), 70);
     }
 }
 
@@ -4474,7 +4594,7 @@ mod leap12_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 66);
+        assert_eq!(names.len(), 70);
     }
 }
 
@@ -4516,7 +4636,7 @@ mod leap13_agent_tests {
         for name in ["syntax_tree_tab", "regex_search_tab", "semantic_tokens_tab"] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 66);
+        assert_eq!(names.len(), 70);
     }
 }
 
@@ -4550,6 +4670,50 @@ mod leap14_agent_tests {
         assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         for name in ["bidi_report_tab", "completion_report_tab", "ts_query_tab"] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod leap15_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap15_verbs_gated_and_audited_without_text() {
+        let now = 1_700_006_000;
+        let text = "let secretword = caf\u{00E9}; // secretword\n";
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.normalization_report_tab(0, now).is_err());
+        assert!(api.word_segment_report_tab(0, now).is_err());
+        assert!(api.width_report_tab(0, now).is_err());
+        assert!(api.multi_search_tab(0, &["secretword"], now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        assert!(api.normalization_report_tab(0, now).unwrap().chars > 0);
+        assert!(api.word_segment_report_tab(0, now).unwrap().words >= 3);
+        assert!(api.width_report_tab(0, now).unwrap().max_width > 0);
+        let r = api
+            .multi_search_tab(0, &["secretword", "caf"], now)
+            .unwrap();
+        assert_eq!(r.total, 3);
+        assert!(api.multi_search_tab(0, &[""], now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "normalization_report_tab",
+            "word_segment_report_tab",
+            "width_report_tab",
+            "multi_search_tab",
+        ] {
             assert!(names.contains(&name), "{name}");
         }
     }
