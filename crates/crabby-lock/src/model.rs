@@ -445,6 +445,10 @@ pub struct LockController {
     /// the binary loaded one (`CRABBY_FAMILY_GATE_FILE`). `None`
     /// = no gate; behaviour is then exactly as before.
     family_gate: Option<FamilyGate>,
+    /// Why an explicitly configured gate file failed to load.
+    /// Present = fail closed (corrupt-state block), never
+    /// silently "no gate": the file was configured on purpose.
+    family_gate_error: Option<String>,
     /// Local offset (minutes east of UTC) used to turn `now`
     /// into the civil date/hour the gate is keyed by.
     family_offset_min: i32,
@@ -461,15 +465,33 @@ impl LockController {
             lockouts: Vec::new(),
             announcement: "Locked. Enter your PIN or password.".into(),
             family_gate: None,
+            family_gate_error: None,
             family_offset_min: 0,
         }
     }
 
     /// Install (or clear) the family-limits gate. `offset_min`
     /// is the local fixed offset the gate's date/hour are in.
+    /// Installing a gate clears any recorded load error.
     pub fn set_family_gate(&mut self, gate: Option<FamilyGate>, offset_min: i32) {
         self.family_gate = gate;
+        self.family_gate_error = None;
         self.family_offset_min = offset_min;
+    }
+
+    /// Record that an explicitly configured gate file failed
+    /// to load (corrupt/unreadable). Verdicts then fail
+    /// closed as corrupt-state until a gate loads cleanly;
+    /// the child identity inside a corrupt file is unknowable,
+    /// so the block is not scoped to one account.
+    pub fn set_family_gate_load_error(&mut self, error: Option<String>, offset_min: i32) {
+        self.family_gate = None;
+        self.family_gate_error = error;
+        self.family_offset_min = offset_min;
+    }
+
+    pub fn family_gate_error(&self) -> Option<&str> {
+        self.family_gate_error.as_deref()
     }
 
     pub fn family_gate(&self) -> Option<&FamilyGate> {
@@ -479,6 +501,9 @@ impl LockController {
     /// Gate verdict for the selected user at `now_unix`, or
     /// `None` when no gate is installed / no user is selected.
     pub fn family_verdict(&self, now_unix: i64) -> Option<GateVerdict> {
+        if self.family_gate_error.is_some() {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        }
         let gate = self.family_gate.as_ref()?;
         let user = self.current_user()?;
         let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
@@ -490,6 +515,42 @@ impl LockController {
             now_unix,
             Some(crabby_auth::family_gate::MAX_FAMILY_GATE_AGE_SECS),
         ))
+    }
+
+    /// Launch verdict for exactly `app` for the selected
+    /// user. Honest limit: unlocking resumes an existing
+    /// session and launches no app, so this seam has no real
+    /// app identity of its own to thread into `submit` — an
+    /// app-scoped refusal therefore does not block unlock.
+    /// A post-unlock launcher that knows the app it is about
+    /// to start consults this verdict: the snapshot
+    /// passes/refuses only the identity it checked, any
+    /// other app is `UnknownApp` and fails closed for launch.
+    pub fn family_launch_verdict(&self, now_unix: i64, app: &str) -> Option<GateVerdict> {
+        if self.family_gate_error.is_some() {
+            return Some(GateVerdict::Blocked(GateDecision::CorruptState));
+        }
+        let gate = self.family_gate.as_ref()?;
+        let user = self.current_user()?;
+        let local = crate::time::civil_from_unix(now_unix, self.family_offset_min);
+        let date = format!("{:04}-{:02}-{:02}", local.year, local.month, local.day);
+        Some(gate.evaluate_launch_at(
+            &user.id,
+            &date,
+            local.hour as u8,
+            app,
+            now_unix,
+            Some(crabby_auth::family_gate::MAX_FAMILY_GATE_AGE_SECS),
+        ))
+    }
+
+    /// Human reason when launching exactly `app` is refused
+    /// for the selected user (exact refusal, session-level
+    /// block, corrupt state, or unchecked identity).
+    pub fn family_launch_blocked_reason(&self, now_unix: i64, app: &str) -> Option<&'static str> {
+        self.family_launch_verdict(now_unix, app)
+            .filter(|v| v.blocks_launch())
+            .and_then(|v| v.reason())
     }
 
     /// Human reason when family limits currently refuse the
@@ -1465,5 +1526,68 @@ mod family_gate_tests {
         }
         let mut demo = DemoAuthenticator::new(false, "demo");
         assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+    }
+    fn v3_gate(decision: &str, app: &str) -> FamilyGate {
+        parse_family_gate(&format!(
+            "crabby-family-gate 3\nchild\troshan\ndate\t1970-01-01\nhour\t0\n\
+             decision\t{decision}\nremaining-mins\tnone\ncategory\tnone\n\
+             app\t{app}\nwriter-pid\t4242\nupdated-epoch-secs\t0\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn app_identity_threads_through_lock_seam_without_overblocking_unlock() {
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        // Allowed checked app passes; unchecked fails closed
+        // for launch only.
+        let mut c = controller_with(Some(v3_gate("allowed", "Paint")));
+        assert!(matches!(
+            c.family_launch_verdict(0, "Paint"),
+            Some(GateVerdict::Allowed { .. })
+        ));
+        assert_eq!(
+            c.family_launch_verdict(0, "Browser"),
+            Some(GateVerdict::UnknownApp)
+        );
+        assert!(c.family_launch_blocked_reason(0, "Browser").is_some());
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+
+        // Unlock launches no app, so an app-scoped refusal
+        // does not block it; the exact launch verdict is
+        // still refused for a post-unlock launcher.
+        let mut c = controller_with(Some(v3_gate("app-not-allowed", "Browser")));
+        assert_eq!(
+            c.family_launch_verdict(0, "Browser"),
+            Some(GateVerdict::AppNotAllowed)
+        );
+        assert_eq!(c.family_blocked_reason(0), None);
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+
+        // Corrupt-state gate and a failed gate load both fail
+        // closed for unlock and launch.
+        let mut c = controller_with(Some(v3_gate("corrupt-state", "Paint")));
+        assert!(c
+            .family_blocked_reason(0)
+            .unwrap()
+            .contains("could not be read"));
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
+        let mut c = controller_with(None);
+        c.set_family_gate_load_error(Some("bad header".into()), 0);
+        assert_eq!(
+            c.family_verdict(0),
+            Some(GateVerdict::Blocked(GateDecision::CorruptState))
+        );
+        assert_eq!(
+            c.family_launch_verdict(0, "Paint"),
+            Some(GateVerdict::Blocked(GateDecision::CorruptState))
+        );
+        assert!(matches!(
+            c.submit(&mut PanicAuth, 0),
+            SubmitResult::FamilyBlocked { .. }
+        ));
     }
 }

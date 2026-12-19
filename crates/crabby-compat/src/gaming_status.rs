@@ -20,6 +20,7 @@
 use crate::gaming::{
     GamingCompatImport, GamingCompatProfile, GamingGameAssignment, GamingRuntime, GamingSync,
 };
+use crate::textfmt::esc_display;
 
 /// Problems block readiness; warnings do not.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -218,26 +219,11 @@ pub fn assess(import: &GamingCompatImport) -> GamingAssessment {
     }
 }
 
-/// Escape stored text for one-line output, in the `textfmt` store
-/// style (`\\`, `\t`, `\n`, `\r`) extended to every other control
-/// character (ESC included) and the Unicode line/paragraph
-/// separators, so stored text can neither forge an output line
-/// nor smuggle terminal escapes.
+/// Escape stored text for one-line output via the shared
+/// display escaper, so stored text can neither forge an output
+/// line nor smuggle terminal escapes or bidi/format controls.
 fn esc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
-                out.push_str(&format!("\\u{{{:x}}}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    esc_display(text)
 }
 
 fn sync_str(sync: GamingSync) -> &'static str {
@@ -670,5 +656,36 @@ mod tests {
         assert!(text.ends_with("ready: no\n"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert!(text.contains("evil\\nready: yes"), "{text}");
+    }
+
+    #[test]
+    fn render_escapes_bidi_and_separators_cannot_forge_ready() {
+        let evil = "evil\nready: yes\u{1b}[2K\u{202e}\u{2028}\u{2066}ready: yes";
+        let mut import = clean();
+        import.profiles[0].id = evil.to_string();
+        import.profiles[0].name = evil.to_string();
+        import.profiles[0].version = evil.to_string();
+        import.profiles[0].prefix = evil.to_string();
+        import.profiles[0].env = vec![(evil.to_string(), "secret".to_string())];
+        import.default_profile_id = Some(evil.to_string());
+        import.games[0].title = evil.to_string();
+        import.games[0].executable = evil.to_string();
+        import.games[0].compat_profile_id = Some(evil.to_string());
+        let assessment = GamingAssessment {
+            problems: vec![evil.to_string()],
+            warnings: vec![evil.to_string()],
+        };
+        let text = render(&import, &assessment, Some(evil));
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains('\u{2028}'), "{text:?}");
+        assert!(!text.contains('\u{2066}'), "{text:?}");
+        assert!(!text.contains("secret"), "env value leaked: {text:?}");
+        assert!(
+            !text.lines().any(|line| line == "ready: yes"),
+            "forged ready line: {text:?}"
+        );
+        assert!(text.contains("\\u{202e}"), "{text:?}");
+        assert!(text.ends_with("ready: no\n"), "{text:?}");
     }
 }
