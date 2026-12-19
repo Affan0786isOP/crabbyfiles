@@ -66,11 +66,14 @@ use crate::phonetic::{rank_suggestions, Suggestion};
 use crate::prose::{lint_style, StyleOptions, StyleReport};
 use crate::quickfix::{parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport};
 use crate::references::{find_references, rename_preview, ReferenceReport, RenamePreview};
+use crate::regex_nfa::{search_report as regex_search_report, RegexReport};
 use crate::rope::{Rope, RopeStats};
 use crate::save::write_atomic;
+use crate::semantic_tokens::{report as semantic_token_report, TokenReport as SemanticTokenReport};
 use crate::sorting::SortMode;
 use crate::spell::{check_text, Dictionary, SpellReport};
 use crate::structured::{check_structured, sniff_structured, StructuredKind, StructuredReport};
+use crate::syntax_tree::{parse as parse_syntax_tree, TreeStats as SyntaxTreeStats};
 use crate::table::{detect_delimiter, parse_table, TableReport};
 use crate::table_ops::{infer_schema, ColumnSchema};
 use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
@@ -970,6 +973,27 @@ impl AgentApi {
             info(
                 "phonetic_suggestions_tab",
                 "Phonetic/keyboard-aware correction suggestions for a word against a tab's vocabulary (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "syntax_tree_tab",
+                "Incremental syntax-tree statistics for a tab: nodes, depth, errors, blocks (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "regex_search_tab",
+                "Linear-time NFA regex search in a tab: match count and first span (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "semantic_tokens_tab",
+                "LSP semantic-token classification report for a tab (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -2995,6 +3019,76 @@ impl AgentApi {
         Ok(suggestions)
     }
 
+    /// Syntax-tree statistics of a tab (Leap-13). Body grant
+    /// required (structure derives from the text); audit counts only.
+    pub fn syntax_tree_tab(&mut self, tab: usize, now: i64) -> Result<SyntaxTreeStats, String> {
+        self.body_gate("syntax_tree_tab", tab, now)?;
+        self.doc_or_err("syntax_tree_tab", tab, now)?;
+        let stats = parse_syntax_tree(&self.editor.tabs[tab].text)
+            .map(|t| t.stats())
+            .unwrap_or_default();
+        self.log(
+            now,
+            "syntax_tree_tab",
+            format!("syntax-tree tab {tab}: {}", stats.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(stats)
+    }
+
+    /// Linear-time regex search in a tab (Leap-13). Body grant
+    /// required (match spans are a content oracle); the audit
+    /// carries counts only, never the pattern or matched text.
+    pub fn regex_search_tab(
+        &mut self,
+        tab: usize,
+        pattern: &str,
+        now: i64,
+    ) -> Result<RegexReport, String> {
+        self.body_gate("regex_search_tab", tab, now)?;
+        self.doc_or_err("regex_search_tab", tab, now)?;
+        let report =
+            regex_search_report(pattern, &self.editor.tabs[tab].text, 1_000).map_err(|e| {
+                self.log(
+                    now,
+                    "regex_search_tab",
+                    format!("regex search on tab {tab}: invalid pattern"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "regex_search_tab",
+            format!("regex search on tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Semantic-token classification report for a tab (Leap-13).
+    /// Body grant required; audit counts only.
+    pub fn semantic_tokens_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<SemanticTokenReport, String> {
+        self.body_gate("semantic_tokens_tab", tab, now)?;
+        self.doc_or_err("semantic_tokens_tab", tab, now)?;
+        let report = semantic_token_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "semantic_tokens_tab",
+            format!("semantic tokens on tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -4106,7 +4200,7 @@ mod leap9_agent_tests {
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
-        assert_eq!(names.len(), 60);
+        assert_eq!(names.len(), 63);
     }
 
     #[test]
@@ -4186,7 +4280,7 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 60);
+        assert_eq!(names.len(), 63);
     }
 }
 
@@ -4240,7 +4334,7 @@ mod leap11_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 60);
+        assert_eq!(names.len(), 63);
     }
 }
 
@@ -4287,6 +4381,48 @@ mod leap12_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 60);
+        assert_eq!(names.len(), 63);
+    }
+}
+
+#[cfg(test)]
+mod leap13_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap13_verbs_gated_and_audited_without_text() {
+        let now = 1_700_004_000;
+        let text = "pub fn secretword() { let n = 42; }\n";
+        let mut api = AgentApi::new(editor_with(text), AgentPermissions::default());
+        assert!(api.syntax_tree_tab(0, now).is_err());
+        assert!(api.regex_search_tab(0, "secretword", now).is_err());
+        assert!(api.semantic_tokens_tab(0, now).is_err());
+
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(text), perms);
+        let stats = api.syntax_tree_tab(0, now).unwrap();
+        assert!(stats.nodes > 0);
+        assert_eq!(stats.errors, 0);
+        let report = api.regex_search_tab(0, r"\d+", now).unwrap();
+        assert_eq!(report.matches, 1);
+        assert!(api.regex_search_tab(0, "(", now).is_err());
+        let tokens = api.semantic_tokens_tab(0, now).unwrap();
+        assert!(tokens.tokens > 0);
+        assert!(api.syntax_tree_tab(99, now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in ["syntax_tree_tab", "regex_search_tab", "semantic_tokens_tab"] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 63);
     }
 }
