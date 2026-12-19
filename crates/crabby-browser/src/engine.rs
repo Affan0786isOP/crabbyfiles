@@ -76,7 +76,15 @@
 //! redirects), matching cookies are sent, fresh cache entries are
 //! served without a network round trip and stale ones revalidate
 //! with ETag/Last-Modified. Forms ([`crate::forms`]) submit real
-//! GET/POST requests through the same path.
+//! GET/POST requests through the same path. Transport security
+//! ([`crate::transport_security`]) is wired at the same choke
+//! points: HSTS pins observed on https responses rewrite later
+//! http URLs (navigations, subresources, `fetch()`, redirect
+//! hops) to https before any cleartext request; `Referer` is
+//! sent per the document/element/fetch-init Referrer-Policy
+//! (default `strict-origin-when-cross-origin`); and
+//! `X-Content-Type-Options: nosniff` blocks script/stylesheet
+//! loads whose Content-Type is not a script/`text/css` essence.
 //!
 //! * Webfonts: `@font-face` WOFF/TTF/OTF fetched as
 //!   subresources, decoded, measured and rasterized as the
@@ -118,6 +126,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::url::parse_absolute;
+use crate::transport_security::{
+    nosniff_block, referrer_header, NosniffKind, ReferrerPolicy,
+};
 use crate::web_security::{CspSet, ResourceKind};
 
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -546,6 +557,17 @@ pub struct Document {
     /// load, inline script/style, and form submission checks
     /// this set; see [`crate::web_security`].
     pub csp: CspSet,
+    /// Referrer policy for loads this document issues
+    /// (`<meta name="referrer">` at parse, `Referrer-Policy`
+    /// header via [`Document::apply_response_security_headers`];
+    /// header wins over meta, as in browsers). Default
+    /// `strict-origin-when-cross-origin`.
+    pub referrer_policy: ReferrerPolicy,
+    /// The `Referer` value this document was navigated with
+    /// (`document.referrer`); empty for typed/bookmark loads
+    /// and policy-suppressed navigations. Set by the shell
+    /// from the actual navigation, never by page content.
+    pub referrer: String,
 }
 
 impl Document {
@@ -580,6 +602,23 @@ impl Document {
             self.enforce_csp_on_dom();
         }
         added
+    }
+
+    /// Attach response security headers before subresources
+    /// or scripts run: CSP (as [`Document::apply_csp_headers`])
+    /// plus `Referrer-Policy`, which overrides any
+    /// `<meta name="referrer">` policy from parse. HSTS is
+    /// handled in the fetch layer itself (it must apply to
+    /// redirect hops and non-document responses too).
+    /// Returns the number of enforced CSP header policies.
+    pub fn apply_response_security_headers(
+        &mut self,
+        headers: &[(String, String)],
+    ) -> usize {
+        if let Some(policy) = ReferrerPolicy::from_headers(headers) {
+            self.referrer_policy = policy;
+        }
+        self.apply_csp_headers(headers)
     }
 
     /// Re-apply current CSP to parsed DOM/cascade (base URI,
@@ -715,8 +754,14 @@ impl Document {
         enum SheetSource {
             // (css, media, nonce)
             Inline(String, Option<String>, Option<String>),
-            // (url, media, nonce, integrity)
-            External(String, Option<String>, Option<String>, Option<String>),
+            // (url, media, nonce, integrity, element referrer policy)
+            External(
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<ReferrerPolicy>,
+            ),
         }
         fn walk(el: &Element, base: &str, out: &mut Vec<SheetSource>) {
             if el.tag == "style" {
@@ -738,6 +783,7 @@ impl Document {
                             el.attr("media").map(|m| m.to_string()),
                             el.attr("nonce").map(|n| n.to_string()),
                             el.attr("integrity").map(|i| i.to_string()),
+                            element_referrer_policy(el),
                         ));
                     }
                 }
@@ -758,6 +804,7 @@ impl Document {
             base: &str,
             source_url: &str,
             csp: &CspSet,
+            referrer_policy: ReferrerPolicy,
             depth: usize,
             visited: &mut Vec<String>,
             sheets: &mut Vec<StyleSheet>,
@@ -778,6 +825,7 @@ impl Document {
                     // @import is a stylesheet load of the
                     // document: CSP style-src + mixed content
                     // apply exactly as for <link>.
+                    let url = hsts_upgraded_url(&url);
                     let url = match csp.check_load(
                         ResourceKind::StyleElem,
                         source_url,
@@ -790,8 +838,19 @@ impl Document {
                             continue;
                         }
                     };
-                    match fetch_subresource_from(&url, source_url) {
-                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        source_url,
+                        referrer_policy,
+                    ) {
+                        Ok(fetched)
+                            if fetched.body.len() <= 512 * 1024
+                                && nosniff_block(
+                                    &fetched.headers,
+                                    NosniffKind::Style,
+                                )
+                                .is_none() =>
+                        {
                             let mut imported = parse_css(&fetched.body);
                             imported.base_url = Some(fetched.final_url.clone());
                             *loaded += 1;
@@ -800,6 +859,7 @@ impl Document {
                                 &fetched.final_url.clone(),
                                 source_url,
                                 csp,
+                                referrer_policy,
                                 depth + 1,
                                 visited,
                                 sheets,
@@ -851,6 +911,7 @@ impl Document {
                         &base,
                         &source_url,
                         &csp,
+                        self.referrer_policy,
                         0,
                         &mut visited,
                         &mut sheets,
@@ -858,11 +919,12 @@ impl Document {
                         &mut failed,
                     );
                 }
-                SheetSource::External(url, media, nonce, integrity) => {
+                SheetSource::External(url, media, nonce, integrity, element_policy) => {
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
                     }
+                    let url = hsts_upgraded_url(&url);
                     let url = match self.csp.check_load(
                         ResourceKind::StyleElem,
                         &self.source_url.clone(),
@@ -875,9 +937,19 @@ impl Document {
                             continue;
                         }
                     };
-                    match fetch_subresource_from(&url, &self.source_url.clone()) {
+                    let policy = element_policy.unwrap_or(self.referrer_policy);
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        &self.source_url.clone(),
+                        policy,
+                    ) {
                         Ok(fetched)
                             if fetched.body.len() <= 512 * 1024
+                                && nosniff_block(
+                                    &fetched.headers,
+                                    NosniffKind::Style,
+                                )
+                                .is_none()
                                 && integrity.as_deref().is_none_or(|i| {
                                     crate::web_security::verify_integrity(
                                         i,
@@ -902,6 +974,7 @@ impl Document {
                                 &fetched.final_url.clone(),
                                 &source_url,
                                 &csp,
+                                self.referrer_policy,
                                 0,
                                 &mut visited,
                                 &mut sheets,
@@ -935,11 +1008,11 @@ impl Document {
     /// Failures are recorded in `image_errors` and keep the alt
     /// placeholder; nothing is faked. Returns (loaded, failed).
     pub fn load_images(&mut self) -> (usize, usize) {
-        let mut urls: Vec<String> = Vec::new();
+        let mut urls: Vec<(String, Option<ReferrerPolicy>)> = Vec::new();
         collect_image_urls(&self.root, &self.base_url, &mut urls);
-        urls.dedup();
+        urls.dedup_by(|a, b| a.0 == b.0);
         let (mut loaded, mut failed) = (0usize, 0usize);
-        for url in urls {
+        for (url, element_policy) in urls {
             if self.images.contains_key(&url) {
                 loaded += 1;
                 continue;
@@ -953,10 +1026,11 @@ impl Document {
             // CSP img-src + mixed content (passive http images
             // on https pages auto-upgrade; the upgraded URL is
             // fetched, the authored URL stays the map key).
+            let check_url = hsts_upgraded_url(&url);
             let fetch_url = match self.csp.check_load(
                 ResourceKind::Img,
                 &self.source_url.clone(),
-                &url,
+                &check_url,
                 None,
             ) {
                 Ok(u) => u,
@@ -966,7 +1040,12 @@ impl Document {
                     continue;
                 }
             };
-            match fetch_binary_from(&fetch_url, Some(&self.source_url.clone())) {
+            let policy = element_policy.unwrap_or(self.referrer_policy);
+            match fetch_binary_with_referrer(
+                &fetch_url,
+                Some(&self.source_url.clone()),
+                policy,
+            ) {
                 Ok((_final, _mime, bytes)) => match render::decode_image(&bytes) {
                     Ok(img) if img.width <= 4096 && img.height <= 4096 => {
                         // Downscale huge decodes so layout/paint stay
@@ -1086,6 +1165,7 @@ impl Document {
                     last_error = "only http/https/file/data font sources load".into();
                     continue;
                 }
+                let url = hsts_upgraded_url(&url);
                 let url = match self.csp.check_load(
                     ResourceKind::Font,
                     &self.source_url.clone(),
@@ -1098,7 +1178,11 @@ impl Document {
                         continue;
                     }
                 };
-                match fetch_binary_from(&url, Some(&self.source_url.clone())) {
+                match fetch_binary_with_referrer(
+                    &url,
+                    Some(&self.source_url.clone()),
+                    self.referrer_policy,
+                ) {
                     Ok((final_url, _mime, bytes)) => {
                         if bytes.len() > MAX_WEBFONT_BYTES {
                             last_error = format!(
@@ -1538,6 +1622,11 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
     // before-the-meta execution window to preserve.
     let mut csp = CspSet::default();
     collect_meta_csp(&root, &mut csp);
+    // <meta name="referrer" content="...">: last recognized
+    // policy in document order wins; a Referrer-Policy
+    // response header overrides it later.
+    let mut referrer_policy = ReferrerPolicy::default();
+    collect_meta_referrer(&root, &mut referrer_policy);
     if !csp.is_empty() {
         strip_csp_forbidden_attrs(&mut root, &csp);
     }
@@ -1599,6 +1688,29 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         webfont_errors: Vec::new(),
         media_env: MediaEnv::default(),
         csp,
+        referrer_policy,
+        referrer: String::new(),
+    }
+}
+
+/// Collect `<meta name="referrer">` policies in document
+/// order (last recognized wins).
+fn collect_meta_referrer(el: &Element, policy: &mut ReferrerPolicy) {
+    if el.tag == "meta"
+        && el
+            .attr("name")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("referrer"))
+    {
+        if let Some(content) = el.attr("content") {
+            if let Some(found) = ReferrerPolicy::parse_header(content) {
+                *policy = found;
+            }
+        }
+    }
+    for child in &el.children {
+        if let Node::Element(e) = child {
+            collect_meta_referrer(e, policy);
+        }
     }
 }
 
@@ -1627,6 +1739,21 @@ fn collect_meta_csp(el: &Element, csp: &mut CspSet) {
 /// matches (with 'unsafe-hashes'). Also strips
 /// `javascript:` hrefs when inline script is forbidden --
 /// clicking one is inline script execution.
+/// Per-element referrer policy: `rel="noreferrer"` forces
+/// `no-referrer` (it wins over `referrerpolicy`, per HTML),
+/// otherwise a recognized `referrerpolicy` attribute value.
+/// `None` inherits the document policy.
+pub(crate) fn element_referrer_policy(el: &Element) -> Option<ReferrerPolicy> {
+    if el.attr("rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("noreferrer"))
+    }) {
+        return Some(ReferrerPolicy::NoReferrer);
+    }
+    el.attr("referrerpolicy")
+        .and_then(ReferrerPolicy::parse_token)
+}
+
 pub(crate) fn strip_csp_forbidden_attrs(el: &mut Element, csp: &CspSet) {
     let nonce = el.attr("nonce").map(|n| n.to_string());
     el.attrs.retain(|(name, value)| {
@@ -1733,10 +1860,14 @@ pub fn image_url_for(el: &Element, base: &str) -> Option<String> {
     resolve_url(base, raw)
 }
 
-fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
+fn collect_image_urls(
+    el: &Element,
+    base: &str,
+    out: &mut Vec<(String, Option<ReferrerPolicy>)>,
+) {
     if el.tag == "img" {
         if let Some(url) = image_url_for(el, base) {
-            out.push(url);
+            out.push((url, element_referrer_policy(el)));
         }
     }
     if el.tag == "picture" {
@@ -1750,7 +1881,7 @@ fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
                         .and_then(pick_srcset)
                         .and_then(|u| resolve_url(base, &u))
                     {
-                        out.push(url);
+                        out.push((url, element_referrer_policy(src)));
                         break;
                     }
                 }
@@ -1764,7 +1895,7 @@ fn collect_image_urls(el: &Element, base: &str, out: &mut Vec<String>) {
             .unwrap_or(false)
     {
         if let Some(url) = image_url_for(el, base) {
-            out.push(url);
+            out.push((url, element_referrer_policy(el)));
         }
     }
     for child in &el.children {
@@ -9281,6 +9412,9 @@ pub struct LinkHit {
     /// `download` attribute value when present (empty string =
     /// attribute present with no suggested name).
     pub download: Option<String>,
+    /// Per-anchor referrer policy (`rel="noreferrer"` /
+    /// `referrerpolicy`); `None` inherits the document's.
+    pub referrer_policy: Option<ReferrerPolicy>,
     /// Child-index path of the anchor element in the DOM
     /// (JS event dispatch target).
     pub path: Vec<usize>,
@@ -9292,6 +9426,7 @@ pub struct LinkHit {
 struct LinkInfo {
     url: String,
     download: Option<String>,
+    referrer_policy: Option<ReferrerPolicy>,
     path: Vec<usize>,
 }
 
@@ -13397,6 +13532,7 @@ impl Ctx<'_> {
                             own_link = LinkInfo {
                                 url,
                                 download: el.attr("download").map(|v| v.to_string()),
+                                referrer_policy: element_referrer_policy(el),
                                 path: self
                                     .element_paths
                                     .get(&(el as *const Element as usize))
@@ -13597,6 +13733,7 @@ impl Ctx<'_> {
                         h: line_h * self.zoom,
                         url: link.url.clone(),
                         download: link.download.clone(),
+                        referrer_policy: link.referrer_policy,
                         path: link.path.clone(),
                         z: self.z_key(2),
                     });
@@ -14103,7 +14240,36 @@ pub fn clear_cookies() -> usize {
     let mut state = lock_net();
     let n = state.cookies.clear();
     state.save_cookies();
+    // HSTS pins are site data too (and a known tracking
+    // vector when kept after cookies are cleared), so
+    // clearing cookies/site data drops them as in browsers.
+    if state.hsts.clear() > 0 {
+        state.save_hsts();
+    }
     n
+}
+
+/// Number of hosts currently pinned by HSTS (privacy UI /
+/// agent reporting; hosts themselves are not exposed).
+pub fn hsts_pinned_count() -> usize {
+    lock_net().hsts.len()
+}
+
+/// Rewrite `url` to https when its host is HSTS-pinned.
+/// `url` rewritten to https when its host is HSTS-pinned,
+/// else unchanged. Load sites call this before CSP/mixed-
+/// content checks so a pinned http subresource on an https
+/// page is upgraded (browser behavior) instead of blocked
+/// as mixed content, and CSP source matching sees the URL
+/// that will actually be fetched.
+pub fn hsts_upgraded_url(url: &str) -> String {
+    hsts_upgrade(url).unwrap_or_else(|| url.to_string())
+}
+
+fn hsts_upgrade(url: &str) -> Option<String> {
+    lock_net()
+        .hsts
+        .upgrade_url(url, crate::netstate::now_unix())
 }
 
 pub fn clear_cache() -> u64 {
@@ -14144,6 +14310,15 @@ struct RequestContext {
     /// never intercepted (a worker must not intercept its own
     /// update).
     bypass_service_worker: bool,
+    /// Referrer policy of the issuing document (element
+    /// policy already folded in by the caller where the
+    /// loader captures it).
+    referrer_policy: ReferrerPolicy,
+    /// Navigation initiator URL for the Referer header
+    /// (link click / form / script navigation). Distinct
+    /// from `client_url`, which is service-worker control
+    /// context and stays None for navigations.
+    referrer_url: Option<String>,
 }
 
 impl RequestContext {
@@ -14154,9 +14329,17 @@ impl RequestContext {
             require_public: false,
             client_url: None,
             bypass_service_worker: false,
+            referrer_policy: ReferrerPolicy::default(),
+            referrer_url: None,
         }
     }
     fn subresource(top_level_url: Option<&str>) -> Self {
+        Self::subresource_with_policy(top_level_url, ReferrerPolicy::default())
+    }
+    fn subresource_with_policy(
+        top_level_url: Option<&str>,
+        referrer_policy: ReferrerPolicy,
+    ) -> Self {
         RequestContext {
             top_level_host: top_level_url
                 .and_then(|u| parse_absolute(u))
@@ -14165,6 +14348,8 @@ impl RequestContext {
             require_public: false,
             client_url: top_level_url.map(|u| u.to_string()),
             bypass_service_worker: false,
+            referrer_policy,
+            referrer_url: top_level_url.map(|u| u.to_string()),
         }
     }
 }
@@ -14244,6 +14429,14 @@ pub struct HttpRequest {
     /// script -- `Origin` stays a forbidden custom header.
     pub origin: Option<String>,
     pub credentials: CredentialsMode,
+    /// Explicit referrer URL (fetch() `referrer` init, form
+    /// document). `None` falls back to the request context's
+    /// client/initiator URL. An empty string suppresses the
+    /// header entirely (fetch() `referrer: ""`).
+    pub referrer_url: Option<String>,
+    /// Explicit referrer policy (fetch() `referrerPolicy`
+    /// init, form document). `None` uses the context's.
+    pub referrer_policy: Option<ReferrerPolicy>,
 }
 
 impl HttpRequest {
@@ -14256,6 +14449,8 @@ impl HttpRequest {
             redirect: RedirectMode::Follow,
             origin: None,
             credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         }
     }
     pub fn post(content_type: &str, body: Vec<u8>) -> Self {
@@ -14267,6 +14462,8 @@ impl HttpRequest {
             redirect: RedirectMode::Follow,
             origin: None,
             credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         }
     }
     fn is_get(&self) -> bool {
@@ -14339,12 +14536,26 @@ pub fn fetch_download(url: &str) -> FetchResult<Fetched> {
 /// click): SameSite=Strict cookies are withheld cross-site,
 /// Lax cookies are sent on the GET, as in real browsers.
 pub fn fetch_from(url: &str, initiator_url: &str) -> FetchResult<Fetched> {
+    fetch_from_with_policy(url, initiator_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_from`] with the initiating document's (or the
+/// clicked element's) referrer policy, so a page that set
+/// `Referrer-Policy: no-referrer` or a `rel="noreferrer"`
+/// link does not leak its URL on navigation.
+pub fn fetch_from_with_policy(
+    url: &str,
+    initiator_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
     let ctx = RequestContext {
         top_level_host: parse_absolute(initiator_url).map(|u| u.host),
         top_level_navigation: true,
         require_public: false,
         client_url: None,
         bypass_service_worker: false,
+        referrer_policy,
+        referrer_url: Some(initiator_url.to_string()),
     };
     fetch_kind(url, FetchKind::Document, &HttpRequest::get(), &ctx)
 }
@@ -14375,11 +14586,21 @@ pub fn fetch_subresource(url: &str) -> FetchResult<Fetched> {
 /// Subresource fetch that knows its top-level document, so
 /// third-party cookie rules can apply.
 pub fn fetch_subresource_from(url: &str, top_level_url: &str) -> FetchResult<Fetched> {
+    fetch_subresource_with_referrer(url, top_level_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_subresource_from`] with the issuing document's
+/// (or element's) referrer policy.
+pub fn fetch_subresource_with_referrer(
+    url: &str,
+    top_level_url: &str,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<Fetched> {
     fetch_kind(
         url,
         FetchKind::Subresource,
         &HttpRequest::get(),
-        &RequestContext::subresource(Some(top_level_url)),
+        &RequestContext::subresource_with_policy(Some(top_level_url), referrer_policy),
     )
 }
 
@@ -14421,11 +14642,21 @@ pub fn fetch_binary_from(
     url: &str,
     top_level_url: Option<&str>,
 ) -> FetchResult<(String, String, Vec<u8>)> {
+    fetch_binary_with_referrer(url, top_level_url, ReferrerPolicy::default())
+}
+
+/// [`fetch_binary_from`] with the issuing document's (or
+/// element's) referrer policy.
+pub fn fetch_binary_with_referrer(
+    url: &str,
+    top_level_url: Option<&str>,
+    referrer_policy: ReferrerPolicy,
+) -> FetchResult<(String, String, Vec<u8>)> {
     let fetched = fetch_kind(
         url,
         FetchKind::Binary,
         &HttpRequest::get(),
-        &RequestContext::subresource(top_level_url),
+        &RequestContext::subresource_with_policy(top_level_url, referrer_policy),
     )?;
     Ok((fetched.final_url, fetched.content_type, fetched.bytes))
 }
@@ -14447,6 +14678,19 @@ fn fetch_kind(
         }
         return fetch_data(url, kind);
     }
+    // HSTS: a pinned host's http URL is rewritten to https
+    // before anything else (mixed-content check, service
+    // worker interception, network), so no cleartext request
+    // for a known-https host ever leaves. Redirect hops are
+    // rewritten again in fetch_http_via_ctx.
+    let upgraded;
+    let url = match hsts_upgrade(url) {
+        Some(u) => {
+            upgraded = u;
+            upgraded.as_str()
+        }
+        None => url,
+    };
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     // A public page must not read local files or private
@@ -15219,6 +15463,18 @@ fn fetch_http_via_ctx(
     if redirects > MAX_REDIRECTS {
         return Err(FetchError::Unsupported("too many redirects".into()));
     }
+    // HSTS rewrite per hop: a redirect to http on a pinned
+    // host is upgraded before the request is built (the
+    // first hop was already rewritten in fetch_kind; this
+    // covers redirect targets, which recurse directly here).
+    let upgraded;
+    let url = match hsts_upgrade(url) {
+        Some(u) => {
+            upgraded = u;
+            upgraded.as_str()
+        }
+        None => url,
+    };
     let parsed = parse_absolute(url)
         .ok_or_else(|| FetchError::Unsupported(format!("not a valid URL: {url}")))?;
     let secure = parsed.scheme == "https";
@@ -15262,6 +15518,15 @@ fn fetch_http_via_ctx(
         let lookup = lock_net().cache.lookup(url, now);
         match lookup {
             crate::netstate::CacheLookup::Fresh(entry) => {
+                // A cached https response's STS header still
+                // counts (browsers process it from cache);
+                // observe_response itself refuses non-https.
+                {
+                    let mut state = lock_net();
+                    if state.hsts.observe_response(url, &entry.headers, now) {
+                        state.save_hsts();
+                    }
+                }
                 return fetched_from_parts(
                     url,
                     entry.status,
@@ -15345,6 +15610,28 @@ fn fetch_http_via_ctx(
             head.push_str(&format!("Origin: {origin}\r\n"));
         }
     }
+    // Referer: explicit request referrer (fetch() init /
+    // form document) wins, else the context's client or
+    // navigation initiator. An explicit empty referrer
+    // suppresses the header. Policy is re-evaluated against
+    // this hop's URL, so a redirect that downgrades or
+    // crosses origins trims/strips exactly as a fresh
+    // request would. `Referer` stays a forbidden custom
+    // header, so page script cannot forge it.
+    let referrer_source = match &request.referrer_url {
+        Some(explicit) if explicit.is_empty() => None,
+        Some(explicit) => Some(explicit.as_str()),
+        None => ctx
+            .referrer_url
+            .as_deref()
+            .or(ctx.client_url.as_deref()),
+    };
+    if let Some(source) = referrer_source {
+        let policy = request.referrer_policy.unwrap_or(ctx.referrer_policy);
+        if let Some(value) = referrer_header(policy, source, url) {
+            head.push_str(&format!("Referer: {value}\r\n"));
+        }
+    }
     for (name, value) in &custom {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -15397,6 +15684,17 @@ fn fetch_http_via_ctx(
         read_capped(&mut stream, kind)?
     };
     let response = parse_http_response(&raw)?;
+
+    // HSTS is observed from every https response, redirects
+    // included, before status handling (a login redirect
+    // that pins the host counts). observe_response refuses
+    // http responses, so a cleartext hop cannot pin/unpin.
+    {
+        let mut state = lock_net();
+        if state.hsts.observe_response(url, &response.headers, now) {
+            state.save_hsts();
+        }
+    }
 
     // Cookies are stored from every response, redirects included,
     // before any status handling (a login 302 sets the session).
@@ -15453,6 +15751,10 @@ fn fetch_http_via_ctx(
         if let Some(location) = response.header("location") {
             let next = resolve_url(url, location)
                 .ok_or_else(|| FetchError::Unsupported("bad redirect location".into()))?;
+            // HSTS rewrite before downgrade/private refusal:
+            // a redirect to http on a pinned host goes to
+            // https, it is not a downgrade to refuse.
+            let next = hsts_upgraded_url(&next);
             if is_blocked_link(&next) {
                 return Err(FetchError::Unsupported(
                     "redirect to a blocked scheme was refused".into(),
@@ -15485,6 +15787,8 @@ fn fetch_http_via_ctx(
                 get.redirect = request.redirect;
                 get.origin = request.origin.clone();
                 get.credentials = request.credentials;
+                get.referrer_url = request.referrer_url.clone();
+                get.referrer_policy = request.referrer_policy;
                 get
             } else {
                 request.clone()
@@ -16074,6 +16378,192 @@ mod tests {
         );
         assert!(redirect_refusal("https://example.com/a", "https://cdn.example.com/b").is_none());
         assert!(redirect_refusal("http://example.com/a", "https://example.com/b").is_none());
+    }
+
+    #[test]
+    fn referer_header_sent_per_policy_and_suppressed_when_typed() {
+        // Capture three requests: same-origin navigation
+        // (full URL), no-referrer navigation (none), typed
+        // navigation (none). Cross-origin origin-only is
+        // covered by transport_security unit tests plus the
+        // fetch() integration test in js.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let Some(mut stream) = accept_timeout(&listener) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let body = "<h1>ok</h1>";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            requests
+        });
+        let initiator = format!("http://127.0.0.1:{port}/from/page?x=1#frag");
+        fetch_from(&format!("http://127.0.0.1:{port}/to"), &initiator).unwrap();
+        fetch_from_with_policy(
+            &format!("http://127.0.0.1:{port}/to2"),
+            &initiator,
+            ReferrerPolicy::NoReferrer,
+        )
+        .unwrap();
+        fetch(&format!("http://127.0.0.1:{port}/typed")).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(
+            requests[0].contains(&format!(
+                "Referer: http://127.0.0.1:{port}/from/page?x=1\r\n"
+            )),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[1].contains("Referer:"), "{}", requests[1]);
+        assert!(!requests[2].contains("Referer:"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn meta_referrer_policy_and_header_override() {
+        let mut doc = parse_html(
+            "<html><head><meta name=\"referrer\" content=\"no-referrer\"></head>\
+             <body>hi</body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::NoReferrer);
+        doc.apply_response_security_headers(&[(
+            "Referrer-Policy".into(),
+            "same-origin".into(),
+        )]);
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::SameOrigin);
+        // Unrecognized header value keeps the meta policy.
+        let mut doc = parse_html(
+            "<meta name=\"referrer\" content=\"origin\"><p>hi</p>",
+            "https://example.com/",
+        );
+        doc.apply_response_security_headers(&[(
+            "Referrer-Policy".into(),
+            "bogus".into(),
+        )]);
+        assert_eq!(doc.referrer_policy, ReferrerPolicy::Origin);
+        // No meta/header: browser default.
+        let doc = parse_html("<p>hi</p>", "https://example.com/");
+        assert_eq!(
+            doc.referrer_policy,
+            ReferrerPolicy::StrictOriginWhenCrossOrigin
+        );
+    }
+
+    #[test]
+    fn hsts_pinned_host_upgrades_before_proxy_connect() {
+        // Pin a unique host directly in the process store
+        // (as an https response would), then prove an http
+        // fetch is rewritten to https: through a proxy that
+        // shows up as CONNECT host:443, never an absolute-form
+        // http GET. Unpin afterwards so parallel tests and
+        // later runs are unaffected.
+        let host = "pinned-lane2-1041.example";
+        {
+            let mut state = lock_net();
+            assert!(state.hsts.observe_response(
+                &format!("https://{host}/"),
+                &[(
+                    "Strict-Transport-Security".into(),
+                    "max-age=3600; includeSubDomains".into()
+                )],
+                crate::netstate::now_unix(),
+            ));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut first_line = String::new();
+            if let Some(mut stream) = accept_timeout(&listener) {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                // Refuse the tunnel: the upgrade is proven by
+                // the CONNECT line alone.
+                let _ = stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            }
+            first_line
+        });
+        let proxy = parse_proxy(&format!("http://127.0.0.1:{port}")).unwrap();
+        let result = fetch_http_via(
+            &format!("http://sub.{host}/page"),
+            0,
+            Some(&proxy),
+            FetchKind::Document,
+        );
+        assert!(result.is_err(), "proxy refused the tunnel");
+        let first_line = server.join().unwrap();
+        assert_eq!(first_line, format!("CONNECT sub.{host}:443 HTTP/1.1"));
+        // Unpin (max-age=0 from the host itself).
+        let mut state = lock_net();
+        state.hsts.observe_response(
+            &format!("https://{host}/"),
+            &[("Strict-Transport-Security".into(), "max-age=0".into())],
+            crate::netstate::now_unix(),
+        );
+        assert!(!state
+            .hsts
+            .is_pinned(host, crate::netstate::now_unix()));
+    }
+
+    #[test]
+    fn nosniff_stylesheet_blocked_and_css_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Some(mut stream) = accept_timeout(&listener) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (mime, body) = if request.contains("/bad.css") {
+                    ("text/plain", "h1 { color: red; }")
+                } else {
+                    ("text/css", "h1 { color: green; }")
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let mut doc = parse_html(
+            &format!(
+                "<html><head>\
+                 <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/bad.css\">\
+                 <link rel=\"stylesheet\" href=\"http://127.0.0.1:{port}/good.css\">\
+                 </head><body><h1>hi</h1></body></html>"
+            ),
+            &format!("http://127.0.0.1:{port}/page.html"),
+        );
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (1, 1));
+        server.join().unwrap();
     }
 
     #[test]
@@ -16996,6 +17486,8 @@ mod tests {
             redirect: RedirectMode::Manual,
             origin: None,
             credentials: CredentialsMode::SameOrigin,
+            referrer_url: None,
+            referrer_policy: None,
         };
         let fetched = fetch_api(
             &format!("http://127.0.0.1:{port}/thing"),
