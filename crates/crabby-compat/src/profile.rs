@@ -225,8 +225,19 @@ impl CompatSettings {
             self.fsync = over.fsync;
         }
         for o in &over.dll_overrides {
-            match self.dll_overrides.iter_mut().find(|d| d.dll == o.dll) {
-                Some(existing) => existing.mode = o.mode,
+            // DLL names are case-insensitive (apply drops
+            // case-variant duplicates): a profile override for
+            // GDLL0 must replace the global gdll0, not ride
+            // behind it and be dropped as the duplicate.
+            match self
+                .dll_overrides
+                .iter_mut()
+                .find(|d| d.dll.eq_ignore_ascii_case(&o.dll))
+            {
+                Some(existing) => {
+                    existing.dll = o.dll.clone();
+                    existing.mode = o.mode;
+                }
                 None => self.dll_overrides.push(o.clone()),
             }
         }
@@ -237,6 +248,36 @@ impl CompatSettings {
             }
         }
         self.args.extend(over.args.iter().cloned());
+        // Each layer validates alone, but the resolved union
+        // can exceed the caps apply enforces: trim here,
+        // dropping earliest global entries, so the specific
+        // profile entries survive instead of being truncated
+        // behind global ones at apply time.
+        while self.env.len() > MAX_PROFILE_ENV {
+            let pos = self
+                .env
+                .iter()
+                .position(|(k, _)| !over.env.iter().any(|(ok, _)| ok == k))
+                .unwrap_or(0);
+            self.env.remove(pos);
+        }
+        while self.dll_overrides.len() > MAX_PROFILE_DLL_OVERRIDES {
+            let pos = self
+                .dll_overrides
+                .iter()
+                .position(|d| {
+                    !over
+                        .dll_overrides
+                        .iter()
+                        .any(|o| o.dll.eq_ignore_ascii_case(&d.dll))
+                })
+                .unwrap_or(0);
+            self.dll_overrides.remove(pos);
+        }
+        if self.args.len() > MAX_PROFILE_ARGS {
+            let excess = self.args.len() - MAX_PROFILE_ARGS;
+            self.args.drain(..excess);
+        }
         if over.windows_version.is_some() {
             self.windows_version = over.windows_version;
         }
@@ -1505,5 +1546,75 @@ mod tests {
             1
         );
         assert!(notes.iter().any(|n| n.contains("duplicate")), "{notes:?}");
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_overlay_caps_keep_profile_entries() {
+        // Global and profile each validate alone, but the
+        // resolved union exceeds every cap: profile entries
+        // (the specific ones) must survive, not be truncated
+        // behind global entries at apply time.
+        let mut store = ProfileStore::new();
+        store.global.env = (0..MAX_PROFILE_ENV)
+            .map(|i| (format!("GLOBAL_KEY_{i}"), "g".into()))
+            .collect();
+        store.global.dll_overrides = (0..MAX_PROFILE_DLL_OVERRIDES)
+            .map(|i| DllOverride {
+                dll: format!("gdll{i}"),
+                mode: DllMode::Builtin,
+            })
+            .collect();
+        store.global.args = (0..MAX_PROFILE_ARGS)
+            .map(|i| format!("--global-{i}"))
+            .collect();
+        store
+            .add(AppProfile {
+                id: "game".into(),
+                name: "Game".into(),
+                matcher: ProfileMatch::FileName("game.exe".into()),
+                settings: CompatSettings {
+                    env: vec![("PROFILE_KEY".into(), "p".into())],
+                    dll_overrides: vec![
+                        DllOverride {
+                            dll: "pdll".into(),
+                            mode: DllMode::Native,
+                        },
+                        // Case-variant of a global override: the
+                        // profile mode must win, not be dropped
+                        // as a duplicate at apply time.
+                        DllOverride {
+                            dll: "GDLL0".into(),
+                            mode: DllMode::Native,
+                        },
+                    ],
+                    args: vec!["--profile-arg".into()],
+                    ..Default::default()
+                },
+                notes: String::new(),
+            })
+            .unwrap();
+        let resolved = store.resolve(Path::new("/games/game.exe"));
+        assert!(resolved.settings.env.len() <= MAX_PROFILE_ENV);
+        assert!(resolved
+            .settings
+            .env
+            .iter()
+            .any(|(k, _)| k == "PROFILE_KEY"));
+        assert!(resolved.settings.dll_overrides.len() <= MAX_PROFILE_DLL_OVERRIDES);
+        assert!(resolved
+            .settings
+            .dll_overrides
+            .iter()
+            .any(|d| d.dll.eq_ignore_ascii_case("pdll")));
+        let gdll0: Vec<_> = resolved
+            .settings
+            .dll_overrides
+            .iter()
+            .filter(|d| d.dll.eq_ignore_ascii_case("gdll0"))
+            .collect();
+        assert_eq!(gdll0.len(), 1);
+        assert_eq!(gdll0[0].mode, DllMode::Native);
+        assert!(resolved.settings.args.len() <= MAX_PROFILE_ARGS);
+        assert!(resolved.settings.args.iter().any(|a| a == "--profile-arg"));
     }
 }

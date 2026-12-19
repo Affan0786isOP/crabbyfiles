@@ -575,6 +575,7 @@ mod tests {
             b[e + 8..e + 12].copy_from_slice(&l1_size.to_be_bytes());
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
+            b[e + 16..e + 20].copy_from_slice(&1_700_000_000u32.to_be_bytes()); // date_sec
             b[e + 40..e + 42].copy_from_slice(format!("s{s}").as_bytes());
             b[e + 42..e + 46].copy_from_slice(b"snap");
         }

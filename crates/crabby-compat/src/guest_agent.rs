@@ -438,8 +438,9 @@ fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> 
         c.is_control()
             || matches!(
                 c,
-                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}'
+                '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
             )
     }) {
         return Err(format!(
@@ -514,6 +515,17 @@ pub(crate) fn check_drag_name(name: &str) -> Result<(), String> {
         .unwrap_or(name)
         .trim_end_matches([' ', '.'])
         .to_ascii_uppercase();
+    // Superscript digits are device digits too on modern
+    // Win32: COM\u{b9} and LPT\u{b2} name the same devices.
+    let stem: String = stem
+        .chars()
+        .map(|c| match c {
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            other => other,
+        })
+        .collect();
     let reserved = matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
@@ -1307,6 +1319,9 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             caps,
         } => {
             check_text("agent name", agent_name, MAX_NAME_BYTES)?;
+            if agent_name.is_empty() {
+                return Err("agent name is empty".into());
+            }
             body.extend_from_slice(&version.to_le_bytes());
             body.extend_from_slice(&caps.to_le_bytes());
             put_str(&mut body, agent_name);
@@ -1535,11 +1550,19 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
     };
     let kind = r.u8()?;
     let msg = match kind {
-        1 => AgentMessage::Hello {
-            version: r.u16()?,
-            caps: r.u32()?,
-            agent_name: r.text("agent name", MAX_NAME_BYTES)?,
-        },
+        1 => {
+            let version = r.u16()?;
+            let caps = r.u32()?;
+            let agent_name = r.text("agent name", MAX_NAME_BYTES)?;
+            if agent_name.is_empty() {
+                return Err("agent name is empty".into());
+            }
+            AgentMessage::Hello {
+                version,
+                caps,
+                agent_name,
+            }
+        }
         2 => {
             let version = r.u16()?;
             let caps = r.u32()?;
@@ -2048,6 +2071,16 @@ impl AgentSession {
                         ));
                     }
                     self.negotiated_caps = caps & caps::KNOWN;
+                    // Dependent caps without their parent are
+                    // unusable (resume needs transfer, window
+                    // control needs announced windows): never
+                    // advertise them as negotiated.
+                    if self.negotiated_caps & caps::FILE_TRANSFER == 0 {
+                        self.negotiated_caps &= !caps::FILE_RESUME;
+                    }
+                    if self.negotiated_caps & caps::WINDOWS == 0 {
+                        self.negotiated_caps &= !caps::WINDOW_CONTROL;
+                    }
                     self.state = SessionState::Ready;
                     Ok(Some(AgentMessage::HelloAck {
                         version: PROTOCOL_VERSION,
@@ -2113,10 +2146,12 @@ impl AgentSession {
                     }
                     AgentMessage::Clipboard {
                         guest_to_host,
-                        format,
                         data,
+                        ..
                     } => {
-                        check_clipboard_payload(*format, data)?;
+                        // Payload shape already validated by the
+                        // encode_message re-check above; do not
+                        // inflate a clipboard PNG a second time.
                         self.require_cap(caps::CLIPBOARD, "clipboard")?;
                         if !guest_to_host {
                             return Err(
@@ -4486,5 +4521,57 @@ mod proof_kc_tests {
         assert!(session
             .note_file_offer_sent(0, 5, &FileTransferPolicy::permissive())
             .is_err());
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_cap_dependencies_and_text_spoof_refused() {
+        // FILE_RESUME without FILE_TRANSFER and WINDOW_CONTROL
+        // without WINDOWS are unusable capabilities: the ack
+        // must not advertise them as negotiated.
+        let policy = crate::vm::ClipboardPolicy {
+            enabled: true,
+            host_to_guest: true,
+            guest_to_host: true,
+            max_bytes: 1024,
+        };
+        for caps_in in [caps::FILE_RESUME, caps::WINDOW_CONTROL] {
+            let mut session = AgentSession::new();
+            let hello = AgentMessage::Hello {
+                version: PROTOCOL_VERSION,
+                agent_name: "agent".into(),
+                caps: caps_in,
+            };
+            let ack = session
+                .accept(&hello, &policy, &FileTransferPolicy::disabled())
+                .unwrap()
+                .unwrap();
+            match ack {
+                AgentMessage::HelloAck { caps, .. } => {
+                    assert_eq!(caps & caps_in, 0, "dependent cap advertised alone")
+                }
+                other => panic!("expected hello-ack, got {other:?}"),
+            }
+            assert_eq!(session.negotiated_caps() & caps_in, 0);
+        }
+        // Zero-width / word-joiner / Arabic letter mark spoof
+        // titles like bidi controls do.
+        for evil in ["App\u{200b}", "App\u{2060}", "App\u{61c}", "App\u{00ad}"] {
+            let bad = AgentMessage::WindowOpened {
+                id: 1,
+                title: evil.into(),
+            };
+            assert!(encode_message(&bad).is_err(), "spoof title {evil:?}");
+        }
+        // Empty agent name and reserved superscript device
+        // names (COM¹/LPT² are reserved on modern Win32).
+        let bad = AgentMessage::Hello {
+            version: PROTOCOL_VERSION,
+            agent_name: String::new(),
+            caps: 0,
+        };
+        assert!(encode_message(&bad).is_err(), "empty agent name");
+        for name in ["COM\u{b9}.txt", "lpt\u{b2}", "CONIN$.txt"] {
+            assert!(validate_drag_names(&[name.to_string()]).is_err(), "{name}");
+        }
     }
 }
