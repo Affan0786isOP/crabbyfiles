@@ -46,6 +46,19 @@ pub const DEFAULT_FULL_THRESHOLD_PERMILLE: u32 = 600;
 /// Gap (cells) across which two spans on a row still merge:
 /// repainting ≤8 clean cells beats a second draw call.
 pub const DEFAULT_GAP_MERGE: usize = 8;
+/// Hard ceiling on coalesced rects: past this many disjoint
+/// rects a frame is reported [`FramePlan::Full`] instead of
+/// merging. Without it, a maximal grid scattered with dirty
+/// cells coalesces to ~500k rects and any pairwise merging is
+/// cubic — a hang, not a plan. 8k rects is already far past
+/// the point where rects beat one full repaint.
+pub const MAX_PLAN_RECTS: usize = 8192;
+/// Most dirty cells [`estimate_plan`] will scatter through a
+/// tracker; past this the estimate is `full` directly (that
+/// many scattered cells coalesce past [`MAX_PLAN_RECTS`] or
+/// the coverage threshold on any grid that can hold them,
+/// and simulating them cell-by-cell is the expensive part).
+pub const MAX_ESTIMATE_CELLS: usize = 262_144;
 
 /// An axis-aligned cell rectangle, half-open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -386,6 +399,14 @@ impl DamageTracker {
         if rects.is_empty() && scroll.is_none() {
             return FramePlan::Clean;
         }
+        // Rect-count ceiling: past this, merging is both
+        // pointless (a full repaint is cheaper than thousands
+        // of draw calls) and — done pairwise — cubic. Report
+        // Full before any merging work happens.
+        if rects.len() > MAX_PLAN_RECTS {
+            self.full_frames = self.full_frames.saturating_add(1);
+            return FramePlan::Full;
+        }
         // Coverage test: rects covering most of the grid are a
         // full repaint wearing a costume.
         let grid_area = (self.cols as u64).saturating_mul(self.rows as u64);
@@ -412,8 +433,16 @@ impl DamageTracker {
     /// merge of identical x-ranges on consecutive rows.
     fn coalesce(&self) -> Vec<DamageRect> {
         let mut rects: Vec<DamageRect> = Vec::new();
+        // Rects ending on the previous row, keyed by x-range:
+        // only those can extend vertically. (Scanning every
+        // rect so far per span is O(R^2) — ~500k rects on a
+        // maximal scattered grid made that a hang too.)
+        // Sorted by x-range (merged spans come out sorted), so
+        // lookup is a binary search, no hashing per span.
+        let mut prev_row: Vec<((usize, usize), usize)> = Vec::new();
         for (y, spans) in self.spans.iter().enumerate() {
             if spans.is_empty() {
+                prev_row.clear();
                 continue;
             }
             let mut sorted = spans.clone();
@@ -427,28 +456,56 @@ impl DamageTracker {
                     _ => merged.push((x0, x1)),
                 }
             }
+            let mut this_row: Vec<((usize, usize), usize)> = Vec::with_capacity(merged.len());
             for (x0, x1) in merged {
                 // Extend a rect from the row above with the
                 // same x-range.
-                if let Some(rect) = rects
-                    .iter_mut()
-                    .rev()
-                    .find(|r| r.x == x0 && r.right() == x1 && r.bottom() == y)
-                {
-                    rect.h += 1;
-                } else {
-                    rects.push(DamageRect::new(x0, y, x1 - x0, 1));
-                }
+                let found = prev_row
+                    .binary_search_by_key(&(x0, x1), |(range, _)| *range)
+                    .ok()
+                    .map(|pos| prev_row[pos].1)
+                    .filter(|&index| rects[index].bottom() == y);
+                let index = match found {
+                    Some(index) => {
+                        rects[index].h += 1;
+                        index
+                    }
+                    None => {
+                        rects.push(DamageRect::new(x0, y, x1 - x0, 1));
+                        rects.len() - 1
+                    }
+                };
+                this_row.push(((x0, x1), index));
             }
+            prev_row = this_row;
         }
         rects.sort_by_key(|r| (r.y, r.x));
         rects
     }
 }
 
-/// Merge cheapest pairs (least extra area) until within budget.
+/// Merge pairs until within budget. Cheapest-pair merging
+/// (least extra area) is O(R^2) per merge, O(R^3) overall, so
+/// it only runs once the count is small; above that, sorted
+/// adjacent pairs merge in halving passes (O(R log R) total).
+/// Callers additionally ceiling the input (see
+/// [`MAX_PLAN_RECTS`]), so this never sees a maximal grid's
+/// worth of rects from `plan_frame`.
 fn cap_rects(mut rects: Vec<DamageRect>, max: usize) -> Vec<DamageRect> {
     while rects.len() > max && rects.len() > 1 {
+        if rects.len() > 256.max(max) {
+            rects.sort_by_key(|r| (r.y, r.x));
+            let mut merged = Vec::with_capacity(rects.len().div_ceil(2));
+            let mut chunks = rects.chunks_exact(2);
+            for pair in &mut chunks {
+                merged.push(pair[0].union(pair[1]));
+            }
+            if let Some(&last) = chunks.remainder().first() {
+                merged.push(last);
+            }
+            rects = merged;
+            continue;
+        }
         let mut best: Option<(u64, usize, usize)> = None;
         for i in 0..rects.len() {
             for j in i + 1..rects.len() {
@@ -482,6 +539,11 @@ pub fn estimate_plan(cols: usize, rows: usize, dirty_cells: usize) -> (String, u
     let _ = tracker.plan_frame(); // consume initial full
     let total = cols.saturating_mul(rows);
     let n = dirty_cells.min(total);
+    if n > MAX_ESTIMATE_CELLS {
+        // See MAX_ESTIMATE_CELLS: simulating the scatter is
+        // the hang; the plan at this density is Full.
+        return ("full".to_string(), total as u64, 0);
+    }
     for i in 0..n {
         // Deterministic pseudo-scatter.
         let hash = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
@@ -664,6 +726,37 @@ mod tests {
         assert_eq!(empty.plan_frame(), FramePlan::Clean);
         empty.mark_cell(0, 0);
         assert_eq!(empty.plan_frame(), FramePlan::Clean);
+    }
+
+    #[test]
+    fn scattered_maximal_grid_falls_back_to_full_fast() {
+        // Regression (Glint review): estimate_damage(4096,
+        // 4096, 524288) coalesced to ~524k rects and pairwise
+        // cap merging was cubic. Both entry points must now
+        // report Full without the merging work.
+        assert_eq!(estimate_plan(4096, 4096, 524_288).0, "full");
+        let mut t = DamageTracker::new(4096, 4096);
+        let _ = t.plan_frame();
+        // 128 isolated cells per row (gap 31 > gap_merge),
+        // x offset alternating by row so nothing merges
+        // vertically: ~524k disjoint rects if uncapped.
+        for y in 0..4096 {
+            let offset = (y % 2) * 16;
+            for i in 0..128 {
+                t.mark_cell(i * 32 + offset, y);
+            }
+        }
+        assert_eq!(t.plan_frame(), FramePlan::Full);
+    }
+
+    #[test]
+    fn cap_rects_bounds_large_inputs() {
+        // Direct cap check: 20k rects down to budget via the
+        // halving passes, no cubic cheapest-pair scan.
+        let rects: Vec<DamageRect> = (0..20_000)
+            .map(|i| DamageRect::new((i % 200) * 10, (i / 200) * 10, 1, 1))
+            .collect();
+        assert!(cap_rects(rects, 64).len() <= 64);
     }
 
     #[test]
