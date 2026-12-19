@@ -576,6 +576,10 @@ fn native_rows(module: &str) -> Vec<Row> {
                         settings_network::RowKind::Choice { options, selected } => {
                             RowKind::Choice { options, selected }
                         }
+                        settings_network::RowKind::Action { button } => RowKind::Button {
+                            label: button,
+                            danger: false,
+                        },
                     };
                     row(module, r.id, r.label, r.desc, kind)
                 })
@@ -1675,6 +1679,56 @@ fn backend_button(row: &Row) -> Option<Result<String, String>> {
         timeout: std::time::Duration::from_secs(secs),
     };
     let outcome: Option<String> = match row.id.as_str() {
+        "ext.network.network.wifi.scan" => Some(
+            match settings_network::scan_wifi_networks_with(&runner(15)) {
+                Ok(nets) if nets.is_empty() => "no networks found".to_string(),
+                Ok(nets) => {
+                    let shown: Vec<String> = nets
+                        .iter()
+                        .take(8)
+                        .map(|n| {
+                            format!(
+                                "{}{} ({}%, {})",
+                                n.ssid,
+                                if n.connected { " [connected]" } else { "" },
+                                n.signal_percent()
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "?".into()),
+                                n.security.as_str()
+                            )
+                        })
+                        .collect();
+                    format!("{} network(s): {}", nets.len(), shown.join(", "))
+                }
+                Err(outcome) => outcome.message,
+            },
+        ),
+        "ext.network.network.vpn.connect" => Some({
+            use crate::settings_network_backend as nb;
+            let tools = nb::NetTools::probe_path();
+            match nb::list_connections(&runner(15), tools) {
+                Ok(conns) => {
+                    let vpns: Vec<&nb::NmConnection> =
+                        conns.iter().filter(|c| c.is_vpn()).collect();
+                    if vpns.is_empty() {
+                        "no VPN profiles in NetworkManager".to_string()
+                    } else {
+                        let shown: Vec<String> = vpns
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "{}{}",
+                                    c.name,
+                                    if c.is_active() { " [active]" } else { "" }
+                                )
+                            })
+                            .collect();
+                        format!("VPN profiles: {}", shown.join(", "))
+                    }
+                }
+                Err(e) => format!("VPN check unavailable: {e}"),
+            }
+        }),
         "ext.power.power.session.sleep" => Some(
             settings_power::execute_session_action_with(
                 settings_power::SessionAction::Sleep,
@@ -1795,7 +1849,9 @@ fn backend_button(row: &Row) -> Option<Result<String, String>> {
 fn is_backend_button(id: &str) -> bool {
     matches!(
         id,
-        "ext.power.power.session.sleep"
+        "ext.network.network.wifi.scan"
+            | "ext.network.network.vpn.connect"
+            | "ext.power.power.session.sleep"
             | "ext.power.power.session.hibernate"
             | "ext.power.power.session.lock"
             | "ext.power.power.session.logout"
@@ -1896,6 +1952,69 @@ fn backend_write_suffix(row: &Row, value: &str) -> Option<String> {
                 &runner,
             )
             .message
+        }
+        "ext.network.network.ip.v4_mode" | "ext.network.network.ip.v6_mode" => {
+            use crate::settings_network_backend as nb;
+            let tools = nb::NetTools::probe_path();
+            let mode = settings_network::IpMode::from_str(value)?;
+            let snap = settings_network::snapshot();
+            let conns = nb::list_connections(&runner, tools).unwrap_or_default();
+            let default_iface = snap.default_gateway_v4.as_ref().map(|(i, _)| i.clone());
+            match nb::pick_target_connection(&conns, default_iface.as_deref()) {
+                Some(target) => {
+                    match nb::plan_ip_mode(tools, &target.name, row.id.contains("v6"), mode) {
+                        Ok(plan) => nb::execute_net_plan(&runner, &plan, true)
+                            .suffix()
+                            .trim()
+                            .trim_start_matches('(')
+                            .trim_end_matches(')')
+                            .to_string(),
+                        Err(reason) => format!("stored; {reason}"),
+                    }
+                }
+                None => "stored; no active connection to apply IP assignment to".into(),
+            }
+        }
+        "ext.network.network.metered_default" => {
+            use crate::settings_network_backend as nb;
+            let tools = nb::NetTools::probe_path();
+            let snap = settings_network::snapshot();
+            let conns = nb::list_connections(&runner, tools).unwrap_or_default();
+            let default_iface = snap.default_gateway_v4.as_ref().map(|(i, _)| i.clone());
+            match nb::pick_target_connection(&conns, default_iface.as_deref()) {
+                Some(target) => match nb::plan_metered(tools, &target.name, on) {
+                    Ok(plan) => nb::execute_net_plan(&runner, &plan, true)
+                        .suffix()
+                        .trim()
+                        .trim_start_matches('(')
+                        .trim_end_matches(')')
+                        .to_string(),
+                    Err(reason) => format!("stored; {reason}"),
+                },
+                None => "stored; no active connection to mark metered".into(),
+            }
+        }
+        "ext.network.network.hotspot.enabled" => {
+            use crate::settings_network_backend as nb;
+            if on {
+                "stored; secured hotspot needs a transient password, never stored".into()
+            } else {
+                let tools = nb::NetTools::probe_path();
+                match nb::plan_hotspot(
+                    tools,
+                    &settings_network::HotspotSettings::default(),
+                    None,
+                    None,
+                ) {
+                    Ok(plan) => nb::execute_net_plan(&runner, &plan, true)
+                        .suffix()
+                        .trim()
+                        .trim_start_matches('(')
+                        .trim_end_matches(')')
+                        .to_string(),
+                    Err(reason) => format!("stored; {reason}"),
+                }
+            }
         }
         "ext.gaming.gaming.game_mode.enabled" => {
             let mut cfg = settings_gaming::GameModeSettings::default();
@@ -1999,6 +2118,10 @@ fn is_backend_write(id: &str) -> bool {
             | "ext.network.network.dns.mode"
             | "ext.network.network.firewall.enabled"
             | "ext.network.network.firewall.profile"
+            | "ext.network.network.ip.v4_mode"
+            | "ext.network.network.ip.v6_mode"
+            | "ext.network.network.metered_default"
+            | "ext.network.network.hotspot.enabled"
             | "ext.gaming.gaming.game_mode.enabled"
             | "ext.sound.sound.mono_audio"
             | "ext.sound.sound.spatial"
@@ -2253,6 +2376,32 @@ mod tests {
                 "{} row ids must be ext-prefixed",
                 page.module
             );
+        }
+    }
+
+    #[test]
+    fn network_page_has_scan_and_vpn_backend_buttons() {
+        let page = page_for_module("network").unwrap();
+        let rows = module_rows_with(page, &Config::new());
+        for (id, label) in [
+            ("ext.network.network.wifi.scan", "Scan"),
+            ("ext.network.network.vpn.connect", "Check"),
+        ] {
+            let row = rows.iter().find(|r| r.id == id).expect(id);
+            assert!(
+                matches!(&row.kind, RowKind::Button { label: l, .. } if l == label),
+                "{id}: {:?}",
+                row.kind
+            );
+            assert!(is_backend_button(id), "{id}");
+        }
+        for id in [
+            "ext.network.network.ip.v4_mode",
+            "ext.network.network.ip.v6_mode",
+            "ext.network.network.metered_default",
+            "ext.network.network.hotspot.enabled",
+        ] {
+            assert!(is_backend_write(id), "{id}");
         }
     }
 

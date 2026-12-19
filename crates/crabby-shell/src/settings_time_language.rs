@@ -4412,3 +4412,459 @@ mod tests {
         assert!(s.is_valid(), "{:?}", s.validate());
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: apply time & language settings to the host
+// ---------------------------------------------------------------------
+//
+// Linux: `timedatectl` (timezone/NTP; polkit decides, failure is
+// reported, never sudo), GNOME clock gsettings with read-back,
+// `localectl set-locale`, GNOME input-sources for layouts.
+// Windows: `tzutil` with an IANA->Windows zone mapping (unmapped
+// zones refused, not guessed), HKCU International formats.
+// macOS: NSGlobalDomain language/locale/units defaults; timezone
+// and NTP need administrator (`systemsetup`) and are refused.
+// Setting the clock by hand is privileged everywhere: refused.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+/// IANA zone -> Windows zone id for `tzutil /s`. Common zones only;
+/// anything else is refused rather than approximated.
+pub fn windows_timezone_name(iana: &str) -> Option<&'static str> {
+    Some(match iana {
+        "UTC" | "Etc/UTC" => "UTC",
+        "America/New_York" => "Eastern Standard Time",
+        "America/Chicago" => "Central Standard Time",
+        "America/Denver" => "Mountain Standard Time",
+        "America/Phoenix" => "US Mountain Standard Time",
+        "America/Los_Angeles" => "Pacific Standard Time",
+        "America/Anchorage" => "Alaskan Standard Time",
+        "Pacific/Honolulu" => "Hawaiian Standard Time",
+        "America/Toronto" => "Eastern Standard Time",
+        "America/Mexico_City" => "Central Standard Time (Mexico)",
+        "America/Sao_Paulo" => "E. South America Standard Time",
+        "Europe/London" => "GMT Standard Time",
+        "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome" => {
+            "W. Europe Standard Time"
+        }
+        "Europe/Moscow" => "Russian Standard Time",
+        "Europe/Istanbul" => "Turkey Standard Time",
+        "Africa/Cairo" => "Egypt Standard Time",
+        "Africa/Lagos" => "W. Central Africa Standard Time",
+        "Asia/Dubai" => "Arabian Standard Time",
+        "Asia/Karachi" => "Pakistan Standard Time",
+        "Asia/Kolkata" | "Asia/Calcutta" => "India Standard Time",
+        "Asia/Dhaka" => "Bangladesh Standard Time",
+        "Asia/Bangkok" => "SE Asia Standard Time",
+        "Asia/Singapore" => "Singapore Standard Time",
+        "Asia/Shanghai" => "China Standard Time",
+        "Asia/Tokyo" => "Tokyo Standard Time",
+        "Asia/Seoul" => "Korea Standard Time",
+        "Australia/Sydney" => "AUS Eastern Standard Time",
+        "Australia/Perth" => "W. Australia Standard Time",
+        "Pacific/Auckland" => "New Zealand Standard Time",
+        _ => return None,
+    })
+}
+
+/// `en-US` -> `en_US.UTF-8` for localectl.
+pub fn posix_locale(code: &str) -> Option<String> {
+    let (lang, region) = code.split_once('-')?;
+    if lang.len() == 2
+        && region.len() == 2
+        && lang.bytes().all(|b| b.is_ascii_lowercase())
+        && region.bytes().all(|b| b.is_ascii_uppercase())
+    {
+        Some(format!("{lang}_{region}.UTF-8"))
+    } else {
+        None
+    }
+}
+
+fn first_weekday_windows(w: Weekday) -> u32 {
+    // HKCU International iFirstDayOfWeek: 0 = Monday .. 6 = Sunday.
+    match w {
+        Weekday::Monday => 0,
+        Weekday::Tuesday => 1,
+        Weekday::Wednesday => 2,
+        Weekday::Thursday => 3,
+        Weekday::Friday => 4,
+        Weekday::Saturday => 5,
+        Weekday::Sunday => 6,
+    }
+}
+
+pub fn apply_time_language_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &TimeLanguageSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let t = &s.time;
+    match os {
+        OsKind::Linux => {
+            if valid_timezone(&t.timezone) {
+                a.command(
+                    runner,
+                    "time zone",
+                    &["timedatectl", "set-timezone", &t.timezone],
+                );
+            } else {
+                a.leg_refused("time zone", "not a valid IANA zone name");
+            }
+            a.command(
+                runner,
+                "network time",
+                &[
+                    "timedatectl",
+                    "set-ntp",
+                    if t.sync == ClockSync::Automatic {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ],
+            );
+            a.gsettings_bool(
+                runner,
+                "automatic time zone",
+                "org.gnome.desktop.datetime",
+                "automatic-timezone",
+                t.auto_timezone,
+            );
+            let iface = "org.gnome.desktop.interface";
+            a.gsettings(
+                runner,
+                "clock format",
+                iface,
+                "clock-format",
+                match t.hour_cycle {
+                    HourCycle::H12 => "12h",
+                    HourCycle::H24 => "24h",
+                },
+            );
+            a.gsettings_bool(
+                runner,
+                "show seconds",
+                iface,
+                "clock-show-seconds",
+                t.show_seconds,
+            );
+            a.gsettings_bool(
+                runner,
+                "show weekday",
+                iface,
+                "clock-show-weekday",
+                t.show_weekday,
+            );
+            match s
+                .language
+                .preferred
+                .first()
+                .and_then(|l| posix_locale(l.code()))
+            {
+                Some(lang) => {
+                    let arg = format!("LANG={lang}");
+                    a.command(runner, "system locale", &["localectl", "set-locale", &arg]);
+                }
+                None => a.leg_refused("system locale", "no mappable preferred language"),
+            }
+            // Keyboard layouts as GNOME input sources.
+            let layouts: Vec<&str> = s
+                .keyboard
+                .layouts
+                .iter()
+                .map(|l| l.as_str())
+                .filter(|l| valid_host_token(l))
+                .collect();
+            if layouts.is_empty() {
+                a.leg_refused("keyboard layouts", "no safe layout ids");
+            } else {
+                let sources = format!(
+                    "[{}]",
+                    layouts
+                        .iter()
+                        .map(|l| format!("('xkb', '{l}')"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                a.gsettings(
+                    runner,
+                    "keyboard layouts",
+                    "org.gnome.desktop.input-sources",
+                    "sources",
+                    &sources,
+                );
+            }
+            a.gsettings(
+                runner,
+                "layout switch shortcut",
+                "org.gnome.desktop.input-sources",
+                "xkb-options",
+                match s.keyboard.switch_shortcut {
+                    LayoutSwitchShortcut::None => "[]",
+                    LayoutSwitchShortcut::SuperSpace => "['grp:win_space_toggle']",
+                    LayoutSwitchShortcut::AltShift => "['grp:alt_shift_toggle']",
+                    LayoutSwitchShortcut::CtrlShift => "['grp:ctrl_shift_toggle']",
+                    LayoutSwitchShortcut::CapsLock => "['grp:caps_toggle']",
+                },
+            );
+            a.leg_refused(
+                "region units/paper",
+                "Linux units follow the locale; no separate stock setting",
+            );
+            if s.language.apply_to_login {
+                a.leg_refused(
+                    "apply language to login screen",
+                    "login-screen locale is a system setting (administrator)",
+                );
+            }
+        }
+        OsKind::Windows => {
+            match windows_timezone_name(&t.timezone) {
+                Some(zone) => a.command(runner, "time zone", &["tzutil", "/s", zone]),
+                None => a.leg_refused(
+                    "time zone",
+                    "no Windows zone mapping for this IANA zone; not approximated",
+                ),
+            }
+            let intl = r"HKCU\Control Panel\International";
+            a.reg_string(
+                runner,
+                "short date format",
+                intl,
+                "sShortDate",
+                match t.date_format {
+                    DateFormat::Iso => "yyyy-MM-dd",
+                    DateFormat::MonthDayYear => "M/d/yyyy",
+                    DateFormat::DayMonthYear => "dd/MM/yyyy",
+                    DateFormat::YearMonthDay => "yyyy/MM/dd",
+                    DateFormat::Long => "dd MMM yyyy",
+                },
+            );
+            a.reg_string(
+                runner,
+                "time format",
+                intl,
+                "sTimeFormat",
+                match (t.hour_cycle, t.show_seconds) {
+                    (HourCycle::H12, true) => "h:mm:ss tt",
+                    (HourCycle::H12, false) => "h:mm tt",
+                    (HourCycle::H24, true) => "HH:mm:ss",
+                    (HourCycle::H24, false) => "HH:mm",
+                },
+            );
+            a.reg_string(
+                runner,
+                "first day of week",
+                intl,
+                "iFirstDayOfWeek",
+                &first_weekday_windows(t.first_weekday).to_string(),
+            );
+            a.reg_string(
+                runner,
+                "measurement units",
+                intl,
+                "iMeasure",
+                match s.region.units {
+                    MeasurementUnits::Metric => "0",
+                    MeasurementUnits::Imperial => "1",
+                },
+            );
+            if let Some(locale) = s.language.preferred.first() {
+                a.reg_string(runner, "locale name", intl, "LocaleName", locale.code());
+            }
+            a.leg_refused(
+                "network time",
+                "Windows Time service configuration needs administrator (w32tm)",
+            );
+            a.leg_refused(
+                "display language",
+                "Windows display language needs a language pack / Settings, no stock command",
+            );
+            a.leg_refused(
+                "keyboard layouts",
+                "Windows layouts need the language profile APIs, no stock command",
+            );
+            a.leg_refused(
+                "automatic time zone",
+                "tzautoupdate service switch is HKLM (administrator)",
+            );
+        }
+        OsKind::MacOs => {
+            let g = "NSGlobalDomain";
+            if !s.language.preferred.is_empty() {
+                let mut argv: Vec<&str> = vec!["defaults", "write", g, "AppleLanguages", "-array"];
+                let codes: Vec<&str> = s.language.preferred.iter().map(|l| l.code()).collect();
+                argv.extend(codes.iter().copied());
+                a.command(runner, "preferred languages", &argv);
+            }
+            a.defaults(
+                runner,
+                "locale",
+                g,
+                "AppleLocale",
+                "-string",
+                s.region.format_locale.code(),
+            );
+            a.defaults_bool(
+                runner,
+                "metric units",
+                g,
+                "AppleMetricUnits",
+                s.region.units == MeasurementUnits::Metric,
+            );
+            a.defaults(
+                runner,
+                "measurement units",
+                g,
+                "AppleMeasurementUnits",
+                "-string",
+                match s.region.units {
+                    MeasurementUnits::Metric => "Centimeters",
+                    MeasurementUnits::Imperial => "Inches",
+                },
+            );
+            a.defaults(
+                runner,
+                "temperature unit",
+                g,
+                "AppleTemperatureUnit",
+                "-string",
+                match s.region.temperature {
+                    TemperatureUnit::Celsius => "Celsius",
+                    TemperatureUnit::Fahrenheit => "Fahrenheit",
+                },
+            );
+            a.defaults_bool(
+                runner,
+                "show seconds",
+                "com.apple.menuextra.clock",
+                "ShowSeconds",
+                t.show_seconds,
+            );
+            a.defaults_bool(
+                runner,
+                "24-hour clock",
+                g,
+                "AppleICUForce24HourTime",
+                t.hour_cycle == HourCycle::H24,
+            );
+            a.leg_refused("time zone", "systemsetup -settimezone needs administrator");
+            a.leg_refused(
+                "network time",
+                "systemsetup -setusingnetworktime needs administrator",
+            );
+            a.leg_refused(
+                "keyboard layouts",
+                "macOS input sources are a plist of source dicts; not rewritten",
+            );
+            a.leg_refused("paper size", "default paper is per-printer on macOS");
+        }
+        OsKind::Other => {
+            a.leg_refused("time & language", "no host backend known for this OS");
+        }
+    }
+    if t.manual_datetime.is_some() && os != OsKind::Other {
+        a.leg_refused(
+            "manual date/time",
+            "setting the system clock is privileged on every OS; never sudo",
+        );
+    }
+    a.finish("Time & language")
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn zone_and_locale_mapping() {
+        assert_eq!(
+            windows_timezone_name("Asia/Kolkata"),
+            Some("India Standard Time")
+        );
+        assert_eq!(
+            windows_timezone_name("America/New_York"),
+            Some("Eastern Standard Time")
+        );
+        assert_eq!(windows_timezone_name("Mars/Olympus"), None);
+        assert_eq!(posix_locale("en-US").as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(posix_locale("english"), None);
+    }
+
+    #[test]
+    fn linux_time_legs() {
+        let mut s = TimeLanguageSettings::default();
+        s.time.timezone = "Asia/Kolkata".into();
+        let probe = apply_time_language_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a == &vec!["timedatectl", "set-timezone", "Asia/Kolkata"]));
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" && argv[0] == "gsettings" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            } else {
+                let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+                mock = mock.on(&refs, CommandOutput::ok(""));
+            }
+        }
+        let out = apply_time_language_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 8, "{}", out.message);
+    }
+
+    #[test]
+    fn windows_mac_and_manual_clock_refusals() {
+        let mut s = TimeLanguageSettings::default();
+        s.time.timezone = "Asia/Kolkata".into();
+        s.time.manual_datetime = Some(ManualDateTime {
+            year: 2026,
+            month: 12,
+            day: 18,
+            hour: 19,
+            minute: 0,
+            second: 0,
+        });
+        let mock = MockRunner::new().on(
+            &["tzutil", "/s", "India Standard Time"],
+            CommandOutput::ok(""),
+        );
+        let out = apply_time_language_with(&mock, OsKind::Windows, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.message.contains("manual date/time"), "{}", out.message);
+        assert!(out.message.contains("network time"), "{}", out.message);
+
+        s.time.timezone = "Mars/Olympus".into();
+        let out = apply_time_language_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(
+            out.message.contains("no Windows zone mapping"),
+            "{}",
+            out.message
+        );
+        assert!(out.attempted.iter().all(|a| a[0] != "tzutil"));
+
+        let out = apply_time_language_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(
+            out.message.contains("needs administrator"),
+            "{}",
+            out.message
+        );
+
+        let out = apply_time_language_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}

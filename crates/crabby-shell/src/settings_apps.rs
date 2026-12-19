@@ -2637,3 +2637,445 @@ Exec=browser --new-window
         assert!(report.warnings.iter().any(|w| w.contains("org.ghost.app")));
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: default apps, startup entries, uninstall
+// ---------------------------------------------------------------------
+//
+// Linux: `xdg-mime default` (mime + extension-via-mime-table),
+// `xdg-settings` for the web browser / URL schemes. Windows:
+// default-app UserChoice values are hash-protected, so defaults
+// are refused by name; startup entries go through the HKCU Run key
+// (the real mechanism), uninstall through winget when the app
+// source says so. macOS: `duti` when installed (absent = honest
+// failure), startup/uninstall refused (Login Items / bundle
+// removal are not argv operations Crabby fakes). Uninstall only
+// executes a plan the user already confirmed by typing the name,
+// and only for Flatpak (Linux) / winget-sourced (Windows) apps;
+// system apps stay protected at every layer.
+
+use crate::settings_backends::{
+    valid_desktop_id, valid_host_token, CommandRunner, HostApply, HostOutcome,
+};
+use crate::settings_personalization::OsKind;
+
+/// Common extension -> MIME type for `xdg-mime default`. Unknown
+/// extensions are refused, not guessed.
+pub fn mime_for_extension(ext: &str) -> Option<&'static str> {
+    Some(
+        match ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "txt" | "log" | "md" => "text/plain",
+            "html" | "htm" => "text/html",
+            "pdf" => "application/pdf",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "svg" => "image/svg+xml",
+            "webp" => "image/webp",
+            "mp3" => "audio/mpeg",
+            "flac" => "audio/flac",
+            "ogg" => "audio/ogg",
+            "wav" => "audio/wav",
+            "mp4" => "video/mp4",
+            "mkv" => "video/x-matroska",
+            "webm" => "video/webm",
+            "zip" => "application/zip",
+            "tar" => "application/x-tar",
+            "gz" => "application/gzip",
+            "json" => "application/json",
+            "csv" => "text/csv",
+            "doc" => "application/msword",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xls" => "application/vnd.ms-excel",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ppt" => "application/vnd.ms-powerpoint",
+            "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            _ => return None,
+        },
+    )
+}
+
+pub fn apply_default_apps_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    defaults: &DefaultApps,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let assignments = defaults.assignments();
+    if assignments.is_empty() {
+        a.leg_refused("default apps", "no assignments to apply");
+        return a.finish("Default apps");
+    }
+    for asn in &assignments {
+        let label = format!("default {} {} -> {}", asn.kind.label(), asn.key, asn.app_id);
+        match os {
+            OsKind::Linux => {
+                if !valid_desktop_id(&asn.app_id) {
+                    a.leg_refused(&label, "app id is not a valid desktop id");
+                    continue;
+                }
+                match asn.kind {
+                    DefaultKind::MimeType => {
+                        a.command(
+                            runner,
+                            &label,
+                            &["xdg-mime", "default", &asn.app_id, &asn.key],
+                        );
+                    }
+                    DefaultKind::Extension => match mime_for_extension(&asn.key) {
+                        Some(mime) => {
+                            a.command(runner, &label, &["xdg-mime", "default", &asn.app_id, mime])
+                        }
+                        None => a.leg_refused(&label, "no known MIME type for this extension"),
+                    },
+                    DefaultKind::Protocol => {
+                        if asn.key == "http" || asn.key == "https" {
+                            a.command(
+                                runner,
+                                &label,
+                                &["xdg-settings", "set", "default-web-browser", &asn.app_id],
+                            );
+                        } else if valid_host_token(&asn.key) {
+                            a.command(
+                                runner,
+                                &label,
+                                &[
+                                    "xdg-settings",
+                                    "set",
+                                    "default-url-scheme-handler",
+                                    &asn.key,
+                                    &asn.app_id,
+                                ],
+                            );
+                        } else {
+                            a.leg_refused(&label, "protocol is not a safe token");
+                        }
+                    }
+                }
+            }
+            OsKind::Windows => {
+                a.leg_refused(
+                    &label,
+                    "Windows UserChoice defaults are hash-protected; set them in Windows Settings",
+                );
+            }
+            OsKind::MacOs => {
+                // duti takes a bundle id; Crabby app ids that are
+                // not bundle-shaped are refused rather than passed
+                // through to fail obscurely.
+                if !asn.app_id.contains('.') || !valid_host_token(&asn.app_id) {
+                    a.leg_refused(&label, "app id is not a macOS bundle id");
+                    continue;
+                }
+                match asn.kind {
+                    DefaultKind::MimeType => a.command(
+                        runner,
+                        &label,
+                        &["duti", "-s", &asn.app_id, &asn.key, "all"],
+                    ),
+                    DefaultKind::Extension => {
+                        let ext = format!(".{}", asn.key.trim_start_matches('.'));
+                        a.command(runner, &label, &["duti", "-s", &asn.app_id, &ext, "all"]);
+                    }
+                    DefaultKind::Protocol => {
+                        a.command(runner, &label, &["duti", "-s", &asn.app_id, &asn.key])
+                    }
+                }
+            }
+            OsKind::Other => {
+                a.leg_refused(&label, "no host backend known for this OS");
+            }
+        }
+    }
+    a.finish("Default apps")
+}
+
+/// Read the host default for a MIME type (Linux `xdg-mime query`).
+/// `None` = no answer; never fabricated.
+pub fn read_host_default_app(runner: &dyn CommandRunner, os: OsKind, mime: &str) -> Option<String> {
+    if os != OsKind::Linux || !valid_host_token(&mime.replace('/', ".")) {
+        return None;
+    }
+    let owned: Vec<String> = ["xdg-mime", "query", "default", mime]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    match runner.run(&owned) {
+        Ok(out) if out.success => {
+            let v = out.stdout.trim().to_string();
+            if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn apply_startup_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    startup: &StartupApps,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    if startup.entries().is_empty() {
+        a.leg_refused("startup apps", "no startup entries to apply");
+        return a.finish("Startup apps");
+    }
+    for entry in startup.entries() {
+        let label = format!("startup {}", entry.name);
+        match os {
+            OsKind::Windows => {
+                let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+                if entry.enabled {
+                    if entry.command.is_empty()
+                        || entry.command.chars().any(|c| c.is_control())
+                        || !valid_host_token(&entry.id)
+                    {
+                        a.leg_refused(&label, "entry id/command is not safe for the Run key");
+                    } else {
+                        a.reg_string(runner, &label, run_key, &entry.id, &entry.command);
+                    }
+                } else if valid_host_token(&entry.id) {
+                    a.reg_delete(runner, &label, run_key, &entry.id);
+                } else {
+                    a.leg_refused(&label, "entry id is not a safe token");
+                }
+                if entry.delay_secs > 0 {
+                    a.leg_refused(
+                        &format!("{label} delay"),
+                        "the Run key has no delay; Crabby session applies it",
+                    );
+                }
+            }
+            OsKind::Linux => {
+                a.leg_refused(&label,
+                    "Linux autostart is a .desktop file in ~/.config/autostart, not an argv operation");
+            }
+            OsKind::MacOs => {
+                a.leg_refused(
+                    &label,
+                    "macOS Login Items are System-Settings controlled; not scripted around",
+                );
+            }
+            OsKind::Other => {
+                a.leg_refused(&label, "no host backend known for this OS");
+            }
+        }
+    }
+    a.finish("Startup apps")
+}
+
+/// Execute a user-confirmed uninstall plan through the package
+/// manager that owns the app. Anything else is refused: Crabby
+/// never deletes program files itself and never elevates.
+pub fn execute_uninstall_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    plan: &UninstallPlan,
+    app: &InstalledApp,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let label = format!("uninstall {}", plan.app_name);
+    if plan.state != PlanState::Confirmed {
+        a.leg_refused(
+            &label,
+            "plan is not confirmed (type the app name to confirm first)",
+        );
+        return a.finish("Uninstall");
+    }
+    if app.system || !app.uninstallable() {
+        a.leg_refused(&label, "system app is protected from uninstall");
+        return a.finish("Uninstall");
+    }
+    if plan.app_id != app.id {
+        a.leg_refused(&label, "plan does not match the app");
+        return a.finish("Uninstall");
+    }
+    match (os, app.source) {
+        (OsKind::Linux, InstallSource::Flatpak) => {
+            if valid_host_token(&app.id) {
+                a.command(
+                    runner,
+                    &label,
+                    &["flatpak", "uninstall", "--user", "-y", &app.id],
+                );
+            } else {
+                a.leg_refused(&label, "flatpak id is not a safe token");
+            }
+        }
+        (OsKind::Windows, InstallSource::CrabbyStore)
+        | (OsKind::Windows, InstallSource::Sideloaded) => {
+            if valid_host_token(&app.id) {
+                a.command(
+                    runner,
+                    &label,
+                    &[
+                        "winget",
+                        "uninstall",
+                        "--id",
+                        &app.id,
+                        "--exact",
+                        "--accept-source-agreements",
+                    ],
+                );
+            } else {
+                a.leg_refused(&label, "winget id is not a safe token");
+            }
+        }
+        _ => {
+            a.leg_refused(&label,
+                "no stock unprivileged uninstaller for this app source/OS; use the system package manager");
+        }
+    }
+    if plan.remove_data {
+        a.leg_refused(
+            "remove app data",
+            "package managers keep user data; Crabby does not delete it for you",
+        );
+    }
+    a.finish("Uninstall")
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    fn app(id: &str, source: InstallSource) -> InstalledApp {
+        InstalledApp {
+            id: id.into(),
+            name: "Demo".into(),
+            publisher: "Demo Co".into(),
+            version: "1.0".into(),
+            source,
+            size_bytes: 10,
+            data_bytes: 5,
+            cache_bytes: 1,
+            installed_unix: 0,
+            exec: "demo".into(),
+            icon: String::new(),
+            categories: Vec::new(),
+            mime_types: vec!["application/pdf".into()],
+            protocols: vec!["https".into()],
+            extensions: vec!["pdf".into()],
+            system: false,
+            update_version: None,
+        }
+    }
+
+    #[test]
+    fn linux_default_apps_via_xdg() {
+        let mut apps = InstalledApps::default();
+        apps.add(app("demo.desktop", InstallSource::User)).unwrap();
+        let mut defaults = DefaultApps::new();
+        defaults
+            .set_for_mime(&apps, "application/pdf", "demo.desktop")
+            .unwrap();
+        defaults
+            .set_for_extension(&apps, "pdf", "demo.desktop")
+            .unwrap();
+        defaults
+            .set_for_protocol(&apps, "https", "demo.desktop")
+            .unwrap();
+        let mock = MockRunner::new()
+            .on(
+                &["xdg-mime", "default", "demo.desktop", "application/pdf"],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &["xdg-settings", "set", "default-web-browser", "demo.desktop"],
+                CommandOutput::ok(""),
+            );
+        let out = apply_default_apps_with(&mock, OsKind::Linux, &defaults);
+        assert_eq!(out.status, HostStatus::Applied, "{}", out.message);
+        assert_eq!(out.applied_legs, 3);
+
+        let out = apply_default_apps_with(&MockRunner::new(), OsKind::Windows, &defaults);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.message.contains("hash-protected"), "{}", out.message);
+
+        assert_eq!(mime_for_extension(".PDF"), Some("application/pdf"));
+        assert_eq!(mime_for_extension("xyzzy"), None);
+        let mock = MockRunner::new().on(
+            &["xdg-mime", "query", "default", "application/pdf"],
+            CommandOutput::ok("demo.desktop\n"),
+        );
+        assert_eq!(
+            read_host_default_app(&mock, OsKind::Linux, "application/pdf").as_deref(),
+            Some("demo.desktop")
+        );
+        assert_eq!(
+            read_host_default_app(&mock, OsKind::MacOs, "application/pdf"),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_and_uninstall_gates() {
+        let mut startup = StartupApps::new();
+        startup
+            .add(StartupEntry {
+                id: "demo".into(),
+                name: "Demo".into(),
+                command: "C:\\Demo\\demo.exe".into(),
+                enabled: true,
+                delay_secs: 0,
+                impact: StartupImpact::Low,
+                source: StartupSource::RegistryRun,
+            })
+            .unwrap();
+        let mock = MockRunner::new().on(
+            &[
+                "reg",
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "demo",
+                "/t",
+                "REG_SZ",
+                "/d",
+                r"C:\Demo\demo.exe",
+                "/f",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = apply_startup_with(&mock, OsKind::Windows, &startup);
+        assert_eq!(out.status, HostStatus::Applied, "{}", out.message);
+        let out = apply_startup_with(&MockRunner::new(), OsKind::Linux, &startup);
+        assert_eq!(out.status, HostStatus::Refused);
+
+        // Uninstall: unconfirmed plan never spawns anything.
+        let flat = app("org.demo.App", InstallSource::Flatpak);
+        let mut apps = InstalledApps::default();
+        apps.add(flat.clone()).unwrap();
+        let mut plan = UninstallPlan::build(
+            &apps,
+            &DefaultApps::new(),
+            &StartupApps::new(),
+            &AppPermissions::default(),
+            "org.demo.App",
+            false,
+        )
+        .unwrap();
+        let out = execute_uninstall_with(&MockRunner::new(), OsKind::Linux, &plan, &flat);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+        plan.confirm("Demo").unwrap();
+        let mock = MockRunner::new().on(
+            &["flatpak", "uninstall", "--user", "-y", "org.demo.App"],
+            CommandOutput::ok(""),
+        );
+        let out = execute_uninstall_with(&mock, OsKind::Linux, &plan, &flat);
+        assert_eq!(out.status, HostStatus::Applied, "{}", out.message);
+        // Same confirmed plan on the wrong OS/source refuses.
+        let out = execute_uninstall_with(&MockRunner::new(), OsKind::MacOs, &plan, &flat);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}

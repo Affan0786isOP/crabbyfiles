@@ -247,7 +247,29 @@ Publishing is no longer manual-only: `session-services
 --family-child NAME` auto-publishes the seam whenever the
 verdict changes (even under `--dry-run`, which only stops the
 idle actuators; `--no-family-gate-publish` opts out), while
-`family-gate --publish` remains the one-shot manual path; troubleshooting runs observe-only host
+`family-gate --publish` remains the one-shot manual path.
+Round 11 adds a counts-only session-services status seam:
+`session-services --status-file PATH` publishes the loop's
+state (`starting`/`running`/`finished`), tick, executed,
+refusal, failure, family-block, family-gate publish/error,
+audit-error, and status-error counts, next-wake delay,
+dry-run and family-child-configured flags, and start/update
+epoch stamps — no child names, paths, categories, or command
+text — on start, after each tick, and on finish, so other
+components can tell a live loop from a dead or finished one
+without scraping its stdout. Publishing errors are counted
+(`status_errors`, also appended to the loop's done line) and
+are never fatal to the loop. The reader mode,
+`session-services --status --status-file PATH`, loads the
+seam and prints one summary line; it conflicts with every
+loop flag except `--status-file` (strict rc2 args, as does
+`--status-file` with `--touch-activity`), and a load/parse
+failure exits 1. The packaged unit publishes to
+`%t/crabby-session/status.txt` under its existing
+`RuntimeDirectory=crabby-session`, still defaulting to
+`--dry-run`. A live UI consumer of the seam and live-session
+proof (a real systemd user session publishing and being
+read back) stay owed; troubleshooting runs observe-only host
 probes and writes a probe report. Remote, speech, phone/modem,
 storage spaces, and optimize stay state-only and say so in the
 apply status; round 4 adds guarded planning/probe models for
@@ -267,3 +289,22 @@ facade reaches ext rows through the existing
 write needs host confirmation, sensitive ext ids are classified
 by id shape, and dispatched writes refuse when system writes are
 disabled for the agent.
+
+## Network next-depth (`settings_network_backend.rs`)
+
+On top of the in-model Network executor
+(`apply_agent_action_with`), a plan-based layer covers what it
+deliberately refuses: transient-passphrase Wi-Fi connect and
+secured hotspot (password exists only in one argv, redacted in
+plan summary/Debug, never stored/audited), single-family IP mode
+and metered marking on a named connection profile with read-back
+(whole-profile plans would reset the other family), read-only
+firewall status probe (ufw/firewalld; enforcement still refuses
+at the privilege boundary), and connection-profile/property plus
+resolvectl/gsettings readout parsers. Registry: Wi-Fi scan and
+VPN-check are backend buttons; IP-mode/metered/hotspot writes
+apply through this layer after storing. `scan_wifi_networks()`
+now runs the real scan (explicit error, never a fake empty list,
+when no tool answers) and nmcli SIGNAL percent is carried
+natively on `WifiNetwork`. Fixture/MockRunner evidence only;
+live NetworkManager proof stays owed (no nmcli/iw on this VM).

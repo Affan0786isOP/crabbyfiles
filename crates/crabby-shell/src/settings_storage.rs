@@ -2755,3 +2755,300 @@ garbage line
         assert!(rows.iter().any(|r| r.id == "storage.agent"));
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: apply storage settings + read host volumes
+// ---------------------------------------------------------------------
+//
+// Linux: GNOME privacy old-trash/old-temp gsettings with read-back
+// (the host's own Storage-Sense equivalent) and
+// `xdg-user-dirs-update --set` for save locations. macOS: Finder
+// remove-old-trash-items (fixed 30 days; other cadences are
+// refused, not approximated). Windows Storage Sense policy values
+// are undocumented bitfields and are refused rather than guessed.
+// Volume readout is a real `df -kP` / `fsutil volume diskfree`
+// parse, never fabricated numbers.
+
+use crate::settings_backends::{valid_host_path, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+fn xdg_user_dir(kind: SaveKind) -> Option<&'static str> {
+    Some(match kind {
+        SaveKind::Documents => "DOCUMENTS",
+        SaveKind::Pictures => "PICTURES",
+        SaveKind::Music => "MUSIC",
+        SaveKind::Videos => "VIDEOS",
+        SaveKind::Downloads => "DOWNLOAD",
+        SaveKind::Apps | SaveKind::Screenshots | SaveKind::OfflineContent => return None,
+    })
+}
+
+pub fn apply_storage_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &StorageSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let priv_ = "org.gnome.desktop.privacy";
+            a.gsettings_bool(
+                runner,
+                "remove old trash files",
+                priv_,
+                "remove-old-trash-files",
+                s.sense.enabled && s.sense.empty_trash_after_days.is_some(),
+            );
+            a.gsettings_bool(
+                runner,
+                "remove old temp files",
+                priv_,
+                "remove-old-temp-files",
+                s.sense.enabled && s.sense.delete_temp_after_days.is_some(),
+            );
+            if let Some(days) = s
+                .sense
+                .empty_trash_after_days
+                .or(s.sense.delete_temp_after_days)
+            {
+                a.gsettings(
+                    runner,
+                    "old files age (days)",
+                    priv_,
+                    "old-files-age",
+                    &days.to_string(),
+                );
+            }
+            for (kind, path) in s.save_locations.iter() {
+                let label = format!("save location {kind:?}");
+                match xdg_user_dir(kind) {
+                    Some(dir) => {
+                        let p = path.to_string_lossy().into_owned();
+                        if valid_host_path(&p) {
+                            a.command(runner, &label, &["xdg-user-dirs-update", "--set", dir, &p]);
+                        } else {
+                            a.leg_refused(&label, "path is not absolute/safe");
+                        }
+                    }
+                    None => a.leg_refused(
+                        &label,
+                        "no XDG user-dir for this kind; Crabby-only location",
+                    ),
+                }
+            }
+            a.leg_refused(
+                "storage sense cadence / package cache",
+                "GNOME cleanup is age-based only; cadence/cache are Crabby scheduler features",
+            );
+            if s.sense.delete_downloads_after_days.is_some() {
+                a.leg_refused(
+                    "delete downloads after days",
+                    "GNOME has no downloads-age cleanup; Crabby scheduler feature",
+                );
+            }
+        }
+        OsKind::Windows => {
+            a.leg_refused(
+                "storage sense",
+                "StoragePolicy registry values are undocumented bitfields; not guessed",
+            );
+            a.leg_refused(
+                "save locations",
+                "Windows known-folder relocation has no stock unprivileged command",
+            );
+        }
+        OsKind::MacOs => {
+            match s.sense.empty_trash_after_days {
+                Some(30) if s.sense.enabled => a.defaults_bool(
+                    runner,
+                    "remove old trash items (30 days)",
+                    "com.apple.finder",
+                    "FXRemoveOldTrashItems",
+                    true,
+                ),
+                Some(_) if s.sense.enabled => a.leg_refused(
+                    "empty trash after days",
+                    "Finder only offers a fixed 30 days; other values not approximated",
+                ),
+                _ => a.defaults_bool(
+                    runner,
+                    "remove old trash items",
+                    "com.apple.finder",
+                    "FXRemoveOldTrashItems",
+                    false,
+                ),
+            }
+            a.leg_refused(
+                "save locations",
+                "macOS save locations are per-app; no global defaults key",
+            );
+            a.leg_refused(
+                "storage sense cadence / temp cleanup",
+                "no macOS equivalent; Crabby scheduler feature",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused("storage settings", "no host backend known for this OS");
+        }
+    }
+    a.finish("Storage")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostVolume {
+    pub filesystem: String,
+    pub mount_point: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Parse `df -kP` (POSIX, 1K blocks, one line per filesystem).
+pub fn parse_df_kp(text: &str) -> Vec<HostVolume> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 6 {
+            continue;
+        }
+        let (Ok(total_k), Ok(avail_k)) = (cols[1].parse::<u64>(), cols[3].parse::<u64>()) else {
+            continue;
+        };
+        out.push(HostVolume {
+            filesystem: cols[0].to_string(),
+            // Mount point may contain spaces: everything from col 5.
+            mount_point: cols[5..].join(" "),
+            total_bytes: total_k.saturating_mul(1024),
+            available_bytes: avail_k.saturating_mul(1024),
+        });
+    }
+    out
+}
+
+/// Parse `fsutil volume diskfree C:` output (labelled byte counts).
+pub fn parse_fsutil_diskfree(text: &str, drive: &str) -> Option<HostVolume> {
+    let grab = |label: &str| -> Option<u64> {
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case(label) {
+                v.trim().replace(',', "").parse().ok()
+            } else {
+                None
+            }
+        })
+    };
+    Some(HostVolume {
+        filesystem: drive.to_string(),
+        mount_point: drive.to_string(),
+        total_bytes: grab("Total # of bytes")?,
+        available_bytes: grab("Total # of free bytes")?,
+    })
+}
+
+/// Real volume readout; empty when the tool does not answer.
+pub fn read_host_volumes(runner: &dyn CommandRunner, os: OsKind) -> Vec<HostVolume> {
+    let run = |argv: &[&str]| -> Option<String> {
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        match runner.run(&owned) {
+            Ok(out) if out.success => Some(out.stdout),
+            _ => None,
+        }
+    };
+    match os {
+        OsKind::Linux | OsKind::MacOs => run(&["df", "-kP"])
+            .map(|t| parse_df_kp(&t))
+            .unwrap_or_default(),
+        OsKind::Windows => run(&["fsutil", "volume", "diskfree", "C:"])
+            .and_then(|t| parse_fsutil_diskfree(&t, "C:"))
+            .into_iter()
+            .collect(),
+        OsKind::Other => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+    use std::path::Path;
+
+    #[test]
+    fn linux_storage_legs() {
+        let mut s = StorageSettings::defaults_for_home(Path::new("/home/ros"));
+        s.sense.enabled = true;
+        s.sense.empty_trash_after_days = Some(30);
+        let probe = apply_storage_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a[0] == "xdg-user-dirs-update"));
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[0] == "gsettings" && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            } else {
+                let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+                mock = mock.on(&refs, CommandOutput::ok(""));
+            }
+        }
+        let out = apply_storage_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 8, "{}", out.message);
+    }
+
+    #[test]
+    fn windows_mac_storage_honesty() {
+        let mut s = StorageSettings::defaults_for_home(Path::new("/Users/ros"));
+        s.sense.enabled = true;
+        s.sense.empty_trash_after_days = Some(7);
+        let out = apply_storage_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.message.contains("fixed 30 days"), "{}", out.message);
+        s.sense.empty_trash_after_days = Some(30);
+        let mock = MockRunner::new().on(
+            &[
+                "defaults",
+                "write",
+                "com.apple.finder",
+                "FXRemoveOldTrashItems",
+                "-bool",
+                "true",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = apply_storage_with(&mock, OsKind::MacOs, &s);
+        assert_eq!(out.applied_legs, 1, "{}", out.message);
+
+        let out = apply_storage_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+
+    #[test]
+    fn volume_parsers() {
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                  /dev/sda1 1000000 400000 600000 40% /\n\
+                  tmpfs 200000 0 200000 0% /run/user/1000\n\
+                  /dev/sdb1 500 100 400 20% /media/My Passport\n";
+        let vols = parse_df_kp(df);
+        assert_eq!(vols.len(), 3);
+        assert_eq!(vols[0].total_bytes, 1_000_000 * 1024);
+        assert_eq!(vols[2].mount_point, "/media/My Passport");
+        let mock = MockRunner::new().on(&["df", "-kP"], CommandOutput::ok(df));
+        assert_eq!(read_host_volumes(&mock, OsKind::Linux).len(), 3);
+        assert!(read_host_volumes(&MockRunner::new(), OsKind::Linux).is_empty());
+
+        let fs = "Total # of free bytes        : 123,456\n\
+                  Total # of bytes             : 987,654\n\
+                  Total # of avail free bytes  : 123,456\n";
+        let v = parse_fsutil_diskfree(fs, "C:").unwrap();
+        assert_eq!((v.total_bytes, v.available_bytes), (987_654, 123_456));
+        assert_eq!(parse_fsutil_diskfree("nope", "C:"), None);
+    }
+}

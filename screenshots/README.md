@@ -5165,15 +5165,6 @@ File Explorer Explorer Depth screenshots.
 
 ### file-tools-attrs-dark.png
 <img src="file-explorer/explorer-depth/file-tools-attrs-dark.png" width="720" alt="file-tools-attrs-dark.png">
-### file-tools-running-dark.png
-<img src="file-explorer/explorer-depth/file-tools-running-dark.png" width="720" alt="file-tools-running-dark.png">
-
-### file-tools-running-glass.png
-<img src="file-explorer/explorer-depth/file-tools-running-glass.png" width="720" alt="file-tools-running-glass.png">
-
-### file-tools-running-light.png
-<img src="file-explorer/explorer-depth/file-tools-running-light.png" width="720" alt="file-tools-running-light.png">
-
 
 ### file-tools-attrs-glass.png
 <img src="file-explorer/explorer-depth/file-tools-attrs-glass.png" width="720" alt="file-tools-attrs-glass.png">
@@ -5216,6 +5207,15 @@ File Explorer Explorer Depth screenshots.
 
 ### session-restore-light.png
 <img src="file-explorer/explorer-depth/session-restore-light.png" width="720" alt="session-restore-light.png">
+
+### file-tools-running-dark.png
+<img src="file-explorer/explorer-depth/file-tools-running-dark.png" width="720" alt="file-tools-running-dark.png">
+
+### file-tools-running-glass.png
+<img src="file-explorer/explorer-depth/file-tools-running-glass.png" width="720" alt="file-tools-running-glass.png">
+
+### file-tools-running-light.png
+<img src="file-explorer/explorer-depth/file-tools-running-light.png" width="720" alt="file-tools-running-light.png">
 
 ### type-ahead-dark.png
 <img src="file-explorer/explorer-depth/type-ahead-dark.png" width="720" alt="type-ahead-dark.png">
