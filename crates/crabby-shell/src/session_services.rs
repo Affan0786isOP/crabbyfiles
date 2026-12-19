@@ -104,9 +104,7 @@
 //! not a gate.
 
 use crate::family_session::{FamilySessionWatcher, SessionEvent};
-use crate::foreground_app::{
-    FileForegroundAppSource, ForegroundAppFeed, ForegroundAppSource,
-};
+use crate::foreground_app::{FileForegroundAppSource, ForegroundAppFeed, ForegroundAppSource};
 use crate::idle_actuators::{
     execute_batch, plan_batch, ActuatorExecutor, ActuatorOptions, ActuatorPlan, SessionKind,
 };
@@ -396,9 +394,7 @@ fn resolve_foreground_feed(
         return ForegroundAppFeed::Fixed(Some(app.clone()));
     }
     match roots {
-        Some(roots) => {
-            ForegroundAppFeed::File(FileForegroundAppSource::for_roots(roots))
-        }
+        Some(roots) => ForegroundAppFeed::File(FileForegroundAppSource::for_roots(roots)),
         None => ForegroundAppFeed::Disabled,
     }
 }
@@ -1736,13 +1732,8 @@ mod tests {
             .contains("app\tnone\n"));
 
         // Producer publishes Paint: allowed, named in gate.
-        crate::foreground_app::publish_foreground_app(
-            &seam,
-            Some("Paint"),
-            4242,
-            1_000_030,
-        )
-        .unwrap();
+        crate::foreground_app::publish_foreground_app(&seam, Some("Paint"), 4242, 1_000_030)
+            .unwrap();
         let report = svc.tick(&family_input(1_000_030), &mut exec);
         assert_eq!(report.family_app.as_deref(), Some("Paint"));
         assert_eq!(
@@ -1756,22 +1747,17 @@ mod tests {
             .contains("decision\tallowed\nremaining-mins\t15\ncategory\tnone\napp\tPaint\n"));
 
         // Foreground switches to Browser: refused by name.
-        crate::foreground_app::publish_foreground_app(
-            &seam,
-            Some("Browser"),
-            4242,
-            1_000_050,
-        )
-        .unwrap();
+        crate::foreground_app::publish_foreground_app(&seam, Some("Browser"), 4242, 1_000_050)
+            .unwrap();
         let report = svc.tick(&family_input(1_000_050), &mut exec);
         assert_eq!(report.family_app.as_deref(), Some("Browser"));
         assert_eq!(
             report.family_launch_decision,
             Some(FamilyLaunchDecision::AppNotAllowed("Browser".into()))
         );
-        assert!(std::fs::read_to_string(&gate)
-            .unwrap()
-            .contains("decision\tapp-not-allowed\nremaining-mins\tnone\ncategory\tnone\napp\tBrowser\n"));
+        assert!(std::fs::read_to_string(&gate).unwrap().contains(
+            "decision\tapp-not-allowed\nremaining-mins\tnone\ncategory\tnone\napp\tBrowser\n"
+        ));
 
         // Producer stops refreshing: past the freshness bound
         // the identity clears to unknown (never pinned), the
@@ -1788,8 +1774,7 @@ mod tests {
             .contains("app\tnone\n"));
 
         // Explicit none from the producer: unknown, no error.
-        crate::foreground_app::publish_foreground_app(&seam, None, 4242, 1_000_800)
-            .unwrap();
+        crate::foreground_app::publish_foreground_app(&seam, None, 4242, 1_000_800).unwrap();
         let report = svc.tick(&family_input(1_000_800), &mut exec);
         assert_eq!(report.family_app, None);
         assert_eq!(report.family_foreground_error, None);
@@ -1825,13 +1810,8 @@ mod tests {
 
         // Explicit file path outside the roots is honoured.
         let explicit = temp.base.join("elsewhere-foreground.txt");
-        crate::foreground_app::publish_foreground_app(
-            &explicit,
-            Some("Browser"),
-            7,
-            1_000_000,
-        )
-        .unwrap();
+        crate::foreground_app::publish_foreground_app(&explicit, Some("Browser"), 7, 1_000_000)
+            .unwrap();
         let mut config = SessionServicesConfig::new(
             timeouts(0, 0, 0),
             timeouts(0, 0, 0),
@@ -1841,9 +1821,9 @@ mod tests {
         );
         config.family = Some(FamilyConfig::new("Jo", None));
         config.roots = Some(temp.roots.clone());
-        config.foreground_app_feed = Some(ForegroundAppFeed::File(
-            FileForegroundAppSource::new(explicit),
-        ));
+        config.foreground_app_feed = Some(ForegroundAppFeed::File(FileForegroundAppSource::new(
+            explicit,
+        )));
         let mut svc = SessionServices::new(config);
         let report = svc.tick(&family_input(1_000_000), &mut exec);
         assert_eq!(report.family_app.as_deref(), Some("Browser"));

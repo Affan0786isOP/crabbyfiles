@@ -98,6 +98,7 @@
 //!     [--tz-offset-secs N | --tz-file PATH]
 //!     [--lock-idle-secs N] [--dry-run] [--family-child NAME]
 //!     [--no-family-gate-publish]
+//!     [--foreground-app-file PATH | --no-foreground-app-feed]
 //!     [--activity-file PATH] [--activity-input-dir PATH]
 //!     [--power-root PATH]
 //!     [--session-kind x11|wayland|unknown]
@@ -113,6 +114,23 @@
 //!     created 0600 if missing, parent must already exist,
 //!     symlinks and non-regular files refused; conflicts with
 //!     every loop flag above)
+//! Foreground-app identity feed (producer/reader for the
+//! seam the session-services loop reads every tick when
+//! --family-child is set, so the family-gate verdict checks
+//! the real foreground app against the allowed-apps list
+//! with no operator flag on the loop; strict args, exit 2
+//! on unknown/repeated/conflicting flags, exit 1 on
+//! validation/IO failure or an unusable seam in --show):
+//!   crabby-shell foreground-app --app NAME [--file PATH]
+//!   crabby-shell foreground-app --none [--file PATH]
+//!   crabby-shell foreground-app --show [--file PATH]
+//!   --file defaults to applets/foreground-app.txt under the
+//!   backend roots. A publish is a stamped snapshot: refresh
+//!   it while the app stays foregrounded, or it ages out
+//!   (600s) into unknown identity, never a pinned stale app.
+//!   No compositor/launcher producer writes this seam yet;
+//!   this CLI is the operator producer until one does.
+//!
 //! Honest limits: user activity is the --activity-file
 //! mtime seam and/or, only when explicitly opted in with
 //! --activity-input-dir PATH (e.g. /dev/input), the mtime
@@ -11195,6 +11213,7 @@ usage: crabby-shell session-services [--once | --max-ticks N]
          [--tz-offset-secs N | --tz-file PATH]
          [--lock-idle-secs N] [--dry-run] [--family-child NAME]
          [--no-family-gate-publish]
+         [--foreground-app-file PATH | --no-foreground-app-feed]
          [--activity-file PATH] [--activity-input-dir PATH]
          [--power-root PATH]
          [--session-kind x11|wayland|unknown]
@@ -11230,6 +11249,23 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        with --family-child, do not publish the
                        family-gate seam (the block is then only
                        surfaced and audited, as before)
+  --foreground-app-file PATH
+                       foreground-app identity seam to read each
+                       tick (default: applets/foreground-app.txt
+                       under the backend roots, read whenever
+                       --family-child is set, no flag needed; a
+                       missing/stale/unusable seam reads as
+                       unknown identity and the gate records
+                       app none). Conflicts with
+                       --no-foreground-app-feed/--status/
+                       --touch-activity. Publish it with
+                       `crabby-shell foreground-app --app NAME`
+  --no-foreground-app-feed
+                       do not consult the foreground-app seam;
+                       identity stays unknown (app none) even
+                       when a producer publishes it. Conflicts
+                       with --foreground-app-file/--status/
+                       --touch-activity
   --activity-file PATH activity seam: a file whose mtime advancing
                        counts as user activity (no input events read)
   --activity-input-dir PATH
@@ -11251,6 +11287,8 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        --tz-offset-secs/--tz-file/--lock-idle-secs/
                        --dry-run/--family-child/
                        --no-family-gate-publish/
+                       --foreground-app-file/
+                       --no-foreground-app-feed/
                        --activity-input-dir/--power-root/
                        --session-kind/--status-file/--status/
                        --require-stamp/--max-age-secs)
@@ -11325,6 +11363,11 @@ struct SessionServicesArgs {
     /// change (only meaningful with `family_child`; harmless
     /// without one, like the flag itself).
     no_family_gate_publish: bool,
+    /// Explicit foreground-app seam path; `None` = the
+    /// default seam under the backend roots.
+    foreground_app_file: Option<std::path::PathBuf>,
+    /// Opt out of consulting the foreground-app seam.
+    no_foreground_app_feed: bool,
     activity_file: Option<std::path::PathBuf>,
     /// Opt-in input-device activity directory (e.g.
     /// `/dev/input`): `event<digits>` entry mtime metadata
@@ -11406,6 +11449,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut dry_run = false;
     let mut family_child: Option<String> = None;
     let mut no_family_gate_publish = false;
+    let mut foreground_app_file: Option<std::path::PathBuf> = None;
+    let mut no_foreground_app_feed = false;
     let mut activity_file: Option<std::path::PathBuf> = None;
     let mut activity_input_dir: Option<std::path::PathBuf> = None;
     let mut touch_activity = false;
@@ -11435,6 +11480,22 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--no-family-gate-publish given more than once".into());
                 }
                 no_family_gate_publish = true;
+            }
+            "--no-foreground-app-feed" => {
+                if no_foreground_app_feed {
+                    return Err("--no-foreground-app-feed given more than once".into());
+                }
+                no_foreground_app_feed = true;
+            }
+            "--foreground-app-file" => {
+                if foreground_app_file.is_some() {
+                    return Err("--foreground-app-file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--foreground-app-file")?;
+                if value.is_empty() {
+                    return Err("--foreground-app-file must be non-empty".into());
+                }
+                foreground_app_file = Some(std::path::PathBuf::from(value));
             }
             "--touch-activity" => {
                 if touch_activity {
@@ -11603,6 +11664,9 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     if tz_file.is_some() && tz_offset_secs.is_some() {
         return Err("--tz-file conflicts with --tz-offset-secs".into());
     }
+    if foreground_app_file.is_some() && no_foreground_app_feed {
+        return Err("--foreground-app-file conflicts with --no-foreground-app-feed".into());
+    }
     if !status && require_stamp {
         return Err("--require-stamp requires --status".into());
     }
@@ -11635,6 +11699,10 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--family-child")
         } else if no_family_gate_publish {
             Some("--no-family-gate-publish")
+        } else if foreground_app_file.is_some() {
+            Some("--foreground-app-file")
+        } else if no_foreground_app_feed {
+            Some("--no-foreground-app-feed")
         } else if activity_file.is_some() {
             Some("--activity-file")
         } else if activity_input_dir.is_some() {
@@ -11677,6 +11745,10 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--family-child")
         } else if no_family_gate_publish {
             Some("--no-family-gate-publish")
+        } else if foreground_app_file.is_some() {
+            Some("--foreground-app-file")
+        } else if no_foreground_app_feed {
+            Some("--no-foreground-app-feed")
         } else if activity_input_dir.is_some() {
             Some("--activity-input-dir")
         } else if power_root.is_some() {
@@ -11706,6 +11778,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         dry_run,
         family_child,
         no_family_gate_publish,
+        foreground_app_file,
+        no_foreground_app_feed,
         activity_file,
         activity_input_dir,
         touch_activity,
@@ -11977,6 +12051,12 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
             session_services_one_line(error)
         );
     }
+    if let Some(error) = &report.family_foreground_error {
+        println!(
+            "session-services family-foreground-error {}",
+            session_services_one_line(error)
+        );
+    }
     if let Some(error) = &report.family_gate_error {
         println!(
             "session-services family-gate-error {}",
@@ -12153,6 +12233,18 @@ fn session_services_cli(args: &[String]) -> i32 {
     config.family = family;
     config.roots = Some(roots);
     config.publish_family_gate = !parsed.no_family_gate_publish;
+    // Foreground identity: default (None) reads the
+    // applets/foreground-app.txt seam under the roots every
+    // tick; the flags only relocate or disable that feed.
+    config.foreground_app_feed = if parsed.no_foreground_app_feed {
+        Some(crabby_shell::foreground_app::ForegroundAppFeed::Disabled)
+    } else {
+        parsed.foreground_app_file.as_ref().map(|path| {
+            crabby_shell::foreground_app::ForegroundAppFeed::File(
+                crabby_shell::foreground_app::FileForegroundAppSource::new(path.clone()),
+            )
+        })
+    };
     let mut services = SessionServices::new(config);
     let options = LoopOptions {
         max_ticks: parsed.max_ticks,
@@ -12382,6 +12474,152 @@ fn family_gate_cli(args: &[String]) -> i32 {
     0
 }
 
+/// Usage for `crabby-shell foreground-app`, printed to
+/// stderr on any structural argument error (exit 2).
+const FOREGROUND_APP_USAGE: &str = "\
+usage: crabby-shell foreground-app --app NAME [--file PATH]
+       crabby-shell foreground-app --none [--file PATH]
+       crabby-shell foreground-app --show [--file PATH]
+  --app NAME   publish NAME as the current foreground app
+               identity (the producer half of the seam the
+               session-services loop reads each tick)
+  --none       publish 'no app foregrounded' (explicit
+               unknown identity)
+  --show       read the seam and print the current identity
+               (app=NAME, or app=none when unknown/absent;
+               an unusable seam prints the reason and exits 1)
+  --file PATH  seam path (default: applets/foreground-app.txt
+               under the backend roots)
+A publish is a stamped snapshot, not a subscription:
+refresh it while the app stays foregrounded (readers treat
+a stamp older than 600s as unknown, never as a pinned
+identity). Exactly one of --app/--none/--show is required.";
+
+enum ForegroundAppMode {
+    Publish(Option<String>),
+    Show,
+}
+
+struct ForegroundAppArgs {
+    mode: ForegroundAppMode,
+    file: Option<std::path::PathBuf>,
+}
+
+/// Strict structural parse, mirroring family-gate:
+/// unknown, repeated, conflicting, or value-less flags and
+/// a missing mode are errors (caller prints usage, exits
+/// 2). Identity validation is the caller's exit-1 path, via
+/// `foreground_app` itself.
+fn parse_foreground_app_args(args: &[String]) -> Result<ForegroundAppArgs, String> {
+    let mut app: Option<String> = None;
+    let mut none = false;
+    let mut show = false;
+    let mut file: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--app" => {
+                if app.is_some() {
+                    return Err("--app given more than once".into());
+                }
+                app = Some(session_services_value(args, &mut i, "--app")?);
+            }
+            "--none" => {
+                if none {
+                    return Err("--none given more than once".into());
+                }
+                none = true;
+            }
+            "--show" => {
+                if show {
+                    return Err("--show given more than once".into());
+                }
+                show = true;
+            }
+            "--file" => {
+                if file.is_some() {
+                    return Err("--file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--file")?;
+                if value.is_empty() {
+                    return Err("--file must be non-empty".into());
+                }
+                file = Some(std::path::PathBuf::from(value));
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    let modes = usize::from(app.is_some()) + usize::from(none) + usize::from(show);
+    if modes != 1 {
+        return Err("exactly one of --app/--none/--show is required".into());
+    }
+    let mode = if show {
+        ForegroundAppMode::Show
+    } else {
+        ForegroundAppMode::Publish(app)
+    };
+    Ok(ForegroundAppArgs { mode, file })
+}
+
+/// `crabby-shell foreground-app` — producer/reader for the
+/// foreground-app identity seam
+/// ([`crabby_shell::foreground_app`]). This is the operator
+/// producer until a launcher/compositor writes the seam
+/// itself; publishing here is what makes the
+/// session-services loop's allowed-apps check (and the
+/// family-gate verdict login/lock read) name a real app.
+fn foreground_app_cli(args: &[String]) -> i32 {
+    use crabby_shell::foreground_app::{
+        foreground_app_file, publish_foreground_app, FileForegroundAppSource, ForegroundAppSource,
+    };
+    let parsed = match parse_foreground_app_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("crabby-shell foreground-app: {error}");
+            eprintln!("{FOREGROUND_APP_USAGE}");
+            return 2;
+        }
+    };
+    let path = parsed.file.unwrap_or_else(|| {
+        foreground_app_file(&crabby_shell::settings_applet_backends::default_roots())
+    });
+    match parsed.mode {
+        ForegroundAppMode::Publish(app) => {
+            let now = unix_now().max(0) as u64;
+            match publish_foreground_app(&path, app.as_deref(), std::process::id(), now) {
+                Ok(_) => {
+                    println!("path={}", path.display());
+                    println!("app={}", app.as_deref().unwrap_or("none"));
+                    0
+                }
+                Err(error) => {
+                    eprintln!("crabby-shell foreground-app: {error}");
+                    1
+                }
+            }
+        }
+        ForegroundAppMode::Show => {
+            let mut source = FileForegroundAppSource::new(path.clone());
+            let reading = source.current_foreground_app(unix_now());
+            println!("path={}", path.display());
+            println!("app={}", reading.app.as_deref().unwrap_or("none"));
+            match reading.error {
+                Some(error) => {
+                    eprintln!(
+                        "crabby-shell foreground-app: {}",
+                        session_services_one_line(&error)
+                    );
+                    1
+                }
+                None => 0,
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn start_notification_server(shell: &mut Shell) {
     use crabby_shell::services::{spawn_notification_server, NotificationService};
@@ -12459,6 +12697,7 @@ fn print_help() {
          \x20 crabby-shell session-services [--once] [--dry-run] ...\n\
          \x20 crabby-shell session-services --status --status-file PATH\n\
          \x20 crabby-shell family-gate --child NAME [--publish] ...\n\
+         \x20 crabby-shell foreground-app --app NAME|--none|--show ...\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
@@ -12496,6 +12735,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("family-gate") {
         std::process::exit(family_gate_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("foreground-app") {
+        std::process::exit(foreground_app_cli(&args[1..]));
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -14612,6 +14854,132 @@ mod session_services_cli_tests {
         .err()
         .expect("repeated --no-family-gate-publish is an error");
         assert_eq!(err, "--no-family-gate-publish given more than once");
+    }
+
+    #[test]
+    fn session_services_foreground_app_feed_parse() {
+        // Default: neither flag, so the loop reads the default
+        // applets/foreground-app.txt seam with no operator flag.
+        let parsed = parse_session_services_args(&ss_args(&["--once"])).expect("loop args parse");
+        assert!(parsed.foreground_app_file.is_none());
+        assert!(!parsed.no_foreground_app_feed);
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--family-child",
+            "kid",
+            "--foreground-app-file",
+            "/tmp/fg.txt",
+        ]))
+        .expect("explicit seam parses");
+        assert_eq!(
+            parsed.foreground_app_file.as_deref(),
+            Some(std::path::Path::new("/tmp/fg.txt"))
+        );
+        let parsed = parse_session_services_args(&ss_args(&["--no-foreground-app-feed"]))
+            .expect("opt-out parses");
+        assert!(parsed.no_foreground_app_feed);
+        for (args, needle) in [
+            (
+                vec![
+                    "--foreground-app-file",
+                    "/tmp/a",
+                    "--no-foreground-app-feed",
+                ],
+                "conflicts with --no-foreground-app-feed",
+            ),
+            (
+                vec![
+                    "--foreground-app-file",
+                    "/tmp/a",
+                    "--foreground-app-file",
+                    "/tmp/b",
+                ],
+                "given more than once",
+            ),
+            (
+                vec!["--no-foreground-app-feed", "--no-foreground-app-feed"],
+                "given more than once",
+            ),
+            (
+                vec![
+                    "--status",
+                    "--status-file",
+                    "/tmp/s",
+                    "--foreground-app-file",
+                    "/tmp/a",
+                ],
+                "--status conflicts with --foreground-app-file",
+            ),
+            (
+                vec![
+                    "--status",
+                    "--status-file",
+                    "/tmp/s",
+                    "--no-foreground-app-feed",
+                ],
+                "--status conflicts with --no-foreground-app-feed",
+            ),
+            (
+                vec![
+                    "--touch-activity",
+                    "--activity-file",
+                    "/tmp/a",
+                    "--foreground-app-file",
+                    "/tmp/fg",
+                ],
+                "--touch-activity conflicts with --foreground-app-file",
+            ),
+            (
+                vec![
+                    "--touch-activity",
+                    "--activity-file",
+                    "/tmp/a",
+                    "--no-foreground-app-feed",
+                ],
+                "--touch-activity conflicts with --no-foreground-app-feed",
+            ),
+        ] {
+            let err = parse_session_services_args(&ss_args(&args))
+                .err()
+                .expect("strict parse error");
+            assert!(err.contains(needle), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn foreground_app_args_parse() {
+        let parsed = parse_foreground_app_args(&ss_args(&["--app", "Reader: Kids"]))
+            .expect("publish parses");
+        assert!(matches!(
+            parsed.mode,
+            ForegroundAppMode::Publish(Some(ref app)) if app == "Reader: Kids"
+        ));
+        assert!(parsed.file.is_none());
+        let parsed = parse_foreground_app_args(&ss_args(&["--none", "--file", "/tmp/fg.txt"]))
+            .expect("none parses");
+        assert!(matches!(parsed.mode, ForegroundAppMode::Publish(None)));
+        assert_eq!(
+            parsed.file.as_deref(),
+            Some(std::path::Path::new("/tmp/fg.txt"))
+        );
+        let parsed = parse_foreground_app_args(&ss_args(&["--show"])).expect("show parses");
+        assert!(matches!(parsed.mode, ForegroundAppMode::Show));
+        for args in [
+            vec![],
+            vec!["--app"],
+            vec!["--app", "Paint", "--none"],
+            vec!["--app", "Paint", "--show"],
+            vec!["--none", "--show"],
+            vec!["--app", "Paint", "--app", "Browser"],
+            vec!["--show", "--show"],
+            vec!["--file", "/tmp/fg.txt"],
+            vec!["--bogus"],
+            vec!["Paint"],
+        ] {
+            assert!(
+                parse_foreground_app_args(&ss_args(&args)).is_err(),
+                "{args:?} must be a usage error"
+            );
+        }
     }
 
     #[test]

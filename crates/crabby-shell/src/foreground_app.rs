@@ -192,12 +192,8 @@ impl ForegroundAppSource for FixedForegroundAppSource {
         match &self.app {
             None => ForegroundAppReading::unknown(ForegroundAppOrigin::Fixed),
             Some(app) => match validate_app(app) {
-                Ok(()) => {
-                    ForegroundAppReading::known(app.clone(), ForegroundAppOrigin::Fixed)
-                }
-                Err(error) => {
-                    ForegroundAppReading::unusable(ForegroundAppOrigin::Fixed, error)
-                }
+                Ok(()) => ForegroundAppReading::known(app.clone(), ForegroundAppOrigin::Fixed),
+                Err(error) => ForegroundAppReading::unusable(ForegroundAppOrigin::Fixed, error),
             },
         }
     }
@@ -313,8 +309,7 @@ impl ForegroundAppSource for ForegroundAppFeed {
                 ForegroundAppReading::unknown(ForegroundAppOrigin::Disabled)
             }
             ForegroundAppFeed::Fixed(app) => {
-                FixedForegroundAppSource::new(app.as_deref())
-                    .current_foreground_app(now_epoch_secs)
+                FixedForegroundAppSource::new(app.as_deref()).current_foreground_app(now_epoch_secs)
             }
             ForegroundAppFeed::File(source) => source.current_foreground_app(now_epoch_secs),
         }
@@ -404,9 +399,7 @@ pub fn parse_foreground_app(text: &str) -> Result<ParsedForegroundApp, String> {
         return Err(format!("invalid header: {header:?}"));
     }
     let mut field = |key: &str| -> Result<&str, String> {
-        let line = lines
-            .next()
-            .ok_or_else(|| format!("missing {key} line"))?;
+        let line = lines.next().ok_or_else(|| format!("missing {key} line"))?;
         line.strip_prefix(key)
             .and_then(|rest| rest.strip_prefix('\t'))
             .ok_or_else(|| format!("invalid {key} line: {line:?}"))
@@ -520,29 +513,28 @@ mod tests {
                 .as_deref(),
             Some("Browser")
         );
-        let stale =
-            source.current_foreground_app(1_000_001 + MAX_FOREGROUND_APP_AGE_SECS as i64);
+        let stale = source.current_foreground_app(1_000_001 + MAX_FOREGROUND_APP_AGE_SECS as i64);
         assert_eq!(stale.app, None);
         assert!(stale.error.unwrap().contains("stale"));
         // Stamp ahead of the reader beyond skew tolerance.
-        let skewed = source.current_foreground_app(
-            1_000_000 - MAX_FOREGROUND_APP_CLOCK_SKEW_SECS as i64 - 1,
-        );
+        let skewed = source
+            .current_foreground_app(1_000_000 - MAX_FOREGROUND_APP_CLOCK_SKEW_SECS as i64 - 1);
         assert_eq!(skewed.app, None);
         assert!(skewed.error.unwrap().contains("clock-skewed"));
         // Within skew tolerance still reads.
         assert_eq!(
             source
-                .current_foreground_app(
-                    1_000_000 - MAX_FOREGROUND_APP_CLOCK_SKEW_SECS as i64
-                )
+                .current_foreground_app(1_000_000 - MAX_FOREGROUND_APP_CLOCK_SKEW_SECS as i64)
                 .app
                 .as_deref(),
             Some("Browser")
         );
         // A tighter configured bound is honoured.
         let mut tight = FileForegroundAppSource::new(path).with_max_age_secs(60);
-        assert_eq!(tight.current_foreground_app(1_000_060).app.as_deref(), Some("Browser"));
+        assert_eq!(
+            tight.current_foreground_app(1_000_060).app.as_deref(),
+            Some("Browser")
+        );
         assert_eq!(tight.current_foreground_app(1_000_061).app, None);
     }
 
@@ -603,16 +595,22 @@ mod tests {
         assert!(reading.error.unwrap().contains("symlink"));
         // Publishing through the link is refused too, victim intact.
         assert!(publish_foreground_app(&link, Some("Paint"), 7, 1_000_000).is_err());
-        assert!(std::fs::read_to_string(&victim).unwrap().contains("Browser"));
+        assert!(std::fs::read_to_string(&victim)
+            .unwrap()
+            .contains("Browser"));
         // Symlinked parent component.
         let real_dir = temp.base.join("real");
         std::fs::create_dir_all(&real_dir).unwrap();
-        publish_foreground_app(&real_dir.join("foreground-app.txt"), Some("Paint"), 7, 1_000_000)
-            .unwrap();
+        publish_foreground_app(
+            &real_dir.join("foreground-app.txt"),
+            Some("Paint"),
+            7,
+            1_000_000,
+        )
+        .unwrap();
         let linked_dir = temp.base.join("linked");
         std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
-        let mut source =
-            FileForegroundAppSource::new(linked_dir.join("foreground-app.txt"));
+        let mut source = FileForegroundAppSource::new(linked_dir.join("foreground-app.txt"));
         let reading = source.current_foreground_app(1_000_000);
         assert_eq!(reading.app, None);
         assert!(reading.error.is_some());

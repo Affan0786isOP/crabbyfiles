@@ -36,7 +36,9 @@
 //!
 //! App identity: a watcher may carry the exact app being
 //! launched/foregrounded ([`FamilySessionWatcher::new_with_app`]
-//! / [`FamilySessionWatcher::set_app`]). Ticks then consult
+//! / [`FamilySessionWatcher::set_app`]; the session-services
+//! tick refreshes it each tick from the foreground-app feed
+//! seam, [`crate::foreground_app`]). Ticks then consult
 //! the allowed-apps list via `family_launch_decision_now` and
 //! surface the full [`FamilyLaunchDecision`] in
 //! [`SessionTick::launch_decision`]; the legacy `decision`
