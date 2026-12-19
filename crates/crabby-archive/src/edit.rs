@@ -1,0 +1,843 @@
+//! Archive editing (Swoop-D): rename, delete, add, and
+//! replace entries, producing a new verified archive.
+//!
+//! The README's honest caveat was "there is no in-place edit
+//! (rename/delete/add inside an existing archive) yet —
+//! convert-to-new-file is the editing surface". This module
+//! is that editing surface, built to the convert standard:
+//!
+//! - [`ArchiveDoc::edit_plan`] is a listing-only preflight:
+//!   every refusal is named before anything is decoded —
+//!   conflicting operations on one entry, renames onto an
+//!   existing/colliding/unsafe name, link/special entries
+//!   that would be carried over, undecryptable or unknown
+//!   encryption, the shared decompression-bomb budget, and
+//!   the in-memory caps. Deleting a directory deletes its
+//!   subtree; renaming a directory renames its subtree.
+//! - [`ArchiveDoc::edit_with_password`] decode-verifies every
+//!   kept entry (CRC + listed size, via the same read path as
+//!   extract/convert), builds the new archive, then reopens
+//!   and integrity-tests the exact output bytes before
+//!   reporting success.
+//! - The output is a new file, never an in-place rewrite:
+//!   [`ArchiveDoc::edit_to_file`] refuses to overwrite
+//!   anything, least of all the source archive, and a failed
+//!   write removes the partial file. That is deliberate —
+//!   the original stays intact until the user deletes it,
+//!   which is the only honest "undo" an archive editor has.
+//! - Encryption does not carry over (no encrypted writer is
+//!   offered by policy): kept password-protected entries
+//!   need the password and land unencrypted, counted in the
+//!   plan/report so callers must surface it, exactly like
+//!   convert. The agent facade refuses encrypted entries
+//!   outright instead (an agent never strips protection).
+//! - Names, directory entries, and modification times carry
+//!   over for kept entries; permissions, ownership, and
+//!   comments do not (same as convert).
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use crabby_core::archive::{ArchiveError, ExtractionBudget};
+
+use crate::{
+    create_archive, format_size, preflight_create, ArchiveDoc, ArchiveFormat, CreateFormat,
+    CreateItem, CreateSpec, Encryption, Result, MAX_CREATE_BYTES, MAX_CREATE_ITEMS,
+};
+
+/// One editing operation against the opened archive.
+/// Indexes are entry indexes into [`ArchiveDoc::entries`]
+/// (the listing the user/agent saw), never names, so a
+/// duplicate-named archive edits the exact row chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditOp {
+    /// Rename one entry. Renaming a directory entry renames
+    /// every entry under its prefix with it.
+    Rename { index: usize, new_name: String },
+    /// Delete one entry. Deleting a directory entry deletes
+    /// its whole subtree.
+    Delete { index: usize },
+    /// Add a new file/directory entry (appended after the
+    /// kept entries, in operation order).
+    Add(CreateItem),
+    /// Replace one file entry's contents (and modification
+    /// time), keeping its name. Replacing a directory is
+    /// refused; add/delete entries instead.
+    Replace {
+        index: usize,
+        data: Vec<u8>,
+        modified_unix: Option<i64>,
+    },
+}
+
+impl EditOp {
+    fn target_index(&self) -> Option<usize> {
+        match self {
+            EditOp::Rename { index, .. }
+            | EditOp::Delete { index }
+            | EditOp::Replace { index, .. } => Some(*index),
+            EditOp::Add(_) => None,
+        }
+    }
+    fn verb(&self) -> &'static str {
+        match self {
+            EditOp::Rename { .. } => "rename",
+            EditOp::Delete { .. } => "delete",
+            EditOp::Add(_) => "add",
+            EditOp::Replace { .. } => "replace",
+        }
+    }
+}
+
+/// Listing-only preflight for an edit: the resulting entry
+/// set and every reason it cannot be built.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditPlan {
+    /// Resulting entries as (name, is_dir, size), in output
+    /// order: kept originals first (renames applied), then
+    /// additions in operation order.
+    pub resulting: Vec<(String, bool, u64)>,
+    pub kept: usize,
+    pub renamed: usize,
+    pub deleted: usize,
+    pub added: usize,
+    pub replaced: usize,
+    pub total_unpacked: u64,
+    /// Kept password-protected entries. They edit only with
+    /// the password and the output is NOT encrypted.
+    pub encrypted: usize,
+    /// Human-readable refusal reasons; empty means ready.
+    pub problems: Vec<String>,
+}
+
+impl EditPlan {
+    pub fn is_ready(&self) -> bool {
+        self.problems.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.is_ready() {
+            format!(
+                "Ready: {} entr{} after edit ({} kept, {} renamed, {} deleted, {} added, {} replaced), {}{}",
+                self.resulting.len(),
+                if self.resulting.len() == 1 { "y" } else { "ies" },
+                self.kept,
+                self.renamed,
+                self.deleted,
+                self.added,
+                self.replaced,
+                format_size(self.total_unpacked),
+                if self.encrypted > 0 {
+                    format!(
+                        "; {} password-protected (output will not be encrypted)",
+                        self.encrypted
+                    )
+                } else {
+                    String::new()
+                }
+            )
+        } else {
+            format!("Cannot edit: {}", self.problems.join("; "))
+        }
+    }
+}
+
+/// What a finished edit actually did. The output was reopened
+/// and integrity-tested before this report exists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditReport {
+    pub kept: usize,
+    pub renamed: usize,
+    pub deleted: usize,
+    pub added: usize,
+    pub replaced: usize,
+    /// Unpacked bytes in the new archive.
+    pub bytes_in: u64,
+    /// Size of the new archive.
+    pub bytes_out: u64,
+    pub encrypted_decrypted: usize,
+    pub verified_entries: usize,
+    pub warnings: Vec<String>,
+}
+
+impl EditReport {
+    pub fn summary(&self, format: CreateFormat) -> String {
+        format!(
+            "Edited archive written as {} ({}, {} entries verified by reopening): {} kept, {} renamed, {} deleted, {} added, {} replaced{}",
+            format.label(),
+            format_size(self.bytes_out),
+            self.verified_entries,
+            self.kept,
+            self.renamed,
+            self.deleted,
+            self.added,
+            self.replaced,
+            if self.encrypted_decrypted > 0 {
+                format!(
+                    " — {} entr{} decrypted; the new archive is NOT password-protected",
+                    self.encrypted_decrypted,
+                    if self.encrypted_decrypted == 1 {
+                        "y was"
+                    } else {
+                        "ies were"
+                    }
+                )
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// Output file name for an edit: source stem plus
+/// `-edited.<ext>` (same stem rules as `converted_name`).
+pub fn edited_name(display_name: &str, spec: CreateSpec) -> String {
+    crate::converted_name(display_name, spec).replacen("-converted.", "-edited.", 1)
+}
+
+/// The writable spec that keeps an opened archive's format
+/// where one exists (ZIP/TAR/TAR.GZ/TAR.XZ/7Z); read-only
+/// containers (RAR/ar/cpio/ISO, single-file wrappers) edit
+/// into ZIP, which the plan/report format label states.
+pub fn edit_spec_for(format: ArchiveFormat, level: crate::CompressionLevel) -> CreateSpec {
+    let format = match format {
+        ArchiveFormat::Zip => CreateFormat::Zip,
+        ArchiveFormat::Tar => CreateFormat::Tar,
+        ArchiveFormat::Gzip => CreateFormat::TarGz,
+        ArchiveFormat::Xz => CreateFormat::TarXz,
+        ArchiveFormat::SevenZip => CreateFormat::SevenZip,
+        _ => CreateFormat::Zip,
+    };
+    CreateSpec { format, level }
+}
+
+/// Directory prefix of an entry name (`docs/` for `docs/` and
+/// for the parent of `docs/a.txt` is not implied — only an
+/// explicit directory entry owns a subtree).
+fn dir_prefix(name: &str) -> String {
+    if name.ends_with('/') {
+        name.to_string()
+    } else {
+        format!("{name}/")
+    }
+}
+
+/// One resulting entry during plan/execute: either a kept
+/// original (possibly renamed/replaced) or an addition.
+enum Resulting {
+    Kept {
+        index: usize,
+        name: String,
+        replacement: Option<(Vec<u8>, Option<i64>)>,
+    },
+    Added(CreateItem),
+}
+
+impl ArchiveDoc {
+    /// Resolve `ops` against the listing into the resulting
+    /// entry set plus every preflight problem. Shared by
+    /// plan and execute so they can never disagree.
+    fn resolve_edit(&self, ops: &[EditOp]) -> (Vec<Resulting>, EditPlan) {
+        let mut plan = EditPlan::default();
+        if self.probe.needs_other_volumes() {
+            plan.problems.push(
+                "split/multi-disk archive: open the first volume with all volumes present".into(),
+            );
+            return (Vec::new(), plan);
+        }
+        if ops.is_empty() {
+            plan.problems.push("no edit operations given".into());
+            return (Vec::new(), plan);
+        }
+        // One operation per entry: rename+delete on the same
+        // row is a caller bug, named rather than ordered.
+        let mut targeted: HashSet<usize> = HashSet::new();
+        for op in ops {
+            if let Some(index) = op.target_index() {
+                if index >= self.entries.len() {
+                    plan.problems
+                        .push(format!("{}: no entry with index {index}", op.verb()));
+                } else if !targeted.insert(index) {
+                    plan.problems.push(format!(
+                        "entry {} ({}) has more than one edit operation",
+                        index, self.entries[index].name
+                    ));
+                }
+            }
+        }
+        // Expand directory rename/delete to their subtrees.
+        // A subtree member with its own operation conflicts:
+        // the directory operation already decides its fate.
+        let mut deleted: HashSet<usize> = HashSet::new();
+        let mut renames: Vec<(usize, String)> = Vec::new(); // (index, new name) incl. subtree
+        let mut replacements: Vec<(usize, Vec<u8>, Option<i64>)> = Vec::new();
+        let mut additions: Vec<CreateItem> = Vec::new();
+        for op in ops {
+            match op {
+                EditOp::Delete { index } => {
+                    let Some(entry) = self.entries.get(*index) else {
+                        continue;
+                    };
+                    deleted.insert(*index);
+                    if entry.is_dir {
+                        let prefix = dir_prefix(&entry.name);
+                        for other in &self.entries {
+                            if other.index != *index && other.name.starts_with(&prefix) {
+                                if targeted.contains(&other.index) {
+                                    plan.problems.push(format!(
+                                        "{} is inside deleted folder {} but also has its own edit operation",
+                                        other.name, entry.name
+                                    ));
+                                }
+                                deleted.insert(other.index);
+                            }
+                        }
+                    }
+                }
+                EditOp::Rename { index, new_name } => {
+                    let Some(entry) = self.entries.get(*index) else {
+                        continue;
+                    };
+                    let new_name = new_name.trim().to_string();
+                    if new_name.is_empty() {
+                        plan.problems
+                            .push(format!("rename of {}: new name is empty", entry.name));
+                        continue;
+                    }
+                    if new_name == entry.name.trim_end_matches('/') || new_name == entry.name {
+                        plan.problems.push(format!(
+                            "rename of {}: new name is the same name",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    if entry.is_dir {
+                        let prefix = dir_prefix(&entry.name);
+                        let new_prefix = dir_prefix(&new_name);
+                        renames.push((*index, new_prefix.clone()));
+                        for other in &self.entries {
+                            if other.index != *index && other.name.starts_with(&prefix) {
+                                if targeted.contains(&other.index) {
+                                    plan.problems.push(format!(
+                                        "{} is inside renamed folder {} but also has its own edit operation",
+                                        other.name, entry.name
+                                    ));
+                                }
+                                renames.push((
+                                    other.index,
+                                    format!("{new_prefix}{}", &other.name[prefix.len()..]),
+                                ));
+                            }
+                        }
+                    } else {
+                        renames.push((*index, new_name));
+                    }
+                }
+                EditOp::Replace {
+                    index,
+                    data,
+                    modified_unix,
+                } => {
+                    let Some(entry) = self.entries.get(*index) else {
+                        continue;
+                    };
+                    if entry.is_dir {
+                        plan.problems.push(format!(
+                            "replace of {}: folders cannot be replaced; add or delete entries instead",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    replacements.push((*index, data.clone(), *modified_unix));
+                }
+                EditOp::Add(item) => additions.push(item.clone()),
+            }
+        }
+        plan.deleted = deleted.len();
+        plan.renamed = renames.len();
+        plan.replaced = replacements.len();
+        plan.added = additions.len();
+
+        // Build the resulting set in output order, judging
+        // kept entries by the convert rules.
+        let rename_of = |index: usize| {
+            renames
+                .iter()
+                .find(|(i, _)| *i == index)
+                .map(|(_, n)| n.clone())
+        };
+        let mut resulting: Vec<Resulting> = Vec::new();
+        let mut shells: Vec<CreateItem> = Vec::new();
+        let mut budget = ExtractionBudget::default();
+        let mut budget_problem: Option<String> = None;
+        for entry in &self.entries {
+            if deleted.contains(&entry.index) {
+                continue;
+            }
+            let replacement = replacements
+                .iter()
+                .find(|(i, _, _)| *i == entry.index)
+                .map(|(_, d, m)| (d.clone(), *m));
+            let name = rename_of(entry.index).unwrap_or_else(|| entry.name.clone());
+            let size = match &replacement {
+                Some((data, _)) => data.len() as u64,
+                None if entry.is_dir => 0,
+                None => entry.size,
+            };
+            plan.kept += 1;
+            plan.total_unpacked = plan.total_unpacked.saturating_add(size);
+            plan.resulting.push((name.clone(), entry.is_dir, size));
+            if entry.is_link {
+                plan.problems.push(format!(
+                    "{}; links are never carried into a new archive (delete the link entry to edit the rest)",
+                    crate::link_refusal(entry)
+                ));
+            }
+            if let Some(kind) = entry.special {
+                plan.problems.push(format!(
+                    "{} is a {kind} entry; special files are never carried into a new archive (delete it to edit the rest)",
+                    entry.name
+                ));
+            }
+            // A replaced entry's old bytes are never decoded,
+            // so its encryption cannot block the edit; a kept
+            // encrypted entry must be decryptable.
+            if replacement.is_none() {
+                match &entry.encryption {
+                    Encryption::Yes => {
+                        plan.encrypted += 1;
+                        if !self.entry_decryptable(entry) {
+                            plan.problems.push(format!(
+                                "{} is password-protected with encryption that cannot be decrypted here",
+                                entry.name
+                            ));
+                        }
+                    }
+                    Encryption::Unknown(why) => {
+                        plan.problems.push(format!(
+                            "{}: encryption state unknown ({why}); refusing to guess",
+                            entry.name
+                        ));
+                    }
+                    Encryption::No => {}
+                }
+                if budget_problem.is_none() {
+                    if let Err(e) = budget
+                        .check_entry(if entry.is_dir { 0 } else { entry.size }, entry.packed_size)
+                    {
+                        budget_problem = Some(e.to_string());
+                    }
+                }
+            }
+            shells.push(CreateItem {
+                archive_name: name.clone(),
+                data: Vec::new(),
+                is_dir: entry.is_dir,
+                modified_unix: entry.modified_unix,
+            });
+            resulting.push(Resulting::Kept {
+                index: entry.index,
+                name,
+                replacement,
+            });
+        }
+        for item in additions {
+            plan.total_unpacked = plan.total_unpacked.saturating_add(item.data.len() as u64);
+            plan.resulting.push((
+                item.archive_name.clone(),
+                item.is_dir,
+                item.data.len() as u64,
+            ));
+            shells.push(CreateItem {
+                archive_name: item.archive_name.clone(),
+                data: Vec::new(),
+                is_dir: item.is_dir,
+                modified_unix: item.modified_unix,
+            });
+            resulting.push(Resulting::Added(item));
+        }
+        if resulting.is_empty() && plan.problems.is_empty() {
+            plan.problems
+                .push("edit would leave an empty archive; delete the file instead".into());
+        }
+        if let Some(problem) = budget_problem {
+            plan.problems.push(problem);
+        }
+        if resulting.len() > MAX_CREATE_ITEMS {
+            plan.problems
+                .push(format!("more than {MAX_CREATE_ITEMS} entries after edit"));
+        }
+        if self.archive_size > 0 {
+            // Whole-archive bomb ratio over the kept original
+            // bytes (additions/replacements are already in
+            // memory and judged by the cap below).
+            let kept_original: u64 = self
+                .entries
+                .iter()
+                .filter(|e| !deleted.contains(&e.index) && !e.is_dir)
+                .filter(|e| !replacements.iter().any(|(i, _, _)| *i == e.index))
+                .map(|e| e.size)
+                .sum();
+            if let Err(e) =
+                ExtractionBudget::default().check_archive_ratio(kept_original, self.archive_size)
+            {
+                plan.problems.push(e.to_string());
+            }
+        }
+        if plan.total_unpacked > MAX_CREATE_BYTES {
+            plan.problems.push(format!(
+                "edited archive unpacks to {}, over the {} in-memory edit cap",
+                format_size(plan.total_unpacked),
+                format_size(MAX_CREATE_BYTES)
+            ));
+        }
+        if !shells.is_empty() {
+            for problem in preflight_create(&shells).problems {
+                plan.problems.push(problem.to_string());
+            }
+        }
+        (resulting, plan)
+    }
+
+    /// Listing-only edit preflight. Never decodes, never writes.
+    pub fn edit_plan(&self, ops: &[EditOp]) -> EditPlan {
+        self.resolve_edit(ops).1
+    }
+
+    /// Apply `ops`, producing a new archive of `spec`'s
+    /// format in memory, verified by reopening.
+    pub fn edit(&self, ops: &[EditOp], spec: CreateSpec) -> Result<(Vec<u8>, EditReport)> {
+        self.edit_with_password(ops, spec, None)
+    }
+
+    /// [`ArchiveDoc::edit`] with a password for kept
+    /// decryptable encrypted entries (output not encrypted).
+    pub fn edit_with_password(
+        &self,
+        ops: &[EditOp],
+        spec: CreateSpec,
+        password: Option<&[u8]>,
+    ) -> Result<(Vec<u8>, EditReport)> {
+        if spec.format == CreateFormat::TarGz && !spec.level.compresses() {
+            return Err(ArchiveError::Unsupported(
+                "TAR.GZ at Store level would be plain TAR; pick TAR or a compression level",
+            ));
+        }
+        let (resulting, plan) = self.resolve_edit(ops);
+        if !plan.is_ready() {
+            return Err(ArchiveError::UnsafePath(format!(
+                "cannot edit: {}",
+                plan.problems.join("; ")
+            )));
+        }
+        let mut items: Vec<CreateItem> = Vec::with_capacity(resulting.len());
+        for item in resulting {
+            match item {
+                Resulting::Added(item) => items.push(item),
+                Resulting::Kept {
+                    index,
+                    name,
+                    replacement,
+                } => {
+                    let entry = &self.entries[index];
+                    let (data, modified_unix) = match replacement {
+                        Some((data, mtime)) => (data, mtime),
+                        None if entry.is_dir => (Vec::new(), entry.modified_unix),
+                        None => (
+                            self.read_entry_with_password(index, password)?,
+                            entry.modified_unix,
+                        ),
+                    };
+                    items.push(CreateItem {
+                        archive_name: name,
+                        data,
+                        is_dir: entry.is_dir,
+                        modified_unix,
+                    });
+                }
+            }
+        }
+        let bytes = create_archive(spec, &items)?;
+        let reopened =
+            ArchiveDoc::open_bytes(format!("edited.{}", spec.format.extension()), bytes.clone())
+                .map_err(|_| ArchiveError::Invalid("edited archive does not reopen"))?;
+        let integrity = reopened.test_integrity();
+        if !integrity.is_clean()
+            || reopened.entries.len() != items.len()
+            || reopened.total_unpacked() != plan.total_unpacked
+        {
+            return Err(ArchiveError::Invalid(
+                "edited archive failed reopen verification",
+            ));
+        }
+        let report = EditReport {
+            kept: plan.kept,
+            renamed: plan.renamed,
+            deleted: plan.deleted,
+            added: plan.added,
+            replaced: plan.replaced,
+            bytes_in: plan.total_unpacked,
+            bytes_out: bytes.len() as u64,
+            encrypted_decrypted: plan.encrypted,
+            verified_entries: reopened.entries.len(),
+            warnings: Vec::new(),
+        };
+        Ok((bytes, report))
+    }
+
+    /// Apply `ops` and write the result to `out`, which must
+    /// not exist yet and must not be this archive's own path.
+    /// A failed write removes the partial file.
+    pub fn edit_to_file(
+        &self,
+        ops: &[EditOp],
+        spec: CreateSpec,
+        out: &Path,
+        password: Option<&[u8]>,
+    ) -> Result<EditReport> {
+        if let Some(source) = &self.path {
+            let same = source == out
+                || (source.canonicalize().ok().is_some()
+                    && source.canonicalize().ok() == out.canonicalize().ok());
+            if same {
+                return Err(ArchiveError::Invalid(
+                    "edited archive would overwrite its own source",
+                ));
+            }
+        }
+        let (bytes, report) = self.edit_with_password(ops, spec, password)?;
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out)?;
+        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(out);
+            return Err(e.into());
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{sample_archive, CompressionLevel};
+
+    fn doc_with(items: Vec<CreateItem>) -> ArchiveDoc {
+        let bytes = create_archive(CreateSpec::default(), &items).unwrap();
+        ArchiveDoc::open_bytes("test.zip".into(), bytes).unwrap()
+    }
+    fn file(name: &str, data: &str) -> CreateItem {
+        CreateItem {
+            archive_name: name.into(),
+            data: data.as_bytes().to_vec(),
+            is_dir: false,
+            modified_unix: Some(1_700_000_000),
+        }
+    }
+    fn dir(name: &str) -> CreateItem {
+        CreateItem {
+            archive_name: name.into(),
+            data: Vec::new(),
+            is_dir: true,
+            modified_unix: Some(1_700_000_000),
+        }
+    }
+    fn names(doc: &ArchiveDoc) -> Vec<String> {
+        doc.entries.iter().map(|e| e.name.clone()).collect()
+    }
+    fn reopen(bytes: Vec<u8>) -> ArchiveDoc {
+        ArchiveDoc::open_bytes("edited.zip".into(), bytes).unwrap()
+    }
+
+    #[test]
+    fn rename_delete_add_replace_round_trip() {
+        let doc = doc_with(vec![
+            dir("docs/"),
+            file("docs/a.txt", "alpha"),
+            file("docs/b.txt", "beta"),
+            file("top.txt", "top"),
+        ]);
+        let ops = vec![
+            EditOp::Rename {
+                index: 1,
+                new_name: "docs/renamed.txt".into(),
+            },
+            EditOp::Delete { index: 2 },
+            EditOp::Replace {
+                index: 3,
+                data: b"TOP2".to_vec(),
+                modified_unix: Some(1_700_000_100),
+            },
+            EditOp::Add(file("new.txt", "new")),
+        ];
+        let plan = doc.edit_plan(&ops);
+        assert!(plan.is_ready(), "{}", plan.summary());
+        assert_eq!(
+            (
+                plan.kept,
+                plan.renamed,
+                plan.deleted,
+                plan.added,
+                plan.replaced
+            ),
+            (3, 1, 1, 1, 1)
+        );
+        let (bytes, report) = doc.edit(&ops, CreateSpec::default()).unwrap();
+        assert_eq!(report.verified_entries, 4);
+        let out = reopen(bytes);
+        assert_eq!(
+            names(&out),
+            vec!["docs/", "docs/renamed.txt", "top.txt", "new.txt"]
+        );
+        assert_eq!(out.read_entry(1).unwrap(), b"alpha");
+        assert_eq!(out.read_entry(2).unwrap(), b"TOP2");
+        assert_eq!(out.entries[2].modified_unix, Some(1_700_000_100));
+        // Original untouched.
+        assert_eq!(names(&doc).len(), 4);
+    }
+
+    #[test]
+    fn directory_rename_and_delete_take_subtree() {
+        let doc = doc_with(vec![
+            dir("docs/"),
+            file("docs/a.txt", "a"),
+            dir("docs/sub/"),
+            file("docs/sub/b.txt", "b"),
+            file("keep.txt", "k"),
+        ]);
+        let (bytes, report) = doc
+            .edit(
+                &[EditOp::Rename {
+                    index: 0,
+                    new_name: "papers".into(),
+                }],
+                CreateSpec::default(),
+            )
+            .unwrap();
+        assert_eq!(report.renamed, 4);
+        assert_eq!(
+            names(&reopen(bytes)),
+            vec![
+                "papers/",
+                "papers/a.txt",
+                "papers/sub/",
+                "papers/sub/b.txt",
+                "keep.txt"
+            ]
+        );
+        let (bytes, report) = doc
+            .edit(&[EditOp::Delete { index: 0 }], CreateSpec::default())
+            .unwrap();
+        assert_eq!(report.deleted, 4);
+        assert_eq!(names(&reopen(bytes)), vec!["keep.txt"]);
+    }
+
+    #[test]
+    fn edit_refusals_are_named() {
+        let doc = doc_with(vec![file("a.txt", "a"), file("B.txt", "b")]);
+        // Rename onto existing + case-colliding names.
+        let plan = doc.edit_plan(&[EditOp::Rename {
+            index: 0,
+            new_name: "b.txt".into(),
+        }]);
+        assert!(!plan.is_ready(), "{}", plan.summary());
+        // Unsafe rename target.
+        let plan = doc.edit_plan(&[EditOp::Rename {
+            index: 0,
+            new_name: "../evil.txt".into(),
+        }]);
+        assert!(!plan.is_ready());
+        // Conflicting ops on one entry.
+        let plan = doc.edit_plan(&[
+            EditOp::Delete { index: 0 },
+            EditOp::Rename {
+                index: 0,
+                new_name: "c.txt".into(),
+            },
+        ]);
+        assert!(plan.problems.iter().any(|p| p.contains("more than one")));
+        // Bad index, empty ops, delete-everything.
+        assert!(!doc.edit_plan(&[EditOp::Delete { index: 99 }]).is_ready());
+        assert!(!doc.edit_plan(&[]).is_ready());
+        let plan = doc.edit_plan(&[EditOp::Delete { index: 0 }, EditOp::Delete { index: 1 }]);
+        assert!(plan.problems.iter().any(|p| p.contains("empty archive")));
+        // Add colliding with a kept entry.
+        let plan = doc.edit_plan(&[EditOp::Add(file("a.txt", "x"))]);
+        assert!(!plan.is_ready());
+        // Replace a folder.
+        let doc2 = doc_with(vec![dir("d/"), file("d/a.txt", "a")]);
+        let plan = doc2.edit_plan(&[EditOp::Replace {
+            index: 0,
+            data: vec![],
+            modified_unix: None,
+        }]);
+        assert!(plan.problems.iter().any(|p| p.contains("folders")));
+    }
+
+    #[test]
+    fn edit_to_file_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-archive-edit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.zip");
+        let bytes = create_archive(
+            CreateSpec::default(),
+            &[file("a.txt", "a"), file("b.txt", "b")],
+        )
+        .unwrap();
+        fs::write(&src, &bytes).unwrap();
+        let doc = ArchiveDoc::open_path(&src).unwrap();
+        let ops = [EditOp::Delete { index: 1 }];
+        // Onto itself and onto an existing file both refuse.
+        assert!(doc
+            .edit_to_file(&ops, CreateSpec::default(), &src, None)
+            .is_err());
+        let out = dir.join("src-edited.zip");
+        let report = doc
+            .edit_to_file(&ops, CreateSpec::default(), &out, None)
+            .unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(doc
+            .edit_to_file(&ops, CreateSpec::default(), &out, None)
+            .is_err());
+        assert_eq!(fs::read(&src).unwrap(), bytes, "source untouched");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn edit_formats_and_names() {
+        assert_eq!(
+            edited_name("photos.tar.gz", CreateSpec::default()),
+            "photos-edited.zip"
+        );
+        assert_eq!(
+            edit_spec_for(ArchiveFormat::SevenZip, CompressionLevel::Fast).format,
+            CreateFormat::SevenZip
+        );
+        assert_eq!(
+            edit_spec_for(ArchiveFormat::Rar, CompressionLevel::Fast).format,
+            CreateFormat::Zip
+        );
+        // TAR edit round-trips through the tar writer.
+        let doc = doc_with(vec![file("a.txt", "a"), file("b.txt", "b")]);
+        let spec = CreateSpec {
+            format: CreateFormat::Tar,
+            level: CompressionLevel::Normal,
+        };
+        let (bytes, _) = doc.edit(&[EditOp::Delete { index: 0 }], spec).unwrap();
+        let out = ArchiveDoc::open_bytes("edited.tar".into(), bytes).unwrap();
+        assert_eq!(names(&out), vec!["b.txt"]);
+        // Sample archive edits too (GUI demo surface).
+        let sample = sample_archive();
+        assert!(sample.edit_plan(&[EditOp::Delete { index: 0 }]).is_ready());
+    }
+}
