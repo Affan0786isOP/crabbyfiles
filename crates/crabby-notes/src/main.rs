@@ -60,8 +60,8 @@ use crabby_notes::{
     load_or_create_store, load_sync_state, now_unix, orphan_notes, outgoing_links, parse_markdown,
     related_notes, relative_date, rename_note, restore_revision_rewriting_links,
     rewrite_inbound_links, save_store, save_sync_state, slugify, sync_with_folder, tr_chrome,
-    ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, ReminderState, Resolution, SearchIndex,
-    SortOrder, Span, Store, View,
+    ChromeKey, EditorBuffer, Id, Locale, NoteTemplate, ReminderFreq, ReminderRepeat, ReminderState,
+    Resolution, SearchIndex, SortOrder, Span, Store, View,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, SuiteA11y};
@@ -1534,10 +1534,37 @@ impl App {
                             .store
                             .snooze_reminder(note_id, 86_400, now)
                             .map(|at| format!("Snoozed until {}.", due_label(at))),
-                        "done" => self
-                            .store
-                            .set_reminder_done(note_id, true, now)
-                            .then(|| "Reminder marked done.".to_string()),
+                        "done" => self.store.set_reminder_done(note_id, true, now).then(|| {
+                            // A repeating reminder advances instead
+                            // of finishing; say which happened.
+                            match self.store.note(note_id).and_then(|n| n.reminder) {
+                                Some(r) if !r.done => {
+                                    format!("Done. Next reminder {}.", due_label(r.at))
+                                }
+                                _ => "Reminder marked done.".to_string(),
+                            }
+                        }),
+                        "repeat" => {
+                            let current = self
+                                .store
+                                .note(note_id)
+                                .and_then(|n| n.reminder)
+                                .filter(|r| !r.done);
+                            current.and_then(|r| {
+                                let next = match r.repeat {
+                                    None => Some(ReminderRepeat::new(ReminderFreq::Daily, 1, r.at)),
+                                    Some(rep) => rep
+                                        .freq
+                                        .next()
+                                        .map(|freq| ReminderRepeat::new(freq, 1, r.at)),
+                                };
+                                let label =
+                                    next.map(|rep| rep.label()).unwrap_or_else(|| "off".into());
+                                self.store
+                                    .set_reminder_repeat(note_id, next, now)
+                                    .then(|| format!("Reminder repeat: {label}."))
+                            })
+                        }
                         "undone" => self
                             .store
                             .set_reminder_done(note_id, false, now)
@@ -2555,6 +2582,7 @@ fn panel_label(app: &App, id: &str) -> String {
         "reminder:done" => "Mark reminder done".into(),
         "reminder:undone" => "Mark reminder not done".into(),
         "reminder:clear" => "Clear reminder".into(),
+        "reminder:repeat" => "Cycle reminder repeat: off, daily, weekly, monthly, yearly".into(),
         "panel:close" => "Close inspector panel".into(),
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
@@ -4516,7 +4544,13 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                         text,
                         p,
                         Rect::new(x, y, inner_w, 48.0),
-                        &format!("{state} · {}", due_label(r.at)),
+                        &format!(
+                            "{state} · {}{}",
+                            due_label(r.at),
+                            r.repeat
+                                .map(|rep| format!(" · {}", rep.label()))
+                                .unwrap_or_default()
+                        ),
                         &note.display_title().to_string(),
                         None,
                         pal,
@@ -4609,6 +4643,27 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                     pal,
                     false,
                 );
+                if !r.done {
+                    let repeat_label = match r.repeat {
+                        None => app.tr(ChromeKey::RepeatOff),
+                        Some(rep) => app.tr(match rep.freq {
+                            ReminderFreq::Daily => ChromeKey::RepeatDaily,
+                            ReminderFreq::Weekly => ChromeKey::RepeatWeekly,
+                            ReminderFreq::Monthly => ChromeKey::RepeatMonthly,
+                            ReminderFreq::Yearly => ChromeKey::RepeatYearly,
+                        }),
+                    };
+                    panel_button(
+                        app,
+                        text,
+                        p,
+                        Rect::new(x + half + 8.0, y, half, 34.0),
+                        &format!("{}: {repeat_label}", app.tr(ChromeKey::Repeat)),
+                        "reminder:repeat".into(),
+                        pal,
+                        false,
+                    );
+                }
                 y += 48.0;
             }
             // Every pending reminder, soonest first; click to open.

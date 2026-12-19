@@ -913,6 +913,23 @@ impl App {
     }
 
     fn sync_label(&self) -> String {
+        let base = self.sync_label_base();
+        // Persisted tentative holds stay visible in the
+        // sidebar/header status instead of silently blocking
+        // scheduling searches.
+        let active = self.meta.holds.active_count() + self.meta.holds.confirmed_count();
+        if active == 0 {
+            base
+        } else {
+            format!(
+                "{base} · {}",
+                self.locale
+                    .fill(self.locale.tentative_holds_template, &[&active.to_string()])
+            )
+        }
+    }
+
+    fn sync_label_base(&self) -> String {
         if self.is_syncing() {
             return self.locale.caldav_syncing.into();
         }
