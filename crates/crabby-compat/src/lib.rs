@@ -48,6 +48,7 @@ pub mod media;
 pub mod prefix;
 pub mod probe;
 pub mod profile;
+pub mod profile_copy;
 pub mod qmp;
 pub mod qmp_transport;
 pub mod spice;
@@ -139,6 +140,7 @@ pub use profile::{
     apply_store, apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode,
     DllOverride, ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
+pub use profile_copy::{plan_profile_copy, render_profile_copy_plan, ProfileCopyPlan};
 pub use qmp::{
     parse_json, parse_message, parse_outbound, Json, PasswordProtocol, QmpCommand, QmpMessage,
     QmpSession, MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
