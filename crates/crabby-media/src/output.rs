@@ -29,7 +29,7 @@ use crate::dsp::{
     crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, DspConfig, Equalizer,
     NORMALIZE_TARGET_DBFS, SLEEP_FADE_SECS,
 };
-use crate::settings::NormalizeMode;
+use crate::settings::{NormalizeMode, OutputSink};
 use crate::player::AudioOutput;
 use crate::resample::Resampler;
 use crate::track::Track;
@@ -871,28 +871,82 @@ struct Shared {
 type SinkFactory = Box<dyn FnMut(AudioFormat) -> Box<dyn PcmSink> + Send>;
 
 /// Try ALSA direct, then a player pipe, then decode-only.
-fn best_sink(_format: AudioFormat) -> Box<dyn PcmSink> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(alsa) = alsa::AlsaSink::first_device() {
-            return Box::new(alsa);
+/// Sink for the user's output preference. A requested sink
+/// that is unavailable falls to decode-only with a label
+/// naming the request, never silently to another device.
+fn sink_for(pref: OutputSink) -> Box<dyn PcmSink> {
+    match pref {
+        OutputSink::DecodeOnly => Box::new(NullSink {
+            label: "Decode only - selected in settings".into(),
+        }),
+        OutputSink::Alsa => {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(alsa) = alsa::AlsaSink::first_device() {
+                    return Box::new(alsa);
+                }
+            }
+            Box::new(NullSink {
+                label: "Decode only - ALSA requested but no device found".into(),
+            })
+        }
+        OutputSink::Pipe => match PipeSink::detect() {
+            Some(pipe) => Box::new(pipe),
+            None => Box::new(NullSink {
+                label: "Decode only - player pipe requested but none found".into(),
+            }),
+        },
+        OutputSink::Auto => {
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(alsa) = alsa::AlsaSink::first_device() {
+                    return Box::new(alsa);
+                }
+            }
+            if let Some(pipe) = PipeSink::detect() {
+                return Box::new(pipe);
+            }
+            Box::new(NullSink::default())
         }
     }
-    if let Some(pipe) = PipeSink::detect() {
-        return Box::new(pipe);
+}
+
+fn sink_pref_code(pref: OutputSink) -> u32 {
+    match pref {
+        OutputSink::Auto => 0,
+        OutputSink::Alsa => 1,
+        OutputSink::Pipe => 2,
+        OutputSink::DecodeOnly => 3,
     }
-    Box::new(NullSink::default())
+}
+
+fn sink_pref_from_code(code: u32) -> OutputSink {
+    match code {
+        1 => OutputSink::Alsa,
+        2 => OutputSink::Pipe,
+        3 => OutputSink::DecodeOnly,
+        _ => OutputSink::Auto,
+    }
 }
 
 pub struct Engine {
     tx: mpsc::Sender<Command>,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
+    sink_pref: Arc<AtomicU32>,
 }
 
 impl Engine {
     pub fn new() -> Self {
-        Self::with_factory(Box::new(best_sink))
+        let sink_pref = Arc::new(AtomicU32::new(0));
+        let factory_pref = sink_pref.clone();
+        let mut engine = Self::with_factory(Box::new(move |_| {
+            sink_for(sink_pref_from_code(
+                factory_pref.load(Ordering::Relaxed),
+            ))
+        }));
+        engine.sink_pref = sink_pref;
+        engine
     }
 
     pub fn with_factory(factory: SinkFactory) -> Self {
@@ -910,6 +964,7 @@ impl Engine {
             tx,
             shared,
             thread: Some(thread),
+            sink_pref: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -940,6 +995,12 @@ impl Engine {
     }
     pub fn set_dsp(&self, config: &DspConfig) {
         self.send(Command::SetDsp(*config));
+    }
+    /// Output sink preference; applies from the next track
+    /// load (the open sink is not torn down mid-track).
+    pub fn set_sink(&self, pref: OutputSink) {
+        self.sink_pref
+            .store(sink_pref_code(pref), Ordering::Relaxed);
     }
     pub fn preload_next(&self, path: Option<PathBuf>) {
         self.send(Command::PreloadNext(path));
@@ -1593,6 +1654,9 @@ impl AudioOutput for EngineOutput {
     }
     fn set_dsp(&mut self, config: &DspConfig) {
         self.engine.set_dsp(config);
+    }
+    fn set_sink(&mut self, pref: OutputSink) {
+        self.engine.set_sink(pref);
     }
     fn preload_next(&mut self, track: Option<&Track>) {
         self.engine.preload_next(track.map(|t| t.path.clone()));

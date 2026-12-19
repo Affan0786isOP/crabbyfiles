@@ -299,6 +299,7 @@ impl App {
             if let Some(path) = &state_path {
                 if let Ok(saved) = persist::load(path) {
                     scan_options.include_hidden = saved.settings.scan_hidden;
+                    scan_options.follow_symlinks = saved.settings.scan_follow_symlinks;
                 }
             }
             let report = lib.scan(folders, &scan_options);

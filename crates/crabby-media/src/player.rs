@@ -15,7 +15,7 @@
 use crate::library::Library;
 use crate::playlist::RecentlyPlayed;
 use crate::dsp::DspConfig;
-use crate::settings::MediaSettings;
+use crate::settings::{MediaSettings, OutputSink};
 use crate::subtitles::SubtitleSelection;
 use crate::track::Track;
 
@@ -87,6 +87,8 @@ pub trait AudioOutput {
     /// Push live DSP settings (EQ/normalize/speed/crossfade/
     /// gapless/sleep fade) to the output chain.
     fn set_dsp(&mut self, _config: &DspConfig) {}
+    /// Output sink preference (applies from next load).
+    fn set_sink(&mut self, _pref: OutputSink) {}
     /// Arm (or clear) the next track for gapless/crossfade
     /// transition. The backend pre-opens it; on transition
     /// [`Self::take_advanced`] reports true once.
@@ -190,6 +192,12 @@ impl AudioOutput for OutputBackend {
             OutputBackend::Engine(o) => o.set_dsp(config),
         }
     }
+    fn set_sink(&mut self, pref: OutputSink) {
+        match self {
+            OutputBackend::Stub(o) => o.set_sink(pref),
+            OutputBackend::Engine(o) => o.set_sink(pref),
+        }
+    }
     fn preload_next(&mut self, track: Option<&Track>) {
         match self {
             OutputBackend::Stub(o) => o.preload_next(track),
@@ -213,6 +221,7 @@ pub struct StubOutput {
     pub volume: f32,
     pub playing: bool,
     pub dsp: DspConfig,
+    pub sink: OutputSink,
     pub preloaded_next: Option<u64>,
 }
 
@@ -247,6 +256,9 @@ impl AudioOutput for StubOutput {
     }
     fn set_dsp(&mut self, config: &DspConfig) {
         self.dsp = *config;
+    }
+    fn set_sink(&mut self, pref: OutputSink) {
+        self.sink = pref;
     }
     fn preload_next(&mut self, track: Option<&Track>) {
         self.preloaded_next = track.map(|t| t.id);
@@ -561,6 +573,7 @@ impl Player {
     fn push_dsp(&mut self) {
         let config = self.dsp_config();
         self.output.set_dsp(&config);
+        self.output.set_sink(self.settings.output_sink);
     }
 
     /// Id the transport will move to at end-of-track.
