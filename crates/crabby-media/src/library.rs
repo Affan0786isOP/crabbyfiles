@@ -211,7 +211,17 @@ impl Library {
     }
 
     pub fn search<'a>(&'a self, query: &Query) -> Vec<&'a Track> {
-        let mut out: Vec<&Track> = self.tracks.iter().filter(|t| query.matches(t)).collect();
+        // Lowercase the query tokens once, not once per track.
+        let tokens: Vec<String> = query
+            .text
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let mut out: Vec<&Track> = self
+            .tracks
+            .iter()
+            .filter(|t| query.matches_tokens(t, &tokens))
+            .collect();
         query.sort.apply(&mut out);
         out
     }
@@ -351,34 +361,39 @@ pub enum SortOrder {
 
 impl SortOrder {
     fn apply(self, tracks: &mut [&Track]) {
+        // Cached keys: lowercasing inside the comparator
+        // allocated several strings per comparison, so sorting
+        // a large catalog was O(n log n) allocations.
         let ci = |s: &str| s.to_ascii_lowercase();
         match self {
-            SortOrder::Title => tracks.sort_by(|a, b| {
-                ci(&a.title)
-                    .cmp(&ci(&b.title))
-                    .then(ci(&a.artist).cmp(&ci(&b.artist)))
+            SortOrder::Title => tracks.sort_by_cached_key(|t| (ci(&t.title), ci(&t.artist))),
+            SortOrder::Artist => tracks.sort_by_cached_key(|t| {
+                (
+                    ci(t.display_artist()),
+                    ci(&t.album),
+                    t.track_no,
+                    ci(&t.title),
+                )
             }),
-            SortOrder::Artist => tracks.sort_by(|a, b| {
-                ci(a.display_artist())
-                    .cmp(&ci(b.display_artist()))
-                    .then(ci(&a.album).cmp(&ci(&b.album)))
-                    .then(a.track_no.cmp(&b.track_no))
-                    .then(ci(&a.title).cmp(&ci(&b.title)))
+            SortOrder::Album => {
+                tracks.sort_by_cached_key(|t| (ci(t.display_album()), t.track_no, ci(&t.title)))
+            }
+            SortOrder::Duration => tracks.sort_by_cached_key(|t| {
+                // Unknown durations sort last; order-preserving
+                // bit transform for the f64 key (NaN treated as
+                // unknown rather than sorting first).
+                let d = t
+                    .duration_secs
+                    .filter(|d| d.is_finite())
+                    .unwrap_or(f64::INFINITY);
+                let bits = d.to_bits();
+                if bits >> 63 != 0 {
+                    !bits
+                } else {
+                    bits | (1 << 63)
+                }
             }),
-            SortOrder::Album => tracks.sort_by(|a, b| {
-                ci(a.display_album())
-                    .cmp(&ci(b.display_album()))
-                    .then(a.track_no.cmp(&b.track_no))
-                    .then(ci(&a.title).cmp(&ci(&b.title)))
-            }),
-            SortOrder::Duration => tracks.sort_by(|a, b| {
-                // Unknown durations sort last.
-                let key = |t: &Track| t.duration_secs.unwrap_or(f64::INFINITY);
-                key(a)
-                    .partial_cmp(&key(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }),
-            SortOrder::RecentlyAdded => tracks.sort_by(|a, b| b.id.cmp(&a.id)),
+            SortOrder::RecentlyAdded => tracks.sort_by_cached_key(|t| std::cmp::Reverse(t.id)),
         }
     }
 }
@@ -403,6 +418,15 @@ impl Query {
     }
 
     pub fn matches(&self, track: &Track) -> bool {
+        let tokens: Vec<String> = self
+            .text
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        self.matches_tokens(track, &tokens)
+    }
+
+    fn matches_tokens(&self, track: &Track, tokens: &[String]) -> bool {
         if let Some(kind) = self.kind {
             if track.kind != kind {
                 return false;
@@ -418,6 +442,9 @@ impl Query {
                 return false;
             }
         }
+        if tokens.is_empty() {
+            return true;
+        }
         let haystack = format!(
             "{} {} {} {} {}",
             track.title,
@@ -427,9 +454,7 @@ impl Query {
             track.path.display()
         )
         .to_ascii_lowercase();
-        self.text
-            .split_whitespace()
-            .all(|token| haystack.contains(&token.to_ascii_lowercase()))
+        tokens.iter().all(|token| haystack.contains(token.as_str()))
     }
 }
 
@@ -561,7 +586,12 @@ mod tests {
         assert_eq!(report.skipped_symlinks, 0);
         // real.mp3 + link.mp3 + linkdir/secret.mp3; the
         // loop does not re-walk the root.
-        assert_eq!(lib.len(), 3, "{:?}", lib.tracks().iter().map(|t| &t.path).collect::<Vec<_>>());
+        assert_eq!(
+            lib.len(),
+            3,
+            "{:?}",
+            lib.tracks().iter().map(|t| &t.path).collect::<Vec<_>>()
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
     }
