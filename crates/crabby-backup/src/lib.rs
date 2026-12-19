@@ -212,7 +212,8 @@ pub use excludes::{ExcludePattern, ExcludeSet};
 pub mod daemon;
 pub mod editor;
 pub use editor::{
-    create_job_in_file, cycle_schedule, execute_delete_job, parse_excludes_field,
+    create_job_in_file, cycle_schedule, execute_delete_job, orchestration_text,
+    parse_excludes_field, parse_orchestration_text,
     parse_retention_text, parse_schedule_text, parse_sources_field, plan_delete_job,
     retention_text, schedule_text, set_job_enabled_in_file, unique_job_id, update_job_in_file,
     DeleteJobPlan, JobDraft,
@@ -251,10 +252,12 @@ pub use retention::{
 pub mod service;
 pub mod signing;
 pub use signing::{
-    generate_signing_key, key_id as signing_key_id, load_public_key, load_signature_text,
-    load_signing_seed, parse_hex_32, public_key_for_seed, sign_all_manifests, sign_manifest,
-    signature_path, verify_job_signatures, verify_manifest_signature, verify_signature_text,
-    ManifestSignature, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS, SIGNATURE_NAME,
+    execute_key_rotation, generate_signing_key, key_id as signing_key_id, load_public_key,
+    load_signature_text, load_signing_seed, parse_hex_32, plan_key_rotation, public_key_for_seed,
+    sign_all_manifests, sign_manifest, signature_path, verify_job_signatures,
+    verify_manifest_signature, verify_signature_text, ManifestSignature, RotationPlan,
+    RotationReport, RotationRow, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS,
+    SIGNATURE_NAME,
 };
 pub mod shared_store;
 pub mod timeline;
@@ -5652,6 +5655,16 @@ pub struct Args {
     /// `--require-trusted` (Leap-24): bundle inspect/import
     /// refuse unless signed by a configured trusted key.
     pub require_trusted: bool,
+    /// `--rotate-signing-key-plan <job-id>` with
+    /// `--signing-key-file <new-seed>` (Swoop-D): print the
+    /// key-rotation plan + confirmation fingerprint; writes
+    /// nothing.
+    pub rotate_signing_key_plan: Option<String>,
+    /// `--rotate-signing-key <job-id>:<fingerprint>` with
+    /// `--signing-key-file <new-seed>`: execute exactly the
+    /// reviewed rotation, then point the job's
+    /// signing-key-file line at the new seed.
+    pub rotate_signing_key: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5889,6 +5902,19 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--signing-public-key" => {
                 a.signing_public_key = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--signing-public-key needs a seed file path".into())
+                })?);
+            }
+            "--rotate-signing-key-plan" => {
+                a.rotate_signing_key_plan = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--rotate-signing-key-plan needs a job id".into())
+                })?);
+            }
+            "--rotate-signing-key" => {
+                a.rotate_signing_key = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid(
+                        "--rotate-signing-key needs <job-id>:<fingerprint> from --rotate-signing-key-plan"
+                            .into(),
+                    )
                 })?);
             }
             "--verify-signatures" => {
@@ -6341,6 +6367,20 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Print the public key + key id for an
                    existing seed file (the seed itself is
                    never printed)
+  --rotate-signing-key-plan <job-id> --signing-key-file <new-seed>
+                   Print the signing-key rotation plan (every
+                   snapshot, its current key, invalid sidecars
+                   block) plus a confirmation fingerprint;
+                   writes nothing. Generate the new seed first
+                   with --generate-signing-key
+  --rotate-signing-key <job-id>:<fingerprint>
+                   --signing-key-file <new-seed>
+                   Execute exactly the reviewed rotation:
+                   re-sign every snapshot with the new key,
+                   verify all trusted under it, and point the
+                   job's signing-key-file line at the new seed
+                   so auto-sign follows. Trust the new public
+                   key and retire the old seed afterwards
   --verify-signatures <job-id> [--trusted-key <64-hex>...]
                    [--trusted-key-file <path>...] [--require-signed]
                    Verify manifest signatures + parent digest

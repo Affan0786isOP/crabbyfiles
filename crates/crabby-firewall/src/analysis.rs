@@ -27,11 +27,11 @@ pub fn parse_port_spec(spec: &str) -> Result<(u16, u16), String> {
     let parse_one = |s: &str| -> Result<u16, String> {
         let s = s.trim();
         if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
-            return Err(format!("'{s}' is not a port number"));
+            return Err(format!("{s:?} is not a port number"));
         }
         let n: u32 = s
             .parse()
-            .map_err(|_| format!("'{s}' is not a port number"))?;
+            .map_err(|_| format!("{s:?} is not a port number"))?;
         if n == 0 || n > 65535 {
             return Err(format!("port {n} is out of range (1-65535)"));
         }
@@ -570,7 +570,7 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                         "Block" => Action::Block,
                         "Limit" => Action::Limit,
                         "Log" => Action::Log,
-                        other => return Err(format!("unknown action '{other}'")),
+                        other => return Err(format!("unknown action {other:?}")),
                     })
                 }
                 "direction" => {
@@ -578,13 +578,13 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                         "Inbound" => Direction::Inbound,
                         "Outbound" => Direction::Outbound,
                         "Forward" => Direction::Forward,
-                        other => return Err(format!("unknown direction '{other}'")),
+                        other => return Err(format!("unknown direction {other:?}")),
                     })
                 }
                 "protocol" => {
                     let s = r.string()?;
                     protocol =
-                        Some(Protocol::parse(&s).ok_or_else(|| format!("unknown protocol '{s}'"))?);
+                        Some(Protocol::parse(&s).ok_or_else(|| format!("unknown protocol {s:?}"))?);
                 }
                 "ports" => {
                     if r.literal("null").is_err() {
@@ -613,15 +613,15 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
                         "Home" => Profile::Home,
                         "Public" => Profile::Public,
                         "All profiles" | "All" => Profile::All,
-                        other => return Err(format!("unknown profile '{other}'")),
+                        other => return Err(format!("unknown profile {other:?}")),
                     }
                 }
                 "backend" => {
                     let s = r.string()?;
                     backend =
-                        backend_from_label(&s).ok_or_else(|| format!("unknown backend '{s}'"))?;
+                        backend_from_label(&s).ok_or_else(|| format!("unknown backend {s:?}"))?;
                 }
-                other => return Err(format!("unknown rule field '{other}'")),
+                other => return Err(format!("unknown rule field {other:?}")),
             }
             match r.peek() {
                 Some(b',') => r.pos += 1,

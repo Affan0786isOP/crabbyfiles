@@ -41,6 +41,7 @@ use crate::model::{
     Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction, ReminderRepeat,
     ReminderTrigger,
 };
+use crate::scheduling::HoldBook;
 use crate::vtimezone::VTimeZone;
 use std::collections::HashMap;
 
@@ -171,7 +172,7 @@ pub struct CalDavMeta {
 /// Store-level settings persisted alongside calendars/events:
 /// week start, reminder delivery state, CalDAV config.
 /// Older store files without meta records load with defaults.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StoreMeta {
     pub week_start: Weekday,
     /// Serialized `ReminderEngine` state.
@@ -182,6 +183,11 @@ pub struct StoreMeta {
     /// user has none. Stored as ICS so the store and the wire
     /// format cannot drift.
     pub availability_ics: String,
+    /// Tentative scheduling holds (swoop): persisted so a
+    /// pencilled-in time survives restarts; expiry applies
+    /// on read. Empty book writes no record (old files load
+    /// with an empty book).
+    pub holds: HoldBook,
 }
 
 impl Default for StoreMeta {
@@ -191,6 +197,7 @@ impl Default for StoreMeta {
             reminder_state: String::new(),
             caldav: None,
             availability_ics: String::new(),
+            holds: HoldBook::new(),
         }
     }
 }
@@ -255,6 +262,12 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
         out.push_str(&format!(
             "meta-availability\t{}\n",
             escape(&meta.availability_ics)
+        ));
+    }
+    if !meta.holds.holds().is_empty() {
+        out.push_str(&format!(
+            "meta-holds\t{}\n",
+            escape(&meta.holds.serialize())
         ));
     }
     if !meta.reminder_state.is_empty() {
@@ -586,6 +599,13 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             }
             "meta-availability" if fields.len() == 2 => {
                 meta.availability_ics = unescape(fields[1]).map_err(&at)?;
+            }
+            "meta-holds" if fields.len() == 2 => {
+                if !meta.holds.holds().is_empty() {
+                    return Err(at(fmt_err("duplicate meta-holds record")));
+                }
+                meta.holds = HoldBook::parse(&unescape(fields[1]).map_err(&at)?)
+                    .map_err(|e| at(fmt_err(e)))?;
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1611,6 +1631,15 @@ mod tests {
                 graph_pending_writes: "delete\tgraph:a\ta\tA\n".into(),
             }),
             availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
+            holds: {
+                let mut book = HoldBook::new();
+                book.place("Planning", "org@example.com", vec!["a@example.com".into()],
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_800_000_000),
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_800_003_600),
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_799_900_000),
+                    crate::datetime::DateTime::from_epoch_seconds_utc(1_800_100_000)).unwrap();
+                book
+            },
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();
@@ -1626,6 +1655,17 @@ mod tests {
         // Session without config is corruption, not a default.
         let orphan = format!("{HEADER}\nmeta-caldav-session\tx\n");
         assert!(deserialize_store_with_meta(&orphan).is_err());
+        // Corrupt / duplicated holds records are format errors.
+        let with_holds = serialize_store_with_meta(&store, &meta);
+        assert!(with_holds.contains("meta-holds\t"));
+        let corrupt = with_holds.replace("crabby-holds v1", "crabby-holds v9");
+        assert!(deserialize_store_with_meta(&corrupt).is_err());
+        let holds_line = with_holds
+            .lines()
+            .find(|l| l.starts_with("meta-holds"))
+            .unwrap()
+            .to_string();
+        assert!(deserialize_store_with_meta(&format!("{with_holds}{holds_line}\n")).is_err());
     }
 
     #[test]

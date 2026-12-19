@@ -21,10 +21,19 @@ def read_bounded(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{path} is not a regular file")
-        data = os.read(fd, MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
+        # Loop: one os.read may return short, which would
+        # silently check a prefix of the file (and miss the
+        # oversize proof) instead of the whole surface.
+        chunks, total = [], 0
+        while total < MAX_BYTES + 1:
+            chunk = os.read(fd, min(65536, MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_BYTES:
             raise ValueError(f"{path} exceeds {MAX_BYTES} bytes")
-        return data.decode("utf-8")
+        return b"".join(chunks).decode("utf-8")
     finally:
         os.close(fd)
 
@@ -129,7 +138,8 @@ def main(argv):
     root = pathlib.Path(__file__).resolve().parents[2]
     args = argv[1:]
     if args:
-        if len(args) == 2 and args[0] == "--root":
+        if len(args) == 2 and args[0] == "--root" \
+                and not args[1].startswith("-"):
             root = pathlib.Path(args[1])
         else:
             print("usage: check-guest-agent.py [--root DIR]",
