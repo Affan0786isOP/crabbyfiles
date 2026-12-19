@@ -1233,7 +1233,7 @@ fn collect_field(
                 radio: flags & 32_768 != 0,
                 font_size: da.and_then(|d| parse_da(d).0),
                 text_color: da.and_then(|d| parse_da(d).1),
-                alignment: q.map(|v| v.clamp(0, 2) as u8).unwrap_or(0),
+                alignment: match q { Some(1) => 1, Some(2) => 2, _ => 0 },
                 widgets,
             });
         }
@@ -1407,7 +1407,12 @@ fn parse_da(da: &str) -> (Option<f32>, Option<[f32; 3]>) {
         match *tok {
             "Tf" => {
                 if let Some(v) = num(tokens.get(i.wrapping_sub(1))) {
+                    // Last Tf wins, including a later 0
+                    // (auto size) resetting an earlier size.
                     size = (v > 0.0).then(|| v.clamp(1.0, 200.0));
+                    if v <= 0.0 {
+                        size = None;
+                    }
                 }
             }
             "rg" if i >= 3 => {
@@ -1552,8 +1557,12 @@ fn widget_appearance(
                 // /MaxLen equal cells, with cell dividers.
                 // Only meaningful single-line with a MaxLen.
                 if field.comb && !field.multiline {
-                    if let Some(cells) = field.max_len.filter(|&n| n > 0) {
-                        let cells = cells.min(1024);
+                    // Past the cell cap, plain layout below
+                    // shows more of the value than a comb
+                    // truncated to the cap would.
+                    if let Some(cells) =
+                        field.max_len.filter(|&n| n > 0 && n <= 1024)
+                    {
                         let cell_w = w / cells as f32;
                         content.push_str("0.45 0.45 0.45 RG 0.5 w\n");
                         for i in 1..cells {
@@ -1667,13 +1676,24 @@ fn appearance_object(
     da_override: Option<&str>,
 ) -> String {
     let content = widget_appearance(field, w, h, on, da_override);
+    // BBox geometry matches the clamped content geometry:
+    // producer rects can be inf/huge, and fmt_num alone
+    // would emit a box far larger than the drawing.
+    let clamp_dim = |v: f32| {
+        if v.is_finite() {
+            v.clamp(1.0, 10_000.0)
+        } else {
+            1.0
+        }
+    };
+    let (w, h) = (clamp_dim(w), clamp_dim(h));
     format!(
         "<< /Type /XObject /Subtype /Form /BBox [0 0 {} {}] \
          /Resources << /Font << /Helv << /Type /Font /Subtype /Type1 \
          /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> \
          /Length {} >>\nstream\n{}\nendstream",
-        crate::bake::fmt_num(w.max(1.0)),
-        crate::bake::fmt_num(h.max(1.0)),
+        crate::bake::fmt_num(w),
+        crate::bake::fmt_num(h),
         content.len(),
         content.trim_end()
     )
@@ -2050,6 +2070,46 @@ mod tests {
         assert_eq!(color, Some([1.0, 0.0, 0.5]));
         assert_eq!(parse_da("garbage Tf rg"), (None, None));
         assert_eq!(parse_da(""), (None, None));
+    }
+
+    #[test]
+    fn proof_da_last_tf_wins_and_appearance_bbox_clamped() {
+        // A later auto-size Tf resets an earlier size (DA is a
+        // content stream; the last Tf is the effective one).
+        assert_eq!(parse_da("/Helv 12 Tf /Helv 0 Tf").0, None);
+        assert_eq!(parse_da("/Helv 0 Tf /Helv 12 Tf").0, Some(12.0));
+        // Appearance BBox uses the same clamped geometry as
+        // the content, never inf/huge producer rect values.
+        let field = FormField {
+            name: "x".into(),
+            kind: FieldKind::Text,
+            value: FieldValue::Text("hi".into()),
+            default_value: None,
+            tooltip: None,
+            read_only: false,
+            required: false,
+            multiline: false,
+            password: false,
+            comb: true,
+            max_len: Some(5000),
+            options: Vec::new(),
+            editable_choice: false,
+            radio: false,
+            font_size: None,
+            text_color: None,
+            alignment: 0,
+            widgets: Vec::new(),
+        };
+        let obj = appearance_object(&field, f32::INFINITY, 1.0e30, false, None);
+        assert!(obj.contains("/BBox [0 0 1 10000]"), "{obj}");
+        // Comb with MaxLen past the cell cap falls back to
+        // plain layout instead of silently truncating the
+        // value to the cap: a long value's tail stays visible
+        // in the appearance (single line, width permitting).
+        let mut long = field.clone();
+        long.value = FieldValue::Text("x".repeat(1500));
+        let content = widget_appearance(&long, 10_000.0, 20.0, false, None);
+        assert!(content.contains(&"x".repeat(1400)), "comb tail truncated");
     }
 
     #[test]
