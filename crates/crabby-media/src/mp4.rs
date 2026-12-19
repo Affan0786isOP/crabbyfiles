@@ -88,6 +88,16 @@ const MAX_FTYP_BYTES: u64 = 1024 * 1024;
 /// these bounds keep a corrupt sample table from forcing
 /// unbounded expansion work or text allocation.
 const MAX_SUBTITLE_SAMPLES: u64 = 1_000_000;
+/// Aggregate retained subtitle/caption cues across all
+/// tracks of one extraction (mirrors the Matroska cap).
+/// The sample cap alone does not bound cues: one `stpp`
+/// sample carries many cues, edit-list repeats multiply
+/// them, CEA-608/708 flip-flop per frame, and many tracks
+/// can point at the same sample bytes. Excess cues are
+/// dropped (first wins), counted in `dropped_cues`, warned,
+/// and flagged `cues_truncated` -- never silently retained
+/// unbounded or presented as the complete track.
+const MAX_SUBTITLE_CUES: usize = 200_000;
 const MAX_SUBTITLE_CHUNKS: u64 = 1_000_000;
 const MAX_SUBTITLE_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_EXTRACTION_WARNINGS: usize = 32;
@@ -3932,6 +3942,10 @@ pub struct Mp4SubtitleExtraction {
     /// Empty gap samples (zero-length text, the normal way
     /// muxers space cues) are not counted here.
     pub dropped_cues: usize,
+    /// The aggregate cue cap dropped excess cues; the
+    /// retained cues are a first-wins prefix, not the
+    /// complete subtitle/caption track.
+    pub cues_truncated: bool,
     /// Some sample bytes lie past the end of the buffer
     /// (truncated file or head window); cues whose samples
     /// are fully present are still returned.
@@ -4086,6 +4100,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
         tracks: Vec::new(),
         skipped_tracks: Vec::new(),
         dropped_cues: 0,
+        cues_truncated: false,
         truncated: info.truncated,
         warnings: Vec::new(),
         duration_secs: info.duration_secs,
@@ -4162,6 +4177,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
         }
         extraction.duration_secs = end.filter(|e| *e > 0.0);
     }
+    let mut cues_seen = 0usize;
     for track_pending in &mut pending {
         let track = &info.tracks[track_pending.track_index];
         let cues = cues_from_samples(
@@ -4170,6 +4186,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<Mp4SubtitleExtraction> {
             track,
             &track_pending.edits,
             &mut extraction,
+            &mut cues_seen,
         )?;
         extraction.tracks.push(Mp4SubtitleCues {
             track_id: track.id,
@@ -4857,6 +4874,7 @@ fn cues_from_samples(
     track: &Mp4Track,
     edits: &[EditSegment],
     extraction: &mut Mp4SubtitleExtraction,
+    cues_seen: &mut usize,
 ) -> Result<Vec<Mp4SubtitleCue>> {
     samples.sort_by_key(|sample| sample.composition_ticks);
     let mut cues: Vec<Mp4SubtitleCue> = Vec::new();
@@ -4929,6 +4947,9 @@ fn cues_from_samples(
                         continue;
                     }
                 }
+                if !cue_cap_allows(extraction, cues_seen, track.id) {
+                    continue;
+                }
                 check_text_cap(&mut text_bytes, payload_cue.text.len())?;
                 cues.push(Mp4SubtitleCue {
                     start_secs,
@@ -4958,6 +4979,18 @@ fn cues_from_samples(
                 ),
             );
         }
+        if decoder.dropped_cues > 0 {
+            extraction.dropped_cues += decoder.dropped_cues;
+            extraction.cues_truncated = true;
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: CEA-608 caption cues past the \
+                     {MAX_SUBTITLE_CUES}-cue cap were dropped",
+                    track.id
+                ),
+            );
+        }
         push_caption_cues(
             decoder.finish(),
             info,
@@ -4966,6 +4999,7 @@ fn cues_from_samples(
             extraction,
             &mut cues,
             &mut text_bytes,
+            cues_seen,
         )?;
     }
     if let Some(decoder) = cea708 {
@@ -5011,6 +5045,18 @@ fn cues_from_samples(
                 ),
             );
         }
+        if result.dropped_cues > 0 {
+            extraction.dropped_cues += result.dropped_cues;
+            extraction.cues_truncated = true;
+            push_warning(
+                &mut extraction.warnings,
+                format!(
+                    "track {}: CEA-708 caption cues past the \
+                     {MAX_SUBTITLE_CUES}-cue cap were dropped",
+                    track.id
+                ),
+            );
+        }
         push_caption_cues(
             result.cues,
             info,
@@ -5019,6 +5065,7 @@ fn cues_from_samples(
             extraction,
             &mut cues,
             &mut text_bytes,
+            cues_seen,
         )?;
     }
     cues.sort_by(|a, b| {
@@ -5105,6 +5152,30 @@ fn feed_clcp_sample(
 /// shift a caption, clipping trims it, and a repeated
 /// segment repeats it. An unknown caption end stays
 /// unknown rather than adopting the interval end.
+/// Aggregate cue-cap gate: `true` (and counts the cue)
+/// while under [`MAX_SUBTITLE_CUES`]; past it, counts the
+/// drop, flags `cues_truncated`, warns once per track.
+fn cue_cap_allows(
+    extraction: &mut Mp4SubtitleExtraction,
+    cues_seen: &mut usize,
+    track_id: u32,
+) -> bool {
+    if *cues_seen >= MAX_SUBTITLE_CUES {
+        extraction.dropped_cues += 1;
+        extraction.cues_truncated = true;
+        push_warning(
+            &mut extraction.warnings,
+            format!(
+                "track {track_id}: subtitle/caption cues past the \
+                 {MAX_SUBTITLE_CUES}-cue cap were dropped"
+            ),
+        );
+        return false;
+    }
+    *cues_seen += 1;
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_caption_cues(
     caption_cues: Vec<(f64, Option<f64>, String)>,
@@ -5114,6 +5185,7 @@ fn push_caption_cues(
     extraction: &mut Mp4SubtitleExtraction,
     cues: &mut Vec<Mp4SubtitleCue>,
     text_bytes: &mut usize,
+    cues_seen: &mut usize,
 ) -> Result<()> {
     for (start_secs, end_secs, text) in caption_cues {
         let start_ticks = (start_secs * track.timescale as f64).round() as i64;
@@ -5134,6 +5206,9 @@ fn push_caption_cues(
             &mut extraction.warnings,
         )?;
         for (interval_start, interval_end) in intervals {
+            if !cue_cap_allows(extraction, cues_seen, track.id) {
+                continue;
+            }
             *text_bytes += text.len();
             if *text_bytes > MAX_SUBTITLE_TEXT_BYTES {
                 return invalid(format!(
@@ -9310,5 +9385,31 @@ mod tests {
             }
             let _ = extract_subtitle_cues(&mutated);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::test_fixtures::*;
+    use super::*;
+
+    #[test]
+    fn proof3_subtitle_cue_flood_is_capped_and_signalled() {
+        // One past the aggregate cue cap: retained cues are
+        // capped, the excess dropped + counted + warned,
+        // never silently presented as the whole track.
+        let samples: Vec<(u32, Vec<u8>)> = (0..=MAX_SUBTITLE_CUES)
+            .map(|_| (1, tx3g_sample("x")))
+            .collect();
+        let data = subtitle_mp4(b"tx3g", b"sbtl", 1000, &samples);
+        let extraction = extract_subtitle_cues(&data).unwrap();
+        assert_eq!(extraction.total_cues(), MAX_SUBTITLE_CUES);
+        assert!(extraction.cues_truncated);
+        assert!(extraction.dropped_cues > 0);
+        assert!(
+            extraction.warnings.iter().any(|w| w.contains("cap")),
+            "warnings: {:?}",
+            extraction.warnings
+        );
     }
 }

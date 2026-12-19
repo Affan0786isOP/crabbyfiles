@@ -1,6 +1,6 @@
 # Crabby Lock
 
-Lock-screen **preview** for the Crabby suite: clock/date, user
+Lock-screen surface for the Crabby suite: clock/date, user
 switching, masked PIN/password entry with lockout/backoff,
 notification preview with privacy filtering, media controls,
 battery/network status, auto-lock policy and accessibility
@@ -8,36 +8,73 @@ settings — on the shared Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks, no
 webview, no new dependencies, no emojis).
 
-> **This does not lock your session.** It is a normal window. It
-> does not grab input, cover other outputs, or verify any real
-> credential. Typed characters are discarded at the input
-> boundary; only the entry length is tracked so masked dots can
-> be drawn. Without `--demo`, unlock always fails closed (no
-> authentication backend is wired). With `--demo`, a labelled
-> demo stub accepts any entry so the flow can be previewed, and
-> its "Simulate reject" toggle previews lockout. Real locking
-> and authentication belong to the compositor / OS — see
+> **This does not lock your session.** It is a normal window: it
+> does not grab input or cover other outputs. What changed: live
+> mode now shows real feeds with source labels, an explicit
+> logind lock *request* action is available (the system owns the
+> real lock surface), and `--auth=unix-chkpwd` opts into real
+> verification of the current user. Real session locking still
+> belongs to the compositor / OS — see
 > [`docs/LOCK_SCREEN.md`](../../docs/LOCK_SCREEN.md) for the
-> Wayland `ext-session-lock`, X11, Windows and macOS paths and
-> the gaps that remain.
+> Wayland `ext-session-lock`, X11, Windows and macOS paths.
 
-Integrated into the suite: workspace member, shared model in
-`crates/crabby-auth`, chrome/PNG from `crates/crabby-suite-ui`,
-registered in the shell/launcher registries and packaging as an
-honest preview. See `docs/LOGIN_LOCK_INTEGRATION.md`.
+## Modes
+
+- **Live (default):** real feeds, refreshed periodically, each
+  labelled with its source in the window:
+  - users from `/etc/passwd` (uid 1000–59999, real login shell,
+    capped/sanitised; `/etc/shadow` is never read, home paths
+    are not retained; the current user is marked and selected);
+  - battery from `/sys/class/power_supply` (`capacity`,
+    `status`, energy/charge + power/current for a time
+    estimate). No battery is an honest "No battery · AC power"
+    state with no percentage — never a placeholder value;
+  - network from `/proc/net/route` + `/proc/net/wireless` +
+    `/sys/class/net/*/operstate` (Wi-Fi/Ethernet/offline, signal
+    bars from link quality, VPN from tun/wg/tap/ppp interface
+    presence). No SSID is shown: `/proc/net/wireless` does not
+    provide one, so none is invented;
+  - notifications from the Crabby Shell history file
+    (`notifications.txt`, unread only, capped/hostile-safe
+    parsing; privacy filter still applies, sensitive categories
+    never show a body). Absent history is an empty honest state;
+  - media from MPRIS players on the session D-Bus
+    (`org.mpris.MediaPlayer2.*`, `GetAll` player properties).
+    Play/pause/next/previous and volume (only when the player
+    reports a `Volume` property) drive the real player. No
+    player is an honest empty state.
+  Auth still fails closed by default (unavailable-backend stub;
+  typed characters are discarded, length only).
+- **`--auth=unix-chkpwd` (opt-in, live only):** real verification
+  of the **current user only** via `/usr/sbin/unix_chkpwd`
+  (argv array, no shell; secret + NUL on stdin; bounded wait;
+  exit-code verdict; a missing helper fails closed as
+  backend-unavailable). Selecting any other user is refused
+  before the helper runs. Typed characters enter a capped secure
+  buffer only in this mode — wiped on submit, clear, kind/user
+  switch and drop, never in UI state beyond its length, not
+  `mlock`ed. Cannot combine with `--demo`/`--state`/`--render`.
+- **`--demo` / `--render`:** frozen clock, labelled sample
+  users/notifications/media/battery/network, and a labelled demo
+  auth stub that accepts any entry (its "Simulate reject" toggle
+  previews lockout). Sample data appears only here.
+- **Request system lock:** an explicit button asks logind to
+  lock (`org.freedesktop.login1` `Session.Lock()`, falling back
+  to `Manager.LockSessions()`), request-only semantics: the
+  result is reported honestly and the window never claims it
+  locked the session itself. In demo the request is not sent.
 
 ## Run
 
 ```sh
 cargo run --manifest-path crates/crabby-lock/Cargo.toml
+cargo run --manifest-path crates/crabby-lock/Cargo.toml -- --auth=unix-chkpwd
 cargo run --manifest-path crates/crabby-lock/Cargo.toml -- --demo
 cargo run --manifest-path crates/crabby-lock/Cargo.toml -- --theme glass --state pin --render out.png
 ```
 
 States for QA: `locked`, `pin`, `password`, `lockout`,
-`unlocked` (implies `--demo`). Notifications, media and
-battery/network are sample data, labelled in the window; no OS
-status source is wired yet.
+`unlocked` (implies `--demo`).
 
 ## Window
 
@@ -47,7 +84,8 @@ password field, announcement line, unlock button with lockout
 countdown. Right: notifications with a privacy cycle (hide
 message text by default, hide all, or show content — sensitive
 items never show a body), media session controls, system
-status, auto-lock policy (idle timeout, suspend/lid, grace
+status with feed source labels and the logind lock-request
+button, auto-lock policy (idle timeout, suspend/lid, grace
 period, media/user-switch toggles) and accessibility toggles
 (large text, high contrast, reduce motion, announcements).
 Tab switches user, Enter submits, Escape clears/relocks.
@@ -59,17 +97,19 @@ source was used.
 
 ## Honest limits
 
-- **Not a secure lock screen.** No session lock, no input grab,
-  no multi-output coverage, no credential verification or
-  storage. The default authenticator is an
-  unavailable-backend stub; the demo authenticator verifies
-  nothing. Both are labelled in the window.
+- **Not a secure lock screen.** No compositor session lock, no
+  input grab, no multi-output coverage. The logind action is a
+  request; the OS owns the real surface and may refuse.
+- `unix_chkpwd` verifies only the invoking user and only the
+  password/PIN typed here; there is no direct PAM conversation
+  (no expired-password change flow, smartcard, or fingerprint),
+  and the secure buffer is wiped but not `mlock`ed.
 - Lockout counters are in-memory and per user; production
   counters must live in the OS stack (PAM `faillock`, Windows
   account lockout) so they survive restart and user switching.
-- Notifications/media/battery/network are sample model data,
-  not live OS feeds (MPRIS/UPower/NetworkManager, SMTC, Now
-  Playing are integration work).
+- Network has no SSID and no NetworkManager integration;
+  battery is sysfs only (no UPower); media is MPRIS only (no
+  SMTC/Now Playing).
 - The agent API is read-only by construction: locked-state
   snapshot only, no unlock/switch/credential/policy action,
   notification count only. It is a library facade, not a
@@ -79,11 +119,18 @@ source was used.
 ## Core (`src/lib.rs`)
 
 - `model` — users, notification privacy filter, media session,
-  battery/network status, length-only credential entry,
-  lockout/backoff policy and per-user controller,
-  authenticator trait with unavailable + demo stubs,
-  auto-lock policy decisions, accessibility settings. All
-  state machines take `now` for deterministic tests.
+  battery/network status (percent is `Option`: absent battery
+  has none), length-only credential entry plus the opt-in
+  `SecureEntry`/`SecureAuthenticator` pair, lockout/backoff
+  policy and per-user controller, authenticator trait with
+  unavailable + demo stubs, auto-lock policy decisions,
+  accessibility settings. All state machines take `now` for
+  deterministic tests.
+- `live` — real feed parsers/readers (passwd, sysfs battery,
+  /proc network, Crabby Shell notification history), MPRIS
+  extraction/control over `platform::dbus_client`, the
+  `unix_chkpwd` backend, and the logind lock request. Parsers
+  are pure/injected-root and unit-tested.
 - `agent` — read-only semantic facade with action catalogue
   and bounded, audited refusals; there is no unlock action.
   Read verbs: snapshot, accessibility tree, diagnostics.
@@ -101,10 +148,11 @@ source was used.
 ## Tests
 
 ```sh
-cargo test --manifest-path crates/crabby-lock/Cargo.toml
+cargo test --offline -p crabby-lock
 ```
 
-Includes lockout timing (free attempts, exponential backoff,
-cap, no extension during lockout, reset on success, per-user
-isolation across switching), entry masking rules, privacy
-filtering, and the agent API's no-unlock guarantee.
+Includes lockout timing, entry masking, secure-buffer
+wipe/cap/routing, privacy filtering, passwd/battery/network/
+notification parsers, `unix_chkpwd` verdict mapping with a fake
+helper (accept/reject/other-user/missing/timeout), MPRIS
+`GetAll` extraction, and the agent API's no-unlock guarantee.

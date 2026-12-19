@@ -18,8 +18,9 @@
 //! plan + confirm into the real backend executor (allowlisted
 //! unprivileged argv, fallbacks, read-back verification, model
 //! folds only on success, never sudo; demo mode dry-runs);
-//! the tray registry is the SNI model with demo items until the
-//! crabby-shell D-Bus watcher/host transport lands. Live mode
+//! the tray is live SNI over the session bus (watcher owner
+//! when the name is free, else host of the existing watcher;
+//! demo items only in --demo). Live mode
 //! re-probes hardware every 30s and reconciles drift
 //! (AdoptActual: reality wins, schedules apply locally,
 //! volume/mute honestly unprobed).
@@ -36,6 +37,7 @@ use crabby_quicksettings::persist::{
     default_store_path, load_state_with_tray_pins, save_state_with_tray_pins,
 };
 use crabby_quicksettings::reconcile::{reconcile, ReconcilePolicy};
+use crabby_quicksettings::tray_dbus::SniTransport;
 use crabby_quicksettings::{
     add_months, civil_from_unix, demo_registry, discover_offset_min, encode_png_argb, month_grid,
     now_unix, probe_linux, Battery, PowerProfile, QuickState, Readout, Slider, Toggle,
@@ -59,6 +61,10 @@ struct App {
     state: QuickState,
     readouts: Vec<Readout>,
     tray: TrayRegistry,
+    /// Live SNI transport (None in demo, or when the session
+    /// bus is unreachable — `tray_source` says which).
+    tray_live: Option<SniTransport>,
+    tray_source: String,
     selected_tray: Option<String>, // service+path key
     overflow_open: bool,
     pending: Option<MutationPlan>,
@@ -110,7 +116,26 @@ impl App {
                 "Live /proc + /sys readouts. System changes plan + confirm, then run through the real unprivileged backend with read-back verification.".to_string(),
             )
         };
-        let tray = demo_registry();
+        let (tray, tray_live, tray_source) = if demo {
+            (
+                demo_registry(),
+                None,
+                "Demo tray items (labelled; bus untouched)".to_string(),
+            )
+        } else {
+            match SniTransport::connect() {
+                Ok(t) => {
+                    let source = format!("Live SNI tray: {}", t.role.label());
+                    let registry = t.registry.clone();
+                    (registry, Some(t), source)
+                }
+                Err(e) => (
+                    TrayRegistry::new(),
+                    None,
+                    format!("Tray unavailable: session bus unreachable ({e})"),
+                ),
+            }
+        };
         let selected_tray = tray.ordered().first().map(|i| i.key());
         Self {
             kind,
@@ -122,6 +147,8 @@ impl App {
             state,
             readouts,
             tray,
+            tray_live,
+            tray_source,
             selected_tray,
             overflow_open: false,
             pending: None,
@@ -207,6 +234,46 @@ impl App {
 
     /// Route a change: Crabby-local preferences apply now,
     /// system changes become a confirmable plan (modal).
+    /// Copy the live registry into the display registry,
+    /// preserving user pins by service+path.
+    fn sync_tray(&mut self) {
+        if let Some(live) = &self.tray_live {
+            let pins: Vec<(String, String)> = self
+                .tray
+                .ordered()
+                .iter()
+                .filter(|i| i.pinned)
+                .map(|i| (i.service.clone(), i.path.clone()))
+                .collect();
+            self.tray = live.registry.clone();
+            for (service, path) in pins {
+                self.tray.set_pinned(&service, &path, true);
+            }
+            if self
+                .selected_tray
+                .as_ref()
+                .is_some_and(|k| !self.tray.ordered().iter().any(|i| &i.key() == k))
+            {
+                self.selected_tray = self.tray.ordered().first().map(|i| i.key());
+            }
+        }
+    }
+
+    /// Drain SNI bus traffic; true when the tray changed.
+    fn tray_tick(&mut self) -> bool {
+        match &mut self.tray_live {
+            Some(live) => {
+                let changed = live.poll(Duration::ZERO);
+                if changed {
+                    self.status = live.last_event.clone();
+                    self.sync_tray();
+                }
+                changed
+            }
+            None => false,
+        }
+    }
+
     fn request(&mut self, change: Change) {
         let local = matches!(
             change,
@@ -414,6 +481,21 @@ impl App {
             }
             return;
         }
+        if let Some(entry_id) = id.strip_prefix("tray-menu-item:") {
+            if let (Some(item), Ok(entry_id)) =
+                (self.selected_item().cloned(), entry_id.parse::<i32>())
+            {
+                self.status = match &mut self.tray_live {
+                    Some(live) => match live.menu_click(&item, entry_id) {
+                        Ok(()) => format!("Menu item clicked on {}.", item.title),
+                        Err(e) => e,
+                    },
+                    None => format!("Menu item on {} (demo; nothing sent).", item.title),
+                };
+                self.log(format!("Tray menu click: {} #{entry_id}", item.title));
+            }
+            return;
+        }
         if let Some(key) = id.strip_prefix("tray:") {
             self.selected_tray = Some(key.to_string());
             if let Some(item) = self.tray.ordered().into_iter().find(|i| i.key() == key) {
@@ -455,24 +537,53 @@ impl App {
             "overflow" => self.overflow_open = !self.overflow_open,
             "tray-activate" => {
                 if let Some(item) = self.selected_item().cloned() {
-                    self.status = format!(
-                        "Activate({}) would be sent to {} {} (SNI transport lands with crabby-shell).",
-                        item.title, item.service, item.path
-                    );
+                    self.status = match &mut self.tray_live {
+                        Some(live) => match live.activate(&item, 0, 0) {
+                            Ok(()) => {
+                                format!("Activate sent to {} ({}).", item.title, item.service)
+                            }
+                            Err(e) => e,
+                        },
+                        None => format!("Activate not sent: {} (demo/no bus).", item.title),
+                    };
                     self.log(format!("Tray Activate: {}", item.title));
+                }
+            }
+            "tray-secondary" => {
+                if let Some(item) = self.selected_item().cloned() {
+                    self.status = match &mut self.tray_live {
+                        Some(live) => match live.secondary_activate(&item, 0, 0) {
+                            Ok(()) => format!("SecondaryActivate sent to {}.", item.title),
+                            Err(e) => e,
+                        },
+                        None => "SecondaryActivate not sent: demo/no bus.".into(),
+                    };
                 }
             }
             "tray-menu" => {
                 if let Some(item) = self.selected_item().cloned() {
-                    self.status = format!(
-                        "ContextMenu for {}: {} item(s) via com.canonical.dbusmenu.",
-                        item.title,
-                        item.menu_items.len()
-                    );
+                    self.status = match &mut self.tray_live {
+                        Some(live) => match live.context_menu(&item, 0, 0) {
+                            Ok(()) => format!(
+                                "ContextMenu sent to {}; {} dbusmenu item(s) listed below.",
+                                item.title,
+                                item.menu_entries.len()
+                            ),
+                            Err(e) => e,
+                        },
+                        None => format!(
+                            "Context menu for {} (demo): {} item(s).",
+                            item.title,
+                            item.menu_items.len()
+                        ),
+                    };
                 }
             }
             "tray-attention" => {
-                if let Some(item) = self.selected_item().cloned() {
+                if self.tray_live.is_some() {
+                    self.status =
+                        "Status comes from the app's NewStatus signal in live mode.".into();
+                } else if let Some(item) = self.selected_item().cloned() {
                     let next = if item.status == TrayStatus::NeedsAttention {
                         TrayStatus::Active
                     } else {
@@ -492,7 +603,10 @@ impl App {
                 }
             }
             "tray-unregister" => {
-                if let Some(item) = self.selected_item().cloned() {
+                if self.tray_live.is_some() {
+                    self.status =
+                        "Live items unregister when their app exits; Crabby cannot unregister another app.".into();
+                } else if let Some(item) = self.selected_item().cloned() {
                     self.tray.unregister(&item.service, &item.path);
                     self.selected_tray = self.tray.ordered().first().map(|i| i.key());
                     self.status =
@@ -501,6 +615,11 @@ impl App {
                 }
             }
             "tray-reregister" => {
+                if self.tray_live.is_some() {
+                    self.tray_tick();
+                    self.status = self.tray_source.clone();
+                    return;
+                }
                 let demo = demo_registry();
                 let mut added = 0;
                 for item in demo.ordered() {
@@ -1351,11 +1470,7 @@ fn draw_tray(
     );
     text.draw(
         p,
-        if app.demo {
-            "Demo tray items (SNI registry model)"
-        } else {
-            "SNI registry model - demo items until watcher transport lands"
-        },
+        &app.tray_source,
         x + 60.0,
         y + 44.0,
         11.5,
@@ -1509,7 +1624,11 @@ fn draw_tray(
     if app.tray.is_empty() {
         text.draw(
             p,
-            "No tray items registered. Re-register the demo set from the detail panel.",
+            if app.demo {
+            "No tray items registered. Re-register the demo set from the detail panel."
+        } else {
+            "No tray items registered yet. Apps appear here when they register with the watcher."
+        },
             x + 18.0,
             cy + 80.0,
             13.0,
@@ -1574,10 +1693,47 @@ fn draw_tray(
             pal.ink,
         );
         ly += 30.0;
-        for m in &item.menu_items {
-            p.circle(Point::new(right_x + 24.0, ly - 4.0), 3.0, CRAB);
-            text.draw(p, m, right_x + 36.0, ly, 13.0, pal.ink);
-            ly += 22.0;
+        if item.menu_entries.is_empty() {
+            for m in &item.menu_items {
+                p.circle(Point::new(right_x + 24.0, ly - 4.0), 3.0, CRAB);
+                text.draw(p, m, right_x + 36.0, ly, 13.0, pal.ink);
+                ly += 22.0;
+            }
+        } else {
+            for entry in &item.menu_entries {
+                if !entry.visible {
+                    continue;
+                }
+                if entry.separator {
+                    p.fill_rect(
+                        Rect::new(right_x + 18.0, ly - 6.0, right_w - 36.0, 1.0),
+                        pal.border,
+                    );
+                    ly += 12.0;
+                    continue;
+                }
+                let indent = entry.depth as f32 * 16.0;
+                let row = Rect::new(right_x + 14.0, ly - 16.0, right_w - 28.0, 22.0);
+                if entry.clickable() && row.contains(app.hover) {
+                    p.rounded_rect(row, 6.0, pal.card);
+                }
+                text.draw(
+                    p,
+                    &entry.label,
+                    right_x + 36.0 + indent,
+                    ly,
+                    13.0,
+                    if entry.clickable() {
+                        pal.ink
+                    } else {
+                        pal.faint
+                    },
+                );
+                if entry.clickable() {
+                    app.hits.push(row, format!("tray-menu-item:{}", entry.id));
+                }
+                ly += 22.0;
+            }
         }
     } else {
         text.draw(
@@ -1628,7 +1784,7 @@ fn draw_tray(
         "Watcher: org.kde.StatusNotifierWatcher on the session bus; apps RegisterStatusNotifierItem, host reads RegisteredStatusNotifierItems.",
         "Item: org.kde.StatusNotifierItem - Id, Title, Category, Status, IconName/IconPixmap, ToolTip, Menu; Activate / ContextMenu / Scroll.",
         "Attention items are never hidden in overflow; the bar grows to fit them.",
-        "Transport (D-Bus watcher/host in crabby-shell) is the integration step; this window is the registry model + preview.",
+        "Transport is live in this window: watcher owner when the name is free, else host of the existing watcher; Activate/ContextMenu/Scroll and dbusmenu clicks are sent for real.",
     ];
     let mut ly = ny + 56.0;
     for note in notes {
@@ -1646,7 +1802,11 @@ fn draw_tray(
         text,
         p,
         rr,
-        "Re-register demo items",
+        if app.demo {
+            "Re-register demo items"
+        } else {
+            "Refresh tray"
+        },
         Btn::Normal,
         pal,
         rr.contains(app.hover),
@@ -2304,7 +2464,7 @@ hardware exposes them and labelled unavailable where it does not
 mutations are plan + confirm into the real backend executor:
 allowlisted unprivileged argv with fallbacks and read-back
 verification, the model updates only on success, sudo is
-never used (demo mode dry-runs). The tray is the
+never used (demo mode dry-runs). The tray is live SNI
 StatusNotifierItem registry model; the D-Bus watcher/host
 transport is crabby-shell integration.
 ";
@@ -2522,6 +2682,9 @@ fn main() {
         }
         // Calendar clock ticks once a second in live mode.
         if app.tab == 2 && !app.demo {
+            dirty = true;
+        }
+        if app.tray_tick() {
             dirty = true;
         }
         // Hardware drift reconcile every 30s in live mode.

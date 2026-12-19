@@ -729,6 +729,41 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             info(
+                "reverse_lines",
+                "Reverse lines in a tab (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "remove_duplicate_lines",
+                "Remove duplicate lines in a tab, first occurrence kept (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "convert_indentation",
+                "Convert leading indentation in a tab to tabs or spaces at a width 1-16 (whole document; in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "adjust_number",
+                "Increment/decrement the number at the caret by a delta (in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
+                "transpose_chars",
+                "Transpose the grapheme clusters around the caret (in memory, undoable)",
+                p.can_control,
+                control_confirm,
+                control_reason.clone(),
+            ),
+            info(
                 "document_stats",
                 "Line/word counts and detected indentation (audited, counts only)",
                 p.can_read_body,
@@ -1886,6 +1921,161 @@ impl AgentApi {
             "undo in the editor to revert",
         );
         Ok(changed)
+    }
+
+    /// Reverse the whole document's lines (in memory,
+    /// undoable). Document-scoped like `sort_lines`: the
+    /// selection-scoped form is a GUI concept.
+    pub fn reverse_lines(&mut self, tab: usize, confirmed: bool, now: i64) -> Result<bool, String> {
+        self.gate("reverse_lines", confirmed, now)?;
+        self.doc_or_err("reverse_lines", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let done = doc.reverse_lines();
+        doc.reseed_multi();
+        self.log(
+            now,
+            "reverse_lines",
+            format!("reversed lines in tab {tab} {title:?}: {done}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(done)
+    }
+
+    /// Remove duplicate lines document-wide, first occurrence
+    /// kept; returns lines removed (in memory, undoable).
+    pub fn remove_duplicate_lines(
+        &mut self,
+        tab: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("remove_duplicate_lines", confirmed, now)?;
+        self.doc_or_err("remove_duplicate_lines", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let removed = doc.remove_duplicate_lines();
+        doc.reseed_multi();
+        self.log(
+            now,
+            "remove_duplicate_lines",
+            format!("removed {removed} duplicate lines in tab {tab} {title:?}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(removed)
+    }
+
+    /// Convert leading indentation document-wide to tabs or
+    /// spaces at `width` columns per level (1..=16); returns
+    /// lines changed (in memory, undoable). Interior
+    /// whitespace is untouched.
+    pub fn convert_indentation(
+        &mut self,
+        tab: usize,
+        to_tabs: bool,
+        width: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("convert_indentation", confirmed, now)?;
+        self.doc_or_err("convert_indentation", tab, now)?;
+        if !(1..=16).contains(&width) {
+            self.log(
+                now,
+                "convert_indentation",
+                format!("refused: indent width {width} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err("indent width must be between 1 and 16".into());
+        }
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let changed = doc.convert_indentation(to_tabs, width);
+        doc.reseed_multi();
+        self.log(
+            now,
+            "convert_indentation",
+            format!(
+                "converted indentation to {} (width {width}) on {changed} lines in tab {tab} {title:?}",
+                if to_tabs { "tabs" } else { "spaces" }
+            ),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(changed)
+    }
+
+    /// Increment/decrement the number at the caret by
+    /// `delta` (non-zero, |delta| <= 1000; decimal, fraction
+    /// and 0x/0b/0o literals, padding/case preserved,
+    /// identifier-embedded digits never touched). Returns
+    /// numbers adjusted (0 = none at the caret). In memory,
+    /// undoable. The caret is wherever the tab's caret is —
+    /// position it with the editing verbs first.
+    pub fn adjust_number(
+        &mut self,
+        tab: usize,
+        delta: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("adjust_number", confirmed, now)?;
+        self.doc_or_err("adjust_number", tab, now)?;
+        if delta == 0 || delta.abs() > 1000 {
+            self.log(
+                now,
+                "adjust_number",
+                format!("refused: delta {delta} out of range"),
+                false,
+                "no state changed",
+            );
+            return Err("delta must be non-zero with |delta| <= 1000".into());
+        }
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let adjusted = doc.adjust_number(delta);
+        doc.reseed_multi();
+        self.log(
+            now,
+            "adjust_number",
+            format!("adjusted {adjusted} numbers by {delta} in tab {tab} {title:?}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(adjusted)
+    }
+
+    /// Transpose the grapheme clusters around the caret (in
+    /// memory, undoable). False when there is nothing to
+    /// transpose (document edge / empty).
+    pub fn transpose_chars(
+        &mut self,
+        tab: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("transpose_chars", confirmed, now)?;
+        self.doc_or_err("transpose_chars", tab, now)?;
+        let title = audit_title(&self.editor.tabs[tab].title());
+        let doc = &mut self.editor.tabs[tab];
+        doc.anchor = doc.cursor;
+        let done = doc.transpose_chars();
+        doc.reseed_multi();
+        self.log(
+            now,
+            "transpose_chars",
+            format!("transposed characters in tab {tab} {title:?}: {done}"),
+            true,
+            "undo in the editor to revert",
+        );
+        Ok(done)
     }
 
     /// Counts-only document statistics: (lines, words,
@@ -4129,6 +4319,63 @@ mod tests {
     }
 
     #[test]
+    fn transform_verbs_grants_validation_and_undo() {
+        let now = 1_700_000_100;
+        // Read-only: transform verbs refuse like sort/trim.
+        let mut api = AgentApi::new(editor_with("a\nb\n"), AgentPermissions::default());
+        assert!(api.reverse_lines(0, true, now).is_err());
+        assert!(api.remove_duplicate_lines(0, true, now).is_err());
+        assert!(api.convert_indentation(0, true, 4, true, now).is_err());
+        assert!(api.adjust_number(0, 1, true, now).is_err());
+        assert!(api.transpose_chars(0, true, now).is_err());
+        let perms = AgentPermissions {
+            can_control: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with("    x = 41\n    x = 41\ny\n"), perms);
+        assert_eq!(api.remove_duplicate_lines(0, true, now).unwrap(), 1);
+        assert_eq!(api.convert_indentation(0, true, 4, true, now).unwrap(), 1);
+        assert_eq!(api.editor.tabs[0].text, "\tx = 41\ny\n");
+        // Width validation refuses without touching the text.
+        assert!(api.convert_indentation(0, false, 0, true, now).is_err());
+        assert!(api.convert_indentation(0, false, 99, true, now).is_err());
+        assert_eq!(api.editor.tabs[0].text, "\tx = 41\ny\n");
+        // Number at the caret.
+        api.editor.tabs[0].cursor = 7; // inside "41"
+        api.editor.tabs[0].anchor = 7;
+        assert_eq!(api.adjust_number(0, 1, true, now).unwrap(), 1);
+        assert_eq!(api.editor.tabs[0].text, "\tx = 42\ny\n");
+        assert!(api.adjust_number(0, 0, true, now).is_err());
+        assert!(api.adjust_number(0, 100_000, true, now).is_err());
+        // Reverse + transpose, each one undo step.
+        assert!(api.reverse_lines(0, true, now).unwrap());
+        assert_eq!(api.editor.tabs[0].text, "y\n\tx = 42\n");
+        api.editor.tabs[0].cursor = 1;
+        api.editor.tabs[0].anchor = 1;
+        assert!(
+            !api.transpose_chars(0, true, now).unwrap(),
+            "single-char line"
+        );
+        api.editor.tabs[0].cursor = 4;
+        api.editor.tabs[0].anchor = 4;
+        assert!(api.transpose_chars(0, true, now).unwrap());
+        assert!(api.editor.tabs[0].undo());
+        // Catalog lists them as control verbs.
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "reverse_lines",
+            "remove_duplicate_lines",
+            "convert_indentation",
+            "adjust_number",
+            "transpose_chars",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        // Audit details carry counts, never document text.
+        assert!(api.audit().iter().all(|e| !e.detail.contains("x = 4")));
+    }
+
+    #[test]
     fn health_counts_only_and_regex_error_redacted() {
         let now = 1_700_000_200;
         // Default (read-metadata) grant: health works and
@@ -4513,7 +4760,7 @@ mod leap9_agent_tests {
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
-        assert_eq!(names.len(), 73);
+        assert_eq!(names.len(), 78);
     }
 
     #[test]
@@ -4593,7 +4840,7 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 73);
+        assert_eq!(names.len(), 78);
     }
 }
 
@@ -4647,7 +4894,7 @@ mod leap11_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 73);
+        assert_eq!(names.len(), 78);
     }
 }
 
@@ -4694,7 +4941,7 @@ mod leap12_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 73);
+        assert_eq!(names.len(), 78);
     }
 }
 
@@ -4736,7 +4983,7 @@ mod leap13_agent_tests {
         for name in ["syntax_tree_tab", "regex_search_tab", "semantic_tokens_tab"] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 73);
+        assert_eq!(names.len(), 78);
     }
 }
 
@@ -4861,6 +5108,6 @@ mod leap16_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 73);
+        assert_eq!(names.len(), 78);
     }
 }

@@ -160,9 +160,10 @@ pub use leap16::{
     SelectorPartKind, SelectorReport, Specificity, Version, VersionRange,
 };
 pub use lsp::{
+    CodeAction as LspCodeAction, CodeActions as LspCodeActions,
     CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
     FormattingOptions as LspFormattingOptions, Hover as LspHover, Location as LspLocation,
-    LspClient, LspEvent, Position as LspPosition, PrepareRename as LspPrepareRename,
+    LspClient, LspCommand, LspEvent, Position as LspPosition, PrepareRename as LspPrepareRename,
     Range as LspRange, Severity as LspSeverity, TextEdit as LspTextEdit,
     WorkspaceEdit as LspWorkspaceEdit,
 };
@@ -1076,6 +1077,11 @@ pub struct Document {
     last_edit: EditKind,
     /// Preferred column (chars) for vertical movement.
     goal_col: Option<usize>,
+    /// Expand-selection ladder for shrink-selection:
+    /// `(previous, expanded, text_hash)` per step, capped.
+    /// The hash makes a stale ladder (text edited since the
+    /// expansion) refuse instead of selecting wrong offsets.
+    selection_history: Vec<((usize, usize), (usize, usize), u64)>,
 }
 
 impl Document {
@@ -1100,6 +1106,7 @@ impl Document {
             redo: Vec::new(),
             last_edit: EditKind::Other,
             goal_col: None,
+            selection_history: Vec::new(),
         }
     }
 
@@ -1129,6 +1136,7 @@ impl Document {
             redo: Vec::new(),
             last_edit: EditKind::Other,
             goal_col: None,
+            selection_history: Vec::new(),
         }
     }
 

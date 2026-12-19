@@ -305,7 +305,16 @@ const SIGNAL_NAMES: [&str; 31] = [
 /// Decode a hex signal mask (`SigBlk:` value) to names.
 /// Bit 0 = signal 1. Real-time signals 32+ are named `SIGRTn`.
 pub fn decode_signal_mask(hex: &str) -> Vec<&'static str> {
-    let Ok(mask) = u64::from_str_radix(hex.trim(), 16) else {
+    // Strict: `from_str_radix` accepts a leading `+`, and a
+    // longer-than-64-bit mask must not decode as "no signals"
+    // indistinguishable from a real zero mask in a way callers
+    // could misread -- both are refused to the empty decode,
+    // and only canonical kernel hex (1..=16 digits) parses.
+    let hex = hex.trim();
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    let Ok(mask) = u64::from_str_radix(hex, 16) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -337,7 +346,9 @@ pub fn parse_cpu_list(text: &str) -> Option<Vec<u32>> {
     for part in text.trim().split(',') {
         let part = part.trim();
         if part.is_empty() {
-            continue;
+            // `0,,1` / trailing comma is not kernel output;
+            // guessing around it could misstate affinity.
+            return None;
         }
         if let Some((lo, hi)) = part.split_once('-') {
             let lo: u32 = lo.trim().parse().ok()?;
@@ -407,7 +418,25 @@ pub struct StatusFields {
 }
 
 fn parse_kb_value(rest: &str) -> Option<u64> {
-    rest.split_whitespace().next()?.parse().ok()
+    // Kernel reports these in kB; a different unit token means
+    // the value is not what the field name claims, so refuse
+    // rather than mislabel bytes/MB as kB.
+    let mut tokens = rest.split_whitespace();
+    let value: u64 = tokens.next()?.parse().ok()?;
+    match tokens.next() {
+        None | Some("kB") => Some(value),
+        Some(_) => None,
+    }
+}
+
+/// Keep the first successfully parsed value for a field: a
+/// duplicated malformed line later in a hostile status/smaps
+/// body must not erase a good earlier reading into
+/// "unavailable".
+fn keep_first(slot: &mut Option<u64>, value: Option<u64>) {
+    if slot.is_none() {
+        *slot = value;
+    }
 }
 
 pub fn parse_status_fields(text: &str) -> StatusFields {
@@ -418,12 +447,24 @@ pub fn parse_status_fields(text: &str) -> StatusFields {
         };
         let rest = rest.trim();
         match key {
-            "Cpus_allowed_list" => out.affinity = parse_cpu_list(rest),
-            "Mems_allowed_list" => out.mems_allowed = parse_cpu_list(rest),
-            "voluntary_ctxt_switches" => out.voluntary_ctx_switches = rest.parse().ok(),
-            "nonvoluntary_ctxt_switches" => out.nonvoluntary_ctx_switches = rest.parse().ok(),
-            "VmHWM" => out.peak_rss_kb = parse_kb_value(rest),
-            "VmPeak" => out.peak_vsize_kb = parse_kb_value(rest),
+            "Cpus_allowed_list" => {
+                if out.affinity.is_none() {
+                    out.affinity = parse_cpu_list(rest);
+                }
+            }
+            "Mems_allowed_list" => {
+                if out.mems_allowed.is_none() {
+                    out.mems_allowed = parse_cpu_list(rest);
+                }
+            }
+            "voluntary_ctxt_switches" => {
+                keep_first(&mut out.voluntary_ctx_switches, rest.parse().ok())
+            }
+            "nonvoluntary_ctxt_switches" => {
+                keep_first(&mut out.nonvoluntary_ctx_switches, rest.parse().ok())
+            }
+            "VmHWM" => keep_first(&mut out.peak_rss_kb, parse_kb_value(rest)),
+            "VmPeak" => keep_first(&mut out.peak_vsize_kb, parse_kb_value(rest)),
             "SigPnd" => out.signals.pending = decode_signal_mask(rest),
             "SigBlk" => out.signals.blocked = decode_signal_mask(rest),
             "SigIgn" => out.signals.ignored = decode_signal_mask(rest),
@@ -443,15 +484,15 @@ pub fn parse_smaps_rollup(text: &str) -> MemoryComposition {
         };
         let value = parse_kb_value(rest.trim());
         match key {
-            "Rss" => mem.rss_kb = value,
-            "Pss" => mem.pss_kb = value,
-            "Shared_Clean" => mem.shared_clean_kb = value,
-            "Shared_Dirty" => mem.shared_dirty_kb = value,
-            "Private_Clean" => mem.private_clean_kb = value,
-            "Private_Dirty" => mem.private_dirty_kb = value,
-            "Swap" => mem.swap_kb = value,
-            "Anonymous" => mem.anonymous_kb = value,
-            "Locked" => mem.locked_kb = value,
+            "Rss" => keep_first(&mut mem.rss_kb, value),
+            "Pss" => keep_first(&mut mem.pss_kb, value),
+            "Shared_Clean" => keep_first(&mut mem.shared_clean_kb, value),
+            "Shared_Dirty" => keep_first(&mut mem.shared_dirty_kb, value),
+            "Private_Clean" => keep_first(&mut mem.private_clean_kb, value),
+            "Private_Dirty" => keep_first(&mut mem.private_dirty_kb, value),
+            "Swap" => keep_first(&mut mem.swap_kb, value),
+            "Anonymous" => keep_first(&mut mem.anonymous_kb, value),
+            "Locked" => keep_first(&mut mem.locked_kb, value),
             _ => {}
         }
     }
@@ -462,8 +503,18 @@ pub fn parse_smaps_rollup(text: &str) -> MemoryComposition {
 /// multi-word names; values are the last three whitespace
 /// tokens when units exist, else the last two.
 pub fn parse_limits(text: &str) -> Vec<LimitInfo> {
+    // Bounded like every other inspector surface: the kernel
+    // emits ~16 rows; a hostile body must not allocate freely.
+    const MAX_LIMIT_ROWS: usize = 256;
+    const MAX_LIMIT_LINE_CHARS: usize = 512;
     let mut out = Vec::new();
     for line in text.lines().skip(1) {
+        if out.len() >= MAX_LIMIT_ROWS {
+            break;
+        }
+        if line.chars().count() > MAX_LIMIT_LINE_CHARS {
+            continue;
+        }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.len() < 3 {
             continue;
@@ -962,5 +1013,37 @@ mod tests {
         assert!(!insp.summary_line().is_empty());
         let missing = inspect_process(u32::MAX - 1);
         assert!(!missing.available);
+    }
+
+    #[test]
+    fn parser_strictness_hostile_bodies() {
+        // Signal mask: only canonical 1..=16 hex digits.
+        assert!(decode_signal_mask("+1").is_empty());
+        assert!(decode_signal_mask("10000000000000000").is_empty());
+        assert!(decode_signal_mask("").is_empty());
+        assert_eq!(decode_signal_mask("0000000000000001").len(), 1);
+        // CPU list: empty segments are malformed, not skipped.
+        assert_eq!(parse_cpu_list("0,,1"), None);
+        assert_eq!(parse_cpu_list("0-1,"), None);
+        assert_eq!(parse_cpu_list("0-1,3"), Some(vec![0, 1, 3]));
+        // Duplicate malformed lines do not erase good readings;
+        // wrong units are refused.
+        let status = "VmHWM:\t  1024 kB\nVmHWM:\t  garbage\nvoluntary_ctxt_switches:\t7\nvoluntary_ctxt_switches:\tnope\nCpus_allowed_list:\t0-1\nCpus_allowed_list:\tbad\n";
+        let fields = parse_status_fields(status);
+        assert_eq!(fields.peak_rss_kb, Some(1024));
+        assert_eq!(fields.voluntary_ctx_switches, Some(7));
+        assert_eq!(fields.affinity, Some(vec![0, 1]));
+        assert_eq!(parse_status_fields("VmPeak:\t 5 MB\n").peak_vsize_kb, None);
+        let smaps = "Rss:\t 10 kB\nRss:\t xx kB\nPss:\t 4 kB\n";
+        let mem = parse_smaps_rollup(smaps);
+        assert_eq!(mem.rss_kb, Some(10));
+        assert_eq!(mem.pss_kb, Some(4));
+        // Limits rows/lines are capped.
+        let mut body = String::from("Limit Soft Hard Units\n");
+        for i in 0..1000 {
+            body.push_str(&format!("Max thing {i} 1 2 units\n"));
+        }
+        body.push_str(&format!("{} 1 2 units\n", "x".repeat(600)));
+        assert!(parse_limits(&body).len() <= 256);
     }
 }

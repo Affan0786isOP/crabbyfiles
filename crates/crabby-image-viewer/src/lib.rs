@@ -8,9 +8,9 @@
 //!   plus an own APNG compositor (dispose/blend ops).
 //! - [`gallery`]: sibling-image discovery, natural sort, navigation.
 //! - [`view`]: zoom/pan/rotate transform + bilinear blitter.
-//! - [`exif`]: camera/lens/exposure/GPS from JPEG/PNG/WebP/TIFF.
-//!
-//! //! - [`edit`]: non-destructive edit stack (crop/rotate/straighten/
+//! - [`exif`]: camera/lens/exposure/GPS from JPEG/PNG/WebP/
+//!   TIFF/BigTIFF.
+//! - [`edit`]: non-destructive edit stack (crop/rotate/straighten/
 //!   adjustments/vignette) with labeled undo/redo, histogram,
 //!   auto-enhance, text sidecar, PNG/JPEG/PPM/BMP export.
 //! - [`jpeg_encode`]: own baseline JPEG encoder (ITU T.81/JFIF,
@@ -23,13 +23,27 @@
 //! - [`analysis`]: palette, perceptual hashes, sharpness and
 //!   exposure summaries for Info/duplicates/agent reads.
 //! - [`metadata`]: XMP title/description/keywords/rating from
-//!   JPEG/PNG/WebP containers.
+//!   JPEG/PNG (compressed iTXt too)/WebP/TIFF containers,
+//!   IPTC-IIM, metadata strip and XMP embed (simple WebP is
+//!   promoted to VP8X).
+//! - [`color`]: ICC extraction (PNG/JPEG/WebP/TIFF/BigTIFF) and
+//!   matrix/TRC, lut8/lut16 and mAB A2B0 conversion to sRGB.
+//! - [`formats`]: QOI/TGA/ICO/PAM/PFM/farbfeld/PCX decoders
+//!   plus QOI/TGA/GIF/farbfeld/PAM/PCX export encoders.
+//! - [`agent`]: permissioned, audited agent facade (see its
+//!   module docs); [`i18n`], [`prefs`], [`recents`],
+//!   [`slideshow`] and [`safeio`] are the chrome's support
+//!   models.
 //! - [`tools`]: duplicate detection with keeper recommendation,
 //!   batch export and contact sheets (Leap-3 library tools).
+//! - [`hostile`]: strict structural audit (false-ready /
+//!   hostile-input findings per container) plus the seeded
+//!   mutation/truncation corpus harness over every parser.
 //! - [`tiff`]: TIFF/BigTIFF decoding (strips/tiles,
 //!   LZW/PackBits/Deflate/JPEG, predictors 1/2/3,
-//!   palette/gray/RGB/CMYK/YCbCr/CIELAB, every page of
-//!   multi-page files).
+//!   palette/gray/RGB/CMYK/YCbCr incl. subsampled chunky
+//!   blocks/CIELAB/ICCLAB, every page of multi-page files)
+//!   plus an uncompressed RGBA TIFF encoder for export.
 //!
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
 //! grid gallery, albums surface, editor panel, EXIF panel,
@@ -44,6 +58,7 @@ pub mod exif;
 pub mod filters;
 pub mod formats;
 pub mod gallery;
+pub mod hostile;
 pub mod i18n;
 pub mod jpeg_encode;
 pub mod library;
@@ -80,10 +95,14 @@ pub use filters::{
 };
 pub use formats::{
     decode_farbfeld, decode_ico, decode_pam, decode_pcx, decode_pfm, decode_qoi, decode_tga,
-    encode_gif, encode_pcx, encode_qoi, encode_tga, is_farbfeld, is_ico, is_pam, is_pcx, is_pfm,
-    is_qoi, is_tga,
+    encode_farbfeld, encode_gif, encode_pam, encode_pcx, encode_qoi, encode_tga, is_farbfeld,
+    is_ico, is_pam, is_pcx, is_pfm, is_qoi, is_tga,
 };
 pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
+pub use hostile::{
+    audit_image, byte_mutation_sweep, corpus_sweep, run_parsers, seed_corpus, truncation_sweep,
+    AuditReport, CorpusStats, Finding, ParserOutcomes, Severity,
+};
 pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };
@@ -94,7 +113,9 @@ pub use metadata::{
 };
 pub use prefs::{default_prefs_path, ViewerPrefs};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
-pub use tiff::{decode_tiff, decode_tiff_page, is_tiff, tiff_info, tiff_page_info, TiffInfo};
+pub use tiff::{
+    decode_tiff, decode_tiff_page, encode_tiff, is_tiff, tiff_info, tiff_page_info, TiffInfo,
+};
 pub use tools::{
     contact_sheet, ensure_export_dir, export_batch, export_batch_paths, facts_for_path,
     find_duplicate_groups, group_signature, load_for_export, scan_paths, write_contact_sheet,

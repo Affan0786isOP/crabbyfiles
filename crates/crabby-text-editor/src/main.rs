@@ -55,7 +55,12 @@
 //!   all references (panel: Up/Down + Enter to jump, Esc
 //!   closes), F2 rename symbol (prepareRename when offered;
 //!   edits land in tabs, unsaved, never written silently),
-//!   Shift+Alt+F format selection/document. See
+//!   Ctrl+. code actions (quick fix/refactor/source; the
+//!   picked action's edit lands in tabs like rename, then
+//!   its command runs if the server offered execute-command),
+//!   semantic tokens painted over lexical highlighting
+//!   (full-document, debounced refresh), Shift+Alt+F format
+//!   selection/document. See
 //!   lsp.rs for the exact protocol subset; no server is bundled.
 //!   CRABBY_EDIT_RENDER_STATE=replace|markdown|close-confirm|wrap|palette|regex|locale-fr
 //!     demo screenshot states (issue #11)
@@ -71,9 +76,10 @@ use crabby_suite_ui::{A11yKey, A11yKeyOutcome, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use crabby_text_editor::lsp::{
     apply_text_edits, map_offset_through_edits, offset_to_position, path_for_uri,
-    position_to_offset, uri_for_path, FormattingOptions, LspClient, LspEvent,
-    Range as LspTextRange,
+    position_to_offset, uri_for_path, CodeAction as LspCodeAction, FormattingOptions, LspClient,
+    LspEvent, Range as LspTextRange,
 };
+use crabby_text_editor::semantic_tokens::SemanticToken;
 use crabby_text_editor::session::{
     default_session_path, validated_match_start, FindState, SessionState, TabState, ThemeChoice,
     MAX_FILE_FOLDS, MAX_RECOVERY_BYTES,
@@ -207,6 +213,7 @@ enum Command {
     DecrementNumber,
     SelectLine,
     ExpandSelection,
+    ShrinkSelection,
     TransposeChars,
     DuplicateLine,
     ToggleComment,
@@ -267,6 +274,11 @@ const COMMANDS: &[(Command, &str, &str)] = &[
         Command::ExpandSelection,
         "cmd_expand_selection",
         "Shift+Alt+Right",
+    ),
+    (
+        Command::ShrinkSelection,
+        "cmd_shrink_selection",
+        "Shift+Alt+Left",
     ),
     (Command::TransposeChars, "cmd_transpose_chars", ""),
     (Command::DuplicateLine, "duplicate_line", "Ctrl+D"),
@@ -535,6 +547,17 @@ struct App {
     lsp_completion: Option<(Vec<LspCompletionItem>, usize)>,
     /// Find-all-references panel (Shift+F12), Esc dismisses.
     lsp_refs: Option<RefsPanel>,
+    /// Code-action popup (Ctrl+.): actions + selected index.
+    lsp_actions: Option<(Vec<LspCodeAction>, usize)>,
+    /// Semantic tokens for the active document, keyed by
+    /// (uri, text hash) so stale tokens never paint over
+    /// edited text; refreshed debounced (see
+    /// `lsp_semantic_tick`).
+    lsp_semantic: Vec<SemanticToken>,
+    lsp_semantic_key: Option<(String, u64)>,
+    /// When the active text last changed under LSP sync, for
+    /// the semantic-token debounce.
+    lsp_semantic_pending_since: Option<Instant>,
     /// F2 rename prompt (modal card), Esc cancels.
     rename: Option<RenamePrompt>,
     rename_text: String,
@@ -603,6 +626,10 @@ impl App {
             lsp_hover: None,
             lsp_completion: None,
             lsp_refs: None,
+            lsp_actions: None,
+            lsp_semantic: Vec::new(),
+            lsp_semantic_key: None,
+            lsp_semantic_pending_since: None,
             rename: None,
             rename_text: String::new(),
             palette_query: String::new(),
@@ -698,6 +725,16 @@ impl App {
                         None
                     },
                     folds: doc.folds.collapsed_entries(),
+                    selections: if doc.multi.is_multi() {
+                        doc.multi
+                            .selections()
+                            .iter()
+                            .map(|sel| (sel.anchor, sel.head))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    primary_selection: doc.multi.primary_index(),
                 })
                 .collect(),
             active: self.editor.active,
@@ -843,6 +880,20 @@ impl App {
                 doc.cursor -= 1;
             }
             doc.anchor = doc.cursor;
+            if tab.selections.len() > 1 {
+                // Multi-cursor set restores clamped to the
+                // restored text (the file may have changed).
+                let selections = tab.selections.clone();
+                let primary = tab.primary_selection;
+                let mut multi = std::mem::replace(
+                    &mut doc.multi,
+                    crabby_text_editor::MultiCursor::single(0, 0),
+                );
+                multi.restore(&mut doc, &selections, primary);
+                doc.multi = multi;
+            } else {
+                doc.reseed_multi();
+            }
             doc.scroll_line = tab.scroll_line.min(doc.line_count().saturating_sub(1));
             doc.folds.set_collapsed(tab.folds.iter().copied());
             let folds = compute_folds(&doc);
@@ -1773,6 +1824,11 @@ impl App {
                     self.status = "Selection cannot expand further".into();
                 }
             }
+            Command::ShrinkSelection => {
+                if !self.editor.doc_mut().shrink_selection() {
+                    self.status = "Nothing to shrink (expand with Shift+Alt+Right first)".into();
+                }
+            }
             Command::TransposeChars => {
                 if !self.editor.doc_mut().transpose_chars() {
                     self.status = "Nothing to transpose here".into();
@@ -2004,7 +2060,7 @@ impl App {
                             .clone()
                             .unwrap_or_else(|| program.clone());
                         self.status = format!(
-                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} F12 definition \u{b7} Shift+F12 references \u{b7} F2 rename \u{b7} Shift+Alt+F format"
+                            "LSP: {name} connected \u{b7} Ctrl+Space completion \u{b7} Ctrl+. code actions \u{b7} F12 definition \u{b7} Shift+F12 references \u{b7} F2 rename \u{b7} Shift+Alt+F format"
                         );
                         self.lsp_label = Some(name);
                         self.lsp = Some(client);
@@ -2038,6 +2094,11 @@ impl App {
         if let Some(client) = &mut self.lsp {
             let _ = client.did_open(&uri, language, &text);
             self.lsp_diags = client.diagnostics_for(&uri).to_vec();
+        }
+        // Semantic tokens refresh debounced from the main
+        // loop, never synchronously per keystroke here.
+        if self.lsp_semantic_key.as_ref() != Some(&(uri, self.text_hash())) {
+            self.lsp_semantic_pending_since = Some(Instant::now());
         }
     }
 
@@ -2647,10 +2708,10 @@ impl App {
         let mut read_bytes = 0u64;
         for (uri, edits) in &edit.changes {
             let path = path_for_uri(uri)
-                .ok_or_else(|| format!("rename edit is not a local file: {uri}"))?;
+                .ok_or_else(|| format!("workspace edit is not a local file: {uri}"))?;
             let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if plans.iter().any(|plan: &Plan| plan.canon == canon) {
-                return Err(format!("rename edits {} twice", path.display()));
+                return Err(format!("workspace edit touches {} twice", path.display()));
             }
             let matching: Vec<usize> = self
                 .editor
@@ -2681,7 +2742,7 @@ impl App {
                     new_tabs += 1;
                     if new_tabs > MAX_RENAME_NEW_TABS {
                         return Err(format!(
-                            "rename would open over {MAX_RENAME_NEW_TABS} new tabs; refused, nothing changed"
+                            "workspace edit would open over {MAX_RENAME_NEW_TABS} new tabs; refused, nothing changed"
                         ));
                     }
                     // Bounded read: metadata first, then a capped
@@ -2691,13 +2752,13 @@ impl App {
                         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
                     if !meta.is_file() {
                         return Err(format!(
-                            "rename edit is not a regular file: {}",
+                            "workspace edit target is not a regular file: {}",
                             path.display()
                         ));
                     }
                     if meta.len() > MAX_RENAME_FILE_BYTES {
                         return Err(format!(
-                            "{} is over the {} MiB rename limit; open it first and rename again",
+                            "{} is over the {} MiB workspace-edit limit; open it first and try again",
                             path.display(),
                             MAX_RENAME_FILE_BYTES / (1024 * 1024)
                         ));
@@ -2705,7 +2766,7 @@ impl App {
                     read_bytes += meta.len();
                     if read_bytes > MAX_RENAME_TOTAL_BYTES {
                         return Err(format!(
-                            "rename would read over {} MiB of closed files; refused, nothing changed",
+                            "workspace edit would read over {} MiB of closed files; refused, nothing changed",
                             MAX_RENAME_TOTAL_BYTES / (1024 * 1024)
                         ));
                     }
@@ -2718,7 +2779,7 @@ impl App {
                         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
                     if bytes.len() as u64 > MAX_RENAME_FILE_BYTES {
                         return Err(format!(
-                            "{} grew past the rename size limit; refused",
+                            "{} grew past the workspace-edit size limit; refused",
                             path.display()
                         ));
                     }
@@ -2767,6 +2828,233 @@ impl App {
 }
 
 impl App {
+    /// Ctrl+.: code actions (quick fixes / refactorings /
+    /// source actions) for the selection or caret line. A
+    /// server that never offered code actions is not asked.
+    fn lsp_code_actions_at_caret(&mut self) {
+        let Some(uri) = self.lsp_active_uri() else {
+            self.status = "LSP code actions need a file-backed tab".into();
+            return;
+        };
+        if self.lsp.is_none() {
+            self.lsp_no_server();
+            return;
+        }
+        self.lsp_sync_active();
+        let (range, diagnostics) = {
+            let doc = self.editor.doc();
+            let (a, b) = doc.selection();
+            let range = if a == b {
+                let (line, _) = doc.line_col(a);
+                let (ls, le) = doc.line_range(line);
+                LspTextRange {
+                    start: offset_to_position(&doc.text, ls),
+                    end: offset_to_position(&doc.text, le),
+                }
+            } else {
+                LspTextRange {
+                    start: offset_to_position(&doc.text, a),
+                    end: offset_to_position(&doc.text, b),
+                }
+            };
+            (range, self.lsp_diags.clone())
+        };
+        let client = self.lsp.as_mut().expect("checked above");
+        if !client.supports_code_actions() {
+            self.status = "Language server does not offer code actions".into();
+            return;
+        }
+        match client.code_actions(&uri, range, &diagnostics, Duration::from_secs(10)) {
+            Ok(found) if !found.actions.is_empty() => {
+                self.status = format!(
+                    "{} code action{}{}{} · Enter runs · Esc cancels",
+                    found.actions.len(),
+                    if found.actions.len() == 1 { "" } else { "s" },
+                    if found.skipped > 0 {
+                        format!(" ({} malformed skipped)", found.skipped)
+                    } else {
+                        String::new()
+                    },
+                    if found.truncated { " (truncated)" } else { "" },
+                );
+                // Start on the preferred action, if any.
+                let selected = found
+                    .actions
+                    .iter()
+                    .position(|a| a.is_preferred && a.disabled_reason.is_none())
+                    .unwrap_or(0);
+                self.lsp_actions = Some((found.actions, selected));
+            }
+            Ok(found) => {
+                self.status = if found.skipped > 0 {
+                    format!(
+                        "No usable code actions here ({} malformed skipped)",
+                        found.skipped
+                    )
+                } else {
+                    "No code actions here".into()
+                };
+            }
+            Err(e) => self.status = format!("LSP code actions failed: {e}"),
+        }
+    }
+
+    /// Run the selected code action: its edit first, through
+    /// the same all-or-nothing tab validation as rename
+    /// (dirty tabs, never written silently, stale-version
+    /// edits refused), then its command via
+    /// `workspace/executeCommand` when the server offered it.
+    fn lsp_accept_code_action(&mut self) {
+        let Some((actions, selected)) = self.lsp_actions.take() else {
+            return;
+        };
+        let Some(action) = actions.get(selected) else {
+            return;
+        };
+        if let Some(reason) = &action.disabled_reason {
+            self.status = format!("'{}' is disabled: {reason}", action.title);
+            return;
+        }
+        if action.edit.is_none() && action.command.is_none() {
+            self.status = format!(
+                "'{}' carries no edit or command (resolve is not supported)",
+                action.title
+            );
+            return;
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(edit) = &action.edit {
+            if !edit.is_empty() {
+                self.lsp_sync_all_tabs();
+                // Refuse edits computed against a stale
+                // document version, like rename.
+                if let Some(client) = &self.lsp {
+                    for (edit_uri, version) in &edit.versions {
+                        if let Some(version) = version {
+                            if client.document_version(edit_uri) != Some(*version) {
+                                self.status = format!(
+                                    "Code action refused, nothing changed: server edit for {edit_uri} is for document version {version}, which is not the current text"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+                match self.apply_workspace_edit(edit) {
+                    Ok((files, edits, sync)) => {
+                        self.snippet = None;
+                        self.lsp_refs = None;
+                        if let Some(client) = &mut self.lsp {
+                            for (uri, language, text) in &sync {
+                                let _ = client.did_open(uri, *language, text);
+                            }
+                        }
+                        self.lsp_sync_active();
+                        notes.push(format!(
+                            "{edits} edit{} in {files} file{} · tabs left unsaved",
+                            if edits == 1 { "" } else { "s" },
+                            if files == 1 { "" } else { "s" }
+                        ));
+                    }
+                    Err(e) => {
+                        self.status = format!("Code action refused, nothing changed: {e}");
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(command) = &action.command {
+            let offered = self
+                .lsp
+                .as_ref()
+                .is_some_and(|client| client.supports_execute_command());
+            if !offered {
+                self.status = format!(
+                    "'{}'{} needs a server command, but the server does not offer execute-command",
+                    action.title,
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" applied ({}) and", notes.join(" · "))
+                    }
+                );
+                return;
+            }
+            let client = self.lsp.as_mut().expect("offered implies present");
+            match client.execute_command(command, Duration::from_secs(10)) {
+                Ok(()) => notes.push("server command ran".into()),
+                Err(e) => {
+                    self.status = format!(
+                        "'{}'{}: server command failed: {e}",
+                        action.title,
+                        if notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" applied ({})", notes.join(" · "))
+                        }
+                    );
+                    return;
+                }
+            }
+            self.lsp_sync_active();
+        }
+        self.status = format!(
+            "'{}'{} · Ctrl+Z undoes per tab",
+            action.title,
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", notes.join(" · "))
+            }
+        );
+    }
+
+    /// Debounced semantic-token refresh, called from the main
+    /// loop: after the active text has been stable for
+    /// 600 ms and differs from the painted tokens' key, ask
+    /// the server (when it offers full semantic tokens).
+    /// Returns true when new tokens landed (redraw).
+    fn lsp_semantic_tick(&mut self) -> bool {
+        let Some(since) = self.lsp_semantic_pending_since else {
+            return false;
+        };
+        if since.elapsed() < Duration::from_millis(600) {
+            return false;
+        }
+        self.lsp_semantic_pending_since = None;
+        let Some(uri) = self.lsp_active_uri() else {
+            self.lsp_semantic.clear();
+            self.lsp_semantic_key = None;
+            return false;
+        };
+        let key = (uri.clone(), self.text_hash());
+        if self.lsp_semantic_key.as_ref() == Some(&key) {
+            return false;
+        }
+        let Some(client) = &mut self.lsp else {
+            return false;
+        };
+        if !client.supports_semantic_tokens() {
+            self.lsp_semantic.clear();
+            self.lsp_semantic_key = Some(key);
+            return false;
+        }
+        match client.semantic_tokens(&uri, Duration::from_secs(3)) {
+            Ok(tokens) => {
+                self.lsp_semantic = tokens;
+                self.lsp_semantic_key = Some(key);
+                true
+            }
+            Err(_) => {
+                // Keep lexical highlighting; retry on the next
+                // text change, not in a hot loop.
+                self.lsp_semantic.clear();
+                self.lsp_semantic_key = Some(key);
+                false
+            }
+        }
+    }
+
     /// Shift+Alt+F: format the selection (range formatting) or,
     /// with no selection, the whole document via the language
     /// server. Edits apply atomically as one undo step; a server
@@ -3144,6 +3432,33 @@ fn token_color(kind: TokenKind, dark: bool, theme: &Theme) -> Color {
         (TokenKind::Heading, false) => hex(0x0431fa),
         (TokenKind::Link, true) => hex(0x4ec9b0),
         (TokenKind::Link, false) => hex(0x267f99),
+        _ => theme.text,
+    }
+}
+
+/// Colour for an LSP semantic token type, mapped onto the
+/// lexical palette so server tokens augment (not clash with)
+/// syntax highlighting.
+fn semantic_color(type_name: &str, dark: bool, theme: &Theme) -> Color {
+    match type_name {
+        "keyword" | "modifier" | "operator" | "decorator" => {
+            token_color(TokenKind::Keyword, dark, theme)
+        }
+        "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => {
+            token_color(TokenKind::Type, dark, theme)
+        }
+        "function" | "method" | "macro" => token_color(TokenKind::Function, dark, theme),
+        "property" | "enumMember" | "event" => token_color(TokenKind::Property, dark, theme),
+        "parameter" => {
+            if dark {
+                hex(0x9cdcfe)
+            } else {
+                hex(0x001080)
+            }
+        }
+        "string" | "regexp" => token_color(TokenKind::String, dark, theme),
+        "comment" => token_color(TokenKind::Comment, dark, theme),
+        "number" => token_color(TokenKind::Number, dark, theme),
         _ => theme.text,
     }
 }
@@ -3536,6 +3851,10 @@ fn draw(
         t.border,
     );
 
+    // Semantic tokens paint only for the exact text they
+    // were computed on (uri + hash), checked once per frame.
+    let semantic_current = app.lsp_semantic_key.as_ref()
+        == Some(&(app.lsp_active_uri().unwrap_or_default(), app.text_hash()));
     // LSP diagnostics as byte spans for squiggles / gutter dots.
     let diag_spans: Vec<(usize, usize, LspSeverity)> = app
         .lsp_diags
@@ -3744,6 +4063,47 @@ fn draw(
             }
         }
         draw_run(&mut p, plain_from, total_v, t.text);
+        // LSP semantic tokens over the lexical highlighting,
+        // only when they were computed for this exact text
+        // (uri + hash key): stale tokens never paint.
+        if semantic_current {
+            for token in app
+                .lsp_semantic
+                .iter()
+                .filter(|token| token.line as usize == line_idx)
+            {
+                // UTF-16 col/len -> byte range in this line.
+                let mut units = 0u32;
+                let mut start_byte = None;
+                let mut end_byte = None;
+                for (i, ch) in line.char_indices() {
+                    if units == token.col {
+                        start_byte = Some(i);
+                    }
+                    if units == token.col.saturating_add(token.len) {
+                        end_byte = Some(i);
+                        break;
+                    }
+                    units += ch.len_utf16() as u32;
+                    if units > token.col.saturating_add(token.len) {
+                        break;
+                    }
+                }
+                if end_byte.is_none() && units == token.col.saturating_add(token.len) {
+                    end_byte = Some(line.len());
+                }
+                if let (Some(a), Some(b)) = (start_byte, end_byte) {
+                    if a < b {
+                        draw_run(
+                            &mut p,
+                            vcol_of_byte(a),
+                            vcol_of_byte(b),
+                            semantic_color(token.type_name(), app.dark, &t),
+                        );
+                    }
+                }
+            }
+        }
 
         // Matching-bracket boxes.
         if let Some((probe, other)) = bracket_pair {
@@ -4884,6 +5244,77 @@ fn draw(
         }
     }
 
+    // ---- LSP code-action popup (anchored under the caret)
+    if let Some((items, selected)) = &app.lsp_actions {
+        let shown = items.len().min(8);
+        let start = selected
+            .saturating_sub(shown.saturating_sub(1))
+            .min(items.len() - shown);
+        let cw = 520.0f32.min(w - 24.0);
+        let caret_row = vis_lines
+            .iter()
+            .position(|&l| l == cur_line)
+            .map(|idx| idx.saturating_sub(first_idx))
+            .unwrap_or(0);
+        let line_text = doc.line_text(cur_line);
+        let caret_x = gutter_w + 14.0 + visual_col(line_text, cur_col) as f32 * char_w;
+        let popup = Rect::new(
+            caret_x.min((w - cw - 12.0).max(12.0)),
+            (area.y() + 6.0 + (caret_row + 1) as f32 * lh)
+                .min(h - status_h() - shown as f32 * 26.0 - 16.0),
+            cw,
+            shown as f32 * 26.0 + 8.0,
+        );
+        p.shadow(
+            popup,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(popup, 10.0, t.dialog_surface());
+        p.border(popup, 10.0, 1.0, t.border);
+        for (vi, item) in items.iter().skip(start).take(shown).enumerate() {
+            let idx = start + vi;
+            let row = Rect::new(
+                popup.x() + 5.0,
+                popup.y() + 4.0 + vi as f32 * 26.0,
+                cw - 10.0,
+                24.0,
+            );
+            if idx == *selected {
+                p.rounded_rect(row, 6.0, t.surface_selected);
+            }
+            let disabled = item.disabled_reason.is_some();
+            let label = ui_text.fit(&item.title, 12.5, cw * 0.68);
+            ui_text.draw(
+                &mut p,
+                &label,
+                row.x() + 9.0,
+                row.center().y + 4.5,
+                12.5,
+                if disabled { t.text_faint } else { t.text },
+            );
+            let detail = match (&item.disabled_reason, &item.kind) {
+                (Some(reason), _) => reason.clone(),
+                (None, Some(kind)) if !kind.is_empty() => kind.clone(),
+                _ => String::new(),
+            };
+            if !detail.is_empty() {
+                let detail = ui_text.fit(&detail, 11.5, cw * 0.26);
+                let dw = ui_text.width(&detail, 11.5);
+                ui_text.draw(
+                    &mut p,
+                    &detail,
+                    row.right() - dw - 9.0,
+                    row.center().y + 4.0,
+                    11.5,
+                    t.text_faint,
+                );
+            }
+        }
+    }
+
     // ---- status bar
     let sy = h - status_h();
     suite::panel_gradient(
@@ -5376,7 +5807,8 @@ Snippets: type a prefix (fn, impl, for, test...) then Tab.
 LSP (opt-in): CRABBY_EDIT_LSP_CMD=\"rust-analyzer\" enables diagnostics,
 Ctrl+Space completion, Ctrl+K Ctrl+I hover, F12 definition,
 Shift+F12 find all references, F2 rename symbol (edits land in
-unsaved tabs), Shift+Alt+F format (one undo step).
+unsaved tabs), Ctrl+. code actions, Shift+Alt+F format (one undo step).
+Shift+Alt+Right/Left expand/shrink selection.
 Accessibility: F6 chrome-focus (Tab/arrows/Enter), AT-SPI on Unix.
 Outline + minimap: click to jump/scroll."
         );
@@ -5788,6 +6220,9 @@ Outline + minimap: click to jump/scroll."
             dirty = true;
         }
         if app.lsp_poll() {
+            dirty = true;
+        }
+        if app.lsp_semantic_tick() {
             dirty = true;
         }
         if app.session_path.is_some() && app.last_session_save.elapsed() > Duration::from_secs(10) {
@@ -6395,6 +6830,10 @@ fn handle_key(
         app.run_command(Command::ExpandSelection);
         return false;
     }
+    if m.alt && m.shift && !primary && key == Key::Left && app.focus == Focus::Editor {
+        app.run_command(Command::ShrinkSelection);
+        return false;
+    }
     // Ctrl+K folding chord: the second key may carry Ctrl or not
     // (VS Code style). Anything unrecognised cancels the chord.
     if app.pending_chord {
@@ -6446,6 +6885,33 @@ fn handle_key(
             _ => app.status = "Chord cancelled".into(),
         }
         return false;
+    }
+    // Code-action popup captures navigation keys, like the
+    // completion popup; any other key dismisses it.
+    if app.lsp_actions.is_some() && app.focus == Focus::Editor {
+        match key {
+            Key::Down | Key::Up => {
+                if let Some((items, selected)) = &mut app.lsp_actions {
+                    let n = items.len();
+                    *selected = if key == Key::Down {
+                        (*selected + 1) % n
+                    } else {
+                        (*selected + n - 1) % n
+                    };
+                }
+                return false;
+            }
+            Key::Enter | Key::Tab => {
+                app.lsp_accept_code_action();
+                return false;
+            }
+            Key::Escape => {
+                app.lsp_actions = None;
+                app.status = "Code actions cancelled".into();
+                return false;
+            }
+            _ => app.lsp_actions = None,
+        }
     }
     // LSP completion popup captures navigation keys.
     if app.lsp_completion.is_some() && app.focus == Focus::Editor {
@@ -6643,6 +7109,7 @@ fn handle_key(
                 }
             }
             Key::Space | Key::Char(' ') => app.lsp_complete_at_caret(),
+            Key::Char('.') => app.lsp_code_actions_at_caret(),
             Key::Char('f') => app.run_action(Action::Find),
             Key::Char('g') => app.run_action(Action::Goto),
             Key::Char('h') => app.run_action(Action::Replace),
@@ -6781,11 +7248,8 @@ fn handle_key(
 
     match key {
         Key::Enter => {
-            if app.editor.doc().multi.is_multi() {
-                app.editor.doc_mut().multi_insert("\n");
-            } else {
-                app.editor.doc_mut().insert_newline();
-            }
+            // Auto-indent at every cursor, not a bare newline.
+            app.editor.doc_mut().multi_insert_newline();
         }
         Key::Backspace => app.editor.doc_mut().multi_backspace(),
         Key::Delete => app.editor.doc_mut().multi_delete_forward(),
@@ -7241,6 +7705,45 @@ mod render_state_tests {
     }
 
     #[test]
+    fn code_action_accept_applies_edit_and_refuses_disabled() {
+        let dir = std::env::temp_dir().join(format!("crabby-action-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.rs");
+        std::fs::write(&a, "let x = 1;\n").unwrap();
+        let mut app = demo_app(ThemeKind::Dark);
+        app.editor.tabs[0] =
+            crabby_text_editor::Document::from_path(a.clone(), "let x = 1;\n".into());
+        app.editor.active = 0;
+        let action = |title: &str, disabled: Option<&str>| LspCodeAction {
+            title: title.into(),
+            kind: Some("quickfix".into()),
+            edit: Some(LspWorkspaceEdit {
+                versions: Vec::new(),
+                changes: vec![rename_edit(&uri_for_path(&a), 0, 4, 5, "y")],
+            }),
+            command: None,
+            disabled_reason: disabled.map(str::to_string),
+            is_preferred: false,
+        };
+        // Disabled action: refused with its reason, text intact.
+        app.lsp_actions = Some((vec![action("Rename x", Some("not here"))], 0));
+        app.lsp_accept_code_action();
+        assert_eq!(app.editor.tabs[0].text, "let x = 1;\n");
+        assert!(app.status.contains("disabled"), "{}", app.status);
+        // Enabled action: edit lands in the tab, dirty, disk
+        // untouched, one undo step.
+        app.lsp_actions = Some((vec![action("Rename x", None)], 0));
+        app.lsp_accept_code_action();
+        assert_eq!(app.editor.tabs[0].text, "let y = 1;\n");
+        assert!(app.editor.tabs[0].dirty);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "let x = 1;\n");
+        assert!(app.status.contains("Rename x"), "{}", app.status);
+        app.editor.tabs[0].undo();
+        assert_eq!(app.editor.tabs[0].text, "let x = 1;\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn workspace_edit_refusal_changes_nothing() {
         let dir = std::env::temp_dir().join(format!("crabby-rename-refuse-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -7368,7 +7871,7 @@ mod render_state_tests {
         };
         let tabs_before = app.editor.tabs.len();
         let err = app.apply_workspace_edit(&edit).unwrap_err();
-        assert!(err.contains("rename limit"), "{err}");
+        assert!(err.contains("workspace-edit limit"), "{err}");
         assert_eq!(app.editor.tabs.len(), tabs_before);
         std::fs::remove_dir_all(&dir).ok();
     }

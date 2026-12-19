@@ -80,6 +80,12 @@ impl Grid {
     }
 }
 
+/// Retained-cue cap for one caption decoder: a flip-flop
+/// caption stream (write/erase per frame) must not
+/// accumulate cues without bound. Excess cues are dropped
+/// (first wins) and counted in `dropped_cues`.
+pub(crate) const MAX_CAPTION_CUES: usize = 200_000;
+
 /// Stateful CEA-608 decoder for one caption channel.
 /// Feed byte pairs with their presentation times via
 /// [`Cea608Decoder::feed_pair`], then
@@ -104,12 +110,17 @@ pub(crate) struct Cea608Decoder {
     /// Last cell written, so an extended character can
     /// replace its fallback predecessor.
     last_write: Option<(bool, usize, usize)>,
+    /// Last usable presentation time; non-finite/negative
+    /// stamps reuse it so cues never carry NaN/inf times.
+    last_time: f64,
     /// Pairs skipped because they belong to the second
     /// data channel (CC2/CC4).
     pub(crate) skipped_channel2: usize,
     /// Pairs skipped as XDS / text-mode / unrecognised
     /// control data.
     pub(crate) skipped_other: usize,
+    /// Cues dropped past [`MAX_CAPTION_CUES`].
+    pub(crate) dropped_cues: usize,
 }
 
 impl Default for Cea608Decoder {
@@ -131,14 +142,22 @@ impl Cea608Decoder {
             cues: Vec::new(),
             last_control: None,
             last_write: None,
+            last_time: 0.0,
             skipped_channel2: 0,
             skipped_other: 0,
+            dropped_cues: 0,
         }
     }
 
     /// Feed one byte pair (parity bits may be set; they are
     /// masked) at presentation time `time_secs`.
     pub(crate) fn feed_pair(&mut self, b1: u8, b2: u8, time_secs: f64) {
+        let time_secs = if time_secs.is_finite() && time_secs >= 0.0 {
+            self.last_time = time_secs;
+            time_secs
+        } else {
+            self.last_time
+        };
         let c1 = b1 & 0x7F;
         let c2 = b2 & 0x7F;
         if c1 == 0 && c2 == 0 {
@@ -184,12 +203,22 @@ impl Cea608Decoder {
         self.last_control = Some((c1, c2));
         if c1 == 0x11 && (0x20..=0x2F).contains(&c2) {
             // Mid-row code: colour/italic/underline change,
-            // rendered as the spacing attribute it is.
+            // rendered as the spacing attribute it is. The
+            // spacing cell is not a fallback character, so a
+            // following extended char writes at the cursor.
             self.write_char(' ', time_secs);
+            self.last_write = None;
         } else if (c1 == 0x14 || c1 == 0x15) && (0x20..=0x2F).contains(&c2) {
+            // ENM/EDM/EOC/BS/DER/mode changes erase, swap or
+            // move past the fallback cell: an extended char
+            // after any misc control must not resurrect or
+            // corrupt the cell written before it.
+            self.last_write = None;
             self.misc_control(c2, time_secs);
         } else if c1 == 0x17 && (0x21..=0x23).contains(&c2) {
-            // Tab offset 1-3 columns.
+            // Tab offset 1-3 columns; cursor moved away from
+            // the fallback cell.
+            self.last_write = None;
             self.col = (self.col + (c2 - 0x20) as usize).min(COLS - 1);
         } else if (0x40..=0x7F).contains(&c2) && !(c1 == 0x10 && c2 >= 0x60) {
             self.preamble_address(c1, c2);
@@ -269,6 +298,10 @@ impl Cea608Decoder {
         // An erase stamped no later than the display start
         // (zero-duration sample) states no usable end.
         let end = end.filter(|end| *end > start);
+        if self.cues.len() >= MAX_CAPTION_CUES {
+            self.dropped_cues += 1;
+            return;
+        }
         self.cues.push((start, end, text));
     }
 
@@ -305,7 +338,10 @@ impl Cea608Decoder {
                     self.displayed_since = Some(time_secs);
                 }
             }
-            0x28 => self.write_char(' ', time_secs), // FON: spacing attribute
+            0x28 => {
+                self.write_char(' ', time_secs); // FON: spacing attribute
+                self.last_write = None;
+            }
             0x29 => {
                 // RDC: paint-on, writing straight to screen.
                 self.mode = Mode::PaintOn;
@@ -571,5 +607,90 @@ mod tests {
         // The 'No' basic text went to hidden pop-on memory
         // and was never displayed.
         assert!(decoder.finish().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    #[test]
+    fn proof2_extended_after_enm_does_not_resurrect_erased_cell() {
+        // XYAB written, ENM erases hidden memory, extended Á must
+        // land at the cursor (col 4), not replace erased B (col 3).
+        let mut d = Cea608Decoder::new();
+        let pairs = [
+            (0x14, 0x20),
+            (0x14, 0x70),
+            (b'X', b'Y'),
+            (b'A', b'B'),
+            (0x14, 0x2E),
+            (0x12, 0x20),
+            (0x14, 0x70),
+            (b'Z', 0),
+            (0x14, 0x2F),
+        ];
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            d.feed_pair(*a, *b, i as f64);
+        }
+        let cues = d.finish();
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].2, "Z   Á", "{cues:?}");
+    }
+    #[test]
+    fn proof2_extended_after_tab_writes_at_cursor() {
+        let mut d = Cea608Decoder::new();
+        // RDC, PAC, A, tab+3, extended Á, B, EDM
+        let pairs = [
+            (0x14, 0x29),
+            (0x14, 0x70),
+            (b'A', 0),
+            (0x17, 0x23),
+            (0x12, 0x20),
+            (b'B', 0),
+            (0x14, 0x2C),
+        ];
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            d.feed_pair(*a, *b, i as f64);
+        }
+        let cues = d.finish();
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert_eq!(cues[0].2, "A   ÁB", "{cues:?}");
+    }
+    #[test]
+    fn proof2_nonfinite_timestamps_never_reach_cues() {
+        let mut d = Cea608Decoder::new();
+        d.feed_pair(0x14, 0x29, f64::NAN);
+        d.feed_pair(0x14, 0x70, f64::NAN);
+        d.feed_pair(b'H', b'i', f64::NAN);
+        d.feed_pair(0x14, 0x2C, f64::INFINITY);
+        let cues = d.finish();
+        assert_eq!(cues.len(), 1, "{cues:?}");
+        assert!(cues[0].0.is_finite() && cues[0].0 >= 0.0);
+        assert!(cues[0]
+            .1
+            .map(|e| e.is_finite() && e > cues[0].0)
+            .unwrap_or(true));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn proof3_caption_cue_flood_is_capped_and_counted() {
+        // Paint-on flip-flop: one cue per write+erase pair.
+        // The decoder must cap retained cues and count the
+        // excess instead of accumulating without bound.
+        let mut d = Cea608Decoder::new();
+        d.feed_pair(0x14, 0x29, 0.0); // RDC paint-on
+        d.feed_pair(0x14, 0x70, 0.0); // PAC row 15
+        for i in 0..=MAX_CAPTION_CUES {
+            d.feed_pair(b'A', 0, (2 * i) as f64);
+            d.feed_pair(0x14, 0x2C, (2 * i + 1) as f64); // EDM
+        }
+        assert!(d.dropped_cues > 0, "excess cues counted");
+        let cues = d.finish();
+        assert_eq!(cues.len(), MAX_CAPTION_CUES);
     }
 }
