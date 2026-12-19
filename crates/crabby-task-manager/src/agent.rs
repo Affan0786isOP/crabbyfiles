@@ -68,6 +68,7 @@ use crate::history::{history_path_from_env, load_history, AppUsage, SystemPoint,
 use crate::insights::{
     ancestor_chain, evaluate_health, subtree_summary, AlertThresholds, HealthReport, SubtreeSummary,
 };
+use crate::inspector::{inspect_process, ProcessInspection};
 use crate::resource::{sample_resources, CounterSource, ResourceSnapshot, ResourceTracker};
 use crate::startup::{scan_startup, StartupScan};
 use crate::{
@@ -290,6 +291,74 @@ pub struct PriorityChange {
     pub message: String,
 }
 
+/// Result of one `set_efficiency_mode` call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EfficiencyChange {
+    pub pid: u32,
+    pub enabled: bool,
+    pub previous_nice: Option<i32>,
+    pub message: String,
+}
+
+/// Result of one `set_affinity` call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AffinityChange {
+    pub pid: u32,
+    pub cpus: Vec<u32>,
+    pub previous_cpus: Option<Vec<u32>>,
+    pub message: String,
+}
+
+/// Deep per-process inspection (`process_inspector`).
+/// Thread rows, memory composition, signal masks, affinity,
+/// limits and fd *counts by kind* are metadata under
+/// `can_read`. Path-bearing fields (`exe`, `cwd`, fd targets)
+/// are populated only under `can_read_cmdline` and audited,
+/// exactly like command lines: an open-file list names the
+/// user's documents.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InspectorSummary {
+    pub pid: u32,
+    pub available: bool,
+    pub notes: Vec<String>,
+    pub summary: String,
+    pub exe: Option<String>,
+    pub cwd: Option<String>,
+    pub wait_channel: Option<String>,
+    pub cgroup: Option<String>,
+    pub affinity: Option<Vec<u32>>,
+    pub voluntary_ctx_switches: Option<u64>,
+    pub nonvoluntary_ctx_switches: Option<u64>,
+    pub peak_rss_kb: Option<u64>,
+    pub pss_kb: Option<u64>,
+    pub uss_kb: Option<u64>,
+    pub shared_kb: Option<u64>,
+    pub swap_kb: Option<u64>,
+    pub blocked_signals: Vec<&'static str>,
+    pub ignored_signals: Vec<&'static str>,
+    pub caught_signals: Vec<&'static str>,
+    pub pending_signals: Vec<&'static str>,
+    /// (tid, name, state, cpu_time_secs), busiest first, capped.
+    pub threads: Vec<(u32, String, char, f64)>,
+    pub thread_total: usize,
+    pub threads_truncated: bool,
+    /// (kind label, count) over listed fds.
+    pub fd_kinds: Vec<(&'static str, usize)>,
+    /// (fd, kind label, target); empty without cmdline grant.
+    pub fds: Vec<(u32, &'static str, String)>,
+    pub fd_total: usize,
+    pub fds_truncated: bool,
+    /// (name, soft, hard, units).
+    pub limits: Vec<(String, String, String, String)>,
+}
+
+/// Efficiency backend: `(pid, enable) -> (previous_nice, msg)`.
+type EfficiencyBackend = Box<dyn FnMut(u32, bool) -> Result<(Option<i32>, String), String> + Send>;
+/// Affinity backend: `(pid, cpus) -> message`.
+type AffinityBackend = Box<dyn FnMut(u32, &[u32]) -> Result<String, String> + Send>;
+/// Inspector backend: `pid -> inspection`.
+type InspectorBackend = Box<dyn FnMut(u32) -> ProcessInspection + Send>;
+
 pub struct AgentApi {
     pub snapshot: SystemSnapshot,
     pub permissions: AgentPermissions,
@@ -301,6 +370,9 @@ pub struct AgentApi {
     killer: Killer,
     renicer: Renicer,
     stepper: Stepper,
+    efficiency: EfficiencyBackend,
+    affinity: AffinityBackend,
+    inspector: InspectorBackend,
     /// Injected startup scan (tests/hosts); `None` scans live.
     startup_scan: Option<StartupScan>,
     /// Injected resource state (tests/hosts); `None` samples
@@ -344,6 +416,9 @@ impl AgentApi {
                 crate::step_process_priority(pid, raise)
                     .map(|msg| (previous, crate::process_nice(pid), msg))
             }),
+            efficiency: Box::new(crate::set_efficiency_mode),
+            affinity: Box::new(crate::set_affinity),
+            inspector: Box::new(inspect_process),
             startup_scan: None,
             resources: None,
             history: None,
@@ -381,6 +456,24 @@ impl AgentApi {
     /// before it is called.
     pub fn with_stepper(mut self, stepper: Stepper) -> Self {
         self.stepper = stepper;
+        self
+    }
+
+    /// Override the efficiency-mode backend (tests, host policy).
+    pub fn with_efficiency_backend(mut self, backend: EfficiencyBackend) -> Self {
+        self.efficiency = backend;
+        self
+    }
+
+    /// Override the affinity backend (tests, host policy).
+    pub fn with_affinity_backend(mut self, backend: AffinityBackend) -> Self {
+        self.affinity = backend;
+        self
+    }
+
+    /// Override the inspector backend (tests, host sampler).
+    pub fn with_inspector_backend(mut self, backend: InspectorBackend) -> Self {
+        self.inspector = backend;
         self
     }
 
@@ -1101,6 +1194,13 @@ impl AgentApi {
                 read_reason.clone(),
             ),
             info(
+                "process_inspector",
+                "Deep inspection of one pid: threads, memory composition (PSS/USS), signal masks, affinity, limits, fd counts; exe/cwd/fd targets need the cmdline grant and are audited",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
                 "read_cmdline",
                 "Read one process's command line (audited)",
                 p.can_read_cmdline,
@@ -1159,6 +1259,20 @@ impl AgentApi {
             info(
                 "step_priority",
                 "Raise or lower one process's priority by one step by exact pid+name (nice -/+ 5 on Unix, one priority class on Windows; undo steps back)",
+                self.can_priority(),
+                true,
+                priority_reason.clone(),
+            ),
+            info(
+                "set_efficiency_mode",
+                "Toggle efficiency mode by exact pid+name (nice 19 on Unix, Idle class on Windows; undo restores the previous nice where readable)",
+                self.can_priority(),
+                true,
+                priority_reason.clone(),
+            ),
+            info(
+                "set_affinity",
+                "Set CPU affinity by exact pid+name (Linux taskset with read-back verification; other platforms refuse honestly)",
                 self.can_priority(),
                 true,
                 priority_reason,
@@ -1601,6 +1715,212 @@ impl AgentApi {
                     now,
                     "step_priority",
                     format!("step_priority ({direction}) of pid {pid} {expected_name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                Err(crate::bounded::truncate_chars(&e, 512))
+            }
+        }
+    }
+
+    /// Deep inspection of one pid in the snapshot. Metadata
+    /// under `can_read`; path-bearing fields only under
+    /// `can_read_cmdline`, audited like a cmdline read.
+    pub fn process_inspector(&mut self, pid: u32, now: i64) -> Result<InspectorSummary, String> {
+        self.read_gate()?;
+        let Some(row) = self.rows.iter().find(|r| r.proc.pid == pid) else {
+            return Err(format!("pid {pid} is not in the latest snapshot"));
+        };
+        let name = row.proc.name.clone();
+        let insp = (self.inspector)(pid);
+        let paths_allowed = self.permissions.can_read_cmdline;
+        if paths_allowed {
+            self.log(
+                now,
+                "process_inspector",
+                format!("inspected pid {pid} {name:?} including exe/cwd/fd targets"),
+                true,
+                "read-only",
+            );
+        }
+        Ok(InspectorSummary {
+            pid,
+            available: insp.available,
+            notes: insp.notes.clone(),
+            summary: insp.summary_line(),
+            exe: if paths_allowed {
+                insp.exe.clone()
+            } else {
+                None
+            },
+            cwd: if paths_allowed {
+                insp.cwd.clone()
+            } else {
+                None
+            },
+            wait_channel: insp.wait_channel.clone(),
+            cgroup: insp.cgroup.clone(),
+            affinity: insp.affinity.clone(),
+            voluntary_ctx_switches: insp.voluntary_ctx_switches,
+            nonvoluntary_ctx_switches: insp.nonvoluntary_ctx_switches,
+            peak_rss_kb: insp.peak_rss_kb,
+            pss_kb: insp.memory.pss_kb,
+            uss_kb: insp.memory.uss_kb(),
+            shared_kb: insp.memory.shared_kb(),
+            swap_kb: insp.memory.swap_kb,
+            blocked_signals: insp.signals.blocked.clone(),
+            ignored_signals: insp.signals.ignored.clone(),
+            caught_signals: insp.signals.caught.clone(),
+            pending_signals: insp.signals.pending.clone(),
+            threads: insp
+                .threads
+                .iter()
+                .map(|t| (t.tid, t.name.clone(), t.state, t.cpu_time_secs()))
+                .collect(),
+            thread_total: insp.thread_total,
+            threads_truncated: insp.threads_truncated,
+            fd_kinds: insp
+                .fd_kind_counts()
+                .into_iter()
+                .map(|(k, n)| (k.label(), n))
+                .collect(),
+            fds: if paths_allowed {
+                insp.fds
+                    .iter()
+                    .map(|f| (f.fd, f.kind.label(), f.target.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            fd_total: insp.fd_total,
+            fds_truncated: insp.fds_truncated,
+            limits: insp
+                .limits
+                .iter()
+                .map(|l| {
+                    (
+                        l.name.clone(),
+                        l.soft.clone(),
+                        l.hard.clone(),
+                        l.units.clone(),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    /// Toggle efficiency mode by exact pid+name. Same gate as
+    /// [`Self::set_priority`]: `can_priority` (or `can_kill`),
+    /// confirmation on every call, guarded target, audited.
+    pub fn set_efficiency_mode(
+        &mut self,
+        pid: u32,
+        expected_name: &str,
+        enable: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<EfficiencyChange, String> {
+        self.priority_gate("set_efficiency_mode", pid, confirmed, now)?;
+        let _identity = self.guard_target("set_efficiency_mode", pid, expected_name, now)?;
+        match (self.efficiency)(pid, enable) {
+            Ok((previous_nice, message)) => {
+                let previous_nice = previous_nice.filter(|n| (-20..=19).contains(n));
+                let undo_note = match previous_nice {
+                    Some(prev) => format!("set nice back to {prev} to undo (may need privilege)"),
+                    None => "previous nice unknown; disable efficiency mode to undo".into(),
+                };
+                self.log(
+                    now,
+                    "set_efficiency_mode",
+                    format!(
+                        "efficiency mode {} for pid {pid} {expected_name:?} (was nice {})",
+                        if enable { "on" } else { "off" },
+                        previous_nice
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unknown".into())
+                    ),
+                    true,
+                    &undo_note,
+                );
+                Ok(EfficiencyChange {
+                    pid,
+                    enabled: enable,
+                    previous_nice,
+                    message: crate::bounded::truncate_chars(&message, 512),
+                })
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "set_efficiency_mode",
+                    format!("set_efficiency_mode of pid {pid} {expected_name:?} failed"),
+                    false,
+                    "no state changed",
+                );
+                Err(crate::bounded::truncate_chars(&e, 512))
+            }
+        }
+    }
+
+    /// Set CPU affinity by exact pid+name. Same gate as
+    /// [`Self::set_priority`]. The CPU set is validated before
+    /// the backend runs; the previous mask is captured where
+    /// readable for undo.
+    pub fn set_affinity(
+        &mut self,
+        pid: u32,
+        expected_name: &str,
+        cpus: &[u32],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<AffinityChange, String> {
+        self.priority_gate("set_affinity", pid, confirmed, now)?;
+        let cpus = match crate::validate_affinity(cpus) {
+            Ok(c) => c,
+            Err(e) => {
+                self.log(
+                    now,
+                    "set_affinity",
+                    format!("refused set_affinity of pid {pid}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        let _identity = self.guard_target("set_affinity", pid, expected_name, now)?;
+        let previous_cpus = crate::process_affinity(pid);
+        match (self.affinity)(pid, &cpus) {
+            Ok(message) => {
+                let undo_note = match &previous_cpus {
+                    Some(prev) => format!(
+                        "set affinity back to CPUs {} to undo",
+                        crate::inspector::format_cpu_list(prev)
+                    ),
+                    None => "previous affinity unknown; no undo".into(),
+                };
+                self.log(
+                    now,
+                    "set_affinity",
+                    format!(
+                        "set pid {pid} {expected_name:?} affinity to CPUs {}",
+                        crate::inspector::format_cpu_list(&cpus)
+                    ),
+                    true,
+                    &undo_note,
+                );
+                Ok(AffinityChange {
+                    pid,
+                    cpus,
+                    previous_cpus,
+                    message: crate::bounded::truncate_chars(&message, 512),
+                })
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "set_affinity",
+                    format!("set_affinity of pid {pid} {expected_name:?} failed"),
                     false,
                     "no state changed",
                 );
@@ -2339,5 +2659,96 @@ mod tests {
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.audit_dropped(), 50);
         assert!(api.audit().iter().all(|e| e.detail.chars().count() <= 513));
+    }
+
+    #[test]
+    fn inspector_paths_need_cmdline_grant() {
+        let now = 1_700_000_200;
+        let backend = |pid: u32| {
+            let mut insp = ProcessInspection {
+                pid,
+                available: true,
+                exe: Some("/usr/bin/app".into()),
+                cwd: Some("/home/u/docs".into()),
+                thread_total: 1,
+                fd_total: 1,
+                ..ProcessInspection::default()
+            };
+            insp.fds.push(crate::inspector::FdInfo {
+                fd: 3,
+                kind: crate::inspector::FdKind::File,
+                target: "/home/u/docs/secret-plan.txt".into(),
+            });
+            insp
+        };
+        // Default grant: metadata yes, paths no, no audit entry.
+        let mut api = AgentApi::new(snapshot(), AgentPermissions::default())
+            .with_inspector_backend(Box::new(backend));
+        let summary = api.process_inspector(4242, now).unwrap();
+        assert!(summary.available);
+        assert_eq!(summary.exe, None);
+        assert!(summary.fds.is_empty());
+        assert_eq!(summary.fd_kinds, vec![("file", 1)]);
+        assert!(api.audit().is_empty());
+        // Cmdline grant: paths flow and the read is audited,
+        // without the path itself entering the audit detail.
+        let perms = AgentPermissions {
+            can_read_cmdline: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms).with_inspector_backend(Box::new(backend));
+        let summary = api.process_inspector(4242, now).unwrap();
+        assert_eq!(summary.exe.as_deref(), Some("/usr/bin/app"));
+        assert_eq!(summary.fds.len(), 1);
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].detail.contains("secret-plan"));
+        assert!(api.process_inspector(7777, now).is_err());
+    }
+
+    #[test]
+    fn efficiency_and_affinity_share_priority_gate() {
+        let now = 1_700_000_300;
+        // No grant: refused before any backend runs.
+        let mut api = AgentApi::new(snapshot(), AgentPermissions::default());
+        assert!(api
+            .set_efficiency_mode(4242, "crabbyfiles", true, true, now)
+            .is_err());
+        assert!(api
+            .set_affinity(4242, "crabbyfiles", &[0, 1], true, now)
+            .is_err());
+        let perms = AgentPermissions {
+            can_priority: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms)
+            .with_efficiency_backend(Box::new(|pid, enable| {
+                Ok((Some(0), format!("efficiency {enable} for {pid}")))
+            }))
+            .with_affinity_backend(Box::new(|pid, cpus| {
+                Ok(format!("affinity {cpus:?} for {pid}"))
+            }));
+        // Confirmation still required on every call.
+        assert!(api
+            .set_efficiency_mode(4242, "crabbyfiles", true, false, now)
+            .is_err());
+        // Exact pid+name required.
+        assert!(api.set_affinity(4242, "bash", &[0], true, now).is_err());
+        // Empty affinity refused by validation.
+        assert!(api
+            .set_affinity(4242, "crabbyfiles", &[], true, now)
+            .is_err());
+        let change = api
+            .set_efficiency_mode(4242, "crabbyfiles", true, true, now)
+            .unwrap();
+        assert!(change.enabled);
+        assert_eq!(change.previous_nice, Some(0));
+        let change = api
+            .set_affinity(4242, "crabbyfiles", &[2, 0, 2], true, now)
+            .unwrap();
+        assert_eq!(change.cpus, vec![0, 2]);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in ["process_inspector", "set_efficiency_mode", "set_affinity"] {
+            assert!(names.contains(&verb), "missing {verb}");
+        }
     }
 }
