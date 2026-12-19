@@ -179,7 +179,11 @@ pub fn parse_opus_packet(packet: &[u8]) -> DecodeResult<OpusPacket> {
         }
     };
 
-    // RFC 6716 §3.2: a packet carries at most 120 ms of audio.
+    // RFC 6716 §3.2: each frame is at most 1275 bytes, and a
+    // packet carries at most 120 ms of audio.
+    if frames.iter().any(|f| f.len() > 1275) {
+        return Err(invalid("frame exceeds 1275 bytes"));
+    }
     if frame_samples as usize * frames.len() > 5760 {
         return Err(invalid("packet duration exceeds 120 ms"));
     }
@@ -225,18 +229,47 @@ pub fn parse_opus_head(packet: &[u8]) -> DecodeResult<OpusHead> {
                 "OpusHead mapping family 0 with more than 2 channels".into(),
             ));
         }
+        if packet.len() != 19 {
+            return Err(DecodeError::Invalid("OpusHead has trailing bytes".into()));
+        }
         None
-    } else {
-        if packet.len() < 21 + channels as usize {
+    } else if matches!(mapping_family, 1 | 255) {
+        if packet.len() != 21 + channels as usize {
             return Err(DecodeError::Invalid(
-                "OpusHead channel mapping truncated".into(),
+                "OpusHead channel mapping truncated or trailing bytes".into(),
             ));
         }
-        Some((
-            packet[19],
-            packet[20],
-            packet[21..21 + channels as usize].to_vec(),
-        ))
+        let (streams, coupled) = (packet[19], packet[20]);
+        let mapping = &packet[21..21 + channels as usize];
+        // RFC 7845 §5.1.1: coupled streams are a subset of the
+        // streams, every mapping entry is 255 (silent) or a
+        // decoded channel index, and each decoded channel is
+        // mapped exactly once.
+        let decoded = streams as usize + coupled as usize;
+        let mut seen = vec![false; decoded];
+        let mapping_ok = streams >= 1
+            && coupled <= streams
+            && mapping.iter().all(|&m| {
+                if m == 255 {
+                    true
+                } else if (m as usize) < decoded && !seen[m as usize] {
+                    seen[m as usize] = true;
+                    true
+                } else {
+                    false
+                }
+            })
+            && seen.iter().all(|&s| s);
+        if !mapping_ok {
+            return Err(DecodeError::Invalid(
+                "OpusHead channel mapping is inconsistent".into(),
+            ));
+        }
+        Some((streams, coupled, mapping.to_vec()))
+    } else {
+        return Err(DecodeError::Invalid(format!(
+            "OpusHead unknown channel mapping family {mapping_family}"
+        )));
     };
     Ok(OpusHead {
         version: packet[8],
@@ -376,5 +409,58 @@ mod tests {
         assert_eq!(modes.len(), 13);
         assert!(modes[..9].iter().all(|m| *m == OpusMode::Hybrid));
         assert!(modes[9..].iter().all(|m| *m == OpusMode::Silk));
+    }
+}
+
+#[cfg(test)]
+mod proof5_tests {
+    use super::*;
+
+    #[test]
+    fn proof5_oversize_frame_rejected() {
+        // Code 0, one CELT frame of 2000 bytes: RFC 6716 caps a
+        // frame at 1275 bytes regardless of packet code.
+        let mut packet = vec![(31u8 << 3) | 0];
+        packet.extend(vec![0xAA; 2000]);
+        assert!(parse_opus_packet(&packet).is_err());
+        // Code 3 CBR with two 1300-byte frames likewise.
+        let mut packet = vec![(31u8 << 3) | 3, 2];
+        packet.extend(vec![0xBB; 2600]);
+        assert!(parse_opus_packet(&packet).is_err());
+    }
+
+    #[test]
+    fn proof5_opus_head_mapping_and_trailing_bytes_validated() {
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 2]); // version, channels
+        head.extend_from_slice(&312u16.to_le_bytes());
+        head.extend_from_slice(&48000u32.to_le_bytes());
+        head.extend_from_slice(&0i16.to_le_bytes());
+        head.push(0); // family 0
+        assert!(parse_opus_head(&head).is_ok());
+        let mut trailing = head.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(
+            parse_opus_head(&trailing).is_err(),
+            "trailing bytes accepted"
+        );
+        // Family 1: mapping points at stream 5 of 1 stream.
+        let mut fam1 = head.clone();
+        fam1[18] = 1;
+        fam1.extend_from_slice(&[1, 0, 5, 0]);
+        assert!(
+            parse_opus_head(&fam1).is_err(),
+            "bogus channel mapping accepted"
+        );
+        // Family 1: coupled count exceeds stream count.
+        let mut fam1 = head.clone();
+        fam1[18] = 1;
+        fam1.extend_from_slice(&[1, 2, 0, 1]);
+        assert!(parse_opus_head(&fam1).is_err());
+        // Unknown mapping family.
+        let mut fam9 = head.clone();
+        fam9[18] = 9;
+        fam9.extend_from_slice(&[1, 0, 0, 1]);
+        assert!(parse_opus_head(&fam9).is_err());
     }
 }
