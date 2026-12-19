@@ -319,5 +319,14 @@ class GenerateSha256SumsTests(unittest.TestCase):
         self.assertNotIn("Traceback", proc.stderr)
 
 
+    def test_glob_shaped_asset_name_refused(self):
+        glob = self.dir / "*.zip"
+        glob.write_bytes(b"PK glob")
+        proc = self.run_gen("--dir", str(self.dir))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("charset", proc.stderr)
+        self.assertFalse(self.sums.exists())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
