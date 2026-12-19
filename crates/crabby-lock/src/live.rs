@@ -73,7 +73,9 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
             "file exceeds size cap",
         ));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8")
+    })
 }
 
 fn clean_error(e: &dyn std::fmt::Display) -> String {
@@ -293,8 +295,9 @@ pub fn battery_minutes(
             _ => return None,
         };
         let mins = (remaining as i128 * 60) / rate as i128;
-        // Range-check in i128: casting first wraps huge
-        // counters into plausible-looking minute counts.
+        // Range-check in i128: casting first could wrap a huge
+        // counter/estimate into a plausible-looking small
+        // minute count.
         if (0..=7 * 24 * 60).contains(&mins) {
             Some(mins as i64)
         } else {
@@ -477,6 +480,20 @@ pub fn network_status(
         .iter()
         .any(|(name, state)| is_vpn_iface(name) && matches!(state.trim(), "up" | "unknown"));
     match parse_default_route(route) {
+        Some(iface)
+            if operstates.iter().any(|(name, state)| {
+                name == &iface && !matches!(state.trim(), "up" | "unknown")
+            }) =>
+        {
+            // A default route via a down interface is not
+            // connectivity; do not claim Ethernet/Wi-Fi.
+            NetworkStatus {
+                kind: NetworkKind::Offline,
+                ssid: None,
+                signal_bars: 0,
+                vpn_active,
+            }
+        }
         Some(iface) => {
             if let Some((_, link)) = wifi.iter().find(|(n, _)| *n == iface) {
                 NetworkStatus {
@@ -600,17 +617,21 @@ pub fn parse_notifications(content: &str) -> Vec<LockNotification> {
         if f.len() != 11 {
             continue;
         }
-        let (Ok(id), Ok(created)) = (f[0].parse::<u64>(), f[1].parse::<i64>()) else {
-            continue;
-        };
-        // urgency 0..=2, read/resident exactly 0/1, created a
-        // plausible unix time: malformed rows are skipped, not
-        // guessed into unread lock-screen content.
+        // Strict flag fields: urgency 0..=2, read/resident
+        // exactly 0/1. Garbage is malformed, not unread:
+        // malformed rows are skipped, not guessed into
+        // unread lock-screen content.
         if !matches!(f[2], "0" | "1" | "2")
             || !matches!(f[3], "0" | "1")
             || !matches!(f[4], "0" | "1")
-            || !(0..=253_402_300_799).contains(&created)
         {
+            continue;
+        }
+        let (Ok(id), Ok(created)) = (f[0].parse::<u64>(), f[1].parse::<i64>()) else {
+            continue;
+        };
+        // Created must be a plausible unix time.
+        if !(0..=253_402_300_799).contains(&created) {
             continue;
         }
         if f[3] == "1" {
@@ -737,6 +758,30 @@ impl SecureAuthenticator for UnixChkpwdAuthenticator {
             // helper's C-string read ("pw\0junk" verifying as
             // "pw"); an option-like username must never reach
             // the helper argv. Fail closed, no lockout penalty.
+            return AuthOutcome::BackendUnavailable;
+        }
+        // The username reaches the helper as argv: an option-like
+        // or malformed name, and an empty/NUL/control secret,
+        // must never reach it (NUL would truncate the secret
+        // the helper checks).
+        let user_ok = !self.current_user.is_empty()
+            && self.current_user.len() <= 32
+            && self
+                .current_user
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false)
+            && self
+                .current_user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !user_ok
+            || secret.is_empty()
+            || secret.len() > 1024
+            || secret.iter().any(|b| *b == 0 || b.is_ascii_control())
+            || ctx.entry_len > 256
+        {
             return AuthOutcome::BackendUnavailable;
         }
         let mut child = match std::process::Command::new(&self.helper)
@@ -891,6 +936,8 @@ pub fn extract_mpris(props_reply: &[Value], identity: Option<&str>) -> Option<Me
         position_secs,
         duration_secs,
         volume,
+        // Missing capability is not ready: `cap` defaults
+        // false and also honours CanControl=false.
         can_next: cap("CanGoNext"),
         can_previous: cap("CanGoPrevious"),
         can_play_pause: cap("CanPlay") || cap("CanPause"),
@@ -1039,10 +1086,10 @@ pub fn session_bus() -> Result<Connection, String> {
 // ---------- logind lock request (request-only) ----------
 
 pub fn system_bus() -> Result<Connection, String> {
-    let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
-        .ok()
-        .filter(|a| !a.is_empty())
-        .unwrap_or_else(|| "unix:path=/run/dbus/system_bus_socket".into());
+    // Fixed address: honoring DBUS_SYSTEM_BUS_ADDRESS would let
+    // the lock-screen environment point logind calls at a fake
+    // bus.
+    let address = "unix:path=/run/dbus/system_bus_socket".to_string();
     let addresses = parse_bus_addresses(&address).map_err(|e| clean_error(&e))?;
     Connection::connect_any(&addresses).map_err(|e| clean_error(&e))
 }
@@ -1416,6 +1463,83 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         assert_eq!(m.title, "VLC");
         assert_eq!(m.state, PlaybackState::Paused);
         assert!(extract_mpris(&[], None).is_none());
+    }
+
+    #[test]
+    fn proof5_notifications_reject_garbage_read_flag_and_extra_fields() {
+        let row = |read: &str, extra: &str| {
+            format!(
+            "crabby-shell-notifications 1\n1\t1000\t1\t{read}\t0\tMail\tTitle\tBody\t\t\t{extra}\n"
+        )
+        };
+        assert_eq!(parse_notifications(&row("0", "")).len(), 1);
+        assert!(parse_notifications(&row("garbage", "")).is_empty());
+        assert!(parse_notifications(&row("2", "")).is_empty());
+        assert!(
+            parse_notifications(&row("0", "\textra")).is_empty(),
+            "extra field"
+        );
+    }
+
+    #[test]
+    fn proof5_battery_minutes_never_wraps_and_down_iface_is_offline() {
+        // remaining*60/rate chosen so the i128 quotient wraps i64 to 60.
+        let mins = battery_minutes(
+            BatteryState::Discharging,
+            Some(i64::MAX / 2),
+            Some(i64::MAX / 2),
+            Some(1),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(mins, None);
+        let route = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0101A8C0 0003 0 0 100 00000000 0 0 0\n";
+        let status = network_status(route, "", &[("eth0".into(), "down".into())]);
+        assert_eq!(
+            status.kind,
+            NetworkKind::Offline,
+            "default route on down iface"
+        );
+    }
+
+    #[test]
+    fn proof5_chkpwd_refuses_option_user_and_nul_secret() {
+        let mut auth = UnixChkpwdAuthenticator::with_helper(
+            std::path::PathBuf::from("/bin/true"),
+            "--help".into(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            auth.verify_secure(&ctx("--help"), b"secret"),
+            AuthOutcome::BackendUnavailable
+        );
+        let mut auth = UnixChkpwdAuthenticator::with_helper(
+            std::path::PathBuf::from("/bin/true"),
+            "roshan".into(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            auth.verify_secure(&ctx("roshan"), b"sec\0ret"),
+            AuthOutcome::BackendUnavailable
+        );
+        assert_eq!(
+            auth.verify_secure(&ctx("roshan"), b""),
+            AuthOutcome::BackendUnavailable
+        );
+    }
+
+    #[test]
+    fn proof5_mpris_missing_can_play_pause_is_not_ready() {
+        let props = vec![dict(vec![(
+            "PlaybackStatus",
+            Value::String("Paused".into()),
+        )])];
+        let m = extract_mpris(&props, Some("VLC")).unwrap();
+        assert!(
+            !m.can_play_pause,
+            "missing CanPlay/CanPause must not claim ready"
+        );
     }
 }
 

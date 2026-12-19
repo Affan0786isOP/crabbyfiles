@@ -863,12 +863,20 @@ impl GreeterController {
     /// Record a greetd/PAM rejection in the per-user lockout
     /// counters. Returns (failures, lockout_secs).
     pub fn note_auth_failure(&mut self, username: &str, now_unix: i64) -> (u32, i64) {
+        // Only known users get lockout state: arbitrary typed
+        // usernames must not grow this vec without bound.
+        if !self.users.iter().any(|u| u.username == username) {
+            return (0, 0);
+        }
         let policy = self.policy;
         let state = self.lockout_mut(username);
         let lockout_secs = state.record_failure(&policy, now_unix);
         (state.consecutive_failures, lockout_secs)
     }
     pub fn note_auth_success(&mut self, username: &str) {
+        if !self.users.iter().any(|u| u.username == username) {
+            return;
+        }
         self.lockout_mut(username).record_success();
     }
     /// Family-limits refusal for starting a greetd conversation
@@ -1827,5 +1835,21 @@ mod hostile_submit_tests {
         assert_eq!(failures, 1);
         c.note_auth_success("family");
         assert_eq!(c.lockout_state("family").consecutive_failures, 0);
+    }
+
+    #[test]
+    fn proof5_lockout_recording_bounded_to_known_users() {
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
+        for i in 0..600 {
+            c.note_auth_failure(&format!("ghost{i}"), 100);
+        }
+        assert_eq!(
+            c.lockout_state("ghost599").consecutive_failures,
+            0,
+            "unknown usernames must not grow lockout state"
+        );
+        let (failures, _) = c.note_auth_failure("roshan", 100);
+        assert_eq!(failures, 1);
     }
 }

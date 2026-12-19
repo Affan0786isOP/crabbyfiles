@@ -99,7 +99,7 @@ def parse_srcinfo(text):
     fields = {}
     for line in text.splitlines():
         m = re.match(r'\t?(\w+) = (.*)$', line)
-        if m and m.group(1) != "pkgbase":
+        if m:
             fields.setdefault(m.group(1), []).append(m.group(2))
     return fields
 
@@ -149,24 +149,28 @@ def main():
         # same bash variable without a second ^name= line:
         # depends+=('vulkan...') built a package this checker
         # never saw while .SRCINFO stayed in sync.
-        if re.search(
-                rf"^[ \t]*(?:export[ \t]+|declare[ \t]+(?:-\w+[ \t]+)?|"
-                rf"local[ \t]+|readonly[ \t]+)?{name}\+?=",
-                pkgbuild, re.M) and \
-                len(re.findall(rf"^{name}=", pkgbuild, re.M)) != \
-                len(re.findall(
-                    rf"^[ \t]*(?:export[ \t]+|declare[ \t]+"
-                    rf"(?:-\w+[ \t]+)?|local[ \t]+|readonly[ \t]+)?"
-                    rf"{name}\+?=", pkgbuild, re.M)):
-            err(f"{name} mutated by an append/indented/export "
-                "assignment in PKGBUILD (checker reads only the "
-                "plain top-level assignment)")
+        # Also: element assignment (sha256sums[0]=...), and
+        # mutation after a command separator (true; depends+=)
+        # or in a subshell -- none is a second ^name= line.
+        mutations = len(re.findall(
+            rf"(?:^|[;&|({{]\s*)"
+            rf"(?:export\s+|declare\s+(?:-\w+\s+)*|"
+            rf"typeset\s+(?:-\w+\s+)*|local\s+|readonly\s+)?"
+            rf"{name}(?:\[[^\]]*\])?\+?=",
+            pkgbuild, re.M))
+        if mutations != len(re.findall(rf"^{name}=", pkgbuild, re.M)):
+            err(f"{name} mutated by an append/indented/export/"
+                "element assignment in PKGBUILD (checker reads "
+                "only the plain top-level assignment)")
 
     for name in SCALARS + ARRAYS:
         if pkg.get(name) != src.get(name):
             err(f"{name} desync: PKGBUILD {pkg.get(name)} != "
                 f".SRCINFO {src.get(name)} (rerun makepkg --printsrcinfo)")
 
+    if src.get("pkgbase") != pkg.get("pkgname"):
+        err(f"pkgbase desync: .SRCINFO {src.get('pkgbase')} != "
+            f"PKGBUILD pkgname {pkg.get('pkgname')}")
     version_match = re.search(r'^version = "([^"]+)"', app_toml, re.M)
     if not version_match:
         print("check-aur: no version in crates/app/Cargo.toml")
@@ -203,8 +207,9 @@ def main():
         if needle not in pkgbuild:
             err(f"PKGBUILD lost `{needle}`")
 
-    installs = re.findall(r'install -Dm(\d+) (\S+) \\\n\s+"([^"]+)"',
-                          pkgbuild)
+    installs = re.findall(
+        r'install -Dm(\d+)[ \t]+(\S+)(?:[ \t]+\\\n[ \t]*|[ \t]+)'
+        r'"?([^"\s]+)"?', pkgbuild)
     if not installs:
         err("no install lines parsed from package()")
     for mode, _src, dest in installs:
