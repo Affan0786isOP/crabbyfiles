@@ -205,7 +205,24 @@ impl App {
                 signal_bars: 3,
                 vpn_active: true,
             },
-            policy: AutoLockPolicy::default(),
+            policy: {
+                // Enforce the shell lock policy file (Settings):
+                // idle/lock-on-sleep/preview/media come from the
+                // same file shell.lock_policy_* writes; missing
+                // or forged file = restrictive defaults.
+                let enforced = crabby_auth::lock_policy::load_enforced();
+                AutoLockPolicy {
+                    idle_minutes: if enforced.idle_timeout_secs == 0 {
+                        None
+                    } else {
+                        Some(((enforced.idle_timeout_secs + 59) / 60) as u32)
+                    },
+                    lock_on_suspend: enforced.lock_on_sleep,
+                    privacy: enforced.preview_mode.notification_privacy(),
+                    show_media_controls: enforced.media_controls_on_lock,
+                    ..AutoLockPolicy::default()
+                }
+            },
             a11y: AccessibilitySettings::default(),
             reject_demo: false,
             last_media_tick: now,
@@ -214,6 +231,8 @@ impl App {
         };
         app.controller
             .set_family_gate(family_gate_from_env(), offset_min);
+        // Lockout backoff from the enforced policy file.
+        app.controller.policy = crabby_auth::lock_policy::load_enforced().lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =

@@ -1389,6 +1389,10 @@ pub const CHROME_KEYS: &[&str] = &[
     "did_you_mean",
     "back",
     "forward",
+    "settings_history",
+    "undo",
+    "redo",
+    "no_changes",
 ];
 
 const EN: &[(&str, &str)] = &[
@@ -1429,6 +1433,10 @@ const EN: &[(&str, &str)] = &[
     ("did_you_mean", "Did you mean"),
     ("back", "Back"),
     ("forward", "Forward"),
+    ("settings_history", "Settings change history"),
+    ("undo", "Undo"),
+    ("redo", "Redo"),
+    ("no_changes", "No settings changes recorded yet"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1478,6 +1486,10 @@ const FR: &[(&str, &str)] = &[
     ("did_you_mean", "Vouliez-vous dire"),
     ("back", "Retour"),
     ("forward", "Suivant"),
+    ("settings_history", "Historique des paramètres"),
+    ("undo", "Annuler"),
+    ("redo", "Rétablir"),
+    ("no_changes", "Aucun changement de paramètres enregistré"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1527,6 +1539,10 @@ const ES: &[(&str, &str)] = &[
     ("did_you_mean", "Quisiste decir"),
     ("back", "Atrás"),
     ("forward", "Adelante"),
+    ("settings_history", "Historial de configuración"),
+    ("undo", "Deshacer"),
+    ("redo", "Rehacer"),
+    ("no_changes", "Aún no hay cambios de configuración"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1573,6 +1589,10 @@ const DE: &[(&str, &str)] = &[
     ("did_you_mean", "Meinten Sie"),
     ("back", "Zurück"),
     ("forward", "Vorwärts"),
+    ("settings_history", "Einstellungsverlauf"),
+    ("undo", "Rückgängig"),
+    ("redo", "Wiederholen"),
+    ("no_changes", "Noch keine Einstellungsänderungen"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -1613,6 +1633,10 @@ const AR: &[(&str, &str)] = &[
     ("did_you_mean", "هل تقصد"),
     ("back", "رجوع"),
     ("forward", "تقدم"),
+    ("settings_history", "سجل تغييرات الإعدادات"),
+    ("undo", "تراجع"),
+    ("redo", "إعادة"),
+    ("no_changes", "لا تغييرات إعدادات مسجلة بعد"),
 ];
 
 // ---------- shell accessibility tree ----------

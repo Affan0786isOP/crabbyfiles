@@ -199,6 +199,10 @@ impl App {
         };
         app.controller
             .set_family_gate(family_gate_from_env(), offset_min);
+        // Lockout backoff + configured methods from the shell
+        // lock policy file (fail-closed defaults when absent).
+        // This never signs anyone in: no auth backend is wired.
+        app.controller.policy = crabby_auth::lock_policy::load_enforced().lockout_policy();
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement = format!("{reason} Preview only: does not log you in.");

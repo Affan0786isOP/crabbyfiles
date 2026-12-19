@@ -1479,6 +1479,62 @@ pub enum DesktopAction {
     ResetPositions,
 }
 
+/// Suite icons pinned to the desktop, in display order:
+/// (label, suite app id). Single source for GUI, agent bus and
+/// CLI metas so the three can never disagree about which icons
+/// exist (bus previously scanned files only).
+pub const DESKTOP_SUITE_ICONS: &[(&str, &str)] = &[
+    ("Files", "crabbyfiles"),
+    ("Browser", "crabby-browser"),
+    ("Terminal", "crabby-terminal"),
+    ("Text Editor", "crabby-text-editor"),
+    ("Settings", "crabby-settings"),
+    ("Store", "crabby-store"),
+];
+
+/// Live desktop metas: suite icons first, then real desktop
+/// file entries. A file whose name collides with a suite id is
+/// shadowed by the suite icon (one layout id, one cell) instead
+/// of producing a duplicate id the layout cannot place twice.
+/// Bounded at 512 entries like every other surface scan.
+pub fn desktop_metas(file_entries: Vec<IconMeta>) -> Vec<IconMeta> {
+    let mut metas: Vec<IconMeta> = DESKTOP_SUITE_ICONS
+        .iter()
+        .map(|(_name, id)| IconMeta {
+            name: (*id).to_string(),
+            kind_rank: 1,
+            modified_unix: 0,
+            size_bytes: 0,
+        })
+        .collect();
+    for entry in file_entries {
+        if metas.len() >= 512 {
+            break;
+        }
+        if !metas.iter().any(|m| m.name == entry.name) {
+            metas.push(entry);
+        }
+    }
+    metas
+}
+
+/// Desktop grid dimensions for a viewport, replicating the GUI
+/// cell geometry (96x100 logical cells at `scale`, 14px left
+/// inset, 36px top reserve, taskbar excluded). GUI, bus and CLI
+/// all derive cols/rows here; the bus previously hardcoded
+/// 12x8 regardless of the real display.
+pub fn desktop_grid(viewport_w: f32, viewport_h: f32, taskbar_h: f32, scale: f32) -> (u16, u16) {
+    let s = if scale.is_finite() {
+        scale.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    let cols = (((viewport_w - 14.0 * s) / (96.0 * s)).floor() as i32).clamp(1, 64) as u16;
+    let rows =
+        crate::desktop::grid_rows(viewport_h - taskbar_h - 36.0 * s, 100.0 * s).clamp(1, 64) as u16;
+    (cols, rows)
+}
+
 pub fn desktop_prefs_path(data_dir: &Path) -> PathBuf {
     data_dir.join("desktop-prefs.txt")
 }
@@ -1540,6 +1596,14 @@ impl DesktopSurface {
     }
     pub fn data_dir_attached(&self) -> bool {
         self.data_dir.is_some()
+    }
+    /// Re-read the persisted stores so a second adapter over
+    /// the same files (GUI vs agent bus) sees the other's
+    /// writes instead of a stale cached layout.
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            *self = DesktopSurface::load(&dir);
+        }
     }
     fn persist(&self) -> SurfaceLeg {
         match &self.data_dir {
@@ -1856,6 +1920,13 @@ impl LockSurface {
             data_dir: None,
         }
     }
+    /// Re-read the policy file (another adapter may have
+    /// tightened it since this surface loaded).
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            *self = LockSurface::load(&dir);
+        }
+    }
     fn persist(&self) -> SurfaceLeg {
         match &self.data_dir {
             None => SurfaceLeg {
@@ -2005,6 +2076,15 @@ impl LockSurface {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowAction {
+    /// A window appeared (shell launch, EWMH/compositor sync):
+    /// add or retitle it through the same apply path as every
+    /// other window write. `workspace: None` = sticky.
+    AddWindow {
+        id: u64,
+        title: String,
+        app: String,
+        workspace: Option<usize>,
+    },
     Focus {
         id: u64,
     },
@@ -2043,21 +2123,18 @@ pub fn window_session_path(data_dir: &Path) -> PathBuf {
 /// when the host leg runs. Session persists beside the other
 /// surface stores when attached.
 pub struct WindowSurface {
-    pub manager: WorkspaceManager,
+    manager: WorkspaceManager,
     data_dir: Option<PathBuf>,
 }
 
-/// Read access delegates to the manager; writes go through
-/// `apply` so GUI/agent/CLI cannot drift.
+/// Read access delegates to the manager; there is deliberately
+/// no `DerefMut`: every write goes through `apply` (or
+/// `commit_wm` for the wm bus adapter) so GUI/agent/CLI cannot
+/// drift and persistence can never be bypassed.
 impl std::ops::Deref for WindowSurface {
     type Target = WorkspaceManager;
     fn deref(&self) -> &WorkspaceManager {
         &self.manager
-    }
-}
-impl std::ops::DerefMut for WindowSurface {
-    fn deref_mut(&mut self) -> &mut WorkspaceManager {
-        &mut self.manager
     }
 }
 
@@ -2077,6 +2154,56 @@ impl WindowSurface {
     }
     pub fn from_manager(manager: WorkspaceManager, data_dir: Option<PathBuf>) -> WindowSurface {
         WindowSurface { manager, data_dir }
+    }
+    /// Read-only manager access (the field is private so no
+    /// caller can mutate around `apply`).
+    pub fn manager(&self) -> &WorkspaceManager {
+        &self.manager
+    }
+    pub fn data_dir_attached(&self) -> bool {
+        self.data_dir.is_some()
+    }
+    /// Re-read the persisted session so adapters sharing the
+    /// file (shell GUI, `shell.window_*`, `wm.*`) observe each
+    /// other's writes instead of stale cached models.
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            *self = WindowSurface::load(&dir);
+        }
+    }
+    /// Commit a whole WM model produced by the `wm.*` bus
+    /// adapter (tile/snap/state verbs the shell surface does
+    /// not spell as WindowActions) back into the shared
+    /// persisted session. Bounded and refused whole on
+    /// overflow: a crafted model cannot grow the store without
+    /// limit or leave a half-applied state.
+    pub fn commit_wm(&mut self, wm: crabby_wm::Wm) -> SurfaceOutcome {
+        if wm.windows.len() > 512
+            || wm.workspaces.is_empty()
+            || wm.workspaces.len() > 16
+            || wm.monitors.len() > 8
+        {
+            return SurfaceOutcome::refused(
+                "window model refused: window/workspace/monitor count out of bounds",
+            );
+        }
+        self.manager = WorkspaceManager::from_wm(wm);
+        let leg = self.persist();
+        if leg.ok {
+            SurfaceOutcome::applied("window model saved to the shared shell session")
+        } else {
+            SurfaceOutcome::from_legs(
+                "window model",
+                vec![
+                    SurfaceLeg {
+                        label: "model".into(),
+                        ok: true,
+                        detail: "window model updated in memory".into(),
+                    },
+                    leg,
+                ],
+            )
+        }
     }
     fn persist(&self) -> SurfaceLeg {
         match &self.data_dir {
@@ -2101,6 +2228,23 @@ impl WindowSurface {
     }
     pub fn apply(&mut self, action: WindowAction, host_closes: bool) -> SurfaceOutcome {
         let (subject, result): (&str, Result<String, String>) = match &action {
+            WindowAction::AddWindow {
+                id,
+                title,
+                app,
+                workspace,
+            } => {
+                if *id == 0 {
+                    ("add window", Err("window id 0 is reserved".into()))
+                } else {
+                    // Bounded display text: a crafted title/app
+                    // cannot bloat the session store.
+                    let title: String = title.chars().take(256).collect();
+                    let app: String = app.chars().take(128).collect();
+                    self.manager.add_window(*id, &title, &app, *workspace);
+                    ("add window", Ok(format!("Window {id} tracked: {title}")))
+                }
+            }
             WindowAction::Focus { id } => (
                 "focus window",
                 if self.manager.focus(*id) {
@@ -2527,17 +2671,38 @@ mod tests {
     #[test]
     fn window_surface_honest_close_legs() {
         let mut w = WindowSurface::in_memory();
-        w.manager.add_window(1, "Files", "crabbyfiles", Some(0));
-        w.manager.add_window(2, "Terminal", "xterm", Some(1));
+        for (id, title, app, ws) in [(1, "Files", "crabbyfiles", 0), (2, "Terminal", "xterm", 1)] {
+            let out = w.apply(
+                WindowAction::AddWindow {
+                    id,
+                    title: title.into(),
+                    app: app.into(),
+                    workspace: Some(ws),
+                },
+                false,
+            );
+            assert!(out.is_applied(), "{}", out.message);
+        }
+        // Id 0 is refused, never tracked.
+        let out = w.apply(
+            WindowAction::AddWindow {
+                id: 0,
+                title: "Ghost".into(),
+                app: "ghost".into(),
+                workspace: Some(0),
+            },
+            false,
+        );
+        assert_eq!(out.status, SurfaceStatus::Refused);
         let out = w.apply(WindowAction::Focus { id: 1 }, false);
         assert!(out.is_applied(), "{}", out.message);
-        assert_eq!(w.manager.current(), 0);
+        assert_eq!(w.current(), 0);
         let out = w.apply(WindowAction::Focus { id: 99 }, false);
         assert_eq!(out.status, SurfaceStatus::Refused);
         // Close without a host channel is Partial, never Applied.
         let out = w.apply(WindowAction::Close { id: 2 }, false);
         assert_eq!(out.status, SurfaceStatus::Partial, "{}", out.message);
-        assert!(w.manager.get(2).is_none());
+        assert!(w.get(2).is_none());
         let out = w.apply(WindowAction::SwitchWorkspace { workspace: 9 }, false);
         assert_eq!(out.status, SurfaceStatus::Refused);
     }
@@ -2602,6 +2767,50 @@ mod tests {
         assert_eq!(agenda.len(), 2, "duplicate id dropped");
         assert_eq!(agenda[0].title, "Holiday", "all-day first");
         assert_eq!(t.next_agenda_event(&events, 500).unwrap().id, "2");
+    }
+
+    #[test]
+    fn desktop_metas_include_suite_and_grid_matches_gui() {
+        let files = metas(&["crabbyfiles", "notes.txt"]);
+        let all = desktop_metas(files);
+        // Suite icons first (GUI order), colliding file shadowed.
+        assert_eq!(all[0].name, "crabbyfiles");
+        assert_eq!(all[5].name, "crabby-store");
+        assert_eq!(all.len(), 7);
+        assert_eq!(all[6].name, "notes.txt");
+        // 1280x800, 56px taskbar, scale 1: GUI geometry.
+        assert_eq!(desktop_grid(1280.0, 800.0, 56.0, 1.0), (13, 7));
+        assert_eq!(desktop_grid(1920.0, 1080.0, 56.0, 1.0), (19, 9));
+        // Degenerate viewports clamp, never zero/panic.
+        assert_eq!(desktop_grid(0.0, 0.0, 56.0, f32::NAN), (1, 1));
+    }
+
+    #[test]
+    fn window_surface_shared_file_coherence() {
+        let dir = std::env::temp_dir().join(format!("crabby-winsurf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = WindowSurface::load(&dir);
+        let mut b = WindowSurface::load(&dir);
+        a.apply(
+            WindowAction::AddWindow {
+                id: 7,
+                title: "Files".into(),
+                app: "crabbyfiles".into(),
+                workspace: Some(0),
+            },
+            false,
+        );
+        // Second adapter sees it after reload (shared store).
+        assert!(b.get(7).is_none());
+        b.reload();
+        assert_eq!(b.get(7).unwrap().title, "Files");
+        // commit_wm round-trips through the same file.
+        let mut wm = b.manager().wm().clone();
+        wm.focus(7);
+        assert!(b.commit_wm(wm).is_applied());
+        a.reload();
+        assert_eq!(a.focused(), Some(7));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

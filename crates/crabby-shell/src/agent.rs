@@ -2092,8 +2092,9 @@ impl AgentApi {
 
     // ----- shell-next11 surfaces -----
 
-    pub fn desktop_state(&self) -> Result<Vec<String>, String> {
+    pub fn desktop_state(&mut self) -> Result<Vec<String>, String> {
         self.read_gate("desktop icon state")?;
+        self.desktop.reload();
         let mut out = vec![
             format!("mode:{}", self.desktop.mode.token()),
             format!("sort:{}", self.desktop.sort.token()),
@@ -2116,6 +2117,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<SurfaceOutcome, String> {
         self.gate("desktop_apply", confirmed, now)?;
+        self.desktop.reload();
         let out = self.desktop.apply(action);
         self.log(
             now,
@@ -2127,8 +2129,9 @@ impl AgentApi {
         Ok(out)
     }
 
-    pub fn lock_policy_state(&self) -> Result<Vec<String>, String> {
+    pub fn lock_policy_state(&mut self) -> Result<Vec<String>, String> {
         self.read_gate("lock policy state")?;
+        self.lock.reload();
         let p = &self.lock.policy;
         let mut out = vec![
             format!("idle_timeout_secs:{}", p.idle_timeout_secs),
@@ -2165,6 +2168,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<SurfaceOutcome, String> {
         self.gate("lock_policy_apply", confirmed, now)?;
+        self.lock.reload();
         let out = self.lock.apply(action, false);
         self.log(
             now,
@@ -2176,9 +2180,11 @@ impl AgentApi {
         Ok(out)
     }
 
-    pub fn window_state(&self) -> Result<Vec<String>, String> {
+    pub fn window_state(&mut self) -> Result<Vec<String>, String> {
         self.read_gate("window state")?;
-        let m = &self.windows.manager;
+        // Shared persisted session: wm.* writes are visible here.
+        self.windows.reload();
+        let m = self.windows.manager();
         let mut out = vec![
             format!("workspaces:{}", m.count()),
             format!("current_workspace:{}", m.current()),
@@ -2209,6 +2215,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<SurfaceOutcome, String> {
         self.gate("window_apply", confirmed, now)?;
+        self.windows.reload();
         // No compositor channel in the agent host: close reports
         // Partial (model leg only), never a fake Applied.
         let out = self.windows.apply(action, false);

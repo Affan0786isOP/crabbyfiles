@@ -196,9 +196,10 @@ use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
-    DesktopAction, DesktopSurface, LockSurface, NotificationAction2, NotificationSurface,
-    ProgressAction, ProgressSurface, StartAction, StartSurface, StatusInputs, ToastVerdict,
-    TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
+    desktop_grid, desktop_metas as shared_desktop_metas, DesktopAction, DesktopSurface,
+    LockSurface, NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface,
+    StartAction, StartSurface, StatusInputs, ToastVerdict, TraySurface, TraySurfaceAction,
+    WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -513,6 +514,9 @@ struct Shell {
     notif_filter: HistoryFilter,
     /// Lock policy surface (Settings/agent/CLI share it).
     lock: LockSurface,
+    /// Settings change journal (agent set/reset/import write
+    /// it; Settings search "history" shows it, redacted).
+    settings_journal: crabby_shell::settings_change_history::SettingsJournal,
     /// Cached agenda events (refreshed on calendar open/day change, never loaded in draw).
     agenda_cache: Vec<crabby_shell::system_tray_model::AgendaEvent>,
     agenda_cache_day: (i64, u32, u32),
@@ -733,6 +737,9 @@ impl Shell {
             notif_query: std::env::var("CRABBY_SHELL_NOTIF_QUERY").unwrap_or_default(),
             notif_filter: HistoryFilter::default(),
             lock: LockSurface::load(&data_dir()),
+            settings_journal: crabby_shell::settings_change_history::SettingsJournal::load_from(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            ),
             agenda_cache: Vec::new(),
             agenda_cache_day: (0, 0, 0),
             tray: TraySurface::load(&data_dir()),
@@ -1500,8 +1507,12 @@ impl Shell {
                     self.view = View::Desktop;
                 }
                 ShellAction::Workspace(n) => {
-                    self.workspaces
-                        .switch_workspace((n.saturating_sub(1)) as usize);
+                    let _ = self.workspaces.apply(
+                        WindowAction::SwitchWorkspace {
+                            workspace: (n.saturating_sub(1)) as usize,
+                        },
+                        false,
+                    );
                     self.status = format!("Workspace {}", self.workspaces.current() + 1);
                     self.view = View::Desktop;
                 }
@@ -2027,7 +2038,7 @@ impl Shell {
                         let wid = self.next_window_id;
                         self.next_window_id += 1;
                         let ws = self.workspaces.current();
-                        self.workspaces.add_window(wid, name, &argv[0], Some(ws));
+                        track_window(&mut self.workspaces, wid, name, &argv[0], Some(ws));
                         self.status = format!("Launched {name}");
                         self.notify(&format!("Launched {name}"), "", Urgency::Low);
                         self.view = View::Desktop;
@@ -2640,14 +2651,7 @@ fn show_desktop_rect(w: f32, h: f32, bh: f32) -> Rect {
 }
 /// Desktop icon column (left edge, familiar OS layout).
 /// (label, suite app id) — icon/tile/exec resolve via the registry.
-const DESKTOP_ICONS: &[(&str, &str)] = &[
-    ("Files", "crabbyfiles"),
-    ("Browser", "crabby-browser"),
-    ("Terminal", "crabby-terminal"),
-    ("Text Editor", "crabby-text-editor"),
-    ("Settings", "crabby-settings"),
-    ("Store", "crabby-store"),
-];
+const DESKTOP_ICONS: &[(&str, &str)] = DESKTOP_SUITE_ICONS;
 fn desktop_cell_scale() -> f32 {
     let d = crabby_suite_ui::current_density();
     (d.ui() * d.icon_scale_pct as f32 / 100.0).clamp(0.75, 1.35)
@@ -2681,26 +2685,41 @@ fn desktop_ids(shell: &Shell) -> Vec<String> {
 }
 /// Live entry metas in display order for the desktop surface.
 fn desktop_metas(shell: &Shell) -> Vec<IconMeta> {
-    let mut metas: Vec<IconMeta> = DESKTOP_ICONS
-        .iter()
-        .map(|(_name, id)| IconMeta {
-            name: (*id).to_string(),
-            kind_rank: 1,
-            modified_unix: 0,
-            size_bytes: 0,
-        })
-        .collect();
-    metas.extend(shell.desktop_entries.iter().map(|e| IconMeta {
-        name: e.name.clone(),
-        kind_rank: if e.is_dir() { 0 } else { 1 },
-        modified_unix: e.modified,
-        size_bytes: e.size,
-    }));
-    metas
+    shared_desktop_metas(
+        shell
+            .desktop_entries
+            .iter()
+            .map(|e| IconMeta {
+                name: e.name.clone(),
+                kind_rank: if e.is_dir() { 0 } else { 1 },
+                modified_unix: e.modified,
+                size_bytes: e.size,
+            })
+            .collect(),
+    )
+}
+
+/// Track a launched/seeded window through the shared
+/// WindowSurface apply path (no DerefMut bypass).
+fn track_window(
+    workspaces: &mut WindowSurface,
+    id: u64,
+    title: &str,
+    app: &str,
+    workspace: Option<usize>,
+) {
+    let _ = workspaces.apply(
+        WindowAction::AddWindow {
+            id,
+            title: title.to_string(),
+            app: app.to_string(),
+            workspace,
+        },
+        false,
+    );
 }
 fn desktop_cols(w: f32) -> u16 {
-    let s = desktop_cell_scale();
-    (((w - 14.0 * s) / (96.0 * s)).floor() as i32).clamp(1, 64) as u16
+    desktop_grid(w, 800.0, 0.0, desktop_cell_scale()).0
 }
 /// Resolved display cells through the shared desktop surface
 /// (auto-arrange repacks; snap/free keep saved positions).
@@ -9757,6 +9776,87 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             }
         }
     }
+    // Settings change history: searching "history" opens the
+    // journal panel (opaque card in every theme, sensitive
+    // values were never journaled). Undo/redo run through
+    // settings.undo_change/redo_change on the agent bus.
+    if shell.settings_query.trim().eq_ignore_ascii_case("history") {
+        let card = Rect::new(
+            lay.detail_x,
+            lay.search.bottom() + 16.0,
+            (panel.right() - lay.detail_x - 24.0).max(320.0),
+            118.0 + shell.settings_journal.entries().len().min(7) as f32 * 28.0,
+        );
+        p.shadow(
+            card,
+            14.0,
+            Point::new(0.0, 6.0),
+            16.0,
+            Color::BLACK.with_alpha(80),
+        );
+        p.rounded_rect(card, 14.0, pal.card);
+        p.border(card, 14.0, 1.0, pal.border);
+        text.draw(
+            p,
+            shell.locale.t("settings_history"),
+            card.x() + 20.0,
+            card.y() + 34.0,
+            17.0,
+            pal.text,
+        );
+        let state = format!(
+            "{}: {}   {}: {}",
+            shell.locale.t("undo"),
+            if shell.settings_journal.can_undo() {
+                "settings.undo_change"
+            } else {
+                "-"
+            },
+            shell.locale.t("redo"),
+            if shell.settings_journal.can_redo() {
+                "settings.redo_change"
+            } else {
+                "-"
+            },
+        );
+        text.draw(
+            p,
+            &text.fit(&state, 12.5, card.width() - 40.0),
+            card.x() + 20.0,
+            card.y() + 58.0,
+            12.5,
+            pal.muted,
+        );
+        let entries: Vec<_> = shell
+            .settings_journal
+            .entries()
+            .iter()
+            .rev()
+            .take(7)
+            .collect();
+        if entries.is_empty() {
+            text.draw(
+                p,
+                shell.locale.t("no_changes"),
+                card.x() + 20.0,
+                card.y() + 96.0,
+                14.0,
+                pal.muted,
+            );
+        }
+        for (i, e) in entries.iter().enumerate() {
+            let y = card.y() + 92.0 + i as f32 * 28.0;
+            let line = format!("#{} [{}] {}", e.seq, e.source.as_str(), e.describe());
+            text.draw(
+                p,
+                &text.fit(&line, 13.5, card.width() - 40.0),
+                card.x() + 20.0,
+                y,
+                13.5,
+                pal.text,
+            );
+        }
+    }
     let hint = if shell.status.is_empty() {
         "Type to search - scroll or PgUp/PgDn - Up/Down category - R resets - saved locally"
             .to_string()
@@ -13857,15 +13957,18 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 &desktop::desktop_dir(),
                 crabby_shell::desktop::SortMode::Name,
             );
-            let metas: Vec<IconMeta> = entries
-                .iter()
-                .map(|e| IconMeta {
-                    name: e.name.clone(),
-                    kind_rank: if e.is_dir() { 0 } else { 1 },
-                    modified_unix: e.modified,
-                    size_bytes: e.size,
-                })
-                .collect();
+            // Suite icons + files, same metas as GUI/bus.
+            let metas = shared_desktop_metas(
+                entries
+                    .iter()
+                    .map(|e| IconMeta {
+                        name: e.name.clone(),
+                        kind_rank: if e.is_dir() { 0 } else { 1 },
+                        modified_unix: e.modified,
+                        size_bytes: e.size,
+                    })
+                    .collect(),
+            );
             let (op_name, value) = match (*op, rest) {
                 ("sort", [v]) => ("sort", *v),
                 ("mode", [v]) => ("set_mode", *v),
@@ -13878,8 +13981,23 @@ fn surfaces_cli(args: &[String]) -> i32 {
                     return 2;
                 }
             };
+            // Grid from stored resolution/scale, GUI geometry.
+            let settings = Settings::load();
+            let (vw, vh) = settings
+                .display_resolution
+                .split_once('x')
+                .and_then(|(w, h)| {
+                    Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+                })
+                .filter(|(w, h)| (320.0..=16384.0).contains(w) && (240.0..=16384.0).contains(h))
+                .unwrap_or((1920.0, 1080.0));
+            let scale = (f32::from(settings.ui_scale_pct.max(1)) / 100.0
+                * f32::from(settings.icon_scale_pct.max(1))
+                / 100.0)
+                .clamp(0.75, 1.35);
+            let (cols, rows) = desktop_grid(vw, vh, 56.0, scale);
             let action = match crabby_shell::agent::AgentApi::parse_desktop_action(
-                op_name, value, metas, 12, 8,
+                op_name, value, metas, cols, rows,
             ) {
                 Ok(a) => a,
                 Err(e) => {
@@ -14189,27 +14307,47 @@ fn main() {
             shell.calc.press(k);
         }
         // QA seed: workspaces + Alt-Tab + toast with actions.
-        shell
+        track_window(
+            &mut shell.workspaces,
+            1,
+            "Files - Documents",
+            "crabbyfiles",
+            Some(0),
+        );
+        track_window(&mut shell.workspaces, 2, "Terminal", "xterm", Some(0));
+        track_window(
+            &mut shell.workspaces,
+            3,
+            "Browser - CrabbyFiles",
+            "firefox",
+            Some(1),
+        );
+        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
+        let _ = shell
             .workspaces
-            .add_window(1, "Files - Documents", "crabbyfiles", Some(0));
-        shell.workspaces.add_window(2, "Terminal", "xterm", Some(0));
-        shell
-            .workspaces
-            .add_window(3, "Browser - CrabbyFiles", "firefox", Some(1));
-        shell.workspaces.focus(1);
-        shell.workspaces.set_urgent(3);
+            .apply(WindowAction::SetUrgent { id: 3 }, false);
         if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("alttab") {
             // Richer strip seed: same-app pair, minimized and
             // urgent windows, sticky window, second workspace.
-            shell
+            track_window(
+                &mut shell.workspaces,
+                4,
+                "Files - Downloads",
+                "crabbyfiles",
+                Some(0),
+            );
+            track_window(&mut shell.workspaces, 5, "Mail - Inbox", "mail", None);
+            track_window(
+                &mut shell.workspaces,
+                6,
+                "Notes - Release plan",
+                "editor",
+                Some(1),
+            );
+            let _ = shell
                 .workspaces
-                .add_window(4, "Files - Downloads", "crabbyfiles", Some(0));
-            shell.workspaces.add_window(5, "Mail - Inbox", "mail", None);
-            shell
-                .workspaces
-                .add_window(6, "Notes - Release plan", "editor", Some(1));
-            shell.workspaces.set_minimized(6, true);
-            shell.workspaces.focus(1);
+                .apply(WindowAction::Minimize { id: 6 }, false);
+            let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
             shell.begin_switcher(false, false, None);
             if let Ok(filter) = std::env::var("CRABBY_SWITCHER_FILTER") {
                 for c in filter.chars() {
@@ -15824,16 +15962,22 @@ mod layout_tests {
     #[test]
     fn switcher_strip_wiring_intents_and_chips() {
         let mut shell = Shell::new(View::Desktop);
-        shell
-            .workspaces
-            .add_window(1, "Files - Home", "crabbyfiles", Some(0));
-        shell
-            .workspaces
-            .add_window(2, "Terminal", "terminal", Some(0));
-        shell
-            .workspaces
-            .add_window(3, "Files - Downloads", "crabbyfiles", Some(0));
-        shell.workspaces.focus(1);
+        track_window(
+            &mut shell.workspaces,
+            1,
+            "Files - Home",
+            "crabbyfiles",
+            Some(0),
+        );
+        track_window(&mut shell.workspaces, 2, "Terminal", "terminal", Some(0));
+        track_window(
+            &mut shell.workspaces,
+            3,
+            "Files - Downloads",
+            "crabbyfiles",
+            Some(0),
+        );
+        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");
         assert!(session.strip_shown());
@@ -15871,9 +16015,9 @@ mod layout_tests {
     #[test]
     fn multitasking_prefs_drive_switcher() {
         let mut shell = Shell::new(View::Desktop);
-        shell.workspaces.add_window(1, "Zeta", "beta", Some(0));
-        shell.workspaces.add_window(2, "Alpha", "alpha", Some(0));
-        shell.workspaces.focus(1);
+        track_window(&mut shell.workspaces, 1, "Zeta", "beta", Some(0));
+        track_window(&mut shell.workspaces, 2, "Alpha", "alpha", Some(0));
+        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
         // Thumbnails off + alphabetical + no wrap, as stored
         // by Settings overrides.
         shell.alt_tab_prefs = AltTabPrefs {
@@ -15946,14 +16090,10 @@ mod layout_tests {
     #[test]
     fn external_edit_resizes_open_strip_live() {
         let mut shell = Shell::new(View::Desktop);
-        shell
-            .workspaces
-            .add_window(1, "Files", "crabbyfiles", Some(0));
-        shell
-            .workspaces
-            .add_window(2, "Terminal", "terminal", Some(0));
-        shell.workspaces.add_window(3, "Mail", "mail", Some(0));
-        shell.workspaces.focus(1);
+        track_window(&mut shell.workspaces, 1, "Files", "crabbyfiles", Some(0));
+        track_window(&mut shell.workspaces, 2, "Terminal", "terminal", Some(0));
+        track_window(&mut shell.workspaces, 3, "Mail", "mail", Some(0));
+        let _ = shell.workspaces.apply(WindowAction::Focus { id: 1 }, false);
         shell.viewport_w = 1280.0;
         shell.begin_switcher(false, false, None);
         let session = shell.alt_tab.as_ref().expect("strip open");

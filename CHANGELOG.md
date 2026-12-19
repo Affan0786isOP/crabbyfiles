@@ -7,6 +7,46 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell surfaces shared-model: wm/desktop parity, lock enforcement, settings journal (2026-12-19)
+- **One window model, no bypass**: `WindowSurface` loses
+  `DerefMut` and its public manager field; launch/seed/
+  Alt-Tab/workspace writes all go through
+  `WindowAction::AddWindow`/apply with persistence.
+  `wm.*` live registration now attaches the same persisted
+  window-session file as `shell.window_*` and the GUI
+  (reload before each call, bounded commit after each
+  mutation), instead of an empty adapter-local model;
+  `shell.window_state/apply`, desktop and lock verbs likewise
+  reload shared stores before reading/writing. Model-only
+  close stays refused on `wm.close` / Partial on
+  `shell.window_apply` (no compositor channel).
+- **Desktop grid/metas parity**: suite icons, metas
+  construction (suite first, colliding file shadowed,
+  512 bound) and viewport grid geometry are single shared
+  functions in `shell_surfaces`; GUI, agent bus and CLI all
+  use them. The bus/CLI no longer scan files only or assume
+  a fixed 12x8 grid (stored resolution + UI/icon scale).
+- **Lock/login policy enforcement**: new
+  `crabby-auth::lock_policy` reads the shell
+  `lock-policy.txt` fail-closed (exact header or restrictive
+  defaults; bounded read; corrupt fields default safe).
+  crabby-lock applies idle/lock-on-sleep/preview-privacy/
+  media visibility and lockout backoff from it; crabby-login
+  applies the lockout backoff. No credential/unlock/sign-in
+  verb was added and none exists on the agent bus.
+- **Settings change journal wired** (was model-only):
+  agent set/reset/import record into the journal (sensitive
+  values never stored), persisted atomically 0600 in live
+  mode; `settings.history` returns journal entries plus
+  can-undo/can-redo, and new host-confirmed
+  `settings.undo_change`/`redo_change` re-validate through
+  the settings set path (redacted changes skipped, never
+  guessed). Catalog pin 719 to 721. Settings search
+  "history" shows the journal panel (opaque card, Chrome
+  strings in en/fr/es/de/ar).
+- Lock-policy and journal stores now save through the
+  shared atomic-replace 0600 writer.
+
 ### Shell surfaces next: Start drag/rename/letter-jump, desktop/lock/window surfaces (2026-12-19)
 - **Start closes its shell-next10 GUI gaps**: folder rename
   text entry (Enter commits, Esc cancels, through

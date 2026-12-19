@@ -1023,7 +1023,9 @@ fn profile_plan_json(plan: &crabby_shell::settings_migration::ProfileMigrationPl
 /// scan (host-side, agent arguments never supply names).
 fn desktop_metas() -> Vec<crabby_shell::desktop_icon_layout::IconMeta> {
     use crabby_shell::desktop::{scan_desktop, SortMode};
-    scan_desktop(&crabby_shell::desktop::desktop_dir(), SortMode::Name)
+    // Same metas the GUI resolves: suite icons first, then the
+    // real desktop folder (shared shell_surfaces constructor).
+    let files = scan_desktop(&crabby_shell::desktop::desktop_dir(), SortMode::Name)
         .into_iter()
         .map(|e| crabby_shell::desktop_icon_layout::IconMeta {
             kind_rank: if e.is_dir() { 0 } else { 1 },
@@ -1031,7 +1033,28 @@ fn desktop_metas() -> Vec<crabby_shell::desktop_icon_layout::IconMeta> {
             size_bytes: e.size,
             name: e.name,
         })
-        .collect()
+        .collect();
+    crabby_shell::shell_surfaces::desktop_metas(files)
+}
+
+/// Desktop grid for the bus: derived from the stored display
+/// resolution + UI/icon scale through the same geometry the
+/// GUI uses, instead of a fixed 12x8. No stored resolution
+/// falls back to the WM model's primary-display size
+/// (1920x1080), named in the verb outcome by the caller.
+fn desktop_grid() -> (u16, u16) {
+    let settings = crabby_shell::settings::Settings::load();
+    let (w, h) = settings
+        .display_resolution
+        .split_once('x')
+        .and_then(|(w, h)| Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?)))
+        .filter(|(w, h)| (320.0..=16384.0).contains(w) && (240.0..=16384.0).contains(h))
+        .unwrap_or((1920.0, 1080.0));
+    let scale = (f32::from(settings.ui_scale_pct.max(1)) / 100.0
+        * f32::from(settings.icon_scale_pct.max(1))
+        / 100.0)
+        .clamp(0.75, 1.35);
+    crabby_shell::shell_surfaces::desktop_grid(w, h, 56.0, scale)
 }
 
 /// Today's agenda events from the real Calendar store
@@ -2765,12 +2788,13 @@ impl SemanticApp for ShellApp {
                 // Host scans the real desktop folder; the agent
                 // supplies only the op, never the entry set.
                 let metas = desktop_metas();
+                let (cols, rows) = desktop_grid();
                 let action = crabby_shell::agent::AgentApi::parse_desktop_action(
                     arg_str(args, "op")?,
                     opt_str(args, "value").unwrap_or(""),
                     metas,
-                    12,
-                    8,
+                    cols,
+                    rows,
                 )
                 .map_err(err)?;
                 let out = self
@@ -2927,6 +2951,13 @@ impl SemanticApp for ShellApp {
 pub struct SettingsApp {
     api: crabby_shell::settings::AgentApi,
     persist: bool,
+    /// Settings change journal (previously model-only):
+    /// every set/reset/import/undo through this adapter is
+    /// recorded with sensitive values withheld, persisted
+    /// atomically beside the shell stores in live mode, and
+    /// drives settings.history/undo_change/redo_change.
+    journal: crabby_shell::settings_change_history::SettingsJournal,
+    journal_path: Option<std::path::PathBuf>,
 }
 
 impl SettingsApp {
@@ -2938,6 +2969,8 @@ impl SettingsApp {
         SettingsApp {
             api,
             persist: false,
+            journal: crabby_shell::settings_change_history::SettingsJournal::new(),
+            journal_path: None,
         }
     }
 
@@ -2950,7 +2983,28 @@ impl SettingsApp {
     pub fn live_persisting() -> SettingsApp {
         let mut app = SettingsApp::live();
         app.persist = true;
+        let path = crabby_shell::settings_change_history::journal_path(&crabby_shell::data_dir());
+        app.journal = crabby_shell::settings_change_history::SettingsJournal::load_from(&path);
+        app.journal_path = Some(path);
         app
+    }
+
+    fn record_journal(
+        &mut self,
+        key: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        source: crabby_shell::settings_change_history::ChangeSource,
+        now: i64,
+    ) {
+        // No-op/invalid records are refused by the journal;
+        // a journal failure never undoes the settings write,
+        // it is surfaced by history simply not growing.
+        if self.journal.record(key, old, new, source, now).is_ok() {
+            if let Some(path) = &self.journal_path {
+                let _ = self.journal.save_to(path);
+            }
+        }
     }
 
     /// Live stored settings + system snapshot. Writes still
@@ -3002,6 +3056,8 @@ impl SemanticApp for SettingsApp {
             desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
             desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys) without writing", false, false, schema(&[("text", "string", true)])),
             desc("settings", "import", "Apply a validated settings import as a merge; sensitive keys refused; host confirmation required", true, true, schema(&[("text", "string", true)])),
+            desc("settings", "undo_change", "Undo the latest journaled settings change through the validated set path; sensitive (redacted) changes are skipped and reported, never guessed", true, true, schema(&[])),
+            desc("settings", "redo_change", "Redo the latest undone journaled settings change through the validated set path", true, true, schema(&[])),
         ]
     }
 
@@ -3034,7 +3090,7 @@ impl SemanticApp for SettingsApp {
         action: &str,
         args: &Json,
         confirmed: bool,
-        _now: i64,
+        now: i64,
     ) -> Result<CallOutcome, BusError> {
         guard_args(args)?;
         match action {
@@ -3072,10 +3128,15 @@ impl SemanticApp for SettingsApp {
             "set" => {
                 let id = arg_str(args, "id")?.to_string();
                 let previous = self.api.get(&id).map(|d| d.value).unwrap_or_default();
-                let (effect, status) = self
-                    .api
-                    .set(&id, arg_str(args, "value")?, confirmed)
-                    .map_err(err)?;
+                let value = arg_str(args, "value")?.to_string();
+                let (effect, status) = self.api.set(&id, &value, confirmed).map_err(err)?;
+                self.record_journal(
+                    &id,
+                    Some(&previous),
+                    Some(&value),
+                    crabby_shell::settings_change_history::ChangeSource::Agent,
+                    now,
+                );
                 let undo = UndoToken {
                     description: format!("restore {id} to {previous:?}"),
                     payload: Json::obj(vec![("id", Json::s(&id)), ("previous", Json::s(previous))]),
@@ -3094,10 +3155,18 @@ impl SemanticApp for SettingsApp {
                 read(Json::obj(vec![("plan", Json::s(plan))]))
             }
             "reset" => {
+                let target = opt_str(args, "target").unwrap_or("all").to_string();
                 let status = self
                     .api
                     .reset(opt_str(args, "target"), confirmed)
                     .map_err(err)?;
+                self.record_journal(
+                    "settings.reset",
+                    None,
+                    Some(&target),
+                    crabby_shell::settings_change_history::ChangeSource::Reset,
+                    now,
+                );
                 mutated(
                     Json::obj(vec![("status", Json::s(status))]),
                     "no undo for reset",
@@ -3145,21 +3214,43 @@ impl SemanticApp for SettingsApp {
             }
             "history" => {
                 let limit = opt_u64(args, "limit").unwrap_or(20).min(200) as usize;
-                read(Json::obj(vec![(
-                    "entries",
-                    Json::Arr(
-                        crabby_shell::settings_bundle::recent_history(limit)
-                            .iter()
-                            .map(|e| {
-                                Json::obj(vec![
-                                    ("unix_secs", Json::Num(e.unix_secs as f64)),
-                                    ("id", Json::s(&e.id)),
-                                    ("value", Json::s(&e.value)),
-                                ])
-                            })
-                            .collect(),
+                let journal: Vec<Json> = self
+                    .journal
+                    .entries()
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("seq", Json::Num(e.seq as f64)),
+                            ("unix_secs", Json::Num(e.at_unix as f64)),
+                            ("id", Json::s(&e.key)),
+                            ("change", Json::s(e.describe())),
+                            ("source", Json::s(e.source.as_str())),
+                            ("redacted", Json::Bool(e.redacted)),
+                        ])
+                    })
+                    .collect();
+                read(Json::obj(vec![
+                    ("journal", Json::Arr(journal)),
+                    ("can_undo", Json::Bool(self.journal.can_undo())),
+                    ("can_redo", Json::Bool(self.journal.can_redo())),
+                    (
+                        "entries",
+                        Json::Arr(
+                            crabby_shell::settings_bundle::recent_history(limit)
+                                .iter()
+                                .map(|e| {
+                                    Json::obj(vec![
+                                        ("unix_secs", Json::Num(e.unix_secs as f64)),
+                                        ("id", Json::s(&e.id)),
+                                        ("value", Json::s(&e.value)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
                     ),
-                )]))
+                ]))
             }
             "export" => {
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
@@ -3199,6 +3290,13 @@ impl SemanticApp for SettingsApp {
                     "settings.import",
                     &format!("{} keys (agent)", preview.changed.len()),
                 );
+                self.record_journal(
+                    "settings.import",
+                    None,
+                    Some(&format!("{} keys", preview.changed.len())),
+                    crabby_shell::settings_change_history::ChangeSource::Import,
+                    now,
+                );
                 mutated(
                     Json::obj(vec![
                         ("changed", Json::Num(preview.changed.len() as f64)),
@@ -3206,6 +3304,55 @@ impl SemanticApp for SettingsApp {
                     ]),
                     "no undo for import; re-import the previous export",
                 )
+            }
+            "undo_change" | "redo_change" => {
+                if !confirmed {
+                    return Err(err(format!("settings.{action} requires host confirmation")));
+                }
+                let step = if action == "undo_change" {
+                    self.journal.undo()
+                } else {
+                    self.journal.redo()
+                };
+                let Some((id, value)) = step else {
+                    return Ok(mutated(
+                        Json::obj(vec![
+                            ("status", Json::s("nothing to undo or redo (redacted changes are skipped, never guessed)")),
+                            ("can_undo", Json::Bool(self.journal.can_undo())),
+                            ("can_redo", Json::Bool(self.journal.can_redo())),
+                        ]),
+                        "journal unchanged",
+                    )?);
+                };
+                // Re-validate through the settings set path; a
+                // crafted journal cannot smuggle an invalid or
+                // sensitive value past it. On refusal, restore
+                // the journal cursor so state stays honest.
+                match self.api.set(&id, value.as_deref().unwrap_or(""), true) {
+                    Ok((effect, status)) => {
+                        if let Some(path) = &self.journal_path {
+                            let _ = self.journal.save_to(path);
+                        }
+                        mutated(
+                            Json::obj(vec![
+                                ("id", Json::s(&id)),
+                                ("status", Json::s(status)),
+                                ("effect", Json::s(format!("{effect:?}"))),
+                                ("can_undo", Json::Bool(self.journal.can_undo())),
+                                ("can_redo", Json::Bool(self.journal.can_redo())),
+                            ]),
+                            "redo_change reapplies it",
+                        )
+                    }
+                    Err(e) => {
+                        if action == "undo_change" {
+                            let _ = self.journal.redo();
+                        } else {
+                            let _ = self.journal.undo();
+                        }
+                        Err(err(e))
+                    }
+                }
             }
             "audit" => read(Json::obj(vec![(
                 "entries",
@@ -5886,24 +6033,69 @@ impl SemanticApp for WidgetsApp {
 
 pub struct WmApp {
     api: crabby_wm::agent::AgentApi,
+    /// Shared persisted shell session (same window-session file
+    /// `shell.window_*` and the GUI use). `None` only for the
+    /// hermetic empty adapter; live registration always
+    /// attaches it, reloading before each call and committing
+    /// after each mutation so wm.* and shell.window_* observe
+    /// one model, never two diverging copies.
+    surface: Option<crabby_shell::shell_surfaces::WindowSurface>,
 }
 
 impl WmApp {
     pub fn new(api: crabby_wm::agent::AgentApi) -> WmApp {
-        WmApp { api }
+        WmApp { api, surface: None }
     }
-    /// Model WM (one workspace/monitor, no windows). Close stays
-    /// off: it is a separate permission the host must enable by
-    /// constructing the adapter with `can_close: true`.
+    fn permissions() -> crabby_wm::agent::AgentPermissions {
+        crabby_wm::agent::AgentPermissions {
+            can_read: true,
+            can_control: true,
+            // Close stays off: no compositor channel, so a
+            // model-only close must not masquerade as closing
+            // the real window (shell.window_apply reports it
+            // Partial instead).
+            can_close: false,
+        }
+    }
+    /// Adapter over a shared WindowSurface (live host / tests).
+    pub fn from_surface(surface: crabby_shell::shell_surfaces::WindowSurface) -> WmApp {
+        let wm = surface.manager().wm().clone();
+        WmApp {
+            api: crabby_wm::agent::AgentApi::new(wm, Self::permissions()),
+            surface: Some(surface),
+        }
+    }
+    /// Live host wiring: the persisted shell window session
+    /// under the shell data dir.
+    pub fn live() -> WmApp {
+        WmApp::from_surface(crabby_shell::shell_surfaces::WindowSurface::load(
+            &crabby_shell::data_dir(),
+        ))
+    }
+    /// Model WM (one workspace/monitor, no windows), hermetic
+    /// for tests/catalog counting only.
     pub fn empty() -> WmApp {
         WmApp::new(crabby_wm::agent::AgentApi::new(
             crabby_wm::model::Wm::new(),
-            crabby_wm::agent::AgentPermissions {
-                can_read: true,
-                can_control: true,
-                can_close: false,
-            },
+            Self::permissions(),
         ))
+    }
+    fn sync_in(&mut self) {
+        if let Some(surface) = &mut self.surface {
+            surface.reload();
+            self.api.wm = surface.manager().wm().clone();
+        }
+    }
+    fn sync_out(&mut self) -> Result<(), BusError> {
+        if let Some(surface) = &mut self.surface {
+            let out = surface.commit_wm(self.api.wm.clone());
+            if out.status == crabby_shell::shell_surfaces::SurfaceStatus::Refused {
+                return Err(BusError::Failed {
+                    reason: out.message,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -5961,6 +6153,29 @@ impl SemanticApp for WmApp {
             .collect()
     }
     fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        self.sync_in();
+        let outcome = self.call_inner(action, args, confirmed, now)?;
+        if !matches!(action, "list_windows" | "list_workspaces" | "list_monitors") {
+            self.sync_out()?;
+        }
+        Ok(outcome)
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        self.sync_in();
+        let out = self.undo_inner(token, now)?;
+        self.sync_out()?;
+        Ok(out)
+    }
+}
+
+impl WmApp {
+    fn call_inner(
         &mut self,
         action: &str,
         args: &Json,
@@ -6253,7 +6468,7 @@ impl SemanticApp for WmApp {
             other => Err(unknown("wm", other)),
         }
     }
-    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+    fn undo_inner(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         let num = |key: &str| arg_u64(&token.payload, key);
         match token.payload.get("op").and_then(Json::as_str) {
             Some("focus") => {
@@ -7946,7 +8161,7 @@ pub fn register_shell_suite_live(registry: &mut Registry, actor: &str, search: &
     registry.register(Box::new(QuickSettingsApp::empty()));
     registry.register(Box::new(LauncherApp::suite()));
     registry.register(Box::new(WidgetsApp::empty()));
-    registry.register(Box::new(WmApp::empty()));
+    registry.register(Box::new(WmApp::live()));
 }
 
 /// Host scope for the search adapter: file roots the host
@@ -8275,6 +8490,154 @@ mod tests {
             .unwrap();
         assert!(got.to_string_compact().contains("\"sensitive\":true"));
         assert!(got.to_string_compact().contains("\"value\":\"on\""));
+    }
+
+    #[test]
+    fn wm_and_shell_window_share_one_persisted_model() {
+        use crabby_shell::shell_surfaces::{WindowAction, WindowSurface};
+        let dir = std::env::temp_dir().join(format!("crabby-wm-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Seed through the shell surface (GUI launch path).
+        let mut seed = WindowSurface::load(&dir);
+        seed.apply(
+            WindowAction::AddWindow {
+                id: 11,
+                title: "Files".into(),
+                app: "crabbyfiles".into(),
+                workspace: Some(0),
+            },
+            false,
+        );
+        drop(seed);
+        let mut registry = Registry::new();
+        registry.register(Box::new(WmApp::from_surface(WindowSurface::load(&dir))));
+        registry.grant("wm.*");
+        registry.set_trust_client_confirmation(true);
+        let listed = registry
+            .call(
+                "agent",
+                "wm.list_windows",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(listed.contains("Files"), "{listed}");
+        // wm.* mutation commits back to the shared session.
+        registry
+            .call(
+                "agent",
+                "wm.set_state",
+                &Json::obj(vec![
+                    ("id", Json::Num(11.0)),
+                    ("state", Json::s("minimized")),
+                ]),
+                CallOptions {
+                    dry_run: false,
+                    confirmed: true,
+                },
+                2,
+            )
+            .unwrap();
+        let surface = WindowSurface::load(&dir);
+        assert!(surface.get(11).unwrap().minimized);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_journal_undo_redo_through_registry() {
+        let mut registry = registry_with("settings.*");
+        registry.set_trust_client_confirmation(true);
+        let confirmed = CallOptions {
+            dry_run: false,
+            confirmed: true,
+        };
+        let before = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("display.night_light"))]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap()
+            .to_string_compact();
+        let target = if before.contains("\"value\":\"on\"") {
+            "off"
+        } else {
+            "on"
+        };
+        registry
+            .call(
+                "agent",
+                "settings.set",
+                &Json::obj(vec![
+                    ("id", Json::s("display.night_light")),
+                    ("value", Json::s(target)),
+                ]),
+                confirmed,
+                2,
+            )
+            .unwrap();
+        let history = registry
+            .call(
+                "agent",
+                "settings.history",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                3,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(history.contains("display.night_light"), "{history}");
+        assert!(history.contains("\"can_undo\":true"), "{history}");
+        registry
+            .call(
+                "agent",
+                "settings.undo_change",
+                &Json::obj(vec![]),
+                confirmed,
+                4,
+            )
+            .unwrap();
+        let after_undo = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("display.night_light"))]),
+                CallOptions::default(),
+                5,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert_eq!(
+            after_undo.contains("\"value\":\"on\""),
+            before.contains("\"value\":\"on\"")
+        );
+        registry
+            .call(
+                "agent",
+                "settings.redo_change",
+                &Json::obj(vec![]),
+                confirmed,
+                6,
+            )
+            .unwrap();
+        let after_redo = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("display.night_light"))]),
+                CallOptions::default(),
+                7,
+            )
+            .unwrap()
+            .to_string_compact();
+        assert!(
+            after_redo.contains(&format!("\"value\":\"{target}\"")),
+            "{after_redo}"
+        );
     }
 
     #[test]

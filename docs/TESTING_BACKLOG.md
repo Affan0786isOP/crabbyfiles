@@ -2304,3 +2304,28 @@ app, the testing still owed before the app can be called done.
       then); DND schedule and tomorrow-morning snooze across
       a real DST transition; screen-reader and native-speaker
       i18n pass for the new Chrome strings; high-DPI renders
+
+## Shell shared-model (2026-12-19, chief/shell-next12)
+- [x] Offline unit tests (j1, debuginfo=0 after OOM/quota at
+      j2): crabby-auth lock_policy 2 passed; crabby-shell
+      shell_surfaces+chrome 14 passed; crabby-agent wm/shell
+      shared model, settings journal undo/redo, shell subset
+      no lock/login verb, catalog pin 721 (4 passed across
+      two runs; journal test uses a non-sensitive toggle
+      because sensitive changes are redacted and skipped)
+- [x] Headless Light/Dark/Glass renders visually verified:
+      Settings change-history panel (redacted entry shown as
+      value hidden) and lock-policy enforced preview
+      (notifications hidden, media hidden, 5-minute idle);
+      6 shots, gallery 2175 to 2181 exact. CLI smoke in
+      isolated data dir: desktop/lock/windows state reads,
+      unconfirmed desktop sort refused
+- [ ] Real-host proof: wm.* vs shell.window_* coherence in a
+      live shell session; desktop sort/reconcile on real
+      displays at several resolutions/scales; lock policy
+      enforced in a real session (idle/sleep wake, preview
+      redaction, media/widgets, lockout timing) with a real
+      authenticator; settings journal undo/redo against real
+      host backends (rfkill/mimeapps/autostart legs);
+      screen-reader/native-speaker pass for history Chrome
+      strings; high-DPI renders

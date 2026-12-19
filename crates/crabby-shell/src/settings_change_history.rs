@@ -60,6 +60,7 @@ pub enum ChangeSource {
     Import,
     Undo,
     Redo,
+    Agent,
     Reset,
 }
 impl ChangeSource {
@@ -70,6 +71,7 @@ impl ChangeSource {
             ChangeSource::Import => "import",
             ChangeSource::Undo => "undo",
             ChangeSource::Redo => "redo",
+            ChangeSource::Agent => "agent",
             ChangeSource::Reset => "reset",
         }
     }
@@ -80,6 +82,7 @@ impl ChangeSource {
             "import" => Some(ChangeSource::Import),
             "undo" => Some(ChangeSource::Undo),
             "redo" => Some(ChangeSource::Redo),
+            "agent" => Some(ChangeSource::Agent),
             "reset" => Some(ChangeSource::Reset),
             _ => None,
         }
@@ -327,10 +330,8 @@ impl SettingsJournal {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.to_text())
+        // Atomic replace, 0600 on Unix (shared surface store).
+        crate::shell_surfaces::write_atomic(path, &self.to_text())
     }
     pub fn load_from(path: &Path) -> SettingsJournal {
         std::fs::read_to_string(path)

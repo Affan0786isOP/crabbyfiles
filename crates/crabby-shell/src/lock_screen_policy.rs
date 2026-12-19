@@ -314,10 +314,10 @@ impl LockPolicy {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.to_text())
+        // Atomic replace, 0600 on Unix (shared surface store
+        // writer): a crash mid-write never leaves a torn
+        // policy crabby-lock/login would half-trust.
+        crate::shell_surfaces::write_atomic(path, &self.to_text())
     }
     pub fn load_from(path: &Path) -> LockPolicy {
         std::fs::read_to_string(path)

@@ -1901,3 +1901,25 @@ enforcement of the policy file on real sessions, WmApp bus
 adapter still empty-model beside shell.window_*, bus desktop
 grid fixed 12x8 and file-only metas (GUI includes suite
 icons), real-host proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell shared-model, chief lane 5)
+
+Shell-next11's named remaining debt closed: `WmApp` live
+registration attaches the persisted WindowSurface session
+(reload/commit per call) instead of an empty model beside
+`shell.window_*`; `WindowSurface` has no `DerefMut` or public
+manager (launch/add-window is `WindowAction::AddWindow`
+through apply); bus/CLI desktop metas include the suite
+icons and the grid derives from stored resolution/scale via
+shared GUI geometry (no fixed 12x8, no file-only metas);
+crabby-lock/login enforce the shell lock-policy file through
+`crabby-auth::lock_policy` (fail-closed header/defaults,
+preview/media/idle/sleep/lockout; still no credential,
+unlock or sign-in verb anywhere). Model-only audit also
+wired the settings change journal end to end (agent
+set/reset/import record, history + host-confirmed
+undo/redo re-validated, Settings "history" panel, catalog
+719 to 721). Remaining shell debt: real compositor/EWMH
+window effects, real-session lock enforcement (compositor
+grab/PAM/logind), GUI undo/redo buttons for the journal
+(bus verbs exist), real-host proof in TESTING_BACKLOG.
