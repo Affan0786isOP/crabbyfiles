@@ -107,7 +107,10 @@ fn plan_resolves_saved_socket_and_equivalent_command() {
         )),
         "{text}"
     );
-    assert!(text.contains("QEMU binds this socket at VM start"), "{text}");
+    assert!(
+        text.contains("QEMU binds this socket at VM start"),
+        "{text}"
+    );
     assert!(text.contains("dry run; nothing spawned"), "{text}");
     assert!(!fx.socket.exists(), "plan must not create the socket");
     assert!(!fx.marker.exists(), "plan must not spawn a client");
@@ -324,7 +327,14 @@ fn refusals_and_strict_args() {
     // nonexistent registry would be rc1, never rc2.
     let missing_registry = "/nonexistent-crabby-vm-display-registry/vms.txt";
     for args in [
-        vec!["vm", "display", missing_registry, "win", "status", "--execute"],
+        vec![
+            "vm",
+            "display",
+            missing_registry,
+            "win",
+            "status",
+            "--execute",
+        ],
         vec![
             "vm",
             "display",
