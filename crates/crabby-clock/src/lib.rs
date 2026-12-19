@@ -175,6 +175,7 @@ pub mod leap15;
 pub mod leap16;
 pub mod leap17;
 pub mod leap18;
+pub mod leap19;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -538,4 +539,33 @@ pub use leap18::{
     MAX_SPECTRAL_SAMPLES18, MAX_SPECTRAL_WORK18, MAX_TIMED_TRANSITS18, MAX_TRANSITS18,
     MAX_UNIX_MAGNITUDE18, PANCAWARA18, PANCA_NEPTU18, PASARAN18, PAWUKON_DAYS18, SAPTAWARA18,
     SAPTA_NEPTU18, STANDARD_GRAVITY18, TONAL_SIGNS18, WUKU18, XIUH_MONTHS18, YEAR_BEARER_SIGNS18,
+};
+
+pub use leap19::{
+    bp_to_calendar19, calendar_to_bp19, calibrate_radiocarbon19, crossdate19, decay_age19,
+    decay_remaining19, decode_cbor_epoch19, decode_msgpack_timestamp19, encode_cbor_epoch19,
+    encode_msgpack_timestamp19, f14c_from_age_bp19, format_asn1_generalized_time19,
+    format_asn1_utc_time19, format_gtfs_date19, format_gtfs_time19, format_tz_offset19,
+    gleichlaeufigkeit19, glonass_from_unix19, glonass_to_unix19, gnss_convert19, gnss_minus_utc19,
+    gnss_resolve_week19, gnss_scale_seconds19, gnss_truncated_week19, gnss_unix_from_scale19,
+    gnss_unix_from_week_tow19, gnss_week_tow19, gtfs_active_services19, gtfs_departures19,
+    gtfs_frequency_departures19, gtfs_headway_stats19, gtfs_next_departure19,
+    gtfs_service_active19, gtfs_service_days_between19, gtfs_trip_summary19, mean_sensitivity19,
+    parse_asn1_generalized_time19, parse_asn1_utc_time19, parse_gtfs_calendar19,
+    parse_gtfs_calendar_dates19, parse_gtfs_date19, parse_gtfs_frequencies19,
+    parse_gtfs_stop_times19, parse_gtfs_time19, parse_opening_hours19, parse_tz_offset19,
+    parse_tz_source19, pmc_from_f14c19, pointer_years19, radiocarbon_age_bp19, ring_index19,
+    ring_lag1_autocorr19, serial_add19, serial_compare19, serial_is_newer19, soa_timer_issues19,
+    tz_format_abbrev19, tz_offset_at19, tz_resolve_zone19, tz_transitions19, CalibrationPoint19,
+    GnssScale19, GtfsCalendar19, GtfsCalendarDate19, GtfsFrequency19, GtfsStopTime19,
+    OpeningHours19, OpeningRule19, ProtoDuration19, ProtoTimestamp19, RadiocarbonScale19,
+    SoaTimerIssue19, TzLink19, TzOn19, TzRule19, TzRulesRef19, TzSource19, TzTimeSuffix19,
+    TzTransition19, TzUntil19, TzZone19, TzZoneLine19, MAX_CALIBRATION_POINTS19,
+    MAX_CROSSDATE_WORK19, MAX_FREQUENCY_DEPARTURES19, MAX_GTFS_CHARS19, MAX_GTFS_FIELDS19,
+    MAX_GTFS_ID_CHARS19, MAX_GTFS_ROWS19, MAX_GTFS_TIME_SECS19, MAX_NEXT_CHANGE_DAYS19,
+    MAX_OPENING_HOURS_CHARS19, MAX_OPENING_RANGES19, MAX_OPENING_RULES19, MAX_RING_SERIES19,
+    MAX_SERVICE_SPAN_DAYS19, MAX_TZ_COMPILE_YEARS19, MAX_TZ_ENTRIES19, MAX_TZ_SOURCE_CHARS19,
+    MAX_TZ_SOURCE_LINES19, MAX_TZ_TRANSITIONS19, MAX_TZ_ZONE_LINES19, MAX_UNIX_MAGNITUDE19,
+    MAX_WIRE_BYTES19, PROTO_DURATION_MAX19, PROTO_TIMESTAMP_MAX19, PROTO_TIMESTAMP_MIN19,
+    TZ_MAX_YEAR19, TZ_MIN_YEAR19,
 };
