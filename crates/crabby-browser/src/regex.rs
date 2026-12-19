@@ -55,12 +55,18 @@
 //!
 //! A step budget bounds backtracking so a hostile pattern such as
 //! `(a+)+$` on a long non-matching string errors out instead of
-//! hanging the browser (ReDoS guard). One related labeled cap:
-//! more than 64 remaining required empty iterations of a
-//! backreference-containing atom (e.g.
-//! `(?:(?=(a))(?=\1)){100000}`) error instead of recursing once
-//! per iteration; backreference-free atoms are shortcut and
-//! have no such cap.
+//! hanging the browser (ReDoS guard). Related labeled caps, all
+//! honest errors instead of stack-overflow aborts: group nesting
+//! past 64 levels is a compile error; more than 64 remaining
+//! required empty iterations of a backreference-containing atom
+//! (e.g. `(?:(?=(a))(?=\1)){100000}`) error instead of recursing
+//! once per iteration (backreference-free atoms are shortcut);
+//! and live matcher frames past 384 error, which bounds long
+//! concatenations and repetitions of non-trivial atoms.
+//! Single-char/class/literal repetitions (`a+`, `\d+`,
+//! `(?:abc)*`) and literal runs are scanned iteratively, so
+//! they match over arbitrarily long text within the step
+//! budget.
 
 /// Hard backtracking budget per search (labeled limit).
 pub const MAX_REGEX_STEPS: u64 = 2_000_000;
@@ -68,6 +74,24 @@ pub const MAX_REGEX_STEPS: u64 = 2_000_000;
 pub const MAX_PATTERN_CHARS: usize = 4_096;
 /// Capture-group cap.
 pub const MAX_GROUPS: usize = 64;
+/// Group/assertion nesting cap. The parser, the compiled
+/// tree's drop, and the matcher all recurse per nesting
+/// level, so `(?:` repeated to the pattern-length cap would
+/// overflow the stack (process abort) without this.
+pub const MAX_PATTERN_DEPTH: usize = 64;
+/// Live matcher-frame cap. Matching is continuation-passing
+/// recursion: one frame per concatenation atom and per
+/// repetition of a non-trivial atom, so a long concatenation
+/// or `(?:ab)+` over a long string recurses with the input.
+/// Past the cap the search errors honestly (like the step
+/// budget) instead of aborting. Single-char and literal
+/// repetitions are scanned iteratively and never hit this.
+/// 384, not more: matcher frames are large (continuation
+/// closures, capture snapshots), and 512 live frames
+/// overflow a 2 MiB thread stack in debug builds before
+/// the cap trips; the cap must trip first on any thread
+/// the matcher can run on (shell threads included).
+pub const MAX_MATCH_DEPTH: usize = 384;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Match {
@@ -148,6 +172,11 @@ impl Flags {
 enum Node {
     Empty,
     Char(char),
+    /// Run of unquantified literal chars, folded at parse
+    /// time so a long literal pattern is one node (matched
+    /// iteratively) instead of a concatenation thousands of
+    /// matcher frames deep.
+    Literal(Vec<char>),
     AnyChar,
     Class {
         negated: bool,
@@ -228,6 +257,8 @@ struct PatternParser {
     /// literal `k`, including before the named group appears).
     has_named_groups: bool,
     in_class: bool,
+    /// Current group/assertion nesting (see MAX_PATTERN_DEPTH).
+    depth: usize,
 }
 
 impl PatternParser {
@@ -261,13 +292,26 @@ impl PatternParser {
     }
 
     fn parse_concat(&mut self) -> Result<Node, String> {
-        let mut nodes = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
         while let Some(ch) = self.peek() {
             if ch == '|' || ch == ')' {
                 break;
             }
             let atom = self.parse_atom()?;
-            nodes.push(self.parse_quantifier(atom)?);
+            let node = self.parse_quantifier(atom)?;
+            // Fold runs of unquantified literal chars into one
+            // Literal node (see Node::Literal).
+            match node {
+                Node::Char(ch) => match nodes.last_mut() {
+                    Some(Node::Literal(chars)) => chars.push(ch),
+                    Some(Node::Char(first)) => {
+                        let first = *first;
+                        *nodes.last_mut().unwrap() = Node::Literal(vec![first, ch]);
+                    }
+                    _ => nodes.push(Node::Char(ch)),
+                },
+                other => nodes.push(other),
+            }
         }
         match nodes.len() {
             0 => Ok(Node::Empty),
@@ -423,7 +467,15 @@ impl PatternParser {
                     }
                     GroupKind::Capture(self.groups)
                 };
-                let inner = self.parse_alt()?;
+                self.depth += 1;
+                if self.depth > MAX_PATTERN_DEPTH {
+                    return Err(format!(
+                        "pattern nesting exceeds the {MAX_PATTERN_DEPTH}-level Crabby JS regex subset cap"
+                    ));
+                }
+                let inner = self.parse_alt();
+                self.depth -= 1;
+                let inner = inner?;
                 if !self.eat(')') {
                     return Err("unterminated group in pattern".into());
                 }
@@ -826,6 +878,7 @@ impl Regex {
             group_names: Vec::new(),
             has_named_groups,
             in_class: false,
+            depth: 0,
         };
         let mut root = parser.parse_alt()?;
         if parser.pos != parser.chars.len() {
@@ -1043,8 +1096,46 @@ struct Matcher<'a> {
     backward: bool,
 }
 
+thread_local! {
+    /// Live matcher frames on this thread (see MAX_MATCH_DEPTH).
+    /// A counter, not a parameter, because continuations are
+    /// opaque closures; it is restored on every exit path by
+    /// the run/run_repeat wrappers.
+    static MATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn enter_match_frame() -> Result<(), String> {
+    MATCH_DEPTH.with(|depth| {
+        if depth.get() >= MAX_MATCH_DEPTH {
+            return Err(format!(
+                "regex match nesting exceeds the {MAX_MATCH_DEPTH}-frame Crabby JS subset cap"
+            ));
+        }
+        depth.set(depth.get() + 1);
+        Ok(())
+    })
+}
+
+fn leave_match_frame() {
+    MATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+}
+
 impl<'a> Matcher<'a> {
     fn run(
+        &self,
+        node: &'a Node,
+        pos: usize,
+        captures: &mut Vec<Option<(usize, usize)>>,
+        steps: &mut u64,
+        cont: Cont<'a>,
+    ) -> Result<bool, String> {
+        enter_match_frame()?;
+        let out = self.run_inner(node, pos, captures, steps, cont);
+        leave_match_frame();
+        out
+    }
+
+    fn run_inner(
         &self,
         node: &'a Node,
         pos: usize,
@@ -1078,6 +1169,24 @@ impl<'a> Matcher<'a> {
                 }
                 None => false,
             },
+            Node::Literal(chars) => {
+                let len = chars.len();
+                let start = if backward {
+                    match pos.checked_sub(len) {
+                        Some(start) => start,
+                        None => return Ok(false),
+                    }
+                } else if pos + len > text.len() {
+                    return Ok(false);
+                } else {
+                    pos
+                };
+                let equal = chars.iter().enumerate().all(|(i, expected)| {
+                    chars_equal(text[start + i], *expected, flags.ignore_case)
+                });
+                let next = if backward { start } else { pos + len };
+                equal && cont(next, captures, steps)?
+            }
             Node::AnyChar => match consume(pos) {
                 Some((ch, next)) => (flags.dot_all || ch != '\n') && cont(next, captures, steps)?,
                 None => false,
@@ -1166,19 +1275,33 @@ impl<'a> Matcher<'a> {
                 min,
                 max,
                 greedy,
-            } => self.run_repeat(
-                node,
-                *min,
-                *max,
-                *greedy,
-                0,
-                pos,
-                captures,
-                steps,
-                cont,
-                capture_range(node),
-                !contains_backref(node),
-            )?,
+            } => {
+                // Capture-free fixed-width atoms (char, class,
+                // literal) repeat iteratively: the CPS path
+                // recurses once per iteration, so `a+` over a
+                // long string would overflow the stack long
+                // before the step budget trips.
+                if matches!(
+                    node.as_ref(),
+                    Node::Char(_) | Node::AnyChar | Node::Class { .. } | Node::Literal(_)
+                ) {
+                    self.run_repeat_simple(node, *min, *max, *greedy, pos, captures, steps, cont)?
+                } else {
+                    self.run_repeat(
+                        node,
+                        *min,
+                        *max,
+                        *greedy,
+                        0,
+                        pos,
+                        captures,
+                        steps,
+                        cont,
+                        capture_range(node),
+                        !contains_backref(node),
+                    )?
+                }
+            }
             Node::Backref(index) => match captures[*index] {
                 Some((start, end)) => {
                     let len = end - start;
@@ -1294,8 +1417,173 @@ impl<'a> Matcher<'a> {
         self.run(&nodes[node_index], pos, captures, steps, rest)
     }
 
+    /// Iterative repetition of a capture-free fixed-width
+    /// atom (`a+`, `\d{2,}`, `(?:abc)*`): scan the longest
+    /// run once, then offer counts to the continuation in
+    /// greedy (descending) or lazy (ascending) order, which
+    /// is exactly the CPS path's backtracking order for an
+    /// atom whose match at a position is deterministic.
+    /// Steps are charged per scanned char and per count
+    /// offered, keeping the ReDoS budget honest.
+    #[allow(clippy::too_many_arguments)]
+    fn run_repeat_simple(
+        &self,
+        node: &'a Node,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        pos: usize,
+        captures: &mut Vec<Option<(usize, usize)>>,
+        steps: &mut u64,
+        cont: Cont<'a>,
+    ) -> Result<bool, String> {
+        let text = self.text;
+        let flags = self.flags;
+        let width = match node {
+            Node::Literal(chars) => chars.len(),
+            _ => 1,
+        };
+        // Does one iteration match ending/starting at `at`
+        // (forward: atom occupies text[at..at+width];
+        // backward: text[at-width..at])?
+        let iteration_matches = |at: usize| -> bool {
+            let start = if self.backward {
+                match at.checked_sub(width) {
+                    Some(start) => start,
+                    None => return false,
+                }
+            } else {
+                if at + width > text.len() {
+                    return false;
+                }
+                at
+            };
+            match node {
+                Node::Char(expected) => chars_equal(text[start], *expected, flags.ignore_case),
+                Node::AnyChar => flags.dot_all || text[start] != '\n',
+                Node::Class {
+                    negated,
+                    ranges,
+                    kinds,
+                } => {
+                    let ch = text[start];
+                    let mut inside = kinds.iter().any(|kind| kind.matches(ch));
+                    if !inside {
+                        inside = ranges.iter().any(|(lo, hi)| {
+                            (*lo <= ch && ch <= *hi)
+                                || (flags.ignore_case
+                                    && ch
+                                        .to_lowercase()
+                                        .next()
+                                        .is_some_and(|lower| *lo <= lower && lower <= *hi))
+                                || (flags.ignore_case
+                                    && ch
+                                        .to_uppercase()
+                                        .next()
+                                        .is_some_and(|upper| *lo <= upper && upper <= *hi))
+                        });
+                    }
+                    inside != *negated
+                }
+                Node::Literal(chars) => chars.iter().enumerate().all(|(i, expected)| {
+                    chars_equal(text[start + i], *expected, flags.ignore_case)
+                }),
+                _ => false,
+            }
+        };
+        let limit = max.map(|max| max as usize).unwrap_or(usize::MAX);
+        let mut count = 0usize;
+        let mut at = pos;
+        while count < limit && iteration_matches(at) {
+            count += 1;
+            at = if self.backward {
+                at - width
+            } else {
+                at + width
+            };
+        }
+        *steps += count as u64 + 1;
+        if *steps > MAX_REGEX_STEPS {
+            return Err("regex step budget exceeded (Crabby JS subset ReDoS guard)".into());
+        }
+        if count < min as usize {
+            return Ok(false);
+        }
+        let end_for = |n: usize| {
+            if self.backward {
+                pos - n * width
+            } else {
+                pos + n * width
+            }
+        };
+        if greedy {
+            let mut n = count;
+            loop {
+                *steps += 1;
+                if *steps > MAX_REGEX_STEPS {
+                    return Err("regex step budget exceeded (Crabby JS subset ReDoS guard)".into());
+                }
+                if cont(end_for(n), captures, steps)? {
+                    return Ok(true);
+                }
+                if n == min as usize {
+                    return Ok(false);
+                }
+                n -= 1;
+            }
+        } else {
+            let mut n = min as usize;
+            loop {
+                *steps += 1;
+                if *steps > MAX_REGEX_STEPS {
+                    return Err("regex step budget exceeded (Crabby JS subset ReDoS guard)".into());
+                }
+                if cont(end_for(n), captures, steps)? {
+                    return Ok(true);
+                }
+                if n == count {
+                    return Ok(false);
+                }
+                n += 1;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_repeat(
+        &self,
+        node: &'a Node,
+        min: u32,
+        max: Option<u32>,
+        greedy: bool,
+        count: u32,
+        pos: usize,
+        captures: &mut Vec<Option<(usize, usize)>>,
+        steps: &mut u64,
+        cont: Cont<'a>,
+        atom_captures: Option<(usize, usize)>,
+        empty_idempotent: bool,
+    ) -> Result<bool, String> {
+        enter_match_frame()?;
+        let out = self.run_repeat_inner(
+            node,
+            min,
+            max,
+            greedy,
+            count,
+            pos,
+            captures,
+            steps,
+            cont,
+            atom_captures,
+            empty_idempotent,
+        );
+        leave_match_frame();
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_repeat_inner(
         &self,
         node: &'a Node,
         min: u32,
@@ -1930,5 +2218,82 @@ mod tests {
         assert_eq!(m.end, 2);
         let re = Regex::compile("", "").unwrap();
         assert_eq!(re.source, "(?:)");
+    }
+
+    #[test]
+    fn hostile_pattern_nesting_is_a_compile_error_not_a_crash() {
+        // Each of these recursed the parser (and would recurse
+        // the compiled tree's drop) to the pattern-length cap.
+        for pattern in [
+            format!("{}a{}", "(?:".repeat(1300), ")".repeat(1300)),
+            format!("{}a{}", "(?=".repeat(1000), ")".repeat(1000)),
+            format!("{}a{}", "(?:a".repeat(1000), ")".repeat(1000)),
+        ] {
+            let err = Regex::compile(&pattern, "").expect_err("nesting must be rejected");
+            assert!(err.contains("cap"), "{err}");
+        }
+        // Sane nesting still compiles and matches.
+        let ok = format!("{}a{}", "(?:".repeat(40), ")".repeat(40));
+        assert_eq!(find(&ok, "", "a").unwrap().end, 1);
+    }
+
+    #[test]
+    fn long_simple_repeats_and_literals_match_iteratively() {
+        // `a+` over a long run recursed once per char in the
+        // CPS matcher before the iterative fast path.
+        let text = "a".repeat(200_000);
+        let m = find("a+", "", &text).unwrap();
+        assert_eq!((m.start, m.end), (0, 200_000));
+        // Greedy backtracking into the rest of the pattern
+        // still finds the right count.
+        let text = format!("{}b", "a".repeat(50_000));
+        let m = find("a+ab", "", &text).unwrap();
+        assert_eq!(m.end, 50_001);
+        // Lazy expands one count at a time.
+        let m = find("a+?a", "", &text).unwrap();
+        assert_eq!(m.end, 2);
+        // Classes, bounded counts, literal groups, lookbehind.
+        let digits = "7".repeat(100_000);
+        assert_eq!(find(r"\d+", "", &digits).unwrap().end, 100_000);
+        assert_eq!(find("a{3,5}", "", "aaaaaaa").unwrap().end, 5);
+        assert_eq!(find("a{3,5}?", "", "aaaaaaa").unwrap().end, 3);
+        let abc = "abc".repeat(30_000);
+        assert_eq!(find("(?:abc)+", "", &abc).unwrap().end, 90_000);
+        assert_eq!(find("(?<=abc)abc", "", "abcabc").unwrap().start, 3);
+        // Long literal pattern is one folded node.
+        let literal = "x".repeat(4_000);
+        assert_eq!(find(&literal, "", &literal).unwrap().end, 4_000);
+        assert_eq!(find("Hello", "i", "say hELLo there").unwrap().start, 4);
+    }
+
+    #[test]
+    fn long_concat_and_group_repeat_error_instead_of_crashing() {
+        // 300 non-foldable atoms (2 live frames each, past
+        // the 384-frame cap; pattern stays under the
+        // 4096-char compile cap): concatenation recursion is
+        // bounded by the live-frame cap, an honest error.
+        // (Plain `(?:a)` repeats fold into one literal node
+        // and match iteratively instead.)
+        let pattern = "(?:a|b)".repeat(300);
+        let re = Regex::compile(&pattern, "").unwrap();
+        let err = re
+            .find_from(&"a".repeat(300), 0)
+            .expect_err("frame cap must trip");
+        assert!(err.contains("cap"), "{err}");
+        // Repetition of a capturing group recurses per
+        // iteration; same honest error on a long string.
+        let re = Regex::compile("(ab)+", "").unwrap();
+        let err = re
+            .find_from(&"ab".repeat(50_000), 0)
+            .expect_err("frame cap must trip");
+        assert!(err.contains("cap"), "{err}");
+        // Short versions of both still match.
+        assert_eq!(
+            find(&"(?:a)".repeat(100), "", &"a".repeat(100))
+                .unwrap()
+                .end,
+            100
+        );
+        assert_eq!(find("(ab)+", "", &"ab".repeat(100)).unwrap().end, 200);
     }
 }
