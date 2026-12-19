@@ -7,6 +7,44 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Fold-in recount + Remy Leap-12 / compat union landing (2026-12-19)
+- **Shared-file truth recount (chief lane 5 integrator)**:
+  gallery re-measured at **2,163 PNGs** on disk
+  (`screenshots/README.md` header/refs/disk already exact);
+  stale 2,154 claims and duplicated union lines fixed in
+  `README.md`, `docs/ARCHITECTURE.md`,
+  `docs/RELEASE_CHECKLIST.md` and the v0.2.0 draft notes.
+  Agent catalog re-verified at **691 typed actions**
+  (`CATALOG_PIN` in `crates/crabby-agent/src/apps.rs`);
+  `packaging/check-release-facts.py` green (catalog 691,
+  suite 40 rows, 2163 screenshots, 51 crates). Duplicated
+  union sections in this changelog (installer recovery
+  identity re-probe, Tasks Leap-1, Disk Management)
+  de-duplicated; no content dropped.
+- **Remy Leap-12 app depth landed** (PRs #679-#684):
+  Paint (3D LUTs, tone curves, Poisson blending/matting,
+  contours/offset, Delaunay/Voronoi), Text Editor (rope
+  core, patience/histogram diff, bracket repair, phonetic
+  spell, workspace restore planning), Terminal (VT stream
+  reassembler, secret redaction, history-file parser, tmux
+  control-mode model, damage planner), Calculator (BigInt,
+  PDE finite differences, HMM, global optimisation,
+  time-series depth), Clock (full RRULE depth, scheduling
+  optimisation, planetary/eclipse astronomy, multi-zone
+  DST planning, time-series analytics) and Clipboard
+  (markdown, cards, fuzzy search, handoff, schedule),
+  including Glint cross-review fixes (stale-offset/overflow
+  guards, non-ASCII card date-time refusal, i64::MIN bound
+  checks, bounded damage merging/history/redaction spans).
+- **Compat union landing**: 26 push-last Glint branches
+  union-integrated (VM guest/display/network/disk/firmware/
+  resources/shared-folders/TPM/VFIO/Looking Glass status
+  bridges, prefix lifecycle/drive/run/status, profile
+  copy/show, gaming/learn/image status, family-gate and
+  session-services freshness seams, recovery hardening);
+  fixture/status-seam evidence only, live QEMU/hardware
+  proof still owed in `docs/TESTING_BACKLOG.md`.
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,
@@ -133,7 +171,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   loss without live persistence — reported, not
   claimed; real-execution journaling and QEMU/hardware
   recovery proof stay owed.
-### Installer recovery identity re-probe (2026-12-18)
+
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI
   launch now probe live disks read-only and classify the
@@ -1174,7 +1212,7 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
   i18n (`--locale`), manifest copy/limits finalized.
-### Tasks Leap-1 finalization (2026-12-17)
+
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short
   status labels now translated En/Fr/De/Es (was tabs/labels
@@ -1184,7 +1222,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   confirmed, long copy hand-written in the crate README,
   honest Windows/macOS/i18n limits recorded.
 
-### Disk Management bundle (2026-12-17)
+
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
   persisted theme/locale/selected-disk prefs, En/Fr/De/Es label

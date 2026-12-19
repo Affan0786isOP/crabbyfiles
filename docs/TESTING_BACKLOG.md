@@ -2298,3 +2298,20 @@ app, the testing still owed before the app can be called done.
 - [ ] Slow-server cancel latency: single transfer/listing/
       connect cancel lands only when the server answers or
       the core timeout fires, by design
+
+## Fold-in recount + Leap-12 / compat union (2026-12-19, chief lane 5)
+- [x] Release-facts recount offline: gallery 2,163 PNGs on
+      disk, catalog pin 691, 51 crates, suite 40 rows;
+      `packaging/check-release-facts.py` green after fixing
+      stale 2,154 claims / duplicated union lines
+- [ ] Remy Leap-12 surfaces (Paint/Text Editor/Terminal/
+      Calculator/Clock/Clipboard): full offline test suites
+      per crate at end gate, Light/Dark/Glass renders for
+      new UI states, real-input proof on Windows/macOS
+- [ ] Compat union status bridges (VM/prefix/profile/
+      gaming/learn/image): live QEMU guest + real
+      Proton/Wine prefix proof; fixture/status-seam
+      evidence only so far
+- [ ] Agent catalog bus dispatch for every verb counted in
+      the 691 pin (facade-only verbs still owed dispatch
+      tests where noted in `crates/crabby-agent/src/apps.rs`)
