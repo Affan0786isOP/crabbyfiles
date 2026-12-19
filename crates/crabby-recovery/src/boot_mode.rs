@@ -171,7 +171,10 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
                 in_quotes = true;
                 has_cur = true;
             }
-            c if c.is_whitespace() || c == '\0' => {
+            // Kernel splits on ASCII whitespace only; a Unicode
+            // space inside a token must not invent a flag the
+            // kernel never saw.
+            c if matches!(c, ' ' | '\t' | '\r' | '\n' | '\0') => {
                 if has_cur {
                     let tok = std::mem::take(&mut cur);
                     has_cur = false;
@@ -211,7 +214,7 @@ fn parse_cmdline_detailed(input: &str) -> ParsedCmdline {
                 None => (t, None),
             })
             .collect(),
-        truncated_bytes: input.len() > MAX_CMDLINE_BYTES,
+        truncated_bytes: input.chars().nth(MAX_CMDLINE_BYTES).is_some(),
         truncated_tokens,
         unterminated_quote: in_quotes && !stopped,
     }
@@ -237,7 +240,7 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     if parsed.truncated_bytes {
         inconsistent = true;
         findings.push(format!(
-            "command line truncated at {MAX_CMDLINE_BYTES} bytes for classification"
+            "command line truncated at {MAX_CMDLINE_BYTES} chars for classification"
         ));
     }
     if parsed.truncated_tokens {
@@ -254,18 +257,27 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
     let params = parsed.params;
 
     let mut live = false;
+    let mut boot_values: Vec<String> = Vec::new();
     let mut persistence = false;
+    let mut no_persistence = false;
     let mut smoke_values: Vec<String> = Vec::new();
     let mut recovery_values: Vec<String> = Vec::new();
     let mut roots: Vec<String> = Vec::new();
     for (key, value) in &params {
         match key.as_str() {
-            "boot" if value.as_deref() == Some("live") => live = true,
+            "boot" => {
+                if value.as_deref() == Some("live") {
+                    live = true;
+                }
+                boot_values.push(value.clone().unwrap_or_default());
+            }
             "persistence"
             | "persistence-encryption"
             | "persistence-media"
             | "persistence-path"
-            | "persistence-label" => persistence = true,
+            | "persistence-label"
+            | "persistence-read-only" => persistence = true,
+            "nopersistence" => no_persistence = true,
             "crabby.smoke" => smoke_values.push(value.clone().unwrap_or_default()),
             "crabby.recovery" => recovery_values.push(value.clone().unwrap_or_default()),
             "root" => roots.push(value.clone().unwrap_or_default()),
@@ -315,6 +327,21 @@ pub fn boot_status_from_cmdline(input: &str) -> BootStatus {
             "crabby.recovery=1 and crabby.smoke=1 together; a smoke boot is not a recovery session"
                 .into(),
         );
+    }
+    if boot_values.len() > 1 && boot_values.iter().any(|v| Some(v) != boot_values.first()) {
+        inconsistent = true;
+        findings.push(format!(
+            "multiple different boot= values {boot_values:?}; refusing to guess the boot mode"
+        ));
+    }
+    if persistence && no_persistence {
+        inconsistent = true;
+        findings
+            .push("persistence and nopersistence together; refusing to guess the boot mode".into());
+    }
+    if roots.iter().any(|r| r.is_empty()) {
+        inconsistent = true;
+        findings.push("root= with an empty value; refusing to guess the root device".into());
     }
     let root = roots.first().cloned();
     if roots.len() > 1 && roots.iter().any(|r| Some(r) != root.as_ref()) {
@@ -633,5 +660,29 @@ mod tests {
         // A directory is refused, never read.
         assert!(read_cmdline_file(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hostile_audit_tests {
+    use super::*;
+
+    #[test]
+    fn unicode_space_and_conflicts_fail_closed() {
+        // NBSP is not a kernel separator: no recovery flag seen.
+        let st = boot_status_from_cmdline("x\u{a0}crabby.recovery=1");
+        assert_eq!(st.mode, BootMode::Normal);
+        assert_eq!(
+            boot_status_from_cmdline("boot=live boot=install crabby.recovery=1").mode,
+            BootMode::Inconsistent
+        );
+        assert_eq!(
+            boot_status_from_cmdline("persistence nopersistence crabby.recovery=1").mode,
+            BootMode::Inconsistent
+        );
+        assert_eq!(
+            boot_status_from_cmdline("root= crabby.recovery=1").mode,
+            BootMode::Inconsistent
+        );
     }
 }

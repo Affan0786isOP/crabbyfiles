@@ -889,6 +889,26 @@ fn scan_file_outbox(
 /// the file is left in place and an error returned; the
 /// caller still records it sent for this session.
 fn rename_sent_file(path: &Path, transfer_id: u32) -> Result<(), String> {
+    // The outbox scan proved a regular file, but the send
+    // took time: re-prove it before linking. hard_link on a
+    // swapped-in symlink would link the victim's inode as
+    // `<name>.sent` (and rename would move the link), so a
+    // symlinked/non-regular source refuses, untouched.
+    let source = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat sent file {}: {e}", path.display()))?;
+    if source.file_type().is_symlink() || !source.is_file() {
+        return Err(format!(
+            "sent file {} is no longer a regular file; leaving it in place",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    let source_identity = {
+        use std::os::unix::fs::MetadataExt;
+        Some((source.dev(), source.ino()))
+    };
+    #[cfg(not(unix))]
+    let source_identity: Option<(u64, u64)> = None;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -897,6 +917,29 @@ fn rename_sent_file(path: &Path, transfer_id: u32) -> Result<(), String> {
         let target = path.with_file_name(&candidate);
         match std::fs::hard_link(path, &target) {
             Ok(()) => {
+                // Prove the linked name is the source inode
+                // just stat'ed, not a foreign inode swapped
+                // in between; a mismatch unlinks only the
+                // new name and leaves everything else found.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let linked = std::fs::symlink_metadata(&target)
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && source_identity == Some((m.dev(), m.ino()))
+                        })
+                        .unwrap_or(false);
+                    if !linked {
+                        let _ = std::fs::remove_file(&target);
+                        return Err(format!(
+                            "sent file {} changed during rename; leaving it in place",
+                            path.display()
+                        ));
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = source_identity;
                 return std::fs::remove_file(path).map_err(|e| {
                     format!(
                         "sent file is linked as {} but the outbox name {} \
@@ -2654,6 +2697,31 @@ mod tests {
         assert_eq!(report.files_received, 1);
         assert_eq!(report.files_sent, 0);
         assert_eq!(report.file_errors, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_sent_file_refuses_swapped_symlink_source() {
+        let dir = std::env::temp_dir().join(format!("crabby-sent-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Regular source renames to .sent, never overwriting.
+        let sent = dir.join("a.bin");
+        std::fs::write(&sent, b"data").unwrap();
+        rename_sent_file(&sent, 7).unwrap();
+        assert_eq!(std::fs::read(dir.join("a.bin.sent")).unwrap(), b"data");
+        assert!(!sent.exists());
+        // Source swapped for a symlink to a victim: refuse,
+        // victim intact, no .sent link to its inode created.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let swapped = dir.join("b.bin");
+        std::os::unix::fs::symlink(&victim, &swapped).unwrap();
+        assert!(rename_sent_file(&swapped, 8).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(!dir.join("b.bin.sent").exists());
+        assert!(swapped.symlink_metadata().unwrap().file_type().is_symlink());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

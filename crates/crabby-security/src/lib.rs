@@ -29,7 +29,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod depth;
 pub mod i18n;
 pub mod totp;
+pub mod totp_gui;
+pub mod totp_verify;
 pub mod vault;
+pub mod vault_gui;
 mod winmac;
 pub use depth::{
     check_from_path_entries, check_from_ssh_key_perms, check_from_sshd_config, check_from_sudoers,
@@ -58,13 +61,21 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Short, human-checkable form of a hash: first 12 + last 8 hex chars.
 pub fn short_hash(h: &str) -> String {
-    // Char-boundary safe: a non-hex (hostile) string must not panic.
-    let chars: Vec<char> = h.chars().collect();
-    if chars.len() <= 24 {
+    // Char-boundary safe and bounded: only the head/tail are
+    // collected, never the whole hostile string.
+    let head: Vec<char> = h.chars().take(25).collect();
+    if head.len() <= 24 {
         return h.to_string();
     }
-    let head: String = chars[..12].iter().collect();
-    let tail: String = chars[chars.len() - 8..].iter().collect();
+    let head: String = head[..12].iter().collect();
+    let tail: String = h
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("{head}…{tail}")
 }
 
@@ -80,7 +91,7 @@ pub(crate) fn sanitize_display(text: &str, max_chars: usize) -> String {
         })
         .take(max_chars)
         .collect();
-    if text.chars().count() > max_chars {
+    if text.chars().take(max_chars.saturating_add(1)).count() > max_chars {
         out.push('…');
     }
     out
@@ -141,9 +152,11 @@ pub(crate) fn run_bounded(
     fn drain<R: std::io::Read + Send + 'static>(
         pipe: Option<R>,
         cap: usize,
-    ) -> std::thread::JoinHandle<Vec<u8>> {
+    ) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut kept = Vec::new();
+            let mut truncated = false;
             if let Some(mut pipe) = pipe {
                 let mut chunk = [0u8; 8192];
                 loop {
@@ -154,13 +167,17 @@ pub(crate) fn run_bounded(
                             if room > 0 {
                                 kept.extend_from_slice(&chunk[..n.min(room)]);
                             }
+                            if n > room {
+                                truncated = true;
+                            }
                         }
                         Err(_) => break,
                     }
                 }
             }
-            kept
-        })
+            let _ = tx.send((kept, truncated));
+        });
+        rx
     }
     let reader = drain(child.stdout.take(), 1024 * 1024);
     let err_reader = drain(child.stderr.take(), 64 * 1024);
@@ -172,8 +189,9 @@ pub(crate) fn run_bounded(
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
-                    let _ = err_reader.join();
+                    // Do not join drain threads: a grandchild can
+                    // inherit the pipes and hold them forever.
+                    // Detached threads retain only capped bytes.
                     return Err(format!(
                         "{} timed out after {timeout_secs}s",
                         prog.display()
@@ -184,8 +202,23 @@ pub(crate) fn run_bounded(
             Err(e) => return Err(format!("could not wait for {}: {e}", prog.display())),
         }
     };
-    let stdout = reader.join().unwrap_or_default();
-    let _stderr = err_reader.join().unwrap_or_default();
+    // Pipe EOF gets a short grace past child exit; a grandchild
+    // holding stdout open must not hang the probe or let a
+    // partial prefix be parsed as complete output.
+    let grace = std::time::Duration::from_secs(2);
+    let (stdout, truncated) = reader.recv_timeout(grace).map_err(|_| {
+        format!(
+            "{} left its output pipe open after exiting; output not trusted",
+            prog.display()
+        )
+    })?;
+    let _ = err_reader.recv_timeout(grace);
+    if truncated {
+        return Err(format!(
+            "{} produced more than the bounded output cap; truncated output is not parsed as complete",
+            prog.display()
+        ));
+    }
     Ok((String::from_utf8_lossy(&stdout).into_owned(), status.code()))
 }
 
@@ -577,6 +610,15 @@ impl Score {
             // More than half unverified: a letter grade would be a lie.
             return "Incomplete";
         }
+        // Any unverified check caps the grade below Strong/Good:
+        // 1 protected + 1 unknown is not a strong system.
+        if self.unverified > 0 {
+            return match self.value.min(100) {
+                55..=100 => "Fair",
+                35..=54 => "Weak",
+                _ => "At risk",
+            };
+        }
         match self.value.min(100) {
             90..=100 => "Strong",
             75..=89 => "Good",
@@ -723,9 +765,28 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
         return None;
     }
     let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    for dir in std::env::split_paths(&path).take(256) {
         if !dir.is_absolute() {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            // A mode-0755 binary in a group/other-writable or
+            // other-owned PATH directory is plantable/replaceable
+            // by that owner; do not run it as a security tool.
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let Ok(md) = std::fs::metadata(&dir) else {
+                continue;
+            };
+            let home_uid = std::env::var_os("HOME")
+                .and_then(|h| std::fs::metadata(h).ok())
+                .map(|m| m.uid());
+            if !md.is_dir()
+                || md.permissions().mode() & 0o022 != 0
+                || !(md.uid() == 0 || Some(md.uid()) == home_uid)
+            {
+                continue;
+            }
         }
         let cand = dir.join(name);
         if is_executable(&cand) {
@@ -835,8 +896,8 @@ fn probe_firewall() -> Check {
     if let Some(conf) = read_probe_text(Path::new("/etc/ufw/ufw.conf")) {
         return match parse_kv(&conf, "ENABLED").as_deref() {
             Some("yes") => Check::new(
-                "firewall", cat, "Firewall (ufw)", Status::Protected,
-                "ufw is enabled. Individual rules were not inspected (that needs administrator rights).",
+                "firewall", cat, "Firewall (ufw)", Status::Attention,
+                "ufw is configured enabled. Whether it is running and its rules/default policy were not inspected (that needs administrator rights), so filtering is not claimed verified.",
                 "/etc/ufw/ufw.conf: ENABLED=yes", None,
             ),
             _ => Check::new(
@@ -917,7 +978,7 @@ fn probe_updates() -> Check {
             .unwrap_or(false);
         return if days <= 7 {
             Check::new(
-                "updates", cat, "System updates", Status::Protected,
+                "updates", cat, "System updates", Status::Attention,
                 format!(
                     "Package lists refreshed {days} day(s) ago{}. Pending packages were not counted.",
                     if auto { "; automatic updates are configured" } else { "" }
@@ -1026,8 +1087,8 @@ fn probe_disk_encryption() -> Check {
         )
     } else {
         Check::new(
-            "disk-encryption", cat, "Disk encryption", Status::Protected,
-            format!("Encrypted volume(s) present: {}. Whether every data volume is covered was not verified.", vols.join(", ")),
+            "disk-encryption", cat, "Disk encryption", Status::Attention,
+            format!("Encrypted volume(s) present: {}. Whether the root and every data volume are covered was not verified, so this is not claimed protected.", vols.join(", ")),
             "/sys/block/*/dm/uuid: CRYPT- target(s)",
             None,
         )
@@ -2059,7 +2120,19 @@ pub fn scan_file(path: &Path, engine: &ScanEngine) -> Result<ScanResult, String>
             } else {
                 // 10-minute cap, bounded output, cleared env.
                 match run_bounded(exe, &["--no-summary", "--stdout", "--"], Some(path), 600) {
-                    Ok((stdout, code)) => parse_clamscan_output(&stdout, code),
+                    Ok((stdout, code)) => {
+                        // Bind verdict to hashed bytes: a swap
+                        // between hash and scan must not pair the
+                        // original hash with another file's verdict.
+                        match hash_file(path) {
+                            Ok(after) if after.sha256 == hash.sha256 && after.size == hash.size => {
+                                parse_clamscan_output(&stdout, code)
+                            }
+                            _ => ScanVerdict::Error {
+                                message: "file changed during scan; verdict discarded".into(),
+                            },
+                        }
+                    }
                     Err(e) => ScanVerdict::Error { message: e },
                 }
             }
@@ -2359,8 +2432,17 @@ impl QuarantineStore {
         // replaced: first 12 + '-' + last 8. Require that exact
         // shape — a bare 12-char prefix would let a tampered
         // registry name almost any file.
-        let short_name = (e.sha256.len() >= 20)
-            .then(|| format!("{}-{}", &e.sha256[..12], &e.sha256[e.sha256.len() - 8..]));
+        if e.sha256.len() != 64 || !e.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "quarantine entry {} has a malformed recorded hash; refusing to touch it",
+                e.id
+            ));
+        }
+        let short_name = Some(format!(
+            "{}-{}",
+            &e.sha256[..12],
+            &e.sha256[e.sha256.len() - 8..]
+        ));
         let stem_ok = name.strip_suffix(".quarantined").is_some_and(|stem| {
             stem == e.sha256
                 || stem.starts_with(&format!("{}-", e.sha256))
@@ -2419,6 +2501,9 @@ impl QuarantineStore {
     ) -> Result<u64, String> {
         use std::io::{Read, Seek, SeekFrom, Write};
         quarantine_guard(path)?;
+        if self.entries.len() >= 100_000 || self.next_id == u64::MAX {
+            return Err("quarantine registry is full; refusing to move the file".into());
+        }
         let md = std::fs::symlink_metadata(path)
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
         if md.file_type().is_symlink() {
@@ -2781,7 +2866,12 @@ impl QuarantineStore {
                 std::fs::remove_file(&stored).map_err(|err| format!("restore cleanup: {err}"))?;
             }
             let _ = sync_parent_dir(&original);
+        } else {
+            return Err(format!(
+                "entry {id} holds no stored bytes in this store; cannot claim a physical restore"
+            ));
         }
+        self.entries[idx].stored_path = None;
         self.entries[idx].state = QuarantineState::Restored;
         Ok(())
     }
@@ -2814,10 +2904,20 @@ impl QuarantineStore {
                 Ok(_) => {
                     std::fs::remove_file(&stored).map_err(|err| format!("delete: {err}"))?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(format!(
+                        "quarantined file {} is missing; entry stays held for investigation",
+                        stored.display()
+                    ));
+                }
                 Err(e) => return Err(format!("delete: {e}")),
             }
+        } else {
+            return Err(format!(
+                "entry {id} holds no stored bytes in this store; cannot claim a physical delete"
+            ));
         }
+        self.entries[idx].stored_path = None;
         self.entries[idx].state = QuarantineState::Deleted;
         Ok(())
     }
@@ -2829,6 +2929,18 @@ impl QuarantineStore {
     /// whose stored path fails validation count as tampered.
     pub fn verify_held(&self) -> QuarantineVerifyReport {
         let mut report = QuarantineVerifyReport::default();
+        // Stored bytes attached to a non-held entry are registry
+        // tampering (e.g. Held flipped to Deleted): report, never
+        // vouch for a clean store while held bytes remain.
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| e.state != QuarantineState::Held)
+        {
+            if e.stored_path.is_some() {
+                report.tampered.push(e.id);
+            }
+        }
         for e in self
             .entries
             .iter()
@@ -2938,16 +3050,28 @@ impl QuarantineStore {
                 return Err(format!("line {}: sha256 is not 64 hex digits", i + 1));
             }
             let original_path = PathBuf::from(unesc(f[5]));
-            if original_path.as_os_str().is_empty() {
-                return Err(format!("line {}: empty original path", i + 1));
+            if !original_path.is_absolute() {
+                return Err(format!("line {}: original path is not absolute", i + 1));
             }
             let stored_path = {
                 let s = unesc(f[6]);
                 (!s.is_empty()).then(|| PathBuf::from(s))
             };
+            // State/path consistency: held bytes belong to Held
+            // entries only. (Model-only Held with no stored path
+            // stays representable and reports unverifiable.)
+            if state != QuarantineState::Held && stored_path.is_some() {
+                return Err(format!(
+                    "line {}: non-held entry still names stored bytes",
+                    i + 1
+                ));
+            }
             if let Some(stored) = &stored_path {
-                if !seen_stored.insert(stored.clone()) {
-                    return Err(format!("line {}: duplicate stored path", i + 1));
+                if !stored.is_absolute() || !seen_stored.insert(normalize_absolute(stored)) {
+                    return Err(format!(
+                        "line {}: stored path is relative or duplicated",
+                        i + 1
+                    ));
                 }
             }
             store.next_id = store.next_id.max(id + 1);
@@ -3580,7 +3704,8 @@ impl AuditLog {
         detail: impl Into<String>,
     ) -> &AuditEntry {
         let seq = self.entries.len() as u64 + 1;
-        let unix = now_unix();
+        // Clock rollback must not mint a chain verify() rejects.
+        let unix = now_unix().max(self.entries.last().map(|e| e.unix).unwrap_or(0));
         // Bounded, display-safe fields: audit entries are shown
         // in terminals/UIs and persisted; unbounded or
         // escape-laden fields are an injection/DoS surface.
@@ -3761,9 +3886,8 @@ pub fn api_status(report: &ProtectionReport, policy: &AgentPolicy, engine: &Scan
         ));
     }
     format!(
-        "{{\"tool\":\"crabby-security\",\"antivirus\":false,\"os\":{},\"hostname\":{},\"generated_unix\":{},\"score\":{},\"grade\":{},\"summary\":{},\"categories\":[{}],\"scan_engine\":{},\"agent_scopes_granted\":{}}}",
+        "{{\"tool\":\"crabby-security\",\"antivirus\":false,\"os\":{},\"generated_unix\":{},\"score\":{},\"grade\":{},\"summary\":{},\"categories\":[{}],\"scan_engine\":{},\"agent_scopes_granted\":{}}}",
         js(&report.os),
-        js(&report.hostname),
         report.generated_unix,
         report.score.value,
         js(report.score.grade()),
@@ -3906,7 +4030,6 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
         _ => None,
     }
 }
-
 
 // ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
 
@@ -4105,7 +4228,8 @@ impl BoundedOutput {
 fn drain_capped<R: std::io::Read + Send + 'static>(
     mut pipe: R,
     cap: usize,
-) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut truncated = false;
@@ -4128,8 +4252,9 @@ fn drain_capped<R: std::io::Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        (kept, truncated)
-    })
+        let _ = tx.send((kept, truncated));
+    });
+    rx
 }
 
 /// Run a tool with pinned PATH, cleared environment (small allowlist
@@ -4193,12 +4318,13 @@ pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
             }
         }
     };
+    let grace = std::time::Duration::from_secs(2);
     let (stdout, t1) = out_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+        .and_then(|t| t.recv_timeout(grace).ok())
+        .unwrap_or_else(|| (Vec::new(), true));
     let (stderr, t2) = err_thread
-        .and_then(|t| t.join().ok())
-        .unwrap_or_default();
+        .and_then(|t| t.recv_timeout(grace).ok())
+        .unwrap_or_else(|| (Vec::new(), true));
     Ok(BoundedOutput {
         stdout,
         stderr,
@@ -4238,8 +4364,7 @@ mod chunk3_guard_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
             assert!(
-                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
-                    .is_err()
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil").is_err()
             );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
@@ -4290,12 +4415,17 @@ mod chunk3_guard_tests {
     }
 }
 
-
 #[cfg(test)]
 mod chunk3_args_tests {
     #[test]
     fn duplicate_and_boolean_value_flags_refused() {
-        for bad in [vec!["--once","--once"], vec!["--json=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+        for bad in [
+            vec!["--once", "--once"],
+            vec!["--json=x"],
+            vec!["--render", "a.png", "--render=b.png"],
+            vec!["--render", "--once"],
+            vec!["--render="],
+        ] {
             let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
             assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
         }
@@ -4312,6 +4442,12 @@ pub struct Args {
     pub hash: Option<String>,
     pub locale: Option<String>,
     pub scan: Option<String>,
+    /// `--totp-enroll <vault-entry-id>`: create replay+throttle
+    /// state for the entry (master password on stdin).
+    pub totp_enroll: Option<u64>,
+    /// `--totp-verify <vault-entry-id>`: verify a code for the
+    /// entry (master password, then code, on stdin).
+    pub totp_verify: Option<u64>,
     pub help: bool,
 }
 
@@ -4328,11 +4464,17 @@ USAGE:
   crabby-security --hash FILE       SHA-256 of FILE, then exit
   crabby-security --scan FILE       hash + ClamAV scan if installed, then exit
   crabby-security --locale en|es|fr|de   UI chrome language (probe evidence stays English)
-Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE
+  crabby-security --totp-enroll ID  enroll vault entry ID for TOTP verification:
+                                    master password on stdin (one line), then exit
+  crabby-security --totp-verify ID  verify a TOTP code for vault entry ID:
+                                    master password, then code, on stdin (two lines)
+                                    exit 0 accepted, 3 rejected/replay, 4 locked out,
+                                    1 error (incl. missing/corrupt state: fail closed)
+                                    Password/code are never taken from argv or env.
+Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE, CRABBY_SECURITY_HOME
 ";
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
-
     fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
         match inline {
             Some(v) => Err(format!("{name} takes no value, got {v:?}")),
@@ -4378,6 +4520,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
             "--locale" => "--locale",
             "--hash" => "--hash",
             "--scan" => "--scan",
+            "--totp-enroll" => "--totp-enroll",
+            "--totp-verify" => "--totp-verify",
             _ => "",
         };
         if !canon.is_empty() {
@@ -4387,9 +4531,18 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
             seen.push(canon);
         }
         match key.as_str() {
-            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
-            "--once" => { no_value(&inline, "--once")?; a.once = true; }
-            "--json" => { no_value(&inline, "--json")?; a.json = true; }
+            "--help" | "-h" => {
+                no_value(&inline, "--help")?;
+                a.help = true;
+            }
+            "--once" => {
+                no_value(&inline, "--once")?;
+                a.once = true;
+            }
+            "--json" => {
+                no_value(&inline, "--json")?;
+                a.json = true;
+            }
             "--theme" => {
                 let v = take_value(inline, &mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or("unknown theme (light|dark|glass)")?);
@@ -4404,17 +4557,72 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
             }
             "--locale" => {
                 let v = take_value(inline, &mut it, "--locale")?;
-                if v.len() > 32 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@')) {
+                if v.len() > 32
+                    || !v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@')
+                    })
+                {
                     return Err("invalid locale tag".into());
                 }
                 a.locale = Some(v);
             }
             "--hash" => a.hash = Some(take_value(inline, &mut it, "--hash")?),
             "--scan" => a.scan = Some(take_value(inline, &mut it, "--scan")?),
+            "--totp-enroll" => {
+                a.totp_enroll = Some(parse_entry_id(
+                    &take_value(inline, &mut it, "--totp-enroll")?,
+                    "--totp-enroll",
+                )?);
+            }
+            "--totp-verify" => {
+                a.totp_verify = Some(parse_entry_id(
+                    &take_value(inline, &mut it, "--totp-verify")?,
+                    "--totp-verify",
+                )?);
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    // TOTP modes read secrets from stdin and exit; combining
+    // them with any other mode (or each other) is a usage
+    // error, never a silently ignored flag.
+    if a.totp_enroll.is_some() || a.totp_verify.is_some() {
+        if a.totp_enroll.is_some() && a.totp_verify.is_some() {
+            return Err("--totp-enroll and --totp-verify cannot be combined".into());
+        }
+        if a.help
+            || a.once
+            || a.json
+            || a.hash.is_some()
+            || a.scan.is_some()
+            || a.render.is_some()
+            || a.page.is_some()
+            || a.theme.is_some()
+            || a.locale.is_some()
+        {
+            return Err(
+                "--totp-enroll/--totp-verify cannot be combined with other arguments".into(),
+            );
+        }
+    }
     Ok(a)
+}
+
+/// Vault entry ids are canonical positive decimals: no sign,
+/// no leading zeros, no whitespace tricks.
+fn parse_entry_id(value: &str, name: &str) -> Result<u64, String> {
+    let parsed = if !value.is_empty()
+        && !(value.len() > 1 && value.starts_with('0'))
+        && value.bytes().all(|b| b.is_ascii_digit())
+    {
+        value.parse::<u64>().ok()
+    } else {
+        None
+    };
+    match parsed {
+        Some(id) if id > 0 => Ok(id),
+        _ => Err(format!("{name} needs a positive vault entry id")),
+    }
 }
 
 // ------------------------------------------------------------------ PNG (screenshots)
@@ -5421,6 +5629,53 @@ mod hostile_tests {
     }
 
     #[test]
+    fn grade_not_strong_with_unverified_and_no_hostname_in_api() {
+        let mk = |cat, status| Check::new("t", cat, "t", status, "d", "e", None);
+        let s = score_checks(&[
+            mk(Category::Firewall, Status::Protected),
+            mk(Category::Updates, Status::Unknown),
+        ]);
+        assert_ne!(s.grade(), "Strong");
+        assert_ne!(s.grade(), "Good");
+        let report = ProtectionReport::from_checks(vec![mk(Category::Firewall, Status::Protected)]);
+        let json = api_status(&report, &AgentPolicy::new(), &ScanEngine::Unavailable);
+        assert!(!json.contains("hostname"), "{json}");
+    }
+
+    #[test]
+    fn quarantine_registry_consistency_and_hash_panic_guard() {
+        // Non-held entry naming stored bytes is rejected.
+        let text = "# crabby-security quarantine v1\n1\tDeleted\t1\t3\t";
+        let text = format!(
+            "{text}{}\t/tmp/x\t/q/{}.quarantined\ttest\n",
+            "a".repeat(64),
+            "a".repeat(64)
+        );
+        assert!(QuarantineStore::parse(&text).is_err());
+        // Relative original path rejected.
+        let text = format!(
+            "# crabby-security quarantine v1\n1\tHeld\t1\t3\t{}\trelative/x\t\ttest\n",
+            "a".repeat(64)
+        );
+        assert!(QuarantineStore::parse(&text).is_err());
+        // Malformed public hash must not panic slicing.
+        let mut store = QuarantineStore::new();
+        store.entries.push(QuarantineEntry {
+            id: 1,
+            state: QuarantineState::Held,
+            quarantined_unix: 1,
+            size: 3,
+            sha256: "\u{20ac}".repeat(10),
+            original_path: PathBuf::from("/tmp/x"),
+            stored_path: Some(PathBuf::from("/q/x.quarantined")),
+            reason: "t".into(),
+        });
+        assert_eq!(store.verify_held().tampered, vec![1]);
+        assert!(store.restore(1).is_err());
+        assert!(store.delete(1).is_err());
+    }
+
+    #[test]
     fn parse_kv_last_wins_and_comments() {
         let text = "export A=1\nA=2 # note\n# B=3\nB='x y'\n";
         assert_eq!(parse_kv(text, "A").as_deref(), Some("2"));
@@ -5432,6 +5687,35 @@ mod hostile_tests {
 mod chunk3_run_bounded_tests {
     #[cfg(unix)]
     #[test]
+    #[cfg(unix)]
+    #[test]
+    fn grandchild_holding_pipe_does_not_hang() {
+        let started = std::time::Instant::now();
+        let result = super::run_bounded(
+            std::path::Path::new("/bin/sh"),
+            &["-c", "(sleep 10) & echo done"],
+            None,
+            5,
+        );
+        assert!(result.is_err(), "{result:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_stdout_is_error_not_partial_parse() {
+        let result = super::run_bounded(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c",
+                "i=0; while [ $i -lt 20000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); done",
+            ],
+            None,
+            20,
+        );
+        assert!(result.is_err(), "truncated output must not parse");
+    }
+
     fn stderr_spew_does_not_false_timeout() {
         let (out, code) = super::run_bounded(
             std::path::Path::new("/bin/sh"),

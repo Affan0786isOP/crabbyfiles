@@ -100,7 +100,13 @@ pub fn validate_bounded_text<'a>(
                     | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
                     | '\u{2028}'..='\u{202e}'
+                    | '\u{180b}'..='\u{180f}'
                     | '\u{2060}'..='\u{206f}'
+                    | '\u{fe00}'..='\u{fe0f}'
+                    | '\u{1bca0}'..='\u{1bca3}'
+                    | '\u{1d173}'..='\u{1d17a}'
+                    | '\u{e0000}'..='\u{e007f}'
+                    | '\u{e0100}'..='\u{e01ef}'
                     | '\u{3164}'
                     | '\u{feff}'
                     | '\u{ffa0}'
@@ -215,6 +221,16 @@ const SECRET_KEYS: &[&str] = &[
     "pwd",
     "secret",
     "token",
+    "passphrase",
+    "passcode",
+    "seed_phrase",
+    "mnemonic",
+    "ssh_key",
+    "signing_key",
+    "encryption_key",
+    "passwords",
+    "secrets",
+    "tokens",
     "access_token",
     "refresh_token",
     "id_token",
@@ -277,7 +293,18 @@ fn is_secret_key(key: &str) -> bool {
     // multi-word keys match at segment boundaries anywhere in a
     // compound key: `x-api-key` contains `api-key`,
     // `my_client_secret_v2` contains `client_secret`.
-    let segments: Vec<&str> = key.split(['-', '_', '.']).collect();
+    // Split camelCase too: accessToken/clientSecret/apiKeys
+    // must not hide the secret word from segment matching.
+    let mut normalized = String::with_capacity(key.len() + 4);
+    let mut prev_lower = false;
+    for c in key.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            normalized.push('_');
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        normalized.push(c.to_ascii_lowercase());
+    }
+    let segments: Vec<&str> = normalized.split(['-', '_', '.']).collect();
     SECRET_KEYS.iter().any(|secret| {
         let secret_segments: Vec<&str> = secret.split(['-', '_']).collect();
         !secret_segments.is_empty()
@@ -300,8 +327,8 @@ fn is_secret_value_char(c: char) -> bool {
 /// Consume one secret value at `chars[*i..]`, appending
 /// `[REDACTED]` (preserving surrounding quotes) to `out`.
 fn redact_value(chars: &[char], i: &mut usize, out: &mut String) {
-    while *i < chars.len() && chars[*i] == ' ' {
-        out.push(' ');
+    while *i < chars.len() && matches!(chars[*i], ' ' | '\t') {
+        out.push(chars[*i]);
         *i += 1;
     }
     if *i < chars.len() && (chars[*i] == '"' || chars[*i] == '\'') {
@@ -389,12 +416,19 @@ pub fn redact_secrets(text: &str) -> String {
             if sep_at < chars.len() && (chars[sep_at] == '"' || chars[sep_at] == '\'') {
                 sep_at += 1;
             }
+            // `password = value`, `"password" : "value"` and
+            // `api_key\t:\tvalue` are the same assignment with
+            // spacing; requiring the separator immediately after
+            // the key leaked exactly those spellings.
+            while sep_at < chars.len() && matches!(chars[sep_at], ' ' | '\t') {
+                sep_at += 1;
+            }
             let sep = if sep_at < chars.len() && (chars[sep_at] == '=' || chars[sep_at] == ':') {
                 Some(chars[sep_at])
             } else {
                 None
             };
-            if is_secret_key(&key) && sep.is_some() {
+            if is_secret_key(&token) && sep.is_some() {
                 out.push_str(&token);
                 // Preserve a JSON closing quote, then the separator.
                 out.extend(&chars[i..sep_at]);
@@ -404,7 +438,7 @@ pub fn redact_secrets(text: &str) -> String {
                 // word is not the secret; keep it visible and
                 // redact the credential after it.
                 let mut probe = i;
-                while probe < chars.len() && chars[probe] == ' ' {
+                while probe < chars.len() && matches!(chars[probe], ' ' | '\t') {
                     probe += 1;
                 }
                 let scheme: String = chars[probe..]
@@ -415,18 +449,57 @@ pub fn redact_secrets(text: &str) -> String {
                 if key == "authorization" && (scheme == "bearer" || scheme == "basic") {
                     out.extend(&chars[i..probe + scheme.len()]);
                     i = probe + scheme.len();
+                    redact_value(&chars, &mut i, &mut out);
+                } else if matches!(key.as_str(), "authorization" | "cookie" | "set-cookie") {
+                    // Whole header value: Digest response=,
+                    // sessionid= after ';', Token/ApiKey schemes
+                    // all leak under first-token redaction.
+                    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    let mut j = i;
+                    while j < chars.len() && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    if j > i {
+                        out.push_str(REDACTED);
+                    }
+                    i = j;
+                } else {
+                    redact_value(&chars, &mut i, &mut out);
                 }
-                redact_value(&chars, &mut i, &mut out);
                 continue;
             }
             if (key == "bearer" || key == "basic")
                 && i < chars.len()
-                && chars[i] == ' '
+                && matches!(chars[i], ' ' | '\t' | ':')
                 && chars[i..].iter().any(|c| !c.is_whitespace())
             {
                 out.push_str(&token);
+                if chars[i] == ':' {
+                    out.push(':');
+                    i += 1;
+                }
                 redact_value(&chars, &mut i, &mut out);
                 continue;
+            }
+            if sep == Some(':') {
+                // Bare userinfo `user:pass@host` with no scheme.
+                let mut j = sep_at + 1;
+                while j < chars.len()
+                    && !matches!(chars[j], '@' | ' ' | '\t' | '\n' | '"' | '\'' | '/')
+                {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '@' && j > sep_at + 1 {
+                    out.push_str(&token);
+                    out.push(':');
+                    out.push_str(REDACTED);
+                    out.push('@');
+                    i = j + 1;
+                    continue;
+                }
             }
             if token_is_secret(&token) {
                 out.push_str(REDACTED);
@@ -440,10 +513,18 @@ pub fn redact_secrets(text: &str) -> String {
             out.push_str("://");
             i += 3;
             let user_start = i;
-            while i < chars.len() && !matches!(chars[i], '@' | '/' | ' ' | '"' | '\'') {
+            while i < chars.len() && !matches!(chars[i], '@' | ' ' | '\t' | '\n' | '"' | '\'') {
                 i += 1;
             }
-            if i < chars.len() && chars[i] == '@' && i > user_start {
+            // Userinfo only if a ':' precedes the '@' (a password
+            // may itself contain '/') or no path slash does;
+            // otherwise this is an ordinary path containing '@'.
+            let segment = &chars[user_start..i.min(chars.len())];
+            let is_userinfo = i < chars.len()
+                && chars[i] == '@'
+                && i > user_start
+                && (segment.contains(&':') || !segment.contains(&'/'));
+            if is_userinfo {
                 out.push_str(REDACTED);
                 out.push('@');
                 i += 1;
@@ -473,7 +554,7 @@ fn find_subslice(chars: &[char], from: usize, pat: &str) -> Option<usize> {
 }
 
 fn token_is_secret(token: &str) -> bool {
-    if SECRET_PREFIXES.iter().any(|p| token.starts_with(p)) && token.len() > 8 {
+    if SECRET_PREFIXES.iter().any(|p| token.contains(p)) && token.len() > 8 {
         return true;
     }
     // JWT shape: three base64url segments, header starts eyJ.
@@ -501,7 +582,14 @@ fn token_is_secret(token: &str) -> bool {
 
 fn redact_home_paths(text: &str) -> String {
     let mut out = text.to_string();
-    for prefix in ["/home/", "/Users/", "\\Users\\", "/root/"] {
+    for prefix in [
+        "/home/",
+        "/Users/",
+        "/users/",
+        "\\Users\\",
+        "\\users\\",
+        "/root/",
+    ] {
         // Scan with an offset so one malformed occurrence
         // (`/home//x`) cannot shield a later real home path.
         let mut from = 0;
@@ -514,16 +602,38 @@ fn redact_home_paths(text: &str) -> String {
             }
             let rest = &out[at + prefix.len()..];
             let sep = if prefix.contains('\\') { '\\' } else { '/' };
-            let user_len = rest.find(sep).unwrap_or(rest.len());
+            // Collapse repeated separators: /home//alice must
+            // not shield the username behind an empty segment.
+            let trimmed = rest.trim_start_matches(sep);
+            let extra = rest.len() - trimmed.len();
+            let user_len = trimmed.find(sep).unwrap_or(trimmed.len());
             if user_len == 0 {
                 from = at + prefix.len();
                 continue;
             }
-            out.replace_range(at..at + prefix.len() + user_len, "~");
+            out.replace_range(at..at + prefix.len() + extra + user_len, "~");
             from = at + 1;
         }
     }
-    out
+    // ~alice/... names the user just as plainly.
+    let mut out2 = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find('~') {
+        let after = &rest[pos + 1..];
+        let user_len = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+            .unwrap_or(after.len());
+        if user_len > 0 && after[user_len..].starts_with('/') {
+            out2.push_str(&rest[..pos]);
+            out2.push_str("~[REDACTED]");
+            rest = &after[user_len..];
+        } else {
+            out2.push_str(&rest[..pos + 1]);
+            rest = after;
+        }
+    }
+    out2.push_str(rest);
+    out2
 }
 
 /// Escape control/format characters visibly (`\\n`, `\\u{202e}`)
@@ -614,8 +724,11 @@ impl AuditEntry {
                 MAX_AUDIT_DETAIL_BYTES,
             )
             .0,
-            undo_note: truncate_labelled(&redact_secrets(&self.undo_note), MAX_AUDIT_DETAIL_BYTES)
-                .0,
+            undo_note: truncate_labelled(
+                &escape_audit_text(&redact_secrets(&self.undo_note)),
+                MAX_AUDIT_DETAIL_BYTES,
+            )
+            .0,
             // A chain hash is short hex; anything else is hostile
             // or corrupt and must not ride unbounded into a sink.
             hash: self.hash.clone().filter(|h| {
@@ -750,6 +863,18 @@ impl Plan {
                 reason: "plan contains an empty path".into(),
             });
         }
+        if self.paths.iter().any(|p| {
+            p.to_string_lossy().chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            })
+        }) {
+            // A path shown to an approver must not forge extra
+            // prompt lines or reorder its own spelling.
+            return Err(AgentError::InvalidInput {
+                reason: "plan path contains control/format characters".into(),
+            });
+        }
         if self
             .paths
             .iter()
@@ -827,7 +952,9 @@ impl AgentPermissions {
 /// Fields are private: a holder cannot widen the level, extend
 /// the expiry, or refill the use budget after issue; narrowing
 /// (`narrowed_by`) and spending (`consume`) are the only moves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Deliberately not Clone/Copy: copying a stateful budget would
+// clone its remaining uses and defeat single-spend accounting.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ScopedGrant {
     level: PermissionLevel,
     expires_at_unix: Option<i64>,
@@ -1174,7 +1301,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// count a denied request). Counters saturate instead of wrapping.
 /// Counters are private: a holder cannot reset them to mint
 /// fresh budget; `admit` is the only way they move.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Deliberately not Clone/Copy: copying a stateful budget would
+// clone its remaining uses and defeat single-spend accounting.
+#[derive(Debug, PartialEq, Eq)]
 pub struct QuotaCounter {
     quota: SessionQuota,
     requests_done: u64,
@@ -1221,7 +1350,12 @@ impl QuotaCounter {
     }
 
     pub fn with_byte_budget(mut self, max_bytes: u64) -> Self {
-        self.max_bytes = Some(max_bytes);
+        // Narrowing only: once set, the budget can never be
+        // widened back after use.
+        self.max_bytes = Some(match self.max_bytes {
+            Some(existing) => existing.min(max_bytes),
+            None => max_bytes,
+        });
         self
     }
 
@@ -1255,7 +1389,9 @@ impl QuotaCounter {
 /// Fixed-window rate limiter for one session/actor. A backwards
 /// clock never resets the window early (that would let clock skew
 /// mint fresh budget); it is treated as still inside the window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Deliberately not Clone/Copy: copying a stateful budget would
+// clone its remaining uses and defeat single-spend accounting.
+#[derive(Debug, PartialEq, Eq)]
 pub struct RateWindow {
     window_secs: i64,
     max_per_window: u64,
@@ -1499,6 +1635,50 @@ mod tests {
         // Bounded scan: huge input is truncated, not scanned whole.
         let big = redact_secrets(&"x".repeat(200_000));
         assert!(big.len() < MAX_REDACT_SCAN_BYTES + 64);
+    }
+
+    #[test]
+    fn redaction_spaced_assignments_and_tabs() {
+        for (input, secret) in [
+            ("password = hunter2 done", "hunter2"),
+            ("api_key\t:\tabcdef123456", "abcdef123456"),
+            ("{\"password\" : \"jsonsecret1\"}", "jsonsecret1"),
+            ("Authorization: Bearer\tabc.def.ghi", "abc.def.ghi"),
+            ("accessToken=hunter2x", "hunter2x"),
+            ("clientSecret=hunter2x", "hunter2x"),
+            ("passphrase=hunter2x", "hunter2x"),
+            ("seed_phrase=hunter2x", "hunter2x"),
+            ("passwords=hunter2x", "hunter2x"),
+            ("Authorization: Token hunter2x", "hunter2x"),
+            (
+                "Authorization: Digest username=\"u\", response=\"hunter2x\"",
+                "hunter2x",
+            ),
+            ("Bearer: hunter2x", "hunter2x"),
+            ("Cookie: a=1; sessionid=hunter2x", "hunter2x"),
+            ("Set-Cookie: theme=light; sessionid=hunter2x", "hunter2x"),
+            ("user:hunter2x@example.com", "hunter2x"),
+            ("https://user:p/ss@example.com/", "p/ss"),
+            ("xghp_1234567890abcdef", "ghp_1234567890abcdef"),
+            ("/home//alice/secret", "alice"),
+            ("~alice/x", "alice"),
+            ("Bearer\tabc.def.ghi", "abc.def.ghi"),
+            ("path c:/users/alice/x.txt", "alice"),
+        ] {
+            let shown = redact_secrets(input);
+            assert!(!shown.contains(secret), "{input:?} -> {shown:?}");
+        }
+        let mut e = AuditEntry::new(7, "files.copy", "ok".into(), true, "line1\nline2");
+        e.undo_note = "line1\nline2".into();
+        assert!(!e.redacted().undo_note.contains('\n'));
+        let plan = Plan {
+            action: "files.copy".into(),
+            description: "copy".into(),
+            mutates: true,
+            requires_confirmation: true,
+            paths: vec![PathBuf::from("a\nb")],
+        };
+        assert!(plan.validate().is_err());
     }
 
     #[test]

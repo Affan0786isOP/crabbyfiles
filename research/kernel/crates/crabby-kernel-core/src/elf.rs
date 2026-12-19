@@ -135,6 +135,9 @@ pub(crate) fn segment_is_valid(seg: &LoadSegment) -> bool {
             .vaddr
             .checked_add(seg.memsz)
             .is_some_and(|end| end <= USER_VA_MAX)
+        // file_offset+filesz must not wrap: the shell slices the
+        // image at copy offsets derived from these fields.
+        && seg.file_offset.checked_add(seg.filesz).is_some()
 }
 
 /// A validated image, ready for the shell to map.
@@ -509,6 +512,36 @@ pub fn build_initial_stack(
     {
         return Err(StackError::InvalidImage);
     }
+    // Entry/AT_PHDR must name bytes this image actually maps:
+    // entry inside an executable file-backed segment, phdr table
+    // fully inside a file-backed segment. A forged auxv pointing
+    // elsewhere in user space (stack, brk) is not an image.
+    {
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        let segs = || {
+            image.segments[..live]
+                .iter()
+                .flatten()
+                .filter(|s| segment_is_valid(s))
+        };
+        let entry_ok = segs().any(|s| {
+            s.executable()
+                && image.entry >= s.vaddr
+                && image.entry < s.vaddr.saturating_add(s.filesz)
+        });
+        let phdr_ok = image.phdr_vaddr == 0
+            || segs().any(|s| {
+                let table_len = (image.phnum as u64) * (image.phent_size as u64);
+                image.phdr_vaddr >= s.vaddr
+                    && image
+                        .phdr_vaddr
+                        .checked_add(table_len)
+                        .is_some_and(|end| end <= s.vaddr.saturating_add(s.filesz))
+            });
+        if !entry_ok || !phdr_ok {
+            return Err(StackError::InvalidImage);
+        }
+    }
     // The buffer maps below stack_top inside user space; a
     // stack_top too small (or in kernel space) would underflow
     // the RSP/argv pointer arithmetic below.
@@ -836,5 +869,68 @@ mod hostile_tests {
         // Unaligned stack_top still yields a 16-aligned RSP.
         let rsp = build_initial_stack(&mut buf, 0x7FFF_0003, &img, b"init").unwrap();
         assert_eq!(rsp % 16, 0);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    fn image(seg: LoadSegment, entry: u64, phdr: u64) -> ElfImage {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        segments[0] = Some(seg);
+        ElfImage {
+            entry,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: seg.page_start(),
+            map_end: seg.page_end(),
+            phdr_vaddr: phdr,
+            phent_size: 56,
+            phnum: 1,
+        }
+    }
+    #[test]
+    fn forged_file_offset_wrap_segment_vouches_for_nothing() {
+        // file_offset+filesz wraps: shell copy slice would panic/OOB.
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: u64::MAX - 0xFF,
+            filesz: 0x1000,
+            flags: pf::R | pf::X,
+        };
+        let img = image(seg, 0x400000, 0);
+        assert!(page_info(&img, 0x400000).is_none());
+    }
+    #[test]
+    fn initial_stack_entry_and_phdr_must_be_in_image() {
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        };
+        let mut buf = [0xAAu8; 4096];
+        // Entry in user space but not in any executable segment.
+        let img = image(seg, 0x500000, 0);
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        // AT_PHDR pointing outside the file-backed image (or wrapping).
+        let img = image(seg, 0x400000, 0x500000);
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        let img = image(seg, 0x400000, USER_VA_MAX - 8);
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        assert!(buf.iter().all(|&b| b == 0xAA));
     }
 }

@@ -153,6 +153,13 @@ run_case "qemu: CPU-OK-NO-KEY alongside IRQ-OK fails" 1 run_smoke
 write_log "$(printf '%s\n' "$MARKERS" | grep -v HELLO)"
 run_case "qemu: one missing marker fails" 1 run_smoke
 
+write_log "$(printf '%s\n' "$MARKERS" | tac)"
+run_case "qemu: reversed marker order fails" 1 run_smoke
+
+write_log "$MARKERS
+CRABBY-KERNEL-HELLO-OK"
+run_case "qemu: duplicate marker fails" 1 run_smoke
+
 run_case "qemu: unknown argument" 2 run_smoke --bogus
 
 OVMF_CODE_OVERRIDE="$WORK/nope.fd" run_case "qemu: missing firmware" 2 run_smoke; unset OVMF_CODE_OVERRIDE

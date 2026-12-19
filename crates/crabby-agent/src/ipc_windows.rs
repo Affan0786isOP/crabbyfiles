@@ -396,7 +396,11 @@ fn read_chunk(handle: Handle, buf: &mut [u8], timeout_ms: u32) -> io::Result<usi
 }
 
 fn write_all(handle: Handle, mut data: &[u8], timeout_ms: u32) -> io::Result<()> {
+    // Total deadline, not per-chunk: a peer that accepts one
+    // chunk per timeout window must not park the writer.
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     while !data.is_empty() {
+        let timeout_ms = remaining_ms(deadline)?;
         let event = new_event()?;
         let mut overlapped = Overlapped::new(event.raw());
         let mut written: u32 = 0;
@@ -427,14 +431,29 @@ fn write_all(handle: Handle, mut data: &[u8], timeout_ms: u32) -> io::Result<()>
     Ok(())
 }
 
-/// Read one bounded JSON line (up to the frame cap + slack),
-/// mirroring the Unix server's bounded `read_line`.
+fn remaining_ms(deadline: Instant) -> io::Result<u32> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "pipe operation timed out",
+        ));
+    }
+    Ok(left.as_millis().min(u32::MAX as u128) as u32)
+}
+
+/// Read one bounded JSON line (up to the frame cap + slack)
+/// under a total deadline, mirroring the Unix transport: a
+/// trickling peer cannot reset the timeout per chunk, and
+/// invalid UTF-8 yields an unparseable sentinel line instead
+/// of an I/O error that would kill the server loop.
 fn read_line_bounded(handle: Handle, timeout_ms: u32) -> io::Result<String> {
     let cap = MAX_JSON_BYTES + 2;
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let n = read_chunk(handle, &mut chunk, timeout_ms)?;
+        let n = read_chunk(handle, &mut chunk, remaining_ms(deadline)?)?;
         if n == 0 {
             break;
         }
@@ -444,7 +463,10 @@ fn read_line_bounded(handle: Handle, timeout_ms: u32) -> io::Result<String> {
         }
     }
     buf.truncate(cap);
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    Ok(match String::from_utf8(buf) {
+        Ok(text) => text,
+        Err(_) => "\u{0}".to_string(),
+    })
 }
 
 fn connect_pipe(handle: Handle) -> io::Result<()> {
@@ -561,11 +583,19 @@ impl IpcServer {
                 // Disconnecting with unread data in the pipe
                 // would discard the reply for a cooperating
                 // client; the EOF wait is the delivery proof.
+                // Bounded drain: a client trickling bytes
+                // forever must not wedge the server here.
                 let mut sink = [0u8; 4096];
+                let mut drained = 0usize;
                 loop {
                     match read_chunk(current.raw(), &mut sink, 10_000) {
                         Ok(0) | Err(_) => break,
-                        Ok(_) => continue,
+                        Ok(n) => {
+                            drained += n;
+                            if drained > MAX_JSON_BYTES {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -574,8 +604,23 @@ impl IpcServer {
             }
             drop(current);
             *self.current.borrow_mut() = self.spare.borrow_mut().take();
-            result?;
-            handled += 1;
+            // A broken/hostile connection must not kill the
+            // server for later clients (mirrors Unix serve).
+            match result {
+                Ok(()) => handled += 1,
+                Err(e) => {
+                    let actor = host
+                        .session_actor(session)
+                        .unwrap_or("ipc-client")
+                        .to_string();
+                    host.registry_mut().record_external_denial(
+                        &actor,
+                        "<transport>",
+                        format!("IPC connection failed and was dropped: {e}"),
+                        now(),
+                    );
+                }
+            }
         }
     }
 
@@ -590,22 +635,52 @@ impl IpcServer {
         let line = read_line_bounded(pipe, 10_000)?;
         let response = match Json::parse(line.trim()) {
             Ok(request) => handle_request(host, session, &self.token, &request, now()),
-            Err(e) => Json::obj(vec![
+            Err(e) => {
+                if !line.trim().is_empty() {
+                    let actor = host
+                        .session_actor(session)
+                        .unwrap_or("ipc-client")
+                        .to_string();
+                    host.registry_mut().record_external_denial(
+                        &actor,
+                        "<malformed>",
+                        format!("malformed IPC frame refused ({} bytes)", line.len()),
+                        now(),
+                    );
+                }
+                Json::obj(vec![
+                    ("ok", Json::Bool(false)),
+                    (
+                        "error",
+                        Json::obj(vec![
+                            ("code", Json::s("invalid_input")),
+                            ("message", Json::s(format!("bad request frame: {e}"))),
+                        ]),
+                    ),
+                ])
+            }
+        };
+        let mut text = response.to_string_compact();
+        if text.len() > MAX_JSON_BYTES {
+            text = Json::obj(vec![
                 ("ok", Json::Bool(false)),
                 (
                     "error",
                     Json::obj(vec![
-                        ("code", Json::s("invalid_input")),
-                        ("message", Json::s(format!("bad request frame: {e}"))),
+                        ("code", Json::s("response_too_large")),
+                        (
+                            "message",
+                            Json::s(
+                                "result exceeded the IPC frame cap; the request may \
+                                 have executed -- do not retry blindly",
+                            ),
+                        ),
                     ]),
                 ),
-            ]),
-        };
-        write_all(
-            pipe,
-            format!("{}\n", response.to_string_compact()).as_bytes(),
-            10_000,
-        )
+            ])
+            .to_string_compact();
+        }
+        write_all(pipe, format!("{text}\n").as_bytes(), 10_000)
     }
 }
 
@@ -621,6 +696,13 @@ impl Drop for IpcServer {
 /// Send one request to a bound server and read its reply.
 /// `pipe_path` is [`super::endpoint_path`] for the server dir.
 pub fn client_call(pipe_path: &Path, request: &Json) -> io::Result<Json> {
+    let text = request.to_string_compact();
+    if text.len() > MAX_JSON_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "IPC request exceeds the frame cap; refusing to send a truncated frame",
+        ));
+    }
     let name = pipe_path.to_string_lossy().into_owned();
     let name_wide = wide(&name);
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -647,11 +729,13 @@ pub fn client_call(pipe_path: &Path, request: &Json) -> io::Result<Json> {
         }
         return Err(last_error(&format!("connect named pipe {name}")));
     };
-    write_all(
-        pipe.raw(),
-        format!("{}\n", request.to_string_compact()).as_bytes(),
-        30_000,
-    )?;
+    write_all(pipe.raw(), format!("{text}\n").as_bytes(), 30_000)?;
     let line = read_line_bounded(pipe.raw(), 30_000)?;
+    if line.len() > MAX_JSON_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC reply exceeds the frame cap",
+        ));
+    }
     Json::parse(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }

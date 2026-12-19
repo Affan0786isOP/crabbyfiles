@@ -24,11 +24,16 @@
 //! seals hashes, not bytes), LUKS is refused (no cryptsetup in
 //! this build; the crypttab/conf-hook bundle files are wired
 //! into the fstab job but a LUKS manifest still refuses
-//! before anything is written), and the user account is
-//! locked with `configgen::PASSWORD_PENDING_MARKER` in shadow:
-//! the user password is transported to the helper at execute
-//! dispatch, but no backend hashes it yet and this executor
-//! never receives it, so the password is honestly NOT set.
+//! before anything is written), and the user account's
+//! shadow entry carries a real SHA-512-crypt (`$6$`) hash
+//! of the user password transported to the helper at
+//! execute dispatch ([`crate::shadow_crypt`]), replacing
+//! the sealed plan's `configgen::PASSWORD_PENDING_MARKER`
+//! placeholder. Hashing happens after preflight and before
+//! any write or journal creation, so a hashing refusal
+//! (too-short password, no OS randomness for the salt)
+//! leaves the image, target tree and journal untouched;
+//! root stays locked (`!`).
 //! Real `--execute` against a disk stays refused until gates
 //! 3 (QEMU) and 5 (hardware) pass.
 
@@ -36,12 +41,13 @@ use crate::configgen::{LUKS_MAPPER_NAME, PASSWORD_PENDING_MARKER};
 use crate::helper::{
     event_line, refuse_symlinked_dir_components, valid_fs, valid_hostname, valid_keyboard,
     valid_locale, valid_mount, valid_role, valid_timezone, valid_username, ParsedManifest,
-    ParsedPartition, JOB_TABLE,
+    ParsedPartition, Secret, JOB_TABLE, MIN_SECRET_CHARS,
 };
 use crate::install_journal::{
     classify, verdict_summary, InstallJournal, JobPhase, RecoveryFacts, RecoveryVerdict,
 };
 use crate::manifest::{sha256_hex, Refusal};
+use crate::shadow_crypt::{hash_password, ShadowCryptError};
 use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -743,7 +749,7 @@ fn install_secrets_conf(manifest: &ParsedManifest) -> String {
         "# Generated plan text (dry run); presence rules only, never secret values\n\
          user_password=required-at-execute-fd\n\
          luks_passphrase={}\n\
-         password_hashing=pending-backend-crypt-decision\n\
+         password_hashing=sha512-crypt-$6$-helper-at-execute\n\
          shadow_marker={PASSWORD_PENDING_MARKER}\n",
         if manifest.encrypt_root {
             "required-at-execute-fd"
@@ -1153,17 +1159,23 @@ fn preflight_manifest(manifest: &ParsedManifest, refusals: &mut Vec<Refusal>) {
 /// run the manifest jobs in order against the image file and
 /// target root. `machine_id_hex` is caller-drawn entropy
 /// (32 lowercase hex chars); the executor never invents it.
+/// `user_password` is the fd-transported secret; it is
+/// hashed (SHA-512-crypt, fresh random salt) after
+/// preflight and before any write, and only the hash
+/// reaches the target tree.
 pub fn execute_sandbox(
     manifest: &ParsedManifest,
     image: &Path,
     target_root: &Path,
     machine_id_hex: &str,
+    user_password: &Secret,
 ) -> Result<SandboxOutcome, Vec<Refusal>> {
     execute_sandbox_inner(
         manifest,
         image,
         target_root,
         machine_id_hex,
+        user_password,
         None,
         &mut None,
         None,
@@ -1225,6 +1237,7 @@ pub fn execute_sandbox_journaled(
     image: &Path,
     target_root: &Path,
     machine_id_hex: &str,
+    user_password: &Secret,
     journal_path: &Path,
 ) -> Result<SandboxOutcome, Vec<Refusal>> {
     if std::fs::symlink_metadata(journal_path).is_ok() {
@@ -1267,6 +1280,7 @@ pub fn execute_sandbox_journaled(
         image,
         target_root,
         machine_id_hex,
+        user_password,
         Some(journal_path),
         &mut journal,
         None,
@@ -1300,6 +1314,7 @@ pub fn execute_sandbox_resume(
     image: &Path,
     target_root: &Path,
     machine_id_hex: &str,
+    user_password: &Secret,
     journal_path: &Path,
 ) -> Result<SandboxOutcome, Vec<Refusal>> {
     // The journal must exist and load exactly; either way
@@ -1421,6 +1436,7 @@ pub fn execute_sandbox_resume(
         image,
         target_root,
         machine_id_hex,
+        user_password,
         Some(journal_path),
         &mut journal_out,
         Some(ResumeState { journal, from_job }),
@@ -1433,6 +1449,7 @@ fn execute_sandbox_inner(
     image: &Path,
     target_root: &Path,
     machine_id_hex: &str,
+    user_password: &Secret,
     journal_path: Option<&Path>,
     journal_out: &mut Option<InstallJournal>,
     resume: Option<ResumeState>,
@@ -1558,6 +1575,56 @@ fn execute_sandbox_inner(
     if !refusals.is_empty() {
         return Err(refusals);
     }
+    // Hash the user password now — after preflight (a
+    // refused plan never triggers hashing work) and before
+    // the journal or any target write, so a hashing refusal
+    // leaves everything untouched. On a resume whose users
+    // job is already Done the shadow entry from the
+    // interrupted run stands and no hashing is needed (the
+    // password was still required at dispatch by the
+    // two-secret protocol; it is simply not re-consumed).
+    let users_done = resume.as_ref().is_some_and(|state| {
+        manifest
+            .jobs
+            .iter()
+            .position(|job| job.module == "users")
+            .is_some_and(|index| {
+                state
+                    .journal
+                    .jobs
+                    .get(index)
+                    .is_some_and(|job| job.phase == JobPhase::Done)
+            })
+    });
+    let shadow_hash: Option<String> = if users_done {
+        None
+    } else {
+        if user_password.char_len() < MIN_SECRET_CHARS {
+            return Err(vec![refusal(
+                "user-password-too-short",
+                format!(
+                    "user password must be at least {MIN_SECRET_CHARS} characters; \
+                     refusing to set a weaker shadow entry, nothing written"
+                ),
+            )]);
+        }
+        match hash_password(user_password.expose()) {
+            Ok(hash) => Some(hash),
+            Err(e) => {
+                return Err(vec![refusal(
+                    match e {
+                        ShadowCryptError::NoRandomness => "password-salt-entropy",
+                        _ => "user-password-invalid",
+                    },
+                    format!(
+                        "user password could not be hashed for the shadow entry \
+                         ({e}); refusing rather than writing a locked or \
+                         pending account, nothing written"
+                    ),
+                )]);
+            }
+        }
+    };
     // Preflight passed and nothing is written yet: create
     // the recovery journal now (fresh run), or transition
     // the resumed journal back to Running and save it, so a
@@ -1925,19 +1992,27 @@ fn execute_sandbox_inner(
                             0o644,
                             written,
                         )?;
-                        // Locked with the explicit
-                        // password-pending marker (root keeps
-                        // plain `!`): the user password is
-                        // transported to the helper at execute
-                        // but no backend hashes it yet and this
-                        // executor never receives it, so the
-                        // account must not look password-set.
+                        // Real SHA-512-crypt hash of the
+                        // fd-transported user password,
+                        // computed before any write (root
+                        // keeps plain `!`, locked). The
+                        // sealed plan's password-pending
+                        // marker is a placeholder and must
+                        // never reach the installed shadow;
+                        // a missing hash here is a logic
+                        // error and fails closed instead of
+                        // writing the marker.
+                        let shadow_hash = shadow_hash.as_deref().ok_or_else(|| {
+                            "users job ran without a computed shadow hash; \
+                             refusing to write a pending/locked user entry"
+                                .to_string()
+                        })?;
                         write_target_file(
                             target_root,
                             "etc/shadow",
                             &format!(
                                 "root:!:19000:0:99999:7:::\n\
-                                 {user}:{PASSWORD_PENDING_MARKER}:19000:0:99999:7:::\n"
+                                 {user}:{shadow_hash}:19000:0:99999:7:::\n"
                             ),
                             0o640,
                             written,
@@ -2201,7 +2276,7 @@ mod tests {
         let dir = temp_dir(tag);
         let image = image_in(&dir, 600);
         let root = dir.join("target");
-        let result = execute_sandbox(manifest, &image, &root, MACHINE_ID);
+        let result = execute_sandbox(manifest, &image, &root, MACHINE_ID, &user_password());
         (dir, image, root, result)
     }
 
@@ -2224,13 +2299,20 @@ mod tests {
 
     const MACHINE_ID: &str = "0123456789abcdef0123456789abcdef";
 
+    /// The fd-transported user password fixture: at least
+    /// the helper's minimum length, never a real credential.
+    fn user_password() -> Secret {
+        Secret::from_bytes(b"correct-horse-battery".to_vec()).unwrap()
+    }
+
     #[test]
     fn sandbox_execution_writes_gpt_and_target_tree() {
         let manifest = parsed();
         let dir = temp_dir("happy");
         let image = image_in(&dir, 600);
         let root = dir.join("target");
-        let outcome = execute_sandbox(&manifest, &image, &root, MACHINE_ID).unwrap();
+        let outcome =
+            execute_sandbox(&manifest, &image, &root, MACHINE_ID, &user_password()).unwrap();
         // GPT: protective MBR + header signature + CRCs
         // verify. Sparse 600 GiB image: read head/tail only.
         let bytes = {
@@ -2273,16 +2355,39 @@ mod tests {
         );
         let shadow = std::fs::read_to_string(root.join("etc/shadow")).unwrap();
         assert!(shadow.contains("root:!:19000:"), "{shadow}");
+        // The user entry carries a real SHA-512-crypt hash of
+        // the transported password: the sealed plan's
+        // password-pending marker is gone, the account is
+        // not locked, the plaintext is nowhere in the file,
+        // and the hash verifies against the fixture password
+        // (and only it).
         assert!(
-            shadow.contains(&format!(
-                "{}:{PASSWORD_PENDING_MARKER}:19000:",
-                manifest.username
-            )),
-            "{shadow}"
+            !shadow.contains(PASSWORD_PENDING_MARKER),
+            "pending marker must not reach the installed shadow: {shadow}"
         );
         assert!(
-            !shadow.contains(&format!("{}:!:", manifest.username)),
-            "user shadow must carry the pending marker, not plain !: {shadow}"
+            !shadow.contains("correct-horse-battery"),
+            "plaintext password leaked into shadow: {shadow}"
+        );
+        let user_line = shadow
+            .lines()
+            .find(|line| line.starts_with(&format!("{}:", manifest.username)))
+            .expect("user shadow line");
+        let shadow_field = user_line.split(':').nth(1).expect("shadow field");
+        assert!(
+            shadow_field.starts_with(&format!(
+                "$6$rounds={}$",
+                crate::shadow_crypt::DEFAULT_ROUNDS
+            )),
+            "{shadow_field}"
+        );
+        assert!(
+            crate::shadow_crypt::verify_password(b"correct-horse-battery", shadow_field),
+            "shadow hash must verify against the transported password"
+        );
+        assert!(
+            !crate::shadow_crypt::verify_password(b"correct-horse-batterx", shadow_field),
+            "shadow hash must not verify against a wrong password"
         );
         // Two-secret bundle file materialised with content;
         // plain plan has no crypttab/conf-hook.
@@ -2297,8 +2402,16 @@ mod tests {
             "{secrets_conf}"
         );
         assert!(
+            secrets_conf.contains("password_hashing=sha512-crypt-$6$-helper-at-execute"),
+            "{secrets_conf}"
+        );
+        assert!(
             secrets_conf.contains(&format!("shadow_marker={PASSWORD_PENDING_MARKER}")),
             "{secrets_conf}"
+        );
+        assert!(
+            !secrets_conf.contains("correct-horse-battery"),
+            "plaintext password leaked into install-secrets.conf: {secrets_conf}"
         );
         assert!(!root.join("etc/crypttab").exists());
         assert!(!root.join("etc/cryptsetup-initramfs/conf-hook").exists());
@@ -2318,25 +2431,71 @@ mod tests {
         // Undersized image.
         let small = image_in(&dir, 1);
         let root = dir.join("target");
-        let err = execute_sandbox(&manifest, &small, &root, MACHINE_ID).unwrap_err();
+        let err =
+            execute_sandbox(&manifest, &small, &root, MACHINE_ID, &user_password()).unwrap_err();
         assert!(err.iter().any(|r| r.code == "image-too-small"));
         assert!(!root.exists());
         // Missing image.
-        let err = execute_sandbox(&manifest, &dir.join("nope.img"), &root, MACHINE_ID).unwrap_err();
+        let err = execute_sandbox(
+            &manifest,
+            &dir.join("nope.img"),
+            &root,
+            MACHINE_ID,
+            &user_password(),
+        )
+        .unwrap_err();
         assert!(err.iter().any(|r| r.code == "image-missing"));
         // Non-empty target.
         let image = image_in(&dir, 600);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("keep.txt"), "keep").unwrap();
-        let err = execute_sandbox(&manifest, &image, &root, MACHINE_ID).unwrap_err();
+        let err =
+            execute_sandbox(&manifest, &image, &root, MACHINE_ID, &user_password()).unwrap_err();
         assert!(err.iter().any(|r| r.code == "target-not-empty"));
         assert_eq!(
             std::fs::read_to_string(root.join("keep.txt")).unwrap(),
             "keep"
         );
         // Bad machine id.
-        let err = execute_sandbox(&manifest, &image, &dir.join("t2"), "xyz").unwrap_err();
+        let err = execute_sandbox(&manifest, &image, &dir.join("t2"), "xyz", &user_password())
+            .unwrap_err();
         assert!(err.iter().any(|r| r.code == "machine-id-invalid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_refuses_unhashable_user_password_writing_nothing() {
+        let manifest = parsed();
+        let dir = temp_dir("bad-password");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        // Too short: refused before any write, never hashed
+        // into a weak shadow entry and never replaced by
+        // the pending marker as a silent fallback.
+        let short = Secret::from_bytes(b"short".to_vec()).unwrap();
+        let err = execute_sandbox(&manifest, &image, &root, MACHINE_ID, &short).unwrap_err();
+        assert!(
+            err.iter().any(|r| r.code == "user-password-too-short"),
+            "{err:?}"
+        );
+        assert!(!root.exists(), "refusal must write no target tree");
+        assert!(
+            head_is_zero(&image),
+            "refusal must leave the image untouched"
+        );
+        // Cleared (empty) secret: same fail-closed path.
+        let mut cleared = user_password();
+        cleared.clear();
+        let err = execute_sandbox(&manifest, &image, &root, MACHINE_ID, &cleared).unwrap_err();
+        assert!(
+            err.iter().any(|r| r.code == "user-password-too-short"),
+            "{err:?}"
+        );
+        assert!(!root.exists());
+        assert!(head_is_zero(&image));
+        // Oversize never reaches the executor: the Secret
+        // transport bound refuses it at construction.
+        assert!(Secret::from_bytes(vec![b'x'; crate::helper::MAX_SECRET_BYTES + 1]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2348,12 +2507,26 @@ mod tests {
         let real = image_in(&dir, 600);
         let link = dir.join("link.img");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let err = execute_sandbox(&manifest, &link, &dir.join("target"), MACHINE_ID).unwrap_err();
+        let err = execute_sandbox(
+            &manifest,
+            &link,
+            &dir.join("target"),
+            MACHINE_ID,
+            &user_password(),
+        )
+        .unwrap_err();
         assert!(err.iter().any(|r| r.code == "image-not-regular-file"));
         // LUKS manifest refuses honestly, image untouched.
         manifest.encrypt_root = true;
         let before = std::fs::metadata(&real).unwrap().len();
-        let err = execute_sandbox(&manifest, &real, &dir.join("target"), MACHINE_ID).unwrap_err();
+        let err = execute_sandbox(
+            &manifest,
+            &real,
+            &dir.join("target"),
+            MACHINE_ID,
+            &user_password(),
+        )
+        .unwrap_err();
         assert!(err.iter().any(|r| r.code == "luks-unavailable"));
         assert_eq!(std::fs::metadata(&real).unwrap().len(), before);
         // Head sector still zero: nothing was written.
@@ -2696,7 +2869,8 @@ mod tests {
         std::fs::create_dir_all(&real_root).unwrap();
         let root = dir.join("target");
         std::os::unix::fs::symlink(&real_root, &root).unwrap();
-        let err = execute_sandbox(&manifest, &image, &root, MACHINE_ID).unwrap_err();
+        let err =
+            execute_sandbox(&manifest, &image, &root, MACHINE_ID, &user_password()).unwrap_err();
         assert!(
             err.iter()
                 .any(|r| r.code == "target-not-directory" || r.code == "target-symlinked-parent"),
@@ -2827,7 +3001,8 @@ mod tests {
         let dir = temp_dir("machine-id-zero");
         let image = image_in(&dir, 600);
         let root = dir.join("target");
-        let err = execute_sandbox(&manifest, &image, &root, &"0".repeat(32)).unwrap_err();
+        let err = execute_sandbox(&manifest, &image, &root, &"0".repeat(32), &user_password())
+            .unwrap_err();
         assert!(
             err.iter().any(|r| r.code == "machine-id-invalid"),
             "{err:?}"
@@ -2845,8 +3020,15 @@ mod tests {
         let image = image_in(&dir, 600);
         let root = dir.join("target");
         let journal_path = dir.join("install.journal");
-        let outcome =
-            execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        let outcome = execute_sandbox_journaled(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap();
         assert!(!outcome.events.is_empty());
         let journal = InstallJournal::load(&journal_path).unwrap();
         assert_eq!(journal.phase, JournalPhase::Completed);
@@ -2873,8 +3055,15 @@ mod tests {
         let root = dir.join("target");
         let journal_path = dir.join("install.journal");
         std::fs::write(&journal_path, "not a journal\n").unwrap();
-        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_journaled(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-unreadable");
         assert_eq!(
             std::fs::read_to_string(&journal_path).unwrap(),
@@ -2887,8 +3076,15 @@ mod tests {
         existing.mark_validated().unwrap();
         existing.save(&journal_path).unwrap();
         let before = std::fs::read(&journal_path).unwrap();
-        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_journaled(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-exists");
         assert!(err[0].message.contains("not started"), "{}", err[0].message);
         assert_eq!(std::fs::read(&journal_path).unwrap(), before);
@@ -2904,8 +3100,15 @@ mod tests {
         let image = image_in(&dir, 600);
         let root = dir.join("target");
         let journal_path = dir.join("install.journal");
-        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_journaled(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert!(err.iter().any(|r| r.code == "luks-unavailable"));
         assert!(
             !journal_path.exists(),
@@ -2925,8 +3128,15 @@ mod tests {
         let image = image_in(&dir, 600);
         let root = dir.join("target");
         let journal_path = dir.join("install.journal");
-        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_journaled(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "sandbox-execution-failed");
         assert!(head_is_zero(&image), "GPT untouched on tree failure");
         let journal = InstallJournal::load(&journal_path).unwrap();
@@ -2966,8 +3176,15 @@ mod tests {
         let image = image_in(&dir, 600);
         let root = dir.join("target");
         let journal_path = dir.join("install.journal");
-        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_journaled(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "sandbox-execution-failed");
         manifest.files.pop();
         (dir, image, root, journal_path, manifest)
@@ -2978,8 +3195,15 @@ mod tests {
         use crate::install_journal::{JobPhase, JournalPhase};
         let (dir, image, root, journal_path, manifest) = interrupted("resume-ok");
         assert!(head_is_zero(&image), "GPT not written before resume");
-        let outcome =
-            execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        let outcome = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap();
         // Leading resume event; the Done mount job is skipped
         // entirely, the Failed unpackfs job re-runs, and the
         // deferred partition job runs last to 100%.
@@ -3041,8 +3265,15 @@ mod tests {
         // Wrong manifest digest.
         let mut wrong = manifest.clone();
         wrong.digest_hex = "b".repeat(64);
-        let err =
-            execute_sandbox_resume(&wrong, &image, &root, MACHINE_ID, &journal_path).unwrap_err();
+        let err = execute_sandbox_resume(
+            &wrong,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-identity-mismatch");
         assert!(
             err[0].message.contains("manifest digest"),
@@ -3052,15 +3283,29 @@ mod tests {
         // Disk serial the journal never sealed.
         let mut wrong = manifest.clone();
         wrong.disk_serial = "SERIAL999".into();
-        let err =
-            execute_sandbox_resume(&wrong, &image, &root, MACHINE_ID, &journal_path).unwrap_err();
+        let err = execute_sandbox_resume(
+            &wrong,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-identity-mismatch");
         assert!(err[0].message.contains("disk serial"), "{}", err[0].message);
         // Different job module sequence, same digest field.
         let mut wrong = manifest.clone();
         wrong.jobs.swap(3, 4);
-        let err =
-            execute_sandbox_resume(&wrong, &image, &root, MACHINE_ID, &journal_path).unwrap_err();
+        let err = execute_sandbox_resume(
+            &wrong,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-identity-mismatch");
         assert!(
             err[0].message.contains("job module sequence"),
@@ -3080,10 +3325,25 @@ mod tests {
         let root = dir.join("target");
         let journal_path = dir.join("install.journal");
         // Completed journal refuses, byte-identical after.
-        execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        execute_sandbox_journaled(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap();
         let before = std::fs::read(&journal_path).unwrap();
-        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-not-resumable");
         assert!(err[0].message.contains("completed"), "{}", err[0].message);
         assert_eq!(std::fs::read(&journal_path).unwrap(), before);
@@ -3095,8 +3355,15 @@ mod tests {
         fresh.save(&journal_path).unwrap();
         let before = std::fs::read(&journal_path).unwrap();
         let root2 = dir.join("target2");
-        let err = execute_sandbox_resume(&manifest, &image, &root2, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root2,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-not-resumable");
         assert_eq!(std::fs::read(&journal_path).unwrap(), before);
         assert!(!root2.exists(), "nothing executed");
@@ -3110,14 +3377,28 @@ mod tests {
         let image = image_in(&dir, 600);
         let root = dir.join("target");
         let journal_path = dir.join("install.journal");
-        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-missing");
         assert!(!journal_path.exists(), "missing journal not created");
         assert!(!root.exists(), "nothing executed");
         std::fs::write(&journal_path, "not a journal\n").unwrap();
-        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-unreadable");
         assert_eq!(
             std::fs::read_to_string(&journal_path).unwrap(),
@@ -3158,8 +3439,15 @@ mod tests {
         // interruption: resume must not rewrite it.
         std::fs::create_dir_all(root.join("etc")).unwrap();
         std::fs::write(root.join("etc/machine-id"), "marker\n").unwrap();
-        let outcome =
-            execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        let outcome = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap();
         assert!(
             outcome.events[0].contains("install_resumed")
                 && outcome.events[0].contains("from_job=4"),
@@ -3207,8 +3495,15 @@ mod tests {
         journal.job_started(0).unwrap();
         journal.save(&journal_path).unwrap();
         let before = std::fs::read(&journal_path).unwrap();
-        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert_eq!(err[0].code, "journal-not-resumable");
         assert!(
             err[0].message.contains("manual intervention")
@@ -3230,8 +3525,15 @@ mod tests {
         // refusal there must not consume the failure record:
         // the journal stays Failed, byte-identical.
         manifest.encrypt_root = true;
-        let err = execute_sandbox_resume(&manifest, &image, &root, MACHINE_ID, &journal_path)
-            .unwrap_err();
+        let err = execute_sandbox_resume(
+            &manifest,
+            &image,
+            &root,
+            MACHINE_ID,
+            &user_password(),
+            &journal_path,
+        )
+        .unwrap_err();
         assert!(err.iter().any(|r| r.code == "luks-unavailable"), "{err:?}");
         assert_eq!(std::fs::read(&journal_path).unwrap(), before);
         assert!(head_is_zero(&image));

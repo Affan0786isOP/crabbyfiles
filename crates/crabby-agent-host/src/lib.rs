@@ -128,6 +128,7 @@ pub struct BoundedLineReader<R> {
     inner: R,
     max_line_bytes: usize,
     since_newline: usize,
+    handed_len: usize,
 }
 
 impl<R> BoundedLineReader<R> {
@@ -136,12 +137,16 @@ impl<R> BoundedLineReader<R> {
             inner,
             max_line_bytes: max_line_bytes.max(1),
             since_newline: 0,
+            handed_len: 0,
         }
     }
 }
 
 impl<R: std::io::BufRead> std::io::Read for BoundedLineReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         use std::io::BufRead as _;
         let available = self.fill_buf()?;
         let n = available.len().min(buf.len());
@@ -156,11 +161,13 @@ impl<R: std::io::BufRead> std::io::BufRead for BoundedLineReader<R> {
         let remaining = self.max_line_bytes.saturating_sub(self.since_newline);
         let buf = self.inner.fill_buf()?;
         if buf.is_empty() {
+            self.handed_len = 0;
             return Ok(buf);
         }
         if remaining == 0 {
             if buf[0] == b'\n' {
                 // Line of exactly the cap, properly terminated.
+                self.handed_len = 1;
                 return Ok(&buf[..1]);
             }
             // Budget spent and the line still has not ended.
@@ -173,13 +180,19 @@ impl<R: std::io::BufRead> std::io::BufRead for BoundedLineReader<R> {
         // boundary confusion: cap the slice at the budget, and
         // if the budget ends mid-line the next fill errors.
         let cap = remaining.min(buf.len());
+        self.handed_len = cap;
         Ok(&buf[..cap])
     }
 
     fn consume(&mut self, amt: usize) {
-        // Inspect the consumed bytes to reset the line counter.
-        // fill_buf was just called by read_line/read, so the
-        // inner buffer still holds them.
+        // Clamp to what fill_buf actually handed out; a caller
+        // consuming without fill_buf must not make us refill
+        // (blocking) or discard freshly read bytes.
+        let amt = amt.min(self.handed_len);
+        self.handed_len = 0;
+        if amt == 0 {
+            return;
+        }
         if let Ok(buf) = self.inner.fill_buf() {
             let consumed = &buf[..amt.min(buf.len())];
             match consumed.iter().rposition(|b| *b == b'\n') {
@@ -199,15 +212,40 @@ impl<R: std::io::BufRead> std::io::BufRead for BoundedLineReader<R> {
 /// cannot offer Approve for text that is not on screen even
 /// when the text is inside the static approvable budgets.
 pub fn fully_shown(original: &str, shown_lines: &[String]) -> bool {
-    let mut want = original.chars().filter(|c| !c.is_whitespace());
-    for line in shown_lines {
-        for c in line.chars().filter(|c| !c.is_whitespace()) {
-            if want.next() != Some(c) {
-                return false;
+    // Exact reconstruction: lines joined with "" (hard break)
+    // or one space (wrap point) must reproduce the original
+    // byte-for-byte. Ignoring whitespace entirely would vouch
+    // for a rendering that collapsed spaces inside a JSON
+    // string value ("a  b" shown as "a b").
+    if shown_lines.is_empty() {
+        return original.is_empty();
+    }
+    // Set of byte offsets in `original` reachable after each line.
+    let mut reachable = vec![0usize];
+    for (idx, line) in shown_lines.iter().enumerate() {
+        let mut next = Vec::new();
+        for pos in reachable {
+            let starts: &[usize] = if idx == 0 {
+                &[pos]
+            } else if original[pos..].starts_with(' ') {
+                &[pos, pos + 1]
+            } else {
+                &[pos]
+            };
+            for &start in starts {
+                if original[start..].starts_with(line.as_str()) {
+                    next.push(start + line.len());
+                }
             }
         }
+        next.sort_unstable();
+        next.dedup();
+        if next.is_empty() {
+            return false;
+        }
+        reachable = next;
     }
-    want.next().is_none()
+    reachable.contains(&original.len())
 }
 
 /// Fully-visible budgets for the detail panel: description and
@@ -301,6 +339,16 @@ impl RequestView {
         let mut blockers = Vec::new();
         if now_unix >= self.expires_at {
             blockers.push("request expired");
+        }
+        if now_unix > i64::MIN / 2 && self.expires_at > now_unix.saturating_add(600) {
+            blockers.push("request expiry beyond confirmation TTL");
+        }
+        if self.actor.trim().is_empty()
+            || self.action_id.trim().is_empty()
+            || self.description.trim().is_empty()
+            || self.plan.trim().is_empty()
+        {
+            blockers.push("request fields empty");
         }
         if self.arguments_truncated {
             blockers.push("arguments truncated");
@@ -712,6 +760,9 @@ mod tests {
         assert!(!fully_shown("copy a to b", &["copy a to...".into()]));
         assert!(!fully_shown("copy a to b", &["copy a".into()]));
         assert!(fully_shown("", &[]));
+        // Collapsed whitespace inside a string value is not shown.
+        assert!(!fully_shown("\"a  b\"", &["\"a b\"".into()]));
+        assert!(fully_shown("xxxx", &["xx".into(), "xx".into()]));
     }
 
     #[test]
@@ -807,7 +858,7 @@ impl OutcomeFilter {
 
 /// Audit viewer state: search text + outcome chip + selection.
 /// Pure data; the window owns rendering and input.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AuditViewState {
     pub query: String,
     pub outcome: OutcomeFilter,
@@ -843,7 +894,7 @@ impl AuditViewState {
     /// Append one typed character to the search query, bounded so
     /// a stuck key or paste cannot grow it without limit.
     pub fn push_query_char(&mut self, c: char) {
-        if self.query.chars().count() < MAX_AUDIT_QUERY_CHARS && !c.is_control() {
+        if self.query.chars().count() < MAX_AUDIT_QUERY_CHARS && !is_display_forgery(c) {
             self.query.push(c);
             self.selected = 0;
         }
@@ -855,12 +906,16 @@ impl AuditViewState {
     /// and export still cover the full filtered set.
     pub fn rows(&self, entries: &[AuditEntry]) -> Vec<AuditRow> {
         let filter = self.filter();
-        let matched: Vec<&AuditEntry> = entries.iter().filter(|e| filter.matches(e)).collect();
-        let start = matched.len().saturating_sub(MAX_AUDIT_ROWS);
-        let mut rows: Vec<AuditRow> = matched[start..]
+        // Bounded allocation: keep only the most recent
+        // MAX_AUDIT_ROWS matches, never collect the whole trail.
+        let mut matched: Vec<&AuditEntry> = entries
             .iter()
-            .map(|e| AuditRow::from_entry(e))
+            .rev()
+            .filter(|e| filter.matches(e))
+            .take(MAX_AUDIT_ROWS)
             .collect();
+        matched.reverse();
+        let mut rows: Vec<AuditRow> = matched.iter().map(|e| AuditRow::from_entry(e)).collect();
         if self.newest_first {
             rows.reverse();
         }
@@ -874,8 +929,7 @@ impl AuditViewState {
 
     pub fn timeline(&self, entries: &[AuditEntry], max_buckets: usize) -> Vec<TimelineBucket> {
         let filter = self.filter();
-        let selected: Vec<&AuditEntry> = entries.iter().filter(|e| filter.matches(e)).collect();
-        timeline(selected.into_iter(), max_buckets)
+        timeline(entries.iter().filter(|e| filter.matches(e)), max_buckets)
     }
 
     /// Keep selection inside the filtered row count.
@@ -889,7 +943,7 @@ impl AuditViewState {
 }
 
 /// One audit row flattened + sanitized for rendering.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditRow {
     pub seq: u64,
     pub unix_time: i64,
@@ -907,6 +961,27 @@ pub struct AuditRow {
 pub const MAX_AUDIT_QUERY_CHARS: usize = 256;
 pub const MAX_AUDIT_ROWS: usize = 5_000;
 pub const AUDIT_DETAIL_DISPLAY_LIMIT: usize = 512;
+
+impl std::fmt::Debug for AuditViewState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditViewState")
+            .field("query_len", &self.query.len())
+            .field("selected", &self.selected)
+            .field("newest_first", &self.newest_first)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AuditRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditRow")
+            .field("seq", &self.seq)
+            .field("unix_time", &self.unix_time)
+            .field("action_id", &self.action_id)
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
 
 impl AuditRow {
     pub fn from_entry(entry: &AuditEntry) -> AuditRow {
@@ -928,7 +1003,7 @@ impl AuditRow {
                 .as_ref()
                 .map(|u| sanitize_display_bounded(u, 128).0),
             hash_short: entry.hash.as_ref().map(|h| {
-                if h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if h.len() <= 128 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
                     h.chars().take(12).collect()
                 } else {
                     "<invalid>".into()

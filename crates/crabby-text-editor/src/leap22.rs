@@ -1,0 +1,1498 @@
+//! Leap-22: BibTeX (parse/macros/crossref/authors/DOI/validate/dedupe/
+//! sort/serialise/cite) and logs (syslog/RFC 5424/Apache/logfmt/JSON/
+//! generic, histograms/fingerprints/bursts/filter/summary). No `.bst` or
+//! timezone database (naive = UTC); caps (`MAX_*`) bound hostile input,
+//! parsing is iterative and malformed input collects diagnostics.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+pub const MAX_INPUT_BYTES: usize = 1_048_576;
+pub const MAX_BIB_ENTRIES: usize = 4_096;
+pub const MAX_FIELDS_PER_ENTRY: usize = 128;
+pub const MAX_FIELD_VALUE_BYTES: usize = 16_384;
+pub const MAX_BRACE_DEPTH: usize = 32;
+pub const MAX_MACROS: usize = 1_024;
+pub const MAX_AUTHORS: usize = 256;
+pub const MAX_LOG_LINES: usize = 20_000;
+pub const MAX_LOG_LINE_BYTES: usize = 16_384;
+pub const MAX_LOG_FIELDS: usize = 128;
+pub const MAX_OUTPUT_BYTES: usize = 262_144;
+pub const MAX_TIME_BUCKETS: usize = 100_000;
+type Pairs = Vec<(String, String)>;
+type Diags = Vec<Leap22Error>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leap22Error {
+    pub offset: usize,
+    pub message: String,
+}
+fn err(offset: usize, message: impl Into<String>) -> Leap22Error {
+    Leap22Error {
+        offset,
+        message: message.into(),
+    }
+}
+impl fmt::Display for Leap22Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "at byte {}: {}", self.offset, self.message)
+    }
+}
+impl std::error::Error for Leap22Error {}
+fn check_input(input: &str) -> Result<(), Leap22Error> {
+    if input.len() <= MAX_INPUT_BYTES {
+        return Ok(());
+    }
+    Err(err(
+        MAX_INPUT_BYTES,
+        format!("input {} bytes over cap", input.len()),
+    ))
+}
+fn truncate_to(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+fn cap_output(mut s: String) -> String {
+    s.truncate(truncate_to(&s, MAX_OUTPUT_BYTES).len());
+    s
+}
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn epoch_utc(year: i64, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<i64> {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        .get(month.wrapping_sub(1) as usize)
+        .copied()
+        .unwrap_or(0)
+        + if month == 2 && is_leap { 1 } else { 0 };
+    if !(0..=9999).contains(&year) || day == 0 || day > dim || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    let y1 = year - 1;
+    let cum = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let days = 365 * y1 + y1 / 4 - y1 / 100 + y1 / 400 + cum[(month - 1) as usize] + day as i64 - 1
+        + if month > 2 && is_leap { 1 } else { 0 };
+    let secs = h as i64 * 3600 + m as i64 * 60 + s.min(59) as i64;
+    (days - 719_162).checked_mul(86_400)?.checked_add(secs)
+}
+fn month_from_name(name: &str) -> Option<u32> {
+    let lower = name.get(..3)?.to_ascii_lowercase();
+    "janfebmaraprmayjunjulaugsepoctnovdec"
+        .find(&lower)
+        .map(|i| (i / 3) as u32 + 1)
+}
+fn parse_hms(s: &str) -> Option<(u32, u32, u32)> {
+    let p: Vec<&str> = s.split(':').collect();
+    if !(2..=3).contains(&p.len()) {
+        return None;
+    }
+    let raw = p.get(2).copied().unwrap_or("0");
+    let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let (h, m, sec): (u32, u32, u32) =
+        (p[0].parse().ok()?, p[1].parse().ok()?, digits.parse().ok()?);
+    (digits.len() <= 2 && h <= 23 && m <= 59 && sec <= 60).then_some((h, m, sec))
+}
+fn parse_utc_offset(s: &str) -> Option<i64> {
+    let (sign, rest) = match s.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1, s.strip_prefix('+')?),
+    };
+    let digits: String = rest.chars().filter(|c| *c != ':').collect();
+    if digits.is_empty() || digits.len() > 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let padded = format!("{digits:0<4}");
+    let (h, m): (i64, i64) = (padded[..2].parse().ok()?, padded[2..].parse().ok()?);
+    (h <= 23 && m <= 59).then_some(sign * (h * 3600 + m * 60))
+}
+pub fn parse_iso8601_epoch(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (date, rest) = match s.find(['T', 't', ' ']) {
+        Some(i) => (&s[..i], s[i + 1..].trim_start()),
+        None => (s, ""),
+    };
+    let parts: Vec<&str> = date.split('-').collect();
+    if parts.len() != 3 || date.len() > 10 {
+        return None;
+    }
+    let (year, month, day): (i64, u32, u32) = (
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+    );
+    if rest.is_empty() {
+        return epoch_utc(year, month, day, 0, 0, 0);
+    }
+    let (time, offset) = if let Some(t) = rest.strip_suffix(['Z', 'z']) {
+        (t, 0)
+    } else if let Some(i) = rest[1..].find(['+', '-']).map(|i| i + 1) {
+        (&rest[..i], parse_utc_offset(&rest[i..])?)
+    } else {
+        (rest, 0)
+    };
+    let (h, m, sec) = parse_hms(time.trim())?;
+    epoch_utc(year, month, day, h, m, sec)?.checked_sub(offset)
+}
+// BibTeX. Type/field names lowercased, key case preserved, values
+// macro-expanded with grouping braces stripped and whitespace collapsed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BibEntry {
+    pub entry_type: String,
+    pub key: String,
+    pub fields: Pairs,
+}
+impl BibEntry {
+    pub fn get(&self, field: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(field))
+            .map(|(_, v)| v.as_str())
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BibDatabase {
+    pub entries: Vec<BibEntry>,
+    pub diagnostics: Diags,
+}
+struct BibParser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    macros: Pairs,
+    errors: Diags,
+}
+impl<'a> BibParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+    fn error(&mut self, offset: usize, message: impl Into<String>) {
+        if self.errors.len() < MAX_BIB_ENTRIES {
+            self.errors.push(err(offset, message));
+        }
+    }
+    fn take_while(&mut self, pred: impl Fn(u8) -> bool) {
+        self.pos += self.bytes[self.pos..]
+            .iter()
+            .take_while(|&&b| pred(b))
+            .count();
+    }
+    fn skip_ws(&mut self) {
+        self.take_while(|b| b.is_ascii_whitespace());
+    }
+    fn parse_name(&mut self) -> String {
+        let start = self.pos;
+        self.take_while(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        self.text[start..self.pos].to_ascii_lowercase()
+    }
+    fn parse_delimited(&mut self, quoted: bool) -> Option<String> {
+        let start = self.pos;
+        let mut depth = if quoted { 0usize } else { 1 };
+        self.pos += 1;
+        let content = self.pos;
+        while let Some(b) = self.peek() {
+            let closes =
+                (quoted && b == b'"' && depth == 0) || (!quoted && b == b'}' && depth == 1);
+            if closes {
+                let raw = &self.text[content..self.pos];
+                self.pos += 1;
+                let out = raw
+                    .replace("\\{", "\u{e000}")
+                    .replace("\\}", "\u{e001}")
+                    .replace(['{', '}'], "");
+                let out = out
+                    .replace("\\&", "&")
+                    .replace("\\%", "%")
+                    .replace("\\#", "#")
+                    .replace("\\_", "_")
+                    .replace("\\\\", "\\");
+                let out = out.replace('\u{e000}', "{").replace('\u{e001}', "}");
+                let collapsed = collapse_ws(&out);
+                return Some(truncate_to(&collapsed, MAX_FIELD_VALUE_BYTES).to_string());
+            }
+            match b {
+                b'\\' => self.pos = (self.pos + 2).min(self.bytes.len()),
+                b'{' => {
+                    depth = depth.saturating_add(1);
+                    if depth > MAX_BRACE_DEPTH {
+                        self.error(start, "brace depth cap");
+                        return None;
+                    }
+                    self.pos += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        let what = if quoted { "quoted" } else { "braced" };
+        self.error(start, format!("unterminated {what} value"));
+        None
+    }
+    fn parse_value(&mut self) -> Option<String> {
+        let mut out = String::new();
+        loop {
+            self.skip_ws();
+            let part = match self.peek()? {
+                b'{' => self.parse_delimited(false)?,
+                b'"' => self.parse_delimited(true)?,
+                _ => {
+                    let start = self.pos;
+                    self.take_while(|b| b.is_ascii_alphanumeric() || b"_-.:/+".contains(&b));
+                    if self.pos == start {
+                        self.error(start, "expected a value");
+                        return None;
+                    }
+                    let token = &self.text[start..self.pos];
+                    let found = self
+                        .macros
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(token));
+                    match (token.parse::<i64>().is_ok(), found) {
+                        (true, _) => token.to_string(),
+                        (_, Some((_, expanded))) => expanded.clone(),
+                        _ => {
+                            self.error(start, format!("undefined macro '{token}'"));
+                            token.to_string()
+                        }
+                    }
+                }
+            };
+            if out.len() < MAX_FIELD_VALUE_BYTES {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&part);
+            }
+            self.skip_ws();
+            if self.peek() != Some(b'#') {
+                break;
+            }
+            self.pos += 1;
+        }
+        Some(truncate_to(&collapse_ws(&out), MAX_FIELD_VALUE_BYTES).to_string())
+    }
+    fn recover(&mut self) {
+        if self.pos > 0 && self.bytes[self.pos - 1] != b'\n' {
+            self.pos = self.text[self.pos..]
+                .find("\n@")
+                .map_or(self.bytes.len(), |i| self.pos + i + 1);
+        }
+    }
+}
+pub fn parse_bibtex(input: &str) -> Result<BibDatabase, Leap22Error> {
+    check_input(input)?;
+    let mut p = BibParser {
+        text: input,
+        bytes: input.as_bytes(),
+        pos: 0,
+        macros: vec![],
+        errors: vec![],
+    };
+    let (mut entries, mut seen_keys) = (Vec::new(), HashSet::new());
+    while p.pos < p.bytes.len() {
+        match p.bytes[p.pos..].iter().position(|&b| b == b'@') {
+            Some(rel) => p.pos += rel + 1,
+            None => break,
+        }
+        let at = p.pos - 1;
+        p.skip_ws();
+        let entry_type = p.parse_name();
+        p.skip_ws();
+        if entry_type.is_empty() || p.peek() != Some(b'{') {
+            p.error(at, format!("bad @{entry_type}"));
+            p.recover();
+            continue;
+        }
+        if entry_type == "comment" || entry_type == "preamble" {
+            let _ = p.parse_delimited(false);
+            continue;
+        }
+        if entry_type == "string" {
+            p.pos += 1;
+            p.skip_ws();
+            let name = p.parse_name();
+            p.skip_ws();
+            if name.is_empty() || p.peek() != Some(b'=') {
+                p.error(at, "bad @string");
+                p.recover();
+                continue;
+            }
+            p.pos += 1;
+            match p.parse_value() {
+                Some(value) if p.macros.len() < MAX_MACROS => p.macros.push((name, value)),
+                Some(_) => {}
+                None => {
+                    p.recover();
+                    continue;
+                }
+            }
+            p.skip_ws();
+            if p.peek() == Some(b'}') {
+                p.pos += 1;
+            } else {
+                p.recover();
+            }
+            continue;
+        }
+        if entries.len() >= MAX_BIB_ENTRIES {
+            p.error(at, "entry cap");
+            break;
+        }
+        p.pos += 1;
+        p.skip_ws();
+        let key_start = p.pos;
+        p.take_while(|b| b != b',' && b != b'}' && !b.is_ascii_whitespace());
+        let key = p.text[key_start..p.pos].trim().to_string();
+        if key.is_empty() {
+            p.error(at, format!("empty key in @{entry_type}"));
+        } else if !seen_keys.insert(key.to_ascii_lowercase()) {
+            p.error(at, format!("duplicate key '{key}'"));
+        }
+        let mut entry = BibEntry {
+            entry_type,
+            key,
+            fields: Vec::new(),
+        };
+        let mut closed = false;
+        loop {
+            p.skip_ws();
+            match p.peek() {
+                Some(b'}') => {
+                    p.pos += 1;
+                    closed = true;
+                    break;
+                }
+                Some(b',') => {
+                    p.pos += 1;
+                    continue;
+                }
+                None => break,
+                _ => {}
+            }
+            let field_at = p.pos;
+            let field = p.parse_name();
+            p.skip_ws();
+            if field.is_empty() || p.peek() != Some(b'=') {
+                p.error(field_at, format!("malformed field '{field}'"));
+                break;
+            }
+            p.pos += 1;
+            let Some(value) = p.parse_value() else { break };
+            if entry.fields.iter().any(|(n, _)| *n == field) {
+                p.error(field_at, format!("duplicate field '{field}'"));
+            } else if entry.fields.len() < MAX_FIELDS_PER_ENTRY {
+                entry.fields.push((field, value));
+            }
+        }
+        entries.push(entry);
+        if !closed {
+            p.error(at, "unclosed entry");
+            p.recover();
+            if p.peek() == Some(b'@') && p.pos <= at {
+                p.pos = at + 1;
+            }
+        }
+    }
+    Ok(BibDatabase {
+        entries,
+        diagnostics: p.errors,
+    })
+}
+pub fn resolve_crossrefs(db: &mut BibDatabase) -> Diags {
+    let mut errors = Vec::new();
+    let index: HashMap<_, _> = db
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.key.to_ascii_lowercase(), i))
+        .collect();
+    let snapshot = db.entries.clone();
+    for i in 0..db.entries.len() {
+        let (mut chain, mut visited, mut current) = (Vec::new(), HashSet::from([i]), i);
+        while let Some(target) = snapshot[current].get("crossref") {
+            let Some(&next) = index.get(&target.to_ascii_lowercase()) else {
+                errors.push(err(0, format!("unknown crossref '{target}'")));
+                break;
+            };
+            if !visited.insert(next) {
+                let msg = format!("crossref cycle at '{}'", snapshot[next].key);
+                errors.push(err(0, msg));
+                break;
+            }
+            chain.push(next);
+            current = next;
+        }
+        for &ancestor in &chain {
+            for (name, value) in &snapshot[ancestor].fields {
+                if name == "crossref" {
+                    continue;
+                }
+                let inherit = name.as_str();
+                if db.entries[i].get(inherit).is_none()
+                    && db.entries[i].fields.len() < MAX_FIELDS_PER_ENTRY
+                {
+                    db.entries[i].fields.push((inherit.into(), value.clone()));
+                }
+            }
+        }
+    }
+    errors
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Author {
+    pub first: String,
+    pub last: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AuthorList {
+    pub authors: Vec<Author>,
+    pub et_al: bool,
+}
+pub fn parse_authors(field: &str) -> AuthorList {
+    let field = truncate_to(field, MAX_FIELD_VALUE_BYTES);
+    let normalised = field.replace(" AND ", " and ");
+    let mut list = AuthorList::default();
+    for part in normalised.split(" and ") {
+        let part = part.trim();
+        if part.eq_ignore_ascii_case("others") {
+            list.et_al = true;
+            continue;
+        }
+        if part.is_empty() || list.authors.len() >= MAX_AUTHORS {
+            continue;
+        }
+        let name = collapse_ws(part).replace(['{', '}'], "");
+        let author = if let Some((last, rest)) = name.split_once(',') {
+            let first = rest.rsplit(',').next().unwrap_or(rest).trim();
+            Author {
+                first: first.into(),
+                last: last.trim().into(),
+            }
+        } else {
+            let tokens: Vec<&str> = name.split_whitespace().collect();
+            match tokens.len() {
+                0 | 1 => Author {
+                    first: String::new(),
+                    last: tokens.first().copied().unwrap_or("").into(),
+                },
+                n => Author {
+                    first: tokens[..n - 1].join(" "),
+                    last: tokens[n - 1].into(),
+                },
+            }
+        };
+        list.authors.push(author);
+    }
+    list
+}
+pub fn normalize_doi(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    let mut s = s
+        .strip_prefix("https://doi.org/")
+        .or_else(|| s.strip_prefix("doi:"))
+        .unwrap_or(&s)
+        .trim_start()
+        .to_string();
+    while s.ends_with(['.', ',', ';']) {
+        s.pop();
+    }
+    let valid = s.split_once('/').map_or(false, |(reg, suffix)| {
+        !suffix.is_empty()
+            && !suffix.chars().any(char::is_whitespace)
+            && reg.strip_prefix("10.").map_or(false, |r| {
+                !r.is_empty()
+                    && r.split('.')
+                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            })
+    });
+    valid.then_some(s)
+}
+pub fn entry_year(entry: &BibEntry) -> Option<i32> {
+    entry
+        .get("year")?
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|t| t.len() == 4)?
+        .parse::<i32>()
+        .ok()
+        .filter(|y| (1000..=2999).contains(y))
+}
+pub fn validate_entry(entry: &BibEntry) -> Diags {
+    let required: &[&str] = match entry.entry_type.as_str() {
+        "article" => &["author", "title", "journal", "year"],
+        "book" => &["title", "publisher", "year"],
+        "inproceedings" | "conference" | "incollection" => {
+            &["author", "title", "booktitle", "year"]
+        }
+        "phdthesis" | "mastersthesis" => &["author", "title", "school", "year"],
+        "techreport" => &["author", "title", "institution", "year"],
+        _ => &[],
+    };
+    let errors: Diags = required
+        .iter()
+        .filter(|f| entry.get(f).map_or(true, |v| v.trim().is_empty()))
+        .map(|f| err(0, format!("'{}' missing '{f}'", entry.key)))
+        .collect();
+    errors
+}
+pub fn find_duplicates(entries: &[BibEntry]) -> Vec<(usize, usize)> {
+    fn norm_title(title: &str) -> String {
+        let cleaned: String = title
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect();
+        collapse_ws(&cleaned.to_lowercase())
+    }
+    let (mut out, mut by_doi, mut by_title) = (Vec::new(), HashMap::new(), HashMap::new());
+    for (i, entry) in entries.iter().enumerate().take(MAX_BIB_ENTRIES) {
+        if let Some(doi) = entry.get("doi").and_then(normalize_doi) {
+            if let Some(first) = by_doi.insert(doi.clone(), i) {
+                out.push((first, i));
+            }
+        }
+        if let (Some(title), Some(year)) = (entry.get("title"), entry_year(entry)) {
+            let key = (norm_title(title), year);
+            if !key.0.is_empty() {
+                if let Some(first) = by_title.insert(key, i) {
+                    if !out.contains(&(first, i)) {
+                        out.push((first, i));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+pub fn sort_entries(entries: &mut [BibEntry]) {
+    fn surname(e: &BibEntry) -> String {
+        let field = e.get("author").or_else(|| e.get("editor")).unwrap_or("");
+        parse_authors(field)
+            .authors
+            .first()
+            .map_or(String::new(), |a| a.last.to_ascii_lowercase())
+    }
+    entries.sort_by(|a, b| {
+        surname(a)
+            .cmp(&surname(b))
+            .then(
+                entry_year(a)
+                    .unwrap_or(i32::MAX)
+                    .cmp(&entry_year(b).unwrap_or(i32::MAX)),
+            )
+            .then(a.key.to_ascii_lowercase().cmp(&b.key.to_ascii_lowercase()))
+    });
+}
+pub fn serialize_bibtex(entries: &[BibEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries.iter().take(MAX_BIB_ENTRIES) {
+        if out.len() >= MAX_OUTPUT_BYTES {
+            break;
+        }
+        out.push_str(&format!(
+            "@{}{{{},\n",
+            entry.entry_type.to_ascii_lowercase(),
+            entry.key
+        ));
+        for (name, value) in entry.fields.iter().take(MAX_FIELDS_PER_ENTRY) {
+            let escaped = value.replace(['\n', '\r', '\t'], " ");
+            let escaped = escaped
+                .replace('\\', "\\\\")
+                .replace('{', "\\{")
+                .replace('}', "\\}")
+                .replace('&', "\\&");
+            out.push_str(&format!(
+                "  {} = {{{escaped}}},\n",
+                name.to_ascii_lowercase()
+            ));
+        }
+        out.push_str("}\n\n");
+    }
+    cap_output(out)
+}
+pub fn cite_author_year(entry: &BibEntry, narrative: bool) -> String {
+    let field = entry
+        .get("author")
+        .or_else(|| entry.get("editor"))
+        .unwrap_or("");
+    let list = parse_authors(field);
+    let names: Vec<&str> = list
+        .authors
+        .iter()
+        .map(|a| a.last.as_str())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let who = match names.len() {
+        0 => entry.key.clone(),
+        1 if list.et_al => format!("{} et al.", names[0]),
+        1 => names[0].to_string(),
+        2 if !list.et_al => format!("{} & {}", names[0], names[1]),
+        _ => format!("{} et al.", names[0]),
+    };
+    let year = entry_year(entry).map_or("n.d.".into(), |y| y.to_string());
+    if narrative {
+        format!("{who} ({year})")
+    } else {
+        format!("({who}, {year})")
+    }
+}
+// Logs. Severity ordered Unknown < Trace < … < Fatal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum LogLevel {
+    #[default]
+    Unknown,
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+impl LogLevel {
+    pub fn is_error(self) -> bool {
+        self >= LogLevel::Error
+    }
+}
+pub fn parse_level(word: &str) -> LogLevel {
+    let w = word
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '(' | ')' | ':' | ','));
+    match w.to_ascii_lowercase().as_str() {
+        "trace" => LogLevel::Trace,
+        "debug" => LogLevel::Debug,
+        "info" | "notice" => LogLevel::Info,
+        "warn" | "warning" => LogLevel::Warn,
+        "error" | "err" | "severe" => LogLevel::Error,
+        "fatal" | "crit" | "critical" | "alert" | "emerg" | "panic" => LogLevel::Fatal,
+        _ => LogLevel::Unknown,
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogRecord {
+    pub timestamp_raw: String,
+    pub epoch_seconds: Option<i64>,
+    pub level: LogLevel,
+    pub source: String,
+    pub message: String,
+    pub fields: Pairs,
+}
+impl LogRecord {
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogParseOutcome {
+    pub records: Vec<LogRecord>,
+    pub diagnostics: Diags,
+}
+fn push_field(fields: &mut Pairs, name: &str, value: impl Into<String>) {
+    if fields.len() < MAX_LOG_FIELDS && !name.is_empty() {
+        let value = value.into();
+        fields.push((
+            truncate_to(name, 128).into(),
+            truncate_to(&value, MAX_FIELD_VALUE_BYTES).into(),
+        ));
+    }
+}
+fn split_token(s: &str) -> (&str, &str) {
+    let s = s.trim_start();
+    match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], s[i..].trim_start()),
+        None => (s, ""),
+    }
+}
+fn scan_quoted(line: &str, i: &mut usize) -> Option<String> {
+    let bytes = line.as_bytes();
+    if bytes.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    while *i < bytes.len() {
+        match bytes[*i] {
+            b'\\' => *i = (*i + 2).min(bytes.len()),
+            b'"' => {
+                let raw = &line[start..*i];
+                *i += 1;
+                let out = raw
+                    .replace("\\n", "\n")
+                    .replace("\\t", "\t")
+                    .replace("\\r", "\r")
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\");
+                return Some(truncate_to(&out, MAX_FIELD_VALUE_BYTES).into());
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+fn parse_rfc5424(line: &str, diags: &mut Diags, offset: usize) -> Option<LogRecord> {
+    let rest = line.strip_prefix('<')?;
+    let close = rest.find('>')?;
+    if close > 3 {
+        return None;
+    }
+    let pri: u32 = rest[..close].parse().ok()?;
+    let mut tokens = rest[close + 1..].splitn(7, ' ');
+    let version = tokens.next()?;
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (timestamp, _host, app) = (tokens.next()?, tokens.next()?, tokens.next()?);
+    let (_pid, _msgid) = (tokens.next().unwrap_or("-"), tokens.next().unwrap_or("-"));
+    let mut rest = tokens.next().unwrap_or("");
+    rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix("- ") {
+        rest = after;
+    } else if rest == "-" {
+        rest = "";
+    } else if rest.starts_with('[') {
+        while rest.starts_with('[') {
+            // skip structured-data elements
+            rest = rest[rest.find(']')? + 1..].trim_start();
+        }
+    }
+    let mut record = LogRecord::default();
+    if pri > 191 {
+        diags.push(err(offset, format!("PRI {pri} out of range")));
+    } else {
+        record.level = match pri % 8 {
+            0..=2 => LogLevel::Fatal,
+            3 => LogLevel::Error,
+            4 => LogLevel::Warn,
+            5 | 6 => LogLevel::Info,
+            _ => LogLevel::Debug,
+        };
+    }
+    if timestamp != "-" {
+        record.timestamp_raw = timestamp.into();
+        record.epoch_seconds = parse_iso8601_epoch(timestamp);
+    }
+    if app != "-" {
+        record.source = app.into();
+    }
+    record.message = rest.trim_start().trim_start_matches('\u{feff}').into();
+    Some(record)
+}
+fn parse_syslog_bsd(line: &str, default_year: i32) -> Option<LogRecord> {
+    let (month_name, rest) = split_token(line);
+    if month_name.len() != 3 {
+        return None;
+    }
+    let month = month_from_name(month_name)?;
+    let (day_raw, rest) = split_token(rest);
+    let day: u32 = day_raw.parse().ok()?;
+    let (time_raw, rest) = split_token(rest);
+    let (h, m, s) = parse_hms(time_raw)?;
+    let (host, rest) = split_token(rest);
+    let colon = rest.find(": ")?;
+    let tag = &rest[..colon];
+    if host.is_empty() || tag.is_empty() || tag.len() > 128 || tag.contains(char::is_whitespace) {
+        return None;
+    }
+    let (app, pid) = match tag.split_once('[') {
+        Some((app, pid)) => (app, pid.trim_end_matches(']')),
+        None => (tag, ""),
+    };
+    let raw_message = rest[colon + 2..].trim();
+    let (token, after) = split_token(raw_message);
+    let mut record = LogRecord::default();
+    record.timestamp_raw = format!("{month_name} {day_raw} {time_raw}");
+    record.epoch_seconds = epoch_utc(default_year as i64, month, day, h, m, s);
+    record.level = parse_level(token);
+    record.source = app.into();
+    record.message = if record.level != LogLevel::Unknown && !after.is_empty() {
+        after.trim_start_matches([':', '-', ' ']).into()
+    } else {
+        raw_message.into()
+    };
+    if !pid.is_empty() {
+        push_field(&mut record.fields, "pid", pid);
+    }
+    Some(record)
+}
+fn parse_apache(line: &str) -> Option<LogRecord> {
+    let parts: Vec<&str> = line.split('"').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let bracket = parts[0].find(" [")?;
+    let mut head = parts[0][..bracket].split_whitespace();
+    let host = head.next()?;
+    if head.count() < 2 {
+        return None;
+    }
+    let date_raw = parts[0][bracket + 2..].trim_end().strip_suffix(']')?.trim();
+    let mut req = parts[1].split_whitespace();
+    let (method, path) = (req.next().unwrap_or(""), req.next().unwrap_or(""));
+    let (status_raw, _) = split_token(parts[2].trim_start());
+    let status: u32 = status_raw.parse().ok()?;
+    let epoch = (|| {
+        let (date_part, offset_part) = date_raw.rsplit_once(' ')?;
+        let (dmy, time) = date_part.split_once(':')?;
+        let mut d = dmy.split('/');
+        let (day, month, year): (u32, u32, i64) = (
+            d.next()?.parse().ok()?,
+            month_from_name(d.next()?)?,
+            d.next()?.parse().ok()?,
+        );
+        let (h, m, s) = parse_hms(time)?;
+        epoch_utc(year, month, day, h, m, s)?.checked_sub(parse_utc_offset(offset_part)?)
+    })();
+    let mut record = LogRecord::default();
+    record.timestamp_raw = date_raw.into();
+    record.epoch_seconds = epoch;
+    record.level = match status {
+        500.. => LogLevel::Error,
+        400.. => LogLevel::Warn,
+        _ => LogLevel::Info,
+    };
+    record.source = host.into();
+    record.message = format!("{method} {path} {status}").trim().into();
+    Some(record)
+}
+fn record_from_pairs(pairs: Pairs) -> LogRecord {
+    let mut record = LogRecord::default();
+    for (name, value) in pairs {
+        match name.to_ascii_lowercase().as_str() {
+            "level" | "lvl" | "severity" => {
+                record.level = match value.parse::<i64>() {
+                    Ok(60..) => LogLevel::Fatal,
+                    Ok(50..) => LogLevel::Error,
+                    Ok(40..) => LogLevel::Warn,
+                    Ok(30..) => LogLevel::Info,
+                    Ok(20..) => LogLevel::Debug,
+                    Ok(_) => LogLevel::Trace,
+                    Err(_) => parse_level(&value),
+                };
+            }
+            "msg" | "message" => record.message = value,
+            "time" | "ts" | "timestamp" => {
+                record.epoch_seconds = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .or_else(|| parse_iso8601_epoch(&value));
+                record.timestamp_raw = value;
+            }
+            "logger" | "source" | "app" | "host" if record.source.is_empty() => {
+                record.source = value
+            }
+            _ => push_field(&mut record.fields, &name, value),
+        }
+    }
+    record
+}
+fn parse_logfmt(line: &str) -> Option<LogRecord> {
+    let bytes = line.as_bytes();
+    let (mut pairs, mut i): (Pairs, usize) = (Vec::new(), 0);
+    while i < bytes.len() && pairs.len() < MAX_LOG_FIELDS {
+        i += bytes[i..]
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        i += bytes[i..]
+            .iter()
+            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+            .count();
+        if i == key_start || i >= bytes.len() || bytes[i] != b'=' {
+            return None;
+        }
+        let key = &line[key_start..i];
+        i += 1;
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            scan_quoted(line, &mut i)?
+        } else {
+            let start = i;
+            i += bytes[i..]
+                .iter()
+                .take_while(|b| !b.is_ascii_whitespace())
+                .count();
+            line[start..i].into()
+        };
+        pairs.push((key.into(), value));
+    }
+    (pairs.len() >= 2).then(|| record_from_pairs(pairs))
+}
+fn parse_json_line(line: &str) -> Option<LogRecord> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        *i += bytes[*i..]
+            .iter()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+    };
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut pairs: Pairs = Vec::new();
+    loop {
+        skip_ws(&mut i);
+        match bytes.get(i) {
+            Some(b'}') => break,
+            Some(b'"') => {}
+            _ => return None,
+        }
+        if pairs.len() >= MAX_LOG_FIELDS {
+            break;
+        }
+        let key = scan_quoted(line, &mut i)?;
+        skip_ws(&mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let value = match bytes.get(i) {
+            Some(b'"') => scan_quoted(line, &mut i)?,
+            Some(b'{') | Some(b'[') => {
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    if depth > MAX_BRACE_DEPTH {
+                        return None;
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                "<nested>".into()
+            }
+            Some(_) => {
+                let start = i;
+                i += bytes[i..]
+                    .iter()
+                    .take_while(|&&b| b != b',' && b != b'}')
+                    .count();
+                line[start..i].trim().into()
+            }
+            None => return None,
+        };
+        pairs.push((key, value));
+        skip_ws(&mut i);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => break,
+            _ => return None,
+        }
+    }
+    Some(record_from_pairs(pairs))
+}
+fn parse_generic(line: &str) -> LogRecord {
+    let (mut rest, mut record) = (line.trim(), LogRecord::default());
+    let (first, after_first) = split_token(rest);
+    let first = first.trim_matches(|c| matches!(c, '[' | ']'));
+    if first.len() >= 10 && first.as_bytes().get(4) == Some(&b'-') {
+        let (second, after_second) = split_token(after_first);
+        let combined = format!("{first} {second}");
+        let (candidate, after) = if first.len() == 10 && parse_iso8601_epoch(&combined).is_some() {
+            (combined.as_str(), after_second)
+        } else {
+            (first, after_first)
+        };
+        if let Some(epoch) = parse_iso8601_epoch(candidate) {
+            record.timestamp_raw = candidate.into();
+            record.epoch_seconds = Some(epoch);
+            rest = after;
+        }
+    }
+    let (token, after) = split_token(rest);
+    let level = parse_level(token);
+    if level != LogLevel::Unknown && !after.is_empty() {
+        record.level = level;
+        rest = after.trim_start_matches([':', '-', ' ']);
+    }
+    record.message = rest.trim().into();
+    record
+}
+pub fn parse_log(input: &str, default_year: i32) -> Result<LogParseOutcome, Leap22Error> {
+    check_input(input)?;
+    let mut outcome = LogParseOutcome::default();
+    let mut offset = 0usize;
+    for (line_no, raw_line) in input.lines().enumerate() {
+        let line_offset = offset;
+        offset = offset.saturating_add(raw_line.len() + 1);
+        if line_no >= MAX_LOG_LINES {
+            outcome.diagnostics.push(err(line_offset, "log line cap"));
+            break;
+        }
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line = if trimmed.len() > MAX_LOG_LINE_BYTES {
+            outcome.diagnostics.push(err(line_offset, "line truncated"));
+            truncate_to(trimmed, MAX_LOG_LINE_BYTES)
+        } else {
+            trimmed
+        };
+        let record = if line.starts_with('{') {
+            parse_json_line(line).unwrap_or_else(|| parse_generic(line))
+        } else if line.starts_with('<') {
+            parse_rfc5424(line, &mut outcome.diagnostics, line_offset)
+                .unwrap_or_else(|| parse_generic(line))
+        } else {
+            parse_apache(line)
+                .or_else(|| parse_syslog_bsd(line, default_year))
+                .or_else(|| parse_logfmt(line))
+                .unwrap_or_else(|| parse_generic(line))
+        };
+        outcome.records.push(record);
+    }
+    Ok(outcome)
+}
+pub fn time_bucket_histogram(rs: &[LogRecord], bucket: i64) -> Vec<(i64, usize)> {
+    if bucket <= 0 {
+        return Vec::new();
+    }
+    let mut buckets: BTreeMap<i64, usize> = BTreeMap::new();
+    for epoch in rs
+        .iter()
+        .take(MAX_LOG_LINES)
+        .filter_map(|r| r.epoch_seconds)
+    {
+        let start = epoch.div_euclid(bucket).saturating_mul(bucket);
+        *buckets.entry(start).or_insert(0) += 1;
+        if buckets.len() > MAX_TIME_BUCKETS {
+            break;
+        }
+    }
+    buckets.into_iter().collect()
+}
+pub fn fingerprint_message(message: &str) -> String {
+    fn map_token(token: &str) -> String {
+        let core = token.trim_matches(|c| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']'));
+        if core.is_empty() {
+            return String::new();
+        }
+        if core.starts_with('/') && core.len() > 1 {
+            return "<path>".into();
+        }
+        let (digit, alpha) = (
+            core.chars().any(|c| c.is_ascii_digit()),
+            core.chars().any(|c| c.is_ascii_alphabetic()),
+        );
+        let hexish = core.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+        if (core.len() >= 8 && digit && alpha && hexish)
+            || core
+                .get(..2)
+                .map_or(false, |p| p.eq_ignore_ascii_case("0x"))
+        {
+            return "<id>".into();
+        }
+        if digit && !alpha {
+            return "<n>".into();
+        }
+        let (mut out, mut in_digits) = (String::new(), false);
+        for c in core.chars() {
+            if c.is_ascii_digit() {
+                if !in_digits {
+                    out.push_str("<n>");
+                }
+                in_digits = true;
+            } else {
+                in_digits = false;
+                out.extend(c.to_lowercase());
+            }
+        }
+        out
+    }
+    let out: Vec<String> = truncate_to(message, MAX_LOG_LINE_BYTES)
+        .split_whitespace()
+        .map(|t| {
+            if t.starts_with(['"', '\'']) {
+                "<str>".into()
+            } else {
+                map_token(t)
+            }
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    truncate_to(&out.join(" "), 1024).into()
+}
+pub fn top_fingerprints(rs: &[LogRecord], limit: usize, errors_only: bool) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in rs.iter().take(MAX_LOG_LINES) {
+        if !errors_only || r.level.is_error() {
+            *counts.entry(fingerprint_message(&r.message)).or_insert(0) += 1;
+        }
+    }
+    let mut out: Vec<_> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out.truncate(limit);
+    out
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Burst {
+    pub start_epoch: i64,
+    pub end_epoch: i64,
+    pub error_count: usize,
+}
+pub fn detect_bursts(rs: &[LogRecord], bucket: i64, k: f64, min: usize) -> Vec<Burst> {
+    if bucket <= 0 || !k.is_finite() || k < 0.0 {
+        return Vec::new();
+    }
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for epoch in rs
+        .iter()
+        .take(MAX_LOG_LINES)
+        .filter(|r| r.level.is_error())
+        .filter_map(|r| r.epoch_seconds)
+    {
+        *counts.entry(epoch.div_euclid(bucket)).or_insert(0) += 1;
+    }
+    let (Some(&first), Some(&last)) = (counts.keys().next(), counts.keys().next_back()) else {
+        return Vec::new();
+    };
+    let n = match last.checked_sub(first).and_then(|s| s.checked_add(1)) {
+        Some(n) if (2..=MAX_TIME_BUCKETS as i64).contains(&n) => n as f64,
+        _ => return Vec::new(),
+    };
+    let total: usize = counts.values().sum();
+    let mean = total as f64 / n;
+    let sumsqr: f64 = counts.values().map(|&c| (c as f64).powi(2)).sum();
+    let var = (sumsqr / n - mean * mean).max(0.0);
+    let threshold = mean + k * var.sqrt();
+    counts
+        .iter()
+        .filter(|(_, &c)| c >= min.max(1) && c as f64 > threshold)
+        .map(|(&i, &c)| Burst {
+            start_epoch: i.saturating_mul(bucket),
+            end_epoch: (i + 1).saturating_mul(bucket),
+            error_count: c,
+        })
+        .collect()
+}
+pub fn filter_records<'a>(
+    rs: &'a [LogRecord],
+    min: Option<LogLevel>,
+    from: Option<i64>,
+    to: Option<i64>,
+    needle: Option<&str>,
+) -> Vec<&'a LogRecord> {
+    let needle = needle.map(|s| s.to_ascii_lowercase());
+    rs.iter()
+        .filter(|r| {
+            min.map_or(true, |m| r.level >= m)
+                && from.map_or(true, |f| r.epoch_seconds.map_or(false, |e| e >= f))
+                && to.map_or(true, |t| r.epoch_seconds.map_or(false, |e| e <= t))
+                && needle.as_ref().map_or(true, |n| {
+                    r.message.to_ascii_lowercase().contains(n.as_str())
+                })
+        })
+        .collect()
+}
+pub fn render_summary(rs: &[LogRecord]) -> String {
+    let errors = rs.iter().filter(|r| r.level.is_error()).count();
+    let warnings = rs.iter().filter(|r| r.level == LogLevel::Warn).count();
+    let mut lines = vec![format!(
+        "Log summary: {} records, {errors} errors, {warnings} warnings",
+        rs.len()
+    )];
+    let fingerprints = top_fingerprints(rs, 5, true);
+    if !fingerprints.is_empty() {
+        lines.push("Top error fingerprints:".into());
+        lines.extend(fingerprints.iter().map(|(f, c)| format!("  {c}x {f}")));
+    }
+    cap_output(lines.join("\n") + "\n")
+}
+#[cfg(test)]
+mod tests {
+    use super::LogLevel::*;
+    use super::*;
+    macro_rules! t {
+        ($name:ident, $body:block) => {
+            #[test]
+            fn $name() $body
+        };
+    }
+    fn bib(s: &str) -> BibDatabase {
+        parse_bibtex(s).unwrap()
+    }
+    fn log(s: &str) -> LogParseOutcome {
+        parse_log(s, 2026).unwrap()
+    }
+    fn first(s: &str) -> LogRecord {
+        log(s).records.into_iter().next().unwrap()
+    }
+    fn entry(s: &str) -> BibEntry {
+        bib(s).entries.into_iter().next().unwrap()
+    }
+    fn diag(db: &BibDatabase, n: &str) -> bool {
+        db.diagnostics.iter().any(|d| d.message.contains(n))
+    }
+    fn rec(level: LogLevel, epoch: i64, source: &str, msg: &str) -> LogRecord {
+        LogRecord {
+            level,
+            epoch_seconds: Some(epoch),
+            source: source.into(),
+            message: msg.into(),
+            ..Default::default()
+        }
+    }
+    t!(bib_basic, {
+        let db = bib("@string{j={J}}\n@preamble{{x}}\n@comment{ignore {me}}\n\
+            @Article{S, Journal=j # { (s)}, Year=2020}");
+        let re = bib("@string{a={One}}\n@string{a={Two}}\n@misc{x, title=a}");
+        assert!(
+            db.diagnostics.is_empty()
+                && db.entries[0].get("journal") == Some("J (s)")
+                && re.entries[0].get("title") == Some("Two")
+        );
+    });
+    t!(bib_values, {
+        let db = bib("@misc{a, title={The {Rust} Book}, note=\"a {quoted} v\", \
+                      year=1999, journal=unknownmacro}");
+        let e = &db.entries[0];
+        assert!(e.get("title") == Some("The Rust Book") && diag(&db, "undefined"));
+    });
+    t!(bib_duplicates, {
+        let db = bib("@misc{a, title={One}, title={Two}}\n@misc{A, title={Three}}");
+        assert!(diag(&db, "duplicate key") && diag(&db, "duplicate field"));
+    });
+    t!(bib_hostile, {
+        assert!(
+            bib("").entries.is_empty() && parse_bibtex(&"x".repeat(MAX_INPUT_BYTES + 1)).is_err()
+        );
+        let deep = format!("@misc{{a, title={{{}}}}}", "{".repeat(200));
+        let src: String = (0..MAX_BIB_ENTRIES + 5)
+            .map(|i| format!("@misc{{k{i},}}\n"))
+            .collect();
+        assert!(diag(&bib(&deep), "depth") && bib(&src).entries.len() == MAX_BIB_ENTRIES);
+    });
+    t!(bib_multibyte_recovery, {
+        let e = entry("@misc{a, title={Über Café ☕}}");
+        let db = bib("@article{bad, title = }\n@misc{good, title={T}}");
+        assert!(
+            e.get("title") == Some("Über Café ☕") && db.entries.iter().any(|e| e.key == "good")
+        );
+    });
+    t!(crossref_inherits, {
+        let mut db = bib("@proceedings{p, title={Proc}, year={2020}}\n\
+            @inproceedings{x, author={Smith, J}, title={Paper}, crossref={p}}");
+        let errors = resolve_crossrefs(&mut db);
+        let x = db.entries.iter().find(|e| e.key == "x").unwrap();
+        assert!(errors.is_empty() && x.get("year") == Some("2020"));
+    });
+    t!(crossref_cycle_missing, {
+        let mut db = bib("@misc{a, crossref={b}}\n@misc{b, crossref={a}}\n\
+                          @misc{c, crossref={nope}}");
+        let errors = resolve_crossrefs(&mut db);
+        assert!(
+            errors.iter().any(|e| e.message.contains("cycle"))
+                && errors.iter().any(|e| e.message.contains("unknown"))
+        );
+    });
+    t!(authors_forms, {
+        let a = parse_authors("Smith, John and Jane Doe and others");
+        let b = parse_authors("King, Jr., Martin Luther and {NASA}");
+        assert!(
+            a.et_al
+                && a.authors[1].first == "Jane"
+                && b.authors[0].first == "Martin Luther"
+                && b.authors[1].last == "NASA"
+        );
+    });
+    t!(doi_normalisation, {
+        assert!(
+            normalize_doi("https://doi.org/10.1000/XYZ-123.") == Some("10.1000/xyz-123".into())
+                && normalize_doi("nope").is_none()
+        );
+    });
+    t!(validation, {
+        let e = entry("@article{a, author={Smith, J}, title={T}, year={c. 2020}}");
+        let book = entry("@book{b, editor={Doe, J}, title={T}, publisher={P}, year={2000}}");
+        assert!(
+            validate_entry(&book).is_empty()
+                && validate_entry(&e)
+                    .iter()
+                    .any(|x| x.message.contains("'journal'"))
+        );
+    });
+    t!(dedupe, {
+        let db = bib("@misc{a, title={Same!}, year={2020}, doi={10.1000/abc}}\n\
+            @misc{b, title={other}, year={2021}, doi={https://doi.org/10.1000/ABC}}\n\
+            @misc{c, title={same}, year={2020}}");
+        let dups = find_duplicates(&db.entries);
+        assert!(dups.contains(&(0, 1)) && dups.contains(&(0, 2)));
+    });
+    t!(sorting, {
+        let mut db = bib("@misc{z, author={Zephyr, A}, year={2001}}\n\
+            @misc{a, author={Alpha, B}, year={2005}}\n@misc{m, author={Alpha, B}, year={1999}}");
+        sort_entries(&mut db.entries);
+        let keys: Vec<String> = db.entries.iter().map(|e| e.key.clone()).collect();
+        assert_eq!(keys, ["m", "a", "z"].map(String::from));
+    });
+    t!(serialize_roundtrip, {
+        let db = bib("@article{a, title={Fish & Chips}, year={2020}}");
+        let text = serialize_bibtex(&db.entries);
+        assert!(
+            text.contains("Fish \\& Chips")
+                && bib(&text).entries[0].get("title") == Some("Fish & Chips")
+        );
+    });
+    t!(citations, {
+        let two = entry("@misc{a, author={Smith, J and Jones, A}, year={2020}}");
+        let many = entry("@misc{a, author={Smith, J and Jones, A and Doe, B}, year={2021}}");
+        assert!(
+            cite_author_year(&two, false) == "(Smith & Jones, 2020)"
+                && cite_author_year(&many, false) == "(Smith et al., 2021)"
+        );
+    });
+    t!(log_syslog, {
+        let r = first("Jan  2 15:04:05 host myapp[123]: ERROR disk full");
+        assert!(r.source == "myapp" && r.level == Error && r.message == "disk full");
+    });
+    t!(log_rfc5424, {
+        let r = first("<34>1 2026-01-02T15:04:05Z host app 42 ID47 [ex@1 k=\"v\"] hello");
+        let out = log("<999>1 2026-01-02T15:04:05Z host app 42 - - hello");
+        assert!(
+            r.level == Fatal
+                && r.message == "hello"
+                && out.records[0].level == Unknown
+                && !out.diagnostics.is_empty()
+        );
+    });
+    t!(log_apache, {
+        let mk = |s: u32| {
+            format!(
+                "1.1.1.1 - - [02/Jan/2006:15:04:05 +0000] \
+            \"GET /x HTTP/1.1\" {s} 12 \"-\" \"-\""
+            )
+        };
+        assert!(
+            first(&mk(200)).message == "GET /x 200"
+                && first(&mk(500)).level == Error
+                && first(&mk(404)).level == Warn
+        );
+    });
+    t!(log_logfmt, {
+        let r = first("time=2026-01-02T15:04:05Z level=error msg=\"disk full\" code=500");
+        assert!(r.level == Error && r.message == "disk full" && r.field("code") == Some("500"));
+    });
+    t!(log_json, {
+        let r = first(
+            "{\"level\":50,\"time\":1767366245,\"msg\":\"boom\",\
+                        \"ctx\":{\"nested\":true}}",
+        );
+        assert!(
+            r.level == Error
+                && r.epoch_seconds == Some(1767366245)
+                && r.field("ctx") == Some("<nested>")
+                && first("{not json").level == Unknown
+        );
+    });
+    t!(log_generic, {
+        let r = first("2026-01-02 15:04:05 ERROR connection failed");
+        assert!(
+            r.level == Error
+                && r.message == "connection failed"
+                && parse_level("[WARNING]") == Warn
+                && first("just words").message == "just words"
+        );
+    });
+    t!(dates_offsets, {
+        assert!(
+            parse_iso8601_epoch("2026-02-30").is_none()
+                && parse_iso8601_epoch("2024-02-29").is_some()
+                && parse_iso8601_epoch("1970-01-01T00:00:00Z") == Some(0)
+        );
+    });
+    t!(log_hostile, {
+        let many = log(&"hello\n".repeat(MAX_LOG_LINES + 10));
+        let long = log(&"é".repeat(MAX_LOG_LINE_BYTES));
+        assert!(
+            parse_log(&"x".repeat(MAX_INPUT_BYTES + 1), 2026).is_err()
+                && many.records.len() == MAX_LOG_LINES
+                && long.records.len() == 1
+        );
+    });
+    t!(histograms, {
+        let rs = vec![
+            rec(Info, 0, "a", "x"),
+            rec(Error, 30, "a", "y"),
+            rec(Error, 90, "b", "z"),
+        ];
+        assert!(time_bucket_histogram(&rs, 60) == vec![(0, 2), (60, 1)]);
+    });
+    t!(fingerprinting, {
+        let a = fingerprint_message(
+            "User 123 at /var/log/app.log \
+            id 550e8400-e29b-41d4-a716-446655440000",
+        );
+        let b = fingerprint_message(
+            "user 999 at /tmp/x.txt \
+            id 123e4567-e89b-12d3-a456-426614174000",
+        );
+        assert!(a == b && a.contains("<id>") && a.contains("<path>"));
+    });
+    t!(top_fingerprints_counts, {
+        let rs = vec![
+            rec(Error, 0, "a", "disk 1 full"),
+            rec(Error, 1, "a", "disk 2 full"),
+            rec(Info, 2, "a", "disk 3 full"),
+        ];
+        assert!(
+            top_fingerprints(&rs, 1, false)[0].1 == 3 && top_fingerprints(&rs, 1, true)[0].1 == 2
+        );
+    });
+    t!(burst_detection, {
+        let mut rs: Vec<LogRecord> = (0..20).map(|i| rec(Error, i * 60, "a", "e")).collect();
+        rs.extend((0..20).map(|_| rec(Error, 20 * 60 + 5, "a", "e")));
+        let bursts = detect_bursts(&rs, 60, 2.0, 5);
+        let flat: Vec<LogRecord> = (0..20).map(|i| rec(Error, i * 60, "a", "e")).collect();
+        assert!(
+            bursts.len() == 1
+                && bursts[0].error_count == 20
+                && detect_bursts(&flat, 60, 2.0, 5).is_empty()
+        );
+    });
+    t!(filtering, {
+        let rs = vec![
+            rec(Info, 0, "db", "started"),
+            rec(Error, 100, "db", "Disk full"),
+            rec(Fatal, 200, "api", "disk gone"),
+        ];
+        assert!(
+            filter_records(&rs, Some(Error), None, None, None).len() == 2
+                && filter_records(&rs, None, None, None, Some("DISK")).len() == 2
+        );
+    });
+    t!(summary_render, {
+        let rs = vec![
+            rec(Error, 100, "db", "disk 1 full"),
+            rec(Error, 200, "db", "disk 2 full"),
+            rec(Warn, 150, "api", "slow"),
+        ];
+        let text = render_summary(&rs);
+        assert!(text.contains("3 records, 2 errors") && text.contains("2x disk <n> full"));
+    });
+    t!(mixed_format_log, {
+        let out = log("Jan  2 15:04:05 host app: started\n\
+            {\"level\":\"error\",\"msg\":\"boom\"}\nlevel=warn msg=careful\n\
+            2026-01-02T15:04:07Z INFO done");
+        assert!(out.records.len() == 4 && out.records[3].level == Info);
+    });
+}

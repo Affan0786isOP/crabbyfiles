@@ -191,5 +191,28 @@ class VerifyReleaseTests(unittest.TestCase):
             link.unlink()
 
 
+    def test_zero_byte_casefold_and_control_names_fail(self):
+        # Zero-byte asset: empty digest verified cleanly before.
+        (self.dir / "a.zip").write_bytes(b"")
+        text = (f"{hashlib.sha256(b'').hexdigest()}  a.zip\n"
+                f"{self.hashes['b.exe']}  b.exe\n")
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("EMPTY", proc.stdout)
+        # Case-folded duplicate entries collide on extraction.
+        (self.dir / "a.zip").write_bytes(b"alpha")
+        (self.dir / "A.zip").write_bytes(b"alpha")
+        text = self.good() + f"{self.hashes['a.zip']}  A.zip\n"
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("differs only by case", proc.stdout)
+        (self.dir / "A.zip").unlink()
+        # Control-char listed name: malformed, never echoed raw.
+        text = self.good() + f"{self.hashes['a.zip']}  \x1b[31mevil.zip\n"
+        proc = self.run_verify(text)
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("\x1b", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

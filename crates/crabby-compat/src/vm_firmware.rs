@@ -356,6 +356,21 @@ fn libc_o_nofollow() -> i32 {
     }
 }
 
+/// `O_NONBLOCK` value per platform, ORed with `O_NOFOLLOW`
+/// when opening the template: a fifo swapped in after the
+/// pre-open stat must refuse, not block the open forever.
+#[cfg(unix)]
+fn libc_o_nonblock() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0x0004
+    }
+}
+
 /// Validate and read the vars template, bounded: regular
 /// non-symlink file, 1..=[`MAX_VARS_TEMPLATE_BYTES`] bytes,
 /// opened `O_NOFOLLOW` on Unix and re-checked against the
@@ -407,7 +422,7 @@ fn read_template(template: &Path) -> Result<Vec<u8>, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc_o_nofollow());
+        options.custom_flags(libc_o_nofollow() | libc_o_nonblock());
     }
     let file = options
         .open(template)
@@ -458,6 +473,40 @@ fn create_new_0600(path: &Path) -> Result<std::fs::File, String> {
     options
         .open(path)
         .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// `(dev, ino)` identity of an open file / non-symlink path,
+/// so failure cleanup and the reset rename act only on the
+/// inode this call created, never a foreign file swapped
+/// onto the path. Non-Unix reports a sentinel / matches
+/// unconditionally (no stable identity in std there).
+fn file_identity(file: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Some((0, 0))
+    }
+}
+
+fn path_is_identity(path: &Path, identity: Option<(u64, u64)>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        identity.is_some()
+            && std::fs::symlink_metadata(path)
+                .map(|m| !m.file_type().is_symlink() && identity == Some((m.dev(), m.ino())))
+                .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, identity);
+        true
+    }
 }
 
 /// Write all bytes and sync; on failure the caller removes the
@@ -523,8 +572,17 @@ pub fn init_vars(fw: &FirmwareSpec, template: &Path, execute: bool) -> Result<Va
         return Ok(action);
     }
     let mut file = create_new_0600(&fw.vars_path)?;
+    let identity = file_identity(&file);
     if let Err(e) = write_all_synced(&mut file, &fw.vars_path, &contents) {
         drop(file);
+        // Remove only the partial inode created here; a
+        // foreign file swapped onto the vars path is left.
+        if !path_is_identity(&fw.vars_path, identity) {
+            return Err(format!(
+                "{e}; vars path {} changed during write and was left in place",
+                fw.vars_path.display()
+            ));
+        }
         return Err(match std::fs::remove_file(&fw.vars_path) {
             Ok(()) => format!("{e}; partial vars file removed"),
             Err(remove_err) => format!(
@@ -616,14 +674,45 @@ pub fn reset_vars(fw: &FirmwareSpec, template: &Path, execute: bool) -> Result<V
         return Ok(action);
     }
     let mut temp = create_new_0600(&temp_path)?;
+    let temp_identity = file_identity(&temp);
     if let Err(e) = write_all_synced(&mut temp, &temp_path, &contents) {
         drop(temp);
-        let _ = std::fs::remove_file(&temp_path);
+        if path_is_identity(&temp_path, temp_identity) {
+            let _ = std::fs::remove_file(&temp_path);
+        }
         return Err(format!("{e}; reset temp removed, vars untouched"));
     }
     drop(temp);
+    // Rename acts by path: prove the temp path still names
+    // the inode written here, or vars would become a swapped
+    // symlink/foreign file instead of the template copy.
+    if !path_is_identity(&temp_path, temp_identity) {
+        return Err(format!(
+            "reset temp {} changed during write; refusing, vars untouched",
+            temp_path.display()
+        ));
+    }
+    // Vars must still be the regular non-symlink file checked
+    // above (rename replaces the name itself, so a swapped
+    // symlink could not redirect the write — but it would
+    // silently replace whatever arrived, which is not the
+    // reset the operator asked for).
+    match std::fs::symlink_metadata(&fw.vars_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        _ => {
+            if path_is_identity(&temp_path, temp_identity) {
+                let _ = std::fs::remove_file(&temp_path);
+            }
+            return Err(format!(
+                "vars {} changed during reset; refusing, vars untouched",
+                fw.vars_path.display()
+            ));
+        }
+    }
     std::fs::rename(&temp_path, &fw.vars_path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp_path);
+        if path_is_identity(&temp_path, temp_identity) {
+            let _ = std::fs::remove_file(&temp_path);
+        }
         format!(
             "cannot replace vars {}: {e}; reset temp removed, vars untouched",
             fw.vars_path.display()

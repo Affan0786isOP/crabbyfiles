@@ -141,7 +141,12 @@ pub fn merge_selected(sources: &[MergeSource]) -> Result<MergeOutcome> {
         let raw = raw_objects(data);
         let dicts = parse_objects(data);
         for dict in dicts.values() {
-            if dict.contains("/ByteRange") && dict.contains("/Sig") {
+            // Name tokens, not substrings: an escaped
+            // /Byte#52ange or /S#69g is still a signature, and
+            // a string mentioning them is not.
+            if crate::scan::has_name_token(dict, "ByteRange")
+                && crate::scan::has_name_token(dict, "Sig")
+            {
                 return err(format!(
                     "{label} is signed; merging would invalidate the signature"
                 ));
@@ -162,12 +167,11 @@ pub fn merge_selected(sources: &[MergeSource]) -> Result<MergeOutcome> {
                 map.insert(*num, 1);
                 continue;
             }
+            // Exact /Type value: /Type /ObjStmEvil is an
+            // ordinary object to copy, not an object stream
+            // to skip (dropping it dangles its references).
             let head = String::from_utf8_lossy(&body[..body.len().min(512)]);
-            if head.contains("/Type/XRef")
-                || head.contains("/Type /XRef")
-                || head.contains("/Type/ObjStm")
-                || head.contains("/Type /ObjStm")
-            {
+            if crate::scan::has_type(&head, "XRef") || crate::scan::has_type(&head, "ObjStm") {
                 continue;
             }
             if copied.len() + map.len() > MAX_MERGE_OBJECTS {
@@ -226,10 +230,10 @@ pub fn merge_selected(sources: &[MergeSource]) -> Result<MergeOutcome> {
             let obj = scanned.page_objects[*page];
             kids.push(map[&obj]);
         }
-        if dicts
-            .get(&root.unwrap_or(0))
-            .is_some_and(|c| c.contains("/Outlines") || c.contains("/OCProperties"))
-        {
+        if dicts.get(&root.unwrap_or(0)).is_some_and(|c| {
+            crate::scan::has_name_token(c, "Outlines")
+                || crate::scan::has_name_token(c, "OCProperties")
+        }) {
             warnings.push(format!(
                 "{label}: outline/layer configuration not carried into the merged catalog"
             ));
@@ -305,13 +309,20 @@ fn raw_objects(data: &[u8]) -> BTreeMap<u32, Vec<u8>> {
         let line_start = i == 0 || data[i - 1] == b'\n' || data[i - 1] == b'\r';
         if line_start && data[i].is_ascii_digit() {
             if let Some((num, body_start)) = parse_obj_header(data, i) {
-                if let Some(body_end) = find_endobj(data, body_start) {
-                    let body = trim_ws(&data[body_start..body_end]).to_vec();
-                    if num > 0 {
-                        out.insert(num, body);
+                match find_endobj(data, body_start) {
+                    Some(body_end) => {
+                        let body = trim_ws(&data[body_start..body_end]).to_vec();
+                        if num > 0 {
+                            out.insert(num, body);
+                        }
+                        i = body_end + 6;
+                        continue;
                     }
-                    i = body_end + 6;
-                    continue;
+                    // No endobj/endstream completes this object:
+                    // later headers sit inside its unterminated
+                    // body, and rescanning to EOF for each one
+                    // is quadratic on a hostile file.
+                    None => break,
                 }
             }
         }
@@ -359,9 +370,18 @@ fn find_endobj(data: &[u8], from: usize) -> Option<usize> {
     match (stream_at, endobj_at) {
         (Some(s), Some(e)) if s < e => {
             // `stream` must be the keyword after the dict, not
-            // part of `endstream` or a name.
+            // part of `endstream`, a name, or string content:
+            // the preceding non-whitespace byte is the dict's
+            // closing `>`.
             let after = s + 6;
-            if data.get(after).is_some_and(|b| matches!(b, b'\n' | b'\r')) {
+            let mut before = s;
+            while before > from && matches!(data[before - 1], b' ' | b'\t' | b'\r' | b'\n') {
+                before -= 1;
+            }
+            if before > from
+                && data[before - 1] == b'>'
+                && data.get(after).is_some_and(|b| matches!(b, b'\n' | b'\r'))
+            {
                 let endstream = find_subslice(&data[after..], b"endstream")? + after;
                 let e2 = find_subslice(&data[endstream..], b"endobj")? + endstream;
                 return Some(e2);
@@ -552,7 +572,10 @@ fn materialize_page(
     dicts: &BTreeMap<u32, String>,
     map: &BTreeMap<u32, u32>,
 ) -> Result<Vec<u8>> {
-    let text = String::from_utf8_lossy(body).into_owned();
+    // Latin-1, not lossy UTF-8: dictionary bytes that are not
+    // valid UTF-8 (a name or string byte >= 0x80) must survive
+    // the rewrite byte-for-byte.
+    let text = crate::scan::latin1(body);
     // Only the dict part (before any stream) is surgery-safe;
     // page objects rarely carry streams, but never guess.
     let (dict_part, rest) = match text.find("\nstream") {
@@ -567,13 +590,13 @@ fn materialize_page(
         if dict_value(&dict, key).is_none() {
             if let Some(inherited) = inherited_value(source_page, dicts, key) {
                 let renumbered =
-                    String::from_utf8_lossy(&rewrite_refs(inherited.as_bytes(), map)).into_owned();
+                    crate::scan::latin1(&rewrite_refs(&crate::scan::latin1_bytes(&inherited), map));
                 dict = dict_set(&dict, key, &renumbered).map_err(|e| MergeError(e.0))?;
             }
         }
     }
     dict = dict_set(&dict, "Parent", "2 0 R").map_err(|e| MergeError(e.0))?;
-    Ok(format!("{dict}{rest}").into_bytes())
+    Ok(crate::scan::latin1_bytes(&format!("{dict}{rest}")))
 }
 
 fn inherited_value(page: u32, dicts: &BTreeMap<u32, String>, key: &str) -> Option<String> {

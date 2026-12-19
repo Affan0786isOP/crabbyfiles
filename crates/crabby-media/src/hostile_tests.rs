@@ -199,3 +199,122 @@ fn forged_counts_do_not_allocate_unbounded() {
         mkv[i..i + 8].copy_from_slice(&saved);
     }
 }
+
+#[test]
+fn playlist_parsers_cap_input_and_titles_without_panic() {
+    use crate::playlist_io::*;
+    // XSPF: multibyte char straddling the 8 MiB cap must not
+    // panic on a non-char-boundary slice.
+    let mut xspf = String::from("<playlist xmlns=\"http://xspf.org/ns/0/\"><trackList>");
+    xspf.push_str(&"a".repeat(MAX_PLAYLIST_BYTES - xspf.len() - 1));
+    xspf.push('é'); // 2 bytes: straddles the cap
+    xspf.push_str("<track><location>x.mp3</location></track></trackList></playlist>");
+    let parsed = parse_xspf(&xspf);
+    assert!(parsed.truncated);
+    assert!(parsed.entries.is_empty(), "past-cap entry must not parse");
+    // M3U: EXTINF title is capped like PLS titles.
+    let m3u = format!("#EXTM3U\n#EXTINF:1,{}\nsong.mp3\n", "t".repeat(100_000));
+    let parsed = parse_m3u(&m3u);
+    assert_eq!(parsed.entries.len(), 1);
+    assert!(parsed.entries[0].title.as_ref().unwrap().chars().count() <= 512);
+    // PLS: entries past the byte cap are not parsed.
+    let mut pls = String::from("[playlist]\nFile1=a.mp3\n");
+    pls.push_str(&format!(";{}\n", "x".repeat(MAX_PLAYLIST_BYTES)));
+    pls.push_str("File2=b.mp3\n");
+    let parsed = parse_pls(&pls);
+    assert!(parsed.truncated);
+    assert_eq!(parsed.entries.len(), 1);
+    // XSPF title/creator capped.
+    let xspf = format!(
+        "<playlist><trackList><track><location>a.mp3</location><title>{}</title></track></trackList></playlist>",
+        "t".repeat(100_000)
+    );
+    let parsed = parse_xspf(&xspf);
+    assert!(parsed.entries[0].title.as_ref().unwrap().chars().count() <= 512);
+}
+
+#[test]
+fn subtitle_and_lyrics_caps_hold() {
+    // ASS Format with a flood of fields: dialogue still parses,
+    // field scan stays bounded; cue text capped.
+    let mut ass = String::from("[Events]\nFormat: Layer, Start, End, Text");
+    for i in 0..100_000 {
+        ass.push_str(&format!(", F{i}"));
+    }
+    ass.push_str(&format!(
+        "\nDialogue: 0,0:00:01.00,0:00:02.00,{}\n",
+        "x".repeat(100_000)
+    ));
+    let sheet = crate::subtitles::CueSheet::parse(crate::subtitles::SubtitleFormat::Ass, &ass);
+    assert_eq!(sheet.cues.len(), 1);
+    assert!(sheet.cues[0].text.chars().count() <= 8192);
+    // Lyrics: stamp flood on one line + giant title/text capped.
+    let mut lrc = format!("[ti:{}]\n", "t".repeat(100_000));
+    for i in 0..10_000 {
+        lrc.push_str(&format!("[{:02}:{:02}.00]", i / 60 % 100, i % 60));
+    }
+    lrc.push_str(&"y".repeat(100_000));
+    let lyrics = crate::lyrics::parse_lrc(&lrc);
+    assert!(lyrics.lines.len() <= 64, "{}", lyrics.lines.len());
+    assert!(lyrics.title.as_ref().unwrap().chars().count() <= 512);
+    assert!(lyrics.lines.iter().all(|l| l.text.chars().count() <= 4096));
+}
+
+#[test]
+fn ogg_stream_flood_is_capped() {
+    // Distinct-serial BOS pages (valid CRC): stream table must
+    // cap instead of growing + linear-scanning quadratically.
+    let mut data = Vec::new();
+    for serial in 0..5000u32 {
+        data.extend(crate::ogg::test_fixtures::packet_page(
+            serial,
+            0,
+            crate::ogg::test_fixtures::BOS,
+            0,
+            &[b"x"],
+        ));
+    }
+    let parsed = crate::ogg::parse_ogg(&data).unwrap();
+    assert!(parsed.streams.len() <= 1024, "streams {}", parsed.streams.len());
+    assert!(parsed.bad_pages > 0, "excess pages counted bad/dropped");
+}
+
+#[test]
+fn wav_aiff_forged_format_fields_rejected() {
+    use crate::decoder::test_fixtures::wav_bytes;
+    use std::io::Cursor;
+    // Float WAV claiming 16 bits used to decode as silence.
+    assert!(crate::decoder::WavDecoder::new(Cursor::new(wav_bytes(44_100, 2, 16, 3, &[0; 64]))).is_err());
+    // Int WAV claiming 12 bits used to decode as 16-bit.
+    assert!(crate::decoder::WavDecoder::new(Cursor::new(wav_bytes(44_100, 2, 12, 1, &[0; 64]))).is_err());
+    // Absurd channels / rate.
+    let mut wav = wav_bytes(44_100, 2, 16, 1, &[0; 64]);
+    wav[22..24].copy_from_slice(&10_000u16.to_le_bytes()); // channels
+    assert!(crate::decoder::WavDecoder::new(Cursor::new(wav)).is_err());
+    let mut wav = wav_bytes(44_100, 2, 16, 1, &[0; 64]);
+    wav[24..28].copy_from_slice(&u32::MAX.to_le_bytes()); // sample rate
+    assert!(crate::decoder::WavDecoder::new(Cursor::new(wav)).is_err());
+    // Forged data length + huge max_frames: no overflow/giant
+    // scratch; returns the frames that actually exist.
+    let mut wav = wav_bytes(44_100, 1, 16, 1, &[0, 0, 0, 0]);
+    wav[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut dec = crate::decoder::WavDecoder::new(Cursor::new(wav)).unwrap();
+    let mut out = Vec::new();
+    let got = dec.read_frames(&mut out, usize::MAX).unwrap();
+    assert_eq!(got, 2);
+    assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn resampler_extreme_ratio_is_bounded() {
+    let mut r = crate::resample::Resampler::new(100, 10_000_000, 1);
+    let mut out = Vec::new();
+    r.process(&[0.5; 16], &mut out);
+    r.finish(&mut out);
+    assert!(out.len() <= 16 * 256, "out {}", out.len());
+    let mut r = crate::resample::Resampler::new(10_000_000, 100, 1);
+    let mut out = Vec::new();
+    r.process(&[0.5; 16], &mut out);
+    r.finish(&mut out);
+    assert!(out.len() <= 16 * 256, "out {}", out.len());
+}
