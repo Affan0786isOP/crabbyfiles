@@ -1868,12 +1868,91 @@ fn le_u64(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
-/// VDI header geometry check (dynamic/fixed only). This walks
-/// the header fields against the file length; the block map
-/// contents are not walked, and the caller says so. Undo /
-/// differencing images reference a parent this cannot verify,
-/// so they never verify here.
-fn vdi_header_ok(head: &[u8], file_len: u64) -> bool {
+/// Table-walk budget shared by the VDI block map and the VMDK
+/// grain directory/tables: entries visited (including sector
+/// padding) past this cap do not verify rather than forcing
+/// unbounded scanning from a hostile header. Allocation is
+/// likewise capped before any buffer is sized from a claimed
+/// count; scans stream in fixed chunks.
+const MAX_TABLE_ENTRIES_WALKED: u64 = 1 << 27;
+const MAX_TABLE_RANGES: u64 = 1 << 22;
+
+fn read_exact_at(file: &mut std::fs::File, offset: u64, buf: &mut [u8], file_len: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    if offset
+        .checked_add(buf.len() as u64)
+        .is_none_or(|end| end > file_len)
+        || file.seek(SeekFrom::Start(offset)).is_err()
+    {
+        return false;
+    }
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Stream `count` little-endian u32 entries at `offset` in
+/// fixed chunks; `visit(index, entry)` returning false stops
+/// the scan and fails it.
+fn scan_le_u32(
+    file: &mut std::fs::File,
+    offset: u64,
+    count: u64,
+    file_len: u64,
+    visit: &mut dyn FnMut(u64, u32) -> bool,
+) -> bool {
+    let mut chunk = [0u8; 8192];
+    let mut index = 0u64;
+    while index < count {
+        let take = (count - index).min((chunk.len() / 4) as u64);
+        let bytes = &mut chunk[..(take * 4) as usize];
+        if !read_exact_at(file, offset + index * 4, bytes, file_len) {
+            return false;
+        }
+        for i in 0..take {
+            let entry = u32::from_le_bytes(
+                bytes[(i * 4) as usize..(i * 4 + 4) as usize]
+                    .try_into()
+                    .unwrap(),
+            );
+            if !visit(index + i, entry) {
+                return false;
+            }
+        }
+        index += take;
+    }
+    true
+}
+
+/// VDI verification (dynamic/fixed only): header geometry
+/// plus a full block-map walk against the actual file. Every
+/// map entry is the unallocated sentinel (0xFFFF_FFFF), the
+/// zero-block sentinel (0xFFFF_FFFE), or a physical block
+/// index; allocated indices are unique, below the claimed
+/// allocated count, and exactly that many, so the allocated
+/// set is a permutation of `0..c_allocated` with no aliasing
+/// or missing block. A fixed image's map is the identity and
+/// fully allocated. The allocated data extent must fit in
+/// the file (a dynamic image truncated past its last
+/// allocated block does not verify), and a dynamic/fixed
+/// image carrying link/parent UUIDs -- a differencing image
+/// in disguise, whose parent nobody walked -- is refused.
+/// Undo/differencing types never verify here.
+///
+/// Honest limits: block contents are not read, trailing
+/// bytes past the allocated extent are not walked, and the
+/// legacy/new geometry fields are not cross-checked against
+/// the disk size. This proves the block map is
+/// self-consistent with the file, not that guest blocks are
+/// intact.
+fn validate_vdi_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) -> bool {
     if head.len() < 0x1C8 || le_u32(head, 0x40) != Some(0xBEDA_107F) {
         return false;
     }
@@ -1900,7 +1979,8 @@ fn vdi_header_ok(head: &[u8], file_len: u64) -> bool {
         return false;
     };
     let uuid_nonzero = head[0x188..0x198].iter().any(|&x| x != 0);
-    (version >> 16) == 1
+    let parent_uuid_zero = head[0x1A8..0x1C8].iter().all(|&x| x == 0);
+    let geometry_ok = (version >> 16) == 1
         && (version & 0xFFFF) <= 1
         && (0x180..=0x1000).contains(&cb_header)
         && 0x40 + u64::from(cb_header) <= file_len
@@ -1919,16 +1999,79 @@ fn vdi_header_ok(head: &[u8], file_len: u64) -> bool {
         && u64::from(off_blocks) + u64::from(c_blocks) * 4 <= u64::from(off_data)
         && off_data % 512 == 0
         && u64::from(off_data) <= file_len
-        && (image_type != 2 || u64::from(off_data) + cb_disk <= file_len)
         && uuid_nonzero
+        && parent_uuid_zero
+        && (image_type != 2 || c_allocated == c_blocks)
+        // The allocated blocks themselves must be in the file,
+        // for dynamic images too, not only fixed ones.
+        && u64::from(off_data)
+            .checked_add(u64::from(c_allocated) * u64::from(cb_block))
+            .is_some_and(|end| end <= file_len)
+        && u64::from(c_blocks) <= MAX_TABLE_ENTRIES_WALKED;
+    if !geometry_ok {
+        return false;
+    }
+    // Seen-bitset over physical indices, sized from the
+    // claimed allocated count only after the walk cap above
+    // (at most 16 MiB at the cap).
+    let mut seen = vec![0u64; (u64::from(c_allocated).div_ceil(64)) as usize];
+    let mut allocated_seen = 0u64;
+    let fixed = image_type == 2;
+    let walked = scan_le_u32(
+        file,
+        u64::from(off_blocks),
+        u64::from(c_blocks),
+        file_len,
+        &mut |index, entry| match entry {
+            0xFFFF_FFFF | 0xFFFF_FFFE => !fixed,
+            physical => {
+                if physical >= c_allocated || (fixed && u64::from(physical) != index) {
+                    return false;
+                }
+                let word = &mut seen[(physical / 64) as usize];
+                let bit = 1u64 << (physical % 64);
+                if *word & bit != 0 {
+                    return false;
+                }
+                *word |= bit;
+                allocated_seen += 1;
+                true
+            }
+        },
+    );
+    walked && allocated_seen == u64::from(c_allocated)
 }
 
-/// VMDK sparse-extent header geometry check. Descriptor-file
+/// VMDK sparse-extent verification: header geometry plus a
+/// full grain-directory/grain-table walk against the actual
+/// file. The descriptor (when embedded), grain directory,
+/// redundant grain directory, and every grain table lie
+/// inside the claimed overhead, overlap neither each other
+/// nor the header sector, and carry zero sector padding past
+/// their entry counts. The redundant directory, present
+/// exactly when its flag is set, must agree entry for entry
+/// with the primary. An embedded descriptor must be a real
+/// descriptor whose single SPARSE extent claims the header
+/// capacity. Every grain-table entry past the grain count is
+/// zero; every other entry is unallocated (0), a zeroed
+/// grain (1, only under the zeroed-grain flag), or a grain
+/// sector at or past the overhead whose extent fits in the
+/// file and overlaps no other grain. Compressed/marker
+/// grains have variable on-disk length, so only their start
+/// sectors are proven unique and in-file. Descriptor-file
 /// VMDKs (text referencing extent files) never verify here:
 /// the extents are not walked, so claiming the disk would be
-/// claiming files nobody checked. Grain tables likewise are
-/// not walked; the caller states that.
-fn vmdk_header_ok(head: &[u8], file_len: u64) -> bool {
+/// claiming files nobody checked.
+///
+/// Honest limits: grain contents are not read or
+/// decompressed, compressed grain lengths (and so their
+/// exact extents) are not walked, the descriptor's extent
+/// file name is not checked against this file's name, and
+/// trailing sectors past the last grain (including any
+/// footer) are not walked. This proves the grain map is
+/// self-consistent with the file, not that guest grains are
+/// intact.
+fn validate_vmdk_structure(file: &mut std::fs::File, head: &[u8], file_len: u64) -> bool {
     if head.len() < 512 || &head[0..4] != b"KDMV" || file_len % 512 != 0 {
         return false;
     }
@@ -1964,7 +2107,9 @@ fn vmdk_header_ok(head: &[u8], file_len: u64) -> bool {
         grains.div_ceil(u64::from(num_gtes))
     };
     let gd_sectors = grain_tables.saturating_mul(4).div_ceil(512);
-    (1..=3).contains(&version)
+    let gt_sectors = (u64::from(num_gtes)).saturating_mul(4).div_ceil(512);
+    let compressed = flags & (1 << 16) != 0;
+    let geometry_ok = (1..=3).contains(&version)
         // Known flag bits: newline detection, redundant GT,
         // zeroed-grain, compressed grains, markers.
         && flags & !0b11_0000_0000_0000_0111 == 0
@@ -1978,25 +2123,183 @@ fn vmdk_header_ok(head: &[u8], file_len: u64) -> bool {
             || (desc_off > 0
                 && desc_size > 0
                 && desc_size <= 64
-                && desc_off.checked_add(desc_size).is_some_and(|e| e <= file_sectors)))
+                && desc_off.checked_add(desc_size).is_some_and(|e| e <= overhead)))
         && gd_off > 0
-        && gd_off.checked_add(gd_sectors).is_some_and(|e| e <= file_sectors)
+        && gd_off.checked_add(gd_sectors).is_some_and(|e| e <= overhead)
+        // The redundant directory is present exactly when its
+        // flag says so; either half alone is a forged header.
+        && ((flags & (1 << 1) != 0) == (rgd_off != 0))
         && (rgd_off == 0
             || (rgd_off != gd_off
-                && rgd_off.checked_add(gd_sectors).is_some_and(|e| e <= file_sectors)))
+                && rgd_off.checked_add(gd_sectors).is_some_and(|e| e <= overhead)))
         && overhead > 0
         && overhead <= file_sectors
-        && overhead >= gd_off + gd_sectors
         && head[72] == 0 // clean shutdown; unclean needs a check we do not run
         && head[73] == b'\n'
         && head[74] == b' '
         && head[75] == b'\r'
         && head[76] == b'\n'
-        && if flags & (1 << 16) != 0 {
+        && if compressed {
             compress == 1
         } else {
             compress == 0
         }
+        // Bounded walk: directory entries, grain-table sector
+        // padding included, past these caps do not verify.
+        && grain_tables <= MAX_TABLE_RANGES
+        && grain_tables
+            .checked_mul(gt_sectors * 128)
+            .is_some_and(|visits| visits <= MAX_TABLE_ENTRIES_WALKED);
+    if !geometry_ok {
+        return false;
+    }
+    // Metadata ranges (sectors) inside the overhead: header,
+    // descriptor, directories; grain tables join below.
+    let mut metadata: Vec<(u64, u64)> = vec![(0, 1), (gd_off, gd_off + gd_sectors)];
+    if desc_size > 0 {
+        metadata.push((desc_off, desc_off + desc_size));
+    }
+    if rgd_off != 0 {
+        metadata.push((rgd_off, rgd_off + gd_sectors));
+    }
+    let overlaps = |ranges: &[(u64, u64)], range: (u64, u64)| {
+        ranges.iter().any(|&(s, e)| range.0 < e && s < range.1)
+    };
+    // Descriptor contents: real descriptor text, zero-padded,
+    // one SPARSE extent claiming exactly the header capacity.
+    if desc_size > 0 {
+        let mut desc = vec![0u8; (desc_size * 512) as usize];
+        if !read_exact_at(file, desc_off * 512, &mut desc, file_len) {
+            return false;
+        }
+        let text_end = desc.iter().position(|&b| b == 0).unwrap_or(desc.len());
+        if desc[text_end..].iter().any(|&b| b != 0) {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(&desc[..text_end]) else {
+            return false;
+        };
+        if !text.starts_with("# Disk DescriptorFile")
+            || text
+                .bytes()
+                .any(|b| !(b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t')))
+        {
+            return false;
+        }
+        let mut extents = 0u32;
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            if fields.next() == Some("RW") {
+                extents += 1;
+                let claimed: Option<u64> = fields.next().and_then(|n| n.parse().ok());
+                if claimed != Some(capacity) || fields.next() != Some("SPARSE") {
+                    return false;
+                }
+            }
+        }
+        if extents != 1 {
+            return false;
+        }
+    }
+    // Grain directory entries, with zero sector padding.
+    let mut gd: Vec<u32> = Vec::new();
+    let gd_ok = scan_le_u32(
+        file,
+        gd_off * 512,
+        gd_sectors * 128,
+        file_len,
+        &mut |index, entry| {
+            if index < grain_tables {
+                gd.push(entry);
+                entry != 0
+            } else {
+                entry == 0
+            }
+        },
+    );
+    if !gd_ok || gd.len() as u64 != grain_tables {
+        return false;
+    }
+    if rgd_off != 0 {
+        let rgd_ok = scan_le_u32(
+            file,
+            rgd_off * 512,
+            gd_sectors * 128,
+            file_len,
+            &mut |index, entry| {
+                if index < grain_tables {
+                    entry == gd[index as usize]
+                } else {
+                    entry == 0
+                }
+            },
+        );
+        if !rgd_ok {
+            return false;
+        }
+    }
+    // Grain tables: inside the overhead, overlapping no
+    // metadata and no other grain table.
+    let mut gt_ranges: Vec<(u64, u64)> = Vec::new();
+    for &entry in &gd {
+        let range = (u64::from(entry), u64::from(entry) + gt_sectors);
+        if range.1 > overhead || overlaps(&metadata, range) {
+            return false;
+        }
+        gt_ranges.push(range);
+    }
+    let mut sorted_gt = gt_ranges.clone();
+    sorted_gt.sort_unstable();
+    if sorted_gt.windows(2).any(|w| w[1].0 < w[0].1) {
+        return false;
+    }
+    // Grain entries: unused slots zero, allocated grains
+    // in-file past the overhead, extents disjoint.
+    let mut grain_ranges: Vec<(u64, u64)> = Vec::new();
+    for (table, &gt_off) in gd.iter().enumerate() {
+        let base_grain = table as u64 * u64::from(num_gtes);
+        let mut table_ok = true;
+        let scanned = scan_le_u32(
+            file,
+            u64::from(gt_off) * 512,
+            gt_sectors * 128,
+            file_len,
+            &mut |index, entry| {
+                if index >= u64::from(num_gtes) {
+                    return entry == 0; // sector padding
+                }
+                if base_grain + index >= grains {
+                    return entry == 0; // unused slot past capacity
+                }
+                if entry == 0 || (entry == 1 && flags & (1 << 2) != 0) {
+                    return true; // unallocated / zeroed grain
+                }
+                let start = u64::from(entry);
+                let end = if compressed {
+                    start + 1
+                } else {
+                    match start.checked_add(grain) {
+                        Some(end) => end,
+                        None => return false,
+                    }
+                };
+                if start < overhead || end > file_sectors {
+                    return false;
+                }
+                if grain_ranges.len() as u64 >= MAX_TABLE_RANGES {
+                    table_ok = false;
+                    return false;
+                }
+                grain_ranges.push((start, end));
+                true
+            },
+        );
+        if !scanned || !table_ok {
+            return false;
+        }
+    }
+    grain_ranges.sort_unstable();
+    !grain_ranges.windows(2).any(|w| w[1].0 < w[0].1)
 }
 
 fn foreign_magic(head: &[u8]) -> Option<&'static str> {
@@ -2056,6 +2359,7 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     // a header-only fake never reports as a usable image.
     let mut head: Vec<u8> = Vec::new();
     let mut opened_len = 0u64;
+    let mut opened_file: Option<std::fs::File> = None;
     let qcow2 = crate::textfmt::open_store_file(path, "disk image")
         .ok()
         .and_then(|mut f| {
@@ -2095,12 +2399,17 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
             buf.truncate(filled);
             head = buf.clone();
             opened_len = file_len;
-            let header = parse_qcow2_header(&buf)?;
-            validate_qcow2_structure(&mut f, &header, file_len).then_some(header)
+            let header = parse_qcow2_header(&buf);
+            let validated = header.and_then(|header| {
+                validate_qcow2_structure(&mut f, &header, file_len).then_some(header)
+            });
+            opened_file = Some(f);
+            validated
         });
-    // Non-qcow2 formats: VDI/VMDK headers are geometry-checked
-    // against the file (tables not walked, stated in the
-    // warning); a descriptor VMDK, a fake header, a raw file
+    // Non-qcow2 formats: VDI/VMDK headers and their block /
+    // grain tables are walked against this same open file
+    // (contents not read, stated in the warning); a
+    // descriptor VMDK, a fake header, a raw file
     // carrying foreign magic, or a non-sector-multiple raw
     // file does not parse as what its name claims. Raw with no
     // foreign magic stays honestly unverified.
@@ -2111,11 +2420,21 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     };
     let (format, format_verified) = if qcow2.is_some() {
         (ImageFormat::Qcow2, true)
-    } else if vdi_header_ok(&head, file_len) {
-        warnings.push("VDI header geometry verified; block map contents not walked".into());
+    } else if opened_file
+        .as_mut()
+        .is_some_and(|f| validate_vdi_structure(f, &head, file_len))
+    {
+        warnings.push("VDI header and block map verified; block contents not walked".into());
         (ImageFormat::Vdi, true)
-    } else if vmdk_header_ok(&head, file_len) {
-        warnings.push("VMDK sparse header geometry verified; grain tables not walked".into());
+    } else if opened_file
+        .as_mut()
+        .is_some_and(|f| validate_vmdk_structure(f, &head, file_len))
+    {
+        warnings.push(
+            "VMDK sparse header, grain directory and grain tables verified; \
+             grain contents not walked"
+                .into(),
+        );
         (ImageFormat::Vmdk, true)
     } else {
         match ext_format {
@@ -2127,14 +2446,16 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
             ),
             ImageFormat::Vdi => warnings.push(
                 "named .vdi but the header does not parse as a \
-                 dynamic/fixed VDI — corrupt, truncated, a \
-                 differencing image, or not actually VDI"
+                 dynamic/fixed VDI or its block map does not \
+                 validate — corrupt, truncated, a differencing \
+                 image, or not actually VDI"
                     .into(),
             ),
             ImageFormat::Vmdk => warnings.push(
                 "named .vmdk but the header does not parse as a \
-                 self-contained sparse VMDK — corrupt, truncated, \
-                 a descriptor file whose extents are not walked, \
+                 self-contained sparse VMDK or its grain tables \
+                 do not validate — corrupt, truncated, a \
+                 descriptor file whose extents are not walked, \
                  or not actually VMDK"
                     .into(),
             ),
@@ -6869,17 +7190,24 @@ mod proof9_tests {
         p32(&mut b, 44, 512); // GTEs per GT
         p64(&mut b, 48, 0); // redundant GD offset
         p64(&mut b, 56, 4); // GD offset (sectors)
-        p64(&mut b, 64, 8); // overhead (sectors)
+        p64(&mut b, 64, 10); // overhead (sectors): GD + 4-sector GT
         b[72] = 0; // clean shutdown
         b[73] = b'\n';
         b[74] = b' ';
         b[75] = b'\r';
         b[76] = b'\n';
+        // Embedded descriptor claiming the header capacity,
+        // and a grain directory pointing at a zeroed grain
+        // table (every grain unallocated): the tables walk.
+        let desc = b"# Disk DescriptorFile\nversion=1\nRW 2048 SPARSE \"ok.vmdk\"\n";
+        b[512..512 + desc.len()].copy_from_slice(desc);
+        p32(&mut b, 4 * 512, 5);
         b
     }
 
     fn dynamic_vdi() -> Vec<u8> {
-        let mut b = vec![0u8; 1024 * 1024 + 4096];
+        // Data offset plus the one allocated 1 MiB block.
+        let mut b = vec![0u8; 2 * 1024 * 1024];
         let p32 =
             |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
         let p64 =
@@ -6896,6 +7224,12 @@ mod proof9_tests {
         p32(&mut b, 0x180, 16); // blocks
         p32(&mut b, 0x184, 1); // allocated
         b[0x188] = 0x42; // image UUID nonzero
+                         // Block map: block 0 allocated at physical 0, the
+                         // rest unallocated; the map walks.
+        for i in 0..16 {
+            p32(&mut b, 1024 + i * 4, 0xFFFF_FFFF);
+        }
+        p32(&mut b, 1024, 0);
         b
     }
 
@@ -6954,8 +7288,8 @@ mod proof9_tests {
             let got = inspect_image(&path);
             assert_eq!(got.format, format, "{name}");
             assert!(got.format_verified, "{name}: {:?}", got.warnings);
-            // Header geometry only: the unwalked tables must be
-            // stated, not silently implied verified.
+            // Header and tables walk; the unread contents must
+            // be stated, not silently implied verified.
             assert!(
                 got.warnings.iter().any(|w| w.contains("not walked")),
                 "{name}: {:?}",
@@ -6988,6 +7322,233 @@ mod proof9_tests {
             warnings.iter().any(|w| w.contains("unverified")),
             "{warnings:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof10_tests {
+    use super::*;
+
+    fn dir10(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-proof10-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn p32(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn p64(b: &mut [u8], off: usize, v: u64) {
+        b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    fn verified(dir: &Path, name: &str, bytes: &[u8]) -> bool {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        inspect_image(&path).format_verified
+    }
+
+    // Dynamic VDI: 16 blocks of 4 KiB, map at 1024, data at
+    // 8192, entries [1, ZERO, 0, UNALLOCATED...], 2 allocated,
+    // file exactly data + 2 blocks.
+    fn dynamic_vdi10() -> Vec<u8> {
+        let mut b = vec![0u8; 8192 + 2 * 4096];
+        p32(&mut b, 0x40, 0xBEDA_107F);
+        p32(&mut b, 0x44, 0x0001_0001);
+        p32(&mut b, 0x48, 0x190);
+        p32(&mut b, 0x4C, 1);
+        p32(&mut b, 0x154, 1024);
+        p32(&mut b, 0x158, 8192);
+        p32(&mut b, 0x168, 512);
+        p64(&mut b, 0x170, 16 * 4096);
+        p32(&mut b, 0x178, 4096);
+        p32(&mut b, 0x180, 16);
+        p32(&mut b, 0x184, 2);
+        b[0x188] = 0x42;
+        for i in 0..16 {
+            p32(&mut b, 1024 + i * 4, 0xFFFF_FFFF);
+        }
+        p32(&mut b, 1024, 1);
+        p32(&mut b, 1028, 0xFFFF_FFFE);
+        p32(&mut b, 1032, 0);
+        b
+    }
+    fn fixed_vdi10() -> Vec<u8> {
+        let mut b = vec![0u8; 8192 + 16 * 4096];
+        b[..dynamic_vdi10().len()].copy_from_slice(&dynamic_vdi10());
+        p32(&mut b, 0x4C, 2);
+        p32(&mut b, 0x184, 16);
+        for i in 0..16 {
+            p32(&mut b, 1024 + i * 4, i as u32);
+        }
+        b
+    }
+
+    #[test]
+    fn proof10_vdi_block_map_walked() {
+        let dir = dir10("vdi");
+        assert!(verified(&dir, "ok.vdi", &dynamic_vdi10()), "valid dynamic");
+        assert!(verified(&dir, "fixed.vdi", &fixed_vdi10()), "valid fixed");
+        let cases: Vec<(&str, Vec<u8>)> = {
+            let mut v: Vec<(&str, Vec<u8>)> = Vec::new();
+            let mut b = dynamic_vdi10();
+            p32(&mut b, 1032, 1); // duplicate physical block 1, block 0 missing
+            v.push(("dup.vdi", b));
+            let mut b = dynamic_vdi10();
+            p32(&mut b, 0x184, 3); // allocated count > allocated entries
+            b.resize(8192 + 3 * 4096, 0);
+            v.push(("count.vdi", b));
+            let mut b = dynamic_vdi10();
+            p32(&mut b, 1024, 5); // index past c_allocated
+            v.push(("index.vdi", b));
+            let mut b = dynamic_vdi10();
+            p32(&mut b, 1028, 0xFFFF_FFFD); // undefined sentinel
+            v.push(("sentinel.vdi", b));
+            let mut b = dynamic_vdi10();
+            b.truncate(8192 + 4096); // second allocated block past EOF
+            v.push(("trunc.vdi", b));
+            let mut b = dynamic_vdi10();
+            p32(&mut b, 1024, 0xFFFF_FFFF);
+            p32(&mut b, 1032, 0xFFFF_FFFF); // zero entry only, allocated still 2
+            v.push(("zeroonly.vdi", b));
+            let mut b = dynamic_vdi10();
+            b[0x1A8] = 0x99; // link/parent UUID on a dynamic image
+            v.push(("parent.vdi", b));
+            let mut b = fixed_vdi10();
+            p32(&mut b, 1024 + 4, 0); // fixed map not identity
+            v.push(("fixeddup.vdi", b));
+            let mut b = fixed_vdi10();
+            p32(&mut b, 0x184, 15); // fixed but not fully allocated
+            v.push(("fixedcount.vdi", b));
+            let mut b = dynamic_vdi10();
+            for i in 0..16 {
+                p32(&mut b, 1024 + i * 4, 0); // round-9 fixture shape
+            }
+            v.push(("allzero.vdi", b));
+            v
+        };
+        for (name, bytes) in &cases {
+            assert!(!verified(&dir, name, bytes), "{name} verified");
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                register_image_path(&mut reg, &dir.join(name), "x", GuestOs::Linux, 0).is_err(),
+                "{name} registered"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Sparse VMDK: capacity 1024 sectors, grain 128, 4 GTEs/GT,
+    // 8 grains, 2 GTs. Sectors: 0 header, 1 descriptor, 2 GD,
+    // 3 redundant GD, 4 GT0, 5 GT1, overhead 6, grains at 6,134.
+    fn sparse_vmdk10() -> Vec<u8> {
+        let mut b = vec![0u8; 262 * 512];
+        b[0..4].copy_from_slice(b"KDMV");
+        p32(&mut b, 4, 1);
+        p32(&mut b, 8, 0b11); // newline + redundant GT
+        p64(&mut b, 12, 1024);
+        p64(&mut b, 20, 128);
+        p64(&mut b, 28, 1);
+        p64(&mut b, 36, 1);
+        p32(&mut b, 44, 4);
+        p64(&mut b, 48, 3);
+        p64(&mut b, 56, 2);
+        p64(&mut b, 64, 6);
+        b[73] = b'\n';
+        b[74] = b' ';
+        b[75] = b'\r';
+        b[76] = b'\n';
+        let desc = b"# Disk DescriptorFile\nversion=1\nRW 1024 SPARSE \"ok.vmdk\"\n";
+        b[512..512 + desc.len()].copy_from_slice(desc);
+        p32(&mut b, 2 * 512, 4);
+        p32(&mut b, 2 * 512 + 4, 5);
+        p32(&mut b, 3 * 512, 4);
+        p32(&mut b, 3 * 512 + 4, 5);
+        p32(&mut b, 4 * 512, 6);
+        p32(&mut b, 4 * 512 + 8, 134);
+        b
+    }
+
+    #[test]
+    fn proof10_vmdk_grain_tables_walked() {
+        let dir = dir10("vmdk");
+        assert!(verified(&dir, "ok.vmdk", &sparse_vmdk10()), "valid sparse");
+        // Compressed grains pack tighter than a full grain; the
+        // directory/tables still walk, payloads are not read.
+        let mut b = sparse_vmdk10();
+        p32(&mut b, 8, 0b11 | (1 << 16));
+        b[77..79].copy_from_slice(&1u16.to_le_bytes());
+        p32(&mut b, 4 * 512 + 8, 20);
+        assert!(verified(&dir, "compressed.vmdk", &b), "valid compressed");
+        let cases: Vec<(&str, Vec<u8>)> = {
+            let mut v: Vec<(&str, Vec<u8>)> = Vec::new();
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 2 * 512, 0);
+            p32(&mut b, 3 * 512, 0); // GD entry 0 (round-9 fixture shape)
+            v.push(("gd0.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 2 * 512, 2);
+            p32(&mut b, 3 * 512, 2); // GT aliases the GD itself
+            v.push(("gdself.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 2 * 512 + 4, 4);
+            p32(&mut b, 3 * 512 + 4, 4); // both GD entries share one GT
+            v.push(("gtdup.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 2 * 512, 6);
+            p32(&mut b, 3 * 512, 6); // GT in grain data, past overhead
+            v.push(("gtdata.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 4 * 512, 3); // grain inside metadata
+            v.push(("grainmeta.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 4 * 512 + 8, 6); // two grains, same extent
+            v.push(("graindup.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 4 * 512 + 8, 7); // overlapping grain extent
+            v.push(("grainoverlap.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 4 * 512 + 8, 200); // grain extent past EOF
+            v.push(("grainpast.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 3 * 512 + 4, 4); // redundant GD disagrees
+            v.push(("rgd.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p64(&mut b, 48, 0); // redundant flag set, no redundant GD
+            v.push(("rgdmissing.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 8, 1); // redundant GD present, flag clear
+            v.push(("rgdflag.vmdk", b));
+            let mut b = sparse_vmdk10();
+            b[512..1024].fill(0); // descriptor sector zeroed
+            v.push(("desc.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 2 * 512 + 8, 4); // GD padding past entry count
+            v.push(("gdpad.vmdk", b));
+            let mut b = sparse_vmdk10();
+            p32(&mut b, 4 * 512 + 16, 6); // GT padding past num_gtes
+            v.push(("gtpad.vmdk", b));
+            v
+        };
+        for (name, bytes) in &cases {
+            assert!(!verified(&dir, name, bytes), "{name} verified");
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                register_image_path(&mut reg, &dir.join(name), "x", GuestOs::Linux, 0).is_err(),
+                "{name} registered"
+            );
+        }
+        // Unused GTEs past the grain count must be zero: shrink
+        // capacity to 5 grains so GT1 entries 1.. are unused.
+        let mut b = sparse_vmdk10();
+        p64(&mut b, 12, 5 * 128);
+        let desc = b"# Disk DescriptorFile\nversion=1\nRW 640 SPARSE \"ok.vmdk\"\n";
+        b[512..1024].fill(0);
+        b[512..512 + desc.len()].copy_from_slice(desc);
+        assert!(verified(&dir, "cap5.vmdk", &b), "capacity 5 grains");
+        p32(&mut b, 5 * 512 + 4, 134);
+        assert!(!verified(&dir, "unusedgte.vmdk", &b), "unused GTE nonzero");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
