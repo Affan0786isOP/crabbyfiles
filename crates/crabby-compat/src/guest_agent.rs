@@ -537,15 +537,68 @@ fn png_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Structural PNG validation: signature, a well-formed IHDR
-/// (legal bit-depth/colour-type pair, compression/filter/
-/// interlace bytes, bounded dimensions and decoded size),
-/// then a chunk walk requiring at least one IDAT, a terminal
-/// IEND exactly at the end, chunk lengths inside the payload,
-/// ASCII-letter chunk types, and a correct CRC per chunk.
-/// A header-only or truncated PNG is refused here rather than
+/// Row segments `(row_len_including_filter_byte, row_count)`
+/// the IDAT stream must decode to for this IHDR: one segment
+/// for a non-interlaced image, one per non-empty Adam7 pass
+/// for an interlaced one (pass rows are narrower and carry
+/// their own filter bytes, so the interlaced decoded size is
+/// not the non-interlaced one).
+fn png_row_segments(
+    width: u32,
+    height: u32,
+    channels: u64,
+    bit_depth: u8,
+    interlace: u8,
+) -> Vec<(u64, u64)> {
+    let row_len =
+        |pixels: u32| (u64::from(pixels) * channels * u64::from(bit_depth)).div_ceil(8) + 1;
+    if interlace == 0 {
+        return vec![(row_len(width), u64::from(height))];
+    }
+    // Adam7 passes: (x_start, y_start, x_step, y_step).
+    const PASSES: [(u32, u32, u32, u32); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+    let mut segments = Vec::new();
+    for (x_start, y_start, x_step, y_step) in PASSES {
+        let pass_width = if width > x_start {
+            (width - x_start).div_ceil(x_step)
+        } else {
+            0
+        };
+        let pass_height = if height > y_start {
+            (height - y_start).div_ceil(y_step)
+        } else {
+            0
+        };
+        if pass_width > 0 && pass_height > 0 {
+            segments.push((row_len(pass_width), u64::from(pass_height)));
+        }
+    }
+    segments
+}
+
+/// PNG validation: signature, a well-formed IHDR (legal
+/// bit-depth/colour-type pair, compression/filter/interlace
+/// bytes, bounded dimensions and decoded size), then a chunk
+/// walk requiring consecutive IDAT chunks, a terminal IEND
+/// exactly at the end, chunk lengths inside the payload,
+/// ASCII-letter chunk types, and a correct CRC per chunk —
+/// and finally bounded inflate validation of the concatenated
+/// IDAT payload (see `crate::png_inflate`): the zlib stream
+/// must decode to exactly the raster size the IHDR declares,
+/// with legal filter bytes and a matching Adler-32. A
+/// header-only, truncated, corrupt-IDAT, or
+/// oversize-expanding PNG is refused here rather than
 /// announced as a validated clipboard image that no decoder
-/// can open. IDAT inflate remains the decoder's job; it must
+/// can open. Unfiltering, palette-index, and ancillary-chunk
+/// validation remain the rendering decoder's job; it must
 /// still decode defensively.
 fn check_png_payload(data: &[u8]) -> Result<(), String> {
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -588,17 +641,22 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
              are not a legal PNG header"
         ));
     }
-    let row_bits = u64::from(width) * channels * u64::from(bit_depth);
-    let decoded = (row_bits.div_ceil(8) + 1) * u64::from(height);
+    let segments = png_row_segments(width, height, channels, bit_depth, interlace);
+    let decoded: u64 = segments.iter().map(|(row_len, rows)| row_len * rows).sum();
     if decoded > MAX_PNG_DECODED_BYTES {
         return Err(format!(
             "clipboard PNG {width}x{height} decodes past the \
              {MAX_PNG_DECODED_BYTES}-byte ceiling"
         ));
     }
-    // Chunk walk from the IHDR onward.
+    // Chunk walk from the IHDR onward. IDAT bodies are
+    // concatenated for inflate validation at IEND; the payload
+    // is frame-capped by every caller, so the copy is bounded
+    // by the payload already in memory.
     let mut pos = 8usize;
     let mut seen_idat = false;
+    let mut idat_ended = false;
+    let mut idat: Vec<u8> = Vec::new();
     let mut seen_plte = false;
     let mut first = true;
     loop {
@@ -632,16 +690,39 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
                 return Err("clipboard PNG has a second IHDR chunk".into());
             }
             b"PLTE" => {
+                if seen_plte {
+                    return Err("clipboard PNG has a second PLTE chunk".into());
+                }
+                if seen_idat {
+                    return Err("clipboard PNG PLTE chunk follows IDAT".into());
+                }
+                if matches!(colour_type, 0 | 4) {
+                    return Err("clipboard PNG grayscale image must not carry a PLTE chunk".into());
+                }
                 if len == 0 || len % 3 != 0 || len > 768 {
                     return Err("clipboard PNG PLTE chunk length is not a palette".into());
+                }
+                // An indexed image's palette must cover every
+                // value its bit depth can name at most; a
+                // palette larger than 2^bit_depth entries is
+                // not a legal PNG palette for the depth.
+                if colour_type == 3 && len / 3 > 1usize << bit_depth {
+                    return Err(
+                        "clipboard PNG PLTE chunk has more entries than its bit depth allows"
+                            .into(),
+                    );
                 }
                 seen_plte = true;
             }
             b"IDAT" => {
+                if idat_ended {
+                    return Err("clipboard PNG IDAT chunks are not consecutive".into());
+                }
                 if colour_type == 3 && !seen_plte {
                     return Err("clipboard PNG indexed-colour image has no PLTE chunk".into());
                 }
                 seen_idat = true;
+                idat.extend_from_slice(&data[pos + 8..end - 4]);
             }
             b"IEND" => {
                 if len != 0 {
@@ -653,17 +734,25 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
                 if !seen_idat {
                     return Err("clipboard PNG has no IDAT chunk".into());
                 }
-                return Ok(());
+                return crate::png_inflate::validate_png_idat(&idat, &segments);
             }
-            _ => {}
+            _ => {
+                if seen_idat {
+                    idat_ended = true;
+                }
+            }
         }
         pos = end;
     }
 }
 
-/// Structurally complete PNG fixture (IHDR + IDAT + IEND,
-/// correct CRCs) for tests across the crate; the IDAT body is
-/// a placeholder, not a real zlib stream.
+/// Valid PNG fixture (IHDR + IDAT + IEND, correct CRCs) for
+/// tests across the crate: the IDAT is a real zlib stream of
+/// stored blocks decoding to an all-zero RGBA8 raster of the
+/// declared size. Dimensions whose raster would be huge keep
+/// a placeholder IDAT instead — those fixtures exist to be
+/// refused on the decoded-size ceiling before inflate runs,
+/// and materialising their raster would defeat the point.
 #[cfg(test)]
 pub(crate) fn test_png(width: u32, height: u32) -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
@@ -680,7 +769,26 @@ pub(crate) fn test_png(width: u32, height: u32) -> Vec<u8> {
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     chunk(&mut out, b"IHDR", &ihdr);
-    chunk(&mut out, b"IDAT", b"placeholder");
+    let decoded = (u64::from(width) * 4 + 1).checked_mul(u64::from(height));
+    match decoded {
+        Some(decoded) if width > 0 && height > 0 && decoded <= 1024 * 1024 => {
+            let raw = vec![0u8; decoded as usize];
+            let mut idat = vec![0x78, 0x01];
+            let mut blocks = raw.chunks(65535).peekable();
+            while let Some(block) = blocks.next() {
+                idat.push(u8::from(blocks.peek().is_none()));
+                idat.extend_from_slice(&(block.len() as u16).to_le_bytes());
+                idat.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+                idat.extend_from_slice(block);
+            }
+            // Adler-32 of `decoded` zero bytes: a stays 1, so
+            // b accumulates 1 per byte.
+            let adler = (((decoded % 65521) as u32) << 16) | 1;
+            idat.extend_from_slice(&adler.to_be_bytes());
+            chunk(&mut out, b"IDAT", &idat);
+        }
+        _ => chunk(&mut out, b"IDAT", b"placeholder"),
+    }
     chunk(&mut out, b"IEND", &[]);
     out
 }
@@ -689,7 +797,8 @@ pub(crate) fn test_png(width: u32, height: u32) -> Vec<u8> {
 /// boundary, not passed through as opaque bytes: text must be
 /// UTF-8 without terminal escapes, a file list is one base name
 /// per line (same rule and count cap as drag-drop), and PNG must
-/// be a structurally complete image (see `check_png_payload`). Anything else is refused before a
+/// be a complete image whose IDAT inflates to exactly its
+/// declared raster (see `check_png_payload`). Anything else is refused before a
 /// consumer sees it. Clipboard text is user content, so bidi/
 /// format characters are deliberately allowed there (legitimate
 /// RTL text uses them; refusing would corrupt pastes) — unlike
@@ -2175,6 +2284,624 @@ mod tests {
             )
             .unwrap_err()
             .contains("not negotiated"));
+    }
+
+    // --- PNG IDAT inflate validation fixtures ---
+    // Hand-built PNG/zlib streams (stored blocks, a fixed-
+    // Huffman bit writer, and Python-zlib vectors noted inline)
+    // so corrupt/truncated/oversize IDAT cases carry correct
+    // chunk CRCs and only the zlib layer is wrong.
+
+    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut crc_input = kind.to_vec();
+        crc_input.extend_from_slice(body);
+        out.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
+    }
+
+    fn png_from_chunks(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        colour_type: u8,
+        interlace: u8,
+        chunks: &[(&[u8; 4], Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, colour_type, 0, 0, interlace]);
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        for (kind, body) in chunks {
+            png_chunk(&mut out, kind, body);
+        }
+        out
+    }
+
+    fn png_with_idat(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        colour_type: u8,
+        interlace: u8,
+        idat_parts: &[&[u8]],
+    ) -> Vec<u8> {
+        let mut chunks: Vec<(&[u8; 4], Vec<u8>)> =
+            idat_parts.iter().map(|p| (b"IDAT", p.to_vec())).collect();
+        chunks.push((b"IEND", Vec::new()));
+        png_from_chunks(width, height, bit_depth, colour_type, interlace, &chunks)
+    }
+
+    fn png_rgba_idat(width: u32, height: u32, idat: &[u8]) -> Vec<u8> {
+        png_with_idat(width, height, 8, 6, 0, &[idat])
+    }
+
+    fn adler32_of(data: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let (mut a, mut b) = (1u32, 0u32);
+        for chunk in data.chunks(5552) {
+            for &byte in chunk {
+                a += u32::from(byte);
+                b += a;
+            }
+            a %= MOD;
+            b %= MOD;
+        }
+        (b << 16) | a
+    }
+
+    /// zlib stream of stored (uncompressed) DEFLATE blocks.
+    fn stored_zlib(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        if raw.is_empty() {
+            out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+        }
+        let mut chunks = raw.chunks(65535).peekable();
+        while let Some(chunk) = chunks.next() {
+            out.push(u8::from(chunks.peek().is_none()));
+            out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&adler32_of(raw).to_be_bytes());
+        out
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u32,
+        nbits: u32,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                nbits: 0,
+            }
+        }
+        fn bits(&mut self, value: u32, count: u32) {
+            self.cur |= value << self.nbits;
+            self.nbits += count;
+            while self.nbits >= 8 {
+                self.bytes.push(self.cur as u8);
+                self.cur >>= 8;
+                self.nbits -= 8;
+            }
+        }
+        fn code(&mut self, code: u32, count: u32) {
+            // Huffman codes are packed most-significant-bit first.
+            self.bits(code.reverse_bits() >> (32 - count), count);
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.nbits > 0 {
+                self.bytes.push(self.cur as u8);
+            }
+            self.bytes
+        }
+    }
+
+    fn fixed_lit_code(symbol: u16) -> (u32, u32) {
+        match symbol {
+            0..=143 => (0x30 + u32::from(symbol), 8),
+            144..=255 => (0x190 + u32::from(symbol - 144), 9),
+            256..=279 => (u32::from(symbol - 256), 7),
+            _ => (0xc0 + u32::from(symbol - 280), 8),
+        }
+    }
+
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    enum FixedOp {
+        Lit(u8),
+        LitSymbol(u16),
+        Match { len: usize, dist: usize },
+        MatchDistSymbol { len: usize, dist_symbol: u16 },
+    }
+
+    /// One final fixed-Huffman DEFLATE block in a zlib wrapper;
+    /// `raw_len`/Adler describe the bytes the ops claim to make.
+    fn fixed_zlib(ops: &[FixedOp], raw_for_adler: &[u8]) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(1, 1); // BFINAL
+        w.bits(1, 2); // BTYPE fixed
+        for op in ops {
+            match *op {
+                FixedOp::Lit(byte) => {
+                    let (code, len) = fixed_lit_code(u16::from(byte));
+                    w.code(code, len);
+                }
+                FixedOp::LitSymbol(symbol) => {
+                    let (code, len) = fixed_lit_code(symbol);
+                    w.code(code, len);
+                }
+                FixedOp::Match { len, dist } => {
+                    let idx = (0..29)
+                        .rev()
+                        .find(|&i| LEN_BASE[i] <= len && (len < 258 || i == 28))
+                        .unwrap();
+                    let (code, clen) = fixed_lit_code(257 + idx as u16);
+                    w.code(code, clen);
+                    w.bits((len - LEN_BASE[idx]) as u32, LEN_EXTRA[idx]);
+                    let didx = (0..30).rev().find(|&i| DIST_BASE[i] <= dist).unwrap();
+                    w.code(didx as u32, 5);
+                    w.bits((dist - DIST_BASE[didx]) as u32, DIST_EXTRA[didx]);
+                }
+                FixedOp::MatchDistSymbol { len, dist_symbol } => {
+                    let idx = (0..29)
+                        .rev()
+                        .find(|&i| LEN_BASE[i] <= len && (len < 258 || i == 28))
+                        .unwrap();
+                    let (code, clen) = fixed_lit_code(257 + idx as u16);
+                    w.code(code, clen);
+                    w.bits((len - LEN_BASE[idx]) as u32, LEN_EXTRA[idx]);
+                    w.code(u32::from(dist_symbol), 5);
+                }
+            }
+        }
+        let (code, len) = fixed_lit_code(256);
+        w.code(code, len);
+        let mut out = vec![0x78, 0x9c];
+        out.extend_from_slice(&w.finish());
+        out.extend_from_slice(&adler32_of(raw_for_adler).to_be_bytes());
+        out
+    }
+
+    /// Fixed-Huffman stream expanding to `total` zero bytes from
+    /// a tiny IDAT (literal 0, then length/distance-1 matches).
+    fn repeat_zero_zlib(total: usize) -> Vec<u8> {
+        let mut ops = Vec::new();
+        if total > 0 {
+            ops.push(FixedOp::Lit(0));
+            let mut remaining = total - 1;
+            while remaining > 0 {
+                // Match lengths are 3..=258; leave no 1/2 tail.
+                let len = remaining.min(258);
+                let len = if remaining - len == 1 || remaining - len == 2 {
+                    len - (3 - (remaining - len))
+                } else {
+                    len
+                };
+                if len < 3 {
+                    for _ in 0..len {
+                        ops.push(FixedOp::Lit(0));
+                    }
+                    break;
+                }
+                ops.push(FixedOp::Match { len, dist: 1 });
+                remaining -= len;
+            }
+        }
+        fixed_zlib(&ops, &vec![0u8; total])
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn png_ok(png: &[u8]) -> bool {
+        check_clipboard_payload(ClipboardFormat::Png, png).is_ok()
+    }
+
+    #[test]
+    fn png_idat_valid_streams_accepted() {
+        // 2x3 RGBA8: rows of 1 filter + 8 bytes = 27 raw bytes.
+        let raw27 = vec![0u8; 27];
+        assert!(png_ok(&png_rgba_idat(2, 3, &stored_zlib(&raw27))), "stored");
+        // Python zlib level 9 and Z_FIXED vectors for 27 zeros.
+        assert!(png_ok(&png_rgba_idat(
+            2,
+            3,
+            &unhex("78da6360c00900001b0001")
+        )));
+        assert!(png_ok(&png_rgba_idat(
+            2,
+            3,
+            &unhex("78016360c00900001b0001")
+        )));
+        // Filter bytes 0,1,2 with nonzero data (Python zlib).
+        assert!(png_ok(&png_rgba_idat(
+            2,
+            3,
+            &unhex("78da6360800246186082010000f3001c")
+        )));
+        // Every legal filter type 0..=4.
+        let mut raw = Vec::new();
+        for filter in 0..=4u8 {
+            raw.push(filter);
+            raw.extend_from_slice(&[9u8; 8]);
+        }
+        assert!(png_ok(&png_rgba_idat(2, 5, &stored_zlib(&raw))));
+        // Split IDAT: the zlib stream is the concatenation, so
+        // splits anywhere (and empty IDATs) still validate.
+        let stream = stored_zlib(&raw27);
+        for cut in [0, 1, 2, 7, stream.len() - 1, stream.len()] {
+            let png = png_with_idat(2, 3, 8, 6, 0, &[&stream[..cut], &[], &stream[cut..]]);
+            assert!(png_ok(&png), "split at {cut}");
+        }
+        // Dynamic-Huffman Python zlib vector: 64x64 RGBA8, raw
+        // rows filter 0 + bytes (x*4+y)%256 for x in 0..256.
+        let dynamic = unhex(
+            "78dae5d4675b0d000006d0b7bdebb6f7baedbd7788909d152249a208591989544676465156b6929d51a9105219919151b2958ca221f377dce7fd01e7eb01246515051a3a0626e6d6f6ceeedefe017d070c193e7a5c584454cccc390b1627ae5899b6217dfbcedd39878ee59f2eb874f9caf55bb76b1ed6bd687cfbb1e5db8faedf22efc5a4e4945435750d4d2d6c1c5c3c7c7af4ee3770e88890d08993a74e9f35377ec9b2e4556b376ec9c8dab3ff70ee8933e70b4baedea8bc73ffd1d3fa57ef9a3eb7b6fffc23ea1ee2d2f2ca6a5a7a46424b5b47574fdf9e7dfa0f1a3672ccf8f0c8693366cf5b98b03c65f5ba4d5b33b3f71e389277f2ec85a2d26b37abee3e78fcace1f5fbe62f6d1ddd7f45dd43424641455d5bdfd8cccacec9cdcbaf5760d0e0e05163274c9a121d1b377fd1d2a4d435eb376fdbb16bdfc1a3c74f9dbb585c565e517daff6c9f3976f3e7cfafabdf3d73f51f7f40580bc00319017200ef20224405e8024c80b90027901d2202f4006e405c882bc00399017200ff20214405e8022c80b50027901ca202f4005e40508405e802ac80b50037901ea202f4003e4056882bc002d9017a00df20274405e802ec80bd0037901fa202fc000e4051882bc00239017600cf2024c405e8029c80b1082bc00339017600ef2022c405e8025c80bb0027901d6202fc006e405d882bc003b9017600ff2021c405e8023c80b70027901ce202fc005e405b882bc00379017e00ef2023c405e8027c80bf0027901de202fc007e405f882bc00bfffe695e1d2",
+        );
+        assert!(png_ok(&png_rgba_idat(64, 64, &dynamic)), "dynamic Huffman");
+        // Multi-block stored stream past one 65535-byte block:
+        // 200x100 RGBA8 raw is 100 * 801 = 80100 bytes.
+        assert!(png_ok(&png_rgba_idat(
+            200,
+            100,
+            &stored_zlib(&vec![0u8; 80100])
+        )));
+        // Back-references reaching across the 32 KiB window and
+        // overlapping copies: exact-size zero expansion.
+        assert!(png_ok(&png_rgba_idat(2, 3, &repeat_zero_zlib(27))));
+        // A match whose distance reaches exactly to the first
+        // decoded byte is legal.
+        let reach_start = fixed_zlib(
+            &[
+                FixedOp::Lit(0),
+                FixedOp::Lit(0),
+                FixedOp::Match { len: 25, dist: 2 },
+            ],
+            &raw27,
+        );
+        assert!(png_ok(&png_rgba_idat(2, 3, &reach_start)));
+        // Colour-type / bit-depth row sizes: gray1 13 wide packs
+        // to 2 bytes/row; gray16 3 wide = 6; RGB8 3 wide = 9;
+        // gray+alpha8 3 wide = 6; RGBA16 2 wide = 16 (+filter).
+        for (w, h, depth, colour, raw_len) in [
+            (13, 2, 1, 0, 6),
+            (8, 1, 1, 0, 2),
+            (3, 2, 16, 0, 14),
+            (3, 2, 8, 2, 20),
+            (3, 2, 8, 4, 14),
+            (2, 3, 16, 6, 51),
+            (5, 2, 2, 0, 6), // gray2: ceil(10/8)=2 bytes/row
+            (5, 2, 4, 0, 8), // gray4: ceil(20/8)=3 bytes/row
+        ] {
+            let png = png_with_idat(w, h, depth, colour, 0, &[&stored_zlib(&vec![0u8; raw_len])]);
+            assert!(png_ok(&png), "{w}x{h} depth {depth} colour {colour}");
+        }
+        // Indexed colour with PLTE before IDAT: 4x2 depth 8.
+        let png = png_from_chunks(
+            4,
+            2,
+            8,
+            3,
+            0,
+            &[
+                (b"PLTE", vec![0, 0, 0, 255, 255, 255]),
+                (b"IDAT", stored_zlib(&vec![0u8; 10])),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(png_ok(&png), "indexed with PLTE");
+        // Adam7: 8x8 gray8 passes carry 79 raw bytes (not the
+        // 72 of the non-interlaced layout); 1x1 gray8 interlaced
+        // is just pass 1, 2 raw bytes.
+        assert!(png_ok(&png_with_idat(
+            8,
+            8,
+            8,
+            0,
+            1,
+            &[&stored_zlib(&vec![0u8; 79])]
+        )));
+        assert!(png_ok(&png_with_idat(
+            1,
+            1,
+            8,
+            0,
+            1,
+            &[&stored_zlib(&vec![0u8; 2])]
+        )));
+        // Interlaced filter bytes sit at each pass row start:
+        // 8x8 gray8 segments are rows of 2,2,3,3,3,5,5,5,5,5,5,9,9,9,9.
+        let mut raw79 = vec![0u8; 79];
+        let mut at = 0usize;
+        for row_len in [2, 2, 3, 3, 3, 5, 5, 5, 5, 5, 5, 9, 9, 9, 9] {
+            raw79[at] = 4;
+            at += row_len;
+        }
+        assert_eq!(at, 79);
+        assert!(png_ok(&png_with_idat(
+            8,
+            8,
+            8,
+            0,
+            1,
+            &[&stored_zlib(&raw79)]
+        )));
+        // Indexed depth 1 with a full 2-entry palette, and a
+        // suggested palette on an RGB image, both validate.
+        let indexed1 = png_from_chunks(
+            8,
+            1,
+            1,
+            3,
+            0,
+            &[
+                (b"PLTE", vec![0, 0, 0, 255, 255, 255]),
+                (b"IDAT", stored_zlib(&vec![0u8; 2])),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(png_ok(&indexed1));
+        let rgb_plte = png_from_chunks(
+            1,
+            1,
+            8,
+            2,
+            0,
+            &[
+                (b"PLTE", vec![0, 0, 0]),
+                (b"IDAT", stored_zlib(&vec![0u8; 4])),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(png_ok(&rgb_plte));
+    }
+
+    #[test]
+    fn png_idat_corrupt_or_truncated_refused() {
+        let raw27 = vec![0u8; 27];
+        let good = stored_zlib(&raw27);
+        // The old structural-only fixture: correct CRCs, IDAT
+        // body is not a zlib stream at all.
+        assert!(!png_ok(&png_rgba_idat(2, 3, b"placeholder")));
+        assert!(!png_ok(&png_rgba_idat(2, 3, &[])), "empty IDAT");
+        assert!(!png_ok(&png_rgba_idat(2, 3, &[0x78])), "1-byte IDAT");
+        // Truncated zlib stream (chunk CRCs rebuilt by helper).
+        for cut in [2, 5, good.len() / 2, good.len() - 5, good.len() - 1] {
+            assert!(
+                !png_ok(&png_rgba_idat(2, 3, &good[..cut])),
+                "truncated at {cut}"
+            );
+        }
+        // Corrupt Adler-32 trailer.
+        let mut bad_adler = good.clone();
+        let last = bad_adler.len() - 1;
+        bad_adler[last] ^= 0xff;
+        assert!(!png_ok(&png_rgba_idat(2, 3, &bad_adler)), "Adler");
+        // Trailing garbage after the Adler-32 inside IDAT.
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(
+            !png_ok(&png_rgba_idat(2, 3, &trailing)),
+            "trailing IDAT byte"
+        );
+        // Stored-block LEN/NLEN mismatch.
+        let mut bad_nlen = good.clone();
+        bad_nlen[5] ^= 0xff;
+        assert!(!png_ok(&png_rgba_idat(2, 3, &bad_nlen)), "NLEN");
+        // Zlib header faults: FCHECK, CM != 8, CINFO > 7, FDICT
+        // (PNG forbids preset dictionaries).
+        for header in [[0x78, 0x9d], [0x77, 0x09], [0x88, 0x1c], [0x78, 0xbb]] {
+            let mut stream = header.to_vec();
+            stream.extend_from_slice(&good[2..]);
+            assert!(
+                !png_ok(&png_rgba_idat(2, 3, &stream)),
+                "zlib header {header:02x?}"
+            );
+        }
+        // Reserved DEFLATE block type (BFINAL=1, BTYPE=3).
+        let mut reserved = vec![0x78, 0x9c, 0b111];
+        reserved.extend_from_slice(&adler32_of(&raw27).to_be_bytes());
+        assert!(!png_ok(&png_rgba_idat(2, 3, &reserved)), "reserved BTYPE");
+        // Fixed-Huffman faults: distance reaching before the
+        // output start, invalid distance symbols 30/31, invalid
+        // literal/length symbols 286/287.
+        let dist_too_far = fixed_zlib(
+            &[FixedOp::Lit(0), FixedOp::Match { len: 26, dist: 2 }],
+            &raw27,
+        );
+        assert!(
+            !png_ok(&png_rgba_idat(2, 3, &dist_too_far)),
+            "distance too far"
+        );
+        for dist_symbol in [30, 31] {
+            let stream = fixed_zlib(
+                &[
+                    FixedOp::Lit(0),
+                    FixedOp::MatchDistSymbol {
+                        len: 26,
+                        dist_symbol,
+                    },
+                ],
+                &raw27,
+            );
+            assert!(
+                !png_ok(&png_rgba_idat(2, 3, &stream)),
+                "distance symbol {dist_symbol}"
+            );
+        }
+        for symbol in [286, 287] {
+            let stream = fixed_zlib(&[FixedOp::LitSymbol(symbol)], &raw27);
+            assert!(
+                !png_ok(&png_rgba_idat(2, 3, &stream)),
+                "literal symbol {symbol}"
+            );
+        }
+        // Corrupt dynamic-Huffman body: flipping an early byte
+        // of the 64x64 Python vector must refuse (table, size,
+        // filter, or Adler check catches it), as must truncating
+        // it mid-stream.
+        let dynamic = unhex(
+            "78dae5d4675b0d000006d0b7bdebb6f7baedbd7788909d152249a208591989544676465156b6929d51a9105219919151b2958ca221f377dce7fd01e7eb01246515051a3a0626e6d6f6ceeedefe017d070c193e7a5c584454cccc390b1627ae5899b6217dfbcedd39878ee59f2eb874f9caf55bb76b1ed6bd687cfbb1e5db8faedf22efc5a4e4945435750d4d2d6c1c5c3c7c7af4ee3770e88890d08993a74e9f35377ec9b2e4556b376ec9c8dab3ff70ee8933e70b4baedea8bc73ffd1d3fa57ef9a3eb7b6fffc23ea1ee2d2f2ca6a5a7a46424b5b47574fdf9e7dfa0f1a3672ccf8f0c8693366cf5b98b03c65f5ba4d5b33b3f71e389277f2ec85a2d26b37abee3e78fcace1f5fbe62f6d1ddd7f45dd43424641455d5bdfd8cccacec9cdcbaf5760d0e0e05163274c9a121d1b377fd1d2a4d435eb376fdbb16bdfc1a3c74f9dbb585c565e517daff6c9f3976f3e7cfafabdf3d73f51f7f40580bc00319017200ef20224405e8024c80b90027901d2202f4006e405c882bc00399017200ff20214405e8022c80b50027901ca202f4005e40508405e802ac80b50037901ea202f4003e4056882bc002d9017a00df20274405e802ec80bd0037901fa202fc000e4051882bc00239017600cf2024c405e8029c80b1082bc00339017600ef2022c405e8025c80bb0027901d6202fc006e405d882bc003b9017600ff2021c405e8023c80b70027901ce202fc005e405b882bc00379017e00ef2023c405e8027c80bf0027901de202fc007e405f882bc00bfffe695e1d2",
+        );
+        let mut corrupt = dynamic.clone();
+        corrupt[10] ^= 0xff;
+        assert!(!png_ok(&png_rgba_idat(64, 64, &corrupt)), "corrupt dynamic");
+        assert!(
+            !png_ok(&png_rgba_idat(64, 64, &dynamic[..dynamic.len() / 2])),
+            "truncated dynamic"
+        );
+    }
+
+    #[test]
+    fn png_idat_size_and_filter_consistency_refused() {
+        // Decoded size must match IHDR exactly: one row short,
+        // one byte over, and a tiny IDAT expanding far past the
+        // 27 bytes a 2x3 RGBA8 image may decode to.
+        assert!(!png_ok(&png_rgba_idat(2, 3, &stored_zlib(&vec![0u8; 26]))));
+        assert!(!png_ok(&png_rgba_idat(2, 3, &stored_zlib(&vec![0u8; 28]))));
+        assert!(!png_ok(&png_rgba_idat(2, 3, &stored_zlib(&[]))));
+        let bomb = repeat_zero_zlib(100_000);
+        assert!(bomb.len() < 1000, "bomb IDAT stays tiny: {}", bomb.len());
+        assert!(!png_ok(&png_rgba_idat(2, 3, &bomb)), "oversize expansion");
+        // Bit depth is part of the row size: 27 bytes is right
+        // for RGBA8 2x3 but short for RGBA16 (51 bytes).
+        assert!(!png_ok(&png_with_idat(
+            2,
+            3,
+            16,
+            6,
+            0,
+            &[&stored_zlib(&vec![0u8; 27])]
+        )));
+        // Filter bytes outside 0..=4 refuse, first row and later.
+        for (at, filter) in [(0usize, 5u8), (9, 255), (18, 6)] {
+            let mut raw = vec![0u8; 27];
+            raw[at] = filter;
+            assert!(
+                !png_ok(&png_rgba_idat(2, 3, &stored_zlib(&raw))),
+                "filter {filter} at {at}"
+            );
+        }
+        // Interlaced size is the Adam7 total: the non-interlaced
+        // 72 bytes and one-over 80 both refuse for 8x8 gray8.
+        assert!(!png_ok(&png_with_idat(
+            8,
+            8,
+            8,
+            0,
+            1,
+            &[&stored_zlib(&vec![0u8; 72])]
+        )));
+        assert!(!png_ok(&png_with_idat(
+            8,
+            8,
+            8,
+            0,
+            1,
+            &[&stored_zlib(&vec![0u8; 80])]
+        )));
+        // IDAT chunks must be consecutive: an ancillary chunk
+        // between two IDATs refuses even though the concatenated
+        // zlib stream is valid.
+        let stream = stored_zlib(&vec![0u8; 27]);
+        let split = png_from_chunks(
+            2,
+            3,
+            8,
+            6,
+            0,
+            &[
+                (b"IDAT", stream[..10].to_vec()),
+                (b"tEXt", b"Comment\0hi".to_vec()),
+                (b"IDAT", stream[10..].to_vec()),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(!png_ok(&split), "non-consecutive IDAT");
+        // PLTE after IDAT and a second PLTE refuse.
+        let plte_late = png_from_chunks(
+            4,
+            2,
+            8,
+            3,
+            0,
+            &[
+                (b"PLTE", vec![0, 0, 0]),
+                (b"IDAT", stored_zlib(&vec![0u8; 10])),
+                (b"PLTE", vec![1, 1, 1]),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(!png_ok(&plte_late), "PLTE after IDAT");
+        let plte_twice = png_from_chunks(
+            4,
+            2,
+            8,
+            3,
+            0,
+            &[
+                (b"PLTE", vec![0, 0, 0]),
+                (b"PLTE", vec![1, 1, 1]),
+                (b"IDAT", stored_zlib(&vec![0u8; 10])),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(!png_ok(&plte_twice), "second PLTE");
+        // PLTE on a grayscale image, and a palette with more
+        // entries than the bit depth can name, refuse.
+        let plte_gray = png_from_chunks(
+            2,
+            2,
+            8,
+            0,
+            0,
+            &[
+                (b"PLTE", vec![0, 0, 0]),
+                (b"IDAT", stored_zlib(&vec![0u8; 6])),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(!png_ok(&plte_gray), "PLTE on grayscale");
+        let plte_too_big = png_from_chunks(
+            8,
+            1,
+            1,
+            3,
+            0,
+            &[
+                (b"PLTE", vec![0; 9]),
+                (b"IDAT", stored_zlib(&vec![0u8; 2])),
+                (b"IEND", Vec::new()),
+            ],
+        );
+        assert!(!png_ok(&plte_too_big), "palette over bit depth");
     }
 
     #[test]

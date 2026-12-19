@@ -49,6 +49,7 @@ pub mod lifecycle;
 pub mod lifecycle_status;
 pub mod looking_glass;
 pub mod media;
+pub(crate) mod png_inflate;
 pub mod prefix;
 pub mod prefix_status;
 pub mod probe;
