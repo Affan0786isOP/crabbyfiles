@@ -86,14 +86,19 @@ impl FilesApp {
     fn request(&self, action: &str, args: &Json) -> Result<AgentRequest, BusError> {
         let path =
             |key: &str| -> Result<PathBuf, BusError> { Ok(PathBuf::from(arg_str(args, key)?)) };
-        let conflict = match opt_str(args, "conflict")?.unwrap_or("fail") {
-            "fail" => AgentConflict::Fail,
-            "skip" => AgentConflict::Skip,
-            "rename" => AgentConflict::Rename,
-            other => {
-                return Err(BusError::InvalidInput {
+        // Parsed only for copy/move, the verbs that declare
+        // it: transfer_plan declares a different conflict
+        // enum (block|skip|overwrite|...), and reading the
+        // key for every verb rejected its documented values
+        // while silently ignoring it on reads.
+        let conflict = || -> Result<AgentConflict, BusError> {
+            match opt_str(args, "conflict")?.unwrap_or("fail") {
+                "fail" => Ok(AgentConflict::Fail),
+                "skip" => Ok(AgentConflict::Skip),
+                "rename" => Ok(AgentConflict::Rename),
+                other => Err(BusError::InvalidInput {
                     reason: format!("unknown conflict policy {other:?} (fail|skip|rename)"),
-                })
+                }),
             }
         };
         Ok(match action {
@@ -125,12 +130,12 @@ impl FilesApp {
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
                 dest: path("dest")?,
-                conflict,
+                conflict: conflict()?,
             },
             "move" => AgentRequest::Move {
                 src: path("src")?,
                 dest: path("dest")?,
-                conflict,
+                conflict: conflict()?,
             },
             "rename" => AgentRequest::Rename {
                 path: path("path")?,
@@ -1891,7 +1896,7 @@ fn programmer_schema() -> Json {
                     ("pattern", Json::s("^[0-9]+$")),
                     (
                         "description",
-                        Json::s("Decimal u64; required above 2^53, where JSON numbers lose integer precision"),
+                        Json::s("decimal string form of a u64; required above 2^53, where JSON numbers lose integer precision"),
                     ),
                 ]),
             ]),

@@ -1363,9 +1363,10 @@ impl SemanticApp for ShellApp {
                             ("urgency", "string", false),
                         ]),
                     ),
-                    "dismiss_notification" | "activate_notification_action" => (
+                    "dismiss_notification" => (true, schema(&[("id", "integer", true)])),
+                    "activate_notification_action" => (
                         true,
-                        schema(&[("id", "integer", true), ("action_id", "string", false)]),
+                        schema(&[("id", "integer", true), ("action_id", "string", true)]),
                     ),
                     "clear_clipboard" | "request_screenshot" => (true, schema(&[])),
                     "launch_app" => (true, schema(&[("name", "string", true)])),
@@ -1453,14 +1454,14 @@ impl SemanticApp for ShellApp {
                         true,
                         schema(&[
                             ("text", "string", true),
-                            ("policy", "string", false),
+                            ("policy", "string", true),
                             ("allow_deletions", "boolean", false),
                         ]),
                     ),
                     "rollback_settings_import" => (true, schema(&[])),
                     "apply_profile_migration" => (
                         true,
-                        schema(&[("text", "string", true), ("policy", "string", false)]),
+                        schema(&[("text", "string", true), ("policy", "string", true)]),
                     ),
                     // Leap-12 Start/search federation planners:
                     // read-only (federation sensitive like
@@ -1475,7 +1476,7 @@ impl SemanticApp for ShellApp {
                     ),
                     "plan_start_history_forget" => (
                         false,
-                        schema(&[("scope", "string", false), ("value", "string", false)]),
+                        schema(&[("scope", "string", true), ("value", "string", false)]),
                     ),
                     // Leap-13 session snapshot planners over a
                     // caller/host-supplied snapshot (none = empty
@@ -1915,7 +1916,7 @@ impl SemanticApp for ShellApp {
                 let v = self
                     .api
                     .plan_start_history_forget(
-                        opt_str(args, "scope")?.unwrap_or("all"),
+                        arg_str(args, "scope")?,
                         opt_str(args, "value")?.unwrap_or(""),
                     )
                     .map_err(err)?;
@@ -2666,7 +2667,7 @@ impl SemanticApp for ShellApp {
                     .api
                     .apply_settings_import_persisting(
                         arg_str(args, "text")?,
-                        opt_str(args, "policy")?.unwrap_or("prefer-incoming"),
+                        arg_str(args, "policy")?,
                         opt_bool(args, "allow_deletions", false)?,
                         confirmed,
                         now,
@@ -2714,7 +2715,7 @@ impl SemanticApp for ShellApp {
                     .api
                     .apply_profile_migration(
                         arg_str(args, "text")?,
-                        opt_str(args, "policy")?.unwrap_or("skip-existing"),
+                        arg_str(args, "policy")?,
                         confirmed,
                         now,
                     )
@@ -4207,7 +4208,7 @@ impl SemanticApp for SearchApp {
                     ),
                     "plan_history_forget" => (
                         false,
-                        schema(&[("scope", "string", false), ("value", "string", false)]),
+                        schema(&[("scope", "string", true), ("value", "string", false)]),
                     ),
                     // Leap-13 index maintenance/health planners
                     // over caller-supplied root statistics:
@@ -4597,7 +4598,7 @@ impl SemanticApp for SearchApp {
                 let v = self
                     .api
                     .plan_history_forget(
-                        opt_str(args, "scope")?.unwrap_or("all"),
+                        arg_str(args, "scope")?,
                         opt_str(args, "value")?.unwrap_or(""),
                         now,
                     )
@@ -5036,7 +5037,16 @@ impl SemanticApp for QuickSettingsApp {
                 };
                 let message = self
                     .api
-                    .set_slider(now, &id, arg_u64(args, "value")? as i32, confirmed)
+                    .set_slider(
+                        now,
+                        &id,
+                        i32::try_from(arg_u64(args, "value")?).map_err(|_| {
+                            BusError::InvalidInput {
+                                reason: "value out of range".into(),
+                            }
+                        })?,
+                        confirmed,
+                    )
                     .map_err(err)?;
                 undoable(
                     Json::obj(vec![("message", Json::s(message))]),
@@ -5133,7 +5143,12 @@ impl SemanticApp for QuickSettingsApp {
                 )
             }
             "schedule_status" => {
-                let minute = opt_u64(args, "minute_of_day")?.unwrap_or(0) as u32;
+                let minute = u32::try_from(arg_u64(args, "minute_of_day")?)
+                    .ok()
+                    .filter(|m| *m < 1440)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "minute_of_day must be in 0..1440".into(),
+                    })?;
                 let status = self.api.schedule_status(minute).map_err(err)?;
                 let opt = |v: Option<bool>| v.map(Json::Bool).unwrap_or(Json::Null);
                 read(Json::obj(vec![
@@ -7556,14 +7571,42 @@ impl SemanticApp for FirewallApp {
                     "list_rules" => (false, schema(&[("query", "string", false)])),
                     "get_rule" => (false, schema(&[("id", "string", true)])),
                     "status" => (false, schema(&[])),
+                    // action/direction/protocol are explicit:
+                    // absent must never default to an allow
+                    // rule. Port range is in the schema so the
+                    // bus refuses it before confirmation, not
+                    // clamped onto a different port.
                     "create_rule" => (
                         true,
-                        schema(&[
-                            ("name", "string", true),
-                            ("action", "string", false),
-                            ("direction", "string", false),
-                            ("protocol", "string", false),
-                            ("port", "integer", true),
+                        Json::obj(vec![
+                            ("type", Json::s("object")),
+                            (
+                                "properties",
+                                Json::obj(vec![
+                                    ("name", Json::obj(vec![("type", Json::s("string"))])),
+                                    ("action", Json::obj(vec![("type", Json::s("string"))])),
+                                    ("direction", Json::obj(vec![("type", Json::s("string"))])),
+                                    ("protocol", Json::obj(vec![("type", Json::s("string"))])),
+                                    (
+                                        "port",
+                                        Json::obj(vec![
+                                            ("type", Json::s("integer")),
+                                            ("minimum", Json::Num(1.0)),
+                                            ("maximum", Json::Num(65535.0)),
+                                        ]),
+                                    ),
+                                ]),
+                            ),
+                            (
+                                "required",
+                                Json::Arr(vec![
+                                    Json::s("name"),
+                                    Json::s("action"),
+                                    Json::s("direction"),
+                                    Json::s("protocol"),
+                                    Json::s("port"),
+                                ]),
+                            ),
                         ]),
                     ),
                     "delete_rule" => (true, schema(&[("id", "string", true)])),
@@ -7654,12 +7697,17 @@ impl SemanticApp for FirewallApp {
                 ]))
             }
             "create_rule" => {
-                let port = arg_u64(args, "port")?.min(65535) as u16;
+                let port = u16::try_from(arg_u64(args, "port")?)
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "port must be in 1..=65535".into(),
+                    })?;
                 let rule = crabby_firewall::Rule::new_port(
                     arg_str(args, "name")?,
                     // Unknown/wrong-typed action must never
                     // become an allow rule.
-                    match opt_str(args, "action")?.unwrap_or("allow") {
+                    match arg_str(args, "action")? {
                         "allow" => crabby_firewall::Action::Allow,
                         "block" => crabby_firewall::Action::Block,
                         other => {
@@ -7670,7 +7718,7 @@ impl SemanticApp for FirewallApp {
                             })
                         }
                     },
-                    match opt_str(args, "direction")?.unwrap_or("inbound") {
+                    match arg_str(args, "direction")? {
                         "inbound" => crabby_firewall::Direction::Inbound,
                         "outbound" => crabby_firewall::Direction::Outbound,
                         other => {
@@ -7681,7 +7729,7 @@ impl SemanticApp for FirewallApp {
                             })
                         }
                     },
-                    match opt_str(args, "protocol")?.unwrap_or("tcp") {
+                    match arg_str(args, "protocol")? {
                         "tcp" => crabby_firewall::Protocol::Tcp,
                         "udp" => crabby_firewall::Protocol::Udp,
                         other => {

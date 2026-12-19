@@ -169,6 +169,16 @@ fn no_undo(app: &str) -> BusError {
 fn arg_usize(args: &Json, key: &str) -> Result<usize, BusError> {
     Ok(arg_u64(args, key)? as usize)
 }
+
+/// Required pid argument. `as u32` would wrap 2^32+1 to
+/// pid 1, so an out-of-range pid is refused, never
+/// truncated onto a different process (kill/suspend/
+/// resume/priority all take this path, plan included).
+fn arg_pid(args: &Json) -> Result<u32, BusError> {
+    u32::try_from(arg_u64(args, "pid")?).map_err(|_| BusError::InvalidInput {
+        reason: "pid out of range".into(),
+    })
+}
 fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
     args.get(key)
         .and_then(Json::as_i64)
@@ -741,32 +751,32 @@ impl SemanticApp for TaskManagerApp {
                         })
                     }
                 },
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?
             ),
             "suspend_process" => format!(
                 "Suspend pid {} ({:?}) (SIGSTOP on Unix, NtSuspendProcess on Windows); exact pid+name rechecked, undo resumes it",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?
             ),
             "resume_process" => format!(
                 "Resume pid {} ({:?}); exact pid+name rechecked before signalling",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?
             ),
             "step_priority" => format!(
                 "Step pid {} ({:?}) priority {}; exact pid+name rechecked",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?,
                 if arg_bool(args, "raise")? { "up" } else { "down" }
             ),
             "set_priority" => format!(
                 "Set pid {} ({:?}) nice to {} (Windows: mapped to a priority class); exact pid+name rechecked, undo restores the previous nice where readable",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?,
                 arg_i64(args, "nice")?
             ),
-            "read_cmdline" => format!("Read command line of pid {}", arg_u64(args, "pid")?),
+            "read_cmdline" => format!("Read command line of pid {}", arg_pid(args)?),
             "process_report" => format!(
                 "Build {} diagnostic report for pid {} (read-only)",
                 if opt_bool(args, "include_paths", false)? {
@@ -774,27 +784,27 @@ impl SemanticApp for TaskManagerApp {
                 } else {
                     "redacted"
                 },
-                arg_u64(args, "pid")?
+                arg_pid(args)?
             ),
             "process_inspector" => format!(
                 "Inspect pid {} in depth (paths/fd targets only with the cmdline capability)",
-                arg_u64(args, "pid")?
+                arg_pid(args)?
             ),
             "set_efficiency_mode" => format!(
                 "Turn efficiency mode {} for pid {} ({:?}); exact pid+name rechecked, undo restores the previous nice where readable",
                 if arg_bool(args, "enable")? { "on" } else { "off" },
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?
             ),
             "set_affinity" => format!(
                 "Set pid {} ({:?}) CPU affinity to {:?}; exact pid+name rechecked, undo restores the previous mask where readable",
-                arg_u64(args, "pid")?,
+                arg_pid(args)?,
                 arg_str(args, "expected_name")?,
                 args.get("cpus")
             ),
             "health" => "Evaluate threshold health findings (read-only)".into(),
             "process_tree" => {
-                format!("Read subtree rollup for pid {}", arg_u64(args, "pid")?)
+                format!("Read subtree rollup for pid {}", arg_pid(args)?)
             }
             "resource_summary" => "Read network/disk rates and pressure (read-only)".into(),
             "usage_history" => {
@@ -877,10 +887,7 @@ impl SemanticApp for TaskManagerApp {
                 )])))
             }
             "process_detail" => {
-                let p = self
-                    .api
-                    .process_detail(arg_u64(args, "pid")? as u32)
-                    .map_err(classify)?;
+                let p = self.api.process_detail(arg_pid(args)?).map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "process",
                     process_json(&p),
@@ -990,10 +997,7 @@ impl SemanticApp for TaskManagerApp {
                 ])))
             }
             "process_tree" => {
-                let tree = self
-                    .api
-                    .process_tree(arg_u64(args, "pid")? as u32)
-                    .map_err(classify)?;
+                let tree = self.api.process_tree(arg_pid(args)?).map_err(classify)?;
                 let sub = &tree.subtree;
                 let opt_u64_json =
                     |v: Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
@@ -1036,11 +1040,7 @@ impl SemanticApp for TaskManagerApp {
             "process_report" => {
                 let report = self
                     .api
-                    .process_report(
-                        arg_u64(args, "pid")? as u32,
-                        opt_bool(args, "include_paths", false)?,
-                        now,
-                    )
+                    .process_report(arg_pid(args)?, opt_bool(args, "include_paths", false)?, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("pid", Json::Num(report.pid as f64)),
@@ -1156,7 +1156,7 @@ impl SemanticApp for TaskManagerApp {
             "read_cmdline" => {
                 let cmdline = self
                     .api
-                    .read_cmdline(arg_u64(args, "pid")? as u32, now)
+                    .read_cmdline(arg_pid(args)?, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::read(Json::obj(vec![(
                     "cmdline",
@@ -1182,7 +1182,7 @@ impl SemanticApp for TaskManagerApp {
                         })
                     }
                 };
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let msg = self
                     .api
                     .kill_process(pid, arg_str(args, "expected_name")?, signal, confirmed, now)
@@ -1197,7 +1197,7 @@ impl SemanticApp for TaskManagerApp {
                 ))
             }
             "suspend_process" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let msg = self
                     .api
@@ -1219,7 +1219,7 @@ impl SemanticApp for TaskManagerApp {
                 )
             }
             "set_priority" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let nice = arg_i64(args, "nice")?;
                 let nice = i32::try_from(nice).map_err(|_| BusError::InvalidInput {
@@ -1260,7 +1260,7 @@ impl SemanticApp for TaskManagerApp {
                 }
             }
             "resume_process" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let msg = self
                     .api
@@ -1276,7 +1276,7 @@ impl SemanticApp for TaskManagerApp {
                 ))
             }
             "step_priority" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let raise = arg_bool(args, "raise")?;
                 let step = self
@@ -1308,7 +1308,7 @@ impl SemanticApp for TaskManagerApp {
             "process_inspector" => {
                 let s = self
                     .api
-                    .process_inspector(arg_u64(args, "pid")? as u32, now)
+                    .process_inspector(arg_pid(args)?, now)
                     .map_err(classify)?;
                 let opt_str_json =
                     |v: &Option<String>| v.as_ref().map(Json::s).unwrap_or(Json::Null);
@@ -1420,7 +1420,7 @@ impl SemanticApp for TaskManagerApp {
                 ])))
             }
             "set_efficiency_mode" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let enable = arg_bool(args, "enable")?;
                 let change = self
@@ -1466,7 +1466,7 @@ impl SemanticApp for TaskManagerApp {
                 }
             }
             "set_affinity" => {
-                let pid = arg_u64(args, "pid")? as u32;
+                let pid = arg_pid(args)?;
                 let name = arg_str(args, "expected_name")?.to_string();
                 let cpus: Vec<u32> = match args.get("cpus") {
                     Some(Json::Arr(items)) => items
