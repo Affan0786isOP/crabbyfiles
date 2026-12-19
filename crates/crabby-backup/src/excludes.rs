@@ -61,6 +61,9 @@ use crate::Result;
 pub const MAX_EXCLUDE_PATTERN_LEN: usize = 1024;
 /// Most `/`-separated segments a pattern may carry.
 pub const MAX_EXCLUDE_SEGMENTS: usize = 64;
+/// Most patterns one set may carry (matches the job-level cap;
+/// enforced here too so direct library callers are bounded).
+pub const MAX_EXCLUDE_PATTERNS: usize = 1_024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
@@ -84,6 +87,9 @@ enum Segment {
 /// the original text stays on the job for the jobs file / UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExcludePattern {
+    /// Original author text, kept so decisions and diagnostics
+    /// can name the exact pattern that decided an entry.
+    raw: String,
     negated: bool,
     dir_only: bool,
     /// Leading `/`: match from the source root only.
@@ -103,6 +109,11 @@ impl ExcludeSet {
     /// Parse and validate every pattern. The error names the
     /// offending pattern so a jobs-file author can find it.
     pub fn parse_all(patterns: &[String]) -> Result<Self> {
+        if patterns.len() > MAX_EXCLUDE_PATTERNS {
+            return Err(crate::BackupError::Invalid(format!(
+                "more than {MAX_EXCLUDE_PATTERNS} exclude patterns"
+            )));
+        }
         let mut parsed = Vec::with_capacity(patterns.len());
         for raw in patterns {
             parsed.push(ExcludePattern::parse(raw).map_err(|why| {
@@ -137,6 +148,124 @@ impl ExcludeSet {
         matches!(self.decision(rel, is_dir), Some((_, true)))
     }
 
+    /// Number of patterns in author order.
+    pub fn len(&self) -> usize {
+        self.patterns.len()
+    }
+
+    /// Original text of pattern `index`, if it exists.
+    pub fn pattern_text(&self, index: usize) -> Option<&str> {
+        self.patterns.get(index).map(|p| p.raw.as_str())
+    }
+
+    /// One-line explanation of the decision for one entry,
+    /// naming the deciding pattern by index and exact text
+    /// (the question every "why was this file skipped?" asks).
+    /// Bounded: pattern text is already length-capped at parse.
+    pub fn explain(&self, rel: &str, is_dir: bool) -> String {
+        match self.decision(rel, is_dir) {
+            Some((index, true)) => format!(
+                "{rel:?} is excluded by pattern {} {:?}",
+                index + 1,
+                self.patterns[index].raw
+            ),
+            Some((index, false)) => format!(
+                "{rel:?} is re-included by pattern {} {:?}",
+                index + 1,
+                self.patterns[index].raw
+            ),
+            None => format!("{rel:?} matches no exclude pattern and is backed up"),
+        }
+    }
+
+    /// Static lint over the pattern list: findings that are
+    /// provably true from the list alone (never guesses about
+    /// the source tree). A finding is advice, not an error —
+    /// every pattern here parsed and still evaluates exactly
+    /// as documented; the lint names patterns that can never
+    /// decide anything, or that decide far more than their
+    /// author likely meant.
+    pub fn diagnose(&self) -> Vec<ExcludeDiagnostic> {
+        let mut out = Vec::new();
+        for (index, pattern) in self.patterns.iter().enumerate() {
+            // A later pattern with the identical matcher always
+            // overrides this one (last match wins), so this
+            // pattern can never be the deciding one.
+            if let Some(later) = self.patterns[index + 1..]
+                .iter()
+                .position(|p| p.same_matcher(pattern))
+            {
+                let later = index + 1 + later;
+                let duplicate = self.patterns[later].raw == pattern.raw;
+                out.push(ExcludeDiagnostic {
+                    index,
+                    kind: if duplicate {
+                        ExcludeDiagnosticKind::Duplicate
+                    } else {
+                        ExcludeDiagnosticKind::ShadowedByLater
+                    },
+                    message: format!(
+                        "pattern {} {:?} can never decide: pattern {} {:?} matches exactly the same entries and comes later",
+                        index + 1,
+                        pattern.raw,
+                        later + 1,
+                        self.patterns[later].raw
+                    ),
+                });
+            }
+            // A re-include with no earlier exclusion anywhere
+            // re-includes nothing: entries are backed up by
+            // default, so the negation is dead weight (usually
+            // a sign the exclusion it was meant to carve out of
+            // was deleted or moved below it).
+            if pattern.negated && !self.patterns[..index].iter().any(|p| !p.negated) {
+                out.push(ExcludeDiagnostic {
+                    index,
+                    kind: ExcludeDiagnosticKind::NegationWithoutPriorExclude,
+                    message: format!(
+                        "pattern {} {:?} re-includes, but no earlier pattern excludes anything",
+                        index + 1,
+                        pattern.raw
+                    ),
+                });
+            }
+            // `**` (optionally anchored / dir-only) matches
+            // every entry: only later negations survive it.
+            if !pattern.negated
+                && pattern
+                    .segments
+                    .iter()
+                    .all(|s| matches!(s, Segment::DoubleStar))
+            {
+                out.push(ExcludeDiagnostic {
+                    index,
+                    kind: ExcludeDiagnosticKind::MatchesEverything,
+                    message: format!(
+                        "pattern {} {:?} matches every entry; only later re-includes are backed up",
+                        index + 1,
+                        pattern.raw
+                    ),
+                });
+            }
+            if pattern
+                .segments
+                .windows(2)
+                .any(|w| w.iter().all(|s| matches!(s, Segment::DoubleStar)))
+            {
+                out.push(ExcludeDiagnostic {
+                    index,
+                    kind: ExcludeDiagnosticKind::RedundantDoubleStar,
+                    message: format!(
+                        "pattern {} {:?} repeats `**/**`, which matches the same paths as one `**`",
+                        index + 1,
+                        pattern.raw
+                    ),
+                });
+            }
+        }
+        out
+    }
+
     /// Could a negation after pattern `after` re-include the
     /// directory `rel` or anything under it? The scan prunes an
     /// excluded directory only when this is false, so a negation
@@ -146,14 +275,51 @@ impl ExcludeSet {
     /// its segments are compatible with `rel` or a path under it.
     pub fn may_reinclude_under(&self, after: usize, rel: &str) -> bool {
         let dir_segments: Vec<&str> = rel.split('/').collect();
-        self.patterns[after + 1..]
+        self.patterns
+            .get(after.saturating_add(1)..)
+            .unwrap_or(&[])
             .iter()
             .filter(|p| p.negated)
             .any(|p| p.could_match_at_or_under(&dir_segments))
     }
 }
 
+/// One [`ExcludeSet::diagnose`] finding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludeDiagnostic {
+    /// Zero-based index of the pattern the finding is about.
+    pub index: usize,
+    pub kind: ExcludeDiagnosticKind,
+    /// Human-readable explanation naming the patterns involved.
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExcludeDiagnosticKind {
+    /// The identical pattern text appears again later.
+    Duplicate,
+    /// A later pattern with the same matcher (different text)
+    /// always overrides this one.
+    ShadowedByLater,
+    /// A `!` re-include with no earlier exclusion to carve out of.
+    NegationWithoutPriorExclude,
+    /// A non-negated `**`-only pattern excludes everything.
+    MatchesEverything,
+    /// Consecutive `**/**` segments are one `**`.
+    RedundantDoubleStar,
+}
+
 impl ExcludePattern {
+    /// Same matcher (negation, dir-only, anchoring, segments),
+    /// whatever the author text was.
+    fn same_matcher(&self, other: &Self) -> bool {
+        self.negated == other.negated
+            && self.dir_only == other.dir_only
+            && self.anchored == other.anchored
+            && self.basename == other.basename
+            && self.segments == other.segments
+    }
+
     fn parse(raw: &str) -> std::result::Result<Self, String> {
         if raw.is_empty() {
             return Err("pattern is empty".into());
@@ -211,6 +377,7 @@ impl ExcludePattern {
             }
         }
         Ok(Self {
+            raw: raw.to_string(),
             negated,
             dir_only,
             anchored,
@@ -370,6 +537,12 @@ fn parse_class(chars: &[char], start: usize) -> std::result::Result<(Token, usiz
         if chars[i] == ']' {
             if ranges.is_empty() {
                 return Err("empty character class `[]`".into());
+            }
+            // Normalize a one-character class (`[b]`, `[b-b]`)
+            // to the literal it is, so matcher equality (and
+            // therefore shadow diagnostics) sees through it.
+            if !negated && ranges.len() == 1 && ranges[0].0 == ranges[0].1 {
+                return Ok((Token::Literal(ranges[0].0), i + 1));
             }
             return Ok((Token::Class { negated, ranges }, i + 1));
         }
@@ -590,5 +763,61 @@ mod tests {
         }
         assert!(set(&["[]a]"]).is_excluded("]", false));
         assert!(set(&["[a-]"]).is_excluded("-", false));
+    }
+    #[test]
+    fn explain_names_the_deciding_pattern() {
+        let s = set(&["*.log", "!keep.log"]);
+        assert!(s.explain("a.log", false).contains("excluded by pattern 1"));
+        assert!(s
+            .explain("keep.log", false)
+            .contains("re-included by pattern 2"));
+        assert!(s
+            .explain("a.txt", false)
+            .contains("matches no exclude pattern"));
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.pattern_text(1), Some("!keep.log"));
+        assert_eq!(s.pattern_text(2), None);
+        // Out-of-range pruning probe is a safe "no", not a panic.
+        assert!(!s.may_reinclude_under(usize::MAX, "build"));
+        assert!(!s.may_reinclude_under(99, "build"));
+    }
+
+    #[test]
+    fn diagnose_flags_only_provable_findings() {
+        let s = set(&["*.tmp", "target", "*.tmp", "!keep.txt"]);
+        let d = s.diagnose();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].index, 0);
+        assert_eq!(d[0].kind, ExcludeDiagnosticKind::Duplicate);
+
+        // Same matcher, different text: `cache` (basename) and
+        // `**/cache` differ structurally, but `/a/**/**` vs
+        // itself with redundant stars is caught two ways.
+        let s = set(&["!orphan.txt", "**", "a/**/**/b"]);
+        let kinds: Vec<_> = s.diagnose().iter().map(|d| (d.index, d.kind)).collect();
+        assert!(kinds.contains(&(0, ExcludeDiagnosticKind::NegationWithoutPriorExclude)));
+        assert!(kinds.contains(&(1, ExcludeDiagnosticKind::MatchesEverything)));
+        assert!(kinds.contains(&(2, ExcludeDiagnosticKind::RedundantDoubleStar)));
+
+        // A healthy list is silent, including a negation that
+        // follows a real exclusion and a `**` re-include.
+        let s = set(&["build/", "!build/keep.txt", "*.log", "!**/keep.log"]);
+        assert!(s.diagnose().is_empty(), "{:?}", s.diagnose());
+        // Same matcher through a one-character class.
+        let s = set(&["[b]uild", "build"]);
+        let d = s.diagnose();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].kind, ExcludeDiagnosticKind::ShadowedByLater);
+        // Negated everything is not MatchesEverything.
+        assert!(set(&["*.tmp", "!**"]).diagnose().is_empty());
+    }
+
+    #[test]
+    fn parse_all_caps_pattern_count() {
+        let many: Vec<String> = (0..=MAX_EXCLUDE_PATTERNS)
+            .map(|i| format!("f{i}.tmp"))
+            .collect();
+        assert!(ExcludeSet::parse_all(&many).is_err());
+        assert!(ExcludeSet::parse_all(&many[..MAX_EXCLUDE_PATTERNS]).is_ok());
     }
 }

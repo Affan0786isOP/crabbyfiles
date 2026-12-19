@@ -208,7 +208,9 @@ pub use drill::{
     MAX_DRILL_POINTS, MAX_DRILL_POLICY_TEXT_BYTES,
 };
 pub mod excludes;
-pub use excludes::{ExcludePattern, ExcludeSet};
+pub use excludes::{
+    ExcludeDiagnostic, ExcludeDiagnosticKind, ExcludePattern, ExcludeSet, MAX_EXCLUDE_PATTERNS,
+};
 pub mod daemon;
 pub mod editor;
 pub use editor::{

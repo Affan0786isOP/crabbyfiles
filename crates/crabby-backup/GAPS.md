@@ -246,6 +246,12 @@ Honest limits / not yet:
   files are skipped and counted; setuid/setgid are recorded
   but never applied. Exclude patterns are one list for all of
   a job's sources and match case-sensitively everywhere.
+  `ExcludeSet::explain` names the deciding pattern for one
+  entry and `diagnose()` lints the list for provably dead or
+  over-broad patterns (duplicates, shadowed by a later
+  identical matcher, re-includes with no prior exclusion,
+  `**`-only, redundant `**/**`); surfacing either in the GUI
+  editor / CLI is still owed.
 - **GUI limits.** No folder picker (paths typed or AT SetText);
   editor caret is end-of-field only, no selection model;
   cancellation is checked between files, so one huge file
