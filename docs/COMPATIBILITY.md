@@ -52,6 +52,7 @@ gaming import <settings.txt> [--program <exe>] |
   snapshot-create <snap>|snapshot-revert <snap>|
   snapshot-delete <snap>|clone <dest.qcow2>|resize <gib>
   [--image-registry FILE --state stopped [--execute]] |
+  vm network <registry.txt> <name> plan|status |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -1261,6 +1262,41 @@ refuse to launch, and `assoc decide` stays decision-only.
   on stop); no real virtiofsd has been spawned and no
   live guest mount verified — that needs a Linux host
   with virtiofsd + QEMU and is still owed.
+  The saved network mode has the same managed view:
+  `vm network <registry.txt> <name> plan|status` resolves
+  the registered spec's `--network nat|host-only|off` mode
+  and prints the QEMU netdev argv fragments and exposure
+  class it plans (`vm_network.rs` is the single source for
+  those fragments). `nat` plans `-netdev user,id=net0` plus
+  `virtio-net-pci,netdev=net0`, exposure `outbound-only`:
+  QEMU user networking gives the guest outbound access with
+  no inbound listener. `host-only` plans `-netdev
+  socket,id=net0,listen=127.0.0.1:0` plus the same device,
+  exposure `loopback-listener`: the socket netdev listens
+  on the loopback interface only — the earlier
+  `listen=:0` fragment would have bound all interfaces,
+  exposing the guest link to the LAN, which is the
+  opposite of host-only. `off` plans `-nic none`, exposure
+  `none`, and is a valid configured state, not an error.
+  Both actions are read-only, take no flags, and validate
+  arguments strictly (exit 2) before the registry is read;
+  a missing registry or unknown VM is refused (exit 1)
+  with the `vm registry add` remedy, and the registry file
+  is never created. `status` prints the same configured
+  mode/exposure/argv plus an honest runtime line: QEMU
+  owns the netdev and nothing about its live state is
+  recorded anywhere the registry can see, so live state is
+  not observable from the registry and no probe is faked —
+  `status` connects and binds nothing. Honest limits: the
+  host-only listener port is ephemeral (`:0`, chosen by
+  the OS when QEMU starts) and is neither configurable in
+  the spec nor recorded anywhere, so a peer process cannot
+  discover it from CrabbyFiles state today; and the mode
+  is static config fixed at registration — changing it
+  means re-registering the spec and restarting the VM,
+  there is no live reconfiguration. Evidence is fixture
+  CLI tests over all three modes; no live QEMU netdev has
+  been verified.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is

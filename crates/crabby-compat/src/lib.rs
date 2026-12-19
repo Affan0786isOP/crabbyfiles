@@ -57,7 +57,7 @@ mod textfmt;
 pub mod vfio;
 pub mod virtio_serial;
 pub mod vm;
-pub mod vm_status;
+pub mod vm_network;
 pub mod vmimage;
 pub mod vmstore;
 pub mod wayland_clipboard;
