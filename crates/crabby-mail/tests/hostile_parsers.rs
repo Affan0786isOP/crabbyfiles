@@ -389,3 +389,36 @@ fn uncovered_parsers_never_panic() {
     assert!(parse_key_https_url("https://keys.example.com./k").is_ok());
     assert!(parse_key_https_url("https://keys.example.com:8443/k").is_ok());
 }
+
+#[test]
+fn numeric_wraps_never_become_plausible_values() {
+    // Persisted store: wrapped port must not dial a real port,
+    // wrapped attempts must not reset the retry budget to zero,
+    // fractional numbers are not integers.
+    let text = r#"{"format":"crabby-mail-store","version":1,
+      "accounts":[{"id":"a","imap":{"host":"h","port":66029},"smtp":{"host":"h","port":993.9}}],
+      "outbox_queue":[{"id":"q","attempts":4294967296}],
+      "pending_appends":[{"id":"p","attempts":8589934593}]}"#;
+    let v = parse_json(text).expect("json parses");
+    let store = crabby_mail::MailStore::from_json(&v).expect("store parses");
+    assert_eq!(store.accounts[0].imap.as_ref().map(|s| s.port), Some(0));
+    assert_eq!(store.accounts[0].smtp.as_ref().map(|s| s.port), Some(0));
+    assert_eq!(store.outbox_queue[0].attempts, u32::MAX);
+    assert_eq!(store.pending_appends[0].attempts, u32::MAX);
+    // RFC 2822 dates: impossible/negative/huge fields refused,
+    // leap day and leap second still accepted.
+    for bad in [
+        "31 Feb 2026 10:00:00 +0000",
+        "29 Feb 2026 10:00:00 +0000",
+        "15 Dec 2026 -1:00:00 +0000",
+        "15 Dec 2026 10:-5:00 +0000",
+        "15 Dec 99999 10:00:00 +0000",
+        "15 Dec -100 10:00:00 +0000",
+        "15 Dec 2026 10:00:00 +9960",
+        "0 Dec 2026 10:00:00 +0000",
+    ] {
+        assert_eq!(parse_rfc2822_date(bad), None, "{bad}");
+    }
+    assert!(parse_rfc2822_date("29 Feb 2028 23:59:60 +0000").is_some());
+    assert!(parse_rfc2822_date("15 Dec 26 10:00:00 +0000").is_some());
+}

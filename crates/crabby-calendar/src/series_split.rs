@@ -322,7 +322,9 @@ fn prepare(
     let new_end = edit.end.unwrap_or_else(|| new_start.add_seconds(dur));
 
     let (truncated_count, truncated_until, new_count) = if let Some(count) = rule.count {
-        let before = occurrences_before as u32;
+        // Saturate: wrapping would resurrect COUNT budget the
+        // original series already spent.
+        let before = u32::try_from(occurrences_before).unwrap_or(u32::MAX);
         // COUNT counts generated instances including excluded
         // ones, and `generated` proves count > before.
         let remaining = count.saturating_sub(before);

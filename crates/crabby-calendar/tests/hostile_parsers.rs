@@ -311,3 +311,28 @@ fn uncovered_parsers_never_panic() {
     assert_eq!(rule.by_weekday[0].ordinal, None);
     assert_eq!(losses.len(), 3, "{losses:?}");
 }
+
+#[test]
+fn datetime_extremes_saturate_never_wrap_or_panic() {
+    use crabby_calendar::datetime::{Date, DateTime};
+    // Extreme day/second/month offsets clamp to the representable
+    // range instead of overflowing (debug panic) or wrapping to
+    // a plausible different era (release).
+    assert_eq!(Date::from_days(i64::MAX).year, i32::MAX);
+    assert_eq!(Date::from_days(i64::MIN).year, i32::MIN);
+    let d = Date::new(2026, 12, 19).expect("date");
+    assert_eq!(d.add_days(i64::MAX).year, i32::MAX);
+    assert_eq!(d.add_days(i64::MIN).year, i32::MIN);
+    assert_eq!(d.add_months_clamped(i64::MAX).year, i32::MAX);
+    assert_eq!(d.add_months_clamped(i64::MIN).year, i32::MIN);
+    let dt = DateTime::from_epoch_seconds_utc(0);
+    assert_eq!(dt.add_seconds(i64::MAX).date.year, i32::MAX);
+    assert_eq!(dt.add_minutes(i64::MIN).date.year, i32::MIN);
+    assert_eq!(
+        DateTime::from_epoch_seconds_utc(i64::MAX).date.year,
+        i32::MAX
+    );
+    // Ordinary arithmetic is unchanged.
+    assert_eq!(d.add_days(1).iso(), "2026-12-20");
+    assert_eq!(dt.add_minutes(90).iso(), "1970-01-01 01:30");
+}

@@ -171,6 +171,11 @@ impl Date {
     }
 
     pub fn from_days(days: i64) -> Date {
+        // Clamp to the representable i32-year range instead of
+        // overflowing/wrapping into a plausible different date.
+        // Bounds are Date::new(i32::MIN/MAX, 1, 1).to_days()-ish,
+        // padded inward so the arithmetic below cannot overflow.
+        let days = days.clamp(-784_353_015_833, 784_351_576_776);
         let z = days + 719_468;
         let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
         let doe = z - era * 146_097; // [0, 146096]
@@ -190,15 +195,19 @@ impl Date {
     }
 
     pub fn add_days(self, n: i64) -> Date {
-        Date::from_days(self.to_days() + n)
+        Date::from_days(self.to_days().saturating_add(n))
     }
 
     /// Shift by whole months, clamping the day to the target month
     /// (Jan 31 + 1 month = Feb 28). Recurrence expansion does NOT use
     /// this; it skips invalid days per RFC 5545.
     pub fn add_months_clamped(self, n: i64) -> Date {
-        let total = self.year as i64 * 12 + (self.month as i64 - 1) + n;
-        let year = total.div_euclid(12) as i32;
+        let total = (self.year as i64 * 12 + (self.month as i64 - 1)).saturating_add(n);
+        // Clamp into i32 years; a wrapped year would silently
+        // move a recurrence anchor to a different era.
+        let year = total
+            .div_euclid(12)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         let month = (total.rem_euclid(12) + 1) as u32;
         let day = self.day.min(days_in_month(year, month));
         Date { year, month, day }
@@ -323,7 +332,10 @@ impl DateTime {
 
     /// Seconds since the Unix epoch treating the wall time as UTC.
     pub fn epoch_seconds_as_utc(self) -> i64 {
-        self.date.to_days() * 86_400 + self.time.seconds_since_midnight()
+        self.date
+            .to_days()
+            .saturating_mul(86_400)
+            .saturating_add(self.time.seconds_since_midnight())
     }
 
     pub fn from_epoch_seconds_utc(secs: i64) -> DateTime {
@@ -340,11 +352,11 @@ impl DateTime {
     }
 
     pub fn add_seconds(self, n: i64) -> DateTime {
-        DateTime::from_epoch_seconds_utc(self.epoch_seconds_as_utc() + n)
+        DateTime::from_epoch_seconds_utc(self.epoch_seconds_as_utc().saturating_add(n))
     }
 
     pub fn add_minutes(self, n: i64) -> DateTime {
-        self.add_seconds(n * 60)
+        self.add_seconds(n.saturating_mul(60))
     }
 
     pub fn add_days(self, n: i64) -> DateTime {
@@ -356,7 +368,9 @@ impl DateTime {
 
     /// `other - self` in seconds.
     pub fn seconds_until(self, other: DateTime) -> i64 {
-        other.epoch_seconds_as_utc() - self.epoch_seconds_as_utc()
+        other
+            .epoch_seconds_as_utc()
+            .saturating_sub(self.epoch_seconds_as_utc())
     }
 
     /// `2026-12-15 09:30`

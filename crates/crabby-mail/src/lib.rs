@@ -2213,7 +2213,7 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
     let day: u32 = toks[0].parse().ok()?;
     let month = MONTHS.iter().position(|m| *m == toks[1])? as u32 + 1;
     let mut year: i64 = toks[2].parse().ok()?;
-    if year < 100 {
+    if (0..100).contains(&year) {
         year += if year < 50 { 2000 } else { 1900 };
     }
     let mut time = toks[3].split(':');
@@ -2231,6 +2231,9 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
                 let sign = if z.starts_with('-') { -1 } else { 1 };
                 let zh: i64 = z[1..3].parse().ok()?;
                 let zm: i64 = z[3..5].parse().ok()?;
+                if zh > 23 || zm > 59 {
+                    return None;
+                }
                 sign * (zh * 3600 + zm * 60)
             } else {
                 match z.to_ascii_uppercase().as_str() {
@@ -2248,7 +2251,25 @@ pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
             }
         }
     };
-    if !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+    // Full range validation: negative time fields, impossible
+    // days (31 Feb rolling into March), and years outside the
+    // RFC 2822 four-digit form (whose civil arithmetic would
+    // overflow) are refused, not normalised into another date.
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let dim = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if !(0..=9999).contains(&year)
+        || day == 0
+        || day > dim
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=60).contains(&ss)
+    {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
@@ -4428,13 +4449,31 @@ impl Json {
     }
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Json::Num(n) => Some(*n as i64),
+            // Integral and in range only: a fractional or huge
+            // persisted number must not truncate/saturate into a
+            // plausible different value (993.9 is not port 993,
+            // 1e30 is not a timestamp).
+            Json::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= -9_223_372_036_854_775_808.0
+                    && *n < 9_223_372_036_854_775_808.0 =>
+            {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Json::Num(n) if *n >= 0.0 => Some(*n as u64),
+            Json::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= 0.0
+                    && *n < 18_446_744_073_709_551_616.0 =>
+            {
+                Some(*n as u64)
+            }
             _ => None,
         }
     }
@@ -4896,7 +4935,13 @@ fn server_from_json(j: Option<&Json>) -> Option<ServerConfig> {
     }
     Some(ServerConfig {
         host: j.str_or("host", ""),
-        port: j.get("port").and_then(Json::as_u64).unwrap_or(0) as u16,
+        // Out-of-range ports become 0 (unconfigured), never a
+        // wrapped plausible port (66029 must not dial 493).
+        port: j
+            .get("port")
+            .and_then(Json::as_u64)
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(0),
         tls: j
             .get("tls")
             .and_then(Json::as_str)
@@ -5626,7 +5671,11 @@ impl MailStore {
                 recipients: strings_from_json(q.get("recipients")),
                 raw_message: q.str_or("raw_message", ""),
                 queued_unix: q.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
-                attempts: q.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                attempts: q
+                    .get("attempts")
+                    .and_then(Json::as_u64)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(0),
                 next_attempt_unix: q
                     .get("next_attempt_unix")
                     .and_then(Json::as_i64)
@@ -5672,7 +5721,11 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string),
                 queued_unix: q.get("queued_unix").and_then(Json::as_i64).unwrap_or(0),
-                attempts: q.get("attempts").and_then(Json::as_u64).unwrap_or(0) as u32,
+                attempts: q
+                    .get("attempts")
+                    .and_then(Json::as_u64)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(0),
                 next_attempt_unix: q
                     .get("next_attempt_unix")
                     .and_then(Json::as_i64)

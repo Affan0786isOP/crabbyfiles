@@ -1373,7 +1373,9 @@ impl Event {
                     month_candidate_dates(rule, self.start.date, anchor.year, anchor.month)
                 }
                 Frequency::Yearly => {
-                    let year = self.start.date.year + (period * interval) as i32;
+                    let year = (i64::from(self.start.date.year) + period.saturating_mul(interval))
+                        .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                        as i32;
                     if !rule.by_week_no.is_empty() {
                         // BYWEEKNO expands to the days of the named
                         // weeks (which may spill into the adjacent
@@ -1436,7 +1438,8 @@ impl Event {
                             > hard_stop.date
                     }
                     Frequency::Yearly => {
-                        self.start.date.year + (period * interval) as i32 > hard_stop.date.year
+                        (i64::from(self.start.date.year) + period.saturating_mul(interval))
+                            > i64::from(hard_stop.date.year)
                     }
                     _ => false,
                 };
