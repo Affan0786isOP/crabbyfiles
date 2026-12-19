@@ -446,6 +446,65 @@ fn rewrite_meta(meta_path: &Path, meta_tmp_path: &Path, contents: &str) -> Resul
     })
 }
 
+/// The file operations a chunk write needs, abstracted so
+/// the partial-write rollback below is testable with a
+/// failing fake (a real file that writes partially, then
+/// errors, yet still truncates/seeks is not constructible
+/// portably — `/dev/full` fails the truncate too).
+trait RollbackFile: Write + Seek {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()>;
+}
+
+impl RollbackFile for File {
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        File::set_len(self, len)
+    }
+}
+
+/// Write all of `data` at the file's current position
+/// (which the caller keeps at `received`). On any write
+/// failure — including a partial write — roll back to
+/// exactly `received` (truncate stray bytes, seek back) so
+/// the chunk can be retried cleanly. `Err((write_err, None))`
+/// is a clean rollback; `Err((write_err, Some(rollback_err)))`
+/// means the on-disk bytes are unproven and the caller must
+/// poison the receiver.
+fn write_all_rolling_back<F: RollbackFile>(
+    file: &mut F,
+    received: u64,
+    data: &[u8],
+) -> Result<(), (std::io::Error, Option<std::io::Error>)> {
+    let mut written = 0usize;
+    let write_result = loop {
+        if written == data.len() {
+            break Ok(());
+        }
+        match file.write(&data[written..]) {
+            Ok(0) => {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "wrote nothing",
+                ))
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    match write_result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let rollback = file
+                .set_len(received)
+                .and_then(|()| file.seek(SeekFrom::Start(received)).map(|_| ()));
+            match rollback {
+                Ok(()) => Err((e, None)),
+                Err(rollback_err) => Err((e, Some(rollback_err))),
+            }
+        }
+    }
+}
+
 /// The receiving half of one transfer. See the module docs for
 /// the containment and resume rules; `Drop` removes an
 /// unfinished partial unless [`FileReceiver::suspend`] retained
@@ -469,6 +528,13 @@ pub struct FileReceiver {
     finished: bool,
     /// Suspended: retained state survives drop.
     retain: bool,
+    /// A chunk write failed and rolling the partial back to
+    /// `received` also failed, so the bytes on disk no longer
+    /// provably match `received`/the hasher. A poisoned
+    /// receiver refuses write/finish/suspend and cleans its
+    /// retained state up instead of ever publishing or
+    /// resuming from unproven bytes.
+    poisoned: bool,
 }
 
 impl FileReceiver {
@@ -562,6 +628,7 @@ impl FileReceiver {
                 file: Some(file),
                 finished: false,
                 retain: false,
+                poisoned: false,
             }
         };
         match (part_stat, meta_stat) {
@@ -727,6 +794,16 @@ impl FileReceiver {
     /// clear as the module docs describe) — suspend never
     /// silently deletes received bytes.
     pub fn suspend(mut self) -> Result<(), String> {
+        if self.poisoned {
+            // Never retain unproven bytes for a later resume.
+            self.retain = false;
+            self.cleanup_temp();
+            return Err(format!(
+                "transfer {} is poisoned by an unrecoverable write failure; \
+                 partial removed instead of suspended",
+                self.transfer_id
+            ));
+        }
         self.retain = true;
         let flushed = match self.file.as_mut() {
             Some(file) => file
@@ -766,6 +843,13 @@ impl FileReceiver {
     /// oversize, and past-the-declared-size chunks are refused
     /// without writing.
     pub fn write_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+        if self.poisoned {
+            return Err(format!(
+                "transfer {} is poisoned by an unrecoverable write failure; \
+                 refusing further chunks",
+                self.transfer_id
+            ));
+        }
         if self.finished {
             return Err(format!("transfer {} already finished", self.transfer_id));
         }
@@ -791,12 +875,27 @@ impl FileReceiver {
                     self.transfer_id, self.size
                 )
             })?;
+        let received = self.received;
         let file = self
             .file
             .as_mut()
             .ok_or_else(|| format!("transfer {} temp file closed", self.transfer_id))?;
-        file.write_all(data)
-            .map_err(|e| format!("cannot write {}: {e}", self.temp_path.display()))?;
+        if let Err((e, rollback_err)) = write_all_rolling_back(file, received, data) {
+            return match rollback_err {
+                None => Err(format!(
+                    "cannot write {}: {e}; rolled back to {received} bytes",
+                    self.temp_path.display()
+                )),
+                Some(rollback_err) => {
+                    self.poisoned = true;
+                    Err(format!(
+                        "cannot write {}: {e}; rollback to {received} bytes \
+                         also failed ({rollback_err}); transfer poisoned",
+                        self.temp_path.display()
+                    ))
+                }
+            };
+        }
         self.hasher.update(data);
         self.received = end;
         Ok(())
@@ -817,6 +916,13 @@ impl FileReceiver {
     }
 
     fn finish_inner(&mut self) -> Result<PathBuf, String> {
+        if self.poisoned {
+            return Err(format!(
+                "transfer {} is poisoned by an unrecoverable write failure; \
+                 refusing to publish, partial removed",
+                self.transfer_id
+            ));
+        }
         if self.received != self.size {
             return Err(format!(
                 "transfer {} incomplete: {} of {} bytes",
@@ -1238,6 +1344,150 @@ mod tests {
         let rx = FileReceiver::begin(&inbox, 4, "empty", 0, sha256(b""), MAX_FILE_BYTES).unwrap();
         let stored = rx.finish().unwrap();
         assert_eq!(std::fs::read(&stored).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn partial_write_rolls_back_to_received() {
+        // Fake file: holds the 5-byte prefix, accepts 3 more
+        // bytes, then fails. The rollback must truncate the
+        // stray bytes and seek back to `received`, and a
+        // retry with the failure cleared lands exactly.
+        struct Flaky {
+            buf: Vec<u8>,
+            pos: usize,
+            fail_after: Option<usize>,
+        }
+        impl Write for Flaky {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                let allowed = match self.fail_after {
+                    Some(limit) => limit.saturating_sub(self.pos),
+                    None => data.len(),
+                };
+                if allowed == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "simulated ENOSPC",
+                    ));
+                }
+                let n = allowed.min(data.len());
+                if self.pos + n > self.buf.len() {
+                    self.buf.resize(self.pos + n, 0);
+                }
+                self.buf[self.pos..self.pos + n].copy_from_slice(&data[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Flaky {
+            fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+                self.pos = match from {
+                    SeekFrom::Start(n) => n as usize,
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "only Start",
+                        ))
+                    }
+                };
+                Ok(self.pos as u64)
+            }
+        }
+        impl RollbackFile for Flaky {
+            fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+                self.buf.truncate(len as usize);
+                Ok(())
+            }
+        }
+        let mut file = Flaky {
+            buf: b"hello".to_vec(),
+            pos: 5,
+            fail_after: Some(8),
+        };
+        let (err, rollback_err) = write_all_rolling_back(&mut file, 5, b" transfer").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(rollback_err.is_none(), "rollback must succeed");
+        assert_eq!(file.buf, b"hello", "partial bytes truncated away");
+        assert_eq!(file.pos, 5, "seeked back to received");
+        file.fail_after = None;
+        write_all_rolling_back(&mut file, 5, b" transfer").unwrap();
+        assert_eq!(file.buf, b"hello transfer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_poison_refuses_write_finish_and_suspend() {
+        // Poison via /dev/full: writes fail (ENOSPC) and the
+        // rollback truncate fails too, so the receiver is
+        // poisoned; write/finish refuse and finish cleans up.
+        let data = b"hello transfer".to_vec();
+        let inbox = temp_dir("poison-finish");
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            1,
+            "b.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(0, &data[..5]).unwrap();
+        let _real = rx
+            .file
+            .replace(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            )
+            .unwrap();
+        let err = rx.write_chunk(5, &data[5..]).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+        assert!(rx.poisoned);
+        assert_eq!(rx.received(), 5, "received never advances on failure");
+        assert!(rx
+            .write_chunk(5, &data[5..])
+            .unwrap_err()
+            .contains("poisoned"));
+        assert!(rx.finish().unwrap_err().contains("poisoned"));
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            0,
+            "poisoned finish cleans up partial + sidecar"
+        );
+        let _ = std::fs::remove_dir_all(&inbox);
+
+        // Poisoned suspend likewise refuses and cleans up
+        // instead of retaining unproven bytes for resume
+        // (read-only handle: write and truncate both fail).
+        let inbox = temp_dir("poison-suspend");
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            1,
+            "c.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(0, &data[..5]).unwrap();
+        let _real = rx
+            .file
+            .replace(std::fs::File::open(&rx.temp_path).unwrap())
+            .unwrap();
+        assert!(rx
+            .write_chunk(5, &data[5..])
+            .unwrap_err()
+            .contains("poisoned"));
+        assert!(rx.suspend().unwrap_err().contains("poisoned"));
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            0,
+            "poisoned suspend cleans up instead of retaining"
+        );
         let _ = std::fs::remove_dir_all(&inbox);
     }
 

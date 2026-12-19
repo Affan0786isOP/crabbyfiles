@@ -37,6 +37,63 @@
 //! LEB128/base64 coding helpers, deterministic u64
 //! primality, a seeded RNG with Monte Carlo estimators,
 //! boolean truth tables, and GF(2^8) arithmetic.
+//! Leap-9 adds `leap9`: exact rational symbolic polynomials,
+//! multivariate optimisation, ODE systems (adaptive RK45,
+//! shooting BVP), signal processing (windows, Goertzel /
+//! spectrum, FIR/biquad/Savitzky-Golay), information theory
+//! and conjugate Bayesian posteriors, ridge/logistic/Huber/
+//! k-NN regression with classification metrics, SI
+//! dimensional analysis, and Kalman/alpha-beta trackers
+//! with PCA and singular values. Leap-10 adds `leap10`:
+//! graph depth (max flow/min cut, bipartite matching,
+//! Hungarian assignment, PageRank, SCCs, Eulerian circuits,
+//! articulation points/bridges, Held-Karp TSP, colouring),
+//! Markov depth (n-step, communicating classes, absorbing
+//! chains, hitting times/probabilities, exact stationary
+//! laws, CTMC uniformisation, entropy rate), queueing
+//! theory (Erlang B/C, M/M/1, M/M/c, M/M/c/K, M/G/1,
+//! priority queues, birth-death laws, staffing), continued
+//! fractions and Pell equations, and amortisation depth
+//! (extra payments, balloon/graduated/adjustable/
+//! interest-only schedules, APR with fees, biweekly
+//! payoff, refinance NPV). Leap-11 adds `leap11`: survival
+//! analysis/reliability (Kaplan–Meier/Greenwood,
+//! Nelson–Aalen, log-rank, RMST, censored exponential/
+//! Weibull MLE, series/parallel/k-out-of-n), game theory
+//! (pure/mixed Nash, zero-sum 2×2, dominance elimination,
+//! Shapley/Banzhaf, core/convexity, bargaining, auctions,
+//! decision criteria, EVPI), iterative linear algebra
+//! (Jacobi/Gauss–Seidel/SOR/CG/BiCGSTAB, CSR sparse,
+//! Gershgorin, Rayleigh, inverse iteration, condition),
+//! control systems (Routh–Hurwitz, transfer-function
+//! algebra, Bode/margins, step metrics, discrete PID),
+//! error-correcting codes (Hamming/SECDED/repetition,
+//! linear codes, Reed–Solomon erasure + Welch–Berlekamp
+//! decoding, channel capacity, packing bounds), and
+//! approximation (Chebyshev fit/Clenshaw/calculus/
+//! conversions, Padé, Bernstein/de Casteljau). Leap-12
+//! adds `leap12`: arbitrary-precision signed integers
+//! (exact factorial/binomial, modular powers, probable
+//! primes), PDE finite differences (heat
+//! explicit/Crank–Nicolson, wave, upwind advection, 2-D
+//! Poisson/Laplace SOR), hidden Markov models
+//! (forward/backward/posterior, Viterbi, Baum–Welch),
+//! seeded global optimisation (simulated annealing,
+//! differential evolution, particle swarm, genetic
+//! algorithm), and time-series depth (ACF/PACF,
+//! Yule–Walker/OLS autoregression, Ljung–Box,
+//! Holt–Winters, GARCH(1,1), EWMA volatility, seasonal
+//! decomposition).
+//! decomposition). Leap-13 adds `leap13`:
+//! arbitrary-precision decimal arithmetic (exact
+//! add/sub/mul, scaled division/roots with rounding modes,
+//! exp/ln/pi), symbolic calculus (expression parser,
+//! simplifier, differentiation, elementary integration,
+//! Taylor coefficients), LU factorisation with iterative
+//! refinement, one-sided Jacobi SVD (pseudoinverse,
+//! null-space, rank-k approximation), the matrix
+//! exponential, and stiff ODE solvers (adaptive implicit
+//! trapezoidal, BDF2).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -49,8 +106,13 @@ pub mod calc;
 pub mod convert;
 pub mod engine;
 pub mod graph;
+pub mod leap10;
+pub mod leap11;
+pub mod leap12;
+pub mod leap13;
 pub mod leap7;
 pub mod leap8;
+pub mod leap9;
 pub mod numeric;
 pub mod persist;
 pub mod strings;
@@ -171,4 +233,100 @@ pub use leap8::{
     MAX_BINOMIAL_STEPS, MAX_BOOLEAN_BYTES, MAX_BOOLEAN_VARS, MAX_CLOSEST_POINTS, MAX_CODING_BYTES,
     MAX_FLOYD_NODES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_MC_SAMPLES, MAX_POINTS, MAX_PRIME_SCAN,
     MAX_RLE_OUTPUT,
+};
+
+pub use leap9::{
+    apply_window, beta_binomial_posterior, classification_metrics, condition_number,
+    conditional_entropy_bits, coordinate_descent, cross_entropy_bits, decimate, entropy_bits,
+    fir_filter, fir_lowpass_taps, gamma_poisson_posterior, goertzel_power, gradient_descent,
+    huber_linear_regression, js_divergence_bits, kalman_filter_series, kl_divergence_bits,
+    knn_classify, knn_regress, linear_predict, logistic_predict, logistic_regression,
+    magnitude_spectrum, moving_average_taps, mutual_information_bits, nelder_mead,
+    normal_normal_posterior, numeric_gradient, pca, pca_project, perplexity, r_squared,
+    resample_linear, ridge_regression, rk45_adaptive, rk4_system, roc_auc,
+    savitzky_golay_coefficients, savitzky_golay_smooth, shooting_bvp, singular_values,
+    smoothed_probabilities, spectral_peak, units_compatible, window_coefficients,
+    window_coherent_gain, zero_crossing_rate, AlphaBeta, BetaPosterior, Biquad,
+    ClassificationMetrics, Kalman1d, MultiOptimum, OdePoint, OdeSolution, Pca, Quantity, RatPoly,
+    SiDimension, Window, MAX_FIR_TAPS, MAX_LEAP9_VALUES, MAX_ODE_DIM, MAX_ODE_STEPS, MAX_OPT_DIM,
+    MAX_OPT_ITERATIONS, MAX_RATIONAL_ROOT_SCAN, MAX_RATPOLY_DEGREE, MAX_REGRESSION_FEATURES,
+    MAX_REGRESSION_ROWS, MAX_SIGNAL_LEN, MAX_TRACKER_STEPS,
+};
+
+pub use leap10::{
+    adjustable_rate_schedule, apr_with_fees, articulation_and_bridges, balance_after_payments,
+    balloon_amount, balloon_schedule, bipartite_coloring, bipartite_matching,
+    bipartite_matching_size, birth_death_stationary, biweekly_payoff, cf_convergents, cf_value,
+    ctmc_distribution, ctmc_stationary, erlang_b, erlang_c, eulerian_circuit,
+    graduated_initial_payment, graduated_schedule, greedy_coloring, hungarian_assignment,
+    interest_only_schedule, level_payment, littles_law_mean_number, markov_absorbing_analysis,
+    markov_communicating_classes, markov_entropy_rate, markov_hit_probability_before,
+    markov_mean_hitting_times, markov_n_step_distribution, markov_recurrent_transient,
+    markov_stationary_exact, markov_transition_power, max_flow, md1_queue, mg1_queue,
+    min_cut_edges, mm1_queue, mm1_sojourn_cdf, mm1_wait_cdf, mmc_queue, mmck_queue, negative_pell,
+    negative_pell_solvable, pagerank, pagerank_personalized, pell_fundamental,
+    pell_generalized_search, pell_solutions, periodic_cf_value, priority_queue_waits,
+    rational_continued_fraction, refinance_npv, required_servers, sqrt_best_approximation,
+    sqrt_continued_fraction, strongly_connected_components, tsp_held_karp, AbsorbingChain,
+    ExtendedAmortRow, ExtendedSchedule, FlowEdge, MaxFlow, PriorityClass, QuadraticIrrational,
+    QueueMetrics, MAX_AMORT_MONTHS, MAX_ASSIGNMENT_DIM, MAX_CF_TERMS, MAX_FLOW_EDGES,
+    MAX_FLOW_NODES, MAX_MARKOV_STATES, MAX_MARKOV_STEPS, MAX_PELL_D, MAX_PELL_SOLUTIONS,
+    MAX_PRIORITY_CLASSES, MAX_QUEUE_CAPACITY, MAX_SCHEDULE_EVENTS, MAX_SERVERS, MAX_TSP_CITIES,
+};
+pub use leap11::{
+    auction_expected_revenue_uniform, availability, banzhaf_indices, bec_capacity, bernstein_basis,
+    bernstein_eval, best_responses_col, best_responses_row, bezier_point, bicgstab_solve,
+    binary_entropy, block_deinterleave, block_interleave, bode_point, bode_sweep, bsc_capacity,
+    chebyshev_derivative_coeffs, chebyshev_eval, chebyshev_eval_interval, chebyshev_extrema,
+    chebyshev_fit_fn, chebyshev_fit_interval, chebyshev_fit_values, chebyshev_integral_coeffs,
+    chebyshev_multiply, chebyshev_nodes, chebyshev_roots, chebyshev_t, chebyshev_tail_bound,
+    chebyshev_to_power, chebyshev_truncate, chebyshev_u, condition_number_one,
+    conditional_survival, conjugate_gradient_solve, csr_conjugate_gradient, damping_from_pole,
+    de_casteljau, eliminate_strictly_dominated, even_parity_bit, expected_payoffs,
+    expected_value_perfect_information, exponential_mle_rate, exponential_reliability,
+    failure_rate_from_mtbf, final_value_step, first_order_step, first_price_bid_uniform,
+    gauss_seidel_solve, gershgorin_discs, gilbert_varshamov_exists, greenwood_se, hamming74_decode,
+    hamming74_encode, hamming74_syndrome, hamming_ball_volume, hamming_distance_bytes,
+    hurwicz_choice, in_core, interval_hazard, inverse_iteration, is_convex_game, is_spd,
+    is_strictly_diagonally_dominant, is_superadditive_game, jacobi_solve, k_out_of_n_reliability,
+    kaplan_meier, laplace_choice, linear_code_decode_nearest, linear_code_encode,
+    linear_code_min_distance, log_rank_test, matrix_norm_frobenius, matrix_norm_inf,
+    matrix_norm_one, maximin_choice, median_survival, minimax_regret_choice, mixed_nash_2x2,
+    nash_bargaining_linear, nelson_aalen, nelson_aalen_survival, pade_approximant, pade_eval,
+    parallel_reliability, parity_check, power_to_chebyshev, pure_nash_equilibria,
+    ramp_steady_state_error, rayleigh_quotient, reed_solomon_decode, reed_solomon_encode,
+    reed_solomon_erasure_decode, reed_solomon_min_distance, repetition_decode, repetition_encode,
+    residual_norm, restricted_mean_survival, routh_array, routh_hurwitz_stable, routh_rhp_poles,
+    row_strictly_dominates, secded84_decode, secded84_encode, second_order_metrics,
+    second_order_step, series_reliability, shapley_value, simulate_pid_first_order,
+    singleton_bound_d, sor_solve, spectral_radius_bound, stability_margins, survival_at,
+    survival_ci_loglog, survival_quantile, vector_p_norm, weibull_hazard, weibull_mean,
+    weibull_mle, weibull_quantile, weibull_reliability, zero_sum_2x2, zero_sum_pure_bounds,
+    zero_sum_saddle_points, zoh_first_order, CsrMatrix, IterSolution, LogRank, PidController,
+    SecdedOutcome, SecondOrderMetrics, StabilityMargins, SurvivalPoint, TransferFunction,
+    ZeroSum2x2, MAX_BANZHAF_VOTERS, MAX_CHEB_DEGREE, MAX_CONTROL_ORDER, MAX_CONTROL_POINTS,
+    MAX_GAME_DIM, MAX_INTERLEAVE_BYTES, MAX_ITER_DIM, MAX_ITER_SOLVER_ITERATIONS,
+    MAX_LINEAR_CODE_ENUM, MAX_RS_LEN, MAX_SHAPLEY_PLAYERS, MAX_SOLVER_WORK, MAX_SURVIVAL_N,
+};
+
+pub use leap12::{
+    acf, advection_upwind, ar_forecast, ar_ols_fit, bigint_binomial, bigint_factorial,
+    bigint_next_prime, courant_number, difference, differential_evolution, discrete_l2_norm,
+    ewma_volatility, garch11_forecast, garch11_log_likelihood, garch11_variances,
+    genetic_algorithm, heat_crank_nicolson, heat_explicit, heat_stability_limit,
+    holt_winters_additive, laplace_2d, ljung_box, pacf, particle_swarm, poisson_2d_sor,
+    seasonal_decompose_additive, simulated_annealing, total_variation, wave_explicit,
+    yule_walker_ar, ArFit, BigInt, Boundary, ForwardResult, GlobalOptimum, Hmm, HoltWinters,
+    PdeSolution, SeasonalDecomposition, MAX_AR_ORDER, MAX_BIGINT_DIGITS, MAX_BIGINT_EXPONENT,
+    MAX_BIGINT_FACTORIAL_N, MAX_BIGINT_LIMBS, MAX_FORECAST_HORIZON, MAX_GLOBAL_OPT_DIM,
+    MAX_GLOBAL_OPT_EVALUATIONS, MAX_HMM_EM_ITERATIONS, MAX_HMM_OBSERVATIONS, MAX_HMM_STATES,
+    MAX_HMM_SYMBOLS, MAX_LEAP12_WORK, MAX_PDE_GRID_DIM, MAX_PDE_POINTS, MAX_PDE_STEPS,
+    MAX_SEASONAL_PERIOD, MAX_TS_LAG, MAX_TS_LEN,
+};
+
+pub use leap13::{
+    decimal_e, decimal_pi, lu_factor, matrix_exp, stiff_bdf2, stiff_trapezoidal, svd, BigDecimal,
+    Expr, FuncKind, LuFactorization, RoundingMode, StiffSolution, Svd, MAX_DECIMAL_DIGITS,
+    MAX_DECIMAL_PRECISION, MAX_DECIMAL_SCALE, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
+    MAX_LEAP13_MATRIX_DIM, MAX_NEWTON_ITERATIONS, MAX_STIFF_DIM, MAX_STIFF_STEPS, MAX_SVD_SWEEPS,
 };

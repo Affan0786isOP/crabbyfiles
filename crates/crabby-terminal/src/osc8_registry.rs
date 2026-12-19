@@ -29,7 +29,7 @@
 //!   unknown) using `links::is_openable_uri`, so a summary can
 //!   say "3 blocked-scheme links" without naming them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Max distinct URIs interned.
 pub const MAX_URIS: usize = 4096;
@@ -41,6 +41,19 @@ pub const MAX_SPANS: usize = 65_536;
 pub const MAX_ID_BYTES: usize = 128;
 /// Max custom parameters retained per open.
 pub const MAX_PARAMS: usize = 16;
+/// Max explicit `id=` group mappings retained. Distinct ids
+/// beyond this evict the oldest mapping (its spans keep their
+/// group number; a later reopen of that id starts a fresh
+/// group). Without a cap, zero-width open/close pairs with
+/// distinct ids grew the map unboundedly while the span/URI
+/// caps never engaged (Glint cross-review, Leap-14).
+pub const MAX_EXPLICIT_GROUPS: usize = 4096;
+/// Effective end column honoured for sentinel spans (multi-row
+/// links closed without `row_break`, whose true end column is
+/// unknown). Hover resolution caps the sentinel here instead
+/// of matching at any column; exact `row_break` spans are
+/// unaffected.
+pub const SENTINEL_COL_CAP: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchemeClass {
@@ -55,10 +68,18 @@ pub enum SchemeClass {
 }
 
 pub fn classify_scheme(uri: &str) -> SchemeClass {
-    let lower = uri
-        .get(..uri.len().min(64))
-        .unwrap_or(uri)
-        .to_ascii_lowercase();
+    // Only the scheme prefix is ever examined, and never more
+    // than 64 bytes of it: backing off to a char boundary
+    // keeps a huge URI whose 64-byte prefix splits a char from
+    // falling back to lowercasing the whole input. A scheme
+    // longer than 64 bytes is not a real scheme; its colon
+    // sits past the prefix and it classifies Unknown (still
+    // not openable).
+    let mut end = uri.len().min(64);
+    while end > 0 && !uri.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower = uri[..end].to_ascii_lowercase();
     if lower.starts_with("https://") {
         SchemeClass::Https
     } else if lower.starts_with("http://") {
@@ -172,8 +193,13 @@ pub struct Osc8Registry {
     active: Option<Active>,
     next_group: u64,
     /// Explicit id -> group, for joining wrapped fragments even
-    /// after intervening unlinked rows.
+    /// after intervening unlinked rows. Capped at
+    /// [`MAX_EXPLICIT_GROUPS`] with oldest-first eviction;
+    /// `explicit_order` is the insertion queue for that (and
+    /// is pruned alongside the map in `evict_before` so the
+    /// queue itself cannot grow unboundedly either).
     explicit_groups: HashMap<(String, u32), u64>,
+    explicit_order: VecDeque<(String, u32)>,
     pub opens: u64,
     pub closes: u64,
     pub stray_closes: u64,
@@ -226,14 +252,32 @@ impl Osc8Registry {
         let (group, explicit_id) = match &parsed.id {
             Some(id) => {
                 let key = (id.clone(), uri_id);
-                let g = *self.explicit_groups.entry(key).or_insert_with(|| {
-                    self.next_group += 1;
-                    self.next_group
-                });
+                let g = match self.explicit_groups.get(&key) {
+                    Some(&g) => g,
+                    None => {
+                        self.next_group = self.next_group.saturating_add(1);
+                        let g = self.next_group;
+                        self.explicit_groups.insert(key.clone(), g);
+                        self.explicit_order.push_back(key);
+                        // Evict oldest mappings past the cap.
+                        // Stale queue entries (pruned by
+                        // evict_before) remove as no-ops and
+                        // the loop keeps draining.
+                        while self.explicit_groups.len() > MAX_EXPLICIT_GROUPS {
+                            match self.explicit_order.pop_front() {
+                                Some(old) => {
+                                    self.explicit_groups.remove(&old);
+                                }
+                                None => break,
+                            }
+                        }
+                        g
+                    }
+                };
                 (g, true)
             }
             None => {
-                self.next_group += 1;
+                self.next_group = self.next_group.saturating_add(1);
                 (self.next_group, false)
             }
         };
@@ -254,6 +298,14 @@ impl Osc8Registry {
 
     fn finish_active(&mut self, row: usize, col: usize) {
         if let Some(a) = self.active.take() {
+            // Backwards close (close row before the start row,
+            // e.g. after a scroll/resize the caller mishandled):
+            // emit nothing. Falling into the multi-row branch
+            // would fabricate a sentinel-ended span on the
+            // start row that hover then matches everywhere.
+            if row < a.start_row {
+                return;
+            }
             // Split a multi-row active link into per-row spans.
             // The grid calls `row_break` at wraps for exact cols;
             // without it we approximate intermediate rows as
@@ -361,6 +413,8 @@ impl Osc8Registry {
         self.explicit_groups.retain(|_, g| {
             live_groups.contains(g) || self.active.as_ref().map(|a| a.group) == Some(*g)
         });
+        self.explicit_order
+            .retain(|k| self.explicit_groups.contains_key(k));
     }
 
     pub fn spans(&self) -> &[LinkSpan] {
@@ -375,6 +429,10 @@ impl Osc8Registry {
     pub fn distinct_uris(&self) -> usize {
         self.uris.len()
     }
+    /// Explicit id mappings currently retained (capped).
+    pub fn explicit_group_count(&self) -> usize {
+        self.explicit_groups.len()
+    }
     pub fn group_count(&self) -> usize {
         let mut groups: Vec<u64> = self.spans.iter().map(|s| s.group).collect();
         groups.sort_unstable();
@@ -385,10 +443,17 @@ impl Osc8Registry {
     /// Hover/click resolution: the span at (row, col) and every
     /// span in its group (the whole wrapped link).
     pub fn group_at(&self, row: usize, col: usize) -> Option<Vec<&LinkSpan>> {
-        let hit = self
-            .spans
-            .iter()
-            .find(|s| s.row == row && col >= s.col_start && col < s.col_end)?;
+        let hit = self.spans.iter().find(|s| {
+            // Sentinel-ended spans (unknown true end) only
+            // match within a plausible terminal width; exact
+            // spans keep their recorded end.
+            let end = if s.col_end == usize::MAX / 2 {
+                SENTINEL_COL_CAP.max(s.col_start)
+            } else {
+                s.col_end
+            };
+            s.row == row && col >= s.col_start && col < end
+        })?;
         Some(self.spans.iter().filter(|s| s.group == hit.group).collect())
     }
 
@@ -416,10 +481,11 @@ impl Osc8Registry {
 /// value — query strings and ids can carry secrets.
 pub fn summary(reg: &Osc8Registry) -> String {
     format!(
-        "osc8 registry: {} uri(s), {} span(s), {} group(s), opens={} closes={} stray={} implicit={} rejected={} evicted={} blocked_scheme={} active={}",
+        "osc8 registry: {} uri(s), {} span(s), {} group(s), explicit_groups={}, opens={} closes={} stray={} implicit={} rejected={} evicted={} blocked_scheme={} active={}",
         reg.distinct_uris(),
         reg.spans().len(),
         reg.group_count(),
+        reg.explicit_group_count(),
         reg.opens,
         reg.closes,
         reg.stray_closes,
@@ -547,6 +613,75 @@ mod tests {
         let long = format!("id={}", "x".repeat(MAX_ID_BYTES + 1));
         assert_eq!(parse_params(&long).id, None);
         assert_eq!(parse_params("").dropped, 0);
+    }
+
+    #[test]
+    fn explicit_groups_capped_with_oldest_evicted() {
+        // Regression (Glint cross-review): zero-width open/close
+        // pairs with distinct ids retained every id forever —
+        // spans=0 and one URI, so no other cap engaged.
+        let mut reg = Osc8Registry::new();
+        let first = match reg.open("id=first", "https://a.example/", 0, 0) {
+            RegistryEvent::Opened { group, .. } => group,
+            other => panic!("unexpected {other:?}"),
+        };
+        reg.close(0, 0);
+        let mut last_group = 0;
+        for i in 0..MAX_EXPLICIT_GROUPS + 500 {
+            if let RegistryEvent::Opened { group, .. } =
+                reg.open(&format!("id=n{i}"), "https://a.example/", 0, 0)
+            {
+                last_group = group;
+            }
+            reg.close(0, 0);
+        }
+        assert!(reg.spans().is_empty());
+        assert_eq!(reg.distinct_uris(), 1);
+        assert_eq!(reg.explicit_group_count(), MAX_EXPLICIT_GROUPS);
+        // Oldest mapping evicted: reopening it is a fresh group.
+        match reg.open("id=first", "https://a.example/", 0, 0) {
+            RegistryEvent::Opened { group, .. } => assert_ne!(group, first),
+            other => panic!("unexpected {other:?}"),
+        }
+        reg.close(0, 0);
+        // Most recent mapping still joins its group.
+        let last_id = format!("id=n{}", MAX_EXPLICIT_GROUPS + 499);
+        match reg.open(&last_id, "https://a.example/", 0, 0) {
+            RegistryEvent::Opened { group, .. } => assert_eq!(group, last_group),
+            other => panic!("unexpected {other:?}"),
+        }
+        reg.close(0, 0);
+        assert!(reg.explicit_group_count() <= MAX_EXPLICIT_GROUPS);
+    }
+
+    #[test]
+    fn backwards_close_emits_no_sentinel_span() {
+        let mut reg = Osc8Registry::new();
+        reg.open("id=x", "https://a.example/", 5, 0);
+        reg.close(2, 10); // close row before start row
+        assert!(reg.spans().is_empty());
+        assert_eq!(reg.group_at(5, 0), None);
+        assert_eq!(reg.group_at(5, 9999), None);
+        // Genuine multi-row sentinel span: matches within a
+        // plausible width, not at any column.
+        reg.open("id=y", "https://a.example/", 0, 0);
+        reg.close(2, 5);
+        assert!(reg.group_at(0, 500).is_some());
+        assert_eq!(reg.group_at(0, SENTINEL_COL_CAP + 5000), None);
+        assert!(reg.group_at(2, 3).is_some());
+    }
+
+    #[test]
+    fn classify_scheme_huge_input_prefix_only() {
+        // 64-byte prefix splits a multi-byte char: must not
+        // lowercase (or otherwise scan) the whole string, and
+        // the scheme still classifies from the prefix.
+        let huge = format!("https://{}", "\u{e9}".repeat(100_000));
+        assert_eq!(classify_scheme(&huge), SchemeClass::Https);
+        let huge_no_scheme = "\u{e9}".repeat(100_000);
+        assert_eq!(classify_scheme(&huge_no_scheme), SchemeClass::Unknown);
+        assert_eq!(classify_scheme("HTTPS://x"), SchemeClass::Https);
+        assert_eq!(classify_scheme("javascript:alert(1)"), SchemeClass::Blocked);
     }
 
     #[test]

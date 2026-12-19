@@ -95,6 +95,12 @@ const SEAT_MAX_VERSION: u32 = 1;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_MESSAGES: usize = 16384;
 const MAX_HANDLES: usize = 1024;
+/// Server-allocated Wayland object ids start here; a handle
+/// id below it is in the client-allocated range and would
+/// collide with this client's own objects (display/registry/
+/// manager/seat/callbacks) — acting on it could send
+/// activate/close to the wrong object, so it is refused.
+const SERVER_ID_MIN: u32 = 0xff00_0000;
 
 // Object ids allocated by this client. Server-allocated
 // handle ids start at 0xff000000 in the Wayland protocol,
@@ -308,7 +314,13 @@ impl Conn {
                 // toplevel event: new handle id.
                 let mut cur = Cursor::new(body);
                 let handle = cur.u32()?;
-                if handle == 0 || handles.contains_key(&handle) {
+                if handle < SERVER_ID_MIN {
+                    return Err(format!(
+                        "compositor sent handle id {handle} outside the \
+                         server-allocated range (>= {SERVER_ID_MIN:#x}); refusing"
+                    ));
+                }
+                if handles.contains_key(&handle) {
                     return Err(format!("compositor sent duplicate handle id {handle}"));
                 }
                 if handles.len() >= MAX_HANDLES {
@@ -562,7 +574,8 @@ mod tests {
 
     fn handle(id: u32, title: &'static str) -> HandleSpec {
         HandleSpec {
-            id,
+            // Fixture handles are server-allocated ids.
+            id: SERVER_ID_MIN + id,
             title: Some(title),
             states: &[],
             closed: false,
@@ -768,7 +781,8 @@ mod tests {
             },
         );
         // Feed ids (4242, 4243) deliberately differ from this
-        // connection's handle ids (10, 11): matching is by
+        // connection's handle ids (server range +10/+11):
+        // matching is by
         // exact title, never by the connection-local id.
         let report = apply(
             &socket,
@@ -802,10 +816,14 @@ mod tests {
         assert_eq!(
             handle_requests(&received),
             vec![
-                // activate(handle 10, seat ID_SEAT)
-                (10, HANDLE_ACTIVATE, ID_SEAT.to_ne_bytes().to_vec()),
-                // close(handle 11), no args
-                (11, HANDLE_CLOSE, Vec::new()),
+                // activate(handle +10, seat ID_SEAT)
+                (
+                    SERVER_ID_MIN + 10,
+                    HANDLE_ACTIVATE,
+                    ID_SEAT.to_ne_bytes().to_vec(),
+                ),
+                // close(handle +11), no args
+                (SERVER_ID_MIN + 11, HANDLE_CLOSE, Vec::new()),
             ]
         );
         // The sync barrier ran after the handle requests.
@@ -878,7 +896,7 @@ mod tests {
         let received = server.join().unwrap();
         assert_eq!(
             handle_requests(&received),
-            vec![(10, HANDLE_CLOSE, Vec::new())],
+            vec![(SERVER_ID_MIN + 10, HANDLE_CLOSE, Vec::new())],
             "only the uniquely matched window is sent"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -942,7 +960,7 @@ mod tests {
         );
         assert_eq!(
             handle_requests(&received),
-            vec![(10, HANDLE_CLOSE, Vec::new())]
+            vec![(SERVER_ID_MIN + 10, HANDLE_CLOSE, Vec::new())]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1013,7 +1031,11 @@ mod tests {
         let received = server.join().unwrap();
         assert_eq!(
             handle_requests(&received),
-            vec![(11, HANDLE_ACTIVATE, ID_SEAT.to_ne_bytes().to_vec())],
+            vec![(
+                SERVER_ID_MIN + 11,
+                HANDLE_ACTIVATE,
+                ID_SEAT.to_ne_bytes().to_vec()
+            )],
             "only the live Editor is activated"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1041,6 +1063,38 @@ mod tests {
     }
 
     #[test]
+    fn client_range_handle_id_is_refused() {
+        // Raw spec bypassing the handle() helper: id 10 is in
+        // the client-allocated range and must refuse before
+        // any activate/close could be addressed to it.
+        let (socket, server, dir) = spawn_fixture(
+            "clientrange",
+            Fixture {
+                globals: full_globals(),
+                handles: vec![HandleSpec {
+                    id: 10,
+                    title: Some("Editor"),
+                    states: &[],
+                    closed: false,
+                }],
+                protocol_error: false,
+            },
+        );
+        let err = apply(
+            &socket,
+            &[request(WindowControlAction::Close, 4242, "Editor")],
+        )
+        .unwrap_err();
+        assert!(err.contains("server-allocated range"), "{err}");
+        let received = server.join().unwrap();
+        assert!(
+            handle_requests(&received).is_empty(),
+            "nothing sent to a client-range handle: {received:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn duplicate_handle_id_is_an_error() {
         let (socket, server, dir) = spawn_fixture(
             "duphandle",
@@ -1055,7 +1109,10 @@ mod tests {
             &[request(WindowControlAction::Close, 4242, "Editor")],
         )
         .unwrap_err();
-        assert!(err.contains("duplicate handle id 10"), "{err}");
+        assert!(
+            err.contains(&format!("duplicate handle id {}", SERVER_ID_MIN + 10)),
+            "{err}"
+        );
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }

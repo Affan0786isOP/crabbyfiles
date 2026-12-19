@@ -55,7 +55,8 @@ external dependencies, no telemetry):
   and the 2010 STDEV.S/STDEV.P/VAR.S/VAR.P spellings (Leap-6;
   dotted names carry `_xlfn.`/`COM.MICROSOFT.` as above,
   LibreOffice recalculation unverified; TREND array return
-  landed in Leap-25, LINEST still owed),
+  landed in Leap-25, LINEST/LOGEST/GROWTH + matrix family
+  in Swoop-D below),
   HLOOKUP (exact/approximate), MATCH
   (exact with wildcards, approximate largest-<= /
   smallest->=), INDEX (one- and two-dimensional) and
@@ -418,8 +419,10 @@ external dependencies, no telemetry):
   and document statistics (words/chars/sentences/reading and
   speaking minutes). Slides gained deck-wide find/replace
   (shape text + notes, one undo step) and a presenter timing
-  plan from notes word counts. GUI buttons for TOC/stats/
-  deck find/timing and bus verbs for them are still owed;
+  plan from notes word counts. Chunk-4 wired the GUI (Writer
+  Contents/Stats ribbon, Slides Find/Replace prompts + Timing)
+  and agent verbs writer.toc/stats/insert_toc,
+  slides.find/replace_all/timing; bus registration still owed;
   ROW()/COLUMN() with no argument and bracket-relative R1C1
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
@@ -524,6 +527,26 @@ external dependencies, no telemetry):
   past the materialisation cap keep their calcext/
   validation definition without per-cell references.
   Agent/bus verbs still owed.
+
+- **Swoop-D regression + matrix family** (`src/regress.rs`):
+  `LINEST` (multi-variable, `const`/`stats` five-row block:
+  coefficients reversed, standard errors, R^2/se-y, F/df,
+  SSreg/SSresid, `#N/A` padding), `LOGEST` (exponential fit,
+  stats in log space, non-positive y `#NUM!`), `GROWTH`,
+  multi-variable `TREND` with `const` argument, and
+  `MMULT`/`MINVERSE`/`MDETERM`, all spilling through the
+  Leap-25 engine and composing with INDEX/aggregates.
+  Collinear variables drop Excel-style (coefficient and
+  standard error 0, df counts only retained variables);
+  perfect fits report se 0 and F `#DIV/0!`. `TREND` data is
+  now strict like Excel (text/blank `#VALUE!`, errors
+  propagate; Leap-25 silently dropped non-numeric pairs).
+  All seven names are pre-2007, so `.xlsx` writes them bare
+  and `.ods` plain OpenFormula. Solver is normal equations
+  with partial pivoting (less stable than QR on badly
+  scaled data — named limit). Verification is unit tests
+  against hand-computed values; not recalculated in real
+  Excel/LibreOffice for this swoop.
 
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied

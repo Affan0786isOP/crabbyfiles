@@ -9,6 +9,7 @@ and uppercase hashes from Windows tooling are normalized.
 """
 
 import hashlib
+import os
 import subprocess
 import tempfile
 import unittest
@@ -156,6 +157,38 @@ class VerifyReleaseTests(unittest.TestCase):
         proc = self.run_verify(lines)
         self.assertEqual(proc.returncode, 1)
         self.assertIn("more than 1024 assets", proc.stderr)
+
+
+    def test_unlisted_dotfile_and_dotfifo_fail(self):
+        (self.dir / ".hidden").write_bytes(b"secret")
+        proc = self.run_verify(self.good())
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("UNLISTED .hidden", proc.stdout)
+        (self.dir / ".hidden").unlink()
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.dir / ".fifo")
+            proc = self.run_verify(self.good())
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("UNLISTED .fifo", proc.stdout)
+
+    def test_listed_dotfile_passes(self):
+        (self.dir / ".hidden").write_bytes(b"secret")
+        text = self.good() + (
+            f"{hashlib.sha256(b'secret').hexdigest()}  .hidden\n")
+        self.assertEqual(self.run_verify(text).returncode, 0)
+
+    def test_symlinked_release_dir_refused(self):
+        (self.dir / "SHA256SUMS.txt").write_bytes(self.good().encode())
+        link = self.dir.parent / (self.dir.name + "-link")
+        link.symlink_to(self.dir, target_is_directory=True)
+        try:
+            for arg in (str(link), str(link) + "/"):
+                proc = subprocess.run(["sh", str(SCRIPT), arg],
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 2, arg)
+                self.assertIn("symlink", proc.stderr)
+        finally:
+            link.unlink()
 
 
 if __name__ == "__main__":

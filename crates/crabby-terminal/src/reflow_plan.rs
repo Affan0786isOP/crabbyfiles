@@ -114,9 +114,13 @@ impl ReflowPlan {
     /// Map an old logical-line index to its first new row, for
     /// remapping bookmarks / command marks. None if dropped.
     pub fn first_row_of_line(&self, logical_line: usize) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|r| r.logical_line == logical_line)
+        // Rows are emitted in logical-line order, so the first
+        // row of a line is a binary search, not a scan.
+        let idx = self.rows.partition_point(|r| r.logical_line < logical_line);
+        match self.rows.get(idx) {
+            Some(r) if r.logical_line == logical_line => Some(idx),
+            _ => None,
+        }
     }
 }
 
@@ -125,6 +129,15 @@ struct LogicalLine {
     first_old_row: usize,
     /// Cell offset where each constituent old row starts.
     row_offsets: Vec<(usize, usize)>, // (old_row, cell offset)
+    /// Running cell width of `text` so far, accumulated per
+    /// constituent row. Tracking it incrementally keeps the
+    /// join linear: re-measuring the accumulated line for
+    /// every row is O(rows^2) on one long soft-wrapped line
+    /// (measured 20s for 1000 rows x 40 cells before this).
+    /// Sum-of-row-widths is also the grid truth: each old row
+    /// occupied exactly its own cells, even if a cluster
+    /// straddles the wrap boundary.
+    width: usize,
 }
 
 /// Plan a resize from `old_cols` to `new_cols` × `new_rows`.
@@ -158,17 +171,19 @@ pub fn plan_reflow(
         }
         let budget = MAX_CELLS - cells;
         let text: String = row.text.chars().take(budget).collect();
-        if text.chars().count() < row.text.chars().count() {
+        let taken = text.chars().count();
+        if taken == budget && row.text.chars().nth(budget).is_some() {
             truncated = true;
         }
-        cells = cells.saturating_add(text.chars().count());
+        cells = cells.saturating_add(taken);
         let line = current.get_or_insert_with(|| LogicalLine {
             text: String::new(),
             first_old_row: idx,
             row_offsets: Vec::new(),
+            width: 0,
         });
-        let offset = str_width(&line.text, amb);
-        line.row_offsets.push((idx, offset));
+        line.row_offsets.push((idx, line.width));
+        line.width = line.width.saturating_add(str_width(&text, amb));
         line.text.push_str(&text);
         if !row.soft_wrap {
             lines.push(current.take().expect("current set above"));
@@ -182,6 +197,7 @@ pub fn plan_reflow(
             text: String::new(),
             first_old_row: 0,
             row_offsets: vec![(0, 0)],
+            width: 0,
         });
     }
     // Trailing-blank policy on the last constituent row only:
@@ -195,19 +211,29 @@ pub fn plan_reflow(
 
     // --- Rewrap each logical line, recording provenance. ---
     let mut rows: Vec<PlannedRow> = Vec::new();
-    // For anchor remap: (logical_line, cell offset) -> (row, col)
-    // is derived from PlannedRow offsets, so no side table needed.
+    // Planned-row range per logical line, for O(log n) anchor
+    // remap instead of scanning every row per anchor.
+    let mut line_row_ranges: Vec<(usize, usize)> = Vec::with_capacity(lines.len());
     for (line_idx, line) in lines.iter().enumerate() {
+        let range_start = rows.len();
         let wrapped = hard_wrap(&line.text, new_cols, amb);
         let mut offset = 0usize;
         let count = wrapped.len();
+        // Constituent-row pointer: planned offsets increase
+        // monotonically, so advance instead of rescanning
+        // row_offsets from the end for every planned row
+        // (that was a second quadratic on long wrapped lines).
+        let mut constituent = 0usize;
         for (i, text) in wrapped.into_iter().enumerate() {
             let w = str_width(&text, amb);
+            while constituent + 1 < line.row_offsets.len()
+                && line.row_offsets[constituent + 1].1 <= offset
+            {
+                constituent += 1;
+            }
             let old_row = line
                 .row_offsets
-                .iter()
-                .rev()
-                .find(|(_, off)| *off <= offset)
+                .get(constituent)
                 .map(|(r, _)| *r)
                 .unwrap_or(line.first_old_row);
             rows.push(PlannedRow {
@@ -222,39 +248,41 @@ pub fn plan_reflow(
             // blank cell; hard_wrap accounts by construction since
             // offsets are text widths, and the blank is not text.
         }
+        line_row_ranges.push((range_start, rows.len()));
     }
 
     // --- Anchor remap: old (row,col) -> logical offset -> new. ---
-    let remap = |anchor: Anchor| -> Anchor {
-        // Find the logical line containing the old row.
-        let old_row = anchor.row.min(old_rows.len().saturating_sub(1));
-        let mut found: Option<(usize, usize)> = None; // (line, offset)
-        for (line_idx, line) in lines.iter().enumerate() {
-            for &(r, off) in &line.row_offsets {
-                if r == old_row {
-                    found = Some((line_idx, off.saturating_add(anchor.col.min(old_cols))));
-                }
-            }
+    // Both hops are indexed once up front (old row -> line/offset
+    // map, then binary search within the line's planned rows):
+    // scanning all lines/rows per anchor is
+    // O(anchors x rows) = 4096 x 200k worst case.
+    let mut old_row_map: std::collections::HashMap<usize, (usize, usize)> =
+        std::collections::HashMap::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        for &(r, off) in &line.row_offsets {
+            old_row_map.insert(r, (line_idx, off));
         }
-        let Some((line_idx, offset)) = found else {
+    }
+    let remap = |anchor: Anchor| -> Anchor {
+        let old_row = anchor.row.min(old_rows.len().saturating_sub(1));
+        let Some(&(line_idx, off)) = old_row_map.get(&old_row) else {
             return Anchor {
                 row: rows.len().saturating_sub(1),
                 col: 0,
             };
         };
+        let offset = off.saturating_add(anchor.col.min(old_cols));
+        let (start, end) = line_row_ranges[line_idx];
+        let slice = &rows[start..end];
         // Last planned row of that line starting at or before offset.
-        let mut best: Option<(usize, &PlannedRow)> = None;
-        for (i, r) in rows.iter().enumerate() {
-            if r.logical_line == line_idx && r.logical_offset <= offset {
-                best = Some((i, r));
-            }
+        let idx = slice.partition_point(|r| r.logical_offset <= offset);
+        if idx == 0 {
+            return Anchor { row: start, col: 0 };
         }
-        match best {
-            Some((i, r)) => Anchor {
-                row: i,
-                col: offset.saturating_sub(r.logical_offset).min(new_cols - 1),
-            },
-            None => Anchor { row: 0, col: 0 },
+        let r = &slice[idx - 1];
+        Anchor {
+            row: start + idx - 1,
+            col: offset.saturating_sub(r.logical_offset).min(new_cols - 1),
         }
     };
     let new_cursor = remap(cursor);
@@ -570,6 +598,80 @@ mod tests {
         assert_eq!(plan.first_row_of_line(1), Some(2));
         assert_eq!(plan.first_row_of_line(99), None);
         assert_eq!(plan.rows[1].old_row, 0);
+    }
+
+    #[test]
+    fn long_wrapped_line_reflows_linearly_with_many_anchors() {
+        // Regression (Glint cross-review): plan_reflow used to
+        // re-measure the accumulated logical line for every
+        // constituent row (1000 rows x 40 cells took ~20s) and
+        // scan every row per anchor. 2000 wrapped rows + the
+        // full anchor cap must now be effectively instant;
+        // this test completing inside the suite is the pin.
+        let n = 2000usize;
+        let old: Vec<GridRow> = (0..n)
+            .map(|i| GridRow::new("a".repeat(40), i + 1 < n))
+            .collect();
+        let anchors: Vec<Anchor> = (0..MAX_ANCHORS)
+            .map(|i| Anchor {
+                row: i % n,
+                col: 39,
+            })
+            .collect();
+        let plan = plan_reflow(
+            &old,
+            40,
+            40,
+            24,
+            Anchor {
+                row: n - 1,
+                col: 39,
+            },
+            &anchors,
+            TrailingPolicy::Keep,
+        );
+        assert_eq!(plan.logical_lines, 1);
+        assert_eq!(plan.rows.len(), n);
+        assert_eq!(
+            plan.cursor,
+            Anchor {
+                row: n - 1,
+                col: 39
+            }
+        );
+        assert_eq!(plan.anchors.len(), MAX_ANCHORS);
+        assert_eq!(plan.anchors[0], Anchor { row: 0, col: 39 });
+        assert_eq!(
+            plan.anchors[n - 1],
+            Anchor {
+                row: n - 1,
+                col: 39
+            }
+        );
+        assert_eq!(plan.rows[n - 1].old_row, n - 1);
+        assert_eq!(plan.rows[n - 1].logical_offset, (n - 1) * 40);
+        // Narrowing the same line: twice the rows, cursor still
+        // on the final character.
+        let narrow = plan_reflow(
+            &old,
+            40,
+            20,
+            24,
+            Anchor {
+                row: n - 1,
+                col: 39,
+            },
+            &[],
+            TrailingPolicy::Keep,
+        );
+        assert_eq!(narrow.rows.len(), 2 * n);
+        assert_eq!(
+            narrow.cursor,
+            Anchor {
+                row: 2 * n - 1,
+                col: 19
+            }
+        );
     }
 
     #[test]

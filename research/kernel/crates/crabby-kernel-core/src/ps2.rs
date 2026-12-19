@@ -23,22 +23,47 @@ pub struct KeyEvent {
 #[derive(Debug, Clone, Copy)]
 pub struct ScancodeDecoder {
     extended_pending: bool,
-    shift: bool,
+    shift_left: bool,
+    shift_right: bool,
     caps_lock: bool,
+    caps_held: bool,
+    /// Bytes left to swallow of a Pause (0xE1) sequence.
+    pause_remaining: u8,
+    /// PrintScreen sends E0 2A E0 37 / E0 B7 E0 AA: the fake
+    /// shift codes must not toggle shift state.
+    print_screen: bool,
 }
 
 impl ScancodeDecoder {
     pub const fn new() -> Self {
         ScancodeDecoder {
             extended_pending: false,
-            shift: false,
+            shift_left: false,
+            shift_right: false,
             caps_lock: false,
+            caps_held: false,
+            pause_remaining: 0,
+            print_screen: false,
         }
     }
 
     /// Feed one byte from the controller. Returns `None` for the
     /// 0xE0 prefix byte itself (the event follows on the next byte).
     pub fn feed(&mut self, byte: u8) -> Option<KeyEvent> {
+        // Pause sends E1 1D 45 E1 9D C5; without swallowing it,
+        // the inner bytes decode as phantom Ctrl/NumLock keys.
+        if self.pause_remaining > 0 {
+            self.pause_remaining -= 1;
+            return None;
+        }
+        if byte == 0xE1 {
+            self.pause_remaining = 5;
+            self.extended_pending = false;
+            return None;
+        }
+        if byte == 0x00 || byte == 0xFF {
+            return None; // overrun / keyboard error, not a key
+        }
         if byte == 0xE0 {
             self.extended_pending = true;
             return None;
@@ -47,15 +72,41 @@ impl ScancodeDecoder {
         self.extended_pending = false;
         let pressed = byte & 0x80 == 0;
         let code = byte & 0x7F;
+        if extended && code == 0x2A {
+            // Fake shift prefix of PrintScreen make: swallow.
+            self.print_screen = true;
+            return None;
+        }
+        if extended && code == 0x37 && self.print_screen {
+            self.print_screen = false;
+            return Some(KeyEvent {
+                code,
+                extended,
+                pressed,
+                ascii: None,
+            });
+        }
+        if extended && code == 0x37 {
+            self.print_screen = true; // break sequence starts
+        }
         if !extended {
             match code {
-                0x2A | 0x36 => self.shift = pressed, // left/right shift
-                0x3A if pressed => self.caps_lock = !self.caps_lock,
+                0x2A => self.shift_left = pressed,
+                0x36 => self.shift_right = pressed,
+                0x3A => {
+                    // Toggle once per physical press; typematic
+                    // repeats arrive as extra makes with no break.
+                    if pressed && !self.caps_held {
+                        self.caps_lock = !self.caps_lock;
+                    }
+                    self.caps_held = pressed;
+                }
                 _ => {}
             }
         }
+        let shift = self.shift_left || self.shift_right;
         let ascii = if pressed && !extended {
-            decode_ascii(code, self.shift, self.caps_lock)
+            decode_ascii(code, shift, self.caps_lock)
         } else {
             None
         };
@@ -175,7 +226,7 @@ impl<const N: usize> ScancodeRing<N> {
 
     pub fn push(&mut self, byte: u8) {
         if self.len == N {
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
         self.buf[self.tail] = byte;
@@ -267,5 +318,63 @@ mod tests {
         assert_eq!(ring.pop(), Some(5));
         assert_eq!(ring.pop(), None);
         assert!(ring.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn both_shifts_and_caps_repeat() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x2A);
+        d.feed(0x36);
+        d.feed(0xAA); // L+R down, L up: still shifted
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'A'));
+        d.feed(0xB6);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+        // Typematic caps repeats (make without break) toggle once.
+        d.feed(0x3A);
+        d.feed(0x3A);
+        d.feed(0x3A);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'A'));
+        d.feed(0xBA);
+        d.feed(0x3A);
+        d.feed(0xBA);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+    #[test]
+    fn pause_sequence_and_overrun_swallowed() {
+        let mut d = ScancodeDecoder::new();
+        for b in [0xE1u8, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(d.feed(b), None);
+        }
+        assert_eq!(d.feed(0x00), None);
+        assert_eq!(d.feed(0xFF), None);
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+    #[test]
+    fn zero_capacity_ring() {
+        let mut r = ScancodeRing::<0>::new();
+        r.push(1);
+        assert_eq!(r.dropped, 1);
+        assert_eq!(r.pop(), None);
+    }
+    #[test]
+    fn print_screen_fake_shifts_do_not_shift() {
+        let mut d = ScancodeDecoder::new();
+        // Make: E0 2A E0 37; break: E0 B7 E0 AA.
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x2A), None);
+        assert_eq!(d.feed(0xE0), None);
+        let ev = d.feed(0x37).unwrap();
+        assert!(ev.extended && ev.pressed && ev.code == 0x37);
+        assert_eq!(d.feed(0xE0), None);
+        let ev = d.feed(0xB7).unwrap();
+        assert!(ev.extended && !ev.pressed);
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0xAA), None);
+        // No phantom shift left behind.
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
     }
 }
