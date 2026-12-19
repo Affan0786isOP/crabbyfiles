@@ -1331,6 +1331,9 @@ impl App {
         if self.settings_dlg.is_some() || self.confirm_delete.is_some() {
             return;
         }
+        if self.network.job.is_some() || self.network.confirm_delete.is_some() {
+            return;
+        }
         if self.properties_wheel(delta_y) {
             return;
         }
@@ -4254,6 +4257,10 @@ impl App {
         // Archive compress/extract progress dialog: modal while
         // its worker runs, above everything it blocks.
         self.draw_archive_job(p, text, w, h);
+        // Network delete confirmation, then the network job
+        // progress dialog: modal while its worker runs.
+        self.draw_network_confirm_delete(p, text, w, h);
+        self.draw_network_job(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -4280,6 +4287,12 @@ impl App {
     ) -> Option<bool> {
         if self.archive_job_key(key) {
             return Some(false);
+        }
+        if self.network_job_key(key) {
+            return Some(false);
+        }
+        if self.network.confirm_delete.is_some() {
+            return self.network_key(key, mods);
         }
         if self.file_tools_key(key) {
             return Some(false);
@@ -4589,6 +4602,12 @@ impl App {
         if self.archive_job_text() {
             return true;
         }
+        if self.network_job_text() {
+            return true;
+        }
+        if self.network.confirm_delete.is_some() {
+            return true;
+        }
         if self.archive_prompt_text(s) {
             return true;
         }
@@ -4679,6 +4698,12 @@ impl App {
     ) -> bool {
         if self.archive_job_click(x, y, w, h) {
             return true;
+        }
+        if self.network_job_click(x, y, w, h) {
+            return true;
+        }
+        if self.network.confirm_delete.is_some() {
+            return self.network_click(x, y, w, h);
         }
         if self.archive_prompt_click(x, y, w, h) {
             return true;

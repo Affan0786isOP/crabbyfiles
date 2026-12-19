@@ -1176,6 +1176,40 @@ where
 /// track. An unknown total (0) draws an indeterminate
 /// sweeping segment driven by elapsed time.
 #[allow(clippy::too_many_arguments)]
+/// Split a dialog hint into at most two lines that fit
+/// `max_w` (word wrap; the second line is ellipsized by the
+/// caller's fit if still too long). Hints state cancellation
+/// limits, so truncating them to one line would hide the
+/// limit the dialog exists to state.
+pub(crate) fn wrap_two_lines(
+    text: &TextRenderer,
+    s: &str,
+    size: f32,
+    max_w: f32,
+) -> (String, String) {
+    if text.width(s, size) <= max_w {
+        return (s.to_string(), String::new());
+    }
+    let mut first = String::new();
+    let mut rest = String::new();
+    for word in s.split_whitespace() {
+        if rest.is_empty()
+            && (first.is_empty() || text.width(&format!("{first} {word}"), size) <= max_w)
+        {
+            if !first.is_empty() {
+                first.push(' ');
+            }
+            first.push_str(word);
+        } else {
+            if !rest.is_empty() {
+                rest.push(' ');
+            }
+            rest.push_str(word);
+        }
+    }
+    (first, rest)
+}
+
 pub(crate) fn draw_job_progress(
     p: &mut Painter,
     text: &TextRenderer,
@@ -3242,9 +3276,62 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                         .checked_sub(Duration::from_secs(12))
                         .unwrap_or_else(Instant::now),
                 ),
-                compress: true,
+                kind: crate::archive_ui::ArchiveJobKind::Compress,
                 pending: None,
                 prompt: None,
+            });
+        }
+        "archive-opening" => {
+            // Archive-open progress dialog mid-decode: seeded
+            // worker state (no thread), deterministic per theme.
+            app.archive.job = Some(crate::archive_ui::ArchiveJobDlg {
+                title: i18n::t("archive.opening_title"),
+                detail: "Projects.7z".to_string(),
+                worker: JobWorker::seeded(
+                    38 * 1024 * 1024,
+                    96 * 1024 * 1024,
+                    Instant::now()
+                        .checked_sub(Duration::from_secs(4))
+                        .unwrap_or_else(Instant::now),
+                ),
+                kind: crate::archive_ui::ArchiveJobKind::Open,
+                pending: None,
+                prompt: None,
+            });
+        }
+        "network-job" => {
+            // Network download progress dialog over the FTP
+            // listing snapshot: seeded worker state (no thread)
+            // over the live mock session's listing.
+            app.seed_network_ftp_scene();
+            if let Some(session) = app.network.session.take() {
+                let snapshot = crate::network::RemoteListingSnapshot::of(&session);
+                app.network.job = Some(crate::network::NetworkJobDlg {
+                    title: i18n::t("net.downloading_title"),
+                    detail: "Photos".to_string(),
+                    hint: i18n::t("net.job_hint"),
+                    worker: JobWorker::seeded(
+                        37,
+                        0,
+                        Instant::now()
+                            .checked_sub(Duration::from_secs(9))
+                            .unwrap_or_else(Instant::now),
+                    ),
+                    unit: ProgressUnit::Files,
+                    snapshot: Some(snapshot),
+                    abandoned: false,
+                });
+            }
+        }
+        "network-delete-confirm" => {
+            // Remote-delete confirmation over the FTP listing
+            // (folder selected, permanent-delete warning).
+            app.seed_network_ftp_scene();
+            app.network.confirm_delete = Some(crate::network::PendingRemoteDelete {
+                rel: "pub/Photos".to_string(),
+                name: "Photos".to_string(),
+                is_dir: true,
+                is_symlink: false,
             });
         }
         "details-columns" => {
@@ -3301,6 +3388,7 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             let zip_path = dir.join("demo.zip");
             let _ = std::fs::write(&zip_path, &bytes);
             app.try_open_archive(&zip_path);
+            app.wait_archive_job();
             if let Some(idx) = app
                 .archive
                 .session
@@ -3312,10 +3400,12 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                     session.anchor = Some(idx);
                 }
                 app.archive_open_row(idx);
+                app.wait_archive_job();
             }
             if scene == "archive-password-error" {
                 app.archive_prompt_text("wrong-password");
                 app.submit_archive_prompt();
+                app.wait_archive_job();
             }
         }
         "empty-folder" => {
