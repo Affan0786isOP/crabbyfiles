@@ -14,7 +14,8 @@
 //! ourselves — QEMU/OVMF verifies the xAPIC MMIO path.
 
 use crabby_kernel_core::acpi::{
-    parse_fadt, parse_hpet, parse_rsdp, parse_sdt, xsdt_entry, xsdt_entry_count, Fadt, Hpet,
+    parse_fadt, parse_hpet, parse_rsdp, parse_sdt, rsdt_entry, rsdt_entry_count, xsdt_entry,
+    xsdt_entry_count, Fadt, Hpet,
 };
 use crabby_kernel_core::apic::{
     ioapic_redir_entry, lapic_reg, lvt_timer_value, parse_madt, svr_value, timer_divide_value,
@@ -144,34 +145,37 @@ fn find_in_sdt(
     }
     let parsed = parse_sdt(bytes).ok()?;
     // Stream every entry (no 64 cap): MADT as the 65th table
-    // must still be found.
-    let entry_size = if is_xsdt { 8 } else { 4 };
+    // must still be found. Both walks go through the core
+    // entry readers, so a partial trailing entry or a
+    // zero/misaligned entry is malformed/filtered the same
+    // way for RSDT as for XSDT.
     let count = if is_xsdt {
         xsdt_entry_count(&parsed)
     } else {
-        (len - 36) / 4
+        rsdt_entry_count(&parsed)
     };
     for i in 0..count {
-        let addr = if is_xsdt {
-            match xsdt_entry(bytes, i) {
-                Some(a) => a,
-                None => continue,
-            }
+        let addr = match if is_xsdt {
+            xsdt_entry(bytes, i)
         } else {
-            let off = 36 + i * entry_size;
-            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u64
+            rsdt_entry(bytes, i)
+        } {
+            Some(a) => a,
+            None => continue,
         };
-        if addr == 0 || addr % 4 != 0 {
-            continue;
-        }
         let header = unsafe { core::slice::from_raw_parts(addr as *const u8, 36) };
         if &header[0..4] != signature {
             continue;
         }
-        // Bad length on a matching table: keep looking, another
-        // copy may be valid.
+        // Bad length or checksum on a matching table: keep
+        // looking, another copy may be valid. Returning the
+        // corrupt first copy would report a present table as
+        // NOT FOUND when the caller's parser refuses it.
         if let Some(tlen) = table_len_ok(addr) {
-            return Some((addr, tlen));
+            let table = unsafe { core::slice::from_raw_parts(addr as *const u8, tlen) };
+            if parse_sdt(table).is_ok() {
+                return Some((addr, tlen));
+            }
         }
     }
     None
