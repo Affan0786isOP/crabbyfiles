@@ -188,9 +188,34 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
         // Only the real set header carries the creation time; a
         // stray "creation time:" inside another field must not
         // flush/relabel the copy being read.
+        // A new set header ends the previous set: flush its
+        // copy and clear its creation time, or a set whose
+        // creation line is missing inherits the previous
+        // set's time and verifies with the wrong date.
+        if line.starts_with("Contents of shadow copy set ID:") {
+            if shadow_id.is_some() {
+                flush(&mut points, &creation, &shadow_id, &original_volume, kind);
+                shadow_id = None;
+                original_volume = None;
+                seen_volume = false;
+                kind = SnapshotKind::Unknown;
+                seen_type = false;
+            }
+            creation = None;
+            creation_conflict = false;
+            continue;
+        }
         let creation_rest = line
             .strip_prefix("Contained ")
             .and_then(|r| r.split_once(" shadow copies at creation time:"))
+            .filter(|(count, _)| {
+                // "Contained <n> shadow copies": n is a plain
+                // positive count, not free text.
+                !count.is_empty()
+                    && count.len() <= 6
+                    && count.bytes().all(|b| b.is_ascii_digit())
+                    && count.parse::<u32>().map(|n| n >= 1).unwrap_or(false)
+            })
             .map(|(_, rest)| rest);
         if let Some(rest) = creation_rest {
             // A new set's creation time arrives before its Shadow
@@ -306,9 +331,15 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             // A WinRE location ends in Recovery\\WindowsRE; any
             // other path is not a recovery store to report.
             let lower = v.to_ascii_lowercase();
-            let parsed = if !v.is_empty()
+            let vb = v.as_bytes();
+            let absolute =
+                (vb.len() >= 3 && vb[0].is_ascii_alphabetic() && vb[1] == b':' && vb[2] == b'\\')
+                    || lower.starts_with("\\\\?\\")
+                    || lower.starts_with("\\\\");
+            let parsed = if absolute
                 && v.len() <= 512
                 && !v.chars().any(|c| c.is_control())
+                && !v.split(['\\', '/']).any(|part| part == ".." || part == ".")
                 && (lower.ends_with("\\recovery\\windowsre")
                     || lower.ends_with("/recovery/windowsre"))
             {
@@ -394,7 +425,14 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
         && dest
             .mount_point
             .as_deref()
-            .map(|m| m.starts_with("/Volumes/") && m.len() > "/Volumes/".len())
+            .map(|m| {
+                m.starts_with("/Volumes/")
+                    && m.len() > "/Volumes/".len()
+                    && !m.ends_with('/')
+                    && m.split('/')
+                        .skip(1)
+                        .all(|part| !part.is_empty() && part != "." && part != "..")
+            })
             .unwrap_or(false)
         && dest.id.as_deref().map(is_guid).unwrap_or(false);
     dest
@@ -421,7 +459,10 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         // a backup, however well-formed its leaf looks.
         if !path.starts_with("/Volumes/")
             || path.chars().any(|c| c.is_control())
-            || path.split('/').any(|part| part == ".." || part == ".")
+            || path
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || part == ".." || part == ".")
         {
             continue;
         }
@@ -912,8 +953,7 @@ mod hostile_audit_tests {
         assert!(pts[0].created_unix.is_some());
         // WinRE location must be a WindowsRE path.
         assert_eq!(
-            parse_reagentc_info("Windows RE location:       C:\\evil\\payload\n")
-                .winre_location,
+            parse_reagentc_info("Windows RE location:       C:\\evil\\payload\n").winre_location,
             None
         );
         // Destination needs Kind + /Volumes mount; .backup tree
@@ -926,11 +966,45 @@ mod hostile_audit_tests {
             "Name : Backup\nKind : Local\nMount Point : /tmp/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n"
         )
         .configured);
-        assert!(
-            parse_tmutil_listbackups("/tmp/Backup/2026-12-15-101500.backup\n").is_empty()
-        );
+        assert!(parse_tmutil_listbackups("/tmp/Backup/2026-12-15-101500.backup\n").is_empty());
         assert_eq!(
             parse_tmutil_listbackups("/Volumes/Backup/2026-12-15-101500.backup\n").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn set_header_and_count_and_paths_strict() {
+        // A new set header without its own creation line must
+        // not inherit the previous set's time (verified with a
+        // wrong date), and a non-numeric/zero contained count
+        // is not a set header at all.
+        let text = "Contents of shadow copy set ID: {11111111-2222-3333-4444-555555555555}\nContained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nType: ClientAccessible\nContents of shadow copy set ID: {22222222-3333-4444-5555-666666666666}\nShadow Copy ID: {BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF}\nType: ClientAccessible\n";
+        let pts = parse_vssadmin_shadows(text);
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[1].created_unix, None, "no inherited time");
+        assert!(!pts[1].verified);
+        for bad in ["Contained 0 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nType: ClientAccessible\n",
+                    "Contained banana shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nType: ClientAccessible\n"] {
+            let pts = parse_vssadmin_shadows(bad);
+            assert!(pts.iter().all(|p| !p.verified), "{bad}");
+        }
+        // Relative/traversal WinRE and Time Machine paths are
+        // not stores, however well-formed the tail looks.
+        assert_eq!(
+            parse_reagentc_info("Windows RE location: evil\\Recovery\\WindowsRE\n").winre_location,
+            None
+        );
+        assert!(!parse_tmutil_destinationinfo(
+            "Name : B\nKind : Local\nMount Point : /Volumes/../tmp/B\nID : 12345678-1234-1234-1234-1234567890AB\n"
+        )
+        .configured);
+        // Empty path components do not mint a second backup.
+        assert_eq!(
+            parse_tmutil_listbackups(
+                "/Volumes/B/2026-12-15-101500.backup\n/Volumes/B//2026-12-15-101500.backup\n"
+            )
+            .len(),
             1
         );
     }
