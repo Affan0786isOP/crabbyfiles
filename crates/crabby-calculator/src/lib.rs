@@ -110,6 +110,15 @@
 //! transforms, MCMC (Metropolis, HMC, Gibbs, ESS/R-hat
 //! diagnostics), and proximal convex optimisation
 //! (simplex/ball projections, ISTA/FISTA/ADMM lasso).
+//! Leap-16 adds `leap16`: all complex polynomial roots at
+//! once (Durand-Kerner / Aberth-Ehrlich), a general two-phase
+//! simplex LP solver (equality/`>=` constraints, free
+//! variables, Bland's rule, duals), B-spline curves (de Boor,
+//! knot insertion, splitting), bootstrap particle filters
+//! (random-walk / nonlinear-growth / CV tracking),
+//! Gaussian-process regression (ARD kernels, marginal
+//! likelihood, leave-one-out), and quasi-Monte Carlo (Halton /
+//! Hammersley / Latin hypercube, discrepancy measures).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -128,6 +137,7 @@ pub mod leap12;
 pub mod leap13;
 pub mod leap14;
 pub mod leap15;
+pub mod leap16;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -376,4 +386,21 @@ pub use leap15::{
     MAX_AFFINE_TERMS, MAX_CONVEX_DIM, MAX_CONVEX_ITERATIONS, MAX_EC_COUNT_PRIME, MAX_EC_SEARCH,
     MAX_ENUM_DIM, MAX_ENUM_NODES, MAX_LATTICE_DIM, MAX_LATTICE_ENTRY, MAX_MCMC_DIM,
     MAX_MCMC_SAMPLES, MAX_NTT_LEN, MAX_TRANSFORM_LEN, NTT_MODULUS,
+};
+
+pub use leap16::{
+    aberth_roots, cpoly_cauchy_bound, cpoly_derivative, cpoly_eval, cpoly_from_roots,
+    durand_kerner_roots, gp_grid_search, gp_kernel_value, halton_points, hammersley_points,
+    l2_discrepancy, latin_hypercube, lp_is_feasible, lp_objective_value, normalize_log_weights,
+    particle_effective_sample_size, particle_filter_cv_tracking, particle_filter_nonlinear_growth,
+    particle_filter_random_walk, qmc_gaussian_expectation, qmc_integrate_box,
+    qmc_integrate_replicated, radical_inverse, real_parts_of_roots, real_poly_complex_roots,
+    solve_general_lp, star_discrepancy_1d, stratified_resample, systematic_resample,
+    van_der_corput, vieta_max_error, weighted_mean_variance, BSpline, ComplexRootSet,
+    GaussianProcess, GeneralLp, GeneralLpStatus, GpHyper, GpKernel, LpConstraint, LpSense,
+    ParticleEstimate, QmcMethod, TrackingEstimate, TwoPhaseLpSolution, MAX_BSPLINE_CONTROL,
+    MAX_BSPLINE_DEGREE, MAX_BSPLINE_SAMPLES, MAX_COMPLEX_ROOT_DEGREE, MAX_GP_DIM, MAX_GP_GRID,
+    MAX_GP_POINTS, MAX_GP_PREDICT, MAX_LP_CONSTRAINTS, MAX_LP_ITERATIONS, MAX_LP_VARIABLES,
+    MAX_PARTICLES, MAX_PF_OBSERVATIONS, MAX_QMC_DIM, MAX_QMC_POINTS, MAX_QMC_REPLICATES,
+    MAX_ROOT_ITERATIONS,
 };
