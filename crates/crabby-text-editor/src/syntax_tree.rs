@@ -201,6 +201,10 @@ impl Node {
         best
     }
     fn shift(&mut self, delta: isize) {
+        // Iterative: a forged (pub-field) tree may be arbitrarily
+        // deep, and recursion would overflow the stack. Callers
+        // validate first, so depth here is already capped; the
+        // explicit stack keeps even an unvalidated shift safe.
         let adj = |v: usize| -> usize {
             if delta >= 0 {
                 v.saturating_add(delta as usize)
@@ -208,30 +212,63 @@ impl Node {
                 v.saturating_sub(delta.unsigned_abs())
             }
         };
-        self.start = adj(self.start);
-        self.end = adj(self.end);
-        for c in &mut self.children {
-            c.shift(delta);
+        let mut stack: Vec<&mut Node> = vec![self];
+        while let Some(n) = stack.pop() {
+            n.start = adj(n.start);
+            n.end = adj(n.end);
+            for c in &mut n.children {
+                stack.push(c);
+            }
         }
     }
     /// Verify children partition `[start, end)` with no gaps/overlaps.
+    /// Iterative and depth/node-count capped, so a forged tree with
+    /// pub-field children cannot overflow the stack or run unbounded.
     pub fn validate(&self) -> Result<(), String> {
-        if self.end < self.start {
-            return Err(format!("node {}..{} inverted", self.start, self.end));
-        }
-        let mut cursor = self.start;
-        for c in &self.children {
-            if c.start != cursor {
-                return Err(format!("gap/overlap at {} (expected {})", c.start, cursor));
+        // Parser trees nest at most MAX_DEPTH groups plus leaves.
+        const MAX_VALIDATE_DEPTH: usize = MAX_DEPTH + 16;
+        let mut count = 0usize;
+        let mut stack: Vec<(&Node, usize)> = vec![(self, 0)];
+        while let Some((node, depth)) = stack.pop() {
+            count += 1;
+            // Parser punctuation children are not bump-counted, so a
+            // legit tree can hold a few times MAX_NODES nodes; the
+            // cap here only bounds forged-tree validation work.
+            if count > MAX_NODES.saturating_mul(4) {
+                return Err("tree node count exceeds cap".to_string());
             }
-            c.validate()?;
-            cursor = c.end;
-        }
-        if !self.children.is_empty() && cursor != self.end {
-            return Err(format!(
-                "children end at {cursor}, node ends at {}",
-                self.end
-            ));
+            if depth > MAX_VALIDATE_DEPTH {
+                return Err("tree depth exceeds cap".to_string());
+            }
+            if node.end < node.start {
+                return Err(format!("node {}..{} inverted", node.start, node.end));
+            }
+            if node.end > MAX_INPUT_BYTES {
+                return Err(format!(
+                    "node {}..{} exceeds input cap",
+                    node.start, node.end
+                ));
+            }
+            let mut cursor = node.start;
+            for c in &node.children {
+                if c.start != cursor {
+                    return Err(format!("gap/overlap at {} (expected {})", c.start, cursor));
+                }
+                if c.end < c.start || c.end > node.end {
+                    return Err(format!(
+                        "child {}..{} outside parent {}..{}",
+                        c.start, c.end, node.start, node.end
+                    ));
+                }
+                cursor = c.end;
+                stack.push((c, depth + 1));
+            }
+            if !node.children.is_empty() && cursor != node.end {
+                return Err(format!(
+                    "children end at {cursor}, node ends at {}",
+                    node.end
+                ));
+            }
         }
         Ok(())
     }
@@ -440,15 +477,19 @@ impl<'a> Parser<'a> {
                 // Nested block comments (Rust-style).
                 let mut i = pos + 2;
                 let mut nest = 1usize;
+                // Compare bytes, never `&text[i..i + 2]`: slicing at
+                // a byte offset inside a multi-byte char (e.g. the
+                // 3-byte €) panics. Delimiter bytes cannot occur
+                // inside a multi-byte UTF-8 sequence.
                 while i + 1 < self.bytes.len() && nest > 0 {
-                    if &self.text[i..i + 2] == "/*" {
+                    if self.bytes[i] == b'/' && self.bytes[i + 1] == b'*' {
                         nest += 1;
                         i += 2;
-                    } else if &self.text[i..i + 2] == "*/" {
+                    } else if self.bytes[i] == b'*' && self.bytes[i + 1] == b'/' {
                         nest -= 1;
                         i += 2;
                     } else {
-                        i += self.ch(i).map(|c| c.len_utf8()).unwrap_or(1);
+                        i += 1;
                     }
                 }
                 if nest > 0 {
@@ -595,7 +636,8 @@ impl Tree {
         let byte = byte.min(self.text_len.saturating_sub(1));
         let mut path = Vec::new();
         let mut node = &self.root;
-        loop {
+        // Depth-capped: a forged tree may nest unboundedly.
+        while path.len() <= MAX_DEPTH + 16 {
             let idx = node
                 .children
                 .iter()
@@ -775,6 +817,28 @@ impl Tree {
                 new_text.len()
             ));
         }
+        if !new_text.is_char_boundary(edit.start) || !new_text.is_char_boundary(edit.new_end) {
+            return Err("edit range is not on char boundaries in new text".to_string());
+        }
+        // `Tree`/`Node` fields are pub, so `self` may be forged:
+        // child offsets could lie outside the text, overlap, or nest
+        // unboundedly, and slicing/cloning/shifting them could panic
+        // or overflow. Validate partition, ranges and depth before
+        // touching any child; a forged tree falls back to full parse.
+        let forged = self.text_len > MAX_INPUT_BYTES
+            || self.root.start != 0
+            || self.root.end != self.text_len
+            || self.root.validate().is_err();
+        if forged {
+            let tree = parse(new_text)?;
+            let stats = ReuseStats {
+                reused_nodes: 0,
+                reused_bytes: 0,
+                reparsed_bytes: new_text.len(),
+                total_nodes: tree.root.node_count(),
+            };
+            return Ok((tree, stats));
+        }
         let delta = new_text.len() as isize - self.text_len as isize;
         let mut children: Vec<Node> = Vec::new();
         let mut reused_nodes = 0usize;
@@ -799,7 +863,13 @@ impl Tree {
         let region_start = children.last().map(|c| c.end).unwrap_or(0);
         let region_end = after.first().map(|c| c.start).unwrap_or(new_text.len());
         let _ = damaged_start;
-        if region_start > region_end || region_end > new_text.len() {
+        if region_start > region_end
+            || region_end > new_text.len()
+            || !new_text.is_char_boundary(region_start)
+            || !new_text.is_char_boundary(region_end)
+        {
+            // Child offsets from a forged/mismatched tree may land
+            // inside a multi-byte char; slicing there would panic.
             // Fall back to a full parse rather than risk corruption.
             let tree = parse(new_text)?;
             let stats = ReuseStats {
@@ -1087,6 +1157,100 @@ mod tests {
         assert_eq!(t.stats().nodes, 1);
         assert!(t.is_lossless(""));
         assert_eq!(t.node_at(0).kind, NodeKind::Root);
+    }
+
+    #[test]
+    fn block_comment_non_ascii_does_not_panic() {
+        // Regression: `&text[i..i + 2]` panicked inside 3-byte chars.
+        for text in ["/* é */ let x = 1;", "/* € */ let x = 1;", "/* 🎉 */ x"] {
+            let t = parse(text).unwrap();
+            assert_eq!(t.stats().comments, 1, "{text}");
+            assert!(t.is_lossless(text), "{text}");
+            t.root.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn forged_tree_apply_edit_falls_back_not_panics() {
+        // Child range far outside the root/text (pub fields).
+        let forged = Tree {
+            root: Node {
+                kind: NodeKind::Root,
+                start: 0,
+                end: 3,
+                children: vec![Node::leaf(NodeKind::Identifier, 0, 100)],
+                has_error: false,
+            },
+            text_len: 3,
+            version: 1,
+        };
+        assert!(forged.root.validate().is_err());
+        let (t, stats) = forged
+            .apply_edit(
+                Edit {
+                    start: 3,
+                    old_end: 3,
+                    new_end: 4,
+                },
+                "abcx",
+            )
+            .unwrap();
+        assert!(t.is_lossless("abcx"));
+        assert_eq!(stats.reused_nodes, 0);
+
+        // Partition-valid but child offsets split a multi-byte char.
+        let split = Tree {
+            root: Node {
+                kind: NodeKind::Root,
+                start: 0,
+                end: 3,
+                children: vec![
+                    Node::leaf(NodeKind::Identifier, 0, 1),
+                    Node::leaf(NodeKind::Identifier, 1, 3),
+                ],
+                has_error: false,
+            },
+            text_len: 3,
+            version: 1,
+        };
+        let (t, _) = split
+            .apply_edit(
+                Edit {
+                    start: 0,
+                    old_end: 0,
+                    new_end: 1,
+                },
+                "zéx",
+            )
+            .unwrap();
+        assert!(t.is_lossless("zéx"));
+        t.root.validate().unwrap();
+    }
+
+    #[test]
+    fn forged_deep_tree_validate_capped() {
+        // 1_000-deep forged nesting: validate must error iteratively,
+        // not overflow the stack recursing.
+        let mut node = Node::leaf(NodeKind::Identifier, 0, 1);
+        for _ in 0..1_000 {
+            node = Node {
+                kind: NodeKind::Block,
+                start: 0,
+                end: 1,
+                children: vec![node],
+                has_error: false,
+            };
+        }
+        assert!(node.validate().is_err());
+        // Gap in partition is also rejected.
+        let gap = Node {
+            kind: NodeKind::Root,
+            start: 0,
+            end: 4,
+            children: vec![Node::leaf(NodeKind::Identifier, 1, 4)],
+            has_error: false,
+        };
+        assert!(gap.validate().is_err());
     }
 
     #[test]
