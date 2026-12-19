@@ -17,7 +17,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress|bundle|rotate|timeline|shared|orchestration picks the rendered state,
+//!     backup-progress|bundle|rotate|timeline|shared|orchestration|service picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -544,6 +544,13 @@ struct App {
     orch_simulate: bool,
     orch_pending_run: Option<String>,
     orch_note: String,
+    /// OS service plan dialog (Leap-31 GUI wiring of the
+    /// Leap-19 planner): scheduler kind + tick interval
+    /// cycle, generated files/steps shown, nothing written
+    /// or installed from here.
+    service_dialog: bool,
+    service_kind_idx: usize,
+    service_interval_idx: usize,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -643,6 +650,9 @@ impl App {
             orch_simulate: false,
             orch_pending_run: None,
             orch_note: String::new(),
+            service_dialog: false,
+            service_kind_idx: 0,
+            service_interval_idx: 1,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -1425,6 +1435,58 @@ impl App {
             }
             return;
         }
+        if self.service_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "service-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.service_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "service-summary",
+                HitMeta::button(self.service_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = service_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "service-kind",
+                    tr(
+                        &self.locale,
+                        "service.kind",
+                        &[("kind", self.service_kind().label())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "service-interval",
+                    tr(
+                        &self.locale,
+                        "service.interval",
+                        &[("secs", &self.service_interval().to_string())],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "service-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "service-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.shared_dialog {
             let d = shared_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -1742,6 +1804,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.orchestration", &[])).access_key('o'),
         );
         self.hits.push_semantic(
+            l.service_btn,
+            "service-open",
+            HitMeta::button(tr(&self.locale, "action.service", &[])).access_key('p'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1955,6 +2022,17 @@ impl App {
                 self.orch_simulate = !self.orch_simulate;
             }
             "orch-run" => self.orch_run_action(),
+            "service-open" => self.open_service(),
+            "service-close" => {
+                self.service_dialog = false;
+                self.pending_focus = Some("service-open".into());
+            }
+            "service-kind" => {
+                self.service_kind_idx = (self.service_kind_idx + 1) % 3;
+            }
+            "service-interval" => {
+                self.service_interval_idx = (self.service_interval_idx + 1) % 4;
+            }
             "shared-open" => self.open_shared(),
             "shared-close" => {
                 self.shared_dialog = false;
@@ -2174,6 +2252,23 @@ impl App {
             match key {
                 Key::Escape => {
                     self.activate("orch-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.service_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("service-close");
                     return true;
                 }
                 Key::Tab => {
@@ -3122,6 +3217,56 @@ impl App {
         self.status = tr(&self.locale, "status.orch_open", &[]);
         self.pending_focus = Some("orch-parallel".into());
     }
+    fn service_kind(&self) -> ServiceKind {
+        match self.service_kind_idx % 3 {
+            1 => ServiceKind::LaunchdAgent,
+            2 => ServiceKind::WindowsTask,
+            _ => ServiceKind::SystemdUser,
+        }
+    }
+    fn service_interval(&self) -> u64 {
+        [60, 300, 900, 3600][self.service_interval_idx % 4]
+    }
+    fn service_lines(&self) -> Vec<String> {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crabby-backup"));
+        let jobs = self
+            .jobs_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("~/.config/crabby/backup-jobs.txt"));
+        let mut lines = vec![
+            tr(
+                &self.locale,
+                "service.exe_line",
+                &[("path", &exe.display().to_string())],
+            ),
+            tr(
+                &self.locale,
+                "service.jobs_line",
+                &[("path", &jobs.display().to_string())],
+            ),
+        ];
+        match plan_service(self.service_kind(), &exe, &jobs, self.service_interval()) {
+            Ok(plan) => {
+                for f in &plan.files {
+                    lines.push(format!("File: {}", f.path.display()));
+                }
+                for (i, step) in plan.install_steps.iter().enumerate() {
+                    lines.push(format!("Install {}. {step}", i + 1));
+                }
+                for (i, step) in plan.uninstall_steps.iter().enumerate() {
+                    lines.push(format!("Uninstall {}. {step}", i + 1));
+                }
+                lines.extend(plan.notes.iter().cloned());
+            }
+            Err(e) => lines.push(format!("Service plan refused: {e}")),
+        }
+        lines
+    }
+    fn open_service(&mut self) {
+        self.service_dialog = true;
+        self.status = tr(&self.locale, "status.service_open", &[]);
+        self.pending_focus = Some("service-kind".into());
+    }
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -3764,6 +3909,7 @@ struct Layout {
     timeline_btn: Rect,
     shared_btn: Rect,
     orch_btn: Rect,
+    service_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -3796,16 +3942,17 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        // Second button row, eight actions (Leap-30 added
-        // Orchestration): widths fit 340..1156 at 1180 wide.
-        new_job_btn: Rect::new(340.0, 448.0, 88.0, 36.0),
-        edit_job_btn: Rect::new(436.0, 448.0, 84.0, 36.0),
-        toggle_job_btn: Rect::new(528.0, 448.0, 92.0, 36.0),
-        repair_btn: Rect::new(628.0, 448.0, 96.0, 36.0),
-        timeline_btn: Rect::new(732.0, 448.0, 84.0, 36.0),
-        shared_btn: Rect::new(824.0, 448.0, 96.0, 36.0),
-        rotate_btn: Rect::new(928.0, 448.0, 84.0, 36.0),
-        orch_btn: Rect::new(1020.0, 448.0, 136.0, 36.0),
+        // Second button row, nine actions (Leap-31 added
+        // Service plan): widths fit 340..1156 at 1180 wide.
+        new_job_btn: Rect::new(340.0, 448.0, 76.0, 36.0),
+        edit_job_btn: Rect::new(424.0, 448.0, 72.0, 36.0),
+        toggle_job_btn: Rect::new(504.0, 448.0, 80.0, 36.0),
+        repair_btn: Rect::new(592.0, 448.0, 84.0, 36.0),
+        timeline_btn: Rect::new(684.0, 448.0, 76.0, 36.0),
+        shared_btn: Rect::new(768.0, 448.0, 84.0, 36.0),
+        rotate_btn: Rect::new(860.0, 448.0, 76.0, 36.0),
+        orch_btn: Rect::new(944.0, 448.0, 116.0, 36.0),
+        service_btn: Rect::new(1068.0, 448.0, 88.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -3921,6 +4068,19 @@ fn orch_button_rects(d: Rect) -> [Rect; 5] {
         Rect::new(d.x() + 152.0, y, 190.0, 36.0),
         Rect::new(d.x() + 350.0, y, 150.0, 36.0),
         Rect::new(d.right() - 216.0, y, 104.0, 36.0),
+        Rect::new(d.right() - 104.0, y, 80.0, 36.0),
+    ]
+}
+fn service_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    Rect::new((w - dw) / 2.0, (h - 500.0) / 2.0, dw, 500.0)
+}
+/// Scheduler kind / tick interval / close.
+fn service_button_rects(d: Rect) -> [Rect; 3] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 300.0, 36.0),
+        Rect::new(d.x() + 336.0, y, 150.0, 36.0),
         Rect::new(d.right() - 104.0, y, 80.0, 36.0),
     ]
 }
@@ -4233,6 +4393,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.service_btn,
+        &tr(&app.locale, "action.service", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.new_job_btn,
         &tr(&app.locale, "action.new_job", &[]),
         false,
@@ -4369,6 +4537,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.orch_dialog {
         draw_orch_dialog(app, text, &mut p, w, h);
+    }
+    if app.service_dialog {
+        draw_service_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -5068,6 +5239,83 @@ fn draw_orch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             *rect,
             &text.fit(&labels[i], 13.5, rect.width() - 12.0),
             i == 3 && app.orch_pending_run.is_some(),
+        );
+    }
+}
+
+fn draw_service_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.service_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "service.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    for (i, line) in app.service_lines().iter().take(12).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, d.width() - 48.0),
+            d.x() + 24.0,
+            d.y() + 150.0 + i as f32 * 24.0,
+            13.0,
+            pal.text,
+        );
+    }
+    let rects = service_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "service.kind",
+            &[("kind", app.service_kind().label())],
+        ),
+        tr(
+            &app.locale,
+            "service.interval",
+            &[("secs", &app.service_interval().to_string())],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            false,
         );
     }
 }
@@ -5982,6 +6230,7 @@ enum RenderState {
     Timeline,
     Shared,
     Orchestration,
+    Service,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -6003,6 +6252,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "timeline" => Some(RenderState::Timeline),
         "shared" => Some(RenderState::Shared),
         "orchestration" => Some(RenderState::Orchestration),
+        "service" => Some(RenderState::Service),
         _ => None,
     }
 }
@@ -6179,6 +6429,11 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             // so the shot shows waves + what-if lines.
             app.open_orch();
             app.orch_simulate = true;
+        }
+        RenderState::Service => {
+            // Plan only: generated systemd files/steps for
+            // the current exe + jobs file; nothing installed.
+            app.open_service();
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -8568,5 +8823,42 @@ mod gui_wiring_tests {
         assert!(!app.shared_dialog);
         assert_eq!(parse_render_state("shared"), Some(RenderState::Shared));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap31_service_plan_dialog_cycles_and_writes_nothing() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "service-open"));
+        app.activate("service-open");
+        assert!(app.service_dialog);
+        let lines = app.service_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("crabby-backup.service")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with("Install 1.")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"service-dialog"), "{ids:?}");
+        assert!(ids.contains(&"service-kind"), "{ids:?}");
+        assert!(!ids.contains(&"orch-open"), "modal: {ids:?}");
+        // Cycle scheduler + interval; plan text follows.
+        app.activate("service-kind");
+        assert_eq!(app.service_kind(), ServiceKind::LaunchdAgent);
+        assert!(app
+            .service_lines()
+            .iter()
+            .any(|l| l.contains("com.crabbyfiles.backup.plist")));
+        app.activate("service-kind");
+        assert_eq!(app.service_kind(), ServiceKind::WindowsTask);
+        app.activate("service-interval");
+        assert_eq!(app.service_interval(), 900);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.service_dialog);
+        assert_eq!(parse_render_state("service"), Some(RenderState::Service));
     }
 }

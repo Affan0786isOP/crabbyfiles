@@ -272,6 +272,15 @@ pub const KEYS: &[&str] = &[
     "orch.run_confirm",
     "a11y.orch_dialog",
     "status.orch_open",
+    "action.service",
+    "dialog.service_title",
+    "service.note",
+    "service.kind",
+    "service.interval",
+    "service.exe_line",
+    "service.jobs_line",
+    "a11y.service_dialog",
+    "status.service_open",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -631,6 +640,15 @@ const EN: &[(&str, &str)] = &[
     ("orch.run_confirm", "Confirm run tick"),
     ("a11y.orch_dialog", "Backup orchestration dialog"),
     ("status.orch_open", "Orchestration open. Plan and simulation write nothing; Esc closes."),
+    ("action.service", "Service plan..."),
+    ("dialog.service_title", "OS service plan"),
+    ("service.note", "Plan only: nothing is written, installed or run here. Review the generated files and steps, then run them deliberately yourself. Schedule times in the jobs file stay UTC."),
+    ("service.kind", "Scheduler: {kind}"),
+    ("service.interval", "Tick every {secs}s"),
+    ("service.exe_line", "Program: {path}"),
+    ("service.jobs_line", "Jobs file: {path}"),
+    ("a11y.service_dialog", "OS service plan dialog"),
+    ("status.service_open", "Service plan open. Plan only; nothing written or installed. Esc closes."),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -905,6 +923,15 @@ const ES: &[(&str, &str)] = &[
     ("orch.run_confirm", "Confirmar ejecución"),
     ("a11y.orch_dialog", "Diálogo de orquestación"),
     ("status.orch_open", "Orquestación abierta. Plan y simulación no escriben nada; Esc cierra."),
+    ("action.service", "Plan de servicio..."),
+    ("dialog.service_title", "Plan de servicio del SO"),
+    ("service.note", "Solo un plan: aquí no se escribe, instala ni ejecuta nada. Revisa los archivos y pasos generados y ejecútalos tú deliberadamente. Los horarios del archivo de trabajos siguen en UTC."),
+    ("service.kind", "Programador: {kind}"),
+    ("service.interval", "Ciclo cada {secs}s"),
+    ("service.exe_line", "Programa: {path}"),
+    ("service.jobs_line", "Archivo de trabajos: {path}"),
+    ("a11y.service_dialog", "Diálogo del plan de servicio"),
+    ("status.service_open", "Plan de servicio abierto. Solo un plan; nada escrito ni instalado. Esc cierra."),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1179,6 +1206,15 @@ const DE: &[(&str, &str)] = &[
     ("orch.run_confirm", "Lauf bestätigen"),
     ("a11y.orch_dialog", "Orchestrierungsdialog"),
     ("status.orch_open", "Orchestrierung offen. Plan und Simulation schreiben nichts; Esc schließt."),
+    ("action.service", "Dienstplan..."),
+    ("dialog.service_title", "OS-Dienstplan"),
+    ("service.note", "Nur ein Plan: Hier wird nichts geschrieben, installiert oder ausgeführt. Prüfen Sie die erzeugten Dateien und Schritte und führen Sie sie bewusst selbst aus. Zeitpläne in der Jobdatei bleiben UTC."),
+    ("service.kind", "Planer: {kind}"),
+    ("service.interval", "Takt alle {secs}s"),
+    ("service.exe_line", "Programm: {path}"),
+    ("service.jobs_line", "Jobdatei: {path}"),
+    ("a11y.service_dialog", "Dialog zum OS-Dienstplan"),
+    ("status.service_open", "Dienstplan offen. Nur ein Plan; nichts geschrieben oder installiert. Esc schließt."),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1453,6 +1489,15 @@ const FR: &[(&str, &str)] = &[
     ("orch.run_confirm", "Confirmer l'exécution"),
     ("a11y.orch_dialog", "Dialogue d'orchestration"),
     ("status.orch_open", "Orchestration ouverte. Plan et simulation n'écrivent rien ; Échap ferme."),
+    ("action.service", "Plan de service..."),
+    ("dialog.service_title", "Plan de service du système"),
+    ("service.note", "Plan uniquement : rien n'est écrit, installé ni exécuté ici. Relisez les fichiers et étapes générés, puis exécutez-les vous-même délibérément. Les horaires du fichier de tâches restent en UTC."),
+    ("service.kind", "Planificateur : {kind}"),
+    ("service.interval", "Cycle toutes les {secs}s"),
+    ("service.exe_line", "Programme : {path}"),
+    ("service.jobs_line", "Fichier de tâches : {path}"),
+    ("a11y.service_dialog", "Dialogue du plan de service"),
+    ("status.service_open", "Plan de service ouvert. Plan uniquement ; rien d'écrit ni d'installé. Échap ferme."),
 ];
 
 #[cfg(test)]

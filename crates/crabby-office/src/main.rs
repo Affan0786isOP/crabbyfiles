@@ -694,6 +694,36 @@ fn main() {
         app.insert_live_contents();
         app.show_print_preview();
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("rules") {
+        // Screenshot QA (Leap-31): CF + DV rules on the demo
+        // sheet, rules manager modal up with the first rule
+        // highlighted and delete armed.
+        app.mode = AppMode::Sheets;
+        app.ribbon_tab = 4;
+        let at = crabby_office::sheet::CellAddr::new;
+        if let Some(rule) =
+            crabby_office::sheet::CfRule::parse(">1000 fill:FFC7CE ink:9C0006", at(3, 1), at(3, 6))
+        {
+            app.sheet.add_cf_rule(rule);
+        }
+        if let Some(rule) = crabby_office::sheet::CfRule::parse("duplicate", at(0, 1), at(0, 6)) {
+            app.sheet.add_cf_rule(rule);
+        }
+        if let Some(rule) = crabby_office::sheet::DvRule::parse(
+            "list:Open,In progress,Done,Blocked",
+            at(5, 1),
+            at(5, 6),
+        ) {
+            app.sheet.add_dv_rule(rule);
+        }
+        if let Some(rule) =
+            crabby_office::sheet::DvRule::parse("whole between 100 10000", at(3, 1), at(3, 6))
+        {
+            app.sheet.add_dv_rule(rule);
+        }
+        app.begin_rules();
+        app.delete_selected_rule();
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
         app.activate("act:new");

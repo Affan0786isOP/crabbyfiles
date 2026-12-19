@@ -8,6 +8,32 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-31, chief/bos-next16)
+
+- Office: CF/DV rules manager modal (Data > Rules; every
+  conditional-formatting and data-validation rule with match
+  counts / error style / invalid total, two-step delete,
+  one undo step) and agent/bus verbs
+  `office.sheets_cf_list/apply/clear` +
+  `office.sheets_dv_list/apply/clear` (prompt spellings,
+  sensitive reads, confirmation-gated writes, bare
+  time-period CF refused without an explicit anchor).
+- Backup: OS service plan GUI modal (systemd/launchd/
+  Windows kind + tick interval, generated files and
+  install/uninstall steps, plan only) and bus registration
+  for `backup.verify_signatures`, `backup.rotation_plan`,
+  `backup.service_plan`, `backup.local_next_runs`
+  (sensitive reads; public keys only, seeds never cross).
+- Store: library integrity detail modal (bounded findings,
+  manifest-checked vs self-consistent honesty, two-step
+  reclaim, demo refuses) and agent/bus verbs
+  `store.library_audit` + `store.reclaim_library`
+  (destructive, confirmation-gated, expected-bytes binding
+  refuses a changed reclaim set; malformed state refuses).
+  Catalog 755 -> 767 measured. Batch surfaces untouched.
+  Still open: production server/signing, real-host proof,
+  batch GUI/bus surfaces.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-30, chief/bos-next15)
 
 - Office: repeated table headers in model pagination

@@ -2340,6 +2340,37 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-31 rules/service/library (2026-12-19, chief/bos-next16)
+- [x] Offline evidence (2026-12-19, cargo --offline -j1,
+      debuginfo=0): crabby-backup 269 lib + 20 bin passed;
+      crabby-office 229 lib + 3 bin passed; crabby-store
+      197 lib + 29 bin passed; crabby-agent
+      full_suite_catalog_count_is_pinned passed with catalog
+      pin 767 measured (755 base + 12 Leap-31 verbs).
+      Light/Dark/Glass renders visually read: office-rules,
+      backup-service, store-library-detail trios (office
+      seed recaptured with matching CF rule); gallery
+      recount exact: header == refs == disk == 2199
+      (Backup 69, Office 78, Store 54)
+- [ ] Office rules manager + CF/DV bus verbs: live-host bus
+      grant/confirmation for apply/clear, real pointer/
+      screen reader/high-DPI, native-speaker review of
+      es/de/fr strings, XLSX/ODS rule round-trip after
+      agent-applied rules in Excel/LibreOffice
+- [ ] Backup service plan + signing/rotation/next-runs bus
+      verbs: install generated systemd/launchd/Windows
+      task files on real hosts and prove tick cadence and
+      uninstall; live-host bus grant for the four sensitive
+      reads; real pointer/screen reader/high-DPI,
+      native-speaker review
+- [ ] Store library audit/reclaim verbs + detail modal:
+      production signed manifest and real installed set,
+      reclaim under concurrent install, symlink/race cases
+      on real filesystems; live-host bus grant/confirmation
+      for store.reclaim_library; GUI batch install/
+      uninstall dialogs and batch bus registration remain
+      owed (untouched in Leap-31)
+
 ## Backup + Office + Store Leap-30 headers/fields/print/orchestration/updates (2026-12-19, chief/bos-next15)
 - [x] Offline evidence (2026-12-19, cargo --offline -j1,
       debuginfo=0): crabby-backup 269 lib + 19 bin passed;

@@ -4542,6 +4542,58 @@ impl SemanticApp for OfficeApp {
                 "Print/PDF model preview: page setup (paper letter|a4|legal), model page count, repeated table headers, live-field and WinAnsi replacement counts with honesty lines; writes no file, contacts no printer (sensitive: document content, explicit grant)",
                 schema(&[("paper", "string", false)]),
             ),
+            desc_sensitive(
+                "office",
+                "sheets_cf_list",
+                "Conditional-formatting rules on one sheet (priority order, live match counts, bounded rows, exact total) (sensitive: document content, explicit grant)",
+                schema(&[("sheet", "integer", true)]),
+            ),
+            desc(
+                "office",
+                "sheets_cf_apply",
+                "Add a conditional-formatting rule over a range from the Data > Conditional prompt spelling (>100 fill:FFC7CE, duplicate, scale:..., time:this-month@2026-12-18; bare time periods refuse, no clock on this surface; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
+            desc(
+                "office",
+                "sheets_cf_clear",
+                "Remove conditional-formatting rules intersecting a range (empty range clears the sheet; honest 0 when nothing matched; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[("sheet", "integer", true), ("range", "string", false)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_dv_list",
+                "Data-validation rules on one sheet (error style, blank policy, invalid-cell total, bounded rows) (sensitive: document content, explicit grant)",
+                schema(&[("sheet", "integer", true)]),
+            ),
+            desc(
+                "office",
+                "sheets_dv_apply",
+                "Add a data-validation rule over a range from the Data > Validate prompt spelling (whole between 1 10, list:Red,Green, date >=2026-01-01; existing invalid cells counted, never fixed; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
+            desc(
+                "office",
+                "sheets_dv_clear",
+                "Remove data-validation rules intersecting a range (empty range clears the sheet; honest 0 when nothing matched; in-process state, model one undo step, not bus-undoable)",
+                true,
+                true,
+                schema(&[("sheet", "integer", true), ("range", "string", false)]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -4643,6 +4695,30 @@ impl SemanticApp for OfficeApp {
             "writer_refresh_fields" => A::WriterRefreshFields,
             "writer_print_preview" => A::WriterPrintPreview {
                 paper: opt_str(args, "paper").unwrap_or("").to_string(),
+            },
+            "sheets_cf_list" => A::SheetCfList {
+                sheet: idx("sheet")?,
+            },
+            "sheets_cf_apply" => A::SheetCfApply {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+            },
+            "sheets_cf_clear" => A::SheetCfClear {
+                sheet: idx("sheet")?,
+                range: opt_str(args, "range").unwrap_or("").to_string(),
+            },
+            "sheets_dv_list" => A::SheetDvList {
+                sheet: idx("sheet")?,
+            },
+            "sheets_dv_apply" => A::SheetDvApply {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+            },
+            "sheets_dv_clear" => A::SheetDvClear {
+                sheet: idx("sheet")?,
+                range: opt_str(args, "range").unwrap_or("").to_string(),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -5519,11 +5595,27 @@ mod catalog_pin_tests {
             "office.writer_print_preview",
             "backup.orchestration_simulate",
             "store.updates_report",
+            // Leap-31 BOS (755 measured on chief/bos-next15
+            // base dadfb984 + 12 = 767): office CF/DV rules
+            // x6, backup signing/service x4, store library
+            // audit/reclaim x2. Batch surfaces untouched.
+            "office.sheets_cf_list",
+            "office.sheets_cf_apply",
+            "office.sheets_cf_clear",
+            "office.sheets_dv_list",
+            "office.sheets_dv_apply",
+            "office.sheets_dv_clear",
+            "backup.verify_signatures",
+            "backup.rotation_plan",
+            "backup.service_plan",
+            "backup.local_next_runs",
+            "store.library_audit",
+            "store.reclaim_library",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 755; // Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 767; // Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

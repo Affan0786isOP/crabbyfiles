@@ -479,8 +479,8 @@ external dependencies, no telemetry):
   colour scales/data bars/icon sets/time-period rules are
   reported as warnings, not approximated), and lint findings
   for low-contrast rule styles and rules matching nothing.
-  ODS conditional formatting landed in Leap-24 (below);
-  agent/bus verbs are still owed.
+  ODS conditional formatting landed in Leap-24 (below).
+  Leap-31 wires agent/bus CF/DV rules verbs (below).
 - **Leap-21 visual/time conditional formatting**: 2/3-stop
   colour scales (min/max/num/percent/percentile/formula
   CFVO thresholds, interpolated fill in priority cascade),
@@ -501,7 +501,7 @@ external dependencies, no telemetry):
   Data > Re-anchor, which now re-anchors them with dynamic
   filters; lint names unanchored rules). ODS visual rules
   landed in Leap-24 (below); icon glyphs are bucket
-  shapes, not Excel's artwork; agent/bus verbs still owed.
+  shapes, not Excel's artwork; agent/bus verbs landed in Leap-31 (below).
 
 - **Leap-23 data validation**: whole/decimal/date/time/
   text-length comparison rules (formula operands relative
@@ -571,7 +571,7 @@ external dependencies, no telemetry):
   LibreOffice conversion dropped them, and CF/DV ranges
   past the materialisation cap keep their calcext/
   validation definition without per-cell references.
-  Agent/bus verbs still owed.
+  Agent/bus verbs landed in Leap-31 (below).
 
 - **Swoop-D regression + matrix family** (`src/regress.rs`):
   `LINEST` (multi-variable, `const`/`stats` five-row block:
@@ -634,6 +634,23 @@ external dependencies, no telemetry):
   reported not imported, and there is no external-workbook
   reference support. Verification is unit tests only; not
   opened in real Excel/LibreOffice for this leap.
+
+- **Leap-31 CF/DV rules manager + agent/bus verbs**: Data >
+  Rules opens a modal manager over every conditional-
+  formatting and data-validation rule on the active sheet
+  (CF match counts, DV error style/blank policy and invalid
+  total, Up/Down + click selection, two-step Delete with
+  the exact rule named, one undo step, honest empty state,
+  en/es/de/fr, Light/Dark/Glass opaque modal). Agent/bus
+  verbs `office.sheets_cf_list` / `sheets_cf_apply` /
+  `sheets_cf_clear` / `sheets_dv_list` / `sheets_dv_apply`
+  / `sheets_dv_clear` use the same prompt spellings as the
+  GUI (reads sensitive, writes confirmation-gated and
+  audited, bounded rows with exact totals, clear-by-range
+  or whole sheet with honest 0). Bare `time:<period>` CF
+  specs refuse on the agent surface (no clock there; an
+  explicit `@YYYY-MM-DD` anchor is required), and DV apply
+  counts existing invalid cells without fixing them.
 
 What does **not** exist — no compatibility is claimed:
 

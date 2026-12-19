@@ -160,6 +160,11 @@ pub struct OfficeApp {
     /// Export PDF writes the model PDF beside Save/Export
     /// output; no printer is ever contacted.
     pub print_panel: Option<crate::print::PrintPreview>,
+    /// Sheets rules manager (Leap-31): highlighted row over
+    /// the combined conditional-formatting + data-validation
+    /// rule list while up, plus the two-step delete arm.
+    /// Modal; deleting one rule is one undo step.
+    pub rules_panel: Option<(usize, bool)>,
 }
 
 impl OfficeApp {
@@ -218,6 +223,7 @@ impl OfficeApp {
             dv_picker: None,
             info_panel: None,
             print_panel: None,
+            rules_panel: None,
         }
     }
 
@@ -605,6 +611,8 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.rules_panel.take().is_some() {
+            self.status = self.locale.t("rules.closed").into();
         } else if self.dv_picker.take().is_some() {
             self.status = self.locale.t("dv.picker.closed").into();
         } else if self.print_panel.take().is_some() {
@@ -1142,6 +1150,113 @@ impl OfficeApp {
             self.status = self
                 .locale
                 .tf("dv.picker.refused", &[&addr.name(), &choice]);
+        }
+    }
+
+    /// Combined CF + DV rule rows for the rules manager:
+    /// (is_conditional, index within its list, label).
+    pub fn rules_rows(&self) -> Vec<(bool, usize, String)> {
+        let mut rows: Vec<(bool, usize, String)> = self
+            .sheet
+            .cf_rules
+            .iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                (
+                    true,
+                    i,
+                    format!(
+                        "{}: {} ({} matching)",
+                        self.locale.t("rules.conditional"),
+                        rule.label(),
+                        self.sheet.cf_match_count(rule)
+                    ),
+                )
+            })
+            .collect();
+        let (_, invalid) = self.sheet.dv_invalid_cells(0);
+        rows.extend(self.sheet.dv_rules.iter().enumerate().map(|(i, rule)| {
+            (
+                false,
+                i,
+                format!(
+                    "{}: {} [{}{}]",
+                    self.locale.t("rules.validation"),
+                    rule.label(),
+                    rule.error_style.token(),
+                    if i == 0 && invalid > 0 {
+                        format!(", {invalid} invalid cell(s) total")
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+        }));
+        rows
+    }
+
+    /// Data > Rules (Leap-31): modal manager over every CF
+    /// and DV rule on the active sheet. Opens even when
+    /// empty (honest empty state, delete refused).
+    pub fn begin_rules(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Rules manager is a Sheets action.".into();
+            return;
+        }
+        self.open_error = None;
+        self.sheet_edit = None;
+        let n = self.sheet.cf_rules.len() + self.sheet.dv_rules.len();
+        self.status = self.locale.tf(
+            "rules.prompt",
+            &[
+                &self.sheet.cf_rules.len().to_string(),
+                &self.sheet.dv_rules.len().to_string(),
+            ],
+        );
+        let _ = n;
+        self.rules_panel = Some((0, false));
+    }
+
+    pub fn rules_move(&mut self, delta: i32) {
+        let rows = self.rules_rows().len();
+        if let Some((highlight, armed)) = &mut self.rules_panel {
+            if rows > 0 {
+                *highlight = (*highlight as i32 + delta).rem_euclid(rows as i32) as usize;
+            }
+            *armed = false;
+        }
+    }
+
+    /// Two-step delete of the highlighted rule: first press
+    /// arms and names the exact rule, second removes it
+    /// (one undo step). Moving the highlight disarms.
+    pub fn delete_selected_rule(&mut self) {
+        let Some((highlight, armed)) = self.rules_panel else {
+            return;
+        };
+        let rows = self.rules_rows();
+        let Some((is_cf, index, label)) = rows.get(highlight).cloned() else {
+            self.status = self.locale.t("rules.empty").into();
+            return;
+        };
+        if !armed {
+            self.rules_panel = Some((highlight, true));
+            self.status = self.locale.tf("rules.delete_arm", &[&label]);
+            return;
+        }
+        let removed = if is_cf {
+            self.sheet.remove_cf_rule(index)
+        } else {
+            self.sheet.remove_dv_rule(index)
+        };
+        if removed {
+            self.dirty = true;
+            let remaining = self.sheet.cf_rules.len() + self.sheet.dv_rules.len();
+            self.rules_panel = Some((highlight.min(remaining.saturating_sub(1)), false));
+            self.status = self.locale.tf("rules.deleted", &[&label]);
+        } else {
+            self.rules_panel = Some((highlight, false));
+            self.status = self.locale.t("rules.empty").into();
         }
     }
 
@@ -1916,6 +2031,20 @@ impl OfficeApp {
         if self.info_panel.is_some() && !matches!(id, "act:info-close") {
             return;
         }
+        if self.rules_panel.is_some()
+            && !id.starts_with("rule-row:")
+            && !matches!(id, "act:rules-close" | "act:rules-delete")
+        {
+            return;
+        }
+        if let Some(n) = id.strip_prefix("rule-row:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if i < self.rules_rows().len() {
+                    self.rules_panel = Some((i, false));
+                }
+            }
+            return;
+        }
         if self.print_panel.is_some()
             && !matches!(
                 id,
@@ -2412,6 +2541,9 @@ impl OfficeApp {
             (AppMode::Sheets, "clear-validate") => self.clear_validate(),
             (AppMode::Sheets, "pivot") => self.begin_pivot(),
             (AppMode::Sheets, "dv-pick") => self.begin_dv_picker(),
+            (AppMode::Sheets, "rules") => self.begin_rules(),
+            (_, "rules-close") => self.escape(),
+            (_, "rules-delete") => self.delete_selected_rule(),
             (_, "dv-pick-close") => self.escape(),
             (AppMode::Writer, "contents") => {
                 if self.insert_contents() == 0 {
@@ -2618,7 +2750,11 @@ impl OfficeApp {
     }
 
     pub fn type_text(&mut self, s: &str) {
-        if self.lint_report.is_some() || self.dv_picker.is_some() || self.info_panel.is_some() {
+        if self.lint_report.is_some()
+            || self.dv_picker.is_some()
+            || self.info_panel.is_some()
+            || self.rules_panel.is_some()
+        {
             return;
         }
         if let Some(buf) = &mut self.open_prompt {
@@ -2703,7 +2839,11 @@ impl OfficeApp {
     }
 
     pub fn backspace(&mut self) {
-        if self.lint_report.is_some() || self.dv_picker.is_some() || self.info_panel.is_some() {
+        if self.lint_report.is_some()
+            || self.dv_picker.is_some()
+            || self.info_panel.is_some()
+            || self.rules_panel.is_some()
+        {
             return;
         }
         if let Some(buf) = &mut self.open_prompt {
@@ -2790,6 +2930,10 @@ impl OfficeApp {
     }
 
     pub fn enter(&mut self) {
+        if self.rules_panel.is_some() {
+            self.delete_selected_rule();
+            return;
+        }
         if self.dv_picker.is_some() {
             self.confirm_dv_picker(None);
             return;
@@ -2897,6 +3041,12 @@ impl OfficeApp {
     }
 
     pub fn move_selection(&mut self, dx: i32, dy: i32) {
+        if self.rules_panel.is_some() {
+            if dy != 0 {
+                self.rules_move(dy);
+            }
+            return;
+        }
         if self.dv_picker.is_some() {
             if dy != 0 {
                 self.dv_picker_move(dy);
@@ -2934,6 +3084,10 @@ impl OfficeApp {
     /// it removes the last character of the current paragraph
     /// (append-oriented editing; there is no caret selection yet).
     pub fn delete_key(&mut self) {
+        if self.rules_panel.is_some() {
+            self.delete_selected_rule();
+            return;
+        }
         match self.mode {
             AppMode::Sheets => self.action("clear-cell"),
             AppMode::Slides => {
@@ -3217,6 +3371,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:dv-pick", "Pick", "pick"),
                     b("act:pivot", "Pivot", "pivot"),
                     b("act:clear-validate", "Clear valid.", "clear-validate"),
+                    b("act:rules", "Rules", "conditional"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
@@ -7080,6 +7235,119 @@ fn draw_dv_picker_overlay(
     draw_overlay_buttons(app, text, p, card, pal, &[("act:dv-pick-close", "Cancel")]);
 }
 
+fn draw_rules_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some((highlight, armed)) = app.rules_panel else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let rows = app.rules_rows();
+    let shown = rows.len().min(10);
+    let start = if shown == 0 {
+        0
+    } else {
+        highlight.saturating_sub(shown / 2).min(rows.len() - shown)
+    };
+    let card_w = 700.0f32.min(w - 48.0);
+    let card_h = 170.0 + shown.max(1) as f32 * 34.0;
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &app.locale.tf("rules.title", &[&app.sheet.name]),
+        x,
+        card.y() + 34.0,
+        pal,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &app.locale.tf(
+                "rules.hint",
+                &[
+                    &app.sheet.cf_rules.len().to_string(),
+                    &app.sheet.dv_rules.len().to_string(),
+                ],
+            ),
+            12.5,
+            inner_w,
+        ),
+        x,
+        card.y() + 58.0,
+        12.5,
+        pal.muted,
+    );
+    if rows.is_empty() {
+        text.draw(
+            p,
+            app.locale.t("rules.empty"),
+            x,
+            card.y() + 96.0,
+            13.5,
+            pal.ink,
+        );
+    }
+    for (row, i) in (start..start + shown).enumerate() {
+        let r = Rect::new(x, card.y() + 72.0 + row as f32 * 34.0, inner_w, 30.0);
+        if i == highlight {
+            p.rounded_rect(r, 8.0, pal.hover);
+            p.border(r, 8.0, 1.4, if armed { pal.danger } else { pal.accent });
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, pal.chip);
+        }
+        text.draw(
+            p,
+            &text.fit(&rows[i].2, 13.5, inner_w - 24.0),
+            r.x() + 12.0,
+            r.center().y + 4.5,
+            13.5,
+            pal.ink,
+        );
+        app.hits.push_semantic(
+            r,
+            format!("rule-row:{i}"),
+            HitMeta::button(rows[i].2.clone())
+                .role(ui::Role::ListItem)
+                .group(app.locale.tf("rules.title", &[&app.sheet.name]))
+                .selected(i == highlight),
+        );
+    }
+    let delete_label = if armed {
+        app.locale.t("rules.delete_confirm")
+    } else {
+        app.locale.t("rules.delete")
+    };
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:rules-delete", delete_label),
+            ("act:rules-close", "Close"),
+        ],
+    );
+}
+
 fn draw_info_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -7321,6 +7589,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_open_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_lint_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_dv_picker_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_rules_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_info_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
@@ -8237,5 +8506,56 @@ mod gui_wiring_tests {
         app.type_text("Zqx");
         app.enter();
         assert!(app.deck.find("Zqx").len() >= 1);
+    }
+
+    #[test]
+    fn leap31_rules_manager_modal_two_step_delete() {
+        let mut app = OfficeApp::new(ThemeKind::Glass, AppMode::Sheets, false);
+        app.sheet.set(CellAddr::parse("B2").unwrap(), "150");
+        let lo = CellAddr::parse("B2").unwrap();
+        let hi = CellAddr::parse("B4").unwrap();
+        assert!(app
+            .sheet
+            .add_cf_rule(crate::sheet::CfRule::parse(">100", lo, hi).unwrap()));
+        assert!(app
+            .sheet
+            .add_dv_rule(crate::sheet::DvRule::parse("whole between 1 200", lo, hi).unwrap()));
+        // Data ribbon carries Rules.
+        assert!(ribbon_groups(AppMode::Sheets, 4)
+            .iter()
+            .flat_map(|g| g.buttons.iter())
+            .any(|b| b.id == "act:rules"));
+        app.activate("act:rules");
+        assert_eq!(app.rules_panel, Some((0, false)));
+        assert_eq!(app.rules_rows().len(), 2);
+        // Modal draw registers rows + buttons, opaque card.
+        let text = Text::load();
+        let mut fb = Framebuffer::new(1280, 820);
+        draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"rule-row:0"), "{ids:?}");
+        assert!(ids.contains(&"act:rules-delete"), "{ids:?}");
+        // Typing behind the modal does nothing.
+        app.type_text("sneaky");
+        assert_eq!(app.sheet.display(lo), "150");
+        // First Delete arms only; moving disarms.
+        app.delete_key();
+        assert_eq!(app.rules_panel, Some((0, true)));
+        assert_eq!(app.sheet.cf_rules.len(), 1);
+        app.move_selection(0, 1);
+        assert_eq!(app.rules_panel, Some((1, false)));
+        // Arm + confirm deletes the DV rule, one undo step.
+        app.delete_key();
+        app.delete_key();
+        assert!(app.sheet.dv_rules.is_empty());
+        assert_eq!(app.sheet.cf_rules.len(), 1);
+        assert!(app.dirty);
+        app.escape();
+        assert!(app.rules_panel.is_none());
+        // Empty manager opens honestly, delete refused.
+        let mut empty = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        empty.begin_rules();
+        empty.delete_selected_rule();
+        assert!(empty.status.contains("No conditional"), "{}", empty.status);
     }
 }

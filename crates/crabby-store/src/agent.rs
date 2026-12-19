@@ -235,6 +235,25 @@ impl BatchUninstallReport {
     }
 }
 
+/// Leap-31 library integrity audit view: exact totals with
+/// bounded finding labels (paths are withheld at this layer;
+/// labels name location/app/version/role/integrity only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryAuditView {
+    pub summary: String,
+    pub findings_total: usize,
+    pub findings: Vec<String>,
+    pub total_bytes: u64,
+    pub current_ok: usize,
+    pub reclaimable_count: usize,
+    pub reclaimable_bytes: u64,
+    pub attention_count: usize,
+    /// True when a signature-verified manifest was loaded, so
+    /// current artifacts were checked against signed entries;
+    /// false means self-consistent (marker) checks only.
+    pub manifest_checked: bool,
+}
+
 pub struct AgentApi {
     pub catalog: Catalog,
     pub store: Store,
@@ -323,6 +342,117 @@ impl AgentApi {
     /// Whether a store home is configured (approver display).
     pub fn has_store_home(&self) -> bool {
         self.store_home.is_some()
+    }
+
+    /// Persisted state for library verbs: malformed state
+    /// refuses (never audit/reclaim against a guess), a
+    /// missing state file is an empty installed set.
+    fn library_state(
+        &mut self,
+        action: &str,
+        now: i64,
+    ) -> Result<(PathBuf, crate::state::StoreState), String> {
+        let Some(home) = self.store_home.clone() else {
+            let detail = "refused: no store home configured by host".to_string();
+            self.log(now, action, detail.clone(), false, "no state changed");
+            return Err(detail);
+        };
+        match load_state(&home) {
+            Ok(state) => Ok((home, state.unwrap_or_default())),
+            Err(e) => {
+                let detail = format!(
+                    "refused: store state is malformed ({e}); fix it before library audit/reclaim"
+                );
+                self.log(now, action, detail.clone(), false, "no state changed");
+                Err(detail)
+            }
+        }
+    }
+
+    /// Library integrity audit (Leap-31): classify every
+    /// installed/staged artifact against persisted state and,
+    /// when loaded, the signature-verified manifest.
+    /// Read-only and audited; deletes nothing. Without a
+    /// verified manifest the verdict is self-consistent only
+    /// and the view says so (`manifest_checked` false).
+    pub fn library_audit(&mut self, now: i64) -> Result<LibraryAuditView, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "library_audit",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, state) = self.library_state("library_audit", now)?;
+        let audit = crate::library::audit_library(&home, &state, self.verified_manifest.as_ref());
+        let view = LibraryAuditView {
+            summary: audit.summary(),
+            findings_total: audit.findings.len(),
+            findings: audit.findings.iter().take(200).map(|f| f.label()).collect(),
+            total_bytes: audit.total_bytes,
+            current_ok: audit.current_count(),
+            reclaimable_count: audit.reclaimable_count(),
+            reclaimable_bytes: audit.reclaimable_bytes,
+            attention_count: audit.attention_count(),
+            manifest_checked: self.verified_manifest.is_some(),
+        };
+        self.log(
+            now,
+            "library_audit",
+            view.summary.clone(),
+            view.attention_count == 0,
+            "read-only; nothing deleted",
+        );
+        Ok(view)
+    }
+
+    /// Safe space reclaim (Leap-31): remove only superseded /
+    /// orphan / redundant / unusable artifacts (artifact +
+    /// marker), re-audited from disk at execute time. The
+    /// current install, unknown files and symlinks are never
+    /// removed. Control + confirmation; when
+    /// `expected_reclaimable_bytes` is given and the fresh
+    /// audit disagrees, refuse so an approval cannot launder
+    /// a changed reclaim set.
+    pub fn reclaim_library(
+        &mut self,
+        confirmed: bool,
+        expected_reclaimable_bytes: Option<u64>,
+        now: i64,
+    ) -> Result<crate::library::ReclaimReport, String> {
+        self.gate("reclaim_library", confirmed, now)?;
+        let (home, state) = self.library_state("reclaim_library", now)?;
+        if let Some(expected) = expected_reclaimable_bytes {
+            let audit =
+                crate::library::audit_library(&home, &state, self.verified_manifest.as_ref());
+            if audit.reclaimable_bytes != expected {
+                let detail = format!(
+                    "refused: reclaimable bytes changed since approval (expected {expected}, now {}); re-audit and re-approve",
+                    audit.reclaimable_bytes
+                );
+                self.log(
+                    now,
+                    "reclaim_library",
+                    detail.clone(),
+                    false,
+                    "nothing deleted",
+                );
+                return Err(detail);
+            }
+        }
+        let report =
+            crate::library::reclaim_library(&home, &state, self.verified_manifest.as_ref());
+        self.log(
+            now,
+            "reclaim_library",
+            report.summary(),
+            report.failures.is_empty(),
+            "current installs and unknown files kept; reinstall to undo",
+        );
+        Ok(report)
     }
 
     /// Re-read persisted installed state into the in-memory
@@ -1775,6 +1905,24 @@ impl AgentApi {
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            mk(
+                "library_audit",
+                "Installed-library integrity audit: current/superseded/orphan/staged classification, reclaimable and attention counts; deletes nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "reclaim_library",
+                "Remove superseded/orphan/redundant/unusable artifacts only (re-audited; current install, unknown files and symlinks kept; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
             ),
             mk(
                 "load_manifest",
@@ -4430,6 +4578,56 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("partial staged-rollout wave"), "{err}");
         assert!(!dir.join("install").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap31_library_audit_reclaim_facade_gates() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-agent-library-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            require_confirmation: true,
+        };
+        // No home: both refuse honestly.
+        let mut api = AgentApi::new(None, "stable", perms);
+        assert!(api
+            .library_audit(100)
+            .unwrap_err()
+            .contains("no store home"));
+        assert!(api
+            .reclaim_library(true, None, 100)
+            .unwrap_err()
+            .contains("no store home"));
+        // Empty home audits clean; reclaim is a no-op.
+        let mut api = AgentApi::new(None, "stable", perms).with_store_home(dir.clone());
+        let view = api.library_audit(100).unwrap();
+        assert_eq!(view.findings_total, 0);
+        assert_eq!(view.reclaimable_bytes, 0);
+        assert!(!view.manifest_checked);
+        // Unconfirmed reclaim refuses; expected-bytes mismatch
+        // refuses (approval cannot launder a changed set).
+        assert!(api.reclaim_library(false, None, 101).is_err());
+        assert!(api
+            .reclaim_library(true, Some(999), 102)
+            .unwrap_err()
+            .contains("changed since approval"));
+        let report = api.reclaim_library(true, Some(0), 103).unwrap();
+        assert!(report.removed.is_empty());
+        // Malformed state refuses both verbs.
+        std::fs::write(dir.join("store-state.txt"), "bogus\n").unwrap();
+        assert!(api.library_audit(104).unwrap_err().contains("malformed"));
+        assert!(api
+            .reclaim_library(true, None, 105)
+            .unwrap_err()
+            .contains("malformed"));
+        // Catalog advertises both with honest availability.
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"library_audit"));
+        assert!(names.contains(&"reclaim_library"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -522,6 +522,19 @@ and the sensitive read bus verb `store.updates_report`.
 Plan only everywhere: nothing downloads or installs, and
 batch surfaces were deliberately untouched.
 
+Leap-31 adds library integrity depth: a Library **Audit
+detail...** modal (full bounded findings, manifest-checked
+vs self-consistent honesty, two-step reclaim inside the
+modal; demo fixture reclaim refuses and deletes nothing)
+and agent/bus verbs `store.library_audit` (sensitive read,
+exact totals, bounded finding labels, paths withheld) and
+`store.reclaim_library` (destructive, confirmation-gated,
+approver plan names reclaimable count/bytes, optional
+expected-bytes binding refuses a changed reclaim set;
+re-audits from disk, current install/unknown files/
+symlinks never removed, malformed state refuses). Batch
+surfaces were deliberately untouched.
+
 ## Tests
 
 ```sh

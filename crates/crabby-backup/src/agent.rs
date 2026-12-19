@@ -614,7 +614,7 @@ impl AgentApi {
     /// keys (64 hex each, bounded). Read-only; audited. There
     /// is deliberately no signing verb: a seed must never pass
     /// through the facade into audit trails — signing is CLI
-    /// with a seed file. Bus registration is chief-batch work.
+    /// with a seed file. Bus registration landed Leap-31.
     pub fn verify_signatures(
         &mut self,
         job_id: &str,
@@ -656,7 +656,7 @@ impl AgentApi {
     /// must never pass through the facade — execution is CLI
     /// (`--rotate-signing-key <job>:<fingerprint>
     /// --signing-key-file <new-seed>`), which also repoints
-    /// auto-sign custody. Bus registration is chief-batch work.
+    /// auto-sign custody. Bus registration landed Leap-31.
     pub fn rotation_plan(
         &mut self,
         job_id: &str,
@@ -810,7 +810,7 @@ impl AgentApi {
     /// plist / task text plus install/uninstall steps.
     /// Read-only and audited; writes and installs nothing —
     /// a host/user runs the steps deliberately. Bus
-    /// registration is chief-batch shared work.
+    /// registration landed Leap-31.
     pub fn service_plan(
         &mut self,
         kind: &str,
@@ -2539,6 +2539,34 @@ impl AgentApi {
             mk(
                 "daemon_status",
                 "Schedule due state, next run and failure backoff for every job (bounded)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "verify_signatures",
+                "Manifest signature verdicts (trusted/untrusted/unsigned/invalid) + parent chain; public keys only, never a seed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "rotation_plan",
+                "Signing-key rotation plan + confirmation fingerprint for a new public key; executes nothing, seed never crosses the facade",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "service_plan",
+                "OS service install plan (systemd/launchd/Windows task text + steps); writes and installs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "local_next_runs",
+                "Next local-time run per job in a stated zone (fixed offset or US/EU DST rules); jobs file stays UTC",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

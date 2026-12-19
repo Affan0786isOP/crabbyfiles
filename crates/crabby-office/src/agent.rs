@@ -15,7 +15,7 @@ use crate::compare::{compare_documents, plan_merge, MergePolicy};
 use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
 use crate::lint::{lint_all, LintPolicy};
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers};
-use crate::sheet::{recalc_workbook, CellAddr, Sheet};
+use crate::sheet::{recalc_workbook, CellAddr, CfRule, DvRule, Sheet};
 use crate::slides::{Deck, Layout};
 use crate::writer::{Document, Paragraph};
 
@@ -170,6 +170,51 @@ pub enum OfficeAction {
     WriterPrintPreview {
         paper: String,
     },
+    /// Leap-31 conditional-formatting read: priority-ordered
+    /// rules on one sheet with live match counts, bounded
+    /// rows and the exact total. Read-only.
+    SheetCfList {
+        sheet: usize,
+    },
+    /// Leap-31 conditional-formatting apply (write): the
+    /// Data > Conditional prompt spelling over a range
+    /// (`>100 fill:FFC7CE`, `duplicate`, `scale:...`, ...).
+    /// Bare `time:today` refuses: the agent surface carries
+    /// no clock, so an explicit `@YYYY-MM-DD` anchor is
+    /// required. One undo step; bounded by the model.
+    SheetCfApply {
+        sheet: usize,
+        range: String,
+        spec: String,
+    },
+    /// Leap-31 conditional-formatting clear (write): remove
+    /// every rule intersecting `range` (empty range = whole
+    /// sheet). One undo step; honest 0 when nothing matched.
+    SheetCfClear {
+        sheet: usize,
+        range: String,
+    },
+    /// Leap-31 data-validation read: rules on one sheet with
+    /// error style and invalid-cell totals, bounded rows.
+    SheetDvList {
+        sheet: usize,
+    },
+    /// Leap-31 data-validation apply (write): the Data >
+    /// Validate prompt spelling over a range
+    /// (`whole between 1 10`, `list:Red,Green`, ...). One
+    /// undo step; existing invalid cells are counted in the
+    /// result, never silently fixed.
+    SheetDvApply {
+        sheet: usize,
+        range: String,
+        spec: String,
+    },
+    /// Leap-31 data-validation clear (write): remove every
+    /// rule intersecting `range` (empty = whole sheet).
+    SheetDvClear {
+        sheet: usize,
+        range: String,
+    },
 }
 
 impl OfficeAction {
@@ -186,6 +231,10 @@ impl OfficeAction {
                 | Self::SlidesReplaceAll { .. }
                 | Self::WriterInsertLiveContents { .. }
                 | Self::WriterRefreshFields
+                | Self::SheetCfApply { .. }
+                | Self::SheetCfClear { .. }
+                | Self::SheetDvApply { .. }
+                | Self::SheetDvClear { .. }
         )
     }
 
@@ -217,6 +266,12 @@ impl OfficeAction {
             Self::WriterInsertLiveContents { .. } => "writer.insert_live_contents",
             Self::WriterRefreshFields => "writer.refresh_fields",
             Self::WriterPrintPreview { .. } => "writer.print_preview",
+            Self::SheetCfList { .. } => "sheets.cf_list",
+            Self::SheetCfApply { .. } => "sheets.cf_apply",
+            Self::SheetCfClear { .. } => "sheets.cf_clear",
+            Self::SheetDvList { .. } => "sheets.dv_list",
+            Self::SheetDvApply { .. } => "sheets.dv_apply",
+            Self::SheetDvClear { .. } => "sheets.dv_clear",
         }
     }
 }
@@ -247,6 +302,34 @@ fn bounded(text: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+/// Parse an agent range argument: `A1`, `A1:B9` (either
+/// corner order), or empty for the whole addressable sheet
+/// (clear verbs only; apply verbs refuse empty upstream by
+/// passing `allow_whole = false`).
+fn parse_agent_range(text: &str, allow_whole: bool) -> Result<(CellAddr, CellAddr), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        if allow_whole {
+            return Ok((
+                CellAddr::new(0, 0),
+                CellAddr::new(u32::from(u16::MAX), u32::MAX / 2),
+            ));
+        }
+        return Err("empty range: name a cell or range like B2 or B2:B9".into());
+    }
+    bounded(text)?;
+    let (a, b) = match text.split_once(':') {
+        Some((a, b)) => (a, b),
+        None => (text, text),
+    };
+    let a = CellAddr::parse(a.trim()).ok_or_else(|| format!("bad range {text:?}"))?;
+    let b = CellAddr::parse(b.trim()).ok_or_else(|| format!("bad range {text:?}"))?;
+    Ok((
+        CellAddr::new(a.col.min(b.col), a.row.min(b.row)),
+        CellAddr::new(a.col.max(b.col), a.row.max(b.row)),
+    ))
 }
 
 /// One agent session: capability + audit log.
@@ -756,6 +839,179 @@ impl OfficeAgent {
                     "replaced {n} occurrence(s) across shape text and notes"
                 ))
             }
+            OfficeAction::SheetCfList { sheet } => {
+                let sh = models
+                    .sheets
+                    .get(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                let total = sh.cf_rules.len();
+                let rows: Vec<String> = sh
+                    .cf_rules
+                    .iter()
+                    .take(200)
+                    .enumerate()
+                    .map(|(i, rule)| {
+                        format!(
+                            "#{i} {} ({} matching cell(s){})",
+                            rule.label(),
+                            sh.cf_match_count(rule),
+                            if rule.stop_if_true {
+                                ", stop-if-true"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{} conditional-formatting rule(s) on {}, {} returned{}",
+                    total,
+                    sh.name,
+                    rows.len(),
+                    if rows.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", rows.join("; "))
+                    }
+                ))
+            }
+            OfficeAction::SheetCfApply { sheet, range, spec } => {
+                bounded(spec)?;
+                if spec.trim().is_empty() {
+                    return Err("empty conditional-formatting spec".into());
+                }
+                let (lo, hi) = parse_agent_range(range, false)?;
+                // No clock on the agent surface: bare
+                // time:<period> must carry an explicit anchor.
+                let rule = CfRule::parse(spec.trim(), lo, hi).ok_or_else(|| {
+                    format!(
+                        "unrecognised conditional-formatting spec {spec:?} (examples: >100 fill:FFC7CE, between 10 20, contains:done, duplicate, top:10, scale:F8696B-63BE7B, time:this-month@2026-12-18); sheet unchanged"
+                    )
+                })?;
+                let label = rule.label();
+                let sh = models
+                    .sheets
+                    .get_mut(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                if !sh.add_cf_rule(rule) {
+                    return Err(format!(
+                        "{}: rule refused by the model bounds (rule count, range size or operand); sheet unchanged",
+                        sh.name
+                    ));
+                }
+                let matches = sh
+                    .cf_rules
+                    .last()
+                    .map(|r| sh.cf_match_count(r))
+                    .unwrap_or(0);
+                Ok(format!(
+                    "added conditional-formatting rule #{} on {}: {label} ({matches} matching cell(s) now; one undo step)",
+                    sh.cf_rules.len() - 1,
+                    sh.name
+                ))
+            }
+            OfficeAction::SheetCfClear { sheet, range } => {
+                let (lo, hi) = parse_agent_range(range, true)?;
+                let sh = models
+                    .sheets
+                    .get_mut(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                let removed = sh.clear_cf_rules_in(lo, hi);
+                Ok(format!(
+                    "removed {removed} conditional-formatting rule(s) from {} ({} remaining{})",
+                    sh.name,
+                    sh.cf_rules.len(),
+                    if removed == 0 {
+                        "; nothing intersected the range"
+                    } else {
+                        "; one undo step"
+                    }
+                ))
+            }
+            OfficeAction::SheetDvList { sheet } => {
+                let sh = models
+                    .sheets
+                    .get(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                let total = sh.dv_rules.len();
+                let (_, invalid_total) = sh.dv_invalid_cells(0);
+                let rows: Vec<String> = sh
+                    .dv_rules
+                    .iter()
+                    .take(200)
+                    .enumerate()
+                    .map(|(i, rule)| {
+                        format!(
+                            "#{i} {} [{}{}]",
+                            rule.label(),
+                            rule.error_style.token(),
+                            if rule.allow_blank {
+                                ", blank allowed"
+                            } else {
+                                ", blank refused"
+                            }
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "{} data-validation rule(s) on {}, {} returned, {invalid_total} invalid cell(s) right now{}",
+                    total,
+                    sh.name,
+                    rows.len(),
+                    if rows.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", rows.join("; "))
+                    }
+                ))
+            }
+            OfficeAction::SheetDvApply { sheet, range, spec } => {
+                bounded(spec)?;
+                if spec.trim().is_empty() {
+                    return Err("empty data-validation spec".into());
+                }
+                let (lo, hi) = parse_agent_range(range, false)?;
+                let rule = DvRule::parse(spec.trim(), lo, hi).ok_or_else(|| {
+                    format!(
+                        "unrecognised data-validation spec {spec:?} (examples: whole between 1 10, decimal >=0, list:Red,Green,Blue, date >=2026-01-01, textlen <=20, custom:$A1>0); sheet unchanged"
+                    )
+                })?;
+                let label = rule.label();
+                let sh = models
+                    .sheets
+                    .get_mut(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                if !sh.add_dv_rule(rule) {
+                    return Err(format!(
+                        "{}: rule refused by the model bounds (rule count, range size or shape); sheet unchanged",
+                        sh.name
+                    ));
+                }
+                let (_, invalid_total) = sh.dv_invalid_cells(0);
+                Ok(format!(
+                    "added data-validation rule #{} on {}: {label} ({invalid_total} invalid cell(s) right now, counted not fixed; one undo step)",
+                    sh.dv_rules.len() - 1,
+                    sh.name
+                ))
+            }
+            OfficeAction::SheetDvClear { sheet, range } => {
+                let (lo, hi) = parse_agent_range(range, true)?;
+                let sh = models
+                    .sheets
+                    .get_mut(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                let removed = sh.clear_dv_rules_in(lo, hi);
+                Ok(format!(
+                    "removed {removed} data-validation rule(s) from {} ({} remaining{})",
+                    sh.name,
+                    sh.dv_rules.len(),
+                    if removed == 0 {
+                        "; nothing intersected the range"
+                    } else {
+                        "; one undo step"
+                    }
+                ))
+            }
         }
     }
 }
@@ -1096,5 +1352,128 @@ mod tests {
             .audit_log()
             .iter()
             .any(|a| a.contains("sheets.dv_apply_choice")));
+    }
+
+    #[test]
+    fn leap31_cf_dv_rules_list_apply_clear() {
+        let mut doc = Document::default();
+        let mut sheets = vec![Sheet::default()];
+        let mut deck = Deck::default();
+        sheets[0].set(CellAddr::parse("B2").unwrap(), "150");
+        sheets[0].set(CellAddr::parse("B3").unwrap(), "50");
+        sheets[0].set(CellAddr::parse("C2").unwrap(), "7");
+        let mut agent = OfficeAgent::new();
+        // Writes refused read-only.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfApply {
+                    sheet: 0,
+                    range: "B2:B3".into(),
+                    spec: ">100 fill:FFC7CE".into(),
+                },
+            )
+            .is_err());
+        assert!(sheets[0].cf_rules.is_empty());
+        agent.set_capability(Capability::ReadWrite);
+        let applied = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfApply {
+                    sheet: 0,
+                    range: "B3:B2".into(),
+                    spec: ">100 fill:FFC7CE ink:9C0006".into(),
+                },
+            )
+            .unwrap();
+        assert!(applied.contains("1 matching cell"), "{applied}");
+        // Bare time period refuses (no clock); anchored works.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfApply {
+                    sheet: 0,
+                    range: "B2:B3".into(),
+                    spec: "time:today".into(),
+                },
+            )
+            .is_err());
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfApply {
+                    sheet: 0,
+                    range: "B2:B3".into(),
+                    spec: "nonsense".into(),
+                },
+            )
+            .is_err());
+        assert_eq!(sheets[0].cf_rules.len(), 1);
+        let listed = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfList { sheet: 0 },
+            )
+            .unwrap();
+        assert!(listed.contains("1 conditional-formatting rule"), "{listed}");
+        assert!(listed.contains("#0 B2:B3"), "{listed}");
+        // DV apply counts existing invalid cells, fixes none.
+        let dv = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvApply {
+                    sheet: 0,
+                    range: "C2:C3".into(),
+                    spec: "whole between 1 5".into(),
+                },
+            )
+            .unwrap();
+        assert!(dv.contains("1 invalid cell"), "{dv}");
+        let dv_list = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvList { sheet: 0 },
+            )
+            .unwrap();
+        assert!(dv_list.contains("whole number"), "{dv_list}");
+        // Clear by intersecting range, then whole-sheet clear.
+        let cleared = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfClear {
+                    sheet: 0,
+                    range: "Z9".into(),
+                },
+            )
+            .unwrap();
+        assert!(cleared.contains("removed 0"), "{cleared}");
+        let cleared = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetDvClear {
+                    sheet: 0,
+                    range: String::new(),
+                },
+            )
+            .unwrap();
+        assert!(cleared.contains("removed 1"), "{cleared}");
+        assert!(sheets[0].dv_rules.is_empty());
+        // Bad sheet / range refuse honestly.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfList { sheet: 9 },
+            )
+            .is_err());
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetCfApply {
+                    sheet: 0,
+                    range: "nope".into(),
+                    spec: ">1".into(),
+                },
+            )
+            .is_err());
     }
 }

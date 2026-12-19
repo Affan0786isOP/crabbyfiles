@@ -136,6 +136,15 @@ a labelled orchestration shape (exclusive backup-drive
 group, Projects after Documents). The plain tick
 still runs due jobs sequentially in jobs-file order.
 
+Leap-31 also wires the OS service plan into the GUI and
+bus: a Service plan modal (systemd/launchd/Windows kind
+and tick-interval cycling, generated files and install/
+uninstall steps for the current executable and jobs file,
+plan only — nothing written, installed or run,
+en/es/de/fr, Light/Dark/Glass) plus sensitive bus reads
+`backup.service_plan` (absolute exe/jobs paths required)
+and `backup.local_next_runs` (stated-zone evaluation).
+
 Honest limits / not yet:
 
 - **Local only.** No hosted/cloud backup service and no

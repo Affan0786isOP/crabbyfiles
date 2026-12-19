@@ -213,6 +213,9 @@ struct App {
     /// report over the verified manifest (security first,
     /// held named, download/delta totals). Read-only.
     updates_dialog: bool,
+    /// Library detail dialog (Leap-31): full bounded audit
+    /// findings with the two-step reclaim inside the modal.
+    library_dialog: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -495,6 +498,7 @@ impl App {
             host_probe: None,
             artifact_dialog: false,
             updates_dialog: false,
+            library_dialog: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -923,6 +927,51 @@ impl App {
             );
             return;
         }
+        if self.library_dialog {
+            let d = library_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "library-dialog",
+                HitMeta::button(self.t("library_detail_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 130.0).max(24.0),
+                ),
+                "library-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("library_detail_title"),
+                    self.library_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let (reclaim, close) = library_button_rects(d);
+            let reclaim_label = if self.reclaim_armed {
+                self.t("confirm_reclaim").to_string()
+            } else {
+                match &self.library_audit {
+                    Some(a) if a.reclaimable_bytes > 0 => {
+                        format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
+                    }
+                    _ => self.t("reclaim_space").to_string(),
+                }
+            };
+            self.hits
+                .push_semantic(reclaim, "library-reclaim", HitMeta::button(reclaim_label));
+            self.hits.push_semantic(
+                close,
+                "library-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.host_dialog {
             let d = host_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1264,6 +1313,13 @@ impl App {
                         .disabled(self.checking),
                     );
                 }
+                if let Some(btn) = lay.audit_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "library-open",
+                        HitMeta::button(self.t("library_detail_open")).access_key('a'),
+                    );
+                }
                 if let Some(btn) = lay.verify_btn {
                     self.hits.push_semantic(
                         btn,
@@ -1484,6 +1540,13 @@ impl App {
             "policy-skip" => self.skip_selected_offer(),
             "policy-hold" => self.toggle_hold(),
             "policy-clear" => self.clear_policy(),
+            "library-open" => self.open_library_dialog(),
+            "library-close" => {
+                self.library_dialog = false;
+                self.reclaim_armed = false;
+                self.pending_focus = Some("library-open".into());
+            }
+            "library-reclaim" => self.reclaim_library_gui(),
             "verify-library" => self.verify_library(),
             "reclaim-library" => self.reclaim_library_gui(),
             "rollback-confirm" => self.toggle_rollback_consent(false),
@@ -1554,6 +1617,8 @@ impl App {
             Key::Escape => {
                 if self.artifact_dialog {
                     self.activate("artifact-close");
+                } else if self.library_dialog {
+                    self.activate("library-close");
                 } else if self.updates_dialog {
                     self.activate("updates-close");
                 } else if self.host_dialog {
@@ -1604,6 +1669,7 @@ impl App {
                     && !self.channel_dialog
                     && !self.host_dialog
                     && !self.updates_dialog
+                    && !self.library_dialog
                     && !self.artifact_dialog =>
             {
                 if self.a11y.focus("search") {
@@ -1621,6 +1687,7 @@ impl App {
                 if !self.channel_dialog
                     && !self.host_dialog
                     && !self.updates_dialog
+                    && !self.library_dialog
                     && !self.artifact_dialog
                     && self.view != View::Detail =>
             {
@@ -2276,6 +2343,37 @@ impl App {
         self.updates_dialog = true;
         self.status = self.t("updates_plan_status").to_string();
         self.pending_focus = Some("updates-close".into());
+    }
+    fn library_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("library_detail_note").to_string()];
+        match &self.library_audit {
+            Some(audit) => {
+                lines.push(audit.summary());
+                if self.remote_manifest.is_none() && !self.audit_demo {
+                    lines.push(
+                        "No signature-verified manifest loaded: current artifacts checked for self-consistency only."
+                            .into(),
+                    );
+                }
+                lines.extend(audit.findings.iter().take(12).map(|f| f.label()));
+                if audit.findings.len() > 12 {
+                    lines.push(format!(
+                        "... and {} more finding(s) (full list: --audit-library)",
+                        audit.findings.len() - 12
+                    ));
+                }
+            }
+            None => lines.push(self.t("library_detail_none").to_string()),
+        }
+        lines
+    }
+    fn open_library_dialog(&mut self) {
+        if self.library_audit.is_none() {
+            self.verify_library();
+        }
+        self.library_dialog = true;
+        self.status = self.t("library_detail_status").to_string();
+        self.pending_focus = Some("library-reclaim".into());
     }
     fn open_host_dialog(&mut self) {
         self.host_probe = Some(probe_real_host_conditions());
@@ -3881,6 +3979,7 @@ struct Layout {
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
     host_btn: Option<Rect>,
+    audit_btn: Option<Rect>,
     verify_btn: Option<Rect>,
     reclaim_btn: Option<Rect>,
 }
@@ -3927,6 +4026,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut updates_btn = None;
     let mut channel_btn = None;
     let mut host_btn = None;
+    let mut audit_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
     let mut scroll_up = None;
@@ -3975,6 +4075,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
             updates_btn = Some(Rect::new(cx + cw - 606.0, top_h() + 12.0, 120.0, 34.0));
         }
         if app.view == View::Library {
+            audit_btn = Some(Rect::new(cx + cw - 522.0, top_h() + 12.0, 150.0, 34.0));
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
             reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
         }
@@ -4014,6 +4115,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         updates_btn,
         channel_btn,
         host_btn,
+        audit_btn,
         verify_btn,
         reclaim_btn,
     }
@@ -4279,6 +4381,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.updates_dialog {
         draw_updates_dialog(app, text, &mut p, w, h);
     }
+    if app.library_dialog {
+        draw_library_dialog(app, text, &mut p, w, h);
+    }
     if app.artifact_dialog {
         draw_artifact_dialog(app, text, &mut p, w, h);
     }
@@ -4522,6 +4627,83 @@ fn draw_updates_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         app.t("host_close"),
         false,
     );
+}
+
+fn library_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let wrapped: usize = app
+        .library_lines()
+        .iter()
+        .take(16)
+        .map(|l| l.chars().count().div_ceil(92).clamp(1, 3))
+        .sum();
+    let dw = (w - 160.0).min(760.0);
+    let dh = (190.0 + wrapped as f32 * 25.0).min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn library_button_rects(d: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(d.right() - 314.0, d.bottom() - 56.0, 170.0, 36.0),
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+    )
+}
+fn draw_library_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = library_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("library_detail_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.library_lines().iter().take(16) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 3) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 21.0;
+        }
+        ly += 4.0;
+    }
+    let (reclaim, close) = library_button_rects(d);
+    let reclaim_label = if app.reclaim_armed {
+        app.t("confirm_reclaim").to_string()
+    } else {
+        match &app.library_audit {
+            Some(a) if a.reclaimable_bytes > 0 => {
+                format!("Reclaim {}", format_bytes(a.reclaimable_bytes))
+            }
+            _ => app.t("reclaim_space").to_string(),
+        }
+    };
+    draw_button(p, text, app, reclaim, &reclaim_label, app.reclaim_armed);
+    draw_button(p, text, app, close, app.t("host_close"), false);
 }
 
 fn host_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -5016,6 +5198,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
     }
     if let Some(btn) = lay.host_btn {
         draw_button(p, text, app, btn, app.t("host_title"), false);
+    }
+    if let Some(btn) = lay.audit_btn {
+        draw_button(p, text, app, btn, app.t("library_detail_open"), false);
     }
     if let Some(btn) = lay.verify_btn {
         draw_button(p, text, app, btn, app.t("verify_library"), true);
@@ -5526,7 +5711,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -7490,6 +7675,7 @@ fn main() {
                     Some("host") => View::Updates,
                     Some("artifact") => View::Detail,
                     Some("updates-plan") => View::Updates,
+                    Some("library-detail") => View::Library,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -7636,6 +7822,13 @@ fn main() {
         app.seed_security_demo();
         app.channel_dialog = false;
         app.open_updates_dialog();
+    }
+    if args.iter().any(|a| a == "library-detail") {
+        // Labeled demo audit fixture with the detail dialog
+        // up; reclaim refuses in demo mode, nothing deletes.
+        app.seed_audit_demo();
+        app.open_library_dialog();
+        app.reclaim_armed = true;
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
@@ -9290,6 +9483,29 @@ mod gui_wiring_tests {
         );
         let installed = dir.join("install/com.crabbyfiles.files/0.1.4/artifact.bin");
         assert_eq!(std::fs::read(&installed).unwrap(), artifact);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap31_library_detail_modal_and_demo_reclaim_refusal() {
+        let (mut app, dir) = a11y_app("leap31-library");
+        app.view = View::Library;
+        app.seed_audit_demo();
+        app.open_library_dialog();
+        assert!(app.library_dialog);
+        assert!(app.library_lines().len() > 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"library-dialog"), "{ids:?}");
+        assert!(ids.contains(&"library-reclaim"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        // Demo reclaim refuses and deletes nothing.
+        app.activate("library-reclaim");
+        assert!(app.status.contains("disabled in preview"), "{}", app.status);
+        assert!(app.library_audit.as_ref().unwrap().reclaimable_count() > 0);
+        app.activate("library-close");
+        assert!(!app.library_dialog);
+        assert!(!app.reclaim_armed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

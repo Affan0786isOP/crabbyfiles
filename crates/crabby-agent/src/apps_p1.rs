@@ -416,12 +416,20 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // store/job paths and chunk hashes.
                 | "timeline_report" | "daemon_status"
                 | "orchestration_plan" | "orchestration_simulate" | "plan_repair"
+                // Leap-31: signature verdicts/key ids, rotation
+                // fingerprint, service-plan paths/steps and
+                // local schedule rows are job/path metadata.
+                | "verify_signatures" | "rotation_plan" | "service_plan"
+                | "local_next_runs"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
             // Leap-28: remote URLs/source label, import
             // preview app ids, uninstall plan app ids.
             "remote_status" | "import_preview" | "uninstall_plan" | "updates_report"
+                // Leap-31: library findings name installed
+                // app ids/versions and on-disk state.
+                | "library_audit"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10264,6 +10272,32 @@ impl SemanticApp for BackupApp {
                     ],
                 ),
                 verb("daemon_status", false, &[]),
+                // Leap-31: signing/service facade verbs wired.
+                // Public keys only; no seed ever crosses the bus.
+                verb(
+                    "verify_signatures",
+                    false,
+                    &[("job_id", "string", true), ("trusted_keys", "array", false)],
+                ),
+                verb(
+                    "rotation_plan",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("new_public_key", "string", true),
+                    ],
+                ),
+                verb(
+                    "service_plan",
+                    false,
+                    &[
+                        ("kind", "string", true),
+                        ("exe", "string", true),
+                        ("jobs_file", "string", true),
+                        ("interval_secs", "integer", false),
+                    ],
+                ),
+                verb("local_next_runs", false, &[("zone", "string", true)]),
                 verb(
                     "orchestration_plan",
                     false,
@@ -11832,6 +11866,162 @@ impl SemanticApp for BackupApp {
                     .collect();
                 ok_read(Json::obj(vec![("jobs", Json::Arr(items))]))
             }
+            "verify_signatures" => {
+                let trusted = match args.get("trusted_keys") {
+                    Some(_) => str_arr(args, "trusted_keys")?,
+                    None => Vec::new(),
+                };
+                let report = self
+                    .api
+                    .verify_signatures(arg_str(args, "job_id")?, &trusted, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(report.summary())),
+                    ("trusted", Json::Num(report.trusted as f64)),
+                    ("untrusted", Json::Num(report.untrusted as f64)),
+                    ("unsigned", Json::Num(report.unsigned as f64)),
+                    ("invalid", Json::Num(report.invalid as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            report
+                                .rows
+                                .iter()
+                                .map(|(id, verdict)| {
+                                    Json::obj(vec![
+                                        ("snapshot_id", Json::s(id)),
+                                        ("verdict", Json::s(verdict.label())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("chain_breaks", strs_json(&report.chain_breaks)),
+                    (
+                        "note",
+                        Json::s("public keys only; with no trusted key a valid signature is untrusted, never trusted"),
+                    ),
+                ]))
+            }
+            "rotation_plan" => {
+                let plan = self
+                    .api
+                    .rotation_plan(
+                        arg_str(args, "job_id")?,
+                        arg_str(args, "new_public_key")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&plan.job_id)),
+                    ("summary", Json::s(plan.summary())),
+                    ("ready", Json::Bool(plan.is_ready())),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    ("current_key_ids", strs_json(&plan.current_key_ids)),
+                    ("new_key_id", Json::s(&plan.new_key_id)),
+                    ("unsigned", Json::Num(plan.unsigned as f64)),
+                    ("problems", strs_json(&plan.problems)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            plan.rows
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("snapshot_id", Json::s(&r.snapshot_id)),
+                                        (
+                                            "current_key_id",
+                                            r.current_key_id
+                                                .as_deref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "problem",
+                                            r.problem
+                                                .as_deref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("plan only; rotation executes via CLI with the new seed file, which never crosses the bus"),
+                    ),
+                ]))
+            }
+            "service_plan" => {
+                let exe = PathBuf::from(arg_str(args, "exe")?);
+                let jobs_file = PathBuf::from(arg_str(args, "jobs_file")?);
+                if !exe.is_absolute() || !jobs_file.is_absolute() {
+                    return Err(BusError::InvalidInput {
+                        reason: "exe and jobs_file must be absolute paths".into(),
+                    });
+                }
+                let plan = self
+                    .api
+                    .service_plan(
+                        arg_str(args, "kind")?,
+                        &exe,
+                        &jobs_file,
+                        opt_u64(args, "interval_secs").unwrap_or(300),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("kind", Json::s(plan.kind.label())),
+                    ("render", Json::s(plan.render())),
+                    (
+                        "files",
+                        Json::Arr(
+                            plan.files
+                                .iter()
+                                .map(|f| Json::s(f.path.to_string_lossy()))
+                                .collect(),
+                        ),
+                    ),
+                    ("install_steps", strs_json(&plan.install_steps)),
+                    ("uninstall_steps", strs_json(&plan.uninstall_steps)),
+                    ("notes", strs_json(&plan.notes)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing written, installed or run"),
+                    ),
+                ]))
+            }
+            "local_next_runs" => {
+                let zone = arg_str(args, "zone")?;
+                let rows = self.api.local_next_runs(zone, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("zone", Json::s(zone)),
+                    (
+                        "jobs",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|(job_id, label, next)| {
+                                    Json::obj(vec![
+                                        ("job_id", Json::s(job_id)),
+                                        ("local_schedule", Json::s(label)),
+                                        (
+                                            "next_run_unix",
+                                            next.map(|n| Json::Num(n as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("stated-zone evaluation (fixed offset or US/EU DST rules), not a tz database; jobs file stays UTC"),
+                    ),
+                ]))
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -12898,6 +13088,13 @@ impl SemanticApp for StoreApp {
                         ("data_risk_acknowledged", "boolean", false),
                     ],
                 ),
+                // Leap-31: library integrity audit + safe
+                // reclaim (batch surfaces untouched).
+                verb("library_audit", false, &[]),
+                destructive(
+                    "reclaim_library",
+                    &[("expected_reclaimable_bytes", "integer", false)],
+                ),
                 destructive("load_manifest", &[("path", "string", true)]),
                 destructive(
                     "install",
@@ -12951,6 +13148,25 @@ impl SemanticApp for StoreApp {
                     _ => format!(
                         "Install {app_id} (no verified manifest entry; execute will refuse)"
                     ),
+                }
+            }
+            "reclaim_library" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                match self.api.library_audit(now) {
+                    Ok(view) => format!(
+                        "Reclaim {} byte(s) from {} superseded/orphan/redundant artifact(s) ({}); current installs, unknown files and symlinks are kept; execute re-audits and refuses if reclaimable bytes changed{}",
+                        view.reclaimable_bytes,
+                        view.reclaimable_count,
+                        view.summary,
+                        match opt_u64(args, "expected_reclaimable_bytes") {
+                            Some(n) => format!("; bound to expected {n} byte(s)"),
+                            None => String::new(),
+                        }
+                    ),
+                    Err(e) => format!("Reclaim library space (will refuse: {e})"),
                 }
             }
             other => format!("store.{other}"),
@@ -14099,6 +14315,52 @@ impl SemanticApp for StoreApp {
                         Json::s("preview only; nothing downloaded or installed"),
                     ),
                 ]))
+            }
+            "library_audit" => {
+                let view = self.api.library_audit(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&view.summary)),
+                    ("findings_total", Json::Num(view.findings_total as f64)),
+                    ("findings", strs_json(&view.findings)),
+                    ("total_bytes", Json::Num(view.total_bytes as f64)),
+                    ("current_ok", Json::Num(view.current_ok as f64)),
+                    (
+                        "reclaimable_count",
+                        Json::Num(view.reclaimable_count as f64),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(view.reclaimable_bytes as f64),
+                    ),
+                    ("attention_count", Json::Num(view.attention_count as f64)),
+                    ("manifest_checked", Json::Bool(view.manifest_checked)),
+                    (
+                        "note",
+                        Json::s(if view.manifest_checked {
+                            "checked against the signature-verified manifest; deletes nothing"
+                        } else {
+                            "no verified manifest loaded: self-consistent (marker) checks only, not genuineness; deletes nothing"
+                        }),
+                    ),
+                ]))
+            }
+            "reclaim_library" => {
+                let report = self
+                    .api
+                    .reclaim_library(confirmed, opt_u64(args, "expected_reclaimable_bytes"), now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("removed", strs_json(&report.removed)),
+                        (
+                            "reclaimed_bytes",
+                            Json::Num(report.reclaimed_bytes as f64),
+                        ),
+                        ("failures", strs_json(&report.failures)),
+                    ]),
+                    "current installs and unknown files kept; reinstall from a verified manifest to undo",
+                )
             }
             "load_manifest" => {
                 let path = PathBuf::from(arg_str(args, "path")?);
