@@ -137,8 +137,63 @@ pub struct HistoryReport {
     pub with_timestamps: usize,
 }
 
+/// Bounded entry collector: retains only the newest
+/// [`MAX_ENTRIES`] *during* parsing. (Truncating after the
+/// parse, as before, let a 16MiB file of `a\n` lines build
+/// ~8M entries — hundreds of MB — before the cap applied.)
+///
+/// When the file plainly holds more entries than the cap,
+/// `parse` runs the parser twice: a count-only pass (no entry
+/// construction at all), then a retaining pass that skips the
+/// oldest `total - MAX_ENTRIES` offers without constructing
+/// them either. So neither memory nor allocation count scales
+/// with the number of dropped entries.
+#[derive(Default)]
+struct EntrySink {
+    entries: std::collections::VecDeque<HistoryEntry>,
+    dropped_oldest: usize,
+    /// Count-only pass: tally offers, retain nothing.
+    count_only: bool,
+    counted: usize,
+    /// Retaining pass: offers to skip (the oldest) before
+    /// retaining begins.
+    skip: usize,
+}
+
+impl EntrySink {
+    fn offer(
+        &mut self,
+        command: &str,
+        started_at: Option<i64>,
+        elapsed_secs: Option<u64>,
+        paths: Vec<String>,
+    ) {
+        if command.trim_end_matches(['\n', '\r']).trim().is_empty() {
+            return;
+        }
+        if self.count_only {
+            self.counted = self.counted.saturating_add(1);
+            return;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            self.dropped_oldest = self.dropped_oldest.saturating_add(1);
+            return;
+        }
+        if let Some(entry) = make_entry(command, started_at, elapsed_secs, paths) {
+            if self.entries.len() >= MAX_ENTRIES {
+                self.entries.pop_front();
+                self.dropped_oldest = self.dropped_oldest.saturating_add(1);
+            }
+            self.entries.push_back(entry);
+        }
+    }
+}
+
 impl HistoryReport {
     fn finish(&mut self) {
+        // Parsers retain boundedly via EntrySink; this stays
+        // as a belt-and-braces cap for any other constructor.
         if self.entries.len() > MAX_ENTRIES {
             let drop = self.entries.len() - MAX_ENTRIES;
             self.entries.drain(..drop);
@@ -162,17 +217,23 @@ fn valid_timestamp(value: i64) -> Option<i64> {
 }
 
 fn make_entry(
-    command: String,
+    command: &str,
     started_at: Option<i64>,
     elapsed_secs: Option<u64>,
     paths: Vec<String>,
 ) -> Option<HistoryEntry> {
-    let command = command.trim_end_matches(['\n', '\r']).to_string();
+    let command = command.trim_end_matches(['\n', '\r']);
     if command.trim().is_empty() {
         return None;
     }
+    // One allocation for the retained command (this runs per
+    // line, including lines the sink then drops as too old).
     let truncated = command.chars().count() > MAX_COMMAND_CHARS;
-    let command: String = command.chars().take(MAX_COMMAND_CHARS).collect();
+    let command: String = if truncated {
+        command.chars().take(MAX_COMMAND_CHARS).collect()
+    } else {
+        command.to_string()
+    };
     Some(HistoryEntry {
         command,
         started_at: started_at.and_then(valid_timestamp),
@@ -276,49 +337,97 @@ pub fn parse(bytes: &[u8], format: Option<HistoryFormat>) -> HistoryReport {
         truncated_input,
         ..Default::default()
     };
-    match format {
-        HistoryFormat::Bash => parse_bash(bytes, &mut report),
-        HistoryFormat::ZshPlain => parse_zsh(bytes, false, &mut report),
-        HistoryFormat::ZshExtended => parse_zsh(bytes, true, &mut report),
-        HistoryFormat::Fish => parse_fish(bytes, &mut report),
+    // Entries cannot outnumber physical lines; only when the
+    // line count says the cap could bite is a count pass
+    // needed to learn how many oldest entries to skip.
+    let mut sink = EntrySink::default();
+    if bytes.iter().filter(|b| **b == b'\n').count() >= MAX_ENTRIES {
+        let mut counter = EntrySink {
+            count_only: true,
+            ..Default::default()
+        };
+        let mut throwaway = HistoryReport::default();
+        run_parser(bytes, format, &mut throwaway, &mut counter);
+        sink.skip = counter.counted.saturating_sub(MAX_ENTRIES);
     }
+    run_parser(bytes, format, &mut report, &mut sink);
+    report.entries = sink.entries.into_iter().collect();
+    report.dropped_oldest = sink.dropped_oldest;
     report.finish();
     report
 }
 
-/// Physical lines as byte slices, each capped; overlong lines
-/// are counted malformed and skipped to the next newline.
-fn physical_lines<'a>(bytes: &'a [u8], report: &mut HistoryReport) -> Vec<&'a [u8]> {
-    let mut lines = Vec::new();
-    for line in bytes.split(|b| *b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.len() > MAX_LINE_BYTES {
-            report.malformed = report.malformed.saturating_add(1);
-            continue;
-        }
-        lines.push(line);
+fn run_parser(
+    bytes: &[u8],
+    format: HistoryFormat,
+    report: &mut HistoryReport,
+    sink: &mut EntrySink,
+) {
+    match format {
+        HistoryFormat::Bash => parse_bash(bytes, report, sink),
+        HistoryFormat::ZshPlain => parse_zsh(bytes, false, report, sink),
+        HistoryFormat::ZshExtended => parse_zsh(bytes, true, report, sink),
+        HistoryFormat::Fish => parse_fish(bytes, report, sink),
     }
-    // A trailing newline yields a final empty slice; drop it so
-    // it is not mistaken for an empty entry.
-    if lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    lines
 }
 
-fn decode(bytes: &[u8], report: &mut HistoryReport) -> String {
+/// Physical lines as byte slices, streamed one at a time
+/// (collecting them first built an 8M-entry slice vector for
+/// a 16MiB file of short lines, before any cap could apply).
+/// Overlong lines are counted malformed and skipped to the
+/// next newline; read `malformed` after iterating.
+struct PhysicalLines<'a> {
+    iter: std::iter::Peekable<std::slice::Split<'a, u8, fn(&u8) -> bool>>,
+    malformed: usize,
+}
+
+fn is_newline(b: &u8) -> bool {
+    *b == b'\n'
+}
+
+impl<'a> PhysicalLines<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        PhysicalLines {
+            iter: bytes.split(is_newline as fn(&u8) -> bool).peekable(),
+            malformed: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for PhysicalLines<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            let line = self.iter.next()?;
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            // A trailing newline yields a final empty slice;
+            // drop it so it is not mistaken for an empty entry.
+            if line.is_empty() && self.iter.peek().is_none() {
+                return None;
+            }
+            if line.len() > MAX_LINE_BYTES {
+                self.malformed = self.malformed.saturating_add(1);
+                continue;
+            }
+            return Some(line);
+        }
+    }
+}
+
+fn decode<'a>(bytes: &'a [u8], report: &mut HistoryReport) -> std::borrow::Cow<'a, str> {
     match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
+        Ok(text) => std::borrow::Cow::Borrowed(text),
         Err(_) => {
             report.lossy_entries = report.lossy_entries.saturating_add(1);
-            String::from_utf8_lossy(bytes).into_owned()
+            String::from_utf8_lossy(bytes)
         }
     }
 }
 
-fn parse_bash(bytes: &[u8], report: &mut HistoryReport) {
+fn parse_bash(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
     let mut pending_ts: Option<i64> = None;
-    for line in physical_lines(bytes, report) {
+    let mut lines = PhysicalLines::new(bytes);
+    for line in lines.by_ref() {
         let text = decode(line, report);
         if let Some(ts) = bash_timestamp(&text) {
             pending_ts = Some(ts);
@@ -327,21 +436,27 @@ fn parse_bash(bytes: &[u8], report: &mut HistoryReport) {
         if text.trim().is_empty() {
             continue;
         }
-        if let Some(entry) = make_entry(text, pending_ts.take(), None, Vec::new()) {
-            report.entries.push(entry);
-        }
+        sink.offer(&text, pending_ts.take(), None, Vec::new());
         pending_ts = None;
     }
+    report.malformed = report.malformed.saturating_add(lines.malformed);
 }
 
-fn parse_zsh(bytes: &[u8], extended: bool, report: &mut HistoryReport) {
-    // Join backslash-continued physical lines first (on raw,
-    // still-metafied bytes; the continuation backslash is ASCII
-    // and never metafied). `\\` at line end is an escaped
-    // backslash, not a continuation.
-    let mut logical: Vec<Vec<u8>> = Vec::new();
+fn parse_zsh(bytes: &[u8], extended: bool, report: &mut HistoryReport, sink: &mut EntrySink) {
+    // Join backslash-continued physical lines (on raw, still-
+    // metafied bytes; the continuation backslash is ASCII and
+    // never metafied). `\\` at line end is an escaped
+    // backslash, not a continuation. Logical lines are
+    // processed as they complete — collecting them all first
+    // was the same unbounded-retention bug as the entry cap —
+    // and the retained buffer is capped: past the cap the
+    // rest of the logical line is consumed but not kept
+    // (`make_entry` truncates commands far below this anyway).
+    const MAX_LOGICAL_BYTES: usize = 128 * 1024;
+    let mut current: Vec<u8> = Vec::new();
     let mut open = false;
-    for line in physical_lines(bytes, report) {
+    let mut lines = PhysicalLines::new(bytes);
+    for line in lines.by_ref() {
         let continues = line.last() == Some(&b'\\')
             && line.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1;
         let piece = if continues {
@@ -349,47 +464,53 @@ fn parse_zsh(bytes: &[u8], extended: bool, report: &mut HistoryReport) {
         } else {
             line
         };
-        if open {
-            if let Some(last) = logical.last_mut() {
-                last.extend_from_slice(piece);
-            }
-        } else {
-            logical.push(piece.to_vec());
+        if current.len() < MAX_LOGICAL_BYTES {
+            let keep = piece.len().min(MAX_LOGICAL_BYTES - current.len());
+            current.extend_from_slice(&piece[..keep]);
         }
         open = continues;
         if continues {
-            if let Some(last) = logical.last_mut() {
-                last.push(b'\n');
+            if current.len() < MAX_LOGICAL_BYTES {
+                current.push(b'\n');
             }
-        }
-    }
-    for raw in logical {
-        let unmetafied = unmetafy(&raw);
-        let text = decode(&unmetafied, report);
-        if text.trim().is_empty() {
             continue;
         }
-        if extended {
-            match parse_extended_header(&text) {
-                Some((begin, elapsed, offset)) => {
-                    let command = text[offset..].to_string();
-                    if let Some(entry) = make_entry(command, Some(begin), Some(elapsed), Vec::new())
-                    {
-                        report.entries.push(entry);
-                    }
-                }
-                None => {
-                    // Mixed file (extended turned on mid-life):
-                    // keep the line as a plain entry, count it.
-                    report.malformed = report.malformed.saturating_add(1);
-                    if let Some(entry) = make_entry(text, None, None, Vec::new()) {
-                        report.entries.push(entry);
-                    }
-                }
+        let raw = std::mem::take(&mut current);
+        push_zsh_entry(&raw, extended, report, sink);
+    }
+    report.malformed = report.malformed.saturating_add(lines.malformed);
+    if open {
+        // Truncated final continuation: keep what arrived.
+        let raw = std::mem::take(&mut current);
+        push_zsh_entry(&raw, extended, report, sink);
+    }
+}
+
+fn push_zsh_entry(raw: &[u8], extended: bool, report: &mut HistoryReport, sink: &mut EntrySink) {
+    // Most lines contain no metafy marker; skip the copy.
+    let unmetafied: std::borrow::Cow<[u8]> = if raw.contains(&0x83) {
+        std::borrow::Cow::Owned(unmetafy(raw))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let text = decode(&unmetafied, report);
+    if text.trim().is_empty() {
+        return;
+    }
+    if extended {
+        match parse_extended_header(&text) {
+            Some((begin, elapsed, offset)) => {
+                sink.offer(&text[offset..], Some(begin), Some(elapsed), Vec::new());
             }
-        } else if let Some(entry) = make_entry(text, None, None, Vec::new()) {
-            report.entries.push(entry);
+            None => {
+                // Mixed file (extended turned on mid-life):
+                // keep the line as a plain entry, count it.
+                report.malformed = report.malformed.saturating_add(1);
+                sink.offer(&text, None, None, Vec::new());
+            }
         }
+    } else {
+        sink.offer(&text, None, None, Vec::new());
     }
 }
 
@@ -414,21 +535,19 @@ fn fish_unescape(text: &str) -> String {
     out
 }
 
-fn parse_fish(bytes: &[u8], report: &mut HistoryReport) {
+fn parse_fish(bytes: &[u8], report: &mut HistoryReport, sink: &mut EntrySink) {
     let mut current: Option<(String, Option<i64>, Vec<String>)> = None;
     let mut in_paths = false;
-    let flush = |current: &mut Option<(String, Option<i64>, Vec<String>)>,
-                 report: &mut HistoryReport| {
+    let flush = |current: &mut Option<(String, Option<i64>, Vec<String>)>, sink: &mut EntrySink| {
         if let Some((command, when, paths)) = current.take() {
-            if let Some(entry) = make_entry(command, when, None, paths) {
-                report.entries.push(entry);
-            }
+            sink.offer(&command, when, None, paths);
         }
     };
-    for line in physical_lines(bytes, report) {
+    let mut lines = PhysicalLines::new(bytes);
+    for line in lines.by_ref() {
         let text = decode(line, report);
         if let Some(cmd) = text.strip_prefix("- cmd:") {
-            flush(&mut current, report);
+            flush(&mut current, sink);
             current = Some((fish_unescape(cmd.trim_start()), None, Vec::new()));
             in_paths = false;
         } else if let Some(when) = text.trim_start().strip_prefix("when:") {
@@ -452,7 +571,8 @@ fn parse_fish(bytes: &[u8], report: &mut HistoryReport) {
             report.malformed = report.malformed.saturating_add(1);
         }
     }
-    flush(&mut current, report);
+    flush(&mut current, sink);
+    report.malformed = report.malformed.saturating_add(lines.malformed);
 }
 
 /// Merge several parsed histories into one chronological list:
@@ -723,6 +843,33 @@ mod tests {
         let report = parse(&long_line, Some(HistoryFormat::Bash));
         assert_eq!(report.malformed, 1);
         assert!(report.entries.is_empty());
+    }
+
+    #[test]
+    fn retention_bounded_during_parse() {
+        // Regression (Glint review): 16MiB of `a\n` built ~8M
+        // entries before the cap. Retention is now bounded
+        // during parsing; the newest MAX_ENTRIES win and the
+        // rest are counted as dropped-oldest.
+        let data = "a\n".repeat(MAX_HISTORY_BYTES / 2);
+        let report = parse(data.as_bytes(), Some(HistoryFormat::Bash));
+        assert_eq!(report.entries.len(), MAX_ENTRIES);
+        assert_eq!(report.dropped_oldest, MAX_HISTORY_BYTES / 2 - MAX_ENTRIES);
+        // Newest win, in order, for distinct commands too.
+        let mut text = String::new();
+        for i in 0..MAX_ENTRIES + 5 {
+            text.push_str(&format!("cmd{i}\n"));
+        }
+        for format in [
+            HistoryFormat::Bash,
+            HistoryFormat::ZshPlain,
+            HistoryFormat::ZshExtended,
+        ] {
+            let report = parse(text.as_bytes(), Some(format));
+            assert_eq!(report.entries.len(), MAX_ENTRIES, "{format:?}");
+            assert_eq!(report.dropped_oldest, 5, "{format:?}");
+            assert_eq!(report.entries[0].command, "cmd5", "{format:?}");
+        }
     }
 
     #[test]

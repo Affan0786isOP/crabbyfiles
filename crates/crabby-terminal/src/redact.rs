@@ -50,7 +50,13 @@ use std::collections::BTreeMap;
 pub const MAX_REDACT_CHARS: usize = 1024 * 1024;
 /// Most distinct secret values given stable placeholders.
 pub const MAX_DISTINCT_SECRETS: usize = 1024;
-/// Longest single secret span a detector will claim.
+/// Longest secret given a stable numbered placeholder (and
+/// retained in the placeholder table). This is *not* a span
+/// cap: detectors extend every span to its real terminator,
+/// however long, because capping a span emits the secret's
+/// tail in clear (Glint review). Longer secrets are still
+/// fully redacted, just with an unnumbered placeholder, so
+/// the table never retains a huge copy of one.
 pub const MAX_SECRET_CHARS: usize = 8192;
 /// Shortest value treated as a secret by keyword detectors.
 pub const MIN_SECRET_CHARS: usize = 4;
@@ -161,9 +167,15 @@ struct Candidate {
 
 /// Redact secrets from `input`. See module docs.
 pub fn redact(input: &str) -> RedactionReport {
-    let all: Vec<char> = input.chars().collect();
+    // Bound the allocation *before* collecting: taking
+    // MAX+1 chars both caps memory and detects truncation.
+    // (Collecting first made the cap meaningless for a huge
+    // input.) Text past the cap is not emitted at all, so a
+    // secret straddling the boundary cannot leak its tail.
+    let mut all: Vec<char> = input.chars().take(MAX_REDACT_CHARS + 1).collect();
     let truncated = all.len() > MAX_REDACT_CHARS;
-    let chars = &all[..all.len().min(MAX_REDACT_CHARS)];
+    all.truncate(MAX_REDACT_CHARS);
+    let chars = &all[..];
     let mut candidates = Vec::new();
     detect_pem(chars, &mut candidates);
     detect_prefixed_tokens(chars, &mut candidates);
@@ -181,15 +193,21 @@ pub fn redact(input: &str) -> RedactionReport {
     let mut cursor = 0usize;
     for span in &spans {
         push_clean(&mut out, &chars[cursor..span.start], &mut stripped_controls);
-        let secret: String = chars[span.start..span.end].iter().collect();
-        let placeholder = match table.get(&secret) {
-            Some(&n) => Some(n),
-            None if table.len() < MAX_DISTINCT_SECRETS => {
-                let n = table.len() + 1;
-                table.insert(secret, n);
-                Some(n)
+        // Overlong secrets are redacted whole but not tabled:
+        // no numbered placeholder, no huge retained copy.
+        let placeholder = if span.end - span.start > MAX_SECRET_CHARS {
+            None
+        } else {
+            let secret: String = chars[span.start..span.end].iter().collect();
+            match table.get(&secret) {
+                Some(&n) => Some(n),
+                None if table.len() < MAX_DISTINCT_SECRETS => {
+                    let n = table.len() + 1;
+                    table.insert(secret, n);
+                    Some(n)
+                }
+                None => None,
             }
-            None => None,
         };
         match placeholder {
             Some(n) => out.push_str(&format!("[REDACTED:{}:{}]", span.kind.name(), n)),
@@ -230,7 +248,10 @@ fn push_clean(out: &mut String, chars: &[char], stripped: &mut usize) {
 /// Earliest start wins; ties go to the longest span; spans that
 /// overlap an accepted span are dropped.
 fn resolve_overlaps(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
-    candidates.retain(|c| c.end > c.start && c.end - c.start <= MAX_SECRET_CHARS);
+    // No upper span bound: dropping an overlong candidate
+    // would emit the whole secret in clear. Spans are bounded
+    // by the input cap instead.
+    candidates.retain(|c| c.end > c.start);
     candidates.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     let mut accepted: Vec<Candidate> = Vec::new();
     for cand in candidates {
@@ -243,19 +264,15 @@ fn resolve_overlaps(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
 }
 
 fn starts_with_at(chars: &[char], at: usize, needle: &str) -> bool {
-    let needle: Vec<char> = needle.chars().collect();
-    chars.len() - at.min(chars.len()) >= needle.len() && chars[at..at + needle.len()] == needle[..]
+    let mut rest = chars[at.min(chars.len())..].iter();
+    needle.chars().all(|n| rest.next() == Some(&n))
 }
 
 fn starts_with_ci_at(chars: &[char], at: usize, needle: &str) -> bool {
-    let needle: Vec<char> = needle.chars().collect();
-    if chars.len() - at.min(chars.len()) < needle.len() {
-        return false;
-    }
-    chars[at..at + needle.len()]
-        .iter()
-        .zip(needle.iter())
-        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    let mut rest = chars[at.min(chars.len())..].iter();
+    needle
+        .chars()
+        .all(|n| rest.next().is_some_and(|a| a.eq_ignore_ascii_case(&n)))
 }
 
 fn word_boundary_before(chars: &[char], at: usize) -> bool {
@@ -263,7 +280,9 @@ fn word_boundary_before(chars: &[char], at: usize) -> bool {
 }
 
 /// PEM blocks: `-----BEGIN … PRIVATE KEY-----` through the
-/// matching END line (or the span cap / end of input).
+/// matching END line, however far away it is, or to the end
+/// of input when there is no END line. Never capped mid-block:
+/// a cap emits the key's tail in clear.
 fn detect_pem(chars: &[char], out: &mut Vec<Candidate>) {
     let mut i = 0;
     while i < chars.len() {
@@ -275,9 +294,9 @@ fn detect_pem(chars: &[char], out: &mut Vec<Candidate>) {
             if let Some(he) = header_end {
                 let header: String = chars[i..he].iter().collect();
                 if header.contains("PRIVATE KEY") {
-                    let mut end = chars.len().min(i + MAX_SECRET_CHARS);
+                    let mut end = chars.len();
                     let mut j = he;
-                    while j < end {
+                    while j < chars.len() {
                         if starts_with_at(chars, j, "-----END ") {
                             // Consume through the closing dashes.
                             let mut k = j + 9;
@@ -307,9 +326,11 @@ fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '+' | '=' | '~')
 }
 
-fn take_token(chars: &[char], mut at: usize, max: usize) -> usize {
-    let limit = chars.len().min(at.saturating_add(max));
-    while at < limit && is_token_char(chars[at]) {
+/// End of the token-char run starting at `at`. Deliberately
+/// unbounded (input length is the bound): stopping mid-token
+/// emits the token's tail in clear.
+fn take_token(chars: &[char], mut at: usize) -> usize {
+    while at < chars.len() && is_token_char(chars[at]) {
         at += 1;
     }
     at
@@ -317,35 +338,39 @@ fn take_token(chars: &[char], mut at: usize, max: usize) -> usize {
 
 /// Fixed-prefix token shapes (AWS, GitHub, GitLab, Slack).
 fn detect_prefixed_tokens(chars: &[char], out: &mut Vec<Candidate>) {
-    const PREFIXES: &[(&str, SecretKind, usize, usize)] = &[
-        // (prefix, kind, min total, max total)
-        ("AKIA", SecretKind::AwsAccessKey, 20, 20),
-        ("ASIA", SecretKind::AwsAccessKey, 20, 20),
-        ("ABIA", SecretKind::AwsAccessKey, 20, 20),
-        ("ACCA", SecretKind::AwsAccessKey, 20, 20),
-        ("ghp_", SecretKind::GithubToken, 30, 255),
-        ("gho_", SecretKind::GithubToken, 30, 255),
-        ("ghu_", SecretKind::GithubToken, 30, 255),
-        ("ghs_", SecretKind::GithubToken, 30, 255),
-        ("ghr_", SecretKind::GithubToken, 30, 255),
-        ("github_pat_", SecretKind::GithubToken, 30, 255),
-        ("glpat-", SecretKind::GitlabToken, 20, 255),
-        ("xoxb-", SecretKind::SlackToken, 20, 255),
-        ("xoxp-", SecretKind::SlackToken, 20, 255),
-        ("xoxa-", SecretKind::SlackToken, 20, 255),
-        ("xoxr-", SecretKind::SlackToken, 20, 255),
-        ("xoxs-", SecretKind::SlackToken, 20, 255),
+    const PREFIXES: &[(&str, SecretKind, usize)] = &[
+        // (prefix, kind, min total). No max total: the span
+        // runs to the token's real terminator, however long.
+        ("AKIA", SecretKind::AwsAccessKey, 20),
+        ("ASIA", SecretKind::AwsAccessKey, 20),
+        ("ABIA", SecretKind::AwsAccessKey, 20),
+        ("ACCA", SecretKind::AwsAccessKey, 20),
+        ("ghp_", SecretKind::GithubToken, 30),
+        ("gho_", SecretKind::GithubToken, 30),
+        ("ghu_", SecretKind::GithubToken, 30),
+        ("ghs_", SecretKind::GithubToken, 30),
+        ("ghr_", SecretKind::GithubToken, 30),
+        ("github_pat_", SecretKind::GithubToken, 30),
+        ("glpat-", SecretKind::GitlabToken, 20),
+        ("xoxb-", SecretKind::SlackToken, 20),
+        ("xoxp-", SecretKind::SlackToken, 20),
+        ("xoxa-", SecretKind::SlackToken, 20),
+        ("xoxr-", SecretKind::SlackToken, 20),
+        ("xoxs-", SecretKind::SlackToken, 20),
     ];
     let mut i = 0;
     while i < chars.len() {
         if word_boundary_before(chars, i) {
-            for (prefix, kind, min, max) in PREFIXES {
+            for (prefix, kind, min) in PREFIXES {
                 if starts_with_at(chars, i, prefix) {
-                    let end = take_token(chars, i, *max);
-                    // AWS ids are uppercase/digits only.
+                    let end = take_token(chars, i);
+                    // AWS ids are 20 uppercase/digits; a longer
+                    // run starting with one is redacted whole
+                    // rather than leaking its tail, so only the
+                    // first 20 chars need the id shape.
                     let shape_ok = if *kind == SecretKind::AwsAccessKey {
-                        end - i == 20
-                            && chars[i..end]
+                        end - i >= 20
+                            && chars[i..i + 20]
                                 .iter()
                                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
                     } else {
@@ -375,13 +400,13 @@ fn detect_jwt(chars: &[char], out: &mut Vec<Candidate>) {
         if word_boundary_before(chars, i) && starts_with_at(chars, i, "eyJ") {
             let mut end = i;
             let mut dots = 0usize;
-            while end < chars.len() && end - i < 4096 {
+            // No length cap and no stop at the third dot: an
+            // overlong or extra-segment token is consumed to
+            // its real terminator so no tail leaks.
+            while end < chars.len() {
                 let c = chars[end];
                 if c == '.' {
                     dots += 1;
-                    if dots > 2 {
-                        break;
-                    }
                 } else if !(c.is_ascii_alphanumeric() || c == '_' || c == '-') {
                     break;
                 }
@@ -392,7 +417,7 @@ fn detect_jwt(chars: &[char], out: &mut Vec<Candidate>) {
                 end -= 1;
                 dots = dots.saturating_sub(1);
             }
-            if dots == 2 && end - i >= 30 {
+            if dots >= 2 && end - i >= 30 {
                 out.push(Candidate {
                     start: i,
                     end,
@@ -414,7 +439,7 @@ fn detect_authorization(chars: &[char], out: &mut Vec<Candidate>) {
         for scheme in ["Bearer ", "Basic "] {
             if starts_with_ci_at(chars, i, scheme) && word_boundary_before(chars, i) {
                 let value_start = i + scheme.len();
-                let end = take_token(chars, value_start, 4096);
+                let end = take_token(chars, value_start);
                 if end - value_start >= 8 {
                     out.push(Candidate {
                         start: value_start,
@@ -438,7 +463,10 @@ fn detect_url_passwords(chars: &[char], out: &mut Vec<Candidate>) {
             let authority_start = i + 3;
             let mut j = authority_start;
             let mut colon = None;
-            while j < chars.len() && j - authority_start < 512 {
+            // No authority-length cap: giving up mid-password
+            // would emit it in clear. The scan stops at the
+            // first authority terminator, so it stays linear.
+            while j < chars.len() {
                 match chars[j] {
                     '@' => break,
                     ':' if colon.is_none() => colon = Some(j),
@@ -574,8 +602,9 @@ fn value_span(chars: &[char], at: usize) -> Option<usize> {
     if starts_with_at(chars, at, "${") || starts_with_at(chars, at, "$(") {
         return None;
     }
+    // No length cap: stopping mid-value emits its tail.
     let mut end = at;
-    while end < chars.len() && end - at < MAX_SECRET_CHARS {
+    while end < chars.len() {
         let c = chars[end];
         if c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>') {
             break;
@@ -585,13 +614,24 @@ fn value_span(chars: &[char], at: usize) -> Option<usize> {
     if end - at < MIN_SECRET_CHARS {
         return None;
     }
-    let value: String = chars[at..end].iter().collect();
-    let lower = value.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "null" | "true" | "false" | "none" | "undefined" | "changeme" | "example"
-    ) || value.chars().all(|c| c == '*' || c == 'x' || c == '•')
-        || value.starts_with("[REDACTED")
+    // Non-secret checks without collecting a possibly huge
+    // value: the placeholder words are short, masks and the
+    // already-redacted marker check in place.
+    let short_lower: Option<String> = (end - at <= 16).then(|| {
+        chars[at..end]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase()
+    });
+    if short_lower.as_deref().is_some_and(|lower| {
+        matches!(
+            lower,
+            "null" | "true" | "false" | "none" | "undefined" | "changeme" | "example"
+        )
+    }) || chars[at..end]
+        .iter()
+        .all(|&c| c == '*' || c == 'x' || c == '•')
+        || starts_with_at(chars, at, "[REDACTED")
     {
         return None;
     }
@@ -747,6 +787,67 @@ mod tests {
         assert!(report.text.contains("[REDACTED:keyword-value:1]"));
         let huge = "x".repeat(MAX_REDACT_CHARS + 10);
         assert!(redact(&huge).truncated);
+    }
+
+    #[test]
+    fn overlong_secrets_never_leak_tails() {
+        // Regression (Glint review): span caps emitted the
+        // remainder of overlong secrets in clear. Every shape
+        // must now redact to its real terminator.
+        let tail = "TAILMARKERSECRET";
+        // PEM block far past the old 8192 cap, with END line.
+        let pem = format!(
+            "before\n-----BEGIN RSA PRIVATE KEY-----\n{}\n{tail}\n-----END RSA PRIVATE KEY-----\nafter",
+            "A".repeat(20_000)
+        );
+        let report = redact(&pem);
+        assert_eq!(report.count(SecretKind::PrivateKey), 1);
+        assert!(!report.text.contains(tail), "PEM tail leaked");
+        assert!(!report.text.contains("AAAA"), "PEM body leaked");
+        assert!(report.text.ends_with("\nafter"));
+        // PEM with no END line: redacted to end of input.
+        let pem_open = format!("-----BEGIN PRIVATE KEY-----\n{}{tail}", "B".repeat(20_000));
+        let report = redact(&pem_open);
+        assert!(!report.text.contains(tail), "open PEM tail leaked");
+        assert!(!report.text.contains("BBBB"));
+        // Overlong JWT (past the old 4096 cap).
+        let jwt = format!(
+            "eyJ{}.{}.sig{tail} done",
+            "a".repeat(6_000),
+            "b".repeat(6_000)
+        );
+        let report = redact(&jwt);
+        assert_eq!(report.count(SecretKind::Jwt), 1);
+        assert!(!report.text.contains(tail), "JWT tail leaked");
+        assert!(report.text.ends_with(" done"));
+        // Overlong Bearer value.
+        let bearer = format!("Bearer {}{tail} done", "x".repeat(10_000));
+        let report = redact(&bearer);
+        assert!(!report.text.contains(tail), "Bearer tail leaked");
+        assert!(report.text.ends_with(" done"));
+        // Overlong prefixed token (past the old 255 cap).
+        let token = format!("ghp_{}{tail} done", "a".repeat(1_000));
+        let report = redact(&token);
+        assert!(!report.text.contains(tail), "token tail leaked");
+        assert!(report.text.ends_with(" done"));
+        // AWS id with a longer run attached.
+        let aws = format!("AKIAIOSFODNN7EXAMPLE{tail} done");
+        let report = redact(&aws);
+        assert!(!report.text.contains(tail), "AWS tail leaked");
+        assert!(report.text.ends_with(" done"));
+        // Overlong keyword value (past the old 8192 cap).
+        let assignment = format!("API_KEY={}{tail} next", "v".repeat(10_000));
+        let report = redact(&assignment);
+        assert!(!report.text.contains(tail), "keyword tail leaked");
+        assert!(report.text.ends_with(" next"));
+        // Overlong URL password (past the old 512 scan cap).
+        let url = format!(
+            "https://user:{}{tail}@git.example/repo done",
+            "p".repeat(2_000)
+        );
+        let report = redact(&url);
+        assert!(!report.text.contains(tail), "URL password tail leaked");
+        assert!(report.text.contains("@git.example/repo done"));
     }
 
     #[test]

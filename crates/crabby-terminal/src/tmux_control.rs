@@ -622,6 +622,11 @@ impl PlannedCommand {
 /// parsing follows shell-like quoting; single quotes with the
 /// `'\''` escape are the safe form. Control characters
 /// (including newline, the command-injection vector) refuse.
+/// Flag-shaped arguments (leading `-`) are always quoted, so
+/// they cannot be mistaken for options at the quoting layer;
+/// note quoting alone does not stop tmux's own option parser,
+/// which is why [`plan_command`] refuses flag-shaped free
+/// arguments outright rather than relying on this.
 pub fn quote_arg(arg: &str) -> Result<String, String> {
     if arg.chars().count() > 4096 {
         return Err("argument too long".into());
@@ -630,6 +635,7 @@ pub fn quote_arg(arg: &str) -> Result<String, String> {
         return Err("argument contains control characters".into());
     }
     if !arg.is_empty()
+        && !arg.starts_with('-')
         && arg.chars().all(|c| {
             c.is_ascii_alphanumeric()
                 || matches!(c, '_' | '-' | '.' | '/' | ':' | '%' | '@' | '$' | '+' | '=')
@@ -704,6 +710,12 @@ pub fn plan_command(
         }
         _ => {
             for arg in args {
+                // Quoting does not stop tmux's option parser:
+                // a free argument like `-t` would override the
+                // target. Refuse flag-shaped args outright.
+                if arg.starts_with('-') {
+                    return Err(format!("flag-shaped argument refused: {arg}"));
+                }
                 line.push(' ');
                 line.push_str(&quote_arg(arg)?);
             }
@@ -864,6 +876,12 @@ mod tests {
         assert!(quote_arg("a\nkill-server").is_err());
         assert_eq!(quote_arg("it's").unwrap(), "'it'\\''s'");
         assert_eq!(quote_arg("plain-name_1").unwrap(), "plain-name_1");
+        // Flag-shaped args are quoted, and refused as free
+        // arguments to a planned command (target override).
+        assert_eq!(quote_arg("-t").unwrap(), "'-t'");
+        assert_eq!(quote_arg("--help").unwrap(), "'--help'");
+        assert!(plan_command(PlannedCommand::ListWindows, None, &["-t", "%9"]).is_err());
+        assert!(plan_command(PlannedCommand::ListPanes, None, &["-a"]).is_err());
         // run-shell is not plannable.
         assert!(PlannedCommand::parse("run-shell").is_none());
     }

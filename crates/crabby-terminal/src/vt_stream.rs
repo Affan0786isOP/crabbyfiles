@@ -291,6 +291,7 @@ enum State {
     Esc,
     EscIntermediates {
         buf: Vec<u8>,
+        oversized: bool,
     },
     Csi {
         params: Vec<u8>,
@@ -323,7 +324,7 @@ impl State {
     fn buffered(&self) -> usize {
         match self {
             State::Ground | State::Esc => 0,
-            State::EscIntermediates { buf } => buf.len(),
+            State::EscIntermediates { buf, .. } => buf.len(),
             State::Csi {
                 params,
                 intermediates,
@@ -570,23 +571,33 @@ impl VtStream {
         match std::mem::replace(&mut self.state, State::Ground) {
             State::Ground => self.ground(byte, report),
             State::Esc => self.esc(byte, report),
-            State::EscIntermediates { mut buf } => match byte {
+            State::EscIntermediates {
+                mut buf,
+                mut oversized,
+            } => match byte {
                 0x20..=0x2F => {
                     if buf.len() >= MAX_ESC_INTERMEDIATES {
-                        self.emit(
-                            StreamEvent::Oversized {
-                                what: "escape",
-                                cap: MAX_ESC_INTERMEDIATES,
-                            },
-                            report,
-                        );
+                        // Oversized is documented as emitted
+                        // once per unit; the flag enforces it
+                        // (previously every extra intermediate
+                        // re-emitted it).
+                        if !oversized {
+                            oversized = true;
+                            self.emit(
+                                StreamEvent::Oversized {
+                                    what: "escape",
+                                    cap: MAX_ESC_INTERMEDIATES,
+                                },
+                                report,
+                            );
+                        }
                         // Drop the rest of this escape by staying
                         // in intermediates with a full buffer;
                         // final byte still completes it.
                     } else {
                         buf.push(byte);
                     }
-                    self.state = State::EscIntermediates { buf };
+                    self.state = State::EscIntermediates { buf, oversized };
                 }
                 0x30..=0x7E => {
                     let kind = if buf.first() == Some(&b'(')
@@ -608,12 +619,12 @@ impl VtStream {
                     );
                 }
                 0x1B => {
-                    self.state = State::EscIntermediates { buf };
+                    self.state = State::EscIntermediates { buf, oversized };
                     self.abort(AbortReason::InterruptedByEsc, report);
                     self.state = State::Esc;
                 }
                 _ => {
-                    self.state = State::EscIntermediates { buf };
+                    self.state = State::EscIntermediates { buf, oversized };
                     self.abort(AbortReason::InvalidByte, report);
                     self.ground(byte, report);
                 }
@@ -649,6 +660,17 @@ impl VtStream {
                 0x20..=0x2F => {
                     if intermediates.len() < MAX_ESC_INTERMEDIATES {
                         intermediates.push(byte);
+                    } else if !oversized {
+                        oversized = true;
+                        self.emit(
+                            StreamEvent::Oversized {
+                                what: "csi",
+                                cap: MAX_ESC_INTERMEDIATES,
+                            },
+                            report,
+                        );
+                        self.stats.dropped_payload_bytes =
+                            self.stats.dropped_payload_bytes.saturating_add(1);
                     }
                     self.state = State::Csi {
                         params,
@@ -783,7 +805,10 @@ impl VtStream {
                 };
             }
             0x20..=0x2F => {
-                self.state = State::EscIntermediates { buf: vec![byte] };
+                self.state = State::EscIntermediates {
+                    buf: vec![byte],
+                    oversized: false,
+                };
             }
             0x30..=0x7E => {
                 self.emit(
@@ -1047,6 +1072,40 @@ mod tests {
         assert!(whole.contains(&SequenceKind::Hyperlink));
         assert!(whole.contains(&SequenceKind::Charset));
         assert!(whole.contains(&SequenceKind::InvalidBytes));
+    }
+
+    #[test]
+    fn oversized_emitted_once_per_unit() {
+        // Regression (Glint review): escape intermediates past
+        // the cap re-emitted Oversized for every byte.
+        let mut s = VtStream::new();
+        let mut input = vec![0x1B];
+        input.extend(std::iter::repeat(b'(').take(64));
+        input.push(b'B');
+        let report = s.feed(&input);
+        assert_eq!(
+            report
+                .events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::Oversized { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(s.stats().oversized, 1);
+        // Same for a CSI intermediate flood.
+        let mut s = VtStream::new();
+        let mut input = b"\x1b[".to_vec();
+        input.extend(std::iter::repeat(b' ').take(64));
+        input.push(b'm');
+        let report = s.feed(&input);
+        assert_eq!(
+            report
+                .events
+                .iter()
+                .filter(|e| matches!(e, StreamEvent::Oversized { .. }))
+                .count(),
+            1
+        );
     }
 
     #[test]
