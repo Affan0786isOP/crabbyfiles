@@ -178,8 +178,9 @@ pub use textfmt::{
     MAX_TEXT_INPUT_BYTES,
 };
 pub use vfio::{
-    execute_vfio_steps, load_prepared_state, parse_prepared_state, plan_passthrough,
-    probe_iommu_groups, probe_iommu_groups_checked, render_prepared_state, restore_steps_for,
+    execute_vfio_steps, load_prepared_state, load_prepared_state_with_identity,
+    parse_prepared_state, plan_passthrough, probe_iommu_groups, probe_iommu_groups_checked,
+    remove_prepared_state_if_unchanged, render_prepared_state, restore_steps_for,
     restore_steps_for_checked, save_prepared_state, IommuGroup, PassthroughPlan,
     PassthroughRequest, PciAddress, PciDevice, VfioExecError, VfioExecReport, VfioStep,
 };

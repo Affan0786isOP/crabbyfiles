@@ -719,7 +719,16 @@ pub fn install_association(config_dir: &Path, exec_path: &Path) -> std::io::Resu
     refuse_symlink_or_nonfile(&desktop_path, "desktop entry")?;
     refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;
     std::fs::create_dir_all(&apps_dir)?;
+    // Re-prove after creation: an `applications` component
+    // swapped for a symlink since the check above would
+    // redirect the desktop-entry write into its target.
+    refuse_symlink_or_nondir(&apps_dir, "applications directory")?;
+    refuse_symlink_or_nonfile(&desktop_path, "desktop entry")?;
     write_atomic(&desktop_path, &desktop_entry)?;
+    // Same for mimeapps.list before reading it back: the
+    // bounded read follows symlinks, so a link swapped in
+    // since the first check must refuse, not be read/patched.
+    refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;
     let existing = match read_bounded_text(&mimeapps_path, MAX_TEXT_INPUT_BYTES) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -738,7 +747,18 @@ pub fn uninstall_association(config_dir: &Path) -> std::io::Result<Vec<PathBuf>>
     let mut changed = Vec::new();
     refuse_symlink_or_nondir(&config_dir.join("applications"), "applications directory")?;
     let desktop_path = config_dir.join("applications").join(DESKTOP_ID);
-    if std::fs::symlink_metadata(&desktop_path).is_ok() {
+    if let Ok(before) = std::fs::symlink_metadata(&desktop_path) {
+        // Pin the inode judged "ours" below: a foreign file
+        // swapped onto the name between the status read and
+        // the unlink must not be the thing removed.
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            Some((before.dev(), before.ino()))
+        };
+        #[cfg(not(unix))]
+        let identity: Option<(u64, u64)> = None;
+        let _ = &before;
         let status = association_status(config_dir);
         if !status.desktop_is_ours {
             return Err(std::io::Error::new(
@@ -749,6 +769,24 @@ pub fn uninstall_association(config_dir: &Path) -> std::io::Result<Vec<PathBuf>>
                 ),
             ));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let still_ours = std::fs::symlink_metadata(&desktop_path)
+                .map(|m| identity == Some((m.dev(), m.ino())))
+                .unwrap_or(false);
+            if !still_ours {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} changed during uninstall; refusing to remove it",
+                        desktop_path.display()
+                    ),
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = identity;
         std::fs::remove_file(&desktop_path)?;
         changed.push(desktop_path);
     }

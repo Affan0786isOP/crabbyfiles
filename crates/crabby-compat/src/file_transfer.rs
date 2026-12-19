@@ -329,6 +329,49 @@ fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
     true
 }
 
+/// `(dev, ino)` identity of an open file / a non-symlink path,
+/// for proving a path still names the inode this receiver
+/// created before publishing or deleting by that path. A
+/// swapped-in symlink or foreign regular file has a different
+/// identity (or none) and is left exactly as found. Non-Unix
+/// has no stable identity in std, so it reports a sentinel
+/// and callers keep the pre-existing path-based behaviour.
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Some((0, 0))
+    }
+}
+
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink())
+            .map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Some((0, 0))
+    }
+}
+
+/// Remove `path` only while it still names `identity`.
+fn remove_if_identity(path: &Path, identity: Option<(u64, u64)>) {
+    if identity.is_some() && path_identity(path) == identity {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Create a new file `O_EXCL` at mode 0600: a planted symlink
 /// or stale file at the name fails instead of being followed.
 fn create_new_0600(path: &Path) -> Result<File, String> {
@@ -390,7 +433,7 @@ fn read_meta(meta_path: &Path) -> Result<RetainedMeta, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc_o_nofollow());
+        options.custom_flags(libc_o_nofollow() | libc_o_nonblock());
     }
     let file = options
         .open(meta_path)
@@ -525,6 +568,13 @@ pub struct FileReceiver {
     meta_path: PathBuf,
     meta_tmp_path: PathBuf,
     file: Option<File>,
+    /// Identities of the partial/sidecar inodes this receiver
+    /// owns, pinned at creation/resume (sidecar re-pinned on
+    /// every rewrite, which renames a fresh temp over it).
+    /// Publish and cleanup act by path, so both re-prove the
+    /// path still names our inode first.
+    temp_identity: Option<(u64, u64)>,
+    meta_identity: Option<(u64, u64)>,
     finished: bool,
     /// Suspended: retained state survives drop.
     retain: bool,
@@ -625,6 +675,8 @@ impl FileReceiver {
                 temp_path: temp_path.clone(),
                 meta_path: meta_path.clone(),
                 meta_tmp_path: meta_tmp_path.clone(),
+                temp_identity: file_identity(&file),
+                meta_identity: path_identity(&meta_path),
                 file: Some(file),
                 finished: false,
                 retain: false,
@@ -707,7 +759,7 @@ impl FileReceiver {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
-                    options.custom_flags(libc_o_nofollow());
+                    options.custom_flags(libc_o_nofollow() | libc_o_nonblock());
                 }
                 let mut file = options.open(&temp_path).map_err(|e| {
                     format!("cannot open retained partial {}: {e}", temp_path.display())
@@ -772,7 +824,7 @@ impl FileReceiver {
 
     /// Rewrite the sidecar record for this receiver's current
     /// `received` count and active/suspended state.
-    fn rewrite_meta(&self, active: bool) -> Result<(), String> {
+    fn rewrite_meta(&mut self, active: bool) -> Result<(), String> {
         rewrite_meta(
             &self.meta_path,
             &self.meta_tmp_path,
@@ -783,7 +835,11 @@ impl FileReceiver {
                 active,
                 self.received,
             ),
-        )
+        )?;
+        // The rewrite renamed a fresh temp over the sidecar:
+        // re-pin to the inode now at the meta path.
+        self.meta_identity = path_identity(&self.meta_path);
+        Ok(())
     }
 
     /// Retain the partial for a later resume instead of
@@ -943,7 +999,20 @@ impl FileReceiver {
         file.flush()
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("cannot flush {}: {e}", self.temp_path.display()))?;
+        let temp_identity = file_identity(&file);
         drop(file);
+        // The digest was proven over the open handle; publish
+        // acts by path. If the partial path no longer names
+        // that inode (swapped symlink/foreign file), publishing
+        // would store someone else's bytes under the offered
+        // name — refuse and retain, deleting nothing by path.
+        if temp_identity.is_none() || path_identity(&self.temp_path) != temp_identity {
+            self.retain = true;
+            return Err(format!(
+                "retained partial {} changed before publish; refusing, nothing stored",
+                self.temp_path.display()
+            ));
+        }
         // Publish without overwriting: hard-link fails if the
         // final name appeared since begin(), where rename
         // would silently replace it. Filesystems without hard
@@ -951,7 +1020,21 @@ impl FileReceiver {
         // residual race is documented, not hidden).
         match std::fs::hard_link(&self.temp_path, &self.final_path) {
             Ok(()) => {
-                let _ = std::fs::remove_file(&self.temp_path);
+                // A swap between the identity check and the
+                // link could still have linked a foreign inode:
+                // prove the final name is our partial before
+                // calling it stored. Removing a mismatched
+                // final name unlinks only that name; the
+                // foreign inode's other names are untouched.
+                if path_identity(&self.final_path) != temp_identity {
+                    let _ = std::fs::remove_file(&self.final_path);
+                    self.retain = true;
+                    return Err(format!(
+                        "retained partial {} changed during publish; refusing, nothing stored",
+                        self.temp_path.display()
+                    ));
+                }
+                remove_if_identity(&self.temp_path, temp_identity);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(format!(
@@ -968,6 +1051,14 @@ impl FileReceiver {
                 }
                 std::fs::rename(&self.temp_path, &self.final_path)
                     .map_err(|e| format!("cannot publish {}: {e}", self.final_path.display()))?;
+                if path_identity(&self.final_path) != temp_identity {
+                    let _ = std::fs::remove_file(&self.final_path);
+                    self.retain = true;
+                    return Err(format!(
+                        "retained partial {} changed during publish; refusing, nothing stored",
+                        self.temp_path.display()
+                    ));
+                }
             }
         }
         self.finished = true;
@@ -975,7 +1066,7 @@ impl FileReceiver {
         // failure leaves a lone sidecar that refuses later
         // same-digest begins until an operator clears it; the
         // stored file itself is already published.
-        let _ = std::fs::remove_file(&self.meta_path);
+        remove_if_identity(&self.meta_path, self.meta_identity);
         Ok(self.final_path.clone())
     }
 
@@ -989,8 +1080,10 @@ impl FileReceiver {
     fn cleanup_temp(&mut self) {
         self.file = None;
         if !self.finished && !self.retain {
-            let _ = std::fs::remove_file(&self.temp_path);
-            let _ = std::fs::remove_file(&self.meta_path);
+            // Only the inodes this receiver created: a path
+            // swapped for a foreign file is not ours to delete.
+            remove_if_identity(&self.temp_path, self.temp_identity);
+            remove_if_identity(&self.meta_path, self.meta_identity);
         }
     }
 }
@@ -1048,7 +1141,7 @@ impl FileSender {
             use std::os::unix::fs::OpenOptionsExt;
             // O_NOFOLLOW: the symlink check above and the open
             // must agree even if the path is swapped between.
-            options.custom_flags(libc_o_nofollow());
+            options.custom_flags(libc_o_nofollow() | libc_o_nonblock());
         }
         let mut file = options
             .open(path)
@@ -1056,7 +1149,7 @@ impl FileSender {
         let opened = file
             .metadata()
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-        if !opened.is_file() || opened.len() != size {
+        if !opened.is_file() || opened.len() != size || !same_file(&meta, &opened) {
             return Err(format!(
                 "{} changed between stat and open; refusing to send",
                 path.display()
@@ -1220,6 +1313,23 @@ fn libc_o_nofollow() -> i32 {
     )))]
     {
         0
+    }
+}
+
+/// `O_NONBLOCK` value per platform, ORed with `O_NOFOLLOW` at
+/// every guarded open above: a fifo swapped in after the
+/// pre-open stat must refuse, not block the open forever
+/// before the identity re-check can run. A no-op for the
+/// regular files these opens require.
+#[cfg(unix)]
+fn libc_o_nonblock() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0x0004
     }
 }
 
@@ -1511,6 +1621,56 @@ mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
         assert!(temp.symlink_metadata().unwrap().file_type().is_symlink());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_publish_and_abort_never_act_on_swapped_partial() {
+        let inbox = temp_dir("swap");
+        let victim = inbox.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        // Finish: partial path swapped for a symlink to the
+        // victim after the bytes were proven over the handle.
+        // Publishing by path would store the victim's inode
+        // under the offered name; it must refuse instead and
+        // leave link and victim exactly as found.
+        let data = b"payload".to_vec();
+        let mut rx = FileReceiver::begin(
+            &inbox,
+            1,
+            "a.bin",
+            data.len() as u64,
+            sha256(&data),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        rx.write_chunk(0, &data).unwrap();
+        let (part, _meta) = retained_paths(&inbox, &sha256(&data));
+        std::fs::remove_file(&part).unwrap();
+        std::os::unix::fs::symlink(&victim, &part).unwrap();
+        assert!(rx.finish().is_err());
+        assert!(!inbox.join("a.bin").exists(), "nothing stored");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(part.symlink_metadata().unwrap().file_type().is_symlink());
+        // Abort: partial path swapped for a foreign regular
+        // file; cleanup deletes only our inode, so the foreign
+        // file survives.
+        let data2 = b"second".to_vec();
+        let rx2 = FileReceiver::begin(
+            &inbox,
+            2,
+            "b.bin",
+            data2.len() as u64,
+            sha256(&data2),
+            MAX_FILE_BYTES,
+        )
+        .unwrap();
+        let (part2, _meta2) = retained_paths(&inbox, &sha256(&data2));
+        std::fs::remove_file(&part2).unwrap();
+        std::fs::write(&part2, b"foreign").unwrap();
+        rx2.abort();
+        assert_eq!(std::fs::read(&part2).unwrap(), b"foreign");
+        let _ = std::fs::remove_dir_all(&inbox);
     }
 
     #[test]
