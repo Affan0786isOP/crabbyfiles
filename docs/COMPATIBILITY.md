@@ -31,6 +31,11 @@ gaming import <settings.txt> [--program <exe>] |
   vm guest <registry.txt> <name> plan |
   status [--status-file PATH] |
   serve [--execute] [guest-agent serve flags...] |
+  vm display <registry.txt> <name> plan|status|client
+  [--client remote-viewer|spicy] [--client-bin PATH]
+  [--timeout-secs N] [--execute] |
+  spice client --socket PATH [--client remote-viewer|spicy]
+  [--client-bin PATH] [--timeout-secs N] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -743,17 +748,31 @@ refuse to launch, and `assoc decide` stays decision-only.
   external overlays are untouched; listing dates carry no zone
   and are treated as UTC. Seamless windows/clipboard/
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
-  (Linux) installed inside the guest. SPICE itself is planning
-  only (`spice.rs`, CLI `spice plan`): loopback-TCP (ticket
-  required) or unix-socket server fragment, QXL/virtio-gpu
-  display, and the vdagent virtserialport channel are validated
-  and emitted as data (`spice plan --ticket-file FILE` reads
-  the ticket from a capped regular file so it never rides in
-  argv; `--ticket PW` still works but warns) — nothing spawns
-  QEMU or opens a socket, and no real SPICE session is
-  verified. The VM plan can now carry the unix-socket variant
-  (see the seamless-VM bullet), but that is still plan-level:
-  no client has connected to a Crabby-launched VM.
+  (Linux) installed inside the guest. The SPICE server side is
+  planning only (`spice.rs`, CLI `spice plan`): loopback-TCP
+  (ticket required) or unix-socket server fragment,
+  QXL/virtio-gpu display, and the vdagent virtserialport
+  channel are validated and emitted as data
+  (`spice plan --ticket-file FILE` reads the ticket from a
+  capped regular file so it never rides in argv;
+  `--ticket PW` still works but warns) — nothing spawns QEMU
+  or opens a socket. The client side now has a guarded spawn
+  (`spice_client.rs`, CLI `spice client --socket PATH
+  [--client remote-viewer|spicy] [--client-bin PATH]
+  [--timeout-secs N] [--execute]`, plus the `vm display`
+  bridge below): unix-socket only, so no ticket ever rides in
+  the client argv and filesystem permissions are the access
+  control; dry-run by default (plan, uri, and argv printed,
+  nothing spawned), and `--execute` spawns only the planned
+  argv under a timeout (no `--timeout-secs` waits for the GUI
+  client to close, like `looking-glass client`). The VM plan
+  can carry the unix-socket variant (see the seamless-VM
+  bullet), so QEMU binds the socket at VM start and the
+  client attaches after. Evidence is fixture/fake-client CLI
+  tests; no live SPICE session against a Crabby-launched VM
+  is verified, and the guest still needs SPICE guest tools
+  (Windows) or spice-vdagent (Linux) for clipboard and
+  drag-and-drop.
   Non-loopback binds are
   refused by construction.
 - virtiofs shared folders have a guarded daemon supervisor
@@ -930,6 +949,31 @@ refuse to launch, and `assoc decide` stays decision-only.
   spec's clipboard policy. Evidence is fixture/socket CLI
   tests including an executed serve against the real
   `guest-agent client`; no live QEMU guest verified.
+  The SPICE display has the same managed bridge:
+  `vm display <registry.txt> <name> plan|status|client
+  [--client remote-viewer|spicy] [--client-bin PATH]
+  [--timeout-secs N] [--execute]` resolves the registered
+  spec's `spice-socket` (a spec registered without one is
+  refused with the re-register remedy, since its plan has no
+  SPICE server for a client to attach to). Arguments are
+  validated strictly (exit 2) before the registry is read;
+  `--client`/`--client-bin` are allowed on `plan` so the
+  equivalent raw `spice client --socket ...` command shows
+  the chosen client, while `--execute`/`--timeout-secs` are
+  client-only. `plan` prints the resolved socket, the
+  clipboard policy derived from the spec, the equivalent
+  command, and the start-order note (QEMU binds the socket
+  at VM start, so the VM starts first and the client
+  attaches after). `status` probes the socket path without
+  connecting: absent reports the start-the-VM remedy (exit
+  1), a bound socket reports present (exit 0) with the
+  stale-socket caveat — presence is not proof a VM is
+  running — and anything else at the path is refused (exit
+  1). `client` dry-runs by default and on `--execute` runs
+  the same guarded spawn as raw `spice client`, exiting 0
+  only when the client exits 0 without timing out.
+  Evidence is fixture/socket and fake-client CLI tests; no
+  live SPICE session or QEMU guest verified.
   Both serve routes accept `--status-file PATH`: a
   counts-only status snapshot (`guest_serve_status.rs`,
   strict fixed-key format, atomic 0600, symlinked
