@@ -74,6 +74,17 @@ pub mod x11_clipboard;
 pub mod x11_enum;
 pub mod x11_window_control;
 
+pub mod prefix_drive;
+pub mod prefix_run;
+pub mod profile_copy;
+pub mod vm_clone;
+pub mod vm_disk;
+pub mod vm_firmware;
+pub mod vm_network;
+pub mod vm_shared;
+pub mod vm_status;
+pub mod vm_vfio;
+
 pub use association::{
     association_status, decide_open, install_association, parse_lnk_target, uninstall_association,
     unpatch_mimeapps, AssociationStatus, AssociationTable, Handler, OpenDecision,
