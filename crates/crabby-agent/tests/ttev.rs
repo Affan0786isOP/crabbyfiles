@@ -57,12 +57,12 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // Full catalog is 691 host-side (645 + 18 Leap-14/Paint);
+    // Full catalog is 700 host-side (645 + 18 Leap-14/Paint);
     // bus.actions under `*`
     // lists every granted (available) action and hides the
     // unavailable honest stubs.
-    assert_eq!(reg.descriptors().len(), 691);
-    assert!(list.len() < 691);
+    assert_eq!(reg.descriptors().len(), 700);
+    assert!(list.len() < 700);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -513,8 +513,8 @@ fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() 
         .unwrap();
     // Granted tools only: unavailable stubs are not listed,
     // even under `*`.
-    assert_eq!(host.registry().descriptors().len(), 691);
-    assert!(tools.len() < 691);
+    assert_eq!(host.registry().descriptors().len(), 700);
+    assert!(tools.len() < 700);
     assert!(!tools
         .iter()
         .any(|t| t.get("name").and_then(Json::as_str) == Some("terminal__send_input")));
@@ -1061,7 +1061,7 @@ fn editor_whole_app_verbs_are_dispatched_with_gates() {
     let mut reg = opts.build_registry().unwrap();
     reg.set_prompt(Box::new(|_| true));
     // Catalog: available, honest classification, totals unchanged.
-    assert_eq!(reg.descriptors().len(), 691);
+    assert_eq!(reg.descriptors().len(), 700);
     for (id, mutates, sensitive) in [
         ("text_editor.replace_all_regex", true, false),
         ("text_editor.sort_lines", true, false),
@@ -1361,4 +1361,68 @@ fn viewer_leap2_verbs_are_bus_reachable() {
         found.get("images").and_then(Json::as_arr).map(|a| a.len()),
         Some(0)
     );
+}
+
+#[test]
+fn swoop_ttev_verbs_available_and_gated() {
+    let base = temp_workspace("swoop");
+    let mut reg = registry(&base, &["*"]);
+    // All four were counted unavailable before the fold-in;
+    // now they are available, with honest classification:
+    // inspector sensitive, the three writers host-only.
+    for (id, sensitive, host_only) in [
+        ("task_manager.process_inspector", true, false),
+        ("task_manager.set_efficiency_mode", false, true),
+        ("task_manager.set_affinity", false, true),
+        ("image_viewer.strip_metadata_copy", false, true),
+    ] {
+        let (desc, allowed, _) = reg
+            .descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        assert!(desc.available, "{id}");
+        assert!(allowed, "{id}");
+        assert_eq!(desc.sensitive, sensitive, "{id}");
+        assert_eq!(desc.host_confirmation_only, host_only, "{id}");
+    }
+    // Inspector dispatch reaches the facade (unknown pid is a
+    // facade error, not unknown-action / not-available).
+    let err = reg
+        .call(
+            "test",
+            "task_manager.process_inspector",
+            &args(vec![("pid", Json::Num(4_000_000.0))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_ne!(err.code(), "unknown_action", "{err}");
+    assert_ne!(err.code(), "not_available", "{err}");
+    // Efficiency/affinity are host-confirmation-only: client
+    // confirmation never approves them in-process.
+    for (id, call_args) in [
+        (
+            "task_manager.set_efficiency_mode",
+            args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+                ("enable", Json::Bool(true)),
+            ]),
+        ),
+        (
+            "task_manager.set_affinity",
+            args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+                ("cpus", Json::Arr(vec![Json::Num(0.0)])),
+            ]),
+        ),
+        ("image_viewer.strip_metadata_copy", args(vec![])),
+    ] {
+        let err = reg.call("test", id, &call_args, confirmed(), 100).unwrap_err();
+        assert_ne!(err.code(), "unknown_action", "{id}: {err}");
+        assert_ne!(err.code(), "not_available", "{id}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }

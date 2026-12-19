@@ -147,11 +147,10 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 ## Current status (honest)
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
-**2,154 screenshots** in `screenshots/`, agent registry at
-**2,154 screenshots** in `screenshots/`, agent registry at
-**691 typed actions** (674 Leap-14/Paint/Text Editor
-bundle + `notifications.list_redacted` + 16 verbs landed
-on `main` since the bundle base, re-measured 2026-12-18,
+**2,163 screenshots** in `screenshots/`, agent registry at
+**700 typed actions** (691 union + 9 swoop fold-in verbs;
+four ttev verbs already counted unavailable are now wired
+available, re-measured 2026-12-18,
 `packaging/check-release-facts.py` green; latest published
 release is still v0.1.3, v0.2.0 in development). Earlier
 2026-12-16 measure: ~528k lines of Rust, 2,878 tests green. The vision these

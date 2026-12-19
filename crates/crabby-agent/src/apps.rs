@@ -337,6 +337,11 @@ impl FilesApp {
                 stale_days: opt_u64(args, "stale_days").map(|n| n as u32),
                 limit: opt_u64(args, "limit").map(|n| n as usize),
             },
+            "cleanup_plan" => AgentRequest::CleanupPlan {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
             },
@@ -1376,6 +1381,94 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ])
         }
+        AgentResponse::CleanupPlanned {
+            root,
+            report,
+            truncated,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("scanned_at_unix", Json::Num(report.scanned_at_unix as f64)),
+            ("visited", Json::Num(report.visited as f64)),
+            ("files", Json::Num(report.files as f64)),
+            ("dirs", Json::Num(report.dirs as f64)),
+            ("symlinks", Json::Num(report.symlinks as f64)),
+            ("skipped_hidden", Json::Num(report.skipped_hidden as f64)),
+            (
+                "excluded_entries",
+                Json::Num(report.excluded_entries as f64),
+            ),
+            (
+                "depth_limited_dirs",
+                Json::Num(report.depth_limited_dirs as f64),
+            ),
+            ("error_count", Json::Num(report.error_count as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            ("complete", Json::Bool(report.is_complete() && !truncated)),
+            (
+                "reclaimable_bytes",
+                Json::Num(report.reclaimable_bytes() as f64),
+            ),
+            (
+                "preselected_bytes",
+                Json::Num(report.preselected_bytes() as f64),
+            ),
+            (
+                "totals",
+                Json::Arr(
+                    report
+                        .totals
+                        .iter()
+                        .map(|total| {
+                            Json::obj(vec![
+                                ("category", Json::s(total.category.tag())),
+                                ("label", Json::s(total.category.label())),
+                                ("items", Json::Num(total.items as f64)),
+                                (
+                                    "logical_bytes",
+                                    Json::Num(total.logical_bytes as f64),
+                                ),
+                                (
+                                    "reclaimable_bytes",
+                                    Json::Num(total.reclaimable_bytes as f64),
+                                ),
+                                ("listed", Json::Num(total.listed as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "candidates",
+                Json::Arr(
+                    report
+                        .candidates
+                        .iter()
+                        .map(|c| {
+                            Json::obj(vec![
+                                ("path", Json::s(c.path.to_string_lossy())),
+                                ("category", Json::s(c.category.tag())),
+                                ("size", Json::Num(c.size as f64)),
+                                (
+                                    "reclaimable_bytes",
+                                    Json::Num(c.reclaimable_bytes as f64),
+                                ),
+                                ("modified_unix", Json::Num(c.modified_unix as f64)),
+                                ("is_dir", Json::Bool(c.is_dir)),
+                                ("is_symlink", Json::Bool(c.is_symlink)),
+                                ("link_count", Json::Num(c.link_count as f64)),
+                                ("preselected", Json::Bool(c.preselected)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s(
+                    "read-only cleanup recommendations; nothing trashed - execution stays with the human in Explorer or files.trash, one path at a time",
+                ),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -1552,6 +1645,18 @@ impl SemanticApp for FilesApp {
                     ("path", "string", true),
                     ("include_hidden", "boolean", false),
                     ("stale_days", "integer", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "cleanup_plan",
+                "Cleanup recommendations for a folder: temp/cache/old-log/installer/old-large/empty/broken-link candidates with per-category totals and reclaimable accounting; read-only, nothing trashed, sensitive/denied/hidden excluded and counted, escaping links excluded entirely",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
                     ("limit", "integer", false),
                 ]),
             ),
@@ -5358,11 +5463,28 @@ mod catalog_pin_tests {
             "calendar.presence_ooo_conflicts",
             "calendar.presence_next_up",
             "mail.assess_message_safety",
+            // Swoop fold-in (691 + 9 = 700): p1/files verbs
+            // newly advertised; the four ttev verbs were
+            // already counted unavailable and are now wired
+            // available (task_manager x3, image_viewer x1).
+            "notes.set_recurring_reminder",
+            "mail.carddav_sync_preview",
+            "archive.edit",
+            "backup.rotation_plan",
+            "media.import_playlist",
+            "media.export_playlist",
+            "pdf.split_plan",
+            "store.import_preview",
+            "files.cleanup_plan",
+            "task_manager.process_inspector",
+            "task_manager.set_efficiency_mode",
+            "task_manager.set_affinity",
+            "image_viewer.strip_metadata_copy",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 700; // 691 union + 9 swoop fold-in verbs newly advertised (notes.set_recurring_reminder, mail.carddav_sync_preview, archive.edit, backup.rotation_plan, media.import/export_playlist, pdf.split_plan, store.import_preview, files.cleanup_plan); task_manager.process_inspector/set_efficiency_mode/set_affinity + image_viewer.strip_metadata_copy were already counted unavailable and are now wired available, count unchanged for those four
 }

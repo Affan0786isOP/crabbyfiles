@@ -68,6 +68,10 @@ pub struct P1Options {
     /// Host-pinned Ed25519 store signing key; `None` = no installs.
     pub store_pinned_key: Option<[u8; 32]>,
     pub store_channel: String,
+    /// Host-configured store home for `store.import_preview`
+    /// (read-only preview against persisted state); `None`
+    /// keeps the verb facade-refused, never simulated.
+    pub store_home: Option<PathBuf>,
 }
 
 impl P1Options {
@@ -331,6 +335,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Safety report carries link URLs/hosts, sender
                 // signals and attachment names/reasons.
                 | "assess_message_safety"
+                // CardDAV preview lines name contact uids and
+                // sync decisions over supplied address-book data.
+                | "carddav_sync_preview"
         ) | (
             "calendar",
             "get_event"
@@ -409,7 +416,15 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-14 drill plan names the selected
                 // snapshot id, like the coverage plan.
                 | "restore_drill_plan"
-        ) | ("media", "search" | "player_info" | "queue" | "bookmark")
+                // Rotation plan names snapshot ids and signing
+                // key ids, like the restore-point plans.
+                | "rotation_plan"
+        ) | (
+            "media",
+            // Export text carries filesystem paths (facade
+            // control verb); import summary names the playlist.
+            "search" | "player_info" | "queue" | "bookmark" | "export_playlist"
+        )
     )
 }
 
@@ -3381,6 +3396,20 @@ impl SemanticApp for MailApp {
                 // sender signals, attachment names); body links
                 // only with the facade body grant.
                 verb("assess_message_safety", false, &[("id", "string", true)]),
+                // Swoop CardDAV preview: stateless read over
+                // caller-supplied vCards/state/listing; sensitive
+                // (contact uids), nothing contacted or stored.
+                verb(
+                    "carddav_sync_preview",
+                    false,
+                    &[
+                        ("local_vcards", "string", true),
+                        ("state_text", "string", false),
+                        ("listing_xml", "string", true),
+                        ("allow_deletes", "boolean", false),
+                        ("full_listing", "boolean", false),
+                    ],
+                ),
                 verb(
                     "plan_outbox_drain",
                     false,
@@ -4893,6 +4922,29 @@ impl SemanticApp for MailApp {
                 action,
                 "trash only; permanent deletion is user-only",
             )),
+            "carddav_sync_preview" => {
+                let preview = self
+                    .api
+                    .carddav_sync_preview(
+                        arg_str(args, "local_vcards")?,
+                        opt_str(args, "state_text").unwrap_or(""),
+                        arg_str(args, "listing_xml")?,
+                        opt_bool(args, "allow_deletes", false),
+                        opt_bool(args, "full_listing", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&preview.summary)),
+                    ("action_lines", strs_json(&preview.action_lines)),
+                    ("conflicts", Json::Num(preview.conflicts as f64)),
+                    ("truncated", Json::Bool(preview.truncated)),
+                    (
+                        "note",
+                        Json::s("stateless preview; nothing contacted, stored, or deleted"),
+                    ),
+                ]))
+            }
             "sync_account" => Err(unavailable(
                 "mail",
                 action,
@@ -7437,6 +7489,53 @@ fn note_summary_json(n: &crabby_notes::NoteSummary) -> Json {
     ])
 }
 
+/// Exact reminder snapshot for undo tokens (instant, done
+/// flag, and the full recurrence rule incl. anchor day).
+fn reminder_snapshot_json(previous: Option<crabby_notes::Reminder>) -> Vec<(&'static str, Json)> {
+    let repeat = previous.and_then(|r| r.repeat);
+    vec![
+        (
+            "at",
+            previous
+                .map(|r| Json::Num(r.at as f64))
+                .unwrap_or(Json::Null),
+        ),
+        ("done", Json::Bool(previous.is_some_and(|r| r.done))),
+        (
+            "freq",
+            repeat
+                .map(|rep| Json::s(rep.freq.label()))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "interval",
+            repeat
+                .map(|rep| Json::Num(rep.interval as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "remaining",
+            repeat
+                .and_then(|rep| rep.remaining)
+                .map(|n| Json::Num(n as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "until",
+            repeat
+                .and_then(|rep| rep.until)
+                .map(|n| Json::Num(n as f64))
+                .unwrap_or(Json::Null),
+        ),
+        (
+            "anchor_day",
+            repeat
+                .map(|rep| Json::Num(rep.anchor_day as f64))
+                .unwrap_or(Json::Null),
+        ),
+    ]
+}
+
 impl SemanticApp for NotesApp {
     fn app_id(&self) -> &'static str {
         "notes"
@@ -7561,6 +7660,18 @@ impl SemanticApp for NotesApp {
                     "set_reminder",
                     true,
                     &[("id", "integer", true), ("at", "integer", true)],
+                ),
+                verb(
+                    "set_recurring_reminder",
+                    true,
+                    &[
+                        ("id", "integer", true),
+                        ("at", "integer", true),
+                        ("freq", "string", true),
+                        ("interval", "integer", false),
+                        ("remaining", "integer", false),
+                        ("until", "integer", false),
+                    ],
                 ),
                 verb("clear_reminder", true, &[("id", "integer", true)]),
                 verb(
@@ -8290,6 +8401,10 @@ impl SemanticApp for NotesApp {
                                     .unwrap_or(Json::Null),
                             ),
                             ("tags", strs_json(&r.summary.tags)),
+                            (
+                                "repeat",
+                                r.repeat.as_ref().map(Json::s).unwrap_or(Json::Null),
+                            ),
                         ])
                     })
                     .collect();
@@ -8336,17 +8451,72 @@ impl SemanticApp for NotesApp {
                         ("reminder_done", Json::Bool(current.is_some_and(|r| r.done))),
                     ]),
                     format!("Restore previous reminder on note {id}"),
+                    Json::obj(
+                        [
+                            vec![
+                                ("op", Json::s("restore_reminder")),
+                                ("id", Json::Num(id as f64)),
+                            ],
+                            reminder_snapshot_json(previous),
+                        ]
+                        .concat(),
+                    ),
+                )
+            }
+            "set_recurring_reminder" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self.api.store.note(id).and_then(|n| n.reminder);
+                let interval = opt_u64(args, "interval").unwrap_or(1);
+                let interval = u16::try_from(interval).map_err(|_| BusError::InvalidInput {
+                    reason: format!("interval {interval} out of range"),
+                })?;
+                let remaining = match opt_u64(args, "remaining") {
+                    Some(n) => Some(u32::try_from(n).map_err(|_| BusError::InvalidInput {
+                        reason: format!("remaining {n} out of range"),
+                    })?),
+                    None => None,
+                };
+                self.api
+                    .set_recurring_reminder(
+                        id,
+                        arg_i64(args, "at")?,
+                        arg_str(args, "freq")?,
+                        interval,
+                        remaining,
+                        opt_i64(args, "until"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let current = self.api.store.note(id).and_then(|n| n.reminder);
+                ok_undoable(
                     Json::obj(vec![
-                        ("op", Json::s("restore_reminder")),
                         ("id", Json::Num(id as f64)),
                         (
-                            "at",
-                            previous
+                            "reminder_at",
+                            current
                                 .map(|r| Json::Num(r.at as f64))
                                 .unwrap_or(Json::Null),
                         ),
-                        ("done", Json::Bool(previous.is_some_and(|r| r.done))),
+                        (
+                            "repeat",
+                            current
+                                .and_then(|r| r.repeat)
+                                .map(|rep| Json::s(rep.label()))
+                                .unwrap_or(Json::Null),
+                        ),
                     ]),
+                    format!("Restore previous reminder on note {id}"),
+                    Json::obj(
+                        [
+                            vec![
+                                ("op", Json::s("restore_reminder")),
+                                ("id", Json::Num(id as f64)),
+                            ],
+                            reminder_snapshot_json(previous),
+                        ]
+                        .concat(),
+                    ),
                 )
             }
             "purge_note" => Err(unavailable(
@@ -8524,20 +8694,68 @@ impl SemanticApp for NotesApp {
                     .map_err(classify)?;
             }
             Some("restore_reminder") => {
-                // Exact inverse of set/clear/set-done: restore the
-                // snapshotted reminder (or its absence).
+                // Exact inverse of set/clear/set-done/recurring:
+                // restore the snapshotted reminder (or its
+                // absence), recurrence rule included.
                 match token.payload.get("at").and_then(Json::as_i64) {
                     Some(at) => {
-                        self.api.set_reminder(id, at, true, now).map_err(classify)?;
-                        let done = token
-                            .payload
-                            .get("done")
-                            .and_then(Json::as_bool)
-                            .unwrap_or(false);
-                        if done {
-                            self.api
-                                .set_reminder_done(id, true, true, now)
-                                .map_err(classify)?;
+                        let freq = token.payload.get("freq").and_then(Json::as_str);
+                        match freq {
+                            Some(freq) => {
+                                let interval = token
+                                    .payload
+                                    .get("interval")
+                                    .and_then(Json::as_u64)
+                                    .unwrap_or(1) as u16;
+                                let remaining = token
+                                    .payload
+                                    .get("remaining")
+                                    .and_then(Json::as_u64)
+                                    .map(|n| n as u32);
+                                let until =
+                                    token.payload.get("until").and_then(Json::as_i64);
+                                self.api
+                                    .set_recurring_reminder(
+                                        id, at, freq, interval, remaining, until, true, now,
+                                    )
+                                    .map_err(classify)?;
+                                // The facade anchors the rule at
+                                // `at`; restore the snapshotted
+                                // anchor (e.g. the 31st across a
+                                // short month) so the undo is
+                                // exact, not a re-anchored rule.
+                                if let Some(anchor) = token
+                                    .payload
+                                    .get("anchor_day")
+                                    .and_then(Json::as_u64)
+                                {
+                                    if let Some(reminder) = self
+                                        .api
+                                        .store
+                                        .notes
+                                        .iter_mut()
+                                        .find(|n| n.id == id)
+                                        .and_then(|n| n.reminder.as_mut())
+                                    {
+                                        if let Some(repeat) = reminder.repeat.as_mut() {
+                                            repeat.anchor_day = anchor as u8;
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                self.api.set_reminder(id, at, true, now).map_err(classify)?;
+                                let done = token
+                                    .payload
+                                    .get("done")
+                                    .and_then(Json::as_bool)
+                                    .unwrap_or(false);
+                                if done {
+                                    self.api
+                                        .set_reminder_done(id, true, true, now)
+                                        .map_err(classify)?;
+                                }
+                            }
                         }
                     }
                     None => {
@@ -8665,6 +8883,23 @@ impl SemanticApp for MediaApp {
                         ("position_secs", "number", true),
                         ("label", "string", false),
                     ],
+                ),
+                verb(
+                    "import_playlist",
+                    true,
+                    &[
+                        ("name", "string", true),
+                        ("text", "string", true),
+                        ("format", "string", false),
+                        ("base_dir", "string", false),
+                    ],
+                ),
+                // Control-class in the facade (paths disclosed,
+                // audited) but mutates nothing: sensitive read.
+                verb(
+                    "export_playlist",
+                    false,
+                    &[("name", "string", true), ("format", "string", false)],
                 ),
                 destructive("scan", &[("roots", "array", true)]),
             ],
@@ -8982,6 +9217,67 @@ impl SemanticApp for MediaApp {
                     "bookmarks are additive; no remove verb in the facade",
                 )
             }
+            "import_playlist" | "export_playlist" => {
+                let format = match opt_str(args, "format").unwrap_or("m3u") {
+                    "m3u" | "m3u8" => crabby_media::PlaylistFormat::M3u,
+                    "pls" => crabby_media::PlaylistFormat::Pls,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("format must be m3u|m3u8|pls, got {other:?}"),
+                        })
+                    }
+                };
+                if action == "export_playlist" {
+                    let name = arg_str(args, "name")?;
+                    let text = self
+                        .api
+                        .export_playlist(name, format, now)
+                        .map_err(classify)?;
+                    return ok_read(Json::obj(vec![
+                        ("name", Json::s(name)),
+                        ("text", Json::s(text)),
+                    ]));
+                }
+                let name = arg_str(args, "name")?.to_string();
+                let before = self.api.playlists.len();
+                let summary = self
+                    .api
+                    .import_playlist(
+                        &name,
+                        arg_str(args, "text")?,
+                        format,
+                        &PathBuf::from(opt_str(args, "base_dir").unwrap_or(".")),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                // Fingerprint the imported instance (name +
+                // track ids at its index) so undo removes that
+                // playlist, not a same-named earlier one.
+                let track_ids = self
+                    .api
+                    .playlists
+                    .get(before)
+                    .map(|p| p.track_ids.clone())
+                    .unwrap_or_default();
+                ok_undoable(
+                    Json::obj(vec![
+                        ("name", Json::s(&name)),
+                        ("summary", Json::s(summary)),
+                        ("tracks", Json::Num(track_ids.len() as f64)),
+                    ]),
+                    format!("Remove imported playlist {name:?}"),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_imported_playlist")),
+                        ("name", Json::s(name)),
+                        ("index", Json::Num(before as f64)),
+                        (
+                            "track_ids",
+                            Json::Arr(track_ids.iter().map(|i| Json::Num(*i as f64)).collect()),
+                        ),
+                    ]),
+                )
+            }
             "scan" => {
                 let roots: Vec<PathBuf> = str_arr(args, "roots")?
                     .into_iter()
@@ -9069,6 +9365,35 @@ impl SemanticApp for MediaApp {
                     })?;
                 playlist.track_ids = track_ids;
                 Ok(Json::obj(vec![("name", Json::s(name))]))
+            }
+            Some("remove_imported_playlist") => {
+                let name = token
+                    .payload
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let index = token
+                    .payload
+                    .get("index")
+                    .and_then(Json::as_u64)
+                    .unwrap_or(u64::MAX) as usize;
+                let track_ids: Vec<u64> = opt_u64_arr(&token.payload, "track_ids")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|i| i as u64)
+                    .collect();
+                match self.api.playlists.get(index) {
+                    Some(p) if p.name == name && p.track_ids == track_ids => {
+                        self.api.playlists.remove(index);
+                        Ok(Json::obj(vec![("removed", Json::s(name))]))
+                    }
+                    _ => Err(BusError::Failed {
+                        reason: format!(
+                            "imported playlist {name:?} changed since import; refusing to remove a different playlist"
+                        ),
+                    }),
+                }
             }
             Some("restore_track") => {
                 let key = arg_u64(&token.payload, "key")?;
@@ -9209,6 +9534,7 @@ impl SemanticApp for PdfApp {
                     "organize_pages",
                     &[("order", "array", true), ("rotations", "array", false)],
                 ),
+                verb("split_plan", false, &[("ranges", "string", true)]),
                 destructive("save_annotations", &[]),
             ],
             vec![],
@@ -9526,6 +9852,33 @@ impl SemanticApp for PdfApp {
                     "the organized copy was written; delete it to undo",
                 )
             }
+            "split_plan" => {
+                let groups = self
+                    .api
+                    .split_plan(arg_str(args, "ranges")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "groups",
+                        Json::Arr(
+                            groups
+                                .iter()
+                                .map(|g| {
+                                    Json::Arr(
+                                        g.iter().map(|p| Json::Num(*p as f64)).collect(),
+                                    )
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "plan only (zero-based page groups); writing split files stays with the host/CLI",
+                        ),
+                    ),
+                ]))
+            }
             "save_annotations" => {
                 let path = self
                     .api
@@ -9660,6 +10013,15 @@ impl SemanticApp for ArchiveApp {
                     "create_archive",
                     &[
                         ("paths", "array", true),
+                        ("out", "string", true),
+                        ("format", "string", false),
+                        ("level", "string", false),
+                    ],
+                ),
+                destructive(
+                    "edit",
+                    &[
+                        ("ops", "array", true),
                         ("out", "string", true),
                         ("format", "string", false),
                         ("level", "string", false),
@@ -9981,6 +10343,122 @@ impl SemanticApp for ArchiveApp {
                     )
                 }
             }
+            "edit" => {
+                let format = match opt_str(args, "format").unwrap_or("zip") {
+                    "zip" => crabby_archive::CreateFormat::Zip,
+                    "tar" => crabby_archive::CreateFormat::Tar,
+                    "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
+                    "tar_xz" | "tarxz" => crabby_archive::CreateFormat::TarXz,
+                    "7z" | "sevenzip" => crabby_archive::CreateFormat::SevenZip,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "format must be zip|tar|tar_gz|tar_xz|7z, got {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let level = match opt_str(args, "level").unwrap_or("normal") {
+                    "store" => crabby_archive::CompressionLevel::Store,
+                    "fast" => crabby_archive::CompressionLevel::Fast,
+                    "normal" => crabby_archive::CompressionLevel::Normal,
+                    "maximum" => crabby_archive::CompressionLevel::Maximum,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "level must be store|fast|normal|maximum, got {other:?}"
+                            ),
+                        })
+                    }
+                };
+                // ops: [{op: rename|delete|add|replace, index?,
+                // new_name?, path?}] — indices address the opened
+                // archive's entry list, add/replace paths must
+                // live inside the granted root (facade-confined).
+                let rows = match args.get("ops") {
+                    Some(Json::Arr(rows)) => rows.clone(),
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"ops\"".into(),
+                        })
+                    }
+                };
+                let mut ops = Vec::new();
+                for row in &rows {
+                    let index = |row: &Json| -> Result<usize, BusError> {
+                        row.get("index")
+                            .and_then(Json::as_u64)
+                            .map(|n| n as usize)
+                            .ok_or_else(|| BusError::InvalidInput {
+                                reason: "each edit op needs an integer index".into(),
+                            })
+                    };
+                    let text = |row: &Json, key: &str| -> Result<String, BusError> {
+                        row.get(key)
+                            .and_then(Json::as_str)
+                            .map(str::to_string)
+                            .ok_or_else(|| BusError::InvalidInput {
+                                reason: format!("edit op needs a string {key:?}"),
+                            })
+                    };
+                    ops.push(match row.get("op").and_then(Json::as_str) {
+                        Some("rename") => crabby_archive::agent::AgentEditOp::Rename {
+                            index: index(row)?,
+                            new_name: text(row, "new_name")?,
+                        },
+                        Some("delete") => crabby_archive::agent::AgentEditOp::Delete {
+                            index: index(row)?,
+                        },
+                        Some("add") => crabby_archive::agent::AgentEditOp::Add {
+                            path: PathBuf::from(text(row, "path")?),
+                        },
+                        Some("replace") => crabby_archive::agent::AgentEditOp::Replace {
+                            index: index(row)?,
+                            path: PathBuf::from(text(row, "path")?),
+                        },
+                        other => {
+                            return Err(BusError::InvalidInput {
+                                reason: format!(
+                                    "edit op must be rename|delete|add|replace, got {other:?}"
+                                ),
+                            })
+                        }
+                    });
+                }
+                let out = PathBuf::from(arg_str(args, "out")?);
+                let report = self
+                    .api
+                    .edit(
+                        &ops,
+                        &out,
+                        crabby_archive::CreateSpec { format, level },
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("out", Json::s(out.to_string_lossy())),
+                        ("kept", Json::Num(report.kept as f64)),
+                        ("renamed", Json::Num(report.renamed as f64)),
+                        ("deleted", Json::Num(report.deleted as f64)),
+                        ("added", Json::Num(report.added as f64)),
+                        ("replaced", Json::Num(report.replaced as f64)),
+                        ("bytes_in", Json::Num(report.bytes_in as f64)),
+                        ("bytes_out", Json::Num(report.bytes_out as f64)),
+                        (
+                            "verified_entries",
+                            Json::Num(report.verified_entries as f64),
+                        ),
+                        ("warnings", strs_json(&report.warnings)),
+                    ]),
+                    format!("Delete edited archive {}", out.display()),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_created_archive")),
+                        ("out", Json::s(out.to_string_lossy())),
+                    ]),
+                )
+            }
             "convert" => {
                 let format = match opt_str(args, "format").unwrap_or("zip") {
                     "zip" => crabby_archive::CreateFormat::Zip,
@@ -10295,6 +10773,17 @@ impl SemanticApp for BackupApp {
                     "restore_drill_plan",
                     false,
                     &[("job_id", "string", true), ("policy_text", "string", false)],
+                ),
+                // Swoop-D signing-key rotation plan: read-only,
+                // sensitive (snapshot/key ids); no execute verb
+                // exists by design (seed never enters the facade).
+                verb(
+                    "rotation_plan",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("new_public_key_hex", "string", true),
+                    ],
                 ),
                 verb(
                     "file_history",
@@ -11299,6 +11788,58 @@ impl SemanticApp for BackupApp {
                     ),
                 ]))
             }
+            "rotation_plan" => {
+                let plan = self
+                    .api
+                    .rotation_plan(
+                        arg_str(args, "job_id")?,
+                        arg_str(args, "new_public_key_hex")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&plan.job_id)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            plan.rows
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("snapshot_id", Json::s(&r.snapshot_id)),
+                                        (
+                                            "current_key_id",
+                                            r.current_key_id
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "problem",
+                                            r.problem
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("current_key_ids", strs_json(&plan.current_key_ids)),
+                    ("unsigned", Json::Num(plan.unsigned as f64)),
+                    ("new_key_id", Json::s(&plan.new_key_id)),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    ("problems", strs_json(&plan.problems)),
+                    ("executable", Json::Bool(plan.problems.is_empty())),
+                    (
+                        "note",
+                        Json::s(
+                            "plan only; execution is the CLI --rotate-signing-key with the seed file, never through the agent facade",
+                        ),
+                    ),
+                ]))
+            }
             "restore_drill_plan" => {
                 let plan = self
                     .api
@@ -12120,6 +12661,12 @@ pub struct StoreApp {
 }
 
 impl StoreApp {
+    /// Host opt-in: persisted store home the import preview
+    /// reads (never writes; applying stays user/CLI).
+    pub fn with_store_home(mut self, home: PathBuf) -> StoreApp {
+        self.api = self.api.with_store_home(home);
+        self
+    }
     pub fn new(pinned_key: Option<[u8; 32]>, channel: &str) -> StoreApp {
         StoreApp {
             api: crabby_store::agent::AgentApi::new(
@@ -12183,6 +12730,14 @@ impl SemanticApp for StoreApp {
                     ],
                 ),
                 verb("host_conditions", false, &[]),
+                // Swoop portability import preview: plan only
+                // against the host-configured store home (none =
+                // facade refusal); applying stays user/CLI.
+                verb(
+                    "import_preview",
+                    false,
+                    &[("bundle_text", "string", true), ("policy", "string", false)],
+                ),
                 // Leap-12 channel resolution + entitlement
                 // update planners: read-only plans over
                 // caller-supplied offers/entitlement facts;
@@ -12726,6 +13281,85 @@ impl SemanticApp for StoreApp {
                     (
                         "unknown",
                         Json::Arr(probe.unknown.iter().map(|u| Json::s(*u)).collect()),
+                    ),
+                ]))
+            }
+            "import_preview" => {
+                let policy = match opt_str(args, "policy").unwrap_or("merge-newer") {
+                    name => crabby_store::ImportPolicy::parse(name).ok_or_else(|| {
+                        BusError::InvalidInput {
+                            reason: format!(
+                                "policy must be replace|merge-newer|policy-only, got {name:?}"
+                            ),
+                        }
+                    })?,
+                };
+                let preview = self
+                    .api
+                    .import_preview(arg_str(args, "bundle_text")?, policy, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(preview.summary())),
+                    ("noop", Json::Bool(preview.is_noop())),
+                    (
+                        "policy",
+                        preview
+                            .policy
+                            .map(|p| Json::s(p.name()))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "installed_added",
+                        Json::Arr(
+                            preview
+                                .installed_added
+                                .iter()
+                                .map(|(id, v)| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(id)),
+                                        ("version", Json::s(v.to_string())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "installed_changed",
+                        Json::Arr(
+                            preview
+                                .installed_changed
+                                .iter()
+                                .map(|(id, from, to)| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(id)),
+                                        ("from", Json::s(from.to_string())),
+                                        ("to", Json::s(to.to_string())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("installed_removed", strs_json(&preview.installed_removed)),
+                    ("pins_applied", Json::Num(preview.pins_applied as f64)),
+                    ("skips_applied", Json::Num(preview.skips_applied as f64)),
+                    ("hold_applied", Json::Bool(preview.hold_applied)),
+                    ("channel_from", Json::s(&preview.channel_from)),
+                    ("channel_to", Json::s(&preview.channel_to)),
+                    (
+                        "journal_entries_added",
+                        Json::Num(preview.journal_entries_added as f64),
+                    ),
+                    (
+                        "manifest_clock_after",
+                        preview
+                            .manifest_clock_after
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("warnings", strs_json(&preview.warnings)),
+                    (
+                        "note",
+                        Json::s("plan only; applying stays with the user/CLI --apply"),
                     ),
                 ]))
             }
@@ -13458,10 +14092,11 @@ pub fn register_p1(registry: &mut crate::bus::Registry, opts: &P1Options) {
         opts.allow_overwrite,
         opts.allow_backup_prune,
     )));
-    registry.register(Box::new(StoreApp::new(
-        opts.store_pinned_key,
-        &opts.store_channel,
-    )));
+    let store = StoreApp::new(opts.store_pinned_key, &opts.store_channel);
+    registry.register(Box::new(match &opts.store_home {
+        Some(home) => store.with_store_home(home.clone()),
+        None => store,
+    }));
 }
 
 #[cfg(test)]

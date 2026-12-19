@@ -74,6 +74,10 @@ pub struct LivePaths {
     pub notes: PathBuf,
     pub mail: PathBuf,
     pub browser_profile: PathBuf,
+    /// Persisted store home read (never written) by
+    /// `store.import_preview`; applying an import stays
+    /// user/CLI.
+    pub store_home: PathBuf,
 }
 
 impl LivePaths {
@@ -87,6 +91,7 @@ impl LivePaths {
             notes: dir.join("notes.crabby"),
             mail: dir.join("mailbox.json"),
             browser_profile: dir.join("browser-profile"),
+            store_home: dir.join("store-home"),
         }
     }
 
@@ -118,6 +123,8 @@ impl LivePaths {
             mail: crabby_mail::store_path_in(&crabby_mail::app_data_dir()),
             browser_profile: crabby_browser::profile_dir()
                 .unwrap_or_else(|| base.join("browser-profile")),
+            store_home: env_path("CRABBY_STORE_HOME")
+                .unwrap_or_else(|| base.join("store-home")),
         })
     }
 
@@ -132,6 +139,7 @@ impl LivePaths {
             ("notes", self.notes.clone()),
             ("mail", self.mail.clone()),
             ("browser", self.browser_profile.clone()),
+            ("store", self.store_home.clone()),
         ]
     }
 }
@@ -452,10 +460,9 @@ pub fn register_live_suite(
         p1.allow_overwrite,
         p1.allow_backup_prune,
     )));
-    registry.register(Box::new(StoreApp::new(
-        p1.store_pinned_key,
-        &p1.store_channel,
-    )));
+    let store = StoreApp::new(p1.store_pinned_key, &p1.store_channel);
+    let store_home = p1.store_home.clone().unwrap_or_else(|| paths.store_home.clone());
+    registry.register(Box::new(store.with_store_home(store_home)));
 
     crate::shell_apps::register_shell_suite_live(registry, &options.actor, &search_scope);
     // Auth/login/lock status facades (read-only; credential and

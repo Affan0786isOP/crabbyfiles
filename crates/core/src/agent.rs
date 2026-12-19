@@ -424,6 +424,27 @@ pub enum AgentRequest {
         bandwidth_bps: Option<u64>,
         limit: Option<usize>,
     },
+    /// Cleanup recommendations under a folder (swoop fold-in,
+    /// read-only): temp/cache/old-log/installer/old-large/
+    /// empty/broken-link candidates with per-category totals
+    /// and honest reclaimable accounting (`crate::cleanup`).
+    /// Plan only: nothing is trashed here — execution stays
+    /// with the human in Explorer or the individual trash
+    /// verb, one path at a time. Credential-named,
+    /// denied-subtree, Windows-unsafe, and (unless asked)
+    /// hidden entries are excluded inside the walk before
+    /// counting and reported as a count only, never named;
+    /// symlinks are never followed and a link whose target
+    /// escapes the grant (or is credential-named) is excluded
+    /// entirely, so even a broken-link candidate is only one
+    /// whose target stays inside the grant. `limit` caps the
+    /// returned candidate list (totals stay complete for the
+    /// scanned portion).
+    CleanupPlan {
+        path: PathBuf,
+        include_hidden: bool,
+        limit: Option<usize>,
+    },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -454,6 +475,7 @@ impl AgentRequest {
             AgentRequest::StorageAnalyze { .. } => "storage_analyze",
             AgentRequest::OrganizePlan { .. } => "organize_plan",
             AgentRequest::TransferPlan { .. } => "transfer_plan",
+            AgentRequest::CleanupPlan { .. } => "cleanup_plan",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -476,6 +498,7 @@ impl AgentRequest {
                 | AgentRequest::StorageAnalyze { .. }
                 | AgentRequest::OrganizePlan { .. }
                 | AgentRequest::TransferPlan { .. }
+                | AgentRequest::CleanupPlan { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -494,6 +517,7 @@ impl AgentRequest {
             | AgentRequest::DuplicatesDetectPlan { path, .. }
             | AgentRequest::StorageAnalyze { path, .. }
             | AgentRequest::OrganizePlan { path, .. }
+            | AgentRequest::CleanupPlan { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::TransferPlan { path, dest, .. } => {
                 vec![path.clone(), dest.clone()]
@@ -758,6 +782,17 @@ pub enum AgentResponse {
         /// Walk or plan hit a bound: results may be incomplete.
         truncated: bool,
     },
+    /// Outcome of `CleanupPlan` (read-only). The report's
+    /// candidate list is capped at the request limit; category
+    /// totals are complete for the scanned portion and
+    /// `truncated` says when any bound cut the scan or list.
+    /// Entry errors are reduced to a count: their paths could
+    /// name entries the policy excluded.
+    CleanupPlanned {
+        root: PathBuf,
+        report: crate::cleanup::CleanupReport,
+        truncated: bool,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -924,6 +959,11 @@ enum Validated {
         bandwidth_bps: Option<u64>,
         limit: usize,
     },
+    CleanupPlan {
+        root: PathBuf,
+        include_hidden: bool,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -1045,6 +1085,13 @@ impl Validated {
                     conflict.label()
                 ),
                 vec![root.clone(), dest.clone()],
+            ),
+            Validated::CleanupPlan { root, .. } => (
+                format!(
+                    "Plan cleanup under {} (recommendations only, read-only; nothing trashed)",
+                    root.display()
+                ),
+                vec![root.clone()],
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -2408,6 +2455,29 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::CleanupPlan {
+                path,
+                include_hidden,
+                limit,
+            } => {
+                let root = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
+                if !root.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", root.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::CleanupPlan {
+                    root,
+                    include_hidden: *include_hidden,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2674,6 +2744,11 @@ impl Agent {
                 bandwidth_bps,
                 limit,
             )),
+            Validated::CleanupPlan {
+                root,
+                include_hidden,
+                limit,
+            } => Ok(self.run_cleanup_plan(root, include_hidden, limit)),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -3461,6 +3536,165 @@ impl Agent {
             files_scanned: visited,
             excluded_entries,
             truncated,
+        }
+    }
+
+fn run_cleanup_plan(
+        &self,
+        root: PathBuf,
+        include_hidden: bool,
+        limit: usize,
+    ) -> AgentResponse {
+        let options = crate::cleanup::CleanupOptions {
+            max_entries: self.policy.max_search_visited,
+            max_per_category: limit,
+            include_hidden,
+            ..crate::cleanup::CleanupOptions::default()
+        };
+        // Same in-walk exclusion as storage_analyze: denied
+        // subtrees are not descended, credential-named and
+        // Windows-unsafe names never enter the numbers, and a
+        // symlink is judged by its target. A broken link is a
+        // candidate only when its (missing) target lexically
+        // stays inside the grant under a real, in-grant parent
+        // directory and is not credential-named; anything else
+        // is excluded entirely, existence included.
+        let report = crate::cleanup::scan_cleanup_filtered(
+            &root,
+            &options,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &mut |path, kind| {
+                if !self
+                    .access_for(path)
+                    .is_some_and(|a| a.allows(Access::ReadOnly))
+                {
+                    return true;
+                }
+                if let Some(name) = path.file_name() {
+                    let name = name.to_string_lossy();
+                    if !self.policy.allow_sensitive_read
+                        && crabby_agent_types::is_sensitive_file_name(&name)
+                    {
+                        return true;
+                    }
+                    if crabby_agent_types::windows_unsafe_name_reason(&name).is_some() {
+                        return true;
+                    }
+                }
+                if kind != crate::cleanup::CleanupEntryKind::Symlink {
+                    return false;
+                }
+                match fs::canonicalize(path) {
+                    Ok(target) => {
+                        !(self
+                            .access_for(&target)
+                            .is_some_and(|a| a.allows(Access::ReadOnly))
+                            && self.check_not_sensitive(&target).is_ok())
+                    }
+                    Err(_) => !self.broken_link_target_in_grant(path),
+                }
+            },
+        );
+        let mut report = match report {
+            Ok(report) => report,
+            // Root validated readable moments ago; a race
+            // (removed/unreadable/protected mid-flight) reports
+            // as an empty truncated plan, never an io reason
+            // naming paths outside the grant.
+            Err(_) => {
+                return AgentResponse::CleanupPlanned {
+                    root: root.clone(),
+                    report: crate::cleanup::CleanupReport {
+                        root,
+                        scanned_at_unix: now_unix(),
+                        visited: 0,
+                        files: 0,
+                        dirs: 0,
+                        symlinks: 0,
+                        candidates: Vec::new(),
+                        totals: Vec::new(),
+                        skipped_hidden: 0,
+                        excluded_entries: 0,
+                        depth_limited_dirs: 0,
+                        errors: Vec::new(),
+                        error_count: 0,
+                        truncated: true,
+                        cancelled: false,
+                    },
+                    truncated: true,
+                };
+            }
+        };
+        // Entry-error paths could name policy-excluded entries;
+        // the count survives, the paths do not.
+        report.errors.clear();
+        let mut truncated = !report.is_complete();
+        if report.candidates.len() > limit {
+            report.candidates.truncate(limit);
+            truncated = true;
+        }
+        AgentResponse::CleanupPlanned {
+            root,
+            report,
+            truncated,
+        }
+    }
+
+    /// Whether a broken symlink's missing target stays inside
+    /// the grant: lexical resolution against the link's real
+    /// parent, target parent a real in-grant directory, final
+    /// name neither credential-named nor Windows-unsafe.
+    fn broken_link_target_in_grant(&self, link: &Path) -> bool {
+        let (Ok(raw), Some(parent)) = (fs::read_link(link), link.parent()) else {
+            return false;
+        };
+        let joined = if raw.is_absolute() {
+            raw
+        } else {
+            parent.join(raw)
+        };
+        let mut normalized = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    if !normalized.pop() {
+                        return false;
+                    }
+                }
+                std::path::Component::CurDir => {}
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        let Some(name) = normalized.file_name().map(|n| n.to_string_lossy().into_owned())
+        else {
+            return false;
+        };
+        if !self.policy.allow_sensitive_read
+            && crabby_agent_types::is_sensitive_file_name(&name)
+        {
+            return false;
+        }
+        if crabby_agent_types::windows_unsafe_name_reason(&name).is_some() {
+            return false;
+        }
+        let Some(target_parent) = normalized.parent() else {
+            return false;
+        };
+        // The target's parent must be a real directory (not a
+        // symlink hop out of the grant) whose canonical form
+        // is readable inside the grant and not sensitive.
+        match fs::symlink_metadata(target_parent) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            _ => return false,
+        }
+        match fs::canonicalize(target_parent) {
+            Ok(canonical) => {
+                self.access_for(&canonical)
+                    .is_some_and(|a| a.allows(Access::ReadOnly))
+                    && self.check_not_sensitive(&canonical).is_ok()
+            }
+            Err(_) => false,
         }
     }
 
