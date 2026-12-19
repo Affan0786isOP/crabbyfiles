@@ -42,17 +42,25 @@ use crabby_login::persist::{default_path, GreeterPrefs};
 /// the controller fails closed on (corrupt-state block) —
 /// never silently "no gate", and never a crash.
 fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
-    let Ok(path) = std::env::var("CRABBY_FAMILY_GATE_FILE") else {
+    family_gate_from_path(std::env::var_os("CRABBY_FAMILY_GATE_FILE"))
+}
+
+/// Pure core: an explicitly configured gate path is honoured
+/// even when it is not valid UTF-8 (`env::var` would error
+/// and silently disable the gate -- fail-open). Only an unset
+/// or empty value means "no gate".
+fn family_gate_from_path(
+    configured: Option<std::ffi::OsString>,
+) -> (Option<FamilyGate>, Option<String>) {
+    let Some(path) = configured.filter(|p| !p.is_empty()) else {
         return (None, None);
     };
-    if path.is_empty() {
-        return (None, None);
-    }
-    match load_family_gate(std::path::Path::new(&path)) {
+    let path = std::path::PathBuf::from(path);
+    match load_family_gate(&path) {
         Ok(gate) => (Some(gate), None),
         Err(e) => {
             eprintln!(
-                "crabby-login: warning: family gate file {path} failed to load: {e}; \
+                "crabby-login: warning: family gate file {path:?} failed to load: {e}; \
                  failing closed"
             );
             (None, Some(e.to_string()))
@@ -95,7 +103,8 @@ impl TimeSource {
         if self.frozen {
             self.base_unix
         } else {
-            self.base_unix + self.start.elapsed().as_secs() as i64
+            self.base_unix
+                .saturating_add(self.start.elapsed().as_secs() as i64)
         }
     }
 }
@@ -339,7 +348,7 @@ impl App {
                 self.status = "Incorrect password (demo). Nothing was verified; try again.".into();
             }
             SeedState::Power => {
-                self.power.request(PowerAction::ShutDown);
+                self.power.request_at(PowerAction::ShutDown, now);
                 self.status =
                     "Power actions are planned and confirmed, never executed here.".into();
             }
@@ -444,6 +453,13 @@ impl App {
             return;
         }
         if let Some(d) = id.strip_prefix("pin:") {
+            // Same gate as keyboard text: no entry after the
+            // demo sign-in or under a power dialog.
+            if self.controller.phase != GreeterPhase::Greeter
+                || self.power.phase != PowerPhase::Idle
+            {
+                return;
+            }
             match d {
                 "back" => {
                     self.controller.entry.backspace();
@@ -497,7 +513,9 @@ impl App {
                 _ => None,
             };
             if let Some(action) = action {
-                self.power.request(action);
+                // Deadline-bound confirmation: a stale dialog
+                // must not be confirmable minutes later.
+                self.power.request_at(action, self.time.now_unix());
                 self.status = format!(
                     "{}: confirmation required. Nothing will be executed.",
                     action.label()
@@ -599,8 +617,11 @@ impl App {
                 self.status = "Power action cancelled. Nothing was executed.".into();
             }
             "power-confirm" => {
-                if let Some(plan) = self.power.confirm() {
+                if let Some(plan) = self.power.confirm_at(self.time.now_unix()) {
                     self.status = format!("Planned, not executed: {plan}");
+                } else {
+                    self.status =
+                        "Power confirmation expired; nothing was planned or executed.".into();
                 }
             }
             "power-ok" => {
@@ -1674,6 +1695,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         prefs: None,
     };
     let mut seen_state = false;
+    let mut seen_demo = false;
     let mut count = 0usize;
     let mut it = args.into_iter().peekable();
     // Boolean flags take no inline value; value flags refuse repeats,
@@ -1730,7 +1752,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--demo" => {
                 flag(&inline, "--demo")?;
-                dup(a.demo && !seen_state, "--demo")?;
+                dup(seen_demo, "--demo")?;
+                seen_demo = true;
                 a.demo = true;
             }
             "--real" => {
@@ -1787,8 +1810,13 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 let n: i64 = v
                     .parse()
                     .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?;
-                if n < 0 {
-                    return Err(format!("--now must not be negative, got {n}"));
+                // Bounded so civil-date conversion and seed
+                // arithmetic stay in range: an i64::MAX freeze
+                // time is a panic path, not a QA clock.
+                if !(0..=253_402_300_799).contains(&n) {
+                    return Err(format!(
+                        "--now out of range 0..=253402300799, got {n}"
+                    ));
                 }
                 a.now = Some(n);
             }
@@ -1875,7 +1903,11 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     ));
                 }
             }
-            Err(_) => break,
+            // A missing component must not stop the walk: a
+            // symlinked ancestor above it would otherwise be
+            // missed until create_dir_all had already created
+            // directories inside the link target.
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -1891,7 +1923,26 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    // Open with O_NOFOLLOW on Unix so a destination swapped
+    // for a symlink after the check above is refused at open
+    // instead of written through.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100;
+        options.custom_flags(flags);
+    }
+    use std::io::Write;
+    let mut file = options
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    file.write_all(png)
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 fn main() {
@@ -1925,7 +1976,7 @@ fn main() {
     let render = args
         .render
         .clone()
-        .or_else(|| std::env::var("CRABBY_LOGIN_RENDER").ok());
+        .or_else(|| std::env::var("CRABBY_LOGIN_RENDER").ok().filter(|v| !v.is_empty()));
     let demo = args.demo || render.is_some();
     let (offset_min, offset_source) = match args.offset_min {
         Some(n) => (n, OffsetSource::Explicit),
@@ -2011,7 +2062,7 @@ fn main() {
                 if app.controller.phase == GreeterPhase::Greeter
                     && app.power.phase == PowerPhase::Idle
                 {
-                    for c in s.chars() {
+                    for c in s.chars().take(256) {
                         app.controller.entry.push(c);
                     }
                 }
@@ -2079,6 +2130,9 @@ mod args_tests {
             vec!["--theme="],
             vec!["--offset-min", "9999"],
             vec!["--now", "-1"],
+            vec!["--now", "253402300800"],
+            vec!["--now", "9223372036854775807"],
+            vec!["--state", "greeter", "--demo", "--demo"],
             vec!["--bogus"],
             vec!["--prefs", "a", "--prefs", "b"],
             vec!["--prefs", "--demo"],
@@ -2101,6 +2155,12 @@ mod args_tests {
             std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
             assert!(check_render_destination(&base.join("link.png")).is_err());
             assert!(check_render_destination(&base.join("linkdir/new.png")).is_err());
+            // A not-yet-created subdirectory must not stop the
+            // ancestor walk before the symlinked component.
+            assert!(
+                check_render_destination(&base.join("linkdir/newsub/new.png")).is_err(),
+                "symlinked ancestor above a missing directory still refuses"
+            );
             assert_eq!(
                 std::fs::read(base.join("real/victim.png")).unwrap(),
                 b"keep"
@@ -2108,6 +2168,69 @@ mod args_tests {
         }
         assert!(check_render_destination(&base.join("real/new.png")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn power_confirmation_expires_in_the_binary() {
+        use super::{App, SeedState};
+        use crabby_login::model::PowerPhase;
+        use crabby_login::time::OffsetSource;
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            None,
+        );
+        app.activate("power:shutdown");
+        assert!(matches!(app.power.phase, PowerPhase::Confirming(_)));
+        assert!(
+            app.power.confirm_deadline_unix.is_some(),
+            "binary must set the confirmation deadline"
+        );
+        // Simulate the dialog sitting past its deadline.
+        app.power.confirm_deadline_unix = Some(app.time.now_unix() - 1);
+        app.activate("power-confirm");
+        assert_eq!(app.power.phase, PowerPhase::Idle, "stale dialog plans nothing");
+        assert!(app.status.contains("expired"), "{}", app.status);
+    }
+
+    #[test]
+    fn pin_pad_cannot_enter_after_demo_sign_in() {
+        use super::{App, SeedState};
+        use crabby_login::time::OffsetSource;
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::SignedIn,
+            None,
+        );
+        app.activate("pin:1");
+        assert_eq!(app.controller.entry.len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_gate_non_utf8_path_fails_closed_not_open() {
+        use std::os::unix::ffi::OsStringExt;
+        // A configured but non-UTF-8 (and nonexistent) gate
+        // path must be a load error that fails closed, never
+        // silently "no gate".
+        let path = std::ffi::OsString::from_vec(b"/nonexistent/gate-\xff".to_vec());
+        let (gate, error) = super::family_gate_from_path(Some(path));
+        assert!(gate.is_none());
+        assert!(error.is_some(), "configured gate must not vanish");
+        let (gate, error) = super::family_gate_from_path(None);
+        assert!(gate.is_none() && error.is_none());
+        let (gate, error) = super::family_gate_from_path(Some(std::ffi::OsString::new()));
+        assert!(gate.is_none() && error.is_none());
     }
 
     #[test]

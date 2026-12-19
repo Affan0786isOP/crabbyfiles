@@ -91,13 +91,21 @@ pub enum LockState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyToken(u64);
 
-#[derive(Clone, Debug)]
+// No Clone: a cloned machine could retain `Unlocking` after
+// the original was revoked (hotplug/finished), forging a
+// may_unlock the compositor state no longer supports.
+#[derive(Debug)]
 pub struct SessionLockMachine {
     backend: LockBackend,
     state: LockState,
     outputs: BTreeSet<u32>,
     covered: BTreeSet<u32>,
     generation: u64,
+    /// An output arrived beyond MAX_OUTPUTS and is untracked:
+    /// FailedLocked latches until the lock ends, because
+    /// covering/removing tracked outputs cannot prove the
+    /// untracked one is covered.
+    overflow_untracked: bool,
 }
 
 impl SessionLockMachine {
@@ -108,6 +116,7 @@ impl SessionLockMachine {
             outputs: BTreeSet::new(),
             covered: BTreeSet::new(),
             generation: 0,
+            overflow_untracked: false,
         }
     }
 
@@ -144,7 +153,13 @@ impl SessionLockMachine {
             return false;
         }
         let mut collected = BTreeSet::new();
-        for output in outputs {
+        // Bound items examined, not just distinct outputs: an
+        // iterator repeating one id forever must not hang the
+        // lock path.
+        for (examined, output) in outputs.into_iter().enumerate() {
+            if examined >= MAX_OUTPUTS * 4 {
+                return false;
+            }
             collected.insert(output);
             if collected.len() > MAX_OUTPUTS {
                 return false;
@@ -155,6 +170,7 @@ impl SessionLockMachine {
         }
         self.outputs = collected;
         self.covered.clear();
+        self.overflow_untracked = false;
         self.generation = self.generation.wrapping_add(1);
         self.state = LockState::Locking;
         true
@@ -177,6 +193,7 @@ impl SessionLockMachine {
         self.state = LockState::Unlocked;
         self.outputs.clear();
         self.covered.clear();
+        self.overflow_untracked = false;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -190,7 +207,10 @@ impl SessionLockMachine {
             return false;
         }
         self.covered.insert(output);
-        if self.state == LockState::FailedLocked && self.all_outputs_covered() {
+        if self.state == LockState::FailedLocked
+            && !self.overflow_untracked
+            && self.all_outputs_covered()
+        {
             self.state = LockState::Locked;
         }
         true
@@ -200,6 +220,12 @@ impl SessionLockMachine {
     /// uncovered; during verification it invalidates the attempt
     /// (generation bump) and returns to `Locked`.
     pub fn on_output_added(&mut self, output: u32) {
+        if self.state == LockState::Unlocked {
+            // No lock to cover: request_lock takes the explicit
+            // output list, so tracking topology here only leaves
+            // stale uncovered outputs on an unlocked machine.
+            return;
+        }
         if self.state == LockState::Unlocking {
             // Topology changed after verification but before the
             // unlock was sent: the new output is uncovered, so
@@ -214,8 +240,12 @@ impl SessionLockMachine {
             // an unlock over outputs we are not tracking.
             if matches!(
                 self.state,
-                LockState::Locking | LockState::Locked | LockState::Verifying
+                LockState::Locking
+                    | LockState::Locked
+                    | LockState::Verifying
+                    | LockState::FailedLocked
             ) {
+                self.overflow_untracked = true;
                 self.generation = self.generation.wrapping_add(1);
                 self.state = LockState::FailedLocked;
             }
@@ -237,7 +267,11 @@ impl SessionLockMachine {
             self.generation = self.generation.wrapping_add(1);
             self.state = LockState::Locked;
         }
-        if was_present && self.state == LockState::FailedLocked && self.all_outputs_covered() {
+        if was_present
+            && self.state == LockState::FailedLocked
+            && !self.overflow_untracked
+            && self.all_outputs_covered()
+        {
             self.state = LockState::Locked;
         }
     }
@@ -260,6 +294,10 @@ impl SessionLockMachine {
         if self.state != LockState::Locked || !self.all_outputs_covered() {
             return None;
         }
+        // Each attempt gets a fresh token: a success result
+        // replayed from a previous (rejected/unavailable)
+        // attempt must not unlock this one.
+        self.generation = self.generation.wrapping_add(1);
         self.state = LockState::Verifying;
         Some(VerifyToken(self.generation))
     }
@@ -291,7 +329,9 @@ impl SessionLockMachine {
     pub fn on_unlocked(&mut self) {
         if self.state == LockState::Unlocking {
             self.state = LockState::Unlocked;
+            self.outputs.clear();
             self.covered.clear();
+            self.overflow_untracked = false;
             self.generation = self.generation.wrapping_add(1);
         }
     }
@@ -391,6 +431,46 @@ mod tests {
         // into the next lock.
         m.on_compositor_finished();
         assert!(m.uncovered_outputs().is_empty());
+    }
+
+    #[test]
+    fn verify_token_is_single_attempt_and_topology_latches() {
+        // A token from a rejected attempt must not unlock the
+        // next attempt (replayed success result).
+        let mut m = locked_machine();
+        let first = m.begin_verify().unwrap();
+        assert!(!m.on_verify_result(first, AuthOutcome::Rejected));
+        let second = m.begin_verify().unwrap();
+        assert_ne!(first, second);
+        assert!(!m.on_verify_result(first, AuthOutcome::Accepted));
+        assert!(!m.may_unlock());
+        assert!(m.on_verify_result(second, AuthOutcome::Accepted));
+
+        // An iterator repeating one output forever is bounded.
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(!m.request_lock(std::iter::repeat(1).take(100_000)));
+        assert_eq!(m.state(), LockState::Unlocked);
+        // Hotplug while unlocked tracks nothing; unlock clears.
+        m.on_output_added(7);
+        assert!(m.uncovered_outputs().is_empty());
+
+        // Cap overflow latches FailedLocked: re-covering or
+        // removing a tracked output must not clear it while an
+        // untracked output exists.
+        let mut m = SessionLockMachine::new(LockBackend::ExtSessionLock);
+        assert!(m.request_lock(0..MAX_OUTPUTS as u32));
+        assert!(m.on_compositor_locked());
+        for output in 0..MAX_OUTPUTS as u32 {
+            assert!(m.mark_output_covered(output));
+        }
+        m.on_output_added(10_000);
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert!(m.mark_output_covered(0));
+        assert_eq!(m.state(), LockState::FailedLocked);
+        m.on_output_removed(0);
+        assert_eq!(m.state(), LockState::FailedLocked);
+        assert!(m.begin_verify().is_none());
+        assert!(!m.may_unlock());
     }
 
     #[test]

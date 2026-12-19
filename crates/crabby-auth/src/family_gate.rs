@@ -335,7 +335,7 @@ impl FamilyGate {
     /// a fabricated pass. An empty or reserved (`none`)
     /// identity is likewise unknown. Session-level blocks
     /// (bedtime, screen time, category, corrupt state) refuse
-    /// every app; other-child/no-profile never refuse.
+    /// every app; another child's verdict never refuses.
     pub fn evaluate_launch(&self, child: &str, date: &str, hour: u8, app: &str) -> GateVerdict {
         if child != self.child || self.decision == GateDecision::NoProfile {
             return GateVerdict::NoProfile;
@@ -348,8 +348,12 @@ impl FamilyGate {
             // stale exact-app `allowed` does not block (the
             // date/hour rule `evaluate` already applies).
             let was_blocking = match self.decision {
-                GateDecision::Allowed => !checked_this_app && self.app.is_some(),
-                GateDecision::AppNotAllowed => checked_this_app,
+                // An unchecked app (different, none, or legacy)
+                // was UnknownApp when fresh; going stale must
+                // not turn that refusal into a pass. Only a
+                // stale exact-app allowed does not block.
+                GateDecision::Allowed => !checked_this_app,
+                GateDecision::AppNotAllowed => true,
                 decision => decision.is_launch_blocking(),
             };
             return GateVerdict::Stale { was_blocking };
@@ -411,7 +415,8 @@ impl FamilyGate {
     /// `Stale { was_blocking: true }` even when it said
     /// `allowed` (limits may have tightened since). Legacy
     /// v1 and writer-gone-but-young snapshots keep the
-    /// date/hour verdict. Other-child/no-profile never block.
+    /// date/hour verdict. Another child's verdict never
+    /// blocks; a same-child unrefreshed `no-profile` does.
     pub fn evaluate_at(
         &self,
         child: &str,
@@ -421,7 +426,11 @@ impl FamilyGate {
         max_age_secs: Option<u64>,
     ) -> GateVerdict {
         let verdict = self.evaluate(child, date, hour);
-        if verdict == GateVerdict::NoProfile {
+        if child != self.child {
+            // Another child's verdict never blocks this child.
+            // A same-child `no-profile` verdict does not get
+            // this pass when unrefreshed: a profile may have
+            // been created since it was stamped.
             return verdict;
         }
         if self
@@ -446,7 +455,7 @@ impl FamilyGate {
         max_age_secs: Option<u64>,
     ) -> GateVerdict {
         let verdict = self.evaluate_launch(child, date, hour, app);
-        if verdict == GateVerdict::NoProfile {
+        if child != self.child {
             return verdict;
         }
         if self
@@ -587,10 +596,21 @@ fn valid_date(s: &str) -> bool {
             .then(|| s[range].parse::<u32>().ok())
             .flatten()
     };
-    let (Some(_year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
+    let (Some(year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
         return false;
     };
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    // A real calendar date: 2026-02-31 is not writer output.
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    day <= days_in_month
 }
 
 /// Parse a gate file's text strictly per the contract.
@@ -753,7 +773,21 @@ pub fn load_family_gate(path: &Path) -> std::io::Result<FamilyGate> {
         options.custom_flags(flags);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The writer publishes 0600. A group/world-writable
+        // gate file is forgeable by others (a child could
+        // write their own `allowed`), so refuse it whole.
+        if metadata.permissions().mode() & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "family gate file is group/world-writable",
+            ));
+        }
+    }
+    if !metadata.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "family gate path is not a regular file",
@@ -1398,6 +1432,63 @@ mod tests {
         assert!(matches!(v, GateVerdict::Allowed { .. }));
     }
 
+    #[test]
+    fn stale_unchecked_app_and_stale_no_profile_fail_closed() {
+        // Fresh legacy allowed is UnknownApp for launch; an hour
+        // later it must not become a pass merely by going stale.
+        let legacy = parse_family_gate(&valid("allowed", "45", "none")).unwrap();
+        let stale = legacy.evaluate_launch("roshan", "2026-12-18", 22, "Paint");
+        assert_eq!(stale, GateVerdict::Stale { was_blocking: true });
+        assert!(stale.blocks_launch());
+        // Same for a refusal that checked a different app.
+        let refused =
+            parse_family_gate(&v3_text("app-not-allowed", "none", "none", "Browser")).unwrap();
+        let stale = refused.evaluate_launch("roshan", "2026-12-18", 22, "Paint");
+        assert_eq!(stale, GateVerdict::Stale { was_blocking: true });
+        assert!(stale.blocks_launch());
+        // Stale exact-app allowed still does not block launch.
+        let allowed = parse_family_gate(&v3_text("allowed", "45", "none", "Paint")).unwrap();
+        let stale = allowed.evaluate_launch("roshan", "2026-12-18", 22, "Paint");
+        assert_eq!(
+            stale,
+            GateVerdict::Stale {
+                was_blocking: false
+            }
+        );
+
+        // Same-child no-profile with an unrefreshed stamp fails
+        // closed (a profile may have been created since); a
+        // fresh no-profile and another child's stale file pass.
+        let no_profile =
+            parse_family_gate(&stamped_text("no-profile", "none", "4242", "1000000")).unwrap();
+        let fresh = no_profile.evaluate_at("roshan", "2026-12-18", 21, 1_000_100, Some(600));
+        assert_eq!(fresh, GateVerdict::NoProfile);
+        let stale = no_profile.evaluate_at("roshan", "2026-12-18", 21, 1_000_601, Some(600));
+        assert_eq!(stale, GateVerdict::Stale { was_blocking: true });
+        assert!(stale.blocks_login());
+        assert_eq!(
+            no_profile.evaluate_at("family", "2026-12-18", 21, 1_000_601, Some(600)),
+            GateVerdict::NoProfile
+        );
+        // Impossible calendar dates are not writer output.
+        for date in ["2026-02-31", "2023-02-29", "2026-04-31", "0000-01-01"] {
+            assert_eq!(
+                parse_family_gate(&gate_text("roshan", date, "21", "allowed", "45", "none")),
+                Err(FamilyGateError::BadDate),
+                "{date}"
+            );
+        }
+        assert!(parse_family_gate(&gate_text(
+            "roshan",
+            "2024-02-29",
+            "21",
+            "allowed",
+            "45",
+            "none"
+        ))
+        .is_ok());
+    }
+
     // ----- load guards -----
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1417,6 +1508,13 @@ mod tests {
         let dir = temp_dir("load");
         let path = dir.join("gate.txt");
         std::fs::write(&path, valid("bedtime", "none", "none")).unwrap();
+        #[cfg(unix)]
+        {
+            // Writer contract is 0600; the loader refuses
+            // group/world-writable files (test umask may differ).
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let gate = load_family_gate(&path).unwrap();
         assert_eq!(gate.decision, GateDecision::Bedtime);
 
@@ -1453,6 +1551,21 @@ mod tests {
             victim_text,
             "victim intact"
         );
+
+        // A group/world-writable gate file is forgeable by
+        // others: refuse it (the writer publishes 0600).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let writable = dir.join("gate-writable.txt");
+            std::fs::write(&writable, valid("allowed", "45", "none")).unwrap();
+            std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(
+                load_family_gate(&writable).is_err(),
+                "writable gate refused"
+            );
+            std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o640)).unwrap();
+            assert!(load_family_gate(&writable).is_ok(), "0600/0640 gate loads");
+        }
 
         let fifo = dir.join("gate-fifo");
         let status = std::process::Command::new("mkfifo")
