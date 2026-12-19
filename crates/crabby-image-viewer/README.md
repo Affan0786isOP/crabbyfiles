@@ -41,7 +41,17 @@ decodes it), as do ICO/CUR icons (largest entry, PNG or
 DIB 1/4/8/24/32bpp + AND mask), Netpbm PAM (P7, up to
 16-bit), PFM float maps (clamped to 0..=1, no tone mapping)
 and farbfeld. QOI joins PNG/JPEG/PPM/BMP as a lossless
-export format. Theme/sort/export defaults and the Info
+export format. PCX photos open too (own decoder: mono/CGA/EGA
+planar, 256-colour trailer palette, 24-bit planar RGB) and
+PCX joins the export cycle (24-bit, alpha flattened on
+white). XMP can be written, not just read: `embed_xmp`
+replaces/inserts the packet in a JPEG/PNG/WebP(VP8X) copy
+preserving image data/EXIF/ICC, exposed to agents as the
+always-confirm `write_metadata_copy` verb (new file only,
+audit carries field counts, never values). The editor
+gained Hue (-180..180), Grayscale and Sepia sliders
+(sidecar keys `hue`/`grayscale`/`sepia`, old sidecars parse
+neutral). Theme/sort/export defaults and the Info
 panel state persist in `image-viewer-prefs.txt`
 (`--theme`/env still win). Embedded ICC profiles (PNG iCCP, JPEG APP2,
 WebP ICCP, TIFF 34675) are colour-managed: matrix/TRC profiles

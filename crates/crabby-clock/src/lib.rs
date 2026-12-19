@@ -53,6 +53,21 @@
 //! planning and roster expansion, TAI/GPS/NTP and other
 //! alternative time scales, and harmonic tide prediction.
 //!
+//! Leap-9 adds `leap9`: TZif timezone-database parsing and
+//! POSIX TZ rules, iCalendar import with busy/free analysis,
+//! schedule optimisation (weighted intervals, Moore-Hodgson,
+//! WSPT, preemptive EDF, focus packing, CPM), and habit
+//! strength / focus analytics.
+//!
+//! Leap-10 adds `leap10`: prayer/astronomical times with
+//! named calculation methods, high-latitude rules and qibla
+//! bearing, a time-zone abbreviation catalogue with explicit
+//! ambiguity plus an offset-history model with curated sample
+//! zones, shift-roster fatigue rules and fairness, deep
+//! stopwatch lap analytics (regression projection, segments,
+//! outliers), and countdown/event planning with checkpoints
+//! and task readiness.
+//!
 //! Leap-8 adds `leap8`: world-calendar conversion (Julian,
 //! Coptic, Ethiopic, tabular Islamic, Hebrew, arithmetic
 //! Jalali, Maya Long Count, sexagenary years), computing-
@@ -60,6 +75,38 @@
 //! Excel/OLE serials, classic Mac), a quiet-hours alarm
 //! policy, analog hand geometry and SMPTE timecode, and
 //! ISO 8601 interval / repeating-interval expansion.
+//!
+//! Leap-11 adds `leap11`: historical chronology (cutovers,
+//! Old Style/New Style, dual dating, computus elements, era
+//! years, Roman dates), recurring meeting-time fairness
+//! rotation, calendar conflict-resolution planning,
+//! focus-protocol day planning, accessibility announcements
+//! (verbosity, chimes, Braille, haptics, Morse), and
+//! temporal/planetary hours with a mean moon calendar.
+//!
+//! Leap-12 adds `leap12`: full RFC 5545 recurrence depth
+//! (sub-daily frequencies, BYHOUR/BYMINUTE/BYSECOND,
+//! BYYEARDAY, BYWEEKNO, recurrence-set algebra, plain-
+//! English descriptions), scheduling optimisation
+//! (Hungarian assignment, knapsack, bin packing, interval
+//! colouring, deadline sequencing), Keplerian planetary
+//! positions with eclipse-possibility estimation,
+//! multi-zone DST planning (merged calendars, meeting
+//! drift, date-line spread, itineraries), and focus/habit
+//! time-series analytics (Holt forecast, change points,
+//! autocorrelation, Markov transitions, streak survival).
+//!
+//! Leap-13 adds `leap13`: clock-synchronisation algorithms
+//! (NTP offset/delay, clock filter, Marzullo intersection,
+//! Allan deviation, Kalman steering), discrete-event alarm
+//! simulation (speaker contention, doze deferral, snooze
+//! Monte-Carlo, periodic-task feasibility), equatorial
+//! astronomy (alt-az, rise/set/transit, precession,
+//! galactic/ecliptic conversion, bright-star visibility),
+//! further calendars (French Republican, Discordian, Saka,
+//! revised Bengali, era years, Mars sol date), and a
+//! holiday rule engine (observed shifts, US-federal and
+//! England sample sets, bridge days, long weekends).
 //!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
@@ -70,9 +117,14 @@
 pub mod agent;
 pub mod analytics;
 pub mod dst;
+pub mod leap10;
+pub mod leap11;
+pub mod leap12;
+pub mod leap13;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
+pub mod leap9;
 pub mod model;
 pub mod persist;
 pub mod planner;
@@ -198,4 +250,107 @@ pub use leap8::{
     RepeatingInterval, SexagenaryYear, Timecode, WorldCalendar, COCOA_EPOCH_UNIX,
     EXCEL_1900_EPOCH_UNIX, FILETIME_EPOCH_UNIX, MAC_EPOCH_UNIX, MAX_ISO_INTERVAL_CHARS,
     MAX_QUIET_BATCH, MAX_REPEATING_INTERVALS, MAX_TIMECODE_CHARS, OLE_EPOCH_UNIX,
+};
+
+pub use leap9::{
+    critical_path, edf_schedule, focus_analytics, habit_days_to_target, habit_lapse_report,
+    habit_strength, habit_strength_series, habit_weekday_profile, ics_busy_intervals,
+    ics_busy_secs, ics_escape_text, ics_event_occurrences, ics_fold_line, ics_free_slots,
+    ics_unescape_text, moore_hodgson, pack_focus_blocks, parse_ics, parse_posix_tz, parse_tzif,
+    posix_dst_days_in_year, posix_offset_at, posix_transitions_for_year, recommend_focus_cycle,
+    resolve_local_tzif, smith_rule_order, weighted_completion_sum, weighted_interval_scheduling,
+    CpmEntry, DagTask, EdfOutcome, FocusAnalytics, FocusBlock, FocusCycleAdvice, FocusPacking,
+    FocusSample, HabitDay, IcsCalendar, IcsEvent, LapseReport, LocalTimeResolution, OnTimePlan,
+    PosixDst, PosixRule, PosixRuleDay, PosixTz, SchedJob, TzTransition, TzType, TzifZone,
+    WeekdayHabit, WeightedInterval, WeightedSchedule, MAX_FOCUS_SAMPLES, MAX_HABIT_DAYS,
+    MAX_ICS_CHARS, MAX_ICS_EVENTS, MAX_ICS_LINE_CHARS, MAX_POSIX_TZ_CHARS, MAX_SCHEDULE_JOBS,
+    MAX_TZIF_BYTES, MAX_TZIF_LEAPS, MAX_TZIF_TRANSITIONS, MAX_TZIF_TYPES,
+};
+
+pub use leap10::{
+    abbrev_is_ambiguous, abbrev_meanings, abbrevs_at_offset, business_days_until,
+    checkpoint_schedule, compass_point, countdown_parts, current_prayer, evaluate_roster,
+    event_clashes, event_readiness, event_timeline, fastest_segment, fraction_checkpoints,
+    great_circle_km, lap_analytics, lap_deltas, lap_histogram, lap_pace, lap_percentile,
+    lap_rolling_mean_ms, lap_splits_ms, local_mean_time_offset_min, longest_event_gap, next_event,
+    next_prayer, offset_vs_mean_time_min, prayer_calendar_at, prayer_times, prayer_times_at,
+    project_finish, qibla_bearing_deg, qibla_distance_km, recovery_days_after_nights,
+    required_pace, resolve_abbrev, roster_fairness, roster_pattern, roster_spans,
+    rotation_direction, sample_zone_history, schedule_event_tasks, slowest_segment, split_kind,
+    AbbrevMeaning, AsrFactor, Checkpoint, CountdownParts, EventReadiness, EventTask, FatigueRules,
+    HighLatitudeRule, LapAnalytics, OffsetEra, PlannedEvent, Prayer, PrayerMethod, PrayerOptions,
+    PrayerTimes, RosterFairness, RosterFatigue, RosterViolation, Rotation, ScheduledTask,
+    ShiftSpan, SplitKind, TwilightRule, ViolationKind, WorkerLoad, ZoneHistory,
+    DEFAULT_REMINDER_OFFSETS_SECS, KAABA_LAT_DEG, KAABA_LON_DEG, MAX_ABBREV_CHARS, MAX_CHECKPOINTS,
+    MAX_EVENTS, MAX_EVENT_NAME_CHARS, MAX_EVENT_TASKS, MAX_LAP_SAMPLES, MAX_PRAYER_CALENDAR_DAYS,
+    MAX_ROSTER_SHIFTS, MAX_ZONE_ERAS, SAMPLE_ZONE_HISTORIES, TZ_ABBREVIATIONS,
+};
+
+pub use leap11::{
+    adaptive_focus_minutes, alertness_score, announce_countdown, announce_duration, announce_time,
+    blue_moon_months, braille_digits, braille_time, break_debt_min, brown_lunation_number,
+    chime_schedule, coalesce_announcements, computus_elements, core_overlap_minutes, cutover_for,
+    cutover_side, date_from_roman, days_to_julian_date, detect_conflicts, english_dual_year_label,
+    english_legal_year, era_years, fairness_metrics, focus_protocol, free_gaps_after,
+    full_moon_name, gnomon_angle_deg, handoff_windows, haptic_time_pattern,
+    historical_to_gregorian, interruption_recovery, is_supermoon_approx, japanese_era,
+    julian_date_to_days, julian_gregorian_offset_days, moon_phase_calendar, morse_time,
+    new_style_to_old_style, old_style_to_new_style, plan_focus_day, plan_rotation, planetary_hours,
+    planetary_ruler_at, rank_windows_by_alertness, resolve_conflicts, roman_date, roman_numeral,
+    score_slots, shadow_length, slot_pain, sundial_hour_line_deg, temporal_hours, weekday_ruler,
+    AnnounceVerbosity, CalendarCutover, Chime, ComputusElements, ConflictEvent, ConflictPlan,
+    CutoverSide, EraYears, EventConflict, EventResolution, FairnessMetrics, FairnessParticipant,
+    FocusBlockKind, FocusDayBlock, FocusDayPlan, FocusOutcome, FocusProtocol, HapticPulse,
+    InterruptionRecovery, JapaneseEra, MoonPhaseEvent, MoonQuarter, PainBreakdown,
+    PendingAnnouncement, PlanetaryHour, ResolutionAction, RomanDate, RomanMarker, RotationPlan,
+    RotationWeek, SlotCandidate, SlotScore, TemporalHours, ANOMALISTIC_MONTH_DAYS,
+    CALENDAR_CUTOVERS, CHALDEAN_ORDER, FOCUS_PROTOCOLS, JAPANESE_ERAS, MAX_ANNOUNCEMENT_BATCH,
+    MAX_ANNOUNCE_CHARS, MAX_CONFLICT_EVENTS, MAX_CONFLICT_SEARCH_NODES, MAX_EXACT_CONFLICT_EVENTS,
+    MAX_FAIRNESS_CANDIDATES, MAX_FAIRNESS_PARTICIPANTS, MAX_FOCUS_BLOCKS, MAX_FOCUS_WINDOWS,
+    MAX_MOON_PHASES, MAX_ROTATION_WEEKS, SYNODIC_MONTH_DAYS,
+};
+
+pub use leap12::{
+    analyse_itinerary, autocorrelation, bin_packing, change_points, consistency_report,
+    date_spread, describe_rrule2, dominant_period, eclipse_outlook, eclipse_season,
+    expand_recurrence_set, expand_rrule2, format_rrule2, holt_forecast, hungarian_assignment,
+    interval_colouring, knapsack_time, markov_transitions, meeting_drift,
+    merged_transition_calendar, next_in_recurrence_set, next_rrule2_occurrence, offset_clusters,
+    parse_rrule2, planet_position, planet_positions, planet_visibility_at, precession_deg,
+    recurrence_set_overlap, rrule2_occurrences_between, seasonal_indices, sequence_deadline_jobs,
+    streak_survival, transition_clusters, upcoming_eclipse_possibilities, zodiac_sign, Assignment,
+    BinPackStrategy, BinPacking, ChangePoint, ConsistencyReport, DateSpread, DeadlineJob,
+    DriftOccurrence, EclipseKind, EclipseOutlook, HoltForecast, IntervalColouring, ItineraryLeg,
+    ItineraryReport, JobSequence, KnapsackItem, KnapsackPlan, MarkovReport, MergedTransition,
+    Planet, PlanetPosition, PlanetVisibility, RecurrenceSet, ResolvedLeg, Rrule2, Rrule2Freq,
+    StreakSurvival, DRACONIC_MONTH_DAYS, ECLIPSE_YEAR_DAYS, MAX_ASSIGNMENT_DIM, MAX_BY_LIST,
+    MAX_COLOUR_INTERVALS, MAX_FORECAST_STEPS, MAX_ITINERARY_LEGS, MAX_KNAPSACK_CAPACITY_MIN,
+    MAX_OPT_ITEMS, MAX_PLAN_CITIES, MAX_RRULE2_CHARS, MAX_RRULE2_OCCURRENCES, MAX_SERIES_POINTS,
+    MAX_SET_COMPONENTS, SAROS_DAYS, SYNODIC_MONTH_DAYS2,
+};
+
+pub use leap13::{
+    add_working_days13, airmass, allan_deviation, angular_separation_deg, bengali_from_gregorian,
+    berkeley_average, bridge_days, bright_star, classify_allan_slope, cristian_estimate,
+    date_from_lilian, date_from_rata_die, discordian_from_gregorian, earth_days_to_sols,
+    ecliptic_to_equatorial, equatorial_to_ecliptic, equatorial_to_galactic,
+    equatorial_to_horizontal, era_years13, extinction_mag, french_republican_from_gregorian,
+    french_republican_leap, galactic_to_equatorial, gregorian_from_bengali,
+    gregorian_from_discordian, gregorian_from_french_republican, gregorian_from_saka, holiday_set,
+    holidays_in_year, horizontal_to_equatorial, is_working_day13, kalman_clock_run, lilian_date,
+    local_sidereal_deg, long_weekends, mars_time, marzullo_intersection, mean_obliquity_deg,
+    merge_holiday_calendars, next_holiday, nth_working_day_of_month, ntp_estimate,
+    periodic_feasibility, position_angle_deg, precess_from_j2000, rata_die, refraction_arcmin,
+    resolve_holiday, rise_set, saka_from_gregorian, simulate_alarms, snooze_monte_carlo,
+    sols_to_earth_days, steering_plan, transit_times, visible_stars, working_days_between13,
+    AllanPoint, BengaliDate, BerkeleyResult, BridgeDay, BrightStar, ClockFilter, ClockNoise,
+    CristianEstimate, DiscordianDate, DozeWindow, EasterKind, Equatorial, EraYears13,
+    FilterSelection, FrenchRepublicanDate, Galactic, Holiday, HolidayDef, HolidayRule, Horizontal,
+    KalmanClock, LongWeekend, MarsTime, MarzulloResult, NtpEstimate, NtpSample, ObservedShift,
+    PeerInterval, PeriodicFeasibility, PeriodicTask, RiseSet, SakaDate, SimAlarm, SimEvent,
+    SimEventKind, SimPolicy, SimReport, SnoozeMonteCarlo, StarVisibility, SteeringPlan,
+    TransitTimes, BENGALI_MONTHS, BRIGHT_STARS, DISCORDIAN_SEASONS, ENGLAND_HOLIDAYS,
+    FRENCH_REPUBLICAN_MONTHS, MAX_ALLAN_SAMPLES, MAX_DOZE_WINDOWS, MAX_HOLIDAY_RULES,
+    MAX_HOLIDAY_YEARS, MAX_KALMAN_UPDATES, MAX_MONTE_CARLO_DAYS, MAX_PERIODIC_TASKS,
+    MAX_SIM_ALARMS, MAX_SIM_EVENTS, MAX_SYNC_PEERS, SAKA_MONTHS, SOL_SECS, US_FEDERAL_HOLIDAYS,
 };

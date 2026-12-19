@@ -813,7 +813,6 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
     validate_service_id(id)?;
     #[cfg(target_os = "linux")]
     {
-        use std::process::Command;
         let (program, args): (&str, Vec<&str>) = match backend {
             Backend::Systemd => match action {
                 Action::Pause => ("systemctl", vec!["kill", "--signal=SIGSTOP", id]),
@@ -828,10 +827,16 @@ pub fn run_action(backend: Backend, action: Action, id: &str) -> Result<String, 
                 ))
             }
         };
-        let output = Command::new(program)
-            .args(&args)
-            .output()
-            .map_err(|e| format!("could not run {program}: {e}"))?;
+        let output = run_bounded_cmd(
+            program,
+            &args,
+            std::time::Duration::from_secs(60),
+            1024 * 1024,
+        )
+        .map_err(|e| format!("could not run {program}: {e}"))?;
+        if output.timed_out {
+            return Err(format!("{program} timed out after 60s"));
+        }
         if output.status.success() {
             Ok(format!("{}: {} done", id, action.verb()))
         } else {
@@ -999,6 +1004,7 @@ pub struct AuditEntry {
 pub struct ConfirmationGate {
     pub pending: Option<PendingAction>,
     pub audit: Vec<AuditEntry>,
+    audit_dropped: u64,
     next_seq: u64,
 }
 
@@ -1026,13 +1032,32 @@ impl ConfirmationGate {
         self.pending.take()
     }
 
+    /// Older audit entries dropped by the retention cap.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped
+    }
+
+    fn push_audit(&mut self, mut entry: AuditEntry) {
+        entry.service_id = cap_audit_field(&entry.service_id);
+        entry.command = cap_audit_field(&entry.command);
+        entry.outcome = cap_audit_field(&entry.outcome);
+        entry.undo_note = cap_audit_field(&entry.undo_note);
+        self.audit.push(entry);
+        if self.audit.len() > AUDIT_CAP {
+            let excess = self.audit.len() - AUDIT_CAP;
+            self.audit.drain(..excess);
+            self.audit_dropped += excess as u64;
+        }
+    }
+
     /// Audit a control attempt that never executed (permission
     /// denied, or confirmation not given), so the trail covers
     /// refusals as well as executions.
     pub fn record_refusal(&mut self, action: Action, service_id: &str, outcome: &str) {
         self.next_seq += 1;
-        self.audit.push(AuditEntry {
-            seq: self.next_seq,
+        let seq = self.next_seq;
+        self.push_audit(AuditEntry {
+            seq,
             action,
             service_id: service_id.to_string(),
             command: String::new(),
@@ -1054,8 +1079,9 @@ impl ConfirmationGate {
             .ok_or_else(|| "no pending action to confirm".to_string())?;
         let result = runner(pending.action, &pending.service_id);
         self.next_seq += 1;
-        self.audit.push(AuditEntry {
-            seq: self.next_seq,
+        let seq = self.next_seq;
+        self.push_audit(AuditEntry {
+            seq,
             action: pending.action,
             service_id: pending.service_id.clone(),
             command: pending.command.clone(),
@@ -1078,6 +1104,8 @@ impl ConfirmationGate {
 
 #[derive(Clone, Debug)]
 pub struct Discovery {
+    /// Unix seconds when this list was captured (0 = unknown).
+    pub captured_at: i64,
     pub services: Vec<Service>,
     pub backend: Backend,
     /// Human note about where the list came from (or why it is empty).
@@ -1091,36 +1119,40 @@ pub struct Discovery {
 pub fn discover() -> Discovery {
     #[cfg(target_os = "linux")]
     {
-        use std::process::Command;
-        if let Ok(out) = Command::new("systemctl")
-            .args([
+        if let Ok(out) = run_bounded_cmd(
+            "systemctl",
+            &[
                 "list-units",
                 "--type=service",
                 "--all",
                 "--no-pager",
                 "--no-legend",
-            ])
-            .output()
-        {
-            if out.status.success() {
+            ],
+            std::time::Duration::from_secs(15),
+            8 * 1024 * 1024,
+        ) {
+            if out.success() {
                 let mut services =
                     parse_systemctl_list_units(&String::from_utf8_lossy(&out.stdout));
-                if let Ok(files) = Command::new("systemctl")
-                    .args([
+                if let Ok(files) = run_bounded_cmd(
+                    "systemctl",
+                    &[
                         "list-unit-files",
                         "--type=service",
                         "--no-pager",
                         "--no-legend",
-                    ])
-                    .output()
-                {
-                    if files.status.success() {
+                    ],
+                    std::time::Duration::from_secs(15),
+                    8 * 1024 * 1024,
+                ) {
+                    if files.success() {
                         let map = parse_unit_files(&String::from_utf8_lossy(&files.stdout));
                         merge_unit_files(&mut services, &map);
                     }
                 }
                 sort_services(&mut services);
                 return Discovery {
+                    captured_at: now_unix_secs(),
                     services,
                     backend: Backend::Systemd,
                     source_note: "systemd via systemctl".into(),
@@ -1131,6 +1163,7 @@ pub fn discover() -> Discovery {
         let (offline, note) = unitfiles::discover_offline();
         if !offline.is_empty() {
             return Discovery {
+                captured_at: now_unix_secs(),
                 services: offline,
                 backend: Backend::Systemd,
                 source_note: note,
@@ -1153,6 +1186,7 @@ pub fn discover() -> Discovery {
             "systemctl unavailable; listing /etc/init.d scripts (state unknown)".to_string()
         };
         Discovery {
+            captured_at: now_unix_secs(),
             services,
             backend: Backend::SysVInit,
             source_note: note,
@@ -1162,6 +1196,7 @@ pub fn discover() -> Discovery {
     {
         match winmac::discover_scm() {
             Ok(services) => Discovery {
+                captured_at: now_unix_secs(),
                 services,
                 backend: Backend::WindowsScm,
                 source_note:
@@ -1169,6 +1204,7 @@ pub fn discover() -> Discovery {
                         .into(),
             },
             Err(e) => Discovery {
+                captured_at: now_unix_secs(),
                 services: Vec::new(),
                 backend: Backend::WindowsScm,
                 source_note: format!("SCM enumeration failed: {e}"),
@@ -1179,11 +1215,13 @@ pub fn discover() -> Discovery {
     {
         match winmac::discover_launchd() {
             Ok(services) => Discovery {
+                captured_at: now_unix_secs(),
                 services,
                 backend: Backend::Launchd,
                 source_note: "macOS launchd via launchctl list (unverified on hardware)".into(),
             },
             Err(e) => Discovery {
+                captured_at: now_unix_secs(),
                 services: Vec::new(),
                 backend: Backend::Launchd,
                 source_note: format!("launchctl enumeration failed: {e}"),
@@ -1194,6 +1232,7 @@ pub fn discover() -> Discovery {
     {
         let backend = Backend::native();
         Discovery {
+            captured_at: now_unix_secs(),
             services: Vec::new(),
             backend,
             source_note: format!(
@@ -1217,10 +1256,16 @@ pub fn service_detail(backend: Backend, id: &str) -> Result<ServiceDetail, Strin
                 backend.label()
             ));
         }
-        let out = std::process::Command::new("systemctl")
-            .args(["show", id, "--no-pager"])
-            .output()
-            .map_err(|e| format!("could not run systemctl: {e}"))?;
+        let out = run_bounded_cmd(
+            "systemctl",
+            &["show", id, "--no-pager"],
+            std::time::Duration::from_secs(10),
+            1024 * 1024,
+        )
+        .map_err(|e| format!("could not run systemctl: {e}"))?;
+        if out.timed_out {
+            return Err("systemctl timed out after 10s".into());
+        }
         if !out.status.success() {
             if let Some(d) = unitfiles::unit_file_detail(id) {
                 return Ok(d);
@@ -1276,8 +1321,7 @@ pub fn parse_effective_uid(status: &str) -> Option<u32> {
 pub fn is_elevated() -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
+        read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024)
             .and_then(|s| parse_effective_uid(&s))
             .map(|uid| uid == 0)
             .unwrap_or(false)
@@ -1349,6 +1393,8 @@ pub struct ActionDescriptor {
 /// request, with permissions, confirmation and an audit trail.
 /// Construct from a [`Discovery`] (or any service list in tests).
 pub struct AgentApi {
+    /// Unix seconds when `services` was captured (0 = unknown).
+    pub captured_at: i64,
     pub services: Vec<Service>,
     pub backend: Backend,
     pub permissions: AgentPermissions,
@@ -1358,6 +1404,7 @@ pub struct AgentApi {
 impl AgentApi {
     pub fn new(services: Vec<Service>, backend: Backend, permissions: AgentPermissions) -> Self {
         Self {
+            captured_at: now_unix_secs(),
             services,
             backend,
             permissions,
@@ -1366,7 +1413,16 @@ impl AgentApi {
     }
 
     pub fn from_discovery(d: Discovery, permissions: AgentPermissions) -> Self {
-        Self::new(d.services, d.backend, permissions)
+        let mut api = Self::new(d.services, d.backend, permissions);
+        api.captured_at = d.captured_at;
+        api
+    }
+    /// Freshness label for the captured service list.
+    pub fn freshness_label(&self, now: i64, max_age_secs: i64) -> String {
+        freshness_label(self.captured_at, now, max_age_secs)
+    }
+    pub fn audit_dropped(&self) -> u64 {
+        self.gate.audit_dropped()
     }
 
     pub fn list(&self, query: &str, filter: StateFilter) -> Result<Vec<Service>, String> {
@@ -1470,7 +1526,9 @@ impl AgentApi {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read services".into());
         }
-        Ok(health(&self.services))
+        let mut h = health(&self.services);
+        h.captured_at = self.captured_at;
+        Ok(h)
     }
     pub fn export_csv(&self) -> Result<String, String> {
         if !self.permissions.can_read {
@@ -1529,6 +1587,401 @@ pub enum ThemeChoice {
     Glass,
 }
 
+
+// ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
+
+/// Collect argv as UTF-8 strings. `std::env::args()` panics on a
+/// non-UTF8 argument; a usage error is the honest refusal.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+/// Refuse a render destination written through a symlink: the file
+/// itself and every existing parent component must be plain
+/// (macOS canonical /tmp, /var, /etc links exempt).
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Write a render PNG through the destination guard; errors, never panics.
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// In-memory audit retention cap (oldest dropped, counted).
+pub const AUDIT_CAP: usize = 512;
+/// Per-field audit string cap (chars).
+pub const AUDIT_FIELD_CAP: usize = 512;
+
+/// Strip control/bidi-override chars and cap length for untrusted
+/// strings (device names, audit fields, partition names, ...).
+#[allow(dead_code)]
+pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cap_audit_field(text: &str) -> String {
+    sanitize_untrusted(text, AUDIT_FIELD_CAP)
+}
+
+/// Current Unix time in seconds (0 before epoch / on clock failure).
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Age of a snapshot in seconds; `None` when unstamped (0) or future.
+pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
+    if captured_at <= 0 || now < captured_at {
+        None
+    } else {
+        Some(now - captured_at)
+    }
+}
+
+pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
+    match snapshot_age_secs(captured_at, now) {
+        Some(age) => age > max_age_secs.max(0),
+        None => true,
+    }
+}
+
+/// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
+/// `capture time unknown`.
+pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
+    match snapshot_age_secs(captured_at, now) {
+        None => "capture time unknown".to_string(),
+        Some(age) => {
+            let human = if age < 60 {
+                format!("{age}s")
+            } else if age < 3600 {
+                format!("{}m", age / 60)
+            } else {
+                format!("{}h", age / 3600)
+            };
+            if age > max_age_secs.max(0) {
+                format!("stale ({human} old)")
+            } else {
+                format!("captured {human} ago")
+            }
+        }
+    }
+}
+
+/// Bounded read of a regular file (sysfs/proc/config): opens
+/// nonblocking on unix so a FIFO swap cannot hang us, refuses
+/// non-regular files, retains at most `cap` bytes.
+pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
+    read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Output of a bounded subprocess run.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: std::process::ExitStatus,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[allow(dead_code)]
+impl BoundedOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.success()
+    }
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+#[allow(dead_code)]
+fn drain_capped<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                    // Keep draining past the cap: a spewing child
+                    // must never block on a full pipe (deadlock /
+                    // false timeout).
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+/// Run a tool with pinned PATH, cleared environment (small allowlist
+/// passthrough for session buses / display / Windows system vars),
+/// stdin closed, stdout+stderr drained on threads with byte caps,
+/// and a deadline kill. Never a shell.
+#[allow(dead_code)]
+pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
+    prog: &str,
+    args: &[S],
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<BoundedOutput> {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C");
+    for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "SystemRoot",
+        "SystemDrive",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
+    let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let (stdout, t1) = out_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let (stderr, t2) = err_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    Ok(BoundedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+        truncated: t1 || t2,
+    })
+}
+
+#[cfg(test)]
+mod chunk3_guard_tests {
+    use super::*;
+    #[test]
+    fn non_utf8_arg_refused_not_panicked() {
+        assert!(utf8_args([std::ffi::OsString::from("--help")].into_iter()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(utf8_args([bad].into_iter()).is_err());
+        }
+    }
+    #[test]
+    fn symlinked_render_destination_and_parent_refused_victim_intact() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-chunk3-render-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+        }
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn freshness_labels() {
+        assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
+        assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
+        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(snapshot_is_stale(0, 100, 30));
+        assert!(!snapshot_is_stale(95, 100, 30));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_drains_stderr_spew_and_caps() {
+        // ~200KB to stderr: must not deadlock/false-timeout.
+        let out = run_bounded_cmd(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+            ],
+            std::time::Duration::from_secs(20),
+            4096,
+        )
+        .unwrap();
+        assert!(!out.timed_out, "stderr spew false-timed-out");
+        assert!(out.success());
+        assert!(out.stderr.len() <= 4096 && out.truncated);
+        assert!(out.stdout_text().contains("done"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_deadline_kills() {
+        let out = run_bounded_cmd(
+            "sleep",
+            &["30"],
+            std::time::Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success());
+    }
+}
+
+
+#[cfg(test)]
+mod chunk3_args_tests {
+    #[test]
+    fn duplicate_and_boolean_value_flags_refused() {
+        for bad in [vec!["--once","--once"], vec!["--demo=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
@@ -1556,36 +2009,81 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
     }
 }
 
-pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
+
+    fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn take_value<I: Iterator<Item = String>>(
+        inline: Option<String>,
+        it: &mut std::iter::Peekable<I>,
+        name: &str,
+    ) -> Result<String, String> {
+        let v = match inline {
+            Some(v) => v,
+            None => match it.peek() {
+                Some(n) if !n.starts_with("--") => it.next().unwrap(),
+                _ => return Err(format!("{name} needs a value")),
+            },
+        };
+        if v.is_empty() {
+            return Err(format!("{name} needs a non-empty value"));
+        }
+        Ok(v)
+    }
     let mut a = Args::default();
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut it = it.peekable();
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--once" => a.once = true,
-            "--json" => a.json = true,
-            "--confirm-dialog" => a.confirm_dialog = true,
-            "--demo" => a.demo = true,
-            "--export-csv" => a.export_csv = true,
+        if arg.len() > 8192 {
+            return Err("argument is oversized".into());
+        }
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        // Duplicate flags (any spelling) are refused.
+        let canon: &'static str = match key.as_str() {
+            "--help" | "-h" => "--help",
+            "--once" => "--once",
+            "--json" => "--json",
+            "--confirm-dialog" => "--confirm-dialog",
+            "--demo" => "--demo",
+            "--export-csv" => "--export-csv",
+            "--locale" => "--locale",
+            "--detail" => "--detail",
+            "--state" => "--state",
+            "--theme" => "--theme",
+            "--render" => "--render",
+            _ => "",
+        };
+        if !canon.is_empty() {
+            if seen.contains(&canon) {
+                return Err(format!("{canon} given more than once"));
+            }
+            seen.push(canon);
+        }
+        match key.as_str() {
+            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
+            "--once" => { no_value(&inline, "--once")?; a.once = true; }
+            "--json" => { no_value(&inline, "--json")?; a.json = true; }
+            "--confirm-dialog" => { no_value(&inline, "--confirm-dialog")?; a.confirm_dialog = true; }
+            "--demo" => { no_value(&inline, "--demo")?; a.demo = true; }
+            "--export-csv" => { no_value(&inline, "--export-csv")?; a.export_csv = true; }
             "--locale" => {
-                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
+                let v = take_value(inline, &mut it, "--locale")?;
                 a.locale = Some(parse_locale(&v).ok_or(format!("unknown locale {v:?}"))?);
             }
-            "--detail" => a.detail = Some(it.next().ok_or("--detail needs a service id")?),
-            "--state" => a.state = Some(it.next().ok_or("--state needs a name")?),
+            "--detail" => a.detail = Some(take_value(inline, &mut it, "--detail")?),
+            "--state" => a.state = Some(take_value(inline, &mut it, "--state")?),
             "--theme" => {
-                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                let v = take_value(inline, &mut it, "--theme")?;
                 a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
             }
-            "--render" => {
-                a.render = Some(it.next().ok_or("--render needs a .png path")?);
-            }
-            other if other.starts_with("--theme=") => {
-                let v = &other["--theme=".len()..];
-                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
-            }
-            other if other.starts_with("--render=") => {
-                a.render = Some(other["--render=".len()..].to_string());
-            }
+            "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1988,5 +2486,22 @@ autovt@.service alias -
             Some(1000)
         );
         assert_eq!(parse_effective_uid("nothing"), None);
+    }
+}
+
+#[cfg(test)]
+mod chunk3_audit_tests {
+    use super::*;
+    #[test]
+    fn audit_cap_dropped_and_monotonic_seq() {
+        let mut gate = ConfirmationGate::new();
+        let long = "s".repeat(5000);
+        for _ in 0..(AUDIT_CAP + 6) {
+            gate.record_refusal(Action::Stop, &long, &long);
+        }
+        assert_eq!(gate.audit.len(), AUDIT_CAP);
+        assert_eq!(gate.audit_dropped(), 6);
+        assert_eq!(gate.audit[0].seq, 7);
+        assert!(gate.audit[0].outcome.chars().count() <= AUDIT_FIELD_CAP);
     }
 }

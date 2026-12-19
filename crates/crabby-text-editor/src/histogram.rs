@@ -32,6 +32,11 @@ pub const MAX_DEPTH: usize = 64;
 pub const MAX_TOKENS: usize = 4_096;
 /// Cap on moved blocks reported.
 pub const MAX_MOVES: usize = 256;
+/// Combined work budget for moved-block detection (candidate
+/// compare steps + greedy overlap checks). Without it, many
+/// identical deleted+inserted lines cost up to
+/// deleted × 64 candidate starts × 512 compare length.
+pub const MAX_MOVE_WORK: usize = 1_000_000;
 
 /// One step of a histogram line diff (0-based line indices).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,21 +78,29 @@ pub struct HistogramDiff {
 impl HistogramDiff {
     /// Verify the diff reconstructs `new` from `old` (used by
     /// tests and available as a sanity check for callers).
+    /// `ops` is a pub field, so nothing here trusts it: every
+    /// index is bounds-checked before use and out-of-range ops
+    /// return `false` rather than panicking (two `None`s from
+    /// `get` would otherwise compare equal and fall through to
+    /// indexing).
     pub fn reconstructs(&self, old: &[&str], new: &[&str]) -> bool {
         let mut out: Vec<&str> = Vec::new();
         let (mut oi, mut ni) = (0usize, 0usize);
         for op in &self.ops {
             match *op {
                 HOp::Equal { old: o, new: n } => {
-                    if o != oi || n != ni || old.get(o) != new.get(n) {
+                    if o != oi || n != ni {
                         return false;
                     }
-                    out.push(new[n]);
+                    match (old.get(o), new.get(n)) {
+                        (Some(a), Some(b)) if a == b => out.push(b),
+                        _ => return false,
+                    }
                     oi += 1;
                     ni += 1;
                 }
                 HOp::Delete { old: o } => {
-                    if o != oi {
+                    if o != oi || o >= old.len() {
                         return false;
                     }
                     oi += 1;
@@ -96,7 +109,10 @@ impl HistogramDiff {
                     if n != ni {
                         return false;
                     }
-                    out.push(new[n]);
+                    match new.get(n) {
+                        Some(line) => out.push(line),
+                        None => return false,
+                    }
                     ni += 1;
                 }
             }
@@ -316,8 +332,14 @@ pub struct MovedBlock {
 
 /// Detect moved blocks: maximal delete-runs whose exact line
 /// sequence equals a maximal insert-run's. Greedy longest-first,
-/// each run used at most once, capped.
+/// each run used at most once, capped. Total candidate/greedy
+/// work is bounded by [`MAX_MOVE_WORK`]; past the budget the
+/// best blocks found so far are returned (a heuristic count,
+/// never a correctness input). Over-cap inputs report no moves.
 pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> {
+    if old.len() > MAX_LINES || new.len() > MAX_LINES || ops.len() > 2 * MAX_LINES {
+        return Vec::new();
+    }
     // Deleted and inserted line indices, in diff order.
     let deleted: Vec<usize> = ops
         .iter()
@@ -353,7 +375,8 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
         len: usize,
     }
     let mut cands: Vec<Cand> = Vec::new();
-    for (d_pos, &oi) in deleted.iter().enumerate() {
+    let mut work = 0usize;
+    'scan: for (d_pos, &oi) in deleted.iter().enumerate() {
         let Some(line) = old.get(oi) else { continue };
         let Some(starts) = by_line.get(line) else {
             continue;
@@ -364,15 +387,20 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
                 && i_pos + len < inserted.len()
                 && deleted[d_pos + len] == oi + len
                 && inserted[i_pos + len] == inserted[i_pos] + len
+                && old.get(deleted[d_pos + len]).is_some()
                 && old.get(deleted[d_pos + len]) == new.get(inserted[i_pos + len])
             {
                 len += 1;
+                work += 1;
                 if len >= 512 {
                     break;
                 }
             }
             if len >= 2 || (len == 1 && line.trim().len() > 1) {
                 cands.push(Cand { d_pos, i_pos, len });
+            }
+            if work >= MAX_MOVE_WORK {
+                break 'scan;
             }
         }
         if cands.len() > 100_000 {
@@ -384,9 +412,10 @@ pub fn detect_moves(old: &[&str], new: &[&str], ops: &[HOp]) -> Vec<MovedBlock> 
     let mut used_i = vec![false; inserted.len()];
     let mut moves = Vec::new();
     for cand in cands {
-        if moves.len() >= MAX_MOVES {
+        if moves.len() >= MAX_MOVES || work >= MAX_MOVE_WORK {
             break;
         }
+        work = work.saturating_add(cand.len);
         if (0..cand.len).any(|k| used_d[cand.d_pos + k] || used_i[cand.i_pos + k]) {
             continue;
         }
@@ -689,6 +718,68 @@ mod tests {
             assert!("héllo wörld".is_char_boundary(s.old_start));
             assert!("héllo world".is_char_boundary(s.new_end));
         }
+    }
+
+    #[test]
+    fn reconstructs_rejects_out_of_range_ops_without_panicking() {
+        // Regression: `ops` is pub; Equal{0,0} against empty
+        // sides compared None == None and then panicked
+        // indexing `new[0]`.
+        let mk = |ops: Vec<HOp>| HistogramDiff {
+            ops,
+            old_lines: 0,
+            new_lines: 0,
+            stats: HistogramStats::default(),
+        };
+        assert!(!mk(vec![HOp::Equal { old: 0, new: 0 }]).reconstructs(&[], &[]));
+        assert!(!mk(vec![HOp::Insert { new: 0 }]).reconstructs(&[], &[]));
+        assert!(!mk(vec![HOp::Delete { old: 0 }]).reconstructs(&[], &[]));
+        assert!(!mk(vec![HOp::Equal { old: 0, new: 0 }]).reconstructs(&["a"], &[]));
+        assert!(!mk(vec![HOp::Equal { old: 0, new: 0 }]).reconstructs(&[], &["a"]));
+        assert!(!mk(vec![
+            HOp::Equal { old: 0, new: 0 },
+            HOp::Equal { old: 1, new: 1 },
+        ])
+        .reconstructs(&["a"], &["a"]));
+        assert!(!mk(vec![HOp::Delete { old: usize::MAX }]).reconstructs(&["a"], &[]));
+        // Valid hand-built ops still verify.
+        assert!(
+            mk(vec![HOp::Equal { old: 0, new: 0 }, HOp::Insert { new: 1 },])
+                .reconstructs(&["a"], &["a", "b"])
+        );
+    }
+
+    #[test]
+    fn detect_moves_work_budget_bounds_identical_lines() {
+        // Worst case from review: tens of thousands of identical
+        // deleted + inserted lines. The combined work budget
+        // must cut candidate scanning short.
+        let n = 50_000;
+        let old: Vec<&str> = vec!["same line"; n];
+        let new: Vec<&str> = vec!["same line"; n];
+        let mut ops: Vec<HOp> = (0..n).map(|old| HOp::Delete { old }).collect();
+        ops.extend((0..n).map(|new| HOp::Insert { new }));
+        let start = std::time::Instant::now();
+        let moves = detect_moves(&old, &new, &ops);
+        // Generous bound (shared CI cores): unbounded scanning
+        // of this input is ~50k x 64 x 512 compare steps.
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "detect_moves took {:?}",
+            start.elapsed()
+        );
+        assert!(moves.len() <= MAX_MOVES);
+        assert!(moves.iter().all(|m| m.lines <= 512));
+        // Out-of-range op indices never produce bogus moves.
+        let bogus = vec![
+            HOp::Delete { old: 0 },
+            HOp::Delete { old: 1 },
+            HOp::Insert { new: 0 },
+            HOp::Insert { new: 1 },
+        ];
+        assert!(detect_moves(&["same line"], &["same line"], &bogus)
+            .iter()
+            .all(|m| m.old_start + m.lines <= 1 && m.new_start + m.lines <= 1));
     }
 
     #[test]

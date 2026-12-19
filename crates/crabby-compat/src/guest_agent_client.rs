@@ -39,6 +39,7 @@ use crate::guest_agent::{
     caps, decode_frame, encode_message, AgentMessage, MAX_CONCURRENT_TRANSFERS, MAX_FILE_BYTES,
     MAX_FRAME_BYTES, MAX_WINDOWS, PROTOCOL_VERSION,
 };
+use crate::guest_transport::sanitize_wire_reason;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -1108,7 +1109,7 @@ pub fn run_client_with_files(
                             if let Err(reason) = tx.seek_to(*offset) {
                                 let abort = AgentMessage::FileAbort {
                                     transfer_id: *transfer_id,
-                                    reason: reason.chars().take(200).collect(),
+                                    reason: sanitize_wire_reason(&reason),
                                 };
                                 let _ = session.check_outbound(&abort);
                                 let _ = write_frame(&mut stream, &abort);
@@ -1184,7 +1185,7 @@ pub fn run_client_with_files(
                                     }
                                     Err(reason) => AgentMessage::FileAbort {
                                         transfer_id: *transfer_id,
-                                        reason: reason.chars().take(200).collect(),
+                                        reason: sanitize_wire_reason(&reason),
                                     },
                                 }
                             }
@@ -1211,7 +1212,7 @@ pub fn run_client_with_files(
                                 }
                                 let abort = AgentMessage::FileAbort {
                                     transfer_id: *transfer_id,
-                                    reason: reason.chars().take(200).collect(),
+                                    reason: sanitize_wire_reason(&reason),
                                 };
                                 session.check_outbound(&abort)?;
                                 write_frame(&mut stream, &abort)?;
@@ -1240,7 +1241,7 @@ pub fn run_client_with_files(
                                     files_retained_for_resume.retain(|(kept, _, _)| kept != &name);
                                     AgentMessage::FileAbort {
                                         transfer_id: *transfer_id,
-                                        reason: reason.chars().take(200).collect(),
+                                        reason: sanitize_wire_reason(&reason),
                                     }
                                 }
                             };

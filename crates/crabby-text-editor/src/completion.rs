@@ -550,23 +550,26 @@ pub struct SignatureHelp {
 /// Find the enclosing call at `caret`: scan backwards tracking
 /// paren/bracket depth and strings/comments naively (quotes on
 /// the same line), counting top-level commas for the active
-/// parameter. `None` when not inside a call's parens.
+/// parameter. `None` when not inside a call's parens. The scan
+/// is capped to the last [`MAX_SCAN_BYTES`] before the caret
+/// (same cap as the completion scan): a call whose opening
+/// paren lies further back reports `None` instead of scanning
+/// — and collecting char indices for — unbounded text.
 pub fn signature_help_at(text: &str, caret: usize) -> Option<SignatureHelp> {
     let caret = snap(text, caret);
-    let before = &text[..caret];
-    let bytes: Vec<(usize, char)> = before.char_indices().collect();
+    let window_start = snap(text, caret.saturating_sub(MAX_SCAN_BYTES));
+    let before = &text[window_start..caret];
     let mut depth = 0i32;
     let mut commas = 0usize;
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
-        let (pos, c) = bytes[i];
+    for (rel_pos, c) in before.char_indices().rev() {
+        let pos = window_start + rel_pos;
         match c {
             ')' | ']' | '}' => depth += 1,
             '(' => {
                 if depth == 0 {
-                    // Callee: identifier immediately before.
-                    let head = before[..pos].trim_end();
+                    // Callee: identifier immediately before
+                    // (within the capped window).
+                    let head = before[..rel_pos].trim_end();
                     let (start, callee) = word_prefix_at(head, head.len());
                     let _ = start;
                     if callee.is_empty() {
@@ -692,6 +695,22 @@ mod tests {
         assert!(signature_help_at("", 0).is_none());
         // Hostile offsets.
         assert!(signature_help_at("f(é", 999).is_some());
+    }
+
+    #[test]
+    fn signature_help_scan_is_capped() {
+        // A call inside the scan window is found with absolute
+        // offsets even when megabytes of text precede it.
+        let prefix = "x".repeat(MAX_SCAN_BYTES + 100_000);
+        let text = format!("{prefix} compute(alpha, ");
+        let help = signature_help_at(&text, text.len()).unwrap();
+        assert_eq!(help.callee, "compute");
+        assert_eq!(help.active_param, 1);
+        assert_eq!(&text[help.open_paren..help.open_paren + 1], "(");
+        // A call opened beyond the window reports None rather
+        // than scanning unbounded text.
+        let text = format!("compute({}", "a".repeat(MAX_SCAN_BYTES + 100_000));
+        assert!(signature_help_at(&text, text.len()).is_none());
     }
 
     #[test]

@@ -8,44 +8,66 @@
 //! The PTY layer here is profile-aware (program + args), which the
 //! embedded pane's fixed-shell spawn is not.
 
+pub mod a11y_buffer;
 pub mod agent;
 pub mod announce;
+pub mod bidi_guard;
 pub mod bookmarks;
 pub mod capabilities;
 pub mod charset;
+pub mod color_quantize;
 pub mod color_scheme;
 pub mod command_analytics;
 pub mod compose;
+pub mod damage;
 pub mod drop_quote;
 pub mod env_model;
+pub mod flow_control;
 pub mod graphics;
+pub mod grid_codec;
 pub mod history_analytics;
+pub mod history_file;
 pub mod host_osc;
 pub mod i18n;
+pub mod image_plan;
+pub mod ime_plan;
 pub mod input;
 pub mod keybindings;
 pub mod keyboard;
+pub mod link_policy;
 pub mod links;
 pub mod macro_plan;
 pub mod mode_report;
+pub mod mux_layout;
 pub mod osc52;
 pub mod panes;
 pub mod paste_guard;
 pub mod persistence;
 pub mod profile_import;
 pub mod profiles;
+pub mod prompt_theme;
 pub mod recording;
+pub mod redact;
 pub mod regex;
+pub mod remote_session;
+pub mod scrollback_codec;
+pub mod scrollback_index;
 pub mod search;
 pub mod selection;
 pub mod session;
+pub mod sgr_state;
 pub mod shell_integration;
 pub mod snippets;
+pub mod ssh_config;
 pub mod tabs;
+pub mod terminfo;
+pub mod tmux_control;
 pub mod triggers;
 pub mod vt;
+pub mod vt_stream;
 pub mod width;
 pub mod window_ops;
+pub mod workspace_restore;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
