@@ -139,10 +139,13 @@
 //! With --status-file the loop also publishes a counts-only
 //! status seam (state, tick/action/family/audit/status error
 //! counts, next wake, dry-run and family-child flags, epoch
-//! stamps; no names, paths, or command text) on start, each
-//! tick, and finish; publishing errors are counted, never
-//! fatal. The --status reader loads that seam and prints one
-//! summary line (load/parse failure exits 1).
+//! stamps, writer pid; no names, paths, or command text) on
+//! start, each tick, and finish; publishing errors are
+//! counted, never fatal. The --status reader loads that
+//! seam and prints one summary line including writer pid,
+//! freshness (legacy/live/writer-gone/finished), and age;
+//! load/parse failure exits 1, and so does a starting/
+//! running seam whose writer process is gone.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10518,17 +10521,24 @@ usage: crabby-shell session-services [--once | --max-ticks N]
   --status-file PATH   counts-only status seam: the loop publishes
                        its state and tick/action/family/audit/
                        status-error counts, next wake, dry-run and
-                       family-child flags, and epoch stamps (no
-                       names, paths, or command text) to PATH on
-                       start, each tick, and finish; publishing
-                       errors are counted, never fatal. Conflicts
-                       with --touch-activity
+                       family-child flags, epoch stamps, and its
+                       writer pid (no names, paths, or command
+                       text) to PATH on start, each tick, and
+                       finish; publishing errors are counted,
+                       never fatal. Conflicts with
+                       --touch-activity
   --status             reader mode: load the --status-file seam,
-                       print one summary line, and exit; requires
-                       --status-file and conflicts with every loop
-                       flag except --status-file (including
-                       --touch-activity and --activity-file).
-                       A load/parse failure exits 1
+                       print one summary line (including writer
+                       pid, freshness legacy/live/writer-gone/
+                       finished, and age in seconds), and exit;
+                       requires --status-file and conflicts with
+                       every loop flag except --status-file
+                       (including --touch-activity and
+                       --activity-file). A load/parse failure
+                       exits 1, as does a starting/running seam
+                       whose writer process is gone
+                       (freshness=writer-gone); live, legacy,
+                       and finished seams exit 0
 WARNING: --dry-run is OFF by default. Without it, idle deadlines
 run real commands (systemctl suspend/hibernate, loginctl
 lock-session, xset dpms) through the command executor.";
@@ -11038,20 +11048,29 @@ fn session_services_one_line(text: &str) -> String {
 /// by the `--status` reader. Counts and flags only, mirroring
 /// what the seam itself carries (no names, paths, or command
 /// text); `next-wake=none` when the loop has no scheduled
-/// wake (e.g. finished), booleans as `0`/`1`.
+/// wake (e.g. finished), booleans as `0`/`1`. The reader's
+/// freshness verdict and the seam's age trail the seam's own
+/// fields: `writer-pid=none` for a legacy pid-less seam.
 fn format_session_services_status(
     status: &crabby_shell::session_services_status::SessionServicesStatus,
+    freshness: &crabby_shell::session_services_status::StatusFreshness,
+    age_secs: i64,
 ) -> String {
     let next_wake = status
         .next_wake_delay_secs
         .map(|secs| secs.to_string())
+        .unwrap_or_else(|| "none".into());
+    let writer_pid = status
+        .writer_pid
+        .map(|pid| pid.to_string())
         .unwrap_or_else(|| "none".into());
     format!(
         "session-services status state={} ticks={} executed={} \
          refusals={} failures={} family-blocks={} \
          family-gate-publishes={} family-gate-errors={} \
          audit-errors={} status-errors={} next-wake={next_wake} \
-         dry-run={} family-child={} updated={}",
+         dry-run={} family-child={} updated={} \
+         writer-pid={writer_pid} freshness={} age-secs={age_secs}",
         status.state.as_str(),
         status.ticks,
         status.executed,
@@ -11065,7 +11084,23 @@ fn format_session_services_status(
         u8::from(status.dry_run),
         u8::from(status.family_child_configured),
         status.updated_epoch_secs,
+        freshness.as_str(),
     )
+}
+
+/// Exit code for a successfully loaded `--status` seam: 1
+/// only when the seam claims starting/running but its writer
+/// process is gone (a crashed or killed loop left it
+/// behind); live, legacy (no writer pid to judge), and
+/// finished seams exit 0.
+fn session_services_status_exit_code(
+    freshness: &crabby_shell::session_services_status::StatusFreshness,
+) -> i32 {
+    use crabby_shell::session_services_status::StatusFreshness;
+    match freshness {
+        StatusFreshness::WriterGone => 1,
+        StatusFreshness::Legacy | StatusFreshness::Live | StatusFreshness::Finished => 0,
+    }
 }
 
 /// Per-tick report: one summary line, plus a line per family
@@ -11137,9 +11172,12 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// `touch_activity_seam`), print one confirmation line, and
 /// exit without loading services or running any command.
 /// With `--status` this is the status seam's reader instead:
-/// load `--status-file`, print one counts-only summary line,
-/// and exit (load/parse failure exits 1) without loading
-/// services or running any command; in loop mode
+/// load `--status-file`, print one counts-only summary line
+/// (with writer pid, freshness, and age), and exit without
+/// loading services or running any command: load/parse
+/// failure exits 1, as does a starting/running seam whose
+/// writer is gone, while live/legacy/finished exit 0; in
+/// loop mode
 /// `--status-file` publishes that seam on start, each tick,
 /// and finish, with publishing errors counted, never fatal.
 /// Honest limits: user activity is the `--activity-file`
@@ -11187,8 +11225,23 @@ fn session_services_cli(args: &[String]) -> i32 {
         };
         return match crabby_shell::session_services_status::load_status(path) {
             Ok(status) => {
-                println!("{}", format_session_services_status(&status));
-                0
+                let freshness = status.freshness(std::path::Path::new("/proc"));
+                // A pre-epoch system clock cannot age the
+                // seam; fall back to its own stamp (age 0)
+                // rather than panicking or inventing an age.
+                let now_epoch_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+                    .unwrap_or(status.updated_epoch_secs);
+                println!(
+                    "{}",
+                    format_session_services_status(
+                        &status,
+                        &freshness,
+                        status.age_secs(now_epoch_secs),
+                    )
+                );
+                session_services_status_exit_code(&freshness)
             }
             Err(error) => {
                 eprintln!(
@@ -14021,7 +14074,9 @@ mod session_services_cli_tests {
 
     #[test]
     fn session_services_status_line_format() {
-        use crabby_shell::session_services_status::{SessionServicesState, SessionServicesStatus};
+        use crabby_shell::session_services_status::{
+            SessionServicesState, SessionServicesStatus, StatusFreshness,
+        };
         let status = SessionServicesStatus {
             state: SessionServicesState::Running,
             started_epoch_secs: 1_700_000_000,
@@ -14038,15 +14093,17 @@ mod session_services_cli_tests {
             next_wake_delay_secs: Some(42),
             dry_run: true,
             family_child_configured: false,
+            writer_pid: Some(4242),
         };
         assert_eq!(
-            format_session_services_status(&status),
+            format_session_services_status(&status, &StatusFreshness::Live, 90),
             format!(
                 "session-services status state={} ticks=3 executed=2 \
                  refusals=1 failures=0 family-blocks=4 \
                  family-gate-publishes=5 family-gate-errors=6 \
                  audit-errors=7 status-errors=8 next-wake=42 \
-                 dry-run=1 family-child=0 updated=1700000060",
+                 dry-run=1 family-child=0 updated=1700000060 \
+                 writer-pid=4242 freshness=live age-secs=90",
                 SessionServicesState::Running.as_str()
             )
         );
@@ -14068,16 +14125,42 @@ mod session_services_cli_tests {
             next_wake_delay_secs: None,
             dry_run: false,
             family_child_configured: true,
+            writer_pid: None,
         };
-        let line = format_session_services_status(&status);
+        let line = format_session_services_status(&status, &StatusFreshness::Finished, 3_600);
         assert!(line.contains("next-wake=none"), "{line}");
         assert!(line.contains("dry-run=0 family-child=1"), "{line}");
+        assert!(
+            line.ends_with("writer-pid=none freshness=finished age-secs=3600"),
+            "{line}"
+        );
         assert!(
             line.starts_with(&format!(
                 "session-services status state={} ",
                 SessionServicesState::Finished.as_str()
             )),
             "{line}"
+        );
+    }
+
+    #[test]
+    fn session_services_status_exit_code_writer_gone_only() {
+        use crabby_shell::session_services_status::StatusFreshness;
+        // A starting/running seam whose writer died is the
+        // one loaded-seam failure; every other verdict is a
+        // successful read.
+        assert_eq!(
+            session_services_status_exit_code(&StatusFreshness::WriterGone),
+            1
+        );
+        assert_eq!(session_services_status_exit_code(&StatusFreshness::Live), 0);
+        assert_eq!(
+            session_services_status_exit_code(&StatusFreshness::Legacy),
+            0
+        );
+        assert_eq!(
+            session_services_status_exit_code(&StatusFreshness::Finished),
+            0
         );
     }
 }

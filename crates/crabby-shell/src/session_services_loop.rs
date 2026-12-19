@@ -81,7 +81,10 @@
 //!   [`LoopSummary::status_errors`] and the loop continues;
 //!   the seam is a snapshot for readers, not liveness
 //!   proof, and a crashed run leaves a stale `running`
-//!   file behind.
+//!   file behind. Each snapshot stamps this process's pid
+//!   as the writer pid, so readers can judge freshness
+//!   (live writer, writer gone, finished, or a legacy
+//!   pid-less file) instead of trusting `running` alone.
 //! - A family block is counted and reported, and each tick's
 //!   family decision is published to the family-gate seam
 //!   (`applets/family-gate.txt`) by the tick itself, unless
@@ -678,6 +681,7 @@ fn publish_loop_status(
         next_wake_delay_secs,
         dry_run: options.status_dry_run,
         family_child_configured: options.status_family_child_configured,
+        writer_pid: Some(std::process::id()),
     };
     if publish_status(status_file, &status).is_err() {
         summary.status_errors = summary.status_errors.saturating_add(1);
@@ -1954,6 +1958,9 @@ mod tests {
             next_wake_delay_secs,
             dry_run: true,
             family_child_configured: true,
+            // The loop stamps its own pid on every publish,
+            // so the seam roundtrips with this process's pid.
+            writer_pid: Some(std::process::id()),
         }
     }
 
@@ -2048,6 +2055,7 @@ mod tests {
         assert_eq!(finished.updated_epoch_secs, 500);
         assert_eq!(finished.ticks, 0);
         assert_eq!(finished.next_wake_delay_secs, None);
+        assert_eq!(finished.writer_pid, Some(std::process::id()));
     }
 
     #[test]
