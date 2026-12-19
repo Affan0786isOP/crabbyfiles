@@ -2466,11 +2466,20 @@ pub fn parse_key_https_url(url: &str) -> Result<(String, u16, String), String> {
         ),
         None => (authority.to_string(), 443),
     };
-    if host.is_empty()
-        || !host.contains('.')
-        || host
-            .chars()
-            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
+    // DNS label rules, not just a character whitelist: "..",
+    // "-x.example", "x-.example", and over-long labels are
+    // not hosts a key lookup should ever dial. One trailing
+    // dot (FQDN root) is legitimate and kept.
+    let labels: Vec<&str> = host.strip_suffix('.').unwrap_or(&host).split('.').collect();
+    if host.len() > 253
+        || labels.len() < 2
+        || labels.iter().any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
     {
         return Err(format!("{host:?} is not a valid key lookup host"));
     }

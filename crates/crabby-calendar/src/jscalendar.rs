@@ -513,13 +513,15 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
         freq_from(freq_s).ok_or_else(|| JsCalError::Unsupported(format!("frequency {freq_s}")))?;
     let mut rule = RecurrenceRule::new(freq);
     if let Some(i) = j.get("interval").and_then(JVal::as_i64) {
-        if i < 1 {
+        // `as u32` would wrap a hostile huge interval back to
+        // a small plausible one; refuse instead.
+        rule.interval = u32::try_from(i).map_err(|_| JsCalError::Malformed("interval".into()))?;
+        if rule.interval < 1 {
             return Err(JsCalError::Malformed("interval".into()));
         }
-        rule.interval = i as u32;
     }
     if let Some(c) = j.get("count").and_then(JVal::as_i64) {
-        rule.count = Some(c.max(0) as u32);
+        rule.count = Some(u32::try_from(c).map_err(|_| JsCalError::Malformed("count".into()))?);
     }
     if let Some(u) = j.get("until").and_then(JVal::as_str) {
         rule.until = Some(parse_local_datetime(u)?);

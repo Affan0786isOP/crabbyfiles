@@ -7,24 +7,32 @@
 //! never panic, hang, or allocate without bound. This is offline
 //! evidence only; it does not claim real-server interop.
 
-use crabby_mail::arc::parse_arc_header_block;
+use crabby_mail::arc::{parse_arc_header_block, parse_arc_headers};
 use crabby_mail::authentication::{
     parse_authentication_results, parse_dkim_signature_domain, parse_received_spf,
 };
 use crabby_mail::carddav::{parse_card_listing, parse_discovery};
 use crabby_mail::contacts::{parse_contacts_csv, parse_vcards};
 use crabby_mail::dsn::{parse_delivery_status, parse_disposition_notification};
-use crabby_mail::interop::{parse_calendar_invite, parse_mbox};
-use crabby_mail::jmap::{parse_response, parse_session, parse_state_change};
+use crabby_mail::interop::{parse_calendar_invite, parse_ics_datetime, parse_mbox};
+use crabby_mail::itip_queue::parse_itip_handoff;
+use crabby_mail::jmap::{
+    parse_changes, parse_identity, parse_mailbox, parse_response, parse_search_snippet,
+    parse_session, parse_set_result, parse_state_change, parse_thread,
+};
 use crabby_mail::oauth::{parse_callback, parse_http_response, parse_https_url};
 use crabby_mail::openpgp::{
-    parse_armor, parse_autocrypt_header, parse_keys, parse_packets, parse_pgp_mime,
+    decode_maybe_armor, parse_armor, parse_autocrypt_header, parse_keys, parse_packets,
+    parse_pgp_mime, ArmorKind,
 };
-use crabby_mail::pgp_surface::{parse_key_http_response, parse_keyserver_index, HarvestWatermark};
+use crabby_mail::outbox_planner::parse_enhanced_status;
+use crabby_mail::pgp_surface::{
+    parse_key_http_response, parse_key_https_url, parse_keyserver_index, HarvestWatermark,
+};
 use crabby_mail::protocol::{
     parse_enhanced_code, parse_imap_flags, parse_uid_set, parse_untagged_event,
 };
-use crabby_mail::quota::{parse_quota_response, parse_quotaroot_response};
+use crabby_mail::quota::{parse_quota_response, parse_quota_responses, parse_quotaroot_response};
 use crabby_mail::regex::Regex;
 use crabby_mail::safety::{extract_links_html, extract_links_text, parse_mdn_request};
 use crabby_mail::search_index::parse_query;
@@ -36,8 +44,9 @@ use crabby_mail::trust_reporting::{
     parse_bimi_record, parse_mta_sts_policy, parse_mta_sts_txt, parse_tls_rpt_record,
 };
 use crabby_mail::{
-    html_to_safe_text, parse_address_list, parse_headers, parse_json, parse_mime_message,
-    parse_rfc2822_date,
+    decode_charset, decode_header_value, decode_quoted_printable, decode_transfer_bytes,
+    html_to_safe_text, parse_address_list, parse_headers, parse_imap_label_identity, parse_json,
+    parse_mime_message, parse_rfc2822_date,
 };
 
 struct Rng(u64);
@@ -324,4 +333,59 @@ fn raw_bytes_never_panic() {
         "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n",
         "QUJD".repeat(1_000_000)
     ));
+}
+
+#[test]
+fn uncovered_parsers_never_panic() {
+    // Second-wave coverage: public parsers the first hostile
+    // pass did not reach (decoders, JMAP object parsers, ARC
+    // header sets, iTIP handoff, quota batches, label/URL and
+    // status-code parsers). Same contract: Ok/Err/Option only.
+    let seed = "=?utf-8?Q?caf=C3=A9?= =?iso-8859-1?B?6Q==?= plain\r\nARC-Seal: i=1; a=rsa-sha256; d=example.com; s=sel; cv=none; b=xyz=\r\nhttps://keys.example.com/pks/lookup?op=get\r\nimap:INBOX:12345:678\r\n5.7.26\r\n20261219T010203Z\r\n* QUOTA \"\" (STORAGE 1024 2048)\r\n";
+    exercise(seed, 800, |s| {
+        let _ = decode_header_value(s);
+        let _ = decode_quoted_printable(s, true);
+        let _ = decode_quoted_printable(s, false);
+        let _ = decode_charset(s.as_bytes(), s);
+        let _ = decode_transfer_bytes(s.as_bytes(), Some(s));
+        let _ = decode_maybe_armor(s.as_bytes(), ArmorKind::PublicKey);
+        let _ = parse_arc_headers(s.lines().filter_map(|l| l.split_once(':')));
+        let _ = parse_itip_handoff(s);
+        let _ = parse_key_https_url(s);
+        let _ = parse_imap_label_identity(s);
+        let _ = parse_enhanced_status(s);
+        let _ = parse_ics_datetime(s);
+        let _ = parse_quota_responses(&[s.to_string()]);
+    });
+    // A structurally valid iTIP handoff, mutated: the
+    // length-prefixed sections must refuse splits/truncation.
+    let handoff = "crabby-itip-handoff v1\nstate=blocked\nmethod=REQUEST\nuid=u1\nto=a@example.com\nsubject=Hi\nimip-content-type=text/calendar\ngate=confirm\nimip-body-bytes=4\nbody\nics-bytes=15\nBEGIN:VCALENDAR\n";
+    exercise(handoff, 600, |s| {
+        let _ = parse_itip_handoff(s);
+    });
+    // JMAP object parsers over mutated JSON values.
+    let jmap = r#"{"id":"mb1","name":"Inbox","role":"inbox","totalEmails":10,"emailIds":["e1"],"email":"a@example.com","created":{"x":{}},"updated":{},"destroyed":[],"oldState":"s1","newState":"s2","changed":{"a1":{}},"subject":"hi","preview":"p"}"#;
+    exercise(jmap, 800, |s| {
+        if let Ok(v) = parse_json(s) {
+            let _ = parse_changes(&v);
+            let _ = parse_set_result(&v);
+            let _ = parse_mailbox(&v);
+            let _ = parse_thread(&v);
+            let _ = parse_identity(&v);
+            let _ = parse_search_snippet(&v);
+        }
+    });
+    // Key-lookup host rules: label-invalid hosts are refused,
+    // an FQDN trailing dot is not.
+    for bad in [
+        "https://../k",
+        "https://-x.example.com/k",
+        "https://x-.example.com/k",
+        "https://a..example.com/k",
+        "https://example/k",
+    ] {
+        assert!(parse_key_https_url(bad).is_err(), "{bad}");
+    }
+    assert!(parse_key_https_url("https://keys.example.com./k").is_ok());
+    assert!(parse_key_https_url("https://keys.example.com:8443/k").is_ok());
 }

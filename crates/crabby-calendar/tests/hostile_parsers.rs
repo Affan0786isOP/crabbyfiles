@@ -9,21 +9,25 @@ use crabby_calendar::alarm_ext::parse_extended_alarms;
 use crabby_calendar::caldav::parse_multistatus;
 use crabby_calendar::caldav_sync::parse_http_response;
 use crabby_calendar::calendar_meta::{parse_calendar_meta, parse_document_meta};
+use crabby_calendar::datetime::parse_offset_id;
 use crabby_calendar::dav_auth::parse_challenges;
-use crabby_calendar::graph::parse_graph_http_response;
+use crabby_calendar::graph::parse_json as parse_graph_json;
+use crabby_calendar::graph::{parse_calendars, parse_graph_http_response};
 use crabby_calendar::ics::{parse_ics, parse_ics_duration, parse_rrule, parse_vtimezone};
 use crabby_calendar::itip::parse_itip;
 use crabby_calendar::journal::parse_journal;
 use crabby_calendar::jscalendar::{
-    import_jscalendar, parse_duration, parse_json, parse_local_datetime,
+    import_jscalendar, parse_duration, parse_json, parse_local_datetime, parse_recurrence_rule,
 };
 use crabby_calendar::oauth_vault::parse_token_response;
 use crabby_calendar::participant::parse_participants;
 use crabby_calendar::persist::{deserialize_store, deserialize_store_with_meta};
 use crabby_calendar::presence::parse_presence;
 use crabby_calendar::scheduling::parse_freebusy;
+use crabby_calendar::sharing::parse_attendee_line;
 use crabby_calendar::tasks::parse_tasks;
 use crabby_calendar::vavailability::parse_vavailability;
+use crabby_calendar::vtimezone::parse_utc_offset;
 
 struct Rng(u64);
 impl Rng {
@@ -249,4 +253,49 @@ fn dav_and_http_never_panic() {
     let _ = parse_graph_http_response(
         b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nx",
     );
+}
+
+#[test]
+fn uncovered_parsers_never_panic() {
+    // Second-wave coverage: offset/attendee line parsers and
+    // the Graph/JSCalendar object parsers the first pass did
+    // not reach.
+    let seed = "UTC+05:30\r\n-0500\r\nATTENDEE;CN=Bob;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:bob@example.com\r\n";
+    exercise(seed, 800, |s| {
+        let _ = parse_offset_id(s);
+        let _ = parse_utc_offset(s);
+        let _ = parse_attendee_line(s);
+    });
+    // Multibyte "digits" of byte-length 4 and signed
+    // components must be refused, not panic or wrap.
+    assert_eq!(parse_offset_id("+\u{20ac}x"), None);
+    assert_eq!(parse_offset_id("+-5:-30"), None);
+    assert_eq!(parse_offset_id("+14:01"), None);
+    assert_eq!(parse_offset_id("+14:00"), Some(840));
+    assert_eq!(parse_offset_id("UTC-0400"), Some(-240));
+    assert_eq!(parse_utc_offset("+\u{20ac}x"), None);
+
+    let graph = r#"{"value":[{"id":"c1","name":"Work","isDefaultCalendar":true,"canEdit":true}]}"#;
+    exercise(graph, 700, |s| {
+        if let Ok(v) = parse_graph_json(s) {
+            let _ = parse_calendars(&v);
+        }
+    });
+    let rule = r#"{"frequency":"weekly","interval":2,"count":12,"byDay":[{"day":"mo","nthOfPeriod":1}],"byMonth":[1,12]}"#;
+    exercise(rule, 700, |s| {
+        if let Ok(v) = parse_json(s) {
+            let mut losses = Vec::new();
+            let _ = parse_recurrence_rule(&v, &mut losses);
+        }
+    });
+    // Huge interval/count must error, not wrap to small u32s.
+    for bad in [
+        r#"{"frequency":"daily","interval":4294967297}"#,
+        r#"{"frequency":"daily","count":4294967297}"#,
+        r#"{"frequency":"daily","count":-1}"#,
+    ] {
+        let v = parse_json(bad).expect("json parses");
+        let mut losses = Vec::new();
+        assert!(parse_recurrence_rule(&v, &mut losses).is_err(), "{bad}");
+    }
 }

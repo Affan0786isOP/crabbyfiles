@@ -767,10 +767,25 @@ pub fn parse_offset_id(s: &str) -> Option<i32> {
         Some(d) => (1, d),
         None => (-1, rest.strip_prefix('-')?),
     };
+    // ASCII digits only, checked before any slicing: a
+    // multibyte "digits" of byte-length 4 (e.g. "+€x") would
+    // panic at a fixed offset, and signed components
+    // ("+-5:-30") must not smuggle a second sign past the
+    // range check below.
     let (h, m) = match digits.split_once(':') {
-        Some((h, m)) => (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?),
+        Some((h, m)) => {
+            if h.is_empty()
+                || h.len() > 2
+                || m.len() != 2
+                || !h.bytes().all(|b| b.is_ascii_digit())
+                || !m.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)
+        }
         None => {
-            if digits.len() != 4 {
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             (
@@ -779,7 +794,7 @@ pub fn parse_offset_id(s: &str) -> Option<i32> {
             )
         }
     };
-    if h > 14 || m > 59 {
+    if h > 14 || m > 59 || (h == 14 && m != 0) {
         return None;
     }
     Some(sign * (h * 60 + m))
