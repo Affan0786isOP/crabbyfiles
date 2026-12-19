@@ -118,41 +118,12 @@ fn cap_refusals(refusals: &mut Vec<Refusal>) {
 // narrower than POSIX: only shapes the wizard/config bundle
 // can legitimately produce pass.
 
-/// `^[a-z_][a-z0-9_-]{0,31}$`, minus reserved system accounts
-/// (and `crabby`, the live-session user, as in `model`).
+/// Shared with the wizard: one reserved-name list
+/// (`model::RESERVED_USERNAMES`, incl. `sudo`/`admin`/
+/// `systemd-*`) so wizard and helper can never drift. The
+/// helper re-checks every sealed username against it.
 pub(crate) fn valid_username(u: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "root",
-        "daemon",
-        "bin",
-        "sys",
-        "sync",
-        "games",
-        "man",
-        "lp",
-        "mail",
-        "news",
-        "uucp",
-        "proxy",
-        "www-data",
-        "backup",
-        "list",
-        "irc",
-        "gnats",
-        "nobody",
-        "sshd",
-        "polkitd",
-        "messagebus",
-        "crabby",
-    ];
-    !u.is_empty()
-        && u.len() <= 32
-        && u.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && u.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-        && !RESERVED.contains(&u)
+    crate::model::valid_username(u)
 }
 
 /// LDH labels (letters/digits/hyphen, no leading/trailing
@@ -223,7 +194,9 @@ pub(crate) fn valid_keyboard(code: &str) -> bool {
 pub(crate) fn valid_bootloader(label: &str) -> bool {
     matches!(
         label,
-        "GRUB (UEFI)" | "GRUB (BIOS/MBR)" | "systemd-boot (UEFI)"
+        // BIOS/GPT is current; BIOS/MBR accepted for
+        // manifests sealed before the bios_grub layout.
+        "GRUB (UEFI)" | "GRUB (BIOS/GPT)" | "GRUB (BIOS/MBR)" | "systemd-boot (UEFI)"
     )
 }
 
@@ -274,6 +247,7 @@ pub(crate) fn valid_mount(mount: &str) -> bool {
             | "/usr"
             | "/usr/local"
             | "swap"
+            | "bios_grub"
     )
 }
 
@@ -289,7 +263,10 @@ pub(crate) fn valid_fs(fs: &str) -> bool {
 
 /// GPT role vocabulary from `configgen::DetailedPartition`.
 pub(crate) fn valid_role(role: &str) -> bool {
-    matches!(role, "esp" | "root" | "home" | "swap" | "luks")
+    matches!(
+        role,
+        "esp" | "root" | "home" | "swap" | "luks" | "bios_grub"
+    )
 }
 
 /// Partition number if `device` is a partition node of
@@ -1124,10 +1101,13 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
         // ext4/btrfs, and a luks role only on an encrypted root.
         let inconsistent = (p.role == "esp") != (p.mount == "/boot/efi")
             || (p.role == "swap") != (p.mount == "swap")
+            || (p.role == "bios_grub") != (p.mount == "bios_grub")
             || (p.role == "home" && p.mount != "/home")
             || (p.role == "luks" && (p.mount != "/" || !m.encrypt_root))
             || (p.mount == "/boot/efi" && !matches!(p.fs.as_str(), "fat32" | "vfat"))
             || (p.mount == "swap" && p.fs != "swap")
+            || (p.mount == "bios_grub" && (p.fs != "none" || p.format))
+            || (p.mount == "/home" && !matches!(p.fs.as_str(), "ext4" | "btrfs" | "xfs"))
             || (p.mount == "/" && !matches!(p.fs.as_str(), "ext4" | "btrfs"));
         if inconsistent {
             refusals.push(refusal(
@@ -1193,7 +1173,11 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
                         ),
                     ));
                 }
-                let format_allowed = (m.mode == "manual" && p.mount == "/")
+                // Manual: root always formatted, home only
+                // when the user chose format, swap mkswap;
+                // ESP/bios_grub never. Alongside: new swap.
+                let format_allowed = (m.mode == "manual"
+                    && matches!(p.mount.as_str(), "/" | "/home" | "swap"))
                     || (m.mode == "alongside" && p.mount == "swap");
                 if p.format && !format_allowed {
                     refusals.push(refusal(
@@ -1233,6 +1217,65 @@ fn validate_structure(m: &ParsedManifest, refusals: &mut Vec<Refusal>) {
             "plan-inconsistent",
             "encrypt_root is set but the root partition has no luks role".into(),
         ));
+    }
+
+    // Firmware/bootloader agreement: UEFI needs an ESP and
+    // no bios_grub; BIOS+GPT needs bios_grub and no ESP. A
+    // mismatch is an unbootable plan, refused helper-side.
+    let uefi_bootloader = m.bootloader.contains("UEFI");
+    let bios_bootloader = m.bootloader.contains("BIOS");
+    if uefi_bootloader && !mounts.contains(&"/boot/efi") {
+        refusals.push(refusal(
+            "plan-inconsistent",
+            "UEFI bootloader but the layout has no EFI system partition".into(),
+        ));
+    }
+    if uefi_bootloader && mounts.contains(&"bios_grub") {
+        refusals.push(refusal(
+            "plan-inconsistent",
+            "UEFI bootloader but the layout contains a bios_grub partition".into(),
+        ));
+    }
+    if bios_bootloader && !mounts.contains(&"bios_grub") {
+        refusals.push(refusal(
+            "plan-inconsistent",
+            "BIOS bootloader but the layout has no bios_grub (EF02) partition".into(),
+        ));
+    }
+    if bios_bootloader && mounts.contains(&"/boot/efi") {
+        refusals.push(refusal(
+            "plan-inconsistent",
+            "BIOS bootloader but the layout contains an EFI system partition".into(),
+        ));
+    }
+    // LUKS boot files and the two-secret protocol file are
+    // part of the sealed plan: present iff they apply.
+    let has_file = |path: &str| m.files.iter().any(|f| f.path == path);
+    for (path, needed, what) in [
+        ("etc/crypttab", m.encrypt_root, "LUKS crypttab"),
+        (
+            "etc/cryptsetup-initramfs/conf-hook",
+            m.encrypt_root,
+            "cryptsetup-initramfs conf-hook",
+        ),
+        (
+            "etc/crabby/install-secrets.conf",
+            true,
+            "two-secret protocol file",
+        ),
+    ] {
+        if needed && !has_file(path) {
+            refusals.push(refusal(
+                "plan-inconsistent",
+                format!("plan is missing {path} ({what})"),
+            ));
+        }
+        if !needed && has_file(path) {
+            refusals.push(refusal(
+                "plan-inconsistent",
+                format!("unencrypted plan carries {path} ({what})"),
+            ));
+        }
     }
 
     // Files: contained relative paths under the target root,
@@ -1778,12 +1821,40 @@ pub fn peer_policy_refusal(
     }
 }
 
-/// Secrets (the LUKS passphrase today) never travel in the
-/// manifest, the request envelope, events, or the audit log.
-/// They arrive on a separate inherited file descriptor the
-/// GUI creates for this one invocation (`--secret-fd`), are
-/// held only in memory, and are overwritten on drop.
+/// Two-secret protocol. An install needs two distinct
+/// secrets, with distinct presence rules:
+///
+/// * **User password** — always required at execute dispatch
+///   (every plan creates the user account), forbidden for
+///   validation. Transported on `--user-password-fd`.
+/// * **LUKS passphrase** — required at execute iff the plan
+///   encrypts the root, forbidden otherwise and for
+///   validation. Transported on `--luks-passphrase-fd`
+///   (legacy alias `--secret-fd`).
+///
+/// Secrets never travel in the manifest, request envelope,
+/// argv, environment, events, or the audit log. They arrive
+/// on separate inherited pipe fds the GUI creates for this
+/// one invocation, are held only in memory in [`Secret`],
+/// and are overwritten on drop/clear. Presence/absence is
+/// enforced per secret, helper-side
+/// ([`secret_presence_refusals`]), fail-closed both ways:
+/// the helper never accepts secret material it has no use
+/// for, and never executes without material it needs.
+///
+/// Honest limit: no execution backend hashes the user
+/// password yet. The generated shadow entry carries
+/// `configgen::PASSWORD_PENDING_MARKER` (locked account,
+/// password NOT set) until the backend replaces it with a
+/// crypt hash — the yescrypt-vs-argon2id decision is owed
+/// (docs/DISTRO_HELPER.md). Transporting the password now
+/// proves the protocol; it does not fake a set password.
 pub const MAX_SECRET_BYTES: usize = 4096;
+/// Minimum characters for either secret, matching the
+/// wizard's user-password / LUKS-passphrase floor. The
+/// helper re-checks it; a GUI that skipped validation
+/// cannot seal a weak secret past the helper.
+pub const MIN_SECRET_CHARS: usize = 8;
 
 #[derive(PartialEq, Eq)]
 pub struct Secret(Vec<u8>);
@@ -1800,12 +1871,22 @@ impl Secret {
             }
         }
         if bytes.is_empty() {
+            // Zero the rejected copy too.
+            for b in &mut bytes {
+                *b = 0;
+            }
             return Err("secret is empty".into());
         }
         if bytes.len() > MAX_SECRET_BYTES {
+            for b in &mut bytes {
+                *b = 0;
+            }
             return Err(format!("secret exceeds {MAX_SECRET_BYTES} bytes"));
         }
         if bytes.contains(&0) || bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+            for b in &mut bytes {
+                *b = 0;
+            }
             return Err("secret must be a single line without NUL bytes".into());
         }
         Ok(Secret(bytes))
@@ -1815,10 +1896,16 @@ impl Secret {
         self.0.len()
     }
 
+    /// Character count (UTF-8 aware) for the length floor;
+    /// never rendered or logged.
+    pub fn char_len(&self) -> usize {
+        String::from_utf8_lossy(&self.0).chars().count()
+    }
+
     /// Raw bytes for the one legitimate consumer: the GUI
     /// client writing them to the helper's inherited secret
-    /// pipe. Crate-internal so no other surface can read a
-    /// secret back out.
+    /// pipe (or the backend hashing them). Crate-internal so
+    /// no other surface can read a secret back out.
     pub(crate) fn expose(&self) -> &[u8] {
         &self.0
     }
@@ -1826,11 +1913,22 @@ impl Secret {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Overwrite the bytes in place (used after transport /
+    /// hashing, before drop, so the live window is minimal).
+    pub fn clear(&mut self) {
+        for b in &mut self.0 {
+            *b = 0;
+        }
+        std::hint::black_box(&self.0);
+        self.0.clear();
+    }
 }
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Secret(<{} bytes, redacted>)", self.0.len())
+        // No value, no exact length.
+        write!(f, "Secret(<redacted>)")
     }
 }
 
@@ -1843,51 +1941,156 @@ impl Drop for Secret {
     }
 }
 
-/// Whether the plan needs a secret at execution time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecretRequirement {
-    None,
-    LuksPassphrase,
+/// Which of the two secrets are present (supplied) or
+/// required. Presence booleans are safe to render/log;
+/// values and lengths never are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SecretPresence {
+    pub user_password: bool,
+    pub luks_passphrase: bool,
 }
 
-pub fn secret_requirement(manifest: &ParsedManifest) -> SecretRequirement {
-    if manifest.encrypt_root || manifest.jobs.iter().any(|j| j.module == "luks") {
-        SecretRequirement::LuksPassphrase
-    } else {
-        SecretRequirement::None
+impl SecretPresence {
+    pub fn none() -> Self {
+        Self::default()
     }
 }
 
-/// Presence rules, checked once the manifest is parsed: an
-/// execution that needs a secret refuses without one
-/// (`secret-missing`, fail closed before any gate opens),
-/// and a secret supplied for a plan that does not need one
-/// refuses too (`secret-unexpected`) — the helper never
-/// accepts secret material it has no use for. Validation
-/// never needs the secret, so a secret supplied while not
-/// executing refuses as well; the wizard's validate flow
-/// sends none and only the execute dispatch carries it.
-pub fn secret_presence_refusal(
+/// The two secrets for one execute dispatch. Consumed by
+/// the transport/backend and cleared afterwards; `Debug`
+/// shows presence only.
+#[derive(Default)]
+pub struct InstallSecrets {
+    pub user_password: Option<Secret>,
+    pub luks_passphrase: Option<Secret>,
+}
+
+impl InstallSecrets {
+    pub fn new(user_password: Option<Secret>, luks_passphrase: Option<Secret>) -> Self {
+        Self {
+            user_password,
+            luks_passphrase,
+        }
+    }
+    pub fn none() -> Self {
+        Self::default()
+    }
+    pub fn presence(&self) -> SecretPresence {
+        SecretPresence {
+            user_password: self.user_password.is_some(),
+            luks_passphrase: self.luks_passphrase.is_some(),
+        }
+    }
+    /// Overwrite and drop both secrets.
+    pub fn clear(&mut self) {
+        if let Some(secret) = &mut self.user_password {
+            secret.clear();
+        }
+        if let Some(secret) = &mut self.luks_passphrase {
+            secret.clear();
+        }
+        self.user_password = None;
+        self.luks_passphrase = None;
+    }
+}
+
+impl std::fmt::Debug for InstallSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallSecrets")
+            .field("user_password", &self.user_password.is_some())
+            .field("luks_passphrase", &self.luks_passphrase.is_some())
+            .finish()
+    }
+}
+
+/// Secrets an execute dispatch of this plan requires: user
+/// password always, LUKS passphrase iff encrypting.
+pub fn secret_requirements(manifest: &ParsedManifest) -> SecretPresence {
+    SecretPresence {
+        user_password: true,
+        luks_passphrase: manifest.encrypt_root || manifest.jobs.iter().any(|j| j.module == "luks"),
+    }
+}
+
+/// Per-secret presence rules, checked once the manifest is
+/// parsed, helper-side and (identically) in client
+/// preflight. Validation takes no secrets at all; execution
+/// takes exactly the required set. Every violation is a
+/// refusal with a per-secret code; messages never carry
+/// secret material.
+pub fn secret_presence_refusals(
     manifest: &ParsedManifest,
-    supplied: bool,
+    supplied: SecretPresence,
     executing: bool,
-) -> Option<Refusal> {
-    match (secret_requirement(manifest), supplied, executing) {
-        (SecretRequirement::LuksPassphrase, false, true) => Some(refusal(
-            "secret-missing",
-            "plan encrypts the root filesystem but no secret was supplied on --secret-fd".into(),
-        )),
-        (SecretRequirement::None, true, _) => Some(refusal(
-            "secret-unexpected",
-            "a secret was supplied but this plan does not encrypt the root filesystem".into(),
-        )),
-        (_, true, false) => Some(refusal(
-            "secret-unexpected",
-            "a secret was supplied for validation; validation never needs secret material,              send it only with execution"
-                .into(),
-        )),
-        _ => None,
+) -> Vec<Refusal> {
+    let required = secret_requirements(manifest);
+    let mut refusals = Vec::new();
+    if executing {
+        if required.user_password && !supplied.user_password {
+            refusals.push(refusal(
+                "user-password-missing",
+                "execution requires the user password on --user-password-fd; it is never in the plan".into(),
+            ));
+        }
+        if required.luks_passphrase && !supplied.luks_passphrase {
+            refusals.push(refusal(
+                "luks-passphrase-missing",
+                "plan encrypts the root filesystem but no LUKS passphrase was supplied on --luks-passphrase-fd".into(),
+            ));
+        }
+        if !required.luks_passphrase && supplied.luks_passphrase {
+            refusals.push(refusal(
+                "luks-passphrase-unexpected",
+                "a LUKS passphrase was supplied but this plan does not encrypt the root filesystem"
+                    .into(),
+            ));
+        }
+    } else {
+        if supplied.user_password {
+            refusals.push(refusal(
+                "user-password-unexpected",
+                "a user password was supplied for validation; validation never needs secret material, send it only with execution".into(),
+            ));
+        }
+        if supplied.luks_passphrase {
+            refusals.push(refusal(
+                "luks-passphrase-unexpected",
+                "a LUKS passphrase was supplied for validation; validation never needs secret material, send it only with execution".into(),
+            ));
+        }
     }
+    refusals
+}
+
+/// Presence + shape rules over the actual secrets: the
+/// presence matrix plus the minimum-length floor per
+/// supplied secret. This is what the helper binary runs
+/// after reading the fds, before any gate opens.
+pub fn install_secrets_refusals(
+    manifest: &ParsedManifest,
+    secrets: &InstallSecrets,
+    executing: bool,
+) -> Vec<Refusal> {
+    let mut refusals = secret_presence_refusals(manifest, secrets.presence(), executing);
+    if executing {
+        if let Some(secret) = &secrets.user_password {
+            if secret.char_len() < MIN_SECRET_CHARS {
+                refusals.push(refusal(
+                    "user-password-too-short",
+                    format!("user password must be at least {MIN_SECRET_CHARS} characters"),
+                ));
+            }
+        }
+        if let Some(secret) = &secrets.luks_passphrase {
+            if secret.char_len() < MIN_SECRET_CHARS {
+                refusals.push(refusal(
+                    "luks-passphrase-too-short",
+                    format!("LUKS passphrase must be at least {MIN_SECRET_CHARS} characters"),
+                ));
+            }
+        }
+    }
+    refusals
 }
 
 /// Digest of a manifest body, for callers sealing test
@@ -2262,31 +2465,9 @@ mod tests {
         assert!(Secret::from_bytes(b"two\nlines".to_vec()).is_err());
         assert!(Secret::from_bytes(b"nul\0byte".to_vec()).is_err());
         let secret = Secret::from_bytes(b"hunter2".to_vec()).unwrap();
-        assert!(!format!("{secret:?}").contains("hunter2"));
-
-        let (text, _, _) = sealed();
-        let mut manifest = parse_manifest(&text).unwrap();
-        manifest.encrypt_root = false;
-        manifest.jobs.retain(|j| j.module != "luks");
-        assert_eq!(secret_requirement(&manifest), SecretRequirement::None);
-        assert!(secret_presence_refusal(&manifest, false, true).is_none());
-        let r = secret_presence_refusal(&manifest, true, false).unwrap();
-        assert_eq!(r.code, "secret-unexpected");
-
-        manifest.encrypt_root = true;
-        assert_eq!(
-            secret_requirement(&manifest),
-            SecretRequirement::LuksPassphrase
-        );
-        // Validation may proceed without the secret; execution may not.
-        assert!(secret_presence_refusal(&manifest, false, false).is_none());
-        let r = secret_presence_refusal(&manifest, false, true).unwrap();
-        assert_eq!(r.code, "secret-missing");
-        assert!(secret_presence_refusal(&manifest, true, true).is_none());
-        // Validation never needs the secret: supplying one
-        // while not executing refuses even for a LUKS plan.
-        let r = secret_presence_refusal(&manifest, true, false).unwrap();
-        assert_eq!(r.code, "secret-unexpected");
+        let dbg = format!("{secret:?}");
+        assert!(!dbg.contains("hunter2"), "{dbg}");
+        assert!(!dbg.contains('7'), "Debug leaks exact length: {dbg}");
     }
 
     fn codes(text: &str) -> Vec<&'static str> {
@@ -2297,6 +2478,127 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn two_secret_presence_matrix() {
+        let (text, _, _) = sealed();
+        let mut plain = parse_manifest(&text).unwrap();
+        plain.encrypt_root = false;
+        plain.jobs.retain(|j| j.module != "luks");
+        let mut luks = plain.clone();
+        luks.encrypt_root = true;
+        let codes = |m: &ParsedManifest, user: bool, luks_pw: bool, executing: bool| {
+            secret_presence_refusals(
+                m,
+                SecretPresence {
+                    user_password: user,
+                    luks_passphrase: luks_pw,
+                },
+                executing,
+            )
+            .iter()
+            .map(|r| r.code)
+            .collect::<Vec<_>>()
+        };
+        // Plain execute: user password always, LUKS never.
+        assert_eq!(codes(&plain, true, false, true), Vec::<&str>::new());
+        assert_eq!(codes(&plain, false, false, true), ["user-password-missing"]);
+        assert_eq!(
+            codes(&plain, true, true, true),
+            ["luks-passphrase-unexpected"]
+        );
+        assert_eq!(
+            codes(&plain, false, true, true),
+            ["user-password-missing", "luks-passphrase-unexpected"]
+        );
+        // LUKS execute: both required.
+        assert_eq!(codes(&luks, true, true, true), Vec::<&str>::new());
+        assert_eq!(codes(&luks, true, false, true), ["luks-passphrase-missing"]);
+        assert_eq!(codes(&luks, false, true, true), ["user-password-missing"]);
+        assert_eq!(
+            codes(&luks, false, false, true),
+            ["user-password-missing", "luks-passphrase-missing"]
+        );
+        // Validation: neither, ever.
+        assert_eq!(codes(&plain, false, false, false), Vec::<&str>::new());
+        assert_eq!(codes(&luks, false, false, false), Vec::<&str>::new());
+        assert_eq!(
+            codes(&luks, true, true, false),
+            ["user-password-unexpected", "luks-passphrase-unexpected"]
+        );
+        // Shape: short secrets refuse per-secret, values absent.
+        let secrets = InstallSecrets::new(
+            Some(Secret::from_bytes(b"short".to_vec()).unwrap()),
+            Some(Secret::from_bytes(b"also-short-ok".to_vec()).unwrap()),
+        );
+        let refusals = install_secrets_refusals(&luks, &secrets, true);
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].code, "user-password-too-short");
+        assert!(!format!("{secrets:?}").contains("short"));
+        assert!(!refusals[0].message.contains("short"));
+    }
+
+    #[test]
+    fn secrets_never_in_manifest_request_events_or_audit() {
+        let (text, digest, device) = sealed();
+        let req = request(&text, &digest, &device);
+        let manifest = parse_manifest(&text).unwrap();
+        let mut secrets = InstallSecrets::new(
+            Some(Secret::from_bytes(b"user-secret-value-9".to_vec()).unwrap()),
+            Some(Secret::from_bytes(b"luks-secret-value-9".to_vec()).unwrap()),
+        );
+        let surfaces = format!(
+            "{}\n{}\n{}\n{}",
+            render_request(&req),
+            event_line("validated", &[("digest", &digest), ("target", &device)]),
+            audit_line("1", Some(0), None, Some(&manifest), "refused", &[]),
+            format!("{secrets:?}")
+        );
+        assert!(!surfaces.contains("user-secret-value"), "{surfaces}");
+        assert!(!surfaces.contains("luks-secret-value"), "{surfaces}");
+        secrets.clear();
+        assert_eq!(secrets.presence(), SecretPresence::none());
+    }
+
+    #[test]
+    fn reserved_username_parity_with_wizard() {
+        for name in ["root", "sudo", "admin", "systemd-foo", "crabby", "www-data"] {
+            assert!(!valid_username(name), "{name}");
+            assert_eq!(valid_username(name), crate::model::valid_username(name));
+        }
+        assert!(valid_username("roshan"));
+    }
+
+    #[test]
+    fn luks_and_bios_structure_require_boot_files_and_partitions() {
+        // LUKS manifest seals crypttab + conf-hook; removing
+        // either (resealed) refuses helper-side.
+        let mut state = ready();
+        state.encrypt_root = true;
+        let m = build_manifest(&state).unwrap();
+        let text = m.render_text();
+        assert!(text.contains("etc/crypttab"));
+        assert!(parse_manifest(&text).is_ok());
+        for path in ["etc/crypttab", "etc/cryptsetup-initramfs/conf-hook"] {
+            let body = text.split("digest_sha256=").next().unwrap();
+            let stripped: String = body
+                .lines()
+                .filter(|l| !l.contains(&format!("\"{path}\"")))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            let refusals = parse_manifest(&seal_body(&stripped)).unwrap_err();
+            assert!(
+                refusals.iter().any(|r| r.code == "plan-inconsistent"),
+                "{path}: {refusals:?}"
+            );
+        }
+        // BIOS manifest seals bios_grub, no ESP.
+        let mut bios = ready();
+        bios.requirements.uefi = false;
+        let m = build_manifest(&bios).unwrap();
+        assert!(m.partitions.iter().any(|p| p.contains("mount=bios_grub")));
+        assert!(!m.partitions.iter().any(|p| p.contains("mount=/boot/efi")));
+        assert!(parse_manifest(&m.render_text()).is_ok());
+    }
     #[test]
     fn validators_matrix() {
         assert!(valid_username("demo") && valid_username("_svc-1"));

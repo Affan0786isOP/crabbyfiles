@@ -2167,4 +2167,72 @@ mod tests {
         assert_eq!(finished.started_epoch_secs, 42);
         assert_eq!(finished.updated_epoch_secs, 42);
     }
+    #[test]
+    fn loop_threads_family_app_identity_to_gate_seam() {
+        // Jo with a Paint-only allowlist; the loop is
+        // configured with Browser as the launching app, so
+        // the tick report and the published gate seam must
+        // carry the exact refusal, not a session-level pass.
+        let temp = TempDir::new("family-app");
+        let roots = temp.roots();
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.allowed_apps = vec!["Paint".into()];
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new_with_app("Jo", None, Some("Browser")));
+        config.roots = Some(roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut executor = DryRunExecutor::default();
+        // 2026-12-18 12:00 UTC, one tick.
+        let clock = FakeClock::new(1_797_595_200);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut launches = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(1), 60),
+            &mut |report| {
+                launches.push((
+                    report.family_app.clone(),
+                    report.family_launch_decision.clone(),
+                ))
+            },
+        );
+        assert_eq!(summary.ticks, 1);
+        assert_eq!(summary.family_gate_publishes, 1);
+        assert_eq!(summary.family_gate_errors, 0);
+        assert_eq!(
+            launches,
+            vec![(
+                Some("Browser".to_string()),
+                Some(
+                    crate::settings_applet_consumers::FamilyLaunchDecision::AppNotAllowed(
+                        "Browser".into()
+                    )
+                )
+            )]
+        );
+        let text = std::fs::read_to_string(crate::family_gate::family_gate_file(&roots)).unwrap();
+        assert!(text.contains("decision\tapp-not-allowed\n"), "{text:?}");
+        assert!(text.contains("app\tBrowser\n"), "{text:?}");
+    }
 }

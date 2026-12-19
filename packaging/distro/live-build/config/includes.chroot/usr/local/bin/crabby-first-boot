@@ -8,9 +8,12 @@
 # installer binary is absent.
 # Idempotent: the openbox autostart and the xdg autostart entry both
 # call this; a lock held for the whole wizard run plus a done marker
-# make it run once. The done marker is written only after the wizard
-# exits successfully: a crash or kill retries on the next login
-# instead of silently skipping setup forever. The lock is an flock
+# make it run once. The installer wizard writes the done marker
+# itself, only after Finish successfully applies the settings: a
+# crash, kill, close-without-Finish or failed apply retries on the
+# next login instead of silently discarding the choices as done.
+# This hook marks done only for the fallback migration wizard,
+# which has no apply step of its own. The lock is an flock
 # the kernel releases when the holder dies (SIGKILL/power loss
 # included); without flock it is a mkdir lock carrying the owner pid,
 # reclaimed once that pid is gone. A leftover lock dir from either
@@ -53,19 +56,43 @@ case "${XDG_CONFIG_HOME:-}" in
     ;;
 esac
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
-if [ -f "$CMDLINE_FILE" ]; then
-  # Quote-aware exact-token check: a quoted label such as
-  # label="x crabby.recovery=1 y" must not skip setup forever.
-  # Words are reassembled while a double quote is open; glob
-  # expansion is off; parsing stops at 512 tokens / 16384 chars.
+# Recovery/smoke detection, quote-aware exact-token (parity with
+# the Rust boot_mode parser): crabby.recovery="1" skips the
+# wizard without consuming the marker, a flag hidden inside a
+# quoted label does not, tokens after `--` are init arguments,
+# and an ambiguous (truncated/unterminated-quote/inconsistent)
+# cmdline skips rather than guessing. Delegates to
+# `crabby-recovery --boot-status` when present
+# (CRABBY_RECOVERY_BIN overrides; empty forces the fallback).
+RECOVERY_BIN="${CRABBY_RECOVERY_BIN-$(command -v crabby-recovery 2>/dev/null || true)}"
+if [ -n "$RECOVERY_BIN" ] && [ -x "$RECOVERY_BIN" ]; then
+  BOOT_OUT=$("$RECOVERY_BIN" --boot-status --cmdline-file "$CMDLINE_FILE" 2>/dev/null)
+  BOOT_RC=$?
+  case "$BOOT_OUT" in
+    *"boot mode: recovery"*|*"boot mode: inconsistent"*|*"boot mode: unknown"*)
+      exit 0
+      ;;
+    *"boot mode: normal"*)
+      case "$BOOT_OUT" in
+        *"smoke boot: yes"*) exit 0 ;;
+      esac
+      [ "$BOOT_RC" = 0 ] || exit 0
+      ;;
+    *)
+      # Unparseable verdict from a present binary: fail closed.
+      exit 0
+      ;;
+  esac
+elif [ -f "$CMDLINE_FILE" ]; then
+  BYTES=$(wc -c < "$CMDLINE_FILE" 2>/dev/null | tr -d ' \t')
+  case "$BYTES" in ''|*[!0-9]*) BYTES=999999 ;; esac
+  [ "$BYTES" -le 16384 ] || exit 0
   set -f
-  # shellcheck disable=SC2086
+  # shellcheck disable=SC2086 # word splitting is the tokenizer
   set -- $(head -c 16384 "$CMDLINE_FILE" 2>/dev/null)
-  _tok=""; _inq=0; _count=0; _chars=0
+  _tok=""; _inq=0; _count=0
   for _word in "$@" ""; do
     if [ -n "$_word" ]; then
-      _chars=$((_chars + ${#_word} + 1))
-      [ "$_chars" -gt 16384 ] && break
       if [ -n "$_tok" ]; then _tok="$_tok $_word"; else _tok=$_word; fi
       _rest=$_word
       while case "$_rest" in *'"'*) true ;; *) false ;; esac; do
@@ -76,20 +103,37 @@ if [ -f "$CMDLINE_FILE" ]; then
       break
     fi
     _count=$((_count + 1))
-    [ "$_count" -gt 512 ] && break
-    case "$_tok" in
+    [ "$_count" -gt 512 ] && exit 0
+    _clean=$(printf '%s' "$_tok" | tr -d '"')
+    case "$_clean" in
+      --) _tok=""; break ;;
       crabby.recovery=1|crabby.smoke=1) exit 0 ;;
+      crabby.recovery=*|crabby.smoke=*)
+        # Ambiguous value (not =0 handled below): fail closed.
+        case "$_clean" in
+          crabby.recovery=0|crabby.smoke=0) ;;
+          *) exit 0 ;;
+        esac
+        ;;
     esac
     _tok=""
   done
+  set +f
   set --
+  # Unterminated quote: ambiguity, skip without consuming.
+  [ "$_inq" = 1 ] && exit 0
 fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
 STATE_DIR="$CONFIG_BASE/crabby"
 DONE="$STATE_DIR/first-boot-done"
+# A symlinked state dir would redirect the lock and done marker
+# outside the home (persistence-home threat model): refuse it,
+# same rule as every sibling wrapper.
+[ -L "$STATE_DIR" ] && exit 0
 # A symlinked done marker counts as consumed: never write through it.
 if [ -e "$DONE" ] || [ -L "$DONE" ]; then exit 0; fi
 mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
+[ -L "$STATE_DIR" ] && exit 0
 # Atomic claim: only one caller proceeds, and it keeps the lock until
 # the wizard exits so the second autostart caller cannot launch a
 # duplicate wizard mid-run.
@@ -143,11 +187,15 @@ if [ -e "$DONE" ] || [ -L "$DONE" ]; then exit 0; fi
 # wizard would keep the lock after this hook exits.
 if command -v crabby-installer >/dev/null 2>&1; then
   crabby-installer --first-boot >/dev/null 2>&1 9>&-
+  STATUS=$?
+  # The wizard writes the done marker itself after a successful
+  # Finish apply; exiting 0 without it (closed, apply failed)
+  # must retry next login, so the hook never marks done here.
 else
   CRABBY_WIZARD=1 crabbyfiles >/dev/null 2>&1 9>&-
-fi
-STATUS=$?
-if [ "$STATUS" -eq 0 ] && [ ! -L "$DONE" ]; then
-  : > "$DONE"
+  STATUS=$?
+  if [ "$STATUS" -eq 0 ] && [ ! -L "$DONE" ]; then
+    : > "$DONE"
+  fi
 fi
 exit "$STATUS"

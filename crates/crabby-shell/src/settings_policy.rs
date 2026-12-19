@@ -383,23 +383,42 @@ impl PolicySettings {
         lines.join("\n")
     }
 
-    pub fn from_text(text: &str) -> PolicySettings {
+    /// Counted parse for the backend boundary: oversize is
+    /// an error (never silently an empty, unconfigured set),
+    /// a garbage scope is counted, and corrupt policy lines
+    /// add to the count so gates can fail closed.
+    pub fn from_text_counted(text: &str) -> Result<(PolicySettings, usize), String> {
+        if text.len() > MAX_TEXT_BYTES + 4096 {
+            return Err(format!(
+                "policy settings text is {} bytes (max {})",
+                text.len(),
+                MAX_TEXT_BYTES + 4096
+            ));
+        }
         let mut s = PolicySettings::default();
+        let mut skipped = 0usize;
         let mut rest = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
-                Some(("policy.open_scope", v)) => {
-                    if let Some(scope) = PolicyScope::from_slug(v) {
-                        s.open_scope = scope;
-                    }
-                }
+                Some(("policy.open_scope", v)) => match PolicyScope::from_slug(v.trim()) {
+                    Some(scope) => s.open_scope = scope,
+                    None => skipped += 1,
+                },
                 _ => rest.push(line),
             }
         }
-        if let Ok((set, _)) = PolicySet::from_text(&rest.join("\n")) {
-            s.set = set;
-        }
-        s
+        let (set, set_skipped) =
+            PolicySet::from_text(&rest.join("\n")).map_err(|e| e.to_string())?;
+        s.set = set;
+        skipped += set_skipped;
+        Ok((s, skipped))
+    }
+
+    /// Lossy convenience parse; backend uses counted.
+    pub fn from_text(text: &str) -> PolicySettings {
+        Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default()
     }
 }
 
@@ -554,5 +573,26 @@ mod rows_tests {
     fn rows_keep_text_key() {
         let rows = PolicySettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "policy.open_scope"));
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn counted_parse_corrupt_lines_and_oversize() {
+        let (s, skipped) = PolicySettings::from_text_counted(
+            "policy.open_scope=banana\npolicy.computer.agent.access=banana\n",
+        )
+        .unwrap();
+        assert_eq!(skipped, 2);
+        assert_eq!(s.set.entries.len(), 0);
+        assert!(PolicySettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 4097)).is_err());
+        // A valid disabled policy parses clean.
+        let (s, skipped) =
+            PolicySettings::from_text_counted("policy.computer.agent.access=disabled\n").unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(s.set.effective("agent.access").0, PolicyState::Disabled);
     }
 }
