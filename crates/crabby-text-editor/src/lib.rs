@@ -50,6 +50,7 @@ pub mod marks;
 pub mod merge3;
 pub mod multi_plan;
 pub mod multicursor;
+pub mod ot;
 pub mod outline;
 pub mod patch;
 pub mod patience;
@@ -58,8 +59,10 @@ pub mod piecetable;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
+pub mod regex_nfa;
 pub mod rope;
 pub mod save;
+pub mod semantic_tokens;
 pub mod session;
 pub mod snippet_regex;
 pub mod snippets;
@@ -67,10 +70,12 @@ pub mod sorting;
 pub mod spell;
 pub mod strings;
 pub mod structured;
+pub mod syntax_tree;
 pub mod table;
 pub mod table_ops;
 pub mod textobjects;
 pub mod transforms;
+pub mod undo_tree;
 pub mod unicode_audit;
 pub mod workspace;
 pub mod wrap;
@@ -237,6 +242,10 @@ pub use brackets::{
     pair_at, repair as repair_brackets, repair_plan, BracketChar, BracketDiagnosis, BracketIssue,
     DiagnoseOptions, EnclosingPair, IssueKind, RepairEdit, RepairPlan, RepairStrategy,
 };
+pub use ot::{
+    map_position as ot_map_position, rebase as ot_rebase, transform as ot_transform,
+    Component as OtComponent, OpBuilder, OpStats, Operation as OtOperation,
+};
 pub use patience::{
     apply_ops as apply_diff_ops, char_diff, choose_algorithm, compare_algorithms, histogram_diff,
     lcs_diff, patience_diff, similarity_percent, COp, CharDiff, DiffAlgorithm, PDiff, PDiffStats,
@@ -246,7 +255,25 @@ pub use phonetic::{
     affix_variants, edit_distance, keyboard_distance, metaphone_lite, nysiis_lite,
     phonetic_profile, rank_suggestions, soundex, stem_lite, strip_affixes, Suggestion,
 };
+pub use regex_nfa::{
+    search_report as regex_search_report, Match as RegexMatch, Regex, RegexReport,
+};
 pub use rope::{chunk_plan, recommend_core, CoreChoice, Rope, RopeStats};
+pub use semantic_tokens::{
+    classify as classify_semantic_tokens, decode as decode_semantic_tokens,
+    diff_tokens as diff_semantic_tokens, encode as encode_semantic_tokens,
+    legend_json as semantic_token_legend_json, report as semantic_token_report, SemanticToken,
+    TokenDiff as SemanticTokenDiff, TokenReport as SemanticTokenReport,
+};
+pub use syntax_tree::{
+    node_text as syntax_node_text, parse as parse_syntax_tree, Edit as SyntaxEdit,
+    Node as SyntaxNode, NodeKind as SyntaxNodeKind, ReuseStats as SyntaxReuseStats,
+    Tree as SyntaxTree, TreeStats as SyntaxTreeStats,
+};
+pub use undo_tree::{
+    diff_delta as undo_diff_delta, HistoryNode, HistoryStats, NodeId as HistoryNodeId,
+    UndoTree as BranchingUndoTree,
+};
 pub use workspace::{
     estimate_restore_cost, eviction_plan, group_tabs, normalize_path, plan_restore, DesiredTab,
     DiskFact, RememberedEntry, RestoreAction, RestoreCost, RestoreOptions, RestorePlan,

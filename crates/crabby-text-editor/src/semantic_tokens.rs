@@ -1,0 +1,973 @@
+//! LSP semantic tokens: classification, legend and delta codec.
+//!
+//! Language servers ship highlighting as a flat array of 5-tuples
+//! `(deltaLine, deltaStartChar, length, tokenType, tokenModifiers)`
+//! where positions are relative to the previous token and columns /
+//! lengths are counted in UTF-16 code units. This module implements
+//! that wire format faithfully — encode, decode with validation,
+//! range queries — plus a lexical classifier that produces tokens
+//! for generic code (keywords, types, functions, variables,
+//! properties, parameters-by-convention, macros, strings, comments,
+//! numbers, operators) so the editor can render semantic colour
+//! without a server, and can diff its own tokens against a server's.
+//!
+//! Hostile-input caps bound text size, token count and legend size;
+//! delta arithmetic is checked; malformed wire data is an error,
+//! never a panic or a silently-wrong position.
+
+pub const MAX_TEXT_BYTES: usize = 2_000_000;
+pub const MAX_TOKENS: usize = 200_000;
+pub const MAX_LEGEND: usize = 64;
+
+/// Standard LSP token types (subset, in legend order).
+pub const TOKEN_TYPES: &[&str] = &[
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "event",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "modifier",
+    "comment",
+    "string",
+    "number",
+    "regexp",
+    "operator",
+    "decorator",
+];
+
+/// Standard LSP token modifiers (bit positions in legend order).
+pub const TOKEN_MODIFIERS: &[&str] = &[
+    "declaration",
+    "definition",
+    "readonly",
+    "static",
+    "deprecated",
+    "abstract",
+    "async",
+    "modification",
+    "documentation",
+    "defaultLibrary",
+];
+
+pub mod modifier {
+    pub const DECLARATION: u32 = 1 << 0;
+    pub const DEFINITION: u32 = 1 << 1;
+    pub const READONLY: u32 = 1 << 2;
+    pub const STATIC: u32 = 1 << 3;
+    pub const DEPRECATED: u32 = 1 << 4;
+    pub const ABSTRACT: u32 = 1 << 5;
+    pub const ASYNC: u32 = 1 << 6;
+    pub const MODIFICATION: u32 = 1 << 7;
+    pub const DOCUMENTATION: u32 = 1 << 8;
+    pub const DEFAULT_LIBRARY: u32 = 1 << 9;
+}
+
+pub fn type_index(name: &str) -> Option<u32> {
+    TOKEN_TYPES
+        .iter()
+        .position(|t| *t == name)
+        .map(|i| i as u32)
+}
+pub fn modifier_bit(name: &str) -> Option<u32> {
+    TOKEN_MODIFIERS
+        .iter()
+        .position(|m| *m == name)
+        .map(|i| 1u32 << i)
+}
+
+/// One absolute token. `col` and `len` are UTF-16 code units, as on
+/// the wire; `byte_start` is kept for editor-side slicing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemanticToken {
+    pub line: u32,
+    pub col: u32,
+    pub len: u32,
+    pub token_type: u32,
+    pub modifiers: u32,
+    pub byte_start: usize,
+}
+
+impl SemanticToken {
+    pub fn type_name(&self) -> &'static str {
+        TOKEN_TYPES
+            .get(self.token_type as usize)
+            .copied()
+            .unwrap_or("unknown")
+    }
+    pub fn modifier_names(&self) -> Vec<&'static str> {
+        TOKEN_MODIFIERS
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.modifiers & (1u32 << i) != 0)
+            .map(|(_, n)| *n)
+            .collect()
+    }
+    pub fn end_col(&self) -> u32 {
+        self.col.saturating_add(self.len)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TokenReport {
+    pub tokens: usize,
+    pub lines: usize,
+    pub by_type: Vec<(&'static str, usize)>,
+    pub declarations: usize,
+    pub truncated: bool,
+}
+
+impl TokenReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} semantic token(s) over {} line(s), {} declaration(s){}",
+            self.tokens,
+            self.lines,
+            self.declarations,
+            if self.truncated { " (truncated)" } else { "" }
+        )
+    }
+    pub fn count_of(&self, type_name: &str) -> usize {
+        self.by_type
+            .iter()
+            .find(|(n, _)| *n == type_name)
+            .map(|(_, c)| *c)
+            .unwrap_or(0)
+    }
+}
+
+fn utf16_len(s: &str) -> u32 {
+    s.chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+const KEYWORDS: &[&str] = &[
+    "fn",
+    "let",
+    "mut",
+    "if",
+    "else",
+    "for",
+    "while",
+    "loop",
+    "return",
+    "break",
+    "continue",
+    "struct",
+    "enum",
+    "impl",
+    "trait",
+    "match",
+    "in",
+    "class",
+    "def",
+    "import",
+    "from",
+    "try",
+    "catch",
+    "throw",
+    "new",
+    "var",
+    "function",
+    "async",
+    "await",
+    "switch",
+    "case",
+    "default",
+    "where",
+    "do",
+    "then",
+    "end",
+    "module",
+    "type",
+    "interface",
+    "extends",
+    "yield",
+    "of",
+];
+const MODIFIER_WORDS: &[&str] = &[
+    "pub",
+    "const",
+    "static",
+    "public",
+    "private",
+    "protected",
+    "final",
+    "abstract",
+    "virtual",
+    "override",
+    "extern",
+    "unsafe",
+    "inline",
+    "readonly",
+    "sealed",
+];
+const TYPE_WORDS: &[&str] = &[
+    "int", "bool", "void", "char", "float", "double", "str", "string", "number", "boolean", "u8",
+    "u16", "u32", "u64", "i8", "i16", "i32", "i64", "usize", "isize", "f32", "f64", "self", "Self",
+    "this", "true", "false", "null", "nil", "None",
+];
+
+/// Classify generic code text into semantic tokens, in document
+/// order, non-overlapping. Heuristics (documented, deterministic):
+/// Capitalized identifiers are types, `name(` is a function (method
+/// after `.`), `.name` is a property, `name!` is a macro, ALL_CAPS is
+/// a readonly variable, an identifier right after `fn`/`def`/`class`/
+/// `struct`/`enum`/`let`/`var`/`const` is a declaration, `///` and
+/// `/**` comments carry the documentation modifier.
+pub fn classify(text: &str) -> Vec<SemanticToken> {
+    classify_capped(text, MAX_TOKENS).0
+}
+
+pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
+    let cap = cap.min(MAX_TOKENS);
+    if text.len() > MAX_TEXT_BYTES {
+        return (Vec::new(), true);
+    }
+    let mut tokens: Vec<SemanticToken> = Vec::new();
+    let mut truncated = false;
+    let mut push = |tokens: &mut Vec<SemanticToken>, t: SemanticToken| {
+        if tokens.len() < cap {
+            tokens.push(t);
+        } else {
+            truncated = true;
+        }
+    };
+
+    let bytes = text.as_bytes();
+    let mut line: u32 = 0;
+    let mut line_start = 0usize; // byte offset
+    let mut i = 0usize;
+    let mut prev_word = String::new();
+    let mut prev_non_ws: u8 = 0;
+
+    let col_of =
+        |text: &str, line_start: usize, at: usize| -> u32 { utf16_len(&text[line_start..at]) };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let start = i;
+        if b == b'\n' {
+            line = line.saturating_add(1);
+            i += 1;
+            line_start = i;
+            prev_word.clear();
+            prev_non_ws = 0;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments.
+        if text[i..].starts_with("//") || b == b'#' {
+            let end = text[i..].find('\n').map(|o| i + o).unwrap_or(bytes.len());
+            let doc = text[i..end].starts_with("///") || text[i..end].starts_with("#!");
+            push(
+                &mut tokens,
+                SemanticToken {
+                    line,
+                    col: col_of(text, line_start, start),
+                    len: utf16_len(&text[start..end]),
+                    token_type: type_index("comment").unwrap_or(0),
+                    modifiers: if doc { modifier::DOCUMENTATION } else { 0 },
+                    byte_start: start,
+                },
+            );
+            i = end;
+            prev_word.clear();
+            continue;
+        }
+        if text[i..].starts_with("/*") {
+            let doc = text[i..].starts_with("/**");
+            let mut nest = 1usize;
+            let mut j = i + 2;
+            let (mut l, mut ls) = (line, line_start);
+            while j + 1 < bytes.len() && nest > 0 {
+                if &text[j..j + 2] == "/*" {
+                    nest += 1;
+                    j += 2;
+                } else if &text[j..j + 2] == "*/" {
+                    nest -= 1;
+                    j += 2;
+                } else {
+                    if bytes[j] == b'\n' {
+                        l = l.saturating_add(1);
+                        ls = j + 1;
+                    }
+                    j += 1;
+                }
+            }
+            if nest > 0 {
+                j = bytes.len();
+            }
+            // LSP tokens cannot span lines: emit one per line segment.
+            let mut seg_start = start;
+            let mut seg_line = line;
+            let mut seg_ls = line_start;
+            for (off, ch) in text[start..j].char_indices() {
+                if ch == '\n' {
+                    let seg_end = start + off;
+                    if seg_end > seg_start {
+                        push(
+                            &mut tokens,
+                            SemanticToken {
+                                line: seg_line,
+                                col: col_of(text, seg_ls, seg_start),
+                                len: utf16_len(&text[seg_start..seg_end]),
+                                token_type: type_index("comment").unwrap_or(0),
+                                modifiers: if doc { modifier::DOCUMENTATION } else { 0 },
+                                byte_start: seg_start,
+                            },
+                        );
+                    }
+                    seg_line = seg_line.saturating_add(1);
+                    seg_ls = start + off + 1;
+                    seg_start = seg_ls;
+                }
+            }
+            if j > seg_start {
+                push(
+                    &mut tokens,
+                    SemanticToken {
+                        line: seg_line,
+                        col: col_of(text, seg_ls, seg_start),
+                        len: utf16_len(&text[seg_start..j]),
+                        token_type: type_index("comment").unwrap_or(0),
+                        modifiers: if doc { modifier::DOCUMENTATION } else { 0 },
+                        byte_start: seg_start,
+                    },
+                );
+            }
+            line = l;
+            line_start = ls;
+            i = j;
+            prev_word.clear();
+            continue;
+        }
+        // Strings.
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j = (j + 2).min(bytes.len()),
+                    b'\n' if quote != b'`' => break,
+                    c if c == quote => {
+                        j += 1;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            push(
+                &mut tokens,
+                SemanticToken {
+                    line,
+                    col: col_of(text, line_start, start),
+                    len: utf16_len(&text[start..j]),
+                    token_type: type_index("string").unwrap_or(0),
+                    modifiers: 0,
+                    byte_start: start,
+                },
+            );
+            i = j;
+            prev_word.clear();
+            prev_non_ws = quote;
+            continue;
+        }
+        // Numbers.
+        if b.is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'.' | b'_'))
+            {
+                if bytes[j] == b'.'
+                    && bytes
+                        .get(j + 1)
+                        .map(|c| c.is_ascii_alphabetic() || *c == b'_')
+                        .unwrap_or(false)
+                {
+                    break;
+                }
+                j += 1;
+            }
+            push(
+                &mut tokens,
+                SemanticToken {
+                    line,
+                    col: col_of(text, line_start, start),
+                    len: utf16_len(&text[start..j]),
+                    token_type: type_index("number").unwrap_or(0),
+                    modifiers: 0,
+                    byte_start: start,
+                },
+            );
+            i = j;
+            prev_word.clear();
+            prev_non_ws = b'0';
+            continue;
+        }
+        // Identifiers / keywords.
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        if ch.is_alphabetic() || ch == '_' || ch == '$' {
+            let mut j = i;
+            while j < bytes.len() {
+                match text[j..].chars().next() {
+                    Some(c) if c.is_alphanumeric() || c == '_' || c == '$' => {
+                        j += c.len_utf8();
+                    }
+                    _ => break,
+                }
+            }
+            let word = &text[start..j];
+            // Lookahead past spaces for '(' or '!'.
+            let mut k = j;
+            while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
+                k += 1;
+            }
+            let next = bytes.get(k).copied().unwrap_or(0);
+            let after_dot = prev_non_ws == b'.';
+            let is_decl = matches!(
+                prev_word.as_str(),
+                "fn" | "def"
+                    | "function"
+                    | "class"
+                    | "struct"
+                    | "enum"
+                    | "trait"
+                    | "interface"
+                    | "let"
+                    | "var"
+                    | "const"
+                    | "type"
+                    | "module"
+            );
+            let (type_name, mut mods): (&str, u32) = if KEYWORDS.contains(&word) {
+                ("keyword", 0)
+            } else if MODIFIER_WORDS.contains(&word) {
+                ("modifier", 0)
+            } else if TYPE_WORDS.contains(&word) {
+                ("type", modifier::DEFAULT_LIBRARY)
+            } else if next == b'!' && bytes.get(k + 1).copied() != Some(b'=') {
+                ("macro", 0)
+            } else if next == b'(' {
+                if after_dot {
+                    ("method", 0)
+                } else {
+                    ("function", 0)
+                }
+            } else if after_dot {
+                ("property", 0)
+            } else if word.len() > 1
+                && word
+                    .chars()
+                    .all(|c| c.is_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                ("variable", modifier::READONLY | modifier::STATIC)
+            } else if word
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false)
+            {
+                ("type", 0)
+            } else {
+                ("variable", 0)
+            };
+            if is_decl && !KEYWORDS.contains(&word) && !MODIFIER_WORDS.contains(&word) {
+                mods |= modifier::DECLARATION | modifier::DEFINITION;
+            }
+            if prev_word == "async" {
+                mods |= modifier::ASYNC;
+            }
+            push(
+                &mut tokens,
+                SemanticToken {
+                    line,
+                    col: col_of(text, line_start, start),
+                    len: utf16_len(word),
+                    token_type: type_index(type_name).unwrap_or(0),
+                    modifiers: mods,
+                    byte_start: start,
+                },
+            );
+            prev_word = word.to_string();
+            prev_non_ws = bytes[j - 1];
+            i = j;
+            continue;
+        }
+        // Operators (multi-char runs), other punctuation untokenized.
+        if "+-*/%=<>!&|^~?:".contains(ch) {
+            let mut j = i;
+            while j < bytes.len() && "+-*/%=<>!&|^~?:".contains(bytes[j] as char) {
+                j += 1;
+            }
+            push(
+                &mut tokens,
+                SemanticToken {
+                    line,
+                    col: col_of(text, line_start, start),
+                    len: utf16_len(&text[start..j]),
+                    token_type: type_index("operator").unwrap_or(0),
+                    modifiers: 0,
+                    byte_start: start,
+                },
+            );
+            prev_non_ws = bytes[j - 1];
+            prev_word.clear();
+            i = j;
+            continue;
+        }
+        prev_non_ws = b;
+        if !matches!(
+            b,
+            b'.' | b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b','
+        ) {
+            prev_word.clear();
+        }
+        i += ch.len_utf8().max(1);
+    }
+    (tokens, truncated)
+}
+
+pub fn report(text: &str) -> TokenReport {
+    let (tokens, truncated) = classify_capped(text, MAX_TOKENS);
+    let mut by_type: Vec<(&'static str, usize)> = Vec::new();
+    let mut declarations = 0;
+    for t in &tokens {
+        if t.modifiers & modifier::DECLARATION != 0 {
+            declarations += 1;
+        }
+        match by_type.iter_mut().find(|(n, _)| *n == t.type_name()) {
+            Some(entry) => entry.1 += 1,
+            None => by_type.push((t.type_name(), 1)),
+        }
+    }
+    by_type.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    TokenReport {
+        tokens: tokens.len(),
+        lines: text.lines().count().max(usize::from(!text.is_empty())),
+        by_type,
+        declarations,
+        truncated,
+    }
+}
+
+/// Encode absolute tokens as LSP delta 5-tuples. Input must be
+/// sorted by (line, col) and non-overlapping; violations are errors
+/// rather than silently producing corrupt wire data.
+pub fn encode(tokens: &[SemanticToken]) -> Result<Vec<u32>, String> {
+    if tokens.len() > MAX_TOKENS {
+        return Err("too many tokens".to_string());
+    }
+    let mut out = Vec::with_capacity(tokens.len() * 5);
+    let (mut prev_line, mut prev_col) = (0u32, 0u32);
+    let mut prev_end: Option<(u32, u32)> = None;
+    for (idx, t) in tokens.iter().enumerate() {
+        if t.token_type as usize >= TOKEN_TYPES.len() {
+            return Err(format!("token {idx}: type index out of legend"));
+        }
+        if t.modifiers >> TOKEN_MODIFIERS.len() != 0 {
+            return Err(format!("token {idx}: modifier bits outside legend"));
+        }
+        if let Some((pl, pc)) = prev_end {
+            if t.line < pl || (t.line == pl && t.col < pc) {
+                return Err(format!("token {idx}: overlaps or out of order"));
+            }
+        }
+        let delta_line = t
+            .line
+            .checked_sub(prev_line)
+            .ok_or("token lines decrease")?;
+        let delta_col = if delta_line == 0 {
+            t.col
+                .checked_sub(prev_col)
+                .ok_or("token columns decrease")?
+        } else {
+            t.col
+        };
+        out.extend_from_slice(&[delta_line, delta_col, t.len, t.token_type, t.modifiers]);
+        prev_line = t.line;
+        prev_col = t.col;
+        prev_end = Some((t.line, t.end_col()));
+    }
+    Ok(out)
+}
+
+/// Decode LSP delta data back to absolute tokens (`byte_start` is
+/// unknown from the wire and set to 0). Validates shape, legend
+/// indices and monotonic positions.
+pub fn decode(data: &[u32]) -> Result<Vec<SemanticToken>, String> {
+    if data.len() % 5 != 0 {
+        return Err(format!(
+            "semantic token data length {} is not a multiple of 5",
+            data.len()
+        ));
+    }
+    if data.len() / 5 > MAX_TOKENS {
+        return Err("too many tokens".to_string());
+    }
+    let mut out = Vec::with_capacity(data.len() / 5);
+    let (mut line, mut col) = (0u32, 0u32);
+    for (idx, chunk) in data.chunks_exact(5).enumerate() {
+        let (dl, dc, len, ty, mods) = (chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]);
+        if ty as usize >= TOKEN_TYPES.len() {
+            return Err(format!("token {idx}: type index out of legend"));
+        }
+        if mods >> TOKEN_MODIFIERS.len() != 0 {
+            return Err(format!("token {idx}: modifier bits outside legend"));
+        }
+        line = line.checked_add(dl).ok_or("line overflow")?;
+        col = if dl == 0 {
+            col.checked_add(dc).ok_or("column overflow")?
+        } else {
+            dc
+        };
+        out.push(SemanticToken {
+            line,
+            col,
+            len,
+            token_type: ty,
+            modifiers: mods,
+            byte_start: 0,
+        });
+    }
+    Ok(out)
+}
+
+/// Tokens intersecting a line range `[start_line, end_line]`.
+pub fn tokens_in_range(
+    tokens: &[SemanticToken],
+    start_line: u32,
+    end_line: u32,
+) -> Vec<SemanticToken> {
+    tokens
+        .iter()
+        .copied()
+        .filter(|t| t.line >= start_line && t.line <= end_line)
+        .collect()
+}
+
+/// Token at a (line, utf16-col) position, if one covers it.
+pub fn token_at(tokens: &[SemanticToken], line: u32, col: u32) -> Option<SemanticToken> {
+    tokens
+        .iter()
+        .copied()
+        .find(|t| t.line == line && col >= t.col && col < t.end_col())
+}
+
+/// Structural diff between two token streams (e.g. ours vs a
+/// server's): counts of positions only in A, only in B, and present
+/// in both but with different type/modifiers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenDiff {
+    pub only_a: usize,
+    pub only_b: usize,
+    pub changed: usize,
+    pub identical: usize,
+}
+
+impl TokenDiff {
+    pub fn summary(&self) -> String {
+        format!(
+            "{} identical, {} changed, {} only in A, {} only in B",
+            self.identical, self.changed, self.only_a, self.only_b
+        )
+    }
+}
+
+pub fn diff_tokens(a: &[SemanticToken], b: &[SemanticToken]) -> TokenDiff {
+    use std::collections::BTreeMap;
+    let key = |t: &SemanticToken| (t.line, t.col, t.len);
+    let map_a: BTreeMap<_, _> = a
+        .iter()
+        .map(|t| (key(t), (t.token_type, t.modifiers)))
+        .collect();
+    let map_b: BTreeMap<_, _> = b
+        .iter()
+        .map(|t| (key(t), (t.token_type, t.modifiers)))
+        .collect();
+    let mut d = TokenDiff::default();
+    for (k, va) in &map_a {
+        match map_b.get(k) {
+            None => d.only_a += 1,
+            Some(vb) if vb == va => d.identical += 1,
+            Some(_) => d.changed += 1,
+        }
+    }
+    d.only_b = map_b.keys().filter(|k| !map_a.contains_key(*k)).count();
+    d
+}
+
+/// Legend as an LSP `SemanticTokensLegend` JSON-ish rendering
+/// (hand-rolled; this crate has no serde dependency).
+pub fn legend_json() -> String {
+    let types: Vec<String> = TOKEN_TYPES.iter().map(|t| format!("\"{t}\"")).collect();
+    let mods: Vec<String> = TOKEN_MODIFIERS.iter().map(|m| format!("\"{m}\"")).collect();
+    format!(
+        "{{\"tokenTypes\":[{}],\"tokenModifiers\":[{}]}}",
+        types.join(","),
+        mods.join(",")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODE: &str = "/// Greets.\npub fn greet(name: String) -> String {\n    let msg = format!(\"hi {}\", name);\n    return msg.to_uppercase();\n}\n";
+
+    #[test]
+    fn classify_basic_kinds() {
+        let toks = classify(CODE);
+        let r = report(CODE);
+        assert!(r.count_of("keyword") >= 2, "{:?}", r.by_type);
+        assert_eq!(r.count_of("comment"), 1);
+        assert_eq!(r.count_of("string"), 1);
+        assert!(r.count_of("function") >= 1);
+        assert!(r.count_of("macro") >= 1);
+        assert!(r.count_of("method") >= 1);
+        assert!(r.count_of("type") >= 1);
+        assert!(!toks.is_empty());
+    }
+
+    #[test]
+    fn declaration_and_doc_modifiers() {
+        let toks = classify(CODE);
+        let greet = toks
+            .iter()
+            .find(|t| &CODE[t.byte_start..t.byte_start + t.len as usize] == "greet")
+            .unwrap();
+        assert!(greet.modifiers & modifier::DECLARATION != 0);
+        let comment = toks.iter().find(|t| t.type_name() == "comment").unwrap();
+        assert!(comment.modifiers & modifier::DOCUMENTATION != 0);
+    }
+
+    #[test]
+    fn tokens_sorted_non_overlapping() {
+        let toks = classify(CODE);
+        for w in toks.windows(2) {
+            assert!(
+                (w[1].line, w[1].col) >= (w[0].line, w[0].end_col()),
+                "{:?} vs {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let toks = classify(CODE);
+        let data = encode(&toks).unwrap();
+        assert_eq!(data.len(), toks.len() * 5);
+        let back = decode(&data).unwrap();
+        assert_eq!(back.len(), toks.len());
+        for (a, b) in toks.iter().zip(back.iter()) {
+            assert_eq!(
+                (a.line, a.col, a.len, a.token_type, a.modifiers),
+                (b.line, b.col, b.len, b.token_type, b.modifiers)
+            );
+        }
+    }
+
+    #[test]
+    fn delta_encoding_known_values() {
+        // Two tokens: line0 col0 len3 type15; line2 col4 len2 type8.
+        let toks = vec![
+            SemanticToken {
+                line: 0,
+                col: 0,
+                len: 3,
+                token_type: 15,
+                modifiers: 0,
+                byte_start: 0,
+            },
+            SemanticToken {
+                line: 2,
+                col: 4,
+                len: 2,
+                token_type: 8,
+                modifiers: 1,
+                byte_start: 0,
+            },
+            SemanticToken {
+                line: 2,
+                col: 10,
+                len: 1,
+                token_type: 8,
+                modifiers: 0,
+                byte_start: 0,
+            },
+        ];
+        assert_eq!(
+            encode(&toks).unwrap(),
+            vec![0, 0, 3, 15, 0, 2, 4, 2, 8, 1, 0, 6, 1, 8, 0]
+        );
+    }
+
+    #[test]
+    fn decode_rejects_malformed() {
+        assert!(decode(&[0, 0, 1]).is_err());
+        assert!(decode(&[0, 0, 1, 999, 0]).is_err());
+        assert!(decode(&[0, 0, 1, 0, 1 << 30]).is_err());
+        assert!(decode(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn encode_rejects_overlap_and_disorder() {
+        let bad = vec![
+            SemanticToken {
+                line: 0,
+                col: 5,
+                len: 3,
+                token_type: 8,
+                modifiers: 0,
+                byte_start: 0,
+            },
+            SemanticToken {
+                line: 0,
+                col: 6,
+                len: 1,
+                token_type: 8,
+                modifiers: 0,
+                byte_start: 0,
+            },
+        ];
+        assert!(encode(&bad).is_err());
+        let bad2 = vec![
+            SemanticToken {
+                line: 3,
+                col: 0,
+                len: 1,
+                token_type: 8,
+                modifiers: 0,
+                byte_start: 0,
+            },
+            SemanticToken {
+                line: 1,
+                col: 0,
+                len: 1,
+                token_type: 8,
+                modifiers: 0,
+                byte_start: 0,
+            },
+        ];
+        assert!(encode(&bad2).is_err());
+    }
+
+    #[test]
+    fn utf16_columns_with_astral_chars() {
+        // 🎉 is 2 UTF-16 units; identifier after it shifts by 2+1.
+        let text = "let s = \"🎉\"; let x = 1;";
+        let toks = classify(text);
+        let x = toks
+            .iter()
+            .find(|t| text[t.byte_start..].starts_with("x ="))
+            .unwrap();
+        // "let s = \"🎉\"; let " in UTF-16 units:
+        assert_eq!(x.col, utf16_len("let s = \"🎉\"; let "));
+    }
+
+    #[test]
+    fn property_and_method_after_dot() {
+        let toks = classify("user.name = user.get_name();");
+        assert!(toks.iter().any(|t| t.type_name() == "property"));
+        assert!(toks.iter().any(|t| t.type_name() == "method"));
+    }
+
+    #[test]
+    fn constants_are_readonly_static() {
+        let toks = classify("let MAX_SIZE = 10;");
+        let t = toks.iter().find(|t| t.modifiers & modifier::READONLY != 0);
+        assert!(t.is_some());
+    }
+
+    #[test]
+    fn multiline_block_comment_split_per_line() {
+        let text = "/* one\n two\n three */\nlet x = 1;";
+        let toks = classify(text);
+        let comments: Vec<_> = toks.iter().filter(|t| t.type_name() == "comment").collect();
+        assert_eq!(comments.len(), 3);
+        assert_eq!(comments[1].line, 1);
+        encode(&toks).unwrap();
+    }
+
+    #[test]
+    fn token_at_and_range() {
+        let toks = classify(CODE);
+        let first = toks[0];
+        assert_eq!(token_at(&toks, first.line, first.col), Some(first));
+        assert!(token_at(&toks, 999, 0).is_none());
+        assert!(!tokens_in_range(&toks, 1, 1).is_empty());
+        assert!(tokens_in_range(&toks, 50, 60).is_empty());
+    }
+
+    #[test]
+    fn diff_tokens_counts() {
+        let a = classify("let x = 1;");
+        let b = classify("let x = 2;");
+        let d = diff_tokens(&a, &b);
+        assert_eq!(d.only_a, 0);
+        assert_eq!(d.only_b, 0);
+        assert_eq!(d.changed, 0); // number token same type/pos/len
+        assert!(d.identical >= 3);
+        let c = classify("let longer_name = 1;");
+        let d2 = diff_tokens(&a, &c);
+        assert!(d2.only_a + d2.only_b > 0);
+    }
+
+    #[test]
+    fn legend_json_shape() {
+        let j = legend_json();
+        assert!(j.contains("\"keyword\""));
+        assert!(j.contains("\"declaration\""));
+        assert_eq!(type_index("keyword"), Some(15));
+        assert_eq!(modifier_bit("readonly"), Some(modifier::READONLY));
+    }
+
+    #[test]
+    fn empty_and_whitespace() {
+        assert!(classify("").is_empty());
+        assert!(classify("  \n\t\n").is_empty());
+        assert_eq!(report("").tokens, 0);
+    }
+
+    #[test]
+    fn cap_truncates() {
+        let text = "let a = 1;\n".repeat(100);
+        let (toks, truncated) = classify_capped(&text, 10);
+        assert_eq!(toks.len(), 10);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn async_modifier_applied() {
+        let toks = classify("async fn fetch() {}");
+        assert!(toks.iter().any(|t| t.modifiers & modifier::ASYNC != 0));
+    }
+
+    #[test]
+    fn modifier_names_render() {
+        let t = SemanticToken {
+            line: 0,
+            col: 0,
+            len: 1,
+            token_type: 8,
+            modifiers: modifier::READONLY | modifier::STATIC,
+            byte_start: 0,
+        };
+        assert_eq!(t.modifier_names(), vec!["readonly", "static"]);
+        assert_eq!(t.type_name(), "variable");
+    }
+}
