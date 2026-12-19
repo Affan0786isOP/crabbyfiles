@@ -19,11 +19,16 @@
 //!   comments, numbers, types, call sites). It is deliberately not a
 //!   parser: fast, predictable, and honest about being lexical.
 
+pub mod a11y;
 pub mod agent;
 pub mod analysis;
+pub mod annotations;
 pub mod autopair;
+pub mod brackets;
 pub mod breadcrumbs;
+pub mod colors;
 pub mod column;
+pub mod concordance;
 pub mod conflicts;
 pub mod diff;
 pub mod editorconfig;
@@ -32,19 +37,32 @@ pub mod encoding;
 pub mod encoding_audit;
 pub mod folding;
 pub mod fuzzy;
+pub mod grammar;
 pub mod grapheme;
 pub mod guides;
+pub mod heading_ops;
+pub mod keymap;
 pub mod largefile;
+pub mod links;
 pub mod lsp;
+pub mod macros;
 pub mod marks;
+pub mod merge3;
+pub mod multi_plan;
 pub mod multicursor;
+pub mod ot;
 pub mod outline;
 pub mod patch;
+pub mod patience;
+pub mod phonetic;
 pub mod piecetable;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
+pub mod regex_nfa;
+pub mod rope;
 pub mod save;
+pub mod semantic_tokens;
 pub mod session;
 pub mod snippet_regex;
 pub mod snippets;
@@ -52,10 +70,14 @@ pub mod sorting;
 pub mod spell;
 pub mod strings;
 pub mod structured;
+pub mod syntax_tree;
 pub mod table;
+pub mod table_ops;
 pub mod textobjects;
 pub mod transforms;
+pub mod undo_tree;
 pub mod unicode_audit;
+pub mod workspace;
 pub mod wrap;
 
 pub use agent::{
@@ -138,6 +160,41 @@ pub use unicode_audit::{
     FindingKind, Severity, UnicodeAudit,
 };
 
+pub use grammar::{
+    check_grammar, GrammarFinding, GrammarOptions, GrammarReport, GrammarRule, GrammarSeverity,
+};
+pub use heading_ops::{
+    extract_section, generate_toc, heading_diagnostics, heading_report, heading_tree, move_section,
+    parse_headings, renumber_headings, section_range, shift_section_level, slugify,
+    strip_heading_numbering, update_toc, Heading, HeadingDiagKind, HeadingDiagnostic, HeadingNode,
+    HeadingReport, MoveDirection, TocOptions,
+};
+pub use keymap::{
+    analyze_bindings, default_bindings, parse_bindings, parse_sequence, parse_stroke, plan_emacs,
+    plan_keymap, plan_vim, Binding, BindingReport, InsertAt, Key, KeySequence, KeyStroke,
+    KeymapPlan, KeymapProfile, Motion, Operator, PlannedAction, Target, VimMode,
+};
+pub use macros::{
+    apply_events, expand_macro, valid_macro_name, ApplyOutcome as MacroApplyOutcome, KillDirection,
+    KillRing, LastChange, Macro, MacroEvent, MacroLibrary, MacroMove, MacroRecorder, PlaybackPlan,
+    Registers,
+};
+pub use merge3::{
+    merge3, Favor, MergeConflict, MergeOptions, MergeOutcome, MergeReport, MergeStats,
+};
+pub use multi_plan::{
+    alpha_label, apply_plan, map_offset, plan_align_carets, plan_case, plan_increment,
+    plan_surround, plan_template, roman_label, transform_case, validate_plan,
+    CaseTransform as PlanCaseTransform, EditPlan, PlanEdit, PlanError, TemplateOptions,
+};
+pub use table_ops::{
+    cell_ref_name, computed_column, delete_column, delete_row, eval_formula, fill_series,
+    filter_rows, format_number, group_by, infer_cell_type, infer_schema, insert_column, insert_row,
+    interpolate_missing, join as join_tables, move_column, move_row, parse_cell_ref, pivot,
+    rectangular, set_cell, validate_table, Agg, CellType, ColumnSchema, Filter, FilterOp, JoinKind,
+    TableIssue,
+};
+
 pub use autopair::{
     apply_plan as apply_typing_plan, closing_for, is_bracket_open, is_quote, opening_for,
     plan_backspace, plan_enter, plan_remove_surround, plan_typing, PlanKind, TypingPlan,
@@ -153,6 +210,73 @@ pub use references::{
 };
 pub use textobjects::{
     expand_selection, text_object, Scope as TextObjectScope, SelectionHistory, TextObjectKind,
+};
+
+pub use a11y::{
+    announce_caret, announce_diagnostics, announce_selection, audit_accessibility, reading_order,
+    spell_number, verbalize, A11yIssue, A11yIssueKind, A11yReport, AnnounceOptions,
+    AnnounceSeverity, BlockKind, DiagnosticToAnnounce, ReadingBlock, Verbosity,
+};
+pub use annotations::{
+    annotation_summary, render_triage, scan_annotations, Annotation, AnnotationOptions,
+    AnnotationReport, AnnotationStats, Date as AnnotationDate, MarkerKind,
+};
+pub use colors::{
+    color_summary, contrast_verdict, convert_literals, exact_name, named_color, nearest_named,
+    palette, parse_color, scan_colors, ColorLiteral, ColorScan, ColorScanOptions, ContrastVerdict,
+    Notation as ColorNotation, Rgba,
+};
+pub use concordance::{
+    collocates, concordance_summary, dispersion, is_stopword, keyness, kwic, ngrams, tokenize,
+    word_frequencies, ConcordanceOptions, FrequencyReport, Keyness, Kwic, Ngram, Token,
+    TokenStream, WordFreq,
+};
+pub use links::{
+    audit_links, classify_target, host_counts, host_of, link_summary, looks_like_email,
+    normalize_label, valid_percent_escapes, Link, LinkDefinition, LinkDiagKind, LinkDiagnostic,
+    LinkKind, LinkReport, LinkStats, TargetKind,
+};
+
+pub use brackets::{
+    apply_repair, depth_histogram, depth_profile, diagnose as diagnose_brackets, enclosing_chain,
+    pair_at, repair as repair_brackets, repair_plan, BracketChar, BracketDiagnosis, BracketIssue,
+    DiagnoseOptions, EnclosingPair, IssueKind, RepairEdit, RepairPlan, RepairStrategy,
+};
+pub use ot::{
+    map_position as ot_map_position, rebase as ot_rebase, transform as ot_transform,
+    Component as OtComponent, OpBuilder, OpStats, Operation as OtOperation,
+};
+pub use patience::{
+    apply_ops as apply_diff_ops, char_diff, choose_algorithm, compare_algorithms, histogram_diff,
+    lcs_diff, patience_diff, similarity_percent, COp, CharDiff, DiffAlgorithm, PDiff, PDiffStats,
+    POp,
+};
+pub use phonetic::{
+    affix_variants, edit_distance, keyboard_distance, metaphone_lite, nysiis_lite,
+    phonetic_profile, rank_suggestions, soundex, stem_lite, strip_affixes, Suggestion,
+};
+pub use regex_nfa::{
+    search_report as regex_search_report, Match as RegexMatch, Regex, RegexReport,
+};
+pub use rope::{chunk_plan, recommend_core, CoreChoice, Rope, RopeStats};
+pub use semantic_tokens::{
+    classify as classify_semantic_tokens, decode as decode_semantic_tokens,
+    diff_tokens as diff_semantic_tokens, encode as encode_semantic_tokens,
+    legend_json as semantic_token_legend_json, report as semantic_token_report, SemanticToken,
+    TokenDiff as SemanticTokenDiff, TokenReport as SemanticTokenReport,
+};
+pub use syntax_tree::{
+    node_text as syntax_node_text, parse as parse_syntax_tree, Edit as SyntaxEdit,
+    Node as SyntaxNode, NodeKind as SyntaxNodeKind, ReuseStats as SyntaxReuseStats,
+    Tree as SyntaxTree, TreeStats as SyntaxTreeStats,
+};
+pub use undo_tree::{
+    diff_delta as undo_diff_delta, HistoryNode, HistoryStats, NodeId as HistoryNodeId,
+    UndoTree as BranchingUndoTree,
+};
+pub use workspace::{
+    estimate_restore_cost, eviction_plan, group_tabs, normalize_path, plan_restore, DesiredTab,
+    DiskFact, RememberedEntry, RestoreAction, RestoreCost, RestoreOptions, RestorePlan,
 };
 
 use std::path::{Path, PathBuf};

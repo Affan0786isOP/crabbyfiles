@@ -39,27 +39,50 @@ use crate::analytics::{
 use crate::bundle::{
     pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
 };
+use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
+use crate::cards::{card_summary_for_entry, CardKind};
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
+use crate::compress::{history_compression_report, HistoryCompressionReport};
+use crate::convert::{convert_entry_value, ValueKind};
+use crate::dataquery::{query_entry_data, DataQueryOutcome};
+use crate::dlp::{preset_policy, simulate_policy, Channel, Destination, DlpSimulation};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::fingerprint::{dedupe_clusters, ClusterReport, DEFAULT_CLUSTER_THRESHOLD};
 use crate::forensics::{reconstruct_timeline, ForensicConfig, TimelineReport};
+use crate::frecency::{rank_frecency, FrecencyWeights, RankedEntry};
+use crate::fuzzy::{fuzzy_search, FuzzyReport};
+use crate::grid::{convert_entry_grid, GridConversion, GridFormat};
+use crate::handoff::{plan_handoff, HandoffChannel, HandoffPlan};
 use crate::insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
     retention_forecast, ConversionReport, HistoryReport, MatchExplanation, NearDuplicateReport,
     QueryExplanation, RetentionForecast, DEFAULT_SIMILARITY_THRESHOLD,
 };
 use crate::interchange::{parse_cf_html, CfHtml};
+use crate::journal::{plan_bulk, BulkAction, BulkPlan};
+use crate::langdetect::{analyze_entry, LanguageReport};
+use crate::markdown::{convert_entry_markdown, MarkdownConversion};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
 use crate::model::{
     looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
 };
+use crate::paste::{
+    plan_paste, plan_paste_sequence, PastePlan, PasteSequenceOptions, PasteSequencePlan,
+    PasteTarget, SequenceSeparator,
+};
+use crate::query::{search_history, QueryReport};
+use crate::schedule::{schedule_report, SchedulePolicy, ScheduleReport};
 use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
     ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
     TargetCaps,
 };
+use crate::storage::{
+    plan_quota, plan_storage, ChunkConfig, EvictionPolicy, QuotaPlan, StoragePlan, TierPolicy,
+};
+use crate::transcribe::{transcribe_entry, TranscribeMode, Transcription};
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 use crate::vault::{redaction_plan_for_entry, RedactionPlan};
 
@@ -551,6 +574,139 @@ impl AgentApi {
             ActionInfo {
                 name: "cf_html_parse",
                 description: "Parse a CF_HTML payload: validated offsets and fragment (read-only; sensitive fragments withheld)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "paste_plan",
+                description: "Leap-9 smart paste plan for one entry into a destination (terminal/spreadsheet/markdown/...); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "paste_sequence",
+                description: "Leap-9 multi-entry paste sequence plan; sensitive entries withheld, never included",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "grid_convert",
+                description: "Leap-9 convert one entry's table to HTML/aligned/JSON/Markdown/CSV/TSV with column profiles; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "value_convert",
+                description: "Leap-9 convert one entry's value (colour/date-time/duration/URL/quantity) with a rendered report; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "query_search",
+                description: "Leap-10 boolean/field query over history with scored explanations; sensitive entries never evaluated or counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "bulk_plan",
+                description: "Leap-10 dry-run bulk curation plan (pin/unpin/remove/move-to-front/mark-copied) per id; sensitive pin/move withheld, nothing mutates",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "capture_simulate",
+                description: "Leap-10 watcher policy simulation over an observation stream; sensitive observations withheld, decisions carry no text",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "storage_plan",
+                description: "Leap-11 content-addressed storage + quota eviction plan (chunking/dedupe, tiers); sensitive entries excluded from every total",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "dlp_simulate",
+                description: "Leap-11 data-loss-prevention policy simulation for a destination/channel; sensitive entries always block and are not counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "frecency_rank",
+                description: "Leap-11 frecency ranking (recency/frequency/pin/kind) with factor explanations; sensitive entries never ranked",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "language_report",
+                description: "Leap-11 script/language/directionality report for one entry; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "markdown_convert",
+                description: "Leap-12 convert one entry Markdown->HTML/plain or HTML->Markdown (safe subset, unsafe links dropped); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "card_summary",
+                description: "Leap-12 detect/summarise one entry as a vCard or iCalendar event; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "fuzzy_search",
+                description: "Leap-12 typo-tolerant search (edit distance/phonetic/initials) with diagnostics; sensitive entries never searched or counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "handoff_plan",
+                description: "Leap-12 cross-device handoff plan for a channel (budget, frames, expiry); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "schedule_report",
+                description: "Leap-12 retention schedule report for a preset (grace, quiet hours, projection, pin review); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "compress_history",
+                description: "Leap-13 compression-potential report over history (LZ77/Huffman); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "transcribe_entry",
+                description: "Leap-13 transcribe one entry (braille/braille2/unbraille/morse/unmorse/nato/unnato/spoken); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "data_query",
+                description: "Leap-13 JSONPath-lite query over one entry's JSON/YAML/TOML content; sensitive entries refused, sensitive-looking hits dropped",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -1616,6 +1772,678 @@ impl AgentApi {
         parse_cf_html(payload)
     }
 
+    /// Leap-9 smart paste plan for one entry into a named
+    /// destination. Read-gated; sensitive entries refused
+    /// even for `can_read_sensitive` callers (a suggested
+    /// paste text is bulk-readable), refusals audited by id.
+    pub fn paste_plan(
+        &mut self,
+        id: u64,
+        target_token: &str,
+        now: i64,
+    ) -> Result<PastePlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "paste_plan",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(target) = PasteTarget::from_token(target_token) else {
+            self.log(
+                now,
+                "paste_plan",
+                format!("entry {id}: bad target"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown paste target {target_token:?}"));
+        };
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "paste_plan",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        plan_paste(&entry, target).map_err(|e| {
+            self.log(
+                now,
+                "paste_plan",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-9 multi-entry paste sequence plan. Sensitive
+    /// entries among `ids` are withheld, never included;
+    /// unknown ids are an error (the caller named them).
+    pub fn paste_sequence(
+        &mut self,
+        ids: &[u64],
+        target_token: &str,
+        separator_token: &str,
+        now: i64,
+    ) -> Result<PasteSequencePlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "paste_sequence",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(target) = PasteTarget::from_token(target_token) else {
+            return Err(format!("unknown paste target {target_token:?}"));
+        };
+        let Some(separator) = SequenceSeparator::from_token(separator_token) else {
+            return Err(format!("unknown separator {separator_token:?}"));
+        };
+        let mut entries: Vec<Entry> = Vec::new();
+        for id in ids {
+            let Some(entry) = self.history.get(*id).cloned() else {
+                self.log(
+                    now,
+                    "paste_sequence",
+                    format!("no entry {id}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("no entry with id {id}"));
+            };
+            entries.push(entry);
+        }
+        let refs: Vec<&Entry> = entries.iter().collect();
+        plan_paste_sequence(
+            &refs,
+            target,
+            PasteSequenceOptions {
+                separator,
+                dedupe: true,
+                reverse: false,
+            },
+        )
+    }
+
+    /// Leap-9 grid conversion of one entry's table with
+    /// column profiles. Sensitive entries refused, audited.
+    pub fn grid_convert(
+        &mut self,
+        id: u64,
+        format_token: &str,
+        now: i64,
+    ) -> Result<GridConversion, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "grid_convert",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(format) = GridFormat::from_token(format_token) else {
+            self.log(
+                now,
+                "grid_convert",
+                format!("entry {id}: bad format"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown grid format {format_token:?}"));
+        };
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "grid_convert",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        convert_entry_grid(&entry, format).map_err(|e| {
+            self.log(
+                now,
+                "grid_convert",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-9 value conversion of one entry (colour,
+    /// date/time, duration, URL or quantity) rendered as
+    /// text with its detected kind. Sensitive entries
+    /// refused, audited.
+    pub fn value_convert(&mut self, id: u64, now: i64) -> Result<(ValueKind, String), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "value_convert",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "value_convert",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        convert_entry_value(&entry, now).map_err(|e| {
+            self.log(
+                now,
+                "value_convert",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-10 boolean/field query over history.
+    /// Read-gated; sensitive entries are never evaluated
+    /// or counted, and a sensitive-looking query is
+    /// refused. Refusals audited without the query text.
+    pub fn query_search(&mut self, query: &str, now: i64) -> Result<QueryReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "query_search",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        search_history(&self.history, query).map_err(|e| {
+            self.log(
+                now,
+                "query_search",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-10 dry-run bulk curation plan. Read-gated and
+    /// pure: planning never mutates, so it needs no
+    /// control permission; applying remains the caller's
+    /// confirmed control action.
+    pub fn bulk_plan(
+        &mut self,
+        ids: &[u64],
+        action_token: &str,
+        now: i64,
+    ) -> Result<BulkPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "bulk_plan",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(action) = BulkAction::from_token(action_token) else {
+            self.log(
+                now,
+                "bulk_plan",
+                "bad action".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown bulk action {action_token:?}"));
+        };
+        plan_bulk(&self.history, ids, action).map_err(|e| {
+            self.log(
+                now,
+                "bulk_plan",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-10 watcher policy simulation over caller-
+    /// supplied observations under the default config.
+    /// Read-gated; sensitive observations are withheld
+    /// and decisions carry no text.
+    pub fn capture_simulate(
+        &mut self,
+        observations: &[Observation],
+        now: i64,
+    ) -> Result<CaptureReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "capture_simulate",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        simulate_capture(observations, &CaptureConfig::default()).map_err(|e| {
+            self.log(
+                now,
+                "capture_simulate",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-11 storage + quota planning under default
+    /// chunk/tier policies. Read-gated; sensitive
+    /// entries are excluded from every total and never
+    /// appear in the eviction list.
+    pub fn storage_plan(
+        &mut self,
+        quota_bytes: u64,
+        eviction_token: &str,
+        now: i64,
+    ) -> Result<(StoragePlan, QuotaPlan), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "storage_plan",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(policy) = EvictionPolicy::from_token(eviction_token) else {
+            self.log(
+                now,
+                "storage_plan",
+                "bad eviction policy".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown eviction policy".into());
+        };
+        let storage = plan_storage(
+            &self.history,
+            &ChunkConfig::default(),
+            &TierPolicy::default(),
+            now,
+        )
+        .map_err(|e| {
+            self.log(
+                now,
+                "storage_plan",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        Ok((storage, plan_quota(&self.history, quota_bytes, policy)))
+    }
+
+    /// Leap-11 DLP simulation of a preset policy for one
+    /// destination/channel. Read-gated; sensitive
+    /// entries always block and are not counted.
+    pub fn dlp_simulate(
+        &mut self,
+        preset_token: &str,
+        destination_token: &str,
+        channel_token: &str,
+        now: i64,
+    ) -> Result<DlpSimulation, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "dlp_simulate",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let (Some(policy), Some(destination), Some(channel)) = (
+            preset_policy(preset_token),
+            Destination::from_token(destination_token),
+            Channel::from_token(channel_token),
+        ) else {
+            self.log(
+                now,
+                "dlp_simulate",
+                "bad preset/destination/channel".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown DLP preset, destination or channel".into());
+        };
+        Ok(simulate_policy(
+            &policy,
+            &self.history,
+            destination,
+            channel,
+        ))
+    }
+
+    /// Leap-11 frecency ranking under a named weight
+    /// profile. Read-gated; sensitive entries are never
+    /// ranked or counted.
+    pub fn frecency_rank(
+        &mut self,
+        profile_token: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<RankedEntry>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "frecency_rank",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(weights) = FrecencyWeights::from_token(profile_token) else {
+            self.log(
+                now,
+                "frecency_rank",
+                "bad profile".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown frecency profile".into());
+        };
+        rank_frecency(&self.history, &weights, now, limit).map_err(|e| {
+            self.log(
+                now,
+                "frecency_rank",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-11 script/language report for one entry.
+    /// Read-gated; sensitive entries refused, refusals
+    /// audited with the entry id only.
+    pub fn language_report(&mut self, id: u64, now: i64) -> Result<LanguageReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "language_report",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "language_report",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        analyze_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "language_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Shared Leap-12 read gate: audits refusals with
+    /// the action name only, never entry text.
+    fn read_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.permissions.can_read {
+            return Ok(());
+        }
+        self.log(
+            now,
+            action,
+            "no read permission".into(),
+            false,
+            "no state changed",
+        );
+        Err("permission denied: agent may not read clipboard history".into())
+    }
+
+    fn leap12_entry(&mut self, action: &str, id: u64, now: i64) -> Result<Entry, String> {
+        self.read_gate(action, now)?;
+        self.history.get(id).cloned().ok_or_else(|| {
+            self.log(
+                now,
+                action,
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            format!("no entry with id {id}")
+        })
+    }
+
+    /// Leap-12 Markdown conversion; sensitive refused.
+    pub fn markdown_convert(&mut self, id: u64, token: &str, now: i64) -> Result<String, String> {
+        let entry = self.leap12_entry("markdown_convert", id, now)?;
+        let conversion = MarkdownConversion::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "markdown_convert",
+                "bad conversion".into(),
+                false,
+                "no state changed",
+            );
+            "unknown markdown conversion".to_string()
+        })?;
+        convert_entry_markdown(&entry, conversion).map_err(|e| {
+            self.log(
+                now,
+                "markdown_convert",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 vCard/iCalendar summary; sensitive refused.
+    pub fn card_summary(&mut self, id: u64, now: i64) -> Result<(CardKind, String), String> {
+        let entry = self.leap12_entry("card_summary", id, now)?;
+        card_summary_for_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "card_summary",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 typo-tolerant search; sensitive entries
+    /// are never searched or counted.
+    pub fn fuzzy_search(
+        &mut self,
+        query: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<FuzzyReport, String> {
+        self.read_gate("fuzzy_search", now)?;
+        fuzzy_search(&self.history, query, limit).map_err(|e| {
+            self.log(
+                now,
+                "fuzzy_search",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 handoff plan; sensitive entries excluded
+    /// even when explicitly requested by id.
+    pub fn handoff_plan(
+        &mut self,
+        ids: &[u64],
+        token: &str,
+        ttl: i64,
+        now: i64,
+    ) -> Result<HandoffPlan, String> {
+        self.read_gate("handoff_plan", now)?;
+        let channel = HandoffChannel::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "handoff_plan",
+                "bad channel".into(),
+                false,
+                "no state changed",
+            );
+            "unknown handoff channel".to_string()
+        })?;
+        plan_handoff(&self.history, ids, channel, ttl, now).map_err(|e| {
+            self.log(
+                now,
+                "handoff_plan",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-12 retention schedule report for a preset;
+    /// sensitive entries excluded, never counted.
+    pub fn schedule_report(
+        &mut self,
+        preset: &str,
+        days: usize,
+        now: i64,
+    ) -> Result<ScheduleReport, String> {
+        self.read_gate("schedule_report", now)?;
+        let policy = SchedulePolicy::preset(preset).ok_or_else(|| {
+            self.log(
+                now,
+                "schedule_report",
+                "bad preset".into(),
+                false,
+                "no state changed",
+            );
+            "unknown schedule preset".to_string()
+        })?;
+        schedule_report(&self.history, &policy, now, days).map_err(|e| {
+            self.log(
+                now,
+                "schedule_report",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-13 compression potential over the history;
+    /// sensitive entries excluded, never counted.
+    pub fn compress_history(&mut self, now: i64) -> Result<HistoryCompressionReport, String> {
+        self.read_gate("compress_history", now)?;
+        Ok(history_compression_report(&self.history))
+    }
+
+    /// Leap-13 transcription of one entry; sensitive
+    /// entries refused in every mode.
+    pub fn transcribe_entry(
+        &mut self,
+        id: u64,
+        token: &str,
+        now: i64,
+    ) -> Result<Transcription, String> {
+        let entry = self.leap12_entry("transcribe_entry", id, now)?;
+        let mode = TranscribeMode::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "transcribe_entry",
+                "bad mode".into(),
+                false,
+                "no state changed",
+            );
+            "unknown transcription mode".to_string()
+        })?;
+        transcribe_entry(&entry, mode).map_err(|e| {
+            self.log(
+                now,
+                "transcribe_entry",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-13 JSONPath-lite query over one entry;
+    /// sensitive entries refused.
+    pub fn data_query(
+        &mut self,
+        id: u64,
+        path: &str,
+        now: i64,
+    ) -> Result<DataQueryOutcome, String> {
+        let entry = self.leap12_entry("data_query", id, now)?;
+        query_entry_data(&entry, None, path).map_err(|e| {
+            self.log(
+                now,
+                "data_query",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2505,5 +3333,303 @@ mod tests {
         assert!(blind.dedupe_clusters().is_err());
         assert!(blind.redaction_plan(plain, 100).is_err());
         assert!(blind.cf_html_parse(&payload).is_err());
+    }
+    #[test]
+    fn leap9_verbs_read_gated_and_sensitive_refused() {
+        let mut history = History::new(50);
+        let color_id = match history.add("#336699", Source::Manual, 100) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let table_id = match history.add("name,age\nAda,36\n", Source::Manual, 101) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let secret_id = match history.add("password: hunter2secret", Source::Manual, 102) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let plan = api.paste_plan(color_id, "terminal", 200).unwrap();
+        assert_eq!(plan.suggested_text, "#336699");
+        assert!(api.paste_plan(secret_id, "terminal", 201).is_err());
+        assert!(api.paste_plan(color_id, "carrier-pigeon", 202).is_err());
+        let sequence = api
+            .paste_sequence(&[color_id, secret_id], "plain", "newline", 203)
+            .unwrap();
+        assert_eq!(sequence.included_ids, vec![color_id]);
+        assert_eq!(sequence.withheld_sensitive, 1);
+        let grid = api.grid_convert(table_id, "html", 204).unwrap();
+        assert!(grid.output.contains("<td>Ada</td>"));
+        assert!(api.grid_convert(secret_id, "html", 205).is_err());
+        let (kind, rendered) = api.value_convert(color_id, 206).unwrap();
+        assert_eq!(kind, ValueKind::Color);
+        assert!(rendered.contains("#336699"));
+        assert!(api.value_convert(secret_id, 207).is_err());
+        for name in [
+            "paste_plan",
+            "paste_sequence",
+            "grid_convert",
+            "value_convert",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        // No-read caller is refused everywhere.
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.paste_plan(color_id, "plain", 300).is_err());
+        assert!(denied.grid_convert(table_id, "csv", 301).is_err());
+        assert!(denied.value_convert(color_id, 302).is_err());
+        assert!(denied
+            .paste_sequence(&[color_id], "plain", "newline", 303)
+            .is_err());
+    }
+    #[test]
+    fn leap10_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let note_id = match history.add("quarterly invoice draft", Source::Manual, 100) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let secret_id = match history.add("password: hunter2secret", Source::Manual, 101) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let report = api.query_search("invoice AND NOT kind:url", 200).unwrap();
+        assert_eq!(report.hits.len(), 1);
+        assert_eq!(report.hits[0].id, note_id);
+        assert_eq!(report.scanned, 1);
+        let plan = api
+            .bulk_plan(&[note_id, secret_id, 999], "pin", 201)
+            .unwrap();
+        assert_eq!(plan.applicable_ids(), vec![note_id]);
+        assert_eq!(plan.withheld, 1);
+        assert_eq!(plan.unknown, 1);
+        assert!(api.bulk_plan(&[note_id], "explode", 202).is_err());
+        let capture = api
+            .capture_simulate(
+                &[
+                    Observation {
+                        at_ms: 0,
+                        app: "editor".into(),
+                        text: "hello".into(),
+                        self_write: false,
+                    },
+                    Observation {
+                        at_ms: 1_000,
+                        app: "editor".into(),
+                        text: "password: hunter2secret".into(),
+                        self_write: false,
+                    },
+                ],
+                203,
+            )
+            .unwrap();
+        assert_eq!(capture.stats.accepted, 1);
+        assert_eq!(capture.stats.sensitive_withheld, 1);
+        for name in ["query_search", "bulk_plan", "capture_simulate"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.query_search("invoice", 300).is_err());
+        assert!(denied.bulk_plan(&[note_id], "pin", 301).is_err());
+        assert!(denied.capture_simulate(&[], 302).is_err());
+    }
+    #[test]
+    fn leap11_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let note_id = match history.add(
+            "the and of to in is you that it for the meeting",
+            Source::Manual,
+            100,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let secret_id = match history.add("password: hunter2secret", Source::Manual, 101) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let (storage, quota) = api.storage_plan(0, "oldest-first", 200).unwrap();
+        assert_eq!(storage.entries, 1);
+        assert!(!quota.evict_ids.contains(&secret_id));
+        assert!(api.storage_plan(0, "explode", 201).is_err());
+        let sim = api
+            .dlp_simulate("balanced", "public-web", "paste", 202)
+            .unwrap();
+        assert_eq!(sim.evaluated, 1);
+        assert!(api
+            .dlp_simulate("nope", "public-web", "paste", 203)
+            .is_err());
+        let ranked = api.frecency_rank("balanced", 10, 204).unwrap();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].id, note_id);
+        assert!(api.frecency_rank("nope", 10, 205).is_err());
+        let report = api.language_report(note_id, 206).unwrap();
+        assert_eq!(report.guess.language.token(), "en");
+        assert!(api.language_report(secret_id, 207).is_err());
+        assert!(api.language_report(999, 208).is_err());
+        for name in [
+            "storage_plan",
+            "dlp_simulate",
+            "frecency_rank",
+            "language_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.storage_plan(0, "oldest-first", 300).is_err());
+        assert!(denied
+            .dlp_simulate("balanced", "public-web", "paste", 301)
+            .is_err());
+        assert!(denied.frecency_rank("balanced", 5, 302).is_err());
+        assert!(denied.language_report(note_id, 303).is_err());
+    }
+
+    #[test]
+    fn leap12_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let note_id = add(
+            &mut history,
+            "# Invoice\n\nSee [docs](https://example.com).",
+            100,
+        );
+        let card_id = add(
+            &mut history,
+            "BEGIN:VCARD\nVERSION:4.0\nFN:Ada Lovelace\nEMAIL:ada@example.com\nEND:VCARD",
+            101,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 102);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let html = api.markdown_convert(note_id, "to-html", 200).unwrap();
+        assert!(html.contains("<h1>Invoice</h1>"), "{html}");
+        assert!(api.markdown_convert(note_id, "explode", 201).is_err());
+        assert!(api.markdown_convert(secret_id, "to-html", 202).is_err());
+        let (kind, summary) = api.card_summary(card_id, 203).unwrap();
+        assert_eq!(kind, CardKind::VCard);
+        assert!(summary.contains("Ada Lovelace"));
+        assert!(api.card_summary(secret_id, 204).is_err());
+        let report = api.fuzzy_search("invoce", 10, 205).unwrap();
+        assert_eq!(report.scanned, 2);
+        assert!(report.hits.iter().all(|h| h.id != secret_id));
+        let plan = api
+            .handoff_plan(&[note_id, secret_id], "qr", 600, 206)
+            .unwrap();
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.entries[0].id, note_id);
+        assert!(api.handoff_plan(&[], "smoke-signals", 600, 207).is_err());
+        let schedule = api.schedule_report("default", 7, 208).unwrap();
+        assert_eq!(schedule.scanned, 2);
+        assert!(api.schedule_report("bogus", 7, 209).is_err());
+        for name in [
+            "markdown_convert",
+            "card_summary",
+            "fuzzy_search",
+            "handoff_plan",
+            "schedule_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        // Audit never carries entry text.
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.markdown_convert(note_id, "to-html", 300).is_err());
+        assert!(denied.card_summary(card_id, 301).is_err());
+        assert!(denied.fuzzy_search("invoice", 5, 302).is_err());
+        assert!(denied.handoff_plan(&[], "qr", 60, 303).is_err());
+        assert!(denied.schedule_report("default", 7, 304).is_err());
+    }
+
+    #[test]
+    fn leap13_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let note_id = add(&mut history, &"repeat this note ".repeat(50), 100);
+        let data_id = add(
+            &mut history,
+            "{\"items\": [{\"name\": \"one\"}, {\"name\": \"two\"}]}",
+            101,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 102);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let report = api.compress_history(200).unwrap();
+        assert_eq!(report.scanned, 2);
+        assert!(report.saved_bytes > 0);
+        let braille = api.transcribe_entry(note_id, "braille", 201).unwrap();
+        assert_eq!(braille.unsupported, 0);
+        assert!(api.transcribe_entry(note_id, "smoke", 202).is_err());
+        assert!(api.transcribe_entry(secret_id, "morse", 203).is_err());
+        let hits = api.data_query(data_id, "$.items[*].name", 204).unwrap();
+        assert_eq!(hits.hits.len(), 2);
+        assert!(api.data_query(secret_id, "$.x", 205).is_err());
+        for name in ["compress_history", "transcribe_entry", "data_query"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.compress_history(300).is_err());
+        assert!(denied.transcribe_entry(note_id, "braille", 301).is_err());
+        assert!(denied.data_query(data_id, "$.items", 302).is_err());
     }
 }

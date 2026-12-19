@@ -7,8 +7,10 @@ is refused. Strict key set, strict value shapes; layout partitions
 must include efi+root, fit the disk, and leave a sane home rest.
 Exit 1 with one line per problem. No writes, ever.
 """
+import os
 import pathlib
 import re
+import stat
 import sys
 
 ALLOWED = {"disk_size_gib", "layout", "root_fs", "encryption",
@@ -28,11 +30,29 @@ TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,63}$")
 def check(path):
     problems = []
     values = {}
+    if path.is_symlink():
+        return [f"{path}: refusing symlinked plan"]
     try:
-        # Bounded read: MAX+1 bytes prove oversize without
-        # loading a multi-GB plan into memory first.
-        with path.open("rb") as fh:
-            raw_bytes = fh.read(MAX_PLAN_BYTES + 1)
+        # Bounded, non-regular-refusing read: MAX+1 bytes prove
+        # oversize without loading a multi-GB plan, and
+        # O_NONBLOCK + fstat refuse a fifo instead of hanging.
+        fd = os.open(path, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return [f"{path}: refusing non-regular plan"]
+            chunks, total = [], 0
+            while total < MAX_PLAN_BYTES + 1:
+                chunk = os.read(fd, min(65536,
+                                        MAX_PLAN_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw_bytes = b"".join(chunks)
+        finally:
+            os.close(fd)
     except OSError as exc:
         return [f"{path}: unreadable: {exc.strerror or exc}"]
     if len(raw_bytes) > MAX_PLAN_BYTES:
@@ -112,7 +132,10 @@ def check(path):
     if fixed_mib >= gib * 1024 - 1024:
         problems.append(f"{path}: fixed layout {fixed_mib}MiB leaves "
                         f"<1GiB of {gib}GiB disk")
-    if values["root_fs"] not in ("ext4", "btrfs", "xfs"):
+    # Root choices match the installer + shipped format tools
+    # (e2fsprogs/btrfs-progs). xfsprogs ships for the disk
+    # manager, but XFS is not an installer root choice.
+    if values["root_fs"] not in ("ext4", "btrfs"):
         problems.append(f"{path}: root_fs {values['root_fs']!r} unsupported")
     if values["encryption"] not in ("none", "luks"):
         problems.append(f"{path}: encryption must be none|luks")
@@ -125,13 +148,17 @@ def check(path):
 
 
 def main(argv):
-    if not argv:
+    # Strict CLI (rc2): no flags exist, duplicates are typos.
+    if not argv or any(a.startswith("-") for a in argv) \
+            or len(set(argv)) != len(argv):
         print("usage: check-install-plan.py <plan.conf>...", file=sys.stderr)
         return 2
     problems = []
     for arg in argv:
         path = pathlib.Path(arg)
-        if not path.is_file():
+        if path.is_symlink():
+            problems.append(f"{arg}: refusing symlinked plan")
+        elif not path.is_file():
             problems.append(f"{arg}: not a file")
         else:
             problems.extend(check(path))

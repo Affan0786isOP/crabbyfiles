@@ -258,6 +258,86 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   language names stay untranslated; native-speaker review
   is still owed. `CRABBY_EDIT_RENDER_STATE=locale-fr` renders
   the French demo scene for screenshot QA.
+- **Modal keymaps, macros, grammar (Leap-9)**
+  (`src/keymap.rs`, `src/macros.rs`, `src/grammar.rs`):
+  pure-logic models, not yet GUI modes. The keymap planner
+  translates Vim sequences (counts, registers, operators
+  with motions/text objects, visual, insert, search and
+  `:` commands) and Emacs chords (`C-x` prefix, kill/yank,
+  `M-x`) into neutral action plans, reporting incomplete
+  sequences and unsupported keys honestly; binding tables
+  parse from text and are analysed for duplicates and
+  prefix shadowing. The macro layer is a recorder state
+  machine with coalescing and caps, a `crabby-macro 1`
+  text library format, all-or-nothing playback expansion
+  (nested invokes, cycle/depth/step guards), a pure
+  apply-to-buffer simulator, an Emacs kill ring with
+  yank-pop, Vim registers (uppercase appends, read-only
+  registers refuse) and dot-repeat. The grammar checker
+  is a high-precision heuristic table (article agreement,
+  `could of`, pronoun/verb agreement, homophones in clear
+  contexts, missing apostrophes, passive voice and
+  wordiness as style) with positioned findings and
+  suggestions; fenced/inline code is skipped. Agent verbs:
+  `keymap_plan` and `macro_plan` (caller-supplied,
+  `can_read`) and `grammar_check_tab` (body grant), all
+  audited with counts only.
+- **Merge, table ops, headings, edit plans (Leap-10)**
+  (`src/merge3.rs`, `src/table_ops.rs`, `src/heading_ops.rs`,
+  `src/multi_plan.rs`): pure-logic models, not yet GUI
+  surfaces. Three-way merge diffs ours/theirs against a
+  common base, applies non-overlapping hunks cleanly and
+  emits standard conflict markers (optional diff3 base
+  section, ours/theirs/union favour policies, shared edge
+  lines hoisted out of conflicts). Table ops are the write
+  side of CSV/TSV mode: row/column insert/delete/move,
+  series fill, gap interpolation, filtering, group-by
+  aggregation, pivot, key join, schema inference/validation
+  and a spreadsheet formula evaluator (relative/`$`-locked
+  refs, ranges, SUM/AVG/MIN/MAX/COUNT/ABS/ROUND/SQRT/IF)
+  for computed columns. Heading ops work on Markdown
+  structure outside fenced code: GitHub slugs, TOC
+  generation/refresh between `<!-- toc -->` markers,
+  section extract/move/promote/demote, dotted renumbering
+  and structural diagnostics. Multi-cursor edit planning
+  previews batch edits without applying them — template
+  numbering (`$n`, padded, alpha, roman, case transforms),
+  number increment (padding/hex preserved), surround
+  toggle, caret alignment, case conversion — with
+  validation, atomic apply and offset mapping. Agent verbs
+  (all body grant, counts-only audit): `merge3_tabs`,
+  `table_schema_tab`, `heading_report_tab`,
+  `multi_plan_tab`.
+- **Links, annotations, colours, concordance, a11y
+  (Leap-11)** (`src/links.rs`, `src/annotations.rs`,
+  `src/colors.rs`, `src/concordance.rs`, `src/a11y.rs`):
+  pure-logic models, not yet GUI surfaces. The link audit
+  extracts inline/image/reference/footnote/autolink/bare
+  links outside code and flags undefined or unused
+  references, duplicate definitions, unsafe schemes, empty
+  targets, missing alt text and malformed percent-escapes,
+  with a host census. The annotation index parses
+  TODO/FIXME/HACK/BUG/NOTE/XXX markers in comments with
+  owner, priority (`p0`–`p3` or bangs) and validated due
+  dates, and renders an overdue-first triage list. The
+  colour model parses hex/rgb/hsl/named literals (rejecting
+  out-of-range components), converts between notations,
+  computes WCAG luminance/contrast verdicts, composites
+  alpha, scans documents for literals (named colours opt-in)
+  and rewrites them to a chosen notation. The concordance
+  computes word frequencies with type/hapax stats, n-grams
+  that respect sentence boundaries, KWIC lines,
+  collocations, dispersion and signed log-likelihood (G²)
+  keyness against a reference text. The accessibility model
+  verbalizes text at three verbosity levels (punctuation
+  names, capital indication, number spelling), builds a
+  screen-reader reading order over Markdown blocks, audits
+  for missing alt text / vague link text / empty headings /
+  shouting paragraphs / headerless tables, and announces
+  caret, selection and severity-ordered diagnostics. Agent
+  verbs (all body grant, counts-only audit):
+  `link_audit_tab`, `annotation_report_tab`,
+  `color_scan_tab`, `a11y_audit_tab`.
 - **File-size cap**: open, session-restore and external-change
   reload read through a 32 MiB capped reader; a larger file
   is refused whole with an honest status, never truncated

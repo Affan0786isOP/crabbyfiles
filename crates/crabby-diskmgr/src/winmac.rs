@@ -100,6 +100,7 @@ pub fn snapshot_from_windows_volumes(volumes: Vec<WindowsVolume>) -> DiskSnapsho
         });
     }
     DiskSnapshot {
+        captured_at: crate::now_unix_secs(),
         disks,
         volumes: vols,
         note: "Windows drive-letter volumes via kernel32 FFI (unverified on hardware). \
@@ -217,7 +218,10 @@ pub fn parse_diskutil_list(text: &str) -> Vec<Disk> {
     // Disks whose whole-disk row was absent: sum partitions.
     for disk in &mut disks {
         if disk.size_bytes == 0 {
-            disk.size_bytes = disk.partitions.iter().map(|p| p.size_bytes).sum();
+            disk.size_bytes = disk
+                .partitions
+                .iter()
+                .fold(0u64, |a, p| a.saturating_add(p.size_bytes));
         }
     }
     disks
@@ -341,6 +345,7 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
     }
     volumes.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
     DiskSnapshot {
+        captured_at: crate::now_unix_secs(),
         disks,
         volumes,
         note: "macOS disks via diskutil list/info (unverified on hardware).".into(),
@@ -353,16 +358,19 @@ pub fn snapshot_from_diskutil(list_text: &str, infos: &[DiskutilInfo]) -> DiskSn
 #[cfg(target_os = "macos")]
 pub(crate) fn sample_macos() -> DiskSnapshot {
     let run = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("diskutil")
-            .args(args)
-            .output()
-            .ok()?;
-        out.status
-            .success()
+        let out = crate::run_bounded_cmd(
+            "diskutil",
+            args,
+            std::time::Duration::from_secs(15),
+            4 * 1024 * 1024,
+        )
+        .ok()?;
+        out.success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let Some(list) = run(&["list"]) else {
         return DiskSnapshot {
+            captured_at: crate::now_unix_secs(),
             note: "macOS disk enumeration failed: `diskutil list` could not be run. \
                    No disks are shown rather than guessed."
                 .into(),
@@ -490,6 +498,7 @@ pub(crate) fn sample_windows() -> DiskSnapshot {
     }
     if volumes.is_empty() {
         return DiskSnapshot {
+            captured_at: crate::now_unix_secs(),
             note:
                 "Windows disk enumeration found no logical drives (GetLogicalDrives returned 0). \
                    No disks are shown rather than guessed."
