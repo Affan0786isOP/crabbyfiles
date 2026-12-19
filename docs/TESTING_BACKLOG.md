@@ -2522,6 +2522,51 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell task-view/quick-tile/share/greeter panels (2026-12-19, chief/shell-next23)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels, agent::,
+      core::, settings_applet_backends) 71 passed (5 new panel
+      tests: desktop create/rename/wallpaper/migration/
+      timeline bounds, tile catalogue add/state/reorder/
+      slider bounds, share auto-accept and encryption
+      refusals plus PIN/QR/discoverability tighten-only,
+      greeter last-admin protection and lock-exposure
+      tighten-only, redacted agent labels, no send/unlock/
+      power op in the grammar, 0600 persistence and corrupt
+      refusal for all four state files); shell bin 36 passed;
+      crabby-agent shell/catalog 13 passed (catalog pin
+      measured 803 = 795 + 8 from the pin test's own left/right
+      output, then updated). CLI smoke in an isolated HOME for
+      all four panels incl. unconfirmed refusal, out-of-bounds
+      refusals (timeline 999, brightness 101), auto-accept
+      refusal, last-admin removal refusal, desktop migration
+      and accept/sign-in preview plans, send/unlock usage
+      refusals; state files 0600. 12 screenshots
+      (task-view-overview/quick-tile-edit/share-sheet/
+      lock-greeter x Light/Dark/Glass, seeded state) read
+      visually (opaque Glass, no overlap/truncation/tofu,
+      seeded state and host-leg notes visible; two row-label
+      collisions found and fixed before final capture);
+      gallery header == refs == disk == 2316 (2301 headings,
+      15 pre-existing grouped entries untouched); 3
+      pre-existing media-aac sha256 duplicate groups noted,
+      untouched.
+- [ ] Real-host proof: compositor task-view overview with
+      live window thumbnails, desktop create/rename/close
+      window migration, timeline/activity integration and
+      per-desktop wallpaper; quick-settings tile grid edit
+      with live radio toggles and brightness/volume sliders
+      against Display/Sound backends; nearby-sharing radio
+      discovery, PIN/QR accept flow and encrypted transfer
+      between real devices; greeter/session sign-in with
+      password/PIN/biometric/smartcard presence, lock-screen
+      notification privacy, accessibility entry points and
+      power menu; print queue/CUPS depth; GUI
+      pointer/keyboard interaction with the four cards;
+      screen-reader pass; native-speaker i18n review
+      (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
 ## Shell widgets/clipboard/emoji/snip panels (2026-12-19, chief/shell-next22)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels, agent::,

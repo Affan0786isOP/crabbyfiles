@@ -1,4 +1,4 @@
-//! Shell panels (shell-next22): the non-Settings shell surfaces
+//! Shell panels (shell-next22/23): the non-Settings shell surfaces
 //! that had no shared entry point — widgets board, clipboard
 //! history panel, emoji/symbol/GIF picker and the snipping /
 //! screenshot tool. Start, tray, notification center, taskbar
@@ -43,6 +43,10 @@ pub enum PanelKind {
     Clipboard,
     Emoji,
     Snip,
+    TaskView,
+    QuickEdit,
+    Share,
+    Greeter,
 }
 
 impl PanelKind {
@@ -52,6 +56,10 @@ impl PanelKind {
             PanelKind::Clipboard => "clipboard",
             PanelKind::Emoji => "emoji",
             PanelKind::Snip => "snip",
+            PanelKind::TaskView => "taskview",
+            PanelKind::QuickEdit => "quickedit",
+            PanelKind::Share => "share",
+            PanelKind::Greeter => "greeter",
         }
     }
     /// Guarded applet-backend state file stem.
@@ -61,6 +69,10 @@ impl PanelKind {
             PanelKind::Clipboard => "clipboard_panel",
             PanelKind::Emoji => "emoji_picker",
             PanelKind::Snip => "snip_tool",
+            PanelKind::TaskView => "taskview_overview",
+            PanelKind::QuickEdit => "quickedit_tiles",
+            PanelKind::Share => "share_sheet",
+            PanelKind::Greeter => "lock_greeter",
         }
     }
     pub fn owed(self) -> &'static str {
@@ -77,6 +89,18 @@ impl PanelKind {
             PanelKind::Snip => {
                 "capture pipeline host leg owed (tool prefs stored; no screenshot or recording was taken, saved, copied or shared)"
             }
+            PanelKind::TaskView => {
+                "compositor overview host leg owed (desktop layout stored; no window was thumbnailed, moved or switched live)"
+            }
+            PanelKind::QuickEdit => {
+                "quick-settings host leg owed (tile layout and slider prefs stored; no radio, brightness or volume changed live)"
+            }
+            PanelKind::Share => {
+                "nearby radio host leg owed (share prefs stored; nothing was discovered, paired or sent, no PIN or QR code was issued)"
+            }
+            PanelKind::Greeter => {
+                "greeter/session host leg owed (lock prefs stored; nobody was signed in, unlocked or powered off, no credential was handled)"
+            }
         }
     }
     fn item_key(self) -> &'static str {
@@ -85,6 +109,10 @@ impl PanelKind {
             PanelKind::Clipboard => "entry",
             PanelKind::Emoji => "item",
             PanelKind::Snip => "capture",
+            PanelKind::TaskView => "desktop",
+            PanelKind::QuickEdit => "tile",
+            PanelKind::Share => "target",
+            PanelKind::Greeter => "user",
         }
     }
 }
@@ -284,12 +312,220 @@ const SNIP_PREFS: &[PrefSpec] = &[
     },
 ];
 
+const TASKVIEW_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "active_desktop",
+        kind: PrefKind::Text(8),
+        default: "d1",
+    },
+    PrefSpec {
+        key: "show_timeline",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "timeline_days",
+        kind: PrefKind::Num(1, 90),
+        default: "30",
+    },
+    PrefSpec {
+        key: "show_all_desktops",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "thumbnail_labels",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "per_desktop_wallpaper",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "overview_shortcut",
+        kind: PrefKind::Choice(&["super-tab", "super", "alt-tab"]),
+        default: "super-tab",
+    },
+    PrefSpec {
+        key: "close_migrates_to",
+        kind: PrefKind::Choice(&["previous", "first", "new"]),
+        default: "previous",
+    },
+];
+const QUICKEDIT_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "edit_mode",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "brightness_pct",
+        kind: PrefKind::Num(0, 100),
+        default: "70",
+    },
+    PrefSpec {
+        key: "volume_pct",
+        kind: PrefKind::Num(0, 100),
+        default: "50",
+    },
+    PrefSpec {
+        key: "show_sliders",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "tile_columns",
+        kind: PrefKind::Num(2, 4),
+        default: "3",
+    },
+    PrefSpec {
+        key: "persist_layout",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+const SHARE_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "nearby_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "discoverability",
+        kind: PrefKind::Choice(&["off", "contacts", "everyone"]),
+        default: "off",
+    },
+    PrefSpec {
+        key: "require_pin",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "require_qr_confirm",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "encryption",
+        kind: PrefKind::Choice(&["required", "preferred"]),
+        default: "required",
+    },
+    PrefSpec {
+        key: "auto_accept",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "max_transfer_mb",
+        kind: PrefKind::Num(1, 8192),
+        default: "512",
+    },
+    PrefSpec {
+        key: "history_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+];
+const GREETER_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_users",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_notifications",
+        kind: PrefKind::Choice(&["none", "count", "preview"]),
+        default: "count",
+    },
+    PrefSpec {
+        key: "show_media",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_widgets",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "accessibility_shortcuts",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "power_menu",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "wallpaper",
+        kind: PrefKind::Choice(&["personalization", "default", "dark", "light"]),
+        default: "personalization",
+    },
+    PrefSpec {
+        key: "password_option",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "pin_option",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "biometric_option",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "smartcard_option",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+];
+/// Quick-settings tile catalogue: (id, label, source surface).
+pub const TILE_CATALOGUE: &[(&str, &str, &str)] = &[
+    ("wifi", "Wi-Fi", "Network surface"),
+    ("bluetooth", "Bluetooth", "Devices surface"),
+    ("airplane", "Airplane mode", "Network surface"),
+    ("night-light", "Night light", "Display surface"),
+    ("focus", "Focus", "Focus surface"),
+    ("dnd", "Do not disturb", "Notifications surface"),
+    ("rotation", "Rotation lock", "Display surface"),
+    ("location", "Location", "Privacy surface"),
+    ("hotspot", "Mobile hotspot", "Network surface"),
+    ("vpn", "VPN", "Network surface"),
+    ("captions", "Live captions", "Accessibility surface"),
+    ("battery-saver", "Battery saver", "Power surface"),
+];
+
 fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
     match kind {
         PanelKind::Widgets => WIDGET_PREFS,
         PanelKind::Clipboard => CLIPBOARD_PREFS,
         PanelKind::Emoji => EMOJI_PREFS,
         PanelKind::Snip => SNIP_PREFS,
+        PanelKind::TaskView => TASKVIEW_PREFS,
+        PanelKind::QuickEdit => QUICKEDIT_PREFS,
+        PanelKind::Share => SHARE_PREFS,
+        PanelKind::Greeter => GREETER_PREFS,
     }
 }
 
@@ -407,6 +643,25 @@ impl PanelState {
                 "s1:rectangle:1280:720:0".into(),
                 "s2:window:1024:768:1".into(),
             ],
+            PanelKind::TaskView => vec!["d1:Desktop 1:3:default".into(), "d2:Work:2:accent".into()],
+            PanelKind::QuickEdit => vec![
+                "wifi:on".into(),
+                "bluetooth:off".into(),
+                "night-light:on".into(),
+                "focus:off".into(),
+                "dnd:off".into(),
+                "airplane:off".into(),
+            ],
+            PanelKind::Share => vec![
+                "nearby-device:nearby:unavailable".into(),
+                "mail:mail:available".into(),
+                "messages:app:available".into(),
+                "bluetooth:device:unavailable".into(),
+            ],
+            PanelKind::Greeter => vec![
+                "user1:Primary user:admin:0".into(),
+                "user2:Guest user:standard:3".into(),
+            ],
         };
         PanelState {
             prefs: prefs(kind)
@@ -453,6 +708,11 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     if key == "location_mode" && value == "precise" {
         return Err(format!(
             "{name} location_mode refused: precise location is never stored; use none or a coarse city label"
+        ));
+    }
+    if key == "auto_accept" && value == "true" {
+        return Err(format!(
+            "{name} auto_accept refused: nearby transfers always need the PIN/QR accept flow"
         ));
     }
     if key == "telemetry" && value == "true" {
@@ -615,6 +875,66 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
                 return Err(format!(
                     "{name} capture refused: malformed capture metadata record"
                 ));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::TaskView => {
+            // id:name:windows:wallpaper
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 4
+                || parts[0].is_empty()
+                || parts[1].is_empty()
+                || parts[1].chars().count() > 32
+                || parts[2].parse::<u32>().map(|w| w > 64).unwrap_or(true)
+                || !matches!(
+                    parts[3],
+                    "default" | "accent" | "dark" | "light" | "personalization"
+                )
+            {
+                return Err(format!("{name} desktop refused: malformed desktop record"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::QuickEdit => {
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 2
+                || !TILE_CATALOGUE.iter().any(|(id, ..)| *id == parts[0])
+                || !matches!(parts[1], "on" | "off" | "unavailable")
+            {
+                return Err(format!(
+                    "{name} tile refused: not a catalogue tile with on|off|unavailable state"
+                ));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::Share => {
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 3
+                || parts[0].is_empty()
+                || parts[0].chars().count() > 40
+                || !parts[0]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                || !matches!(parts[1], "app" | "device" | "mail" | "nearby")
+                || !matches!(parts[2], "available" | "unavailable" | "off")
+            {
+                return Err(format!(
+                    "{name} target refused: malformed share-target record"
+                ));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::Greeter => {
+            // id:label:role:last-signin-days (presence only, no credential)
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 4
+                || parts[0].is_empty()
+                || parts[1].is_empty()
+                || parts[1].chars().count() > 40
+                || !matches!(parts[2], "admin" | "standard" | "guest")
+                || parts[3].parse::<u32>().map(|d| d > 3650).unwrap_or(true)
+            {
+                return Err(format!("{name} user refused: malformed user record (labels and roles only, never credentials)"));
             }
             Ok(item.to_string())
         }
@@ -892,6 +1212,80 @@ impl PanelSurface {
                 }
                 out.push("annotation_tools:pen, highlighter, eraser, crop".into());
             }
+            PanelKind::TaskView => {
+                let windows: u32 = s
+                    .items
+                    .iter()
+                    .filter_map(|i| i.split(':').nth(2)?.parse::<u32>().ok())
+                    .sum();
+                out.push(format!("desktops:{}", s.items.len()));
+                out.push(format!("windows_modelled:{windows}"));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "desktop:{}:{}:{} window thumbnail(s):wallpaper {}",
+                        p[0], label, p[2], p[3]
+                    ));
+                }
+                out.push(
+                    "timeline_link:activity/timeline integration mirrors the multitasking surface"
+                        .into(),
+                );
+                out.push("wallpaper_link:per-desktop wallpaper follows Personalization".into());
+                out.push(
+                    "privacy:window titles and contents are never stored in the overview model"
+                        .into(),
+                );
+            }
+            PanelKind::QuickEdit => {
+                out.push(format!("tile_count:{}", s.items.len()));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let (label, source) = TILE_CATALOGUE
+                        .iter()
+                        .find(|(id, ..)| *id == p[0])
+                        .map(|(_, l, src)| (*l, *src))
+                        .unwrap_or(("", ""));
+                    out.push(format!(
+                        "tile:{}:{}:{}:state from {}",
+                        p[0], label, p[1], source
+                    ));
+                }
+                for (id, label, source) in TILE_CATALOGUE {
+                    if !s.items.iter().any(|i| i.split(':').next() == Some(id)) {
+                        out.push(format!("catalogue:{id}:{label}:state from {source}"));
+                    }
+                }
+                out.push("sliders_link:brightness mirrors Display, volume mirrors Sound".into());
+            }
+            PanelKind::Share => {
+                out.push(format!("targets:{}", s.items.len()));
+                out.push(format!("transfer_encryption:{}", s.pref("encryption")));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[0] };
+                    out.push(format!("target:{}:{}:{}", label, p[1], p[2]));
+                }
+                out.push("nearby_state:no radio discovery has run; nearby devices are unavailable until the host leg scans".into());
+                out.push("privacy:nothing is sent from the share sheet model; file contents are never stored".into());
+            }
+            PanelKind::Greeter => {
+                out.push(format!("users:{}", s.items.len()));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "user:{}:{}:{}:last sign-in {} day(s) ago",
+                        p[0], label, p[2], p[3]
+                    ));
+                }
+                out.push(
+                    "signin_options:presence flags only; no credential stored or handled".into(),
+                );
+                out.push("wallpaper_link:lock wallpaper and status follow Personalization".into());
+                out.push("privacy:lock notifications follow the show_notifications setting; contents never cross the agent seam".into());
+            }
         }
         if let Some(e) = &self.load_error {
             out.push(format!("load_error:{e}"));
@@ -1094,6 +1488,183 @@ impl PanelSurface {
                 );
                 preview(&mut out, "nothing was saved, copied or sent");
             }
+            (PanelKind::TaskView, "overview-plan") => {
+                out.push(format!(
+                    "plan_overview:{} desktop(s), active {}; window thumbnails modelled per desktop with labels {}; show all desktops {}",
+                    s.items.len(), s.pref("active_desktop"), s.pref("thumbnail_labels"), s.pref("show_all_desktops")
+                ));
+                preview(
+                    &mut out,
+                    "the compositor leg renders live thumbnails; no window was switched",
+                );
+            }
+            (PanelKind::TaskView, "desktop-plan") => {
+                match s.items.iter().find(|i| i.split(':').next() == Some(arg)) {
+                    Some(item) => {
+                        let p: Vec<&str> = item.split(':').collect();
+                        out.push(format!(
+                            "plan_desktop:{} ({}) holds {} window(s); rename keeps its windows, closing migrates them to the {} desktop",
+                            p[0], p[1], p[2], s.pref("close_migrates_to")
+                        ));
+                    }
+                    None => out.push(format!("plan_desktop:no desktop {arg:?}; creating one adds an empty desktop to the strip")),
+                }
+                preview(
+                    &mut out,
+                    "no desktop was created, renamed, closed or migrated",
+                );
+            }
+            (PanelKind::TaskView, "timeline-plan") => {
+                out.push(format!(
+                    "plan_timeline:timeline {}; {} day(s) of activity integrated under the desktop strip, mirroring multitasking prefs",
+                    s.pref("show_timeline"), s.pref("timeline_days")
+                ));
+                preview(&mut out, "activity contents are not read here");
+            }
+            (PanelKind::TaskView, "shortcuts-plan") => {
+                out.push(format!(
+                    "plan_shortcuts:overview {}; new desktop, close desktop and switch-desktop chords follow the input surface",
+                    s.pref("overview_shortcut")
+                ));
+                preview(&mut out, "keyboard routing is a compositor leg");
+            }
+            (PanelKind::TaskView, "wallpaper-plan") => {
+                out.push(format!(
+                    "plan_wallpaper:per-desktop wallpaper {}; each desktop links its wallpaper choice to Personalization",
+                    s.pref("per_desktop_wallpaper")
+                ));
+                preview(&mut out, "no wallpaper was changed");
+            }
+            (PanelKind::QuickEdit, "edit-plan") => {
+                out.push(format!(
+                    "plan_edit:edit mode {}; {} tile(s) in {} column(s); add, remove and reorder persist when persist_layout is {}",
+                    s.pref("edit_mode"), s.items.len(), s.pref("tile_columns"), s.pref("persist_layout")
+                ));
+                preview(
+                    &mut out,
+                    "the quick-settings host leg renders the edited grid",
+                );
+            }
+            (PanelKind::QuickEdit, "sliders-plan") => {
+                out.push(format!(
+                    "plan_sliders:brightness {}% mirrors Display; volume {}% mirrors Sound; sliders shown {}",
+                    s.pref("brightness_pct"), s.pref("volume_pct"), s.pref("show_sliders")
+                ));
+                preview(&mut out, "no backlight or mixer level changed live");
+            }
+            (PanelKind::QuickEdit, "tile-plan") => {
+                match TILE_CATALOGUE.iter().find(|(id, ..)| *id == arg) {
+                    Some((id, label, source)) => {
+                        let state = s
+                            .items
+                            .iter()
+                            .find(|i| i.split(':').next() == Some(id))
+                            .map(|i| i.split(':').nth(1).unwrap_or(""))
+                            .unwrap_or("not on grid");
+                        out.push(format!("plan_tile:{id} ({label}) is {state}; its live state is sourced from the {source}"));
+                    }
+                    None => out.push(format!("plan_tile:no catalogue tile {arg:?}")),
+                }
+                preview(&mut out, "no tile was toggled live");
+            }
+            (PanelKind::QuickEdit, "persistence-plan") => {
+                out.push(format!(
+                    "plan_persistence:edit-mode layout persists {}; tile order {}",
+                    s.pref("persist_layout"),
+                    s.items
+                        .iter()
+                        .map(|i| i.split(':').next().unwrap_or(""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                preview(&mut out, "layout prefs are stored only");
+            }
+            (PanelKind::Share, "targets-plan") => {
+                out.push(format!(
+                    "plan_targets:{} share target(s); unavailable targets stay listed honestly instead of pretending to work",
+                    s.items.len()
+                ));
+                preview(&mut out, "nothing was shared or sent");
+            }
+            (PanelKind::Share, "nearby-plan") => {
+                out.push(format!(
+                    "plan_nearby:nearby {}; discoverability {}; no radio discovery has run, so no nearby device is claimed",
+                    s.pref("nearby_enabled"), s.pref("discoverability")
+                ));
+                preview(
+                    &mut out,
+                    "the nearby radio leg discovers devices; nothing was scanned",
+                );
+            }
+            (PanelKind::Share, "accept-plan") => {
+                out.push(format!(
+                    "plan_accept:receiver confirms with PIN {} and QR {}; auto-accept is always refused; no PIN or QR code exists in this model",
+                    s.pref("require_pin"), s.pref("require_qr_confirm")
+                ));
+                preview(&mut out, "no pairing was started");
+            }
+            (PanelKind::Share, "transfer-plan") => {
+                out.push(format!(
+                    "plan_transfer:encryption {}; max {} MB; the encrypted transfer runs only after the accept flow",
+                    s.pref("encryption"), s.pref("max_transfer_mb")
+                ));
+                preview(&mut out, "nothing was sent or received");
+            }
+            (PanelKind::Share, "privacy-plan") => {
+                out.push(format!(
+                    "plan_privacy:share history {}; file names and contents are never stored in the sheet model",
+                    s.pref("history_enabled")
+                ));
+                preview(&mut out, "nothing was collected or sent");
+            }
+            (PanelKind::Greeter, "greeter-plan") => {
+                out.push(format!(
+                    "plan_greeter:{} user(s) listed {}; wallpaper {} via Personalization; status widgets {}",
+                    s.items.len(), s.pref("show_users"), s.pref("wallpaper"), s.pref("show_widgets")
+                ));
+                preview(
+                    &mut out,
+                    "the greeter/session leg renders the lock screen; nobody was signed in",
+                );
+            }
+            (PanelKind::Greeter, "signin-plan") => {
+                out.push(format!(
+                    "plan_signin:options present password {}, PIN {}, biometric {}, smartcard {}; presence flags only, no credential is stored, checked or handled here",
+                    s.pref("password_option"), s.pref("pin_option"), s.pref("biometric_option"), s.pref("smartcard_option")
+                ));
+                preview(
+                    &mut out,
+                    "authentication is a session-host leg; no unlock verb exists",
+                );
+            }
+            (PanelKind::Greeter, "privacy-plan") => {
+                out.push(format!(
+                    "plan_privacy:lock notifications {}; media {}; notification contents are never exposed beyond that setting",
+                    s.pref("show_notifications"), s.pref("show_media")
+                ));
+                preview(&mut out, "no notification content was read");
+            }
+            (PanelKind::Greeter, "accessibility-plan") => {
+                out.push(format!(
+                    "plan_accessibility:lock-screen accessibility entry points {}; narrator, magnifier and on-screen keyboard follow the accessibility surface",
+                    s.pref("accessibility_shortcuts")
+                ));
+                preview(&mut out, "no accessibility tool was started");
+            }
+            (PanelKind::Greeter, "power-plan") => {
+                out.push(format!(
+                    "plan_power:lock power menu {}; sleep, restart and shut down are planned entries only",
+                    s.pref("power_menu")
+                ));
+                preview(&mut out, "no power action was executed");
+            }
+            (PanelKind::Greeter, "wallpaper-plan") => {
+                out.push(format!(
+                    "plan_wallpaper:lock wallpaper {} and status link to Personalization",
+                    s.pref("wallpaper")
+                ));
+                preview(&mut out, "no wallpaper was changed");
+            }
             _ => {
                 out.push(format!(
                     "execution:refused: unknown {} plan {what:?}",
@@ -1139,6 +1710,12 @@ impl PanelSurface {
                 }
                 if !allow_loosen && kind != PanelKind::Clipboard {
                     return Err(refuse_loosen(name, "clearing the panel"));
+                }
+                if matches!(kind, PanelKind::TaskView | PanelKind::Greeter) {
+                    return Err(format!(
+                        "{name} clear refused: at least one {} must remain; remove entries one at a time or reset",
+                        if kind == PanelKind::TaskView { "desktop" } else { "user" }
+                    ));
                 }
                 let n = match kind {
                     PanelKind::Emoji => {
@@ -1186,6 +1763,21 @@ impl PanelSurface {
 
 fn refuse_loosen(name: &str, what: &str) -> String {
     format!("{name} {what} refused for agents: tighten-only, the user does this in the shell panel")
+}
+
+fn discoverability_rank(v: &str) -> i64 {
+    match v {
+        "contacts" => 1,
+        "everyone" => 2,
+        _ => 0,
+    }
+}
+fn notification_rank(v: &str) -> i64 {
+    match v {
+        "count" => 1,
+        "preview" => 2,
+        _ => 0,
+    }
 }
 
 fn apply_set(
@@ -1244,6 +1836,74 @@ fn apply_set(
                 }
                 return Ok(format!("{name} favourite {target} stored: {value}"));
             }
+            (PanelKind::TaskView, "rename") | (PanelKind::TaskView, "wallpaper") => {
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no desktop {target:?}"))?;
+                let p: Vec<&str> = item.split(':').collect();
+                let candidate = if scope == "rename" {
+                    if value.contains(':') {
+                        return Err(format!("{name} rename refused: names cannot contain ':'"));
+                    }
+                    format!("{}:{}:{}:{}", p[0], value, p[2], p[3])
+                } else {
+                    format!("{}:{}:{}:{}", p[0], p[1], p[2], value)
+                };
+                *item = validate_item(kind, &candidate)?;
+                return Ok(format!("{name} desktop {target} {scope} stored"));
+            }
+            (PanelKind::QuickEdit, "state") => {
+                if !allow_loosen && value == "on" {
+                    return Err(refuse_loosen(name, "turning a tile on"));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| {
+                        format!("{name} state refused: no tile {target:?} on the grid")
+                    })?;
+                *item = validate_item(kind, &format!("{target}:{value}"))?;
+                return Ok(format!("{name} tile {target} state stored: {value}"));
+            }
+            (PanelKind::Share, "target") => {
+                if !allow_loosen && value == "available" {
+                    return Err(refuse_loosen(name, "enabling a share target"));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} target refused: no share target {target:?}"))?;
+                let p: Vec<&str> = item.split(':').collect();
+                *item = validate_item(kind, &format!("{}:{}:{}", p[0], p[1], value))?;
+                return Ok(format!("{name} target {target} stored: {value}"));
+            }
+            (PanelKind::Greeter, "role") => {
+                if !allow_loosen {
+                    return Err(refuse_loosen(name, "changing a user role"));
+                }
+                let admins = state
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(2) == Some("admin"))
+                    .count();
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} role refused: no user {target:?}"))?;
+                let p: Vec<&str> = item.split(':').collect();
+                if p[2] == "admin" && value != "admin" && admins <= 1 {
+                    return Err(format!(
+                        "{name} role refused: the last admin cannot be demoted"
+                    ));
+                }
+                *item = validate_item(kind, &format!("{}:{}:{}:{}", p[0], p[1], value, p[3]))?;
+                return Ok(format!("{name} user {target} role stored: {value}"));
+            }
             _ => {
                 return Err(format!(
                     "{name} key {key:?} refused: unknown scoped key for this panel"
@@ -1266,18 +1926,53 @@ fn apply_set(
                     | "auto_save"
                     | "include_cursor"
                     | "recording_audio"
+                    | "show_timeline"
+                    | "show_all_desktops"
+                    | "thumbnail_labels"
+                    | "per_desktop_wallpaper"
+                    | "edit_mode"
+                    | "nearby_enabled"
+                    | "show_users"
+                    | "show_media"
+                    | "show_widgets"
+                    | "power_menu"
+                    | "pin_option"
+                    | "biometric_option"
+                    | "smartcard_option"
             );
         let weakening = canonical == "false"
             && old == "true"
-            && matches!(key, "mask_sensitive" | "confirm_clear");
+            && matches!(
+                key,
+                "mask_sensitive"
+                    | "confirm_clear"
+                    | "require_pin"
+                    | "require_qr_confirm"
+                    | "accessibility_shortcuts"
+                    | "show_sliders"
+                    | "persist_layout"
+                    | "password_option"
+            );
         let growing = matches!(
             key,
-            "max_entries" | "retention_days" | "max_entry_kb" | "recent_cap"
+            "max_entries"
+                | "retention_days"
+                | "max_entry_kb"
+                | "recent_cap"
+                | "timeline_days"
+                | "brightness_pct"
+                | "volume_pct"
+                | "max_transfer_mb"
         ) && canonical.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0);
         let exposing = (key == "location_mode" && canonical != "none")
             || (key == "city" && !canonical.is_empty())
             || (key == "weather_source" && canonical == "seeded" && old == "none")
-            || (key == "gif_source" && canonical == "local" && old == "none");
+            || (key == "gif_source" && canonical == "local" && old == "none")
+            || (key == "discoverability"
+                && discoverability_rank(&canonical) > discoverability_rank(&old))
+            || (key == "show_notifications"
+                && notification_rank(&canonical) > notification_rank(&old))
+            || (key == "encryption" && canonical == "preferred" && old == "required");
         if enabling || weakening || growing || exposing {
             return Err(refuse_loosen(name, &format!("setting {key}")));
         }
@@ -1436,11 +2131,148 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
                 "{name} capture s{next_id} metadata stored (no pixels)"
             ))
         }
+        PanelKind::TaskView => {
+            if value.is_empty() || value.contains(':') || value.chars().count() > 32 {
+                return Err(format!(
+                    "{name} add refused: desktop name must be 1..=32 characters without ':'"
+                ));
+            }
+            if state.items.len() >= 16 {
+                return Err(format!(
+                    "{name} add refused: desktop strip is full (16 desktops)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| i.split(':').next()?.strip_prefix('d')?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("d{next_id}:{value}:0:default");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!("{name} desktop d{next_id} added stored"))
+        }
+        PanelKind::QuickEdit => {
+            if !TILE_CATALOGUE.iter().any(|(id, ..)| *id == value) {
+                return Err(format!(
+                    "{name} add refused: {value:?} is not a catalogue tile"
+                ));
+            }
+            if state
+                .items
+                .iter()
+                .any(|i| i.split(':').next() == Some(value))
+            {
+                return Err(format!(
+                    "{name} add refused: tile {value} is already on the grid"
+                ));
+            }
+            if state.items.len() >= 12 {
+                return Err(format!("{name} add refused: tile grid is full (12 tiles)"));
+            }
+            state.items.push(format!("{value}:off"));
+            Ok(format!(
+                "{name} tile {value} added stored (off until the user turns it on)"
+            ))
+        }
+        PanelKind::Share => {
+            // id:kind:state
+            validate_item(kind, value)?;
+            let id = value.split(':').next().unwrap_or("");
+            if state.items.iter().any(|i| i.split(':').next() == Some(id)) {
+                return Err(format!("{name} add refused: target {id} already exists"));
+            }
+            if state.items.len() >= 32 {
+                return Err(format!(
+                    "{name} add refused: share sheet is full (32 targets)"
+                ));
+            }
+            state.items.push(value.to_string());
+            Ok(format!("{name} target {id} added stored"))
+        }
+        PanelKind::Greeter => {
+            // label:role
+            let Some((label, role)) = value.rsplit_once(':') else {
+                return Err(format!(
+                    "{name} add refused: use <label>:<admin|standard|guest>"
+                ));
+            };
+            if label.contains(':') {
+                return Err(format!("{name} add refused: labels cannot contain ':'"));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("user")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("user{next_id}:{label}:{role}:0");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} user user{next_id} added stored (presence only, no credential)"
+            ))
+        }
     }
 }
 
 fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<String, String> {
     let name = kind.name();
+    if kind == PanelKind::TaskView && state.items.len() <= 1 {
+        return Err(format!(
+            "{name} remove refused: the last desktop cannot be closed"
+        ));
+    }
+    if kind == PanelKind::Greeter {
+        if state.items.len() <= 1 {
+            return Err(format!(
+                "{name} remove refused: the last user cannot be removed"
+            ));
+        }
+        if let Some(item) = state
+            .items
+            .iter()
+            .find(|i| i.split(':').next() == Some(value))
+        {
+            if item.split(':').nth(2) == Some("admin")
+                && state
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(2) == Some("admin"))
+                    .count()
+                    <= 1
+            {
+                return Err(format!(
+                    "{name} remove refused: the last admin cannot be removed"
+                ));
+            }
+        }
+    }
+    let migration = if kind == PanelKind::TaskView {
+        state
+            .items
+            .iter()
+            .find(|i| i.split(':').next() == Some(value))
+            .map(|i| {
+                format!(
+                    "; its {} window(s) migrate to the {} desktop (plan)",
+                    i.split(':').nth(2).unwrap_or("0"),
+                    state.pref("close_migrates_to")
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let before = state.items.len();
     match kind {
         PanelKind::Emoji => {
@@ -1455,7 +2287,7 @@ fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<
     if state.items.len() == before {
         return Err(format!("{name} remove refused: no such entry {value:?}"));
     }
-    Ok(format!("{name} entry {value} removed stored"))
+    Ok(format!("{name} entry {value} removed stored{migration}"))
 }
 
 fn apply_move(
@@ -1538,7 +2370,7 @@ pub fn parse_panel_action(
         }),
         "reset" => Ok(PanelAction::Reset),
         other => Err(format!(
-            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert or share-send op exists)"
+            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN or power op exists)"
         )),
     }
 }
@@ -1792,6 +2624,307 @@ mod tests {
         // No capture-execute op in the grammar.
         assert!(parse_panel_action("capture", "", "", 0).is_err());
         assert!(parse_panel_action("paste", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next23_taskview_overview() {
+        let mut t = PanelSurface::in_memory(PanelKind::TaskView);
+        assert_eq!(t.state.items.len(), 2);
+        assert!(t
+            .apply(
+                PanelAction::Add {
+                    value: "Research".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(t.apply(set("rename:d3", "Reading"), true).is_applied());
+        assert!(t.apply(set("wallpaper:d3", "dark"), true).is_applied());
+        assert!(!t.apply(set("wallpaper:d3", "photo"), true).is_applied());
+        assert!(!t.apply(set("timeline_days", "999"), true).is_applied());
+        let rm = t.apply(PanelAction::Remove { value: "d2".into() }, true);
+        assert!(rm.is_applied() && rm.message.contains("migrate"));
+        assert!(t
+            .apply(
+                PanelAction::Move {
+                    value: "d3".into(),
+                    delta: -1
+                },
+                true
+            )
+            .is_applied());
+        // Agent tighten-only + redacted desktop names.
+        assert!(!t
+            .apply(set("per_desktop_wallpaper", "true"), false)
+            .is_applied());
+        assert!(!t.apply(set("timeline_days", "90"), false).is_applied());
+        assert!(t.apply(set("timeline_days", "7"), false).is_applied());
+        assert!(!t
+            .apply(PanelAction::Add { value: "X".into() }, false)
+            .is_applied());
+        assert!(t.agent_rows().iter().all(|r| !r.contains("Reading")));
+        assert!(!t
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        for plan in [
+            "overview-plan",
+            "timeline-plan",
+            "shortcuts-plan",
+            "wallpaper-plan",
+        ] {
+            assert!(
+                t.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(t
+            .plan_rows("desktop-plan", "d1")
+            .iter()
+            .any(|r| r.contains("migrates")));
+    }
+
+    #[test]
+    fn shell_next23_quickedit_tiles() {
+        let mut q = PanelSurface::in_memory(PanelKind::QuickEdit);
+        assert_eq!(q.state.items.len(), 6);
+        assert!(q
+            .apply(
+                PanelAction::Add {
+                    value: "vpn".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!q
+            .apply(
+                PanelAction::Add {
+                    value: "vpn".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!q
+            .apply(
+                PanelAction::Add {
+                    value: "torch".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(q.apply(set("state:vpn", "on"), true).is_applied());
+        assert!(q
+            .apply(
+                PanelAction::Move {
+                    value: "vpn".into(),
+                    delta: -2
+                },
+                true
+            )
+            .is_applied());
+        assert!(q.apply(set("brightness_pct", "80"), true).is_applied());
+        assert!(!q.apply(set("brightness_pct", "101"), true).is_applied());
+        assert!(q.apply(set("edit_mode", "true"), true).is_applied());
+        // Agent cannot turn tiles on, enter edit mode, or raise sliders.
+        assert!(!q.apply(set("state:bluetooth", "on"), false).is_applied());
+        assert!(q.apply(set("state:wifi", "off"), false).is_applied());
+        assert!(!q.apply(set("volume_pct", "90"), false).is_applied());
+        assert!(q.apply(set("volume_pct", "20"), false).is_applied());
+        assert!(q
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("brightness mirrors Display")));
+        for plan in ["edit-plan", "sliders-plan", "persistence-plan"] {
+            assert!(
+                q.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(q
+            .plan_rows("tile-plan", "wifi")
+            .iter()
+            .any(|r| r.contains("Network surface")));
+    }
+
+    #[test]
+    fn shell_next23_share_sheet() {
+        let mut s = PanelSurface::in_memory(PanelKind::Share);
+        assert_eq!(s.state.items.len(), 4);
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "drive:app:available".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(
+                PanelAction::Add {
+                    value: "drive:app:available".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(s.apply(set("target:bluetooth", "off"), true).is_applied());
+        // Auto-accept refuses for everyone; encryption cannot be none.
+        assert!(!s.apply(set("auto_accept", "true"), true).is_applied());
+        assert!(!s.apply(set("encryption", "none"), true).is_applied());
+        assert!(s.apply(set("nearby_enabled", "true"), true).is_applied());
+        assert!(s
+            .apply(set("discoverability", "contacts"), true)
+            .is_applied());
+        // Agent tighten-only: no nearby/discoverability/target/history,
+        // cannot drop PIN/QR or weaken encryption.
+        assert!(!s
+            .apply(set("discoverability", "everyone"), false)
+            .is_applied());
+        assert!(s.apply(set("discoverability", "off"), false).is_applied());
+        assert!(!s.apply(set("require_pin", "false"), false).is_applied());
+        assert!(!s
+            .apply(set("require_qr_confirm", "false"), false)
+            .is_applied());
+        assert!(!s.apply(set("encryption", "preferred"), false).is_applied());
+        assert!(!s.apply(set("history_enabled", "true"), false).is_applied());
+        assert!(!s
+            .apply(set("target:bluetooth", "available"), false)
+            .is_applied());
+        assert!(!s.apply(set("max_transfer_mb", "8192"), false).is_applied());
+        assert!(s.agent_rows().iter().all(|r| !r.contains("nearby-device")));
+        assert!(s
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("no radio discovery")));
+        for plan in [
+            "targets-plan",
+            "nearby-plan",
+            "accept-plan",
+            "transfer-plan",
+            "privacy-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("send", "", "", 0).is_err());
+        assert!(parse_panel_action("pair", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next23_lock_greeter() {
+        let mut g = PanelSurface::in_memory(PanelKind::Greeter);
+        assert_eq!(g.state.items.len(), 2);
+        assert!(g
+            .apply(
+                PanelAction::Add {
+                    value: "Family user:standard".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(g.apply(set("role:user3", "guest"), true).is_applied());
+        // Last admin protected.
+        assert!(!g.apply(set("role:user1", "standard"), true).is_applied());
+        assert!(!g
+            .apply(
+                PanelAction::Remove {
+                    value: "user1".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(g
+            .apply(set("show_notifications", "preview"), true)
+            .is_applied());
+        assert!(g.apply(set("pin_option", "true"), true).is_applied());
+        // Agent tighten-only: no content exposure, no sign-in options,
+        // no power menu enable, cannot weaken accessibility.
+        assert!(!g.apply(set("show_media", "true"), false).is_applied());
+        assert!(!g.apply(set("show_widgets", "true"), false).is_applied());
+        assert!(!g.apply(set("biometric_option", "true"), false).is_applied());
+        assert!(!g
+            .apply(set("accessibility_shortcuts", "false"), false)
+            .is_applied());
+        assert!(g
+            .apply(set("show_notifications", "none"), false)
+            .is_applied());
+        assert!(!g
+            .apply(set("show_notifications", "preview"), false)
+            .is_applied());
+        assert!(g.agent_rows().iter().all(|r| !r.contains("Primary user")));
+        assert!(g
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("presence flags only")));
+        for plan in [
+            "greeter-plan",
+            "signin-plan",
+            "privacy-plan",
+            "accessibility-plan",
+            "power-plan",
+            "wallpaper-plan",
+        ] {
+            assert!(
+                g.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("unlock", "", "", 0).is_err());
+        assert!(parse_panel_action("poweroff", "", "", 0).is_err());
+        assert!(!g
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+    }
+
+    #[test]
+    fn shell_next23_panel_persistence_guards() {
+        let dir = std::env::temp_dir().join(format!("crabby-panels23-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.clone(),
+        };
+        for (kind, module) in [
+            (PanelKind::TaskView, "taskview_overview"),
+            (PanelKind::QuickEdit, "quickedit_tiles"),
+            (PanelKind::Share, "share_sheet"),
+            (PanelKind::Greeter, "lock_greeter"),
+        ] {
+            let mut surf = PanelSurface::with_roots(kind, roots.clone());
+            assert!(
+                surf.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+            let path = state_file(&roots, module);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{module}"
+                );
+            }
+            let reloaded = PanelSurface::with_roots(kind, roots.clone());
+            assert!(reloaded.load_error.is_none(), "{module}");
+            // Corrupt state refuses writes.
+            std::fs::write(&path, format!("panel={}\nbogus=1\n", kind.name())).unwrap();
+            let mut corrupt = PanelSurface::with_roots(kind, roots.clone());
+            assert!(corrupt.load_error.is_some(), "{module}");
+            assert!(
+                !corrupt.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

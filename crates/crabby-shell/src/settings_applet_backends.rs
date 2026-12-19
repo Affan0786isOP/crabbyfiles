@@ -114,6 +114,12 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "clipboard_panel",
     "emoji_picker",
     "snip_tool",
+    // Shell-next23 dedicated panels: task-view overview,
+    // quick-settings tile edit, share sheet, lock greeter.
+    "taskview_overview",
+    "quickedit_tiles",
+    "share_sheet",
+    "lock_greeter",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -378,22 +384,38 @@ fn default_text(module: &str) -> Option<String> {
             crate::shell_surfaces::StorageMaintenanceState::default().to_text()
         }
         "advanced_system" => crate::shell_surfaces::AdvancedSystemState::default().to_text(),
-        "widgets_board" => crate::shell_panels::PanelState::default_for(
-            crate::shell_panels::PanelKind::Widgets,
-        )
-        .to_text_for(crate::shell_panels::PanelKind::Widgets),
-        "clipboard_panel" => crate::shell_panels::PanelState::default_for(
-            crate::shell_panels::PanelKind::Clipboard,
-        )
-        .to_text_for(crate::shell_panels::PanelKind::Clipboard),
-        "emoji_picker" => crate::shell_panels::PanelState::default_for(
-            crate::shell_panels::PanelKind::Emoji,
-        )
-        .to_text_for(crate::shell_panels::PanelKind::Emoji),
-        "snip_tool" => crate::shell_panels::PanelState::default_for(
-            crate::shell_panels::PanelKind::Snip,
-        )
-        .to_text_for(crate::shell_panels::PanelKind::Snip),
+        "widgets_board" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Widgets)
+                .to_text_for(crate::shell_panels::PanelKind::Widgets)
+        }
+        "clipboard_panel" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Clipboard)
+                .to_text_for(crate::shell_panels::PanelKind::Clipboard)
+        }
+        "emoji_picker" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Emoji)
+                .to_text_for(crate::shell_panels::PanelKind::Emoji)
+        }
+        "snip_tool" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Snip)
+                .to_text_for(crate::shell_panels::PanelKind::Snip)
+        }
+        "taskview_overview" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::TaskView)
+                .to_text_for(crate::shell_panels::PanelKind::TaskView)
+        }
+        "quickedit_tiles" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::QuickEdit)
+                .to_text_for(crate::shell_panels::PanelKind::QuickEdit)
+        }
+        "share_sheet" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Share)
+                .to_text_for(crate::shell_panels::PanelKind::Share)
+        }
+        "lock_greeter" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Greeter)
+                .to_text_for(crate::shell_panels::PanelKind::Greeter)
+        }
         _ => return None,
     })
 }
@@ -613,6 +635,39 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 text,
             )?
             .to_text_for(crate::shell_panels::PanelKind::Snip),
+            0,
+        ),
+        // Shell-next23 panels: strict shared-state parsers.
+        "taskview_overview" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::TaskView,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::TaskView),
+            0,
+        ),
+        "quickedit_tiles" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::QuickEdit,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::QuickEdit),
+            0,
+        ),
+        "share_sheet" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Share,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Share),
+            0,
+        ),
+        "lock_greeter" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Greeter,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Greeter),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

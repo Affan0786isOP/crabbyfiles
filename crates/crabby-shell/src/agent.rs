@@ -367,6 +367,14 @@ pub struct AgentApi {
     pub clipboard_panel: PanelSurface,
     pub emoji_picker: PanelSurface,
     pub snip_tool: PanelSurface,
+    /// Shell-next23 dedicated panels: task-view overview,
+    /// quick-settings tile edit, share sheet, lock greeter.
+    /// Agent writes tighten-only; desktop/user/target labels
+    /// redacted; no share-send/unlock/credential/PIN/power verb.
+    pub taskview_overview: PanelSurface,
+    pub quickedit_tiles: PanelSurface,
+    pub share_sheet: PanelSurface,
+    pub lock_greeter: PanelSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -441,6 +449,10 @@ impl AgentApi {
             clipboard_panel: PanelSurface::in_memory(PanelKind::Clipboard),
             emoji_picker: PanelSurface::in_memory(PanelKind::Emoji),
             snip_tool: PanelSurface::in_memory(PanelKind::Snip),
+            taskview_overview: PanelSurface::in_memory(PanelKind::TaskView),
+            quickedit_tiles: PanelSurface::in_memory(PanelKind::QuickEdit),
+            share_sheet: PanelSurface::in_memory(PanelKind::Share),
+            lock_greeter: PanelSurface::in_memory(PanelKind::Greeter),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -496,6 +508,10 @@ impl AgentApi {
         self.clipboard_panel = PanelSurface::load(PanelKind::Clipboard);
         self.emoji_picker = PanelSurface::load(PanelKind::Emoji);
         self.snip_tool = PanelSurface::load(PanelKind::Snip);
+        self.taskview_overview = PanelSurface::load(PanelKind::TaskView);
+        self.quickedit_tiles = PanelSurface::load(PanelKind::QuickEdit);
+        self.share_sheet = PanelSurface::load(PanelKind::Share);
+        self.lock_greeter = PanelSurface::load(PanelKind::Greeter);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -1059,20 +1075,32 @@ impl AgentApi {
             ("clipboard", "Clipboard history panel state: entry/pinned/masked counts and metadata only, history/sync/masking/caps/retention prefs (sensitive read; contents are never returned)", "Apply a clipboard panel action: set a preference, pin, remove or clear entries (tighten-only for agents; confirmation-gated; cannot enable history/sync, unmask, grow caps or add entries; no paste op exists)"),
             ("emoji", "Emoji picker state: tab, skin tone, recents/favourites, catalogue counts, GIF source and insert mode (sensitive read; GIFs local seeded)", "Apply an emoji picker action: set a preference or favourite (tighten-only for agents; confirmation-gated; cannot grow the recents cap or re-enable GIFs; no insert op exists)"),
             ("snip", "Snipping tool state: mode, delay, annotation tool/colour/thickness, auto-copy/save, cursor, recording fps/audio, capture metadata (sensitive read; folder redacted, no pixels)", "Apply a snipping tool action: set a preference (tighten-only for agents; confirmation-gated; cannot enable recording audio/cursor capture or add captures; no capture op exists)"),
+            ("taskview", "Task view overview state: desktop strip, window-thumbnail counts, timeline and wallpaper prefs (sensitive read; desktop names redacted, window contents never returned)", "Apply a task view action: set a preference (tighten-only for agents; confirmation-gated; cannot enable timeline/wallpaper exposure or add desktops)"),
+            ("quickedit", "Quick settings tile-edit state: tile grid order/states, brightness/volume sliders, edit-mode prefs (sensitive read)", "Apply a quick tile-edit action: set a preference or tile state (tighten-only for agents; confirmation-gated; cannot turn tiles on, enter edit mode or raise sliders)"),
+            ("share", "Share sheet state: target counts/kinds, nearby discoverability, PIN/QR accept and encryption prefs (sensitive read; target labels redacted, nothing sent)", "Apply a share sheet action: set a preference or target state (tighten-only for agents; confirmation-gated; cannot enable nearby/discoverability/targets or drop PIN/QR/encryption; no share-send op exists)"),
+            ("greeter", "Lock greeter state: user counts/roles, sign-in option presence flags, lock notification/media/widget exposure prefs (sensitive read; user labels redacted, no credential handled)", "Apply a lock greeter action: set a preference (tighten-only for agents; confirmation-gated; cannot expose lock content or enable sign-in options/power menu; no unlock/credential/power op exists)"),
         ] {
             v.push(read(desc));
             v.last_mut().unwrap().name = match name {
                 "widgets" => "widgets_state",
                 "clipboard" => "clipboard_state",
                 "emoji" => "emoji_state",
-                _ => "snip_state",
+                "snip" => "snip_state",
+                "taskview" => "taskview_state",
+                "quickedit" => "quickedit_state",
+                "share" => "share_state",
+                _ => "greeter_state",
             };
             v.push(control(apply_desc));
             v.last_mut().unwrap().name = match name {
                 "widgets" => "widgets_apply",
                 "clipboard" => "clipboard_apply",
                 "emoji" => "emoji_apply",
-                _ => "snip_apply",
+                "snip" => "snip_apply",
+                "taskview" => "taskview_apply",
+                "quickedit" => "quickedit_apply",
+                "share" => "share_apply",
+                _ => "greeter_apply",
             };
         }
         v
@@ -4108,6 +4136,78 @@ impl AgentApi {
         Ok(out)
     }
 
+    // Shell-next23 panels: state sensitive, apply
+    // host-confirmation-gated and tighten-only; labels
+    // redacted; no share-send/unlock/credential/PIN/power op.
+    pub fn taskview_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("task view overview state")?;
+        self.taskview_overview.reload();
+        Ok(self.taskview_overview.agent_rows())
+    }
+    pub fn taskview_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("taskview_apply", confirmed, now)?;
+        self.taskview_overview.reload();
+        let out = self.taskview_overview.apply(action, false);
+        self.log(now, "taskview_apply", out.message.clone(), out.is_applied(), "task view prefs can be tightened again from the shell panel or this verb (adding desktops is user-only; no window was switched)");
+        Ok(out)
+    }
+    pub fn quickedit_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("quick tile-edit state")?;
+        self.quickedit_tiles.reload();
+        Ok(self.quickedit_tiles.agent_rows())
+    }
+    pub fn quickedit_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("quickedit_apply", confirmed, now)?;
+        self.quickedit_tiles.reload();
+        let out = self.quickedit_tiles.apply(action, false);
+        self.log(now, "quickedit_apply", out.message.clone(), out.is_applied(), "quick tile prefs can be tightened again from the shell panel or this verb (turning tiles on is user-only; no radio or slider changed live)");
+        Ok(out)
+    }
+    pub fn share_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("share sheet state")?;
+        self.share_sheet.reload();
+        Ok(self.share_sheet.agent_rows())
+    }
+    pub fn share_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("share_apply", confirmed, now)?;
+        self.share_sheet.reload();
+        let out = self.share_sheet.apply(action, false);
+        self.log(now, "share_apply", out.message.clone(), out.is_applied(), "share prefs can be tightened again from the shell panel or this verb (enabling nearby/discoverability is user-only; nothing was sent)");
+        Ok(out)
+    }
+    pub fn greeter_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("lock greeter state")?;
+        self.lock_greeter.reload();
+        Ok(self.lock_greeter.agent_rows())
+    }
+    pub fn greeter_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("greeter_apply", confirmed, now)?;
+        self.lock_greeter.reload();
+        let out = self.lock_greeter.apply(action, false);
+        self.log(now, "greeter_apply", out.message.clone(), out.is_applied(), "greeter prefs can be tightened again from the shell panel or this verb (exposing lock content is user-only; no credential was handled)");
+        Ok(out)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -6716,6 +6816,14 @@ mod tests {
             "emoji_apply",
             "snip_state",
             "snip_apply",
+            "taskview_state",
+            "taskview_apply",
+            "quickedit_state",
+            "quickedit_apply",
+            "share_state",
+            "share_apply",
+            "greeter_state",
+            "greeter_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

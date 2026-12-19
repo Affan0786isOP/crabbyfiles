@@ -2093,6 +2093,64 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell task-view/quick-tile/share/greeter panels, chief/shell-next23)
+
+Shell-next22's stated remaining dedicated-panel gaps, verified
+against base e5d9d92f (no task-view overview, quick-settings
+tile-edit, share-sheet/nearby or lock-greeter card/CLI/agent
+seam existed; Alt-Tab switcher, quick-settings flyout, remote
+casting plans and lock policy were already wired and are not
+rebuilt):
+
+| Surface | Before | Disposition |
+|---|---|---|
+| Task view / desktop overview | SwitcherSurface + multitasking only | **task-view-overview panel built** |
+| Quick settings tile edit | QuickSurface flyout only | **quick-tile-edit panel built** |
+| Share sheet / nearby sharing | remote-casting plans only | **share-sheet panel built** |
+| Lock screen / login greeter | LockSurface policy + lock/login apps | **lock-greeter panel built** |
+| Print queue / device status | devices surface | verified, not rebuilt |
+| Battery/network/volume flyouts | power/network/sound + tray | verified, not rebuilt |
+| Desktop context menu / icons | DesktopSurface | verified, not rebuilt |
+| First-run OOBE | installer/first-boot surfaces | verified, not rebuilt |
+
+The four panels extend `shell_panels` as the single shared
+entry points for the shell cards, CLI `surfaces
+taskview|quickedit|share|greeter state|plan|set|add|remove|
+move|clear|reset` and eight agent verbs (catalog 795 to 803,
+measured from the pin test; state sensitive, apply
+host-confirmation-only, tighten-only: agents cannot enable
+nearby discoverability, lock-screen content exposure, share
+targets, timeline/wallpaper exposure, tiles or edit mode, or
+raise sliders/caps; desktop/user/target labels are redacted in
+agent rows and notification/clipboard/file contents are never
+returned; no share-send, unlock, credential, PIN, pairing or
+power-execute verb exists, asserted in tests). Task view:
+window-thumbnail model per desktop, desktop strip
+create/rename/close with window-migration plan, timeline/
+activity integration, keyboard shortcuts, per-desktop
+wallpaper link to Personalization. Quick tile edit: tile grid
+add/remove/reorder, brightness/volume sliders linked to
+Display/Sound, per-tile state sourced from existing surfaces,
+edit-mode persistence. Share sheet: share-targets model,
+nearby discovery plan with honest no-radio state, PIN/QR
+accept-flow model (auto-accept always refused), encrypted
+transfer plan; nothing is sent. Lock greeter: user list,
+sign-in option presence flags only (no credential handling),
+lock-notification privacy, accessibility entry points, power
+menu plan, lock wallpaper/status link to Personalization.
+Guarded applet-backend state files (`taskview_overview`,
+`quickedit_tiles`, `share_sheet`, `lock_greeter` join
+SURFACE_BACKEND_MODULES; canonicalized, atomic 0600, symlink/
+corrupt refused, strict parsers, bounds refuse, never clamp).
+Remaining shell surface backlog after this bundle: no named
+dedicated-panel gap from the shell-next22 audit remains;
+print-queue depth, battery/network/volume flyout depth,
+desktop context-menu depth and OOBE depth are already-covered
+surfaces whose remaining work is host-leg depth (CUPS,
+compositor overview/tiles, nearby radio/PIN/QR, greeter/
+session), plus real-host proof in TESTING_BACKLOG. No live
+enforcement is claimed.
+
 ## Closed 2026-12-19 (Shell widgets/clipboard/emoji/snip panels, chief/shell-next22)
 
 Non-Settings shell-surface audit (base ef79a3ff; "surface" =

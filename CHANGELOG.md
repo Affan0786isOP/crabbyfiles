@@ -7,6 +7,42 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell task-view/quick-tile/share/greeter panels (2026-12-19)
+- **Shell-next22's four remaining dedicated panels are shared
+  surfaces**: task-view desktop overview, quick-settings
+  tile-edit, share sheet with nearby sharing, and lock-screen
+  greeter now share one model each (`shell_panels`) across the
+  shell cards "task-view-overview" / "quick-tile-edit" /
+  "share-sheet" / "lock-greeter" (search deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces
+  taskview|quickedit|share|greeter
+  state|plan|set|add|remove|move|clear|reset`, and eight agent
+  verbs `shell.taskview_state`/`taskview_apply`,
+  `quickedit_state`/`quickedit_apply`, `share_state`/
+  `share_apply`, `greeter_state`/`greeter_apply` (catalog 795
+  to 803, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Task view: window
+  thumbnails modelled per desktop, desktop strip
+  create/rename/close with window-migration plan, timeline
+  integration, shortcuts, per-desktop wallpaper link. Quick
+  tiles: catalogue grid add/remove/reorder, brightness/volume
+  sliders linked to Display/Sound, per-tile state sourced from
+  existing surfaces, edit-mode persistence. Share: targets
+  model, nearby discovery plan with honest no-radio state,
+  PIN/QR accept flow (auto-accept always refused), encrypted
+  transfer plan; nothing sent. Greeter: user list, sign-in
+  option presence flags only (no credential handling), lock
+  notification privacy, accessibility entry points, power menu
+  plan, wallpaper/status link to Personalization. Guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, bounds refuse, never clamp). No
+  share-send, unlock, credential, PIN, pairing or
+  power-execute verb exists; agents cannot enable nearby
+  discoverability, lock-screen exposure or share targets.
+  Execution is preview plans with honest host-leg refusals
+  (compositor overview/tiles, nearby radio, greeter/session
+  owed).
+
 ### Shell widgets/clipboard/emoji/snip panels (2026-12-19)
 - **Four non-Settings shell panels are shared surfaces**: with
   the Settings model-only backlog empty (shell-next21), an audit

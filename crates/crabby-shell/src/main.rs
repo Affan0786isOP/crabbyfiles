@@ -648,10 +648,21 @@ struct Shell {
     clipboard_panel: PanelSurface,
     emoji_picker: PanelSurface,
     snip_tool: PanelSurface,
+    /// Shell-next23 dedicated panels (Settings search
+    /// "task-view-overview" / "quick-tile-edit" /
+    /// "share-sheet" / "lock-greeter").
+    taskview_overview: PanelSurface,
+    quickedit_tiles: PanelSurface,
+    share_sheet: PanelSurface,
+    lock_greeter: PanelSurface,
     widgets_lines: Vec<String>,
     clipboard_lines: Vec<String>,
     emoji_lines: Vec<String>,
     snip_lines: Vec<String>,
+    taskview_lines: Vec<String>,
+    quickedit_lines: Vec<String>,
+    share_lines: Vec<String>,
+    greeter_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -943,10 +954,18 @@ impl Shell {
             clipboard_panel: PanelSurface::load(PanelKind::Clipboard),
             emoji_picker: PanelSurface::load(PanelKind::Emoji),
             snip_tool: PanelSurface::load(PanelKind::Snip),
+            taskview_overview: PanelSurface::load(PanelKind::TaskView),
+            quickedit_tiles: PanelSurface::load(PanelKind::QuickEdit),
+            share_sheet: PanelSurface::load(PanelKind::Share),
+            lock_greeter: PanelSurface::load(PanelKind::Greeter),
             widgets_lines: Vec::new(),
             clipboard_lines: Vec::new(),
             emoji_lines: Vec::new(),
             snip_lines: Vec::new(),
+            taskview_lines: Vec::new(),
+            quickedit_lines: Vec::new(),
+            share_lines: Vec::new(),
+            greeter_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2694,6 +2713,14 @@ impl Shell {
         self.emoji_lines = self.emoji_picker.state_rows();
         self.snip_tool.reload();
         self.snip_lines = self.snip_tool.state_rows();
+        self.taskview_overview.reload();
+        self.taskview_lines = self.taskview_overview.state_rows();
+        self.quickedit_tiles.reload();
+        self.quickedit_lines = self.quickedit_tiles.state_rows();
+        self.share_sheet.reload();
+        self.share_lines = self.share_sheet.state_rows();
+        self.lock_greeter.reload();
+        self.greeter_lines = self.lock_greeter.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10507,6 +10534,44 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             ),
         ),
         (
+            "shell.task-view-overview.open",
+            shell.locale.t("task_view_overview").to_string(),
+            format!(
+                "Task view: {} desktop(s), active {}; search task-view-overview for desktops, thumbnails and timeline",
+                shell.taskview_overview.state.items.len(),
+                shell.taskview_overview.state.pref("active_desktop")
+            ),
+        ),
+        (
+            "shell.quick-tile-edit.open",
+            shell.locale.t("quick_tile_edit").to_string(),
+            format!(
+                "Quick tiles: {} tile(s), brightness {}%, volume {}%; search quick-tile-edit for tile order and sliders",
+                shell.quickedit_tiles.state.items.len(),
+                shell.quickedit_tiles.state.pref("brightness_pct"),
+                shell.quickedit_tiles.state.pref("volume_pct")
+            ),
+        ),
+        (
+            "shell.share-sheet.open",
+            shell.locale.t("share_sheet").to_string(),
+            format!(
+                "Share: {} target(s), nearby {}, discoverability {}; search share-sheet for nearby sharing and accept flow",
+                shell.share_sheet.state.items.len(),
+                shell.share_sheet.state.pref("nearby_enabled"),
+                shell.share_sheet.state.pref("discoverability")
+            ),
+        ),
+        (
+            "shell.lock-greeter.open",
+            shell.locale.t("lock_greeter").to_string(),
+            format!(
+                "Lock screen: {} user(s), notifications {}; search lock-greeter for sign-in options and lock privacy",
+                shell.lock_greeter.state.items.len(),
+                shell.lock_greeter.state.pref("show_notifications")
+            ),
+        ),
+        (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
             format!(
@@ -11206,6 +11271,12 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "clipboard-history" | "clipboard" | "clipboard panel" => Some("clipboard-history"),
         "emoji-picker" | "emoji" | "symbols" | "kaomoji" => Some("emoji-picker"),
         "snipping-tool" | "snip" | "screenshot tool" => Some("snipping-tool"),
+        "task-view-overview" | "task view" | "desktop overview" | "virtual desktops" => {
+            Some("task-view-overview")
+        }
+        "quick-tile-edit" | "edit tiles" | "quick tiles" => Some("quick-tile-edit"),
+        "share-sheet" | "share" | "nearby sharing" => Some("share-sheet"),
+        "lock-greeter" | "lock screen" | "greeter" | "sign-in screen" => Some("lock-greeter"),
         _ => None,
     }
 }
@@ -12969,6 +13040,90 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             "Preview plans only; capture pipeline leg takes the screenshot.",
             "Snip state loads on the next surface poll.",
+        ),
+        "task-view-overview" => group_card21(
+            &shell.taskview_lines,
+            &[
+                "desktops:",
+                "desktop:",
+                "active_desktop:",
+                "show_timeline:",
+                "timeline_days:",
+                "wallpaper_link:",
+                "privacy:",
+            ],
+            shell.locale.t("task_view_overview").into(),
+            vec![
+                "Add desktop".into(),
+                "Overview plan".into(),
+                "Timeline plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Desktop model stored; compositor leg renders live thumbnails.",
+            "Task view state loads on the next surface poll.",
+        ),
+        "quick-tile-edit" => group_card21(
+            &shell.quickedit_lines,
+            &[
+                "tile_count:",
+                "tile:",
+                "brightness_pct:",
+                "volume_pct:",
+                "edit_mode:",
+                "sliders_link:",
+            ],
+            shell.locale.t("quick_tile_edit").into(),
+            vec![
+                "Add VPN tile".into(),
+                "Edit plan".into(),
+                "Sliders plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Tile layout stored; host leg toggles radios and sliders live.",
+            "Quick tile state loads on the next surface poll.",
+        ),
+        "share-sheet" => group_card21(
+            &shell.share_lines,
+            &[
+                "targets:",
+                "target:",
+                "nearby_enabled:",
+                "discoverability:",
+                "require_pin:",
+                "transfer_encryption:",
+                "nearby_state:",
+                "privacy:",
+            ],
+            shell.locale.t("share_sheet").into(),
+            vec![
+                "Nearby off".into(),
+                "Nearby plan".into(),
+                "Accept plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "No radio discovery has run; nothing is sent from here.",
+            "Share state loads on the next surface poll.",
+        ),
+        "lock-greeter" => group_card21(
+            &shell.greeter_lines,
+            &[
+                "users:",
+                "user:",
+                "show_notifications:",
+                "signin_options:",
+                "accessibility_shortcuts:",
+                "wallpaper_link:",
+                "privacy:",
+            ],
+            shell.locale.t("lock_greeter").into(),
+            vec![
+                "Notifications count".into(),
+                "Sign-in plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Presence flags only; greeter leg signs in, no credential handled here.",
+            "Greeter state loads on the next surface poll.",
         ),
         _ => {
             let lines: Vec<String> = if shell.audit_lines.is_empty() {
@@ -16089,10 +16244,96 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         shell.snip_tool.plan_rows("recording-plan", "");
                                     shell.status = "Recording: preview only".into();
                                 }
+                                ("task-view-overview", 0) => {
+                                    let out = shell.taskview_overview.apply(
+                                        PanelAction::Add {
+                                            value: "Desktop".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("task-view-overview", 1) => {
+                                    shell.taskview_lines =
+                                        shell.taskview_overview.plan_rows("overview-plan", "");
+                                    shell.status = "Task view: preview only".into();
+                                }
+                                ("task-view-overview", 2) => {
+                                    shell.taskview_lines =
+                                        shell.taskview_overview.plan_rows("timeline-plan", "");
+                                    shell.status = "Timeline: preview only".into();
+                                }
+                                ("quick-tile-edit", 0) => {
+                                    let out = shell.quickedit_tiles.apply(
+                                        PanelAction::Add {
+                                            value: "vpn".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("quick-tile-edit", 1) => {
+                                    shell.quickedit_lines =
+                                        shell.quickedit_tiles.plan_rows("edit-plan", "");
+                                    shell.status = "Tile edit: preview only".into();
+                                }
+                                ("quick-tile-edit", 2) => {
+                                    shell.quickedit_lines =
+                                        shell.quickedit_tiles.plan_rows("sliders-plan", "");
+                                    shell.status = "Sliders: preview only".into();
+                                }
+                                ("share-sheet", 0) => {
+                                    let out = shell.share_sheet.apply(
+                                        PanelAction::Set {
+                                            key: "nearby_enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("share-sheet", 1) => {
+                                    shell.share_lines =
+                                        shell.share_sheet.plan_rows("nearby-plan", "");
+                                    shell.status = "Nearby: no radio discovery".into();
+                                }
+                                ("share-sheet", 2) => {
+                                    shell.share_lines =
+                                        shell.share_sheet.plan_rows("accept-plan", "");
+                                    shell.status = "Accept flow: preview only".into();
+                                }
+                                ("lock-greeter", 0) => {
+                                    let out = shell.lock_greeter.apply(
+                                        PanelAction::Set {
+                                            key: "show_notifications".into(),
+                                            value: "count".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("lock-greeter", 1) => {
+                                    shell.greeter_lines =
+                                        shell.lock_greeter.plan_rows("signin-plan", "");
+                                    shell.status = "Sign-in options: presence only".into();
+                                }
+                                ("lock-greeter", 2) => {
+                                    shell.greeter_lines =
+                                        shell.lock_greeter.plan_rows("privacy-plan", "");
+                                    shell.status = "Lock privacy: preview only".into();
+                                }
                                 ("widgets-board", _)
                                 | ("clipboard-history", _)
                                 | ("emoji-picker", _)
-                                | ("snipping-tool", _) => {
+                                | ("snipping-tool", _)
+                                | ("task-view-overview", _)
+                                | ("quick-tile-edit", _)
+                                | ("share-sheet", _)
+                                | ("lock-greeter", _) => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Panel refreshed".into();
                                 }
@@ -16174,6 +16415,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "clipboard-history",
                             "emoji-picker",
                             "snipping-tool",
+                            "task-view-overview",
+                            "quick-tile-edit",
+                            "share-sheet",
+                            "lock-greeter",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -18958,7 +19203,19 @@ fn surfaces_cli(args: &[String]) -> i32 {
         widgets|clipboard|emoji|snip remove <id|glyph> --confirm | \
         widgets|clipboard|emoji|snip move <id|glyph> <delta> --confirm | \
         widgets|emoji|snip clear --confirm | clipboard clear confirm-clear --confirm | \
-        widgets|clipboard|emoji|snip reset --confirm";
+        widgets|clipboard|emoji|snip reset --confirm | \
+        taskview|quickedit|share|greeter state | \
+        taskview plan <overview-plan|desktop-plan|timeline-plan|shortcuts-plan|wallpaper-plan> [desktop] | \
+        quickedit plan <edit-plan|sliders-plan|tile-plan|persistence-plan> [tile] | \
+        share plan <targets-plan|nearby-plan|accept-plan|transfer-plan|privacy-plan> | \
+        greeter plan <greeter-plan|signin-plan|privacy-plan|accessibility-plan|power-plan|wallpaper-plan> | \
+        taskview|quickedit|share|greeter set <key> <value> --confirm | \
+        taskview add <name> --confirm | quickedit add <tile> --confirm | \
+        share add <id:kind:state> --confirm | greeter add <label:role> --confirm | \
+        taskview|quickedit|share|greeter remove <id> --confirm | \
+        taskview|quickedit|share|greeter move <id> <delta> --confirm | \
+        quickedit|share clear --confirm | \
+        taskview|quickedit|share|greeter reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -21302,24 +21559,34 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 _ => outcome_code(&AdvancedSystemSurface::load().apply(action, true)),
             }
         }
-        [panel @ ("widgets" | "clipboard" | "emoji" | "snip"), "state"] => {
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
+        | "share" | "greeter"), "state"] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
                 "emoji" => PanelKind::Emoji,
-                _ => PanelKind::Snip,
+                "snip" => PanelKind::Snip,
+                "taskview" => PanelKind::TaskView,
+                "quickedit" => PanelKind::QuickEdit,
+                "share" => PanelKind::Share,
+                _ => PanelKind::Greeter,
             };
             for row in PanelSurface::load(kind).state_rows() {
                 println!("{row}");
             }
             0
         }
-        [panel @ ("widgets" | "clipboard" | "emoji" | "snip"), "plan", what, rest @ ..] => {
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
+        | "share" | "greeter"), "plan", what, rest @ ..] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
                 "emoji" => PanelKind::Emoji,
-                _ => PanelKind::Snip,
+                "snip" => PanelKind::Snip,
+                "taskview" => PanelKind::TaskView,
+                "quickedit" => PanelKind::QuickEdit,
+                "share" => PanelKind::Share,
+                _ => PanelKind::Greeter,
             };
             let arg = rest.join(" ");
             let rows = PanelSurface::load(kind).plan_rows(what, &arg);
@@ -21333,7 +21600,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 0
             }
         }
-        [panel @ ("widgets" | "clipboard" | "emoji" | "snip"), op, rest @ ..] => {
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
+        | "share" | "greeter"), op, rest @ ..] => {
             if let Some(code) = need_confirm(panel) {
                 return code;
             }
@@ -21364,7 +21632,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
                 "emoji" => PanelKind::Emoji,
-                _ => PanelKind::Snip,
+                "snip" => PanelKind::Snip,
+                "taskview" => PanelKind::TaskView,
+                "quickedit" => PanelKind::QuickEdit,
+                "share" => PanelKind::Share,
+                _ => PanelKind::Greeter,
             };
             outcome_code(&PanelSurface::load(kind).apply(action, true))
         }
@@ -22871,10 +23143,11 @@ mod layout_tests {
         // input-devices + fonts-text/colour-effects/
         // speech-typing/remote-casting/storage-maintenance/
         // advanced-system + widgets-board/clipboard-history/
-        // emoji-picker/snipping-tool + clear history.
+        // emoji-picker/snipping-tool + task-view-overview/
+        // quick-tile-edit/share-sheet/lock-greeter + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 41 + shell.profiles.len()
+            ShellAction::all().len() + 45 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

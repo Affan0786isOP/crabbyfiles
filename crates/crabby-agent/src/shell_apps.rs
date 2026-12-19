@@ -197,6 +197,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "clipboard_state"
                 | "emoji_state"
                 | "snip_state"
+                | "taskview_state"
+                | "quickedit_state"
+                | "share_state"
+                | "greeter_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -264,6 +268,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "speech_apply" | "remote_apply" | "storage_apply"
                         | "advanced_apply" | "widgets_apply" | "clipboard_apply"
                         | "emoji_apply" | "snip_apply"
+                        | "taskview_apply" | "quickedit_apply"
+                        | "share_apply" | "greeter_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1593,7 +1599,11 @@ impl SemanticApp for ShellApp {
                     | "widgets_state"
                     | "clipboard_state"
                     | "emoji_state"
-                    | "snip_state" => (false, schema(&[])),
+                    | "snip_state"
+                    | "taskview_state"
+                    | "quickedit_state"
+                    | "share_state"
+                    | "greeter_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1619,7 +1629,11 @@ impl SemanticApp for ShellApp {
                     | "widgets_apply"
                     | "clipboard_apply"
                     | "emoji_apply"
-                    | "snip_apply" => (
+                    | "snip_apply"
+                    | "taskview_apply"
+                    | "quickedit_apply"
+                    | "share_apply"
+                    | "greeter_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -4018,6 +4032,87 @@ impl SemanticApp for ShellApp {
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.snip_apply(action, confirmed, now).map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling recording audio is user-only in the shell panel; nothing was captured, saved or shared")
+            }
+            "taskview_state" => {
+                let rows = self.api.taskview_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "taskview_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .taskview_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling timeline/wallpaper exposure and adding desktops is user-only in the shell panel; no window was switched")
+            }
+            "quickedit_state" => {
+                let rows = self.api.quickedit_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "quickedit_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .quickedit_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "turning tiles on and entering edit mode is user-only in the shell panel; no radio or slider changed live")
+            }
+            "share_state" => {
+                let rows = self.api.share_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "share_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.share_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling nearby/discoverability/targets is user-only in the shell panel; nothing was discovered or sent")
+            }
+            "greeter_state" => {
+                let rows = self.api.greeter_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "greeter_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .greeter_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "exposing lock content and enabling sign-in options is user-only in the shell panel; no credential was handled and nobody was unlocked")
             }
             other => Err(unknown("shell", other)),
         }
