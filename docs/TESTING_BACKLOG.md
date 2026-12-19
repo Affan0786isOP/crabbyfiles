@@ -1717,6 +1717,15 @@ app, the testing still owed before the app can be called done.
       clipboard both ways with echo suppression, feed diff,
       host shutdown) + end-to-end against host-side
       `guest-agent serve`; compat 198 lib tests
+- [x] Host serve status seam (`guest-agent serve
+      --status-file PATH`, also via `vm guest serve`;
+      2026-12-18, glint): counts-only strict snapshot
+      (atomic 0600, symlink refusal) tracking
+      listening/serving/ended/failed + cumulative counts
+      across sessions, `guest-agent status` strict reader,
+      unwritable-seam/bind-failure/corrupt refusals;
+      fixture/socket CLI evidence. Shell/UI consumer and
+      live guest item below still owed
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
