@@ -137,9 +137,12 @@ impl AddressSpace {
                 flags: seg.flags,
                 kind: VmaKind::Image,
             };
-            // Skip a segment overlapping the stack/guard reservation
-            // or unioning with an earlier VMA into W+X at page level.
-            let bad_overlap = vma.start < USER_STACK_TOP && guard_start < vma.end
+            // Skip a segment overlapping the stack/guard reservation,
+            // lying entirely above the stack top (validate_range can
+            // never vouch for it and it would poison brk_start past
+            // the guard), or unioning with an earlier VMA into W+X
+            // at page level.
+            let bad_overlap = guard_start < vma.end
                 || space.vmas[..space.vma_count].iter().flatten().any(|v| {
                     vma.start < v.end
                         && v.start < vma.end
@@ -255,6 +258,12 @@ impl AddressSpace {
                         Some(f) => f & v.flags,
                     });
                     next = next.min(v.end);
+                } else if v.start > cursor {
+                    // A VMA starting inside the range narrows the
+                    // effective flags from its start on; jumping
+                    // straight to the covering VMA's end would
+                    // skip that intersection entirely.
+                    next = next.min(v.start);
                 }
             }
             match effective {
@@ -1020,5 +1029,60 @@ mod hostile_round4_tests {
             }
             assert!(space.brk_invariants_ok());
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+    use crate::elf;
+
+    fn image_with(segs: &[(u64, u64, u32)]) -> elf::ElfImage {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        for (i, &(vaddr, memsz, flags)) in segs.iter().enumerate() {
+            segments[i] = Some(elf::LoadSegment {
+                vaddr,
+                memsz,
+                file_offset: 0,
+                filesz: 0,
+                flags,
+            });
+        }
+        elf::ElfImage {
+            entry: segs[0].0,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: segs.len(),
+            map_start: segs[0].0,
+            map_end: segs[0].0 + segs[0].1,
+            phdr_vaddr: 0,
+            phent_size: 56,
+            phnum: segs.len() as u16,
+        }
+    }
+
+    #[test]
+    fn validate_range_intersects_vma_starting_inside_range() {
+        // RW [0x401000,0x403000) overlapped by R [0x402000,0x404000):
+        // the second page is effectively read-only, so a 2-page
+        // write range must not validate.
+        let img = image_with(&[(0x401000, 0x2000, pf::R | pf::W), (0x402000, 0x2000, pf::R)]);
+        let space = AddressSpace::from_image(&img);
+        assert!(space.validate_range(0x401000, 0x1000, pf::W));
+        assert!(!space.validate_range(0x401000, 0x2000, pf::W));
+        assert!(space.validate_range(0x401000, 0x2000, pf::R));
+    }
+
+    #[test]
+    fn checked_image_above_stack_is_rejected() {
+        // A segment entirely above USER_STACK_TOP cannot be vouched
+        // for by validate_range and poisons brk; checked
+        // construction must refuse it, alone or mixed.
+        let hi = USER_STACK_TOP + 0x1000;
+        let img = image_with(&[(hi, 0x1000, pf::R | pf::X)]);
+        assert!(AddressSpace::from_image_checked(&img).is_none());
+        let mixed = image_with(&[(0x401000, 0x1000, pf::R | pf::X), (hi, 0x1000, pf::R)]);
+        assert!(AddressSpace::from_image_checked(&mixed).is_none());
     }
 }

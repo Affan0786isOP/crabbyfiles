@@ -510,6 +510,10 @@ impl<'a> BuddyFrameAllocator<'a> {
         }
     }
 
+    // Accounting walks the whole buddy tree: O(nodes) per call
+    // (524k at MAX_ORDER). Fine for boot logging; do not poll
+    // these (or retry a failing allocate) in a hot/IRQ path —
+    // free-list accounting is the documented next rung.
     pub fn free_frames(&self) -> u64 {
         self.count_frames(0, FREE)
     }
