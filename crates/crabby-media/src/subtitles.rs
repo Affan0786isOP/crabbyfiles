@@ -624,9 +624,26 @@ fn next_greater_starts(starts: &[f64]) -> Vec<Option<f64>> {
 
 fn parse_timed_blocks(text: &str) -> Vec<Cue> {
     let mut cues = Vec::new();
-    let normalized = text.replace("\r\n", "\n");
-    for block in normalized.split("\n\n") {
-        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
+    // Lone-CR endings and separator lines carrying spaces
+    // still separate cues; splitting only on "\n\n" merged
+    // such cues and turned the next timing line into text.
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+    for block in &blocks {
+        let mut lines = block.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
         let Some(first) = lines.next() else { continue };
         if first.starts_with("WEBVTT") || first.starts_with("NOTE") {
             continue;
@@ -986,6 +1003,21 @@ mod tests {
         let sheet = CueSheet::parse(SubtitleFormat::WebVtt, vtt);
         assert_eq!(sheet.cues.len(), 1);
         assert_eq!(sheet.cue_at(1.5).unwrap().text, "Hi");
+    }
+
+    #[test]
+    fn proof_vtt_blank_line_with_spaces_separates_cues() {
+        // A separator line carrying spaces/tabs (and lone-CR
+        // line endings) still separates cues; otherwise the
+        // second timing line becomes cue text and the cue is
+        // lost.
+        let vtt = "WEBVTT\n\n00:01.000 --> 00:03.000\nHi\n  \t \n00:04.000 --> 00:06.000\nSecond\n";
+        let sheet = CueSheet::parse(SubtitleFormat::WebVtt, vtt);
+        assert_eq!(sheet.cues.len(), 2, "{:?}", sheet.cues);
+        assert_eq!(sheet.cue_at(5.0).unwrap().text, "Second");
+        let cr = "WEBVTT\r\r00:01.000 --> 00:03.000\rHi\r\r00:04.000 --> 00:06.000\rSecond\r";
+        let sheet = CueSheet::parse(SubtitleFormat::WebVtt, cr);
+        assert_eq!(sheet.cues.len(), 2, "{:?}", sheet.cues);
     }
 
     #[test]

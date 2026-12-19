@@ -63,29 +63,148 @@ pub(crate) fn validate_png_idat(
     segments: &[(u64, u64, u64)],
     palette: Option<PaletteCheck>,
 ) -> Result<(), String> {
-    let expected: u64 = segments
-        .iter()
-        .map(|(row_len, rows, _)| row_len * rows)
-        .sum();
+    // Geometry is validated here, not trusted from the caller:
+    // unchecked row_len * rows wraps in release (panics in
+    // debug), a filter-only or zero-row segment has no raster
+    // to validate, and palette pixels that do not fit the
+    // packed row would index past the reconstructed row.
+    if segments.is_empty() {
+        return Err("clipboard PNG IDAT has no row segments".into());
+    }
+    let mut expected: u64 = 0;
+    for &(row_len, rows, pixels) in segments {
+        if row_len < 2 || rows == 0 || pixels == 0 {
+            return Err("clipboard PNG IDAT row segment geometry is empty".into());
+        }
+        expected = row_len
+            .checked_mul(rows)
+            .and_then(|n| expected.checked_add(n))
+            .ok_or("clipboard PNG IDAT decoded size overflows")?;
+    }
+    if expected > 256 * 1024 * 1024 {
+        return Err("clipboard PNG IDAT decoded size past the ceiling".into());
+    }
+    if let Some(palette) = palette {
+        if !matches!(palette.bit_depth, 1 | 2 | 4 | 8)
+            || palette.entries == 0
+            || palette.entries > 256
+            || palette.entries > 1u64 << palette.bit_depth
+        {
+            return Err("clipboard PNG palette geometry is not legal".into());
+        }
+        for &(row_len, _, pixels) in segments {
+            let packed = (pixels * u64::from(palette.bit_depth)).div_ceil(8);
+            if row_len - 1 != packed {
+                return Err("clipboard PNG indexed row length does not match its pixels".into());
+            }
+        }
+    }
+    let mut sink = Sink::new(segments, expected, palette);
+    run_zlib(idat, &mut sink, "IDAT")?;
+    if sink.produced != expected {
+        return Err(format!(
+            "clipboard PNG IDAT decodes to {} bytes, not the {expected} \
+             bytes its IHDR dimensions require",
+            sink.produced
+        ));
+    }
+    Ok(())
+}
+
+/// What a compressed ancillary chunk's inflated bytes must be.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AncillaryKind {
+    /// iCCP profile: at least an ICC header (128 bytes).
+    IccProfile,
+    /// zTXt text: printable Latin-1, like tEXt.
+    Latin1Text,
+    /// Compressed iTXt text: UTF-8.
+    Utf8Text,
+}
+
+/// Validate a compressed ancillary chunk payload as one zlib
+/// stream (header, DEFLATE, Adler-32, no trailing bytes),
+/// inflating at most `max_output` bytes. Text payloads are
+/// materialised only up to that cap so their encoding can be
+/// checked; profiles are counted, not held.
+pub(crate) fn validate_zlib_ancillary(
+    data: &[u8],
+    max_output: u64,
+    kind: AncillaryKind,
+    what: &str,
+) -> Result<(), String> {
+    let mut sink = GenericSink::new(max_output, kind != AncillaryKind::IccProfile);
+    run_zlib(data, &mut sink, what)?;
+    match kind {
+        AncillaryKind::IccProfile => {
+            if sink.produced < 128 {
+                return Err(format!(
+                    "clipboard PNG {what} profile is shorter than an ICC header"
+                ));
+            }
+        }
+        AncillaryKind::Latin1Text => {
+            if sink
+                .collected
+                .iter()
+                .any(|&b| !(32..=126).contains(&b) && b < 161 && b != b'\n')
+            {
+                return Err(format!(
+                    "clipboard PNG {what} text is not printable Latin-1"
+                ));
+            }
+        }
+        AncillaryKind::Utf8Text => {
+            if std::str::from_utf8(&sink.collected).is_err() {
+                return Err(format!("clipboard PNG {what} text is not valid UTF-8"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One decoded-output sink for the shared zlib runner.
+trait ByteSink {
+    fn push(&mut self, byte: u8) -> Result<(), String>;
+    fn push_match(&mut self, len: usize, distance: usize) -> Result<(), String>;
+    fn adler32(&self) -> u32;
+    fn set_max_distance(&mut self, max_distance: usize);
+}
+
+/// Run one complete zlib stream into `sink`: header checks
+/// (including that no distance exceeds the declared CINFO
+/// window), DEFLATE blocks, Adler-32 trailer, and nothing
+/// after the stream.
+fn run_zlib(idat: &[u8], sink: &mut impl ByteSink, what: &str) -> Result<(), String> {
     if idat.len() < 2 {
-        return Err("clipboard PNG IDAT is truncated before the zlib header".into());
+        return Err(format!(
+            "clipboard PNG {what} is truncated before the zlib header"
+        ));
     }
     let (cmf, flg) = (idat[0], idat[1]);
     if (u16::from(cmf) * 256 + u16::from(flg)) % 31 != 0 {
-        return Err("clipboard PNG IDAT zlib header check failed".into());
+        return Err(format!("clipboard PNG {what} zlib header check failed"));
     }
     if cmf & 0x0f != 8 {
-        return Err("clipboard PNG IDAT zlib compression method is not DEFLATE".into());
+        return Err(format!(
+            "clipboard PNG {what} zlib compression method is not DEFLATE"
+        ));
     }
     if cmf >> 4 > 7 {
-        return Err("clipboard PNG IDAT zlib window size (CINFO over 7) is not allowed".into());
+        return Err(format!(
+            "clipboard PNG {what} zlib window size (CINFO over 7) is not allowed"
+        ));
     }
     if flg & 0x20 != 0 {
-        // FDICT: PNG IDAT never carries a preset dictionary.
-        return Err("clipboard PNG IDAT zlib stream names a preset dictionary".into());
+        // FDICT: PNG never carries a preset dictionary.
+        return Err(format!(
+            "clipboard PNG {what} zlib stream names a preset dictionary"
+        ));
     }
+    // CINFO declares the LZ77 window: a distance past it is a
+    // stream no decoder honouring the header can open.
+    sink.set_max_distance(1usize << (u32::from(cmf >> 4) + 8));
     let mut reader = BitReader::new(&idat[2..]);
-    let mut sink = Sink::new(segments, expected, palette);
     loop {
         let final_block = reader.bits(1)?;
         match reader.bits(2)? {
@@ -94,7 +213,9 @@ pub(crate) fn validate_png_idat(
                 let len = reader.u16_le()? as usize;
                 let nlen = reader.u16_le()?;
                 if len != (!nlen & 0xffff) as usize {
-                    return Err("clipboard PNG IDAT stored DEFLATE block LEN/NLEN mismatch".into());
+                    return Err(format!(
+                        "clipboard PNG {what} stored DEFLATE block LEN/NLEN mismatch"
+                    ));
                 }
                 for _ in 0..len {
                     sink.push(reader.byte()?)?;
@@ -102,13 +223,17 @@ pub(crate) fn validate_png_idat(
             }
             1 => {
                 let (lit, dist) = fixed_tables();
-                inflate_block(&mut reader, &lit, &dist, &mut sink)?;
+                inflate_block(&mut reader, &lit, &dist, sink)?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut reader)?;
-                inflate_block(&mut reader, &lit, &dist, &mut sink)?;
+                inflate_block(&mut reader, &lit, &dist, sink)?;
             }
-            _ => return Err("clipboard PNG IDAT uses the reserved DEFLATE block type".into()),
+            _ => {
+                return Err(format!(
+                    "clipboard PNG {what} uses the reserved DEFLATE block type"
+                ))
+            }
         }
         if final_block == 1 {
             break;
@@ -121,23 +246,106 @@ pub(crate) fn validate_png_idat(
     let consumed = reader.pos - (reader.bit_len as usize / 8);
     let trailer = &idat[2 + consumed..];
     if trailer.len() < 4 {
-        return Err("clipboard PNG IDAT is truncated before the zlib Adler-32".into());
+        return Err(format!(
+            "clipboard PNG {what} is truncated before the zlib Adler-32"
+        ));
     }
     if trailer.len() > 4 {
-        return Err("clipboard PNG IDAT has trailing bytes after the zlib stream".into());
-    }
-    if sink.produced != expected {
         return Err(format!(
-            "clipboard PNG IDAT decodes to {} bytes, not the {expected} \
-             bytes its IHDR dimensions require",
-            sink.produced
+            "clipboard PNG {what} has trailing bytes after the zlib stream"
         ));
     }
     let stored_adler = u32::from_be_bytes(trailer.try_into().unwrap());
     if sink.adler32() != stored_adler {
-        return Err("clipboard PNG IDAT zlib Adler-32 does not match".into());
+        return Err(format!("clipboard PNG {what} zlib Adler-32 does not match"));
     }
     Ok(())
+}
+
+/// Bounded generic sink for compressed ancillary chunks:
+/// 32 KiB window, incremental Adler-32, hard output cap, and
+/// optional collection (text) up to that cap.
+struct GenericSink {
+    max_output: u64,
+    produced: u64,
+    max_distance: usize,
+    window: Box<[u8; 32 * 1024]>,
+    collected: Vec<u8>,
+    collect: bool,
+    adler_a: u64,
+    adler_b: u64,
+    adler_since_mod: u32,
+}
+
+impl GenericSink {
+    fn new(max_output: u64, collect: bool) -> Self {
+        Self {
+            max_output,
+            produced: 0,
+            max_distance: 32 * 1024,
+            window: Box::new([0u8; 32 * 1024]),
+            collected: Vec::new(),
+            collect,
+            adler_a: 1,
+            adler_b: 0,
+            adler_since_mod: 0,
+        }
+    }
+}
+
+impl ByteSink for GenericSink {
+    fn push(&mut self, byte: u8) -> Result<(), String> {
+        if self.produced >= self.max_output {
+            return Err(format!(
+                "clipboard PNG compressed ancillary chunk expands past {} bytes",
+                self.max_output
+            ));
+        }
+        self.window[(self.produced & 0x7fff) as usize] = byte;
+        self.produced += 1;
+        if self.collect {
+            self.collected.push(byte);
+        }
+        self.adler_a += u64::from(byte);
+        self.adler_b += self.adler_a;
+        self.adler_since_mod += 1;
+        if self.adler_since_mod == 5552 {
+            self.adler_a %= 65521;
+            self.adler_b %= 65521;
+            self.adler_since_mod = 0;
+        }
+        Ok(())
+    }
+
+    fn push_match(&mut self, len: usize, distance: usize) -> Result<(), String> {
+        if distance == 0 || distance as u64 > self.produced {
+            return Err(
+                "clipboard PNG compressed ancillary DEFLATE distance reaches before the output start"
+                    .into(),
+            );
+        }
+        if distance > self.max_distance {
+            return Err(
+                "clipboard PNG compressed ancillary DEFLATE distance exceeds the declared zlib window"
+                    .into(),
+            );
+        }
+        for _ in 0..len {
+            let byte = self.window[((self.produced - distance as u64) & 0x7fff) as usize];
+            self.push(byte)?;
+        }
+        Ok(())
+    }
+
+    fn adler32(&self) -> u32 {
+        let a = (self.adler_a % 65521) as u32;
+        let b = (self.adler_b % 65521) as u32;
+        (b << 16) | a
+    }
+
+    fn set_max_distance(&mut self, max_distance: usize) {
+        self.max_distance = max_distance;
+    }
 }
 
 /// Streaming decoded-output sink: 32 KiB window for
@@ -151,6 +359,7 @@ struct Sink<'a> {
     segment: usize,
     row: u64,
     col: u64,
+    max_distance: usize,
     palette: Option<PaletteCheck>,
     /// Unfilter state, only allocated for indexed images
     /// (bpp is 1 there: one channel, depth <= 8). Sized to
@@ -183,6 +392,7 @@ impl<'a> Sink<'a> {
             segment: 0,
             row: 0,
             col: 0,
+            max_distance: 32 * 1024,
             palette,
             filter: 0,
             cur_row: vec![0u8; row_bytes],
@@ -322,6 +532,11 @@ impl<'a> Sink<'a> {
                 "clipboard PNG IDAT DEFLATE distance reaches before the output start".into(),
             );
         }
+        if distance > self.max_distance {
+            return Err(
+                "clipboard PNG IDAT DEFLATE distance exceeds the declared zlib window".into(),
+            );
+        }
         for _ in 0..len {
             // Read before writing: a distance of exactly
             // 32768 reads the slot this byte is about to fill,
@@ -336,6 +551,21 @@ impl<'a> Sink<'a> {
         let a = (self.adler_a % 65521) as u32;
         let b = (self.adler_b % 65521) as u32;
         (b << 16) | a
+    }
+}
+
+impl ByteSink for Sink<'_> {
+    fn push(&mut self, byte: u8) -> Result<(), String> {
+        Sink::push(self, byte)
+    }
+    fn push_match(&mut self, len: usize, distance: usize) -> Result<(), String> {
+        Sink::push_match(self, len, distance)
+    }
+    fn adler32(&self) -> u32 {
+        Sink::adler32(self)
+    }
+    fn set_max_distance(&mut self, max_distance: usize) {
+        self.max_distance = max_distance;
     }
 }
 
@@ -587,7 +817,7 @@ fn inflate_block(
     reader: &mut BitReader,
     lit: &Huffman,
     dist: &Huffman,
-    sink: &mut Sink,
+    sink: &mut impl ByteSink,
 ) -> Result<(), String> {
     loop {
         let symbol = lit.decode(reader)?;
@@ -748,5 +978,134 @@ mod tests {
             mutated[i] ^= 0xff;
             let _ = validate_png_idat(&mutated, &segments, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof_kc_tests {
+    use super::*;
+
+    struct Bits {
+        out: Vec<u8>,
+        cur: u32,
+        n: u32,
+    }
+    impl Bits {
+        fn push(&mut self, value: u32, count: u32) {
+            self.cur |= value << self.n;
+            self.n += count;
+            while self.n >= 8 {
+                self.out.push(self.cur as u8);
+                self.cur >>= 8;
+                self.n -= 8;
+            }
+        }
+        fn huff(&mut self, code: u32, count: u32) {
+            // Huffman codes are packed most-significant-bit first.
+            self.push(code.reverse_bits() >> (32 - count), count);
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.n > 0 {
+                self.out.push(self.cur as u8);
+            }
+            self.out
+        }
+    }
+
+    #[test]
+    fn distance_past_declared_cinfo_window_refused() {
+        // 300 literal zero bytes, then a length-3 match at
+        // distance 300: legal DEFLATE, but a stream declaring
+        // CINFO=0 (256-byte window) must not use it.
+        let mut bits = Bits {
+            out: Vec::new(),
+            cur: 0,
+            n: 0,
+        };
+        bits.push(1, 1); // BFINAL
+        bits.push(1, 2); // fixed Huffman
+        for _ in 0..300 {
+            bits.huff(0x30, 8); // literal 0
+        }
+        bits.huff(1, 7); // length symbol 257 = length 3
+        bits.huff(16, 5); // distance symbol 16: base 257
+        bits.push(43, 7); // 257 + 43 = 300
+        bits.huff(0, 7); // end of block
+        let deflate = bits.finish();
+        let raw = [0u8; 303];
+        let mut a = 1u64;
+        let mut b = 0u64;
+        for &byte in &raw {
+            a = (a + u64::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        let adler = (((b as u32) << 16) | a as u32).to_be_bytes();
+        let segments = [(303, 1, 302)];
+        // CINFO=7 (32 KiB): accepted.
+        let mut stream = vec![0x78, 0x01];
+        stream.extend_from_slice(&deflate);
+        stream.extend_from_slice(&adler);
+        assert!(validate_png_idat(&stream, &segments, None).is_ok());
+        // CINFO=0 (256-byte window): distance 300 refuses.
+        let mut stream = vec![0x08, 0x1d];
+        stream.extend_from_slice(&deflate);
+        stream.extend_from_slice(&adler);
+        let err = validate_png_idat(&stream, &segments, None).unwrap_err();
+        assert!(err.contains("window"), "{err}");
+    }
+
+    #[test]
+    fn hostile_segment_geometry_never_panics_or_wraps() {
+        let empty = stored_zlib_for_proof(&[]);
+        // No segments / zero rows / filter-only rows.
+        assert!(validate_png_idat(&empty, &[], None).is_err());
+        assert!(validate_png_idat(&empty, &[(9, 0, 8)], None).is_err());
+        assert!(validate_png_idat(&empty, &[(1, 1, 0)], None).is_err());
+        assert!(validate_png_idat(&empty, &[(0, 1, 0)], None).is_err());
+        // Overflow geometry: row_len * rows wraps in release,
+        // panics in debug, if not checked.
+        assert!(validate_png_idat(&empty, &[(u64::MAX, 2, 1)], None).is_err());
+        assert!(validate_png_idat(&empty, &[(1 << 63, 1, 1), (1 << 63, 1, 1)], None).is_err());
+        // Palette geometry inconsistent with the row: pixels
+        // that do not fit the packed row, illegal depth, and
+        // an empty/oversize palette all refuse, never index
+        // past the reconstructed row.
+        let raw = stored_zlib_for_proof(&[0, 0]);
+        for (segments, entries, depth) in [
+            ([(2u64, 1u64, 100u64)], 2u64, 1u8),
+            ([(2, 1, 100)], 256, 8),
+            ([(2, 1, 1)], 0, 8),
+            ([(2, 1, 1)], 257, 8),
+            ([(2, 1, 1)], 2, 16),
+            ([(2, 1, 1)], 2, 3),
+        ] {
+            assert!(
+                validate_png_idat(
+                    &raw,
+                    &segments,
+                    Some(PaletteCheck {
+                        entries,
+                        bit_depth: depth
+                    })
+                )
+                .is_err(),
+                "segments {segments:?} entries {entries} depth {depth}"
+            );
+        }
+    }
+
+    fn stored_zlib_for_proof(raw: &[u8]) -> Vec<u8> {
+        let mut a = 1u64;
+        let mut b = 0u64;
+        for &byte in raw {
+            a = (a + u64::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        let mut out = vec![0x78, 0x01, 1];
+        out.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+        out.extend_from_slice(raw);
+        out.extend_from_slice(&(((b as u32) << 16) | a as u32).to_be_bytes());
+        out
     }
 }

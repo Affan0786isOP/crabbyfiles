@@ -390,7 +390,13 @@ fn wav_format(tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
     fmt.extend_from_slice(&tag.to_le_bytes());
     fmt.extend_from_slice(&channels.to_le_bytes());
     fmt.extend_from_slice(&sample_rate.to_le_bytes());
-    fmt.extend_from_slice(&(sample_rate * block_align as u32).to_le_bytes());
+    // Hostile rate/channel claims overflow the byte rate;
+    // saturate instead of panicking (debug) / wrapping.
+    fmt.extend_from_slice(
+        &sample_rate
+            .saturating_mul(block_align as u32)
+            .to_le_bytes(),
+    );
     fmt.extend_from_slice(&block_align.to_le_bytes());
     fmt.extend_from_slice(&bits.to_le_bytes());
     fmt
@@ -614,6 +620,7 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
     };
     // Frame index for the primary video track.
     let mut frames: Vec<FrameRef> = Vec::new();
+    let mut index_note: Option<String> = None;
     let mut pix = PixFmt::Unsupported;
     let mut h264_avcc = None;
     if let Some(track) = video {
@@ -628,21 +635,32 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         if width > 0 && height > 0 {
             check_dims(width, height)?;
         }
-        if let Ok(extraction) =
-            crate::matroska::extract_frames(&data, Some(track.number))
-        {
-            frames = extraction
-                .frames
-                .iter()
-                .filter(|f| !f.invisible)
-                .map(|f| FrameRef {
-                    offset: f.offset,
-                    len: f.len,
-                    pts_secs: f.pts_secs,
-                    keyframe: f.keyframe,
-                })
-                .collect();
-            frames.sort_by(|a, b| a.pts_secs.total_cmp(&b.pts_secs));
+        match crate::matroska::extract_frames(&data, Some(track.number)) {
+            Ok(extraction) => {
+                if extraction.truncated {
+                    index_note = Some(
+                        "container is truncated; the frame index is partial"
+                            .to_string(),
+                    );
+                }
+                frames = extraction
+                    .frames
+                    .iter()
+                    .filter(|f| !f.invisible)
+                    .map(|f| FrameRef {
+                        offset: f.offset,
+                        len: f.len,
+                        pts_secs: f.pts_secs,
+                        keyframe: f.keyframe,
+                    })
+                    .collect();
+                frames.sort_by(|a, b| a.pts_secs.total_cmp(&b.pts_secs));
+            }
+            Err(e) => {
+                // Not "0 frames indexed" as if complete: the
+                // demux itself failed and says why.
+                index_note = Some(format!("frame demux failed: {e:?}"));
+            }
         }
     }
     let decodable = pix != PixFmt::Unsupported && !frames.is_empty();
@@ -677,7 +695,19 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
     } else {
         0.0
     };
-    let reason = if pix == PixFmt::H264Intra && decodable {
+    let reason = if let Some(note) = index_note {
+        // Partial/failed index is stated alongside (or
+        // instead of) the codec decode status.
+        Some(match (pix == PixFmt::H264Intra && decodable, decodable) {
+            (true, _) => format!("{}; {note}", h264_partial_reason().unwrap()),
+            (_, true) => note,
+            _ => format!(
+                "{container} {codec} ({fourcc}) frames are demuxed/indexed \
+                 ({} frames); {note}",
+                frames.len()
+            ),
+        })
+    } else if pix == PixFmt::H264Intra && decodable {
         h264_partial_reason()
     } else if decodable {
         None
@@ -766,7 +796,23 @@ fn matroska_audio_source(
         .min(u16::MAX as u64) as u16;
     match track.codec_id.as_str() {
         "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
-            if rate == 0 || channels == 0 || !matches!(bit_depth, 8 | 16 | 24 | 32 | 64)
+            // Decodable is claimed only for a format the WAV
+            // decoder can actually open: plausible rate /
+            // channel count, a depth the tag supports, and
+            // at least one whole frame of payload. Anything
+            // else is named-not-decoded, not false-ready.
+            let depth_ok = if track.codec_id == "A_PCM/FLOAT/IEEE" {
+                matches!(bit_depth, 32 | 64)
+            } else {
+                matches!(bit_depth, 8 | 16 | 24 | 32)
+            };
+            let frame_bytes = channels as usize * (bit_depth as usize / 8);
+            if !(1_000..=768_000).contains(&rate)
+                || channels == 0
+                || channels > 64
+                || !depth_ok
+                || frame_bytes == 0
+                || total < frame_bytes
             {
                 return (None, false);
             }
@@ -2371,6 +2417,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn proof_mkv_pcm_hostile_format_not_false_ready() {
+        use crate::matroska::test_fixtures::*;
+        // Byte-rate arithmetic must saturate, not overflow.
+        let fmt = wav_format(1, 1000, u32::MAX, 16);
+        assert_eq!(fmt.len(), 16);
+        // PCM track claiming an absurd rate/channel count is
+        // named, not claimed decodable (the WAV decoder would
+        // refuse it, so decodable=true would be false-ready).
+        let audio_entry = track_entry(&[
+            uint_elem(0xD7, 1),
+            uint_elem(0x83, 2),
+            str_elem(0x86, "A_PCM/INT/LIT"),
+            elem(
+                0xE1,
+                &concat(&[
+                    f64_elem(0xB5, 1.0e12),
+                    uint_elem(0x9F, 1000),
+                    uint_elem(0x6264, 16),
+                ]),
+            ),
+        ]);
+        let file = mkv(&[
+            info_elem(1_000_000, Some(1_000.0)),
+            elem(0x1654_AE6B, &audio_entry),
+            cluster(0, &[simple_block(1, 0, 0x80, &[0u8; 64])]),
+        ]);
+        let dec = VideoDecoder::new(file).unwrap();
+        let audio = dec.info().audio.as_ref().expect("audio track");
+        assert!(!audio.decodable, "hostile PCM claimed decodable");
+        assert!(dec.audio_decoder().is_none());
+    }
 
     #[test]
     fn matroska_mjpeg_and_pcm_audio_decode_end_to_end() {
