@@ -4764,6 +4764,50 @@ impl SemanticApp for OfficeApp {
                     ("output", "string", true),
                 ]),
             ),
+            desc_sensitive(
+                "office",
+                "writer_figures_index",
+                "Table of figures + index generator: recorded captions (kind:number:page:title;...) and index entries (term:pages:see-also;...) plus numbering/page/cross-reference audit and insert plan for section tof|index|both; nothing scanned or paginated (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("captions", "string", true),
+                    ("index_entries", "string", true),
+                    ("section", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_figures_index_insert",
+                "Record insert of exact section tof|index|both for a document in the recorded model (confirmation names document + section); source file unchanged, nothing scanned (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("captions", "string", true),
+                    ("index_entries", "string", true),
+                    ("section", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_autocorrect",
+                "Autocorrect / autotext manager: recorded entries (trigger>replacement:kind:enabled:uses;...) plus named-change preview over supplied text; preview edits no document, secret material refuses (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("profile", "string", true),
+                    ("options", "string", true),
+                    ("entries", "string", true),
+                    ("text", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_autocorrect_add",
+                "Record one exact autocorrect entry in a profile (confirmation names profile + entry); edits no document, duplicates/conflicts refuse (sensitive: document content)",
+                schema(&[
+                    ("profile", "string", true),
+                    ("options", "string", true),
+                    ("entries", "string", true),
+                    ("entry", "string", true),
+                ]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -4968,6 +5012,30 @@ impl SemanticApp for OfficeApp {
                 document: arg_str(args, "document")?.to_string(),
                 options: arg_str(args, "options")?.to_string(),
                 output: arg_str(args, "output")?.to_string(),
+            },
+            "writer_figures_index" => A::FiguresIndexList {
+                document: arg_str(args, "document")?.to_string(),
+                captions: arg_str(args, "captions")?.to_string(),
+                index_entries: arg_str(args, "index_entries")?.to_string(),
+                section: opt_str(args, "section").unwrap_or("").to_string(),
+            },
+            "writer_figures_index_insert" => A::FiguresIndexInsert {
+                document: arg_str(args, "document")?.to_string(),
+                captions: arg_str(args, "captions")?.to_string(),
+                index_entries: arg_str(args, "index_entries")?.to_string(),
+                section: arg_str(args, "section")?.to_string(),
+            },
+            "writer_autocorrect" => A::AutocorrectList {
+                profile: arg_str(args, "profile")?.to_string(),
+                options: arg_str(args, "options")?.to_string(),
+                entries: arg_str(args, "entries")?.to_string(),
+                text: opt_str(args, "text").unwrap_or("").to_string(),
+            },
+            "writer_autocorrect_add" => A::AutocorrectAdd {
+                profile: arg_str(args, "profile")?.to_string(),
+                options: arg_str(args, "options")?.to_string(),
+                entries: arg_str(args, "entries")?.to_string(),
+                entry: arg_str(args, "entry")?.to_string(),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -5942,11 +6010,27 @@ mod catalog_pin_tests {
             "backup.backup_set_import",
             "store.app_compat_check",
             "store.app_compat_record",
+            // Leap-39 BOS: office figures/index x2 +
+            // autocorrect x2, backup restore remap x2 +
+            // job deps x2, store editorial x2 +
+            // parental x2.
+            "office.writer_figures_index",
+            "office.writer_figures_index_insert",
+            "office.writer_autocorrect",
+            "office.writer_autocorrect_add",
+            "backup.restore_remap_plan",
+            "backup.restore_remap_record",
+            "backup.job_deps_order",
+            "backup.job_deps_record",
+            "store.editorial_list",
+            "store.editorial_record",
+            "store.parental_check",
+            "store.parental_approve",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 826; // Leap-38: 818 measured on chief/bos-next22 base a25d7295 + 8 BOS verbs (office bibliography x2 + pdf options x2, backup set export/import x2, store compat x2); Leap-37: 810 measured on chief/bos-next21 base 81234f4a + 8 BOS verbs (office inspector x2 + external links x2, backup job templates x2, store app detail x2); Leap-36: 802 measured on chief/bos-next20 base 21318f53 + 8 BOS verbs (backup zone tick x2 + target health x2, office what-if x2, store price history x2); Leap-35: 794 measured on chief/bos-next19 base 69178b98 + 8 BOS verbs (office tracked changes x2, backup transfer window x2, store sharing x2 + bundles x2); Leap-34: 787 measured on chief/bos-next18 base b91299b5 + 7 BOS verbs (office mail merge x1, backup recovery kit x2, store storage x2 + gift x2); Leap-33: 778 measured on chief/bos-next17 base 87698291 + 9 BOS verbs (office chart x1, backup verification schedule/history x3, store reviews x3 + download queue x2); Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 838; // Leap-39: 826 measured on chief/bos-next23 base dae2d618 + 12 BOS verbs (office figures/index x2 + autocorrect x2, backup restore remap x2 + job deps x2, store editorial x2 + parental x2); Leap-38: 818 measured on chief/bos-next22 base a25d7295 + 8 BOS verbs (office bibliography x2 + pdf options x2, backup set export/import x2, store compat x2); Leap-37: 810 measured on chief/bos-next21 base 81234f4a + 8 BOS verbs (office inspector x2 + external links x2, backup job templates x2, store app detail x2); Leap-36: 802 measured on chief/bos-next20 base 21318f53 + 8 BOS verbs (backup zone tick x2 + target health x2, office what-if x2, store price history x2); Leap-35: 794 measured on chief/bos-next19 base 69178b98 + 8 BOS verbs (office tracked changes x2, backup transfer window x2, store sharing x2 + bundles x2); Leap-34: 787 measured on chief/bos-next18 base b91299b5 + 7 BOS verbs (office mail merge x1, backup recovery kit x2, store storage x2 + gift x2); Leap-33: 778 measured on chief/bos-next17 base 87698291 + 9 BOS verbs (office chart x1, backup verification schedule/history x3, store reviews x3 + download queue x2); Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

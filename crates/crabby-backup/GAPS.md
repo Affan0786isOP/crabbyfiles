@@ -405,3 +405,12 @@ Honest limits / not yet:
   file and runs no backup. Sets are recorded beside one
   job; cross-machine transfer is the exported JSON text
   itself (secrets excluded, secret fields refuse).
+
+- Leap-39 alternate-location restore remap and job
+  dependency/order graph are recorded plans (0600 books
+  beside one job): a remap plan restores, copies and
+  overwrites nothing and never probes the alternate
+  location, and the dependency graph is not enforced by
+  the daemon/service yet (order/critical-path are plans
+  over recorded estimates). Real restore execution and
+  scheduler enforcement remain owed.

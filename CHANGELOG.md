@@ -7,6 +7,74 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-39 (2026-12-19)
+- **Office table of figures + index generator**: recorded
+  figure/table/equation captions and index terms with
+  numbering-gap, page-order and dangling see-also audit,
+  generated table of figures and alphabetically grouped
+  index, and an insert plan (tof/index/both) naming the
+  exact document, from one shared model behind the Writer
+  Home "Figures" panel, `--figures-index` CLI (plan unless
+  `--confirm`, `--save-sidecar`) and the
+  `office.writer_figures_index{,_insert}` bus verbs.
+  Recorded captions/pages only: nothing is scanned or
+  paginated and the source file is unchanged.
+- **Office autocorrect / autotext manager**: recorded
+  corrections, abbreviations and autotext with duplicate/
+  conflict and self-replacement refusal, a looping-entry
+  audit and a named-change preview (whole-token,
+  leading-capital preserved, two-initial-capitals fix,
+  sentence capitalisation) that edits no document, behind
+  the Writer Home "Correct" panel, `--autocorrect` CLI
+  (`--preview-text`, `--add-entry` plan unless `--confirm`)
+  and `office.writer_autocorrect{,_add}`. Nothing is
+  learned automatically.
+- **Backup alternate-location restore remap**: recorded
+  restore plans mapping recorded snapshot files through
+  longest-prefix path rules with per-rule conflict strategy
+  (skip/rename/overwrite-plan), naming every mapped target,
+  unmapped file and target collision, behind the health
+  dialog, `--restore-remap` CLI and
+  `backup.restore_remap_{plan,record}`. Plan only: nothing
+  is restored, copied or overwritten and the alternate
+  location is never probed.
+- **Backup job dependency / order graph**: recorded job
+  nodes with dependencies, exclusive groups and minute
+  estimates; cycle-closing records/links refuse and roll
+  back, unknown dependencies refuse, and the order plan
+  names topological waves, group serialisation, disabled/
+  blocked jobs and the critical-path estimate, behind the
+  health dialog, `--job-deps` CLI and
+  `backup.job_deps_{order,record}`. Plan only: the daemon
+  does not enforce these dependencies yet.
+- **Store editorial collections**: recorded curated
+  collections (draft/published/archived, featured flag,
+  ordered apps) with legal-transition and publish-
+  readiness refusal (published needs apps + blurb), behind
+  the detail-view dialog, `--editorial*` CLI (transition
+  plan unless `--confirm`) and
+  `store.editorial_{list,record}`. Local only: no store
+  server publishes or features anything.
+- **Store parental controls / age-rating gate**: recorded
+  family profiles, per-app age ratings and approval
+  requests/decisions checked as a local gate naming every
+  blocker (age, blocked category, purchase gate, missing/
+  pending/denied approval), behind the detail-view dialog,
+  `--parental*` CLI (decision plan unless `--confirm`) and
+  `store.parental_{check,approve}`. No age or identity is
+  verified, no PIN exists in the model and nothing is
+  installed or bought.
+- All six: strict atomic 0600 sidecars
+  (`figures-index.txt`, `autocorrect.txt`,
+  `restore-remap.txt`, `job-deps.txt`, `editorial.txt`,
+  `parental.txt`; symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 826 -> 838 measured
+  (+12 Leap-39 verbs, sensitive reads, confirmation-gated
+  writes with approver plans naming exact targets).
+  Gallery 2283 -> 2298 exact.
 ### Backup + Office + Store Leap-38 (2026-12-19)
 - **Office bibliography / citations manager**: recorded
   sources (book/article/web/report/chapter, authors, title,

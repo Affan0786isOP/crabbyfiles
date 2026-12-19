@@ -120,6 +120,20 @@ struct Args {
     pdf_options: Option<String>,
     options: Option<String>,
     output: Option<String>,
+    /// `--figures-index <document> --captions <spec>
+    /// --index-entries <spec>` (Leap-39): table of
+    /// figures + index generator.
+    figures_index: Option<String>,
+    captions: Option<String>,
+    index_entries: Option<String>,
+    insert_section: Option<String>,
+    /// `--autocorrect <profile> --entries <spec>`
+    /// (Leap-39): autocorrect / autotext manager.
+    autocorrect: Option<String>,
+    entries: Option<String>,
+    autocorrect_options: Option<String>,
+    preview_text: Option<String>,
+    add_entry: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -178,6 +192,15 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         pdf_options: None,
         options: None,
         output: None,
+        figures_index: None,
+        captions: None,
+        index_entries: None,
+        insert_section: None,
+        autocorrect: None,
+        entries: None,
+        autocorrect_options: None,
+        preview_text: None,
+        add_entry: None,
         confirm: false,
         revised: None,
         author: None,
@@ -274,6 +297,17 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--pdf-options" => a.pdf_options = Some(value("--pdf-options", inline, &mut it)?),
             "--options" => a.options = Some(value("--options", inline, &mut it)?),
             "--output" => a.output = Some(value("--output", inline, &mut it)?),
+            "--figures-index" => a.figures_index = Some(value("--figures-index", inline, &mut it)?),
+            "--captions" => a.captions = Some(value("--captions", inline, &mut it)?),
+            "--index-entries" => a.index_entries = Some(value("--index-entries", inline, &mut it)?),
+            "--insert" => a.insert_section = Some(value("--insert", inline, &mut it)?),
+            "--autocorrect" => a.autocorrect = Some(value("--autocorrect", inline, &mut it)?),
+            "--entries" => a.entries = Some(value("--entries", inline, &mut it)?),
+            "--autocorrect-options" => {
+                a.autocorrect_options = Some(value("--autocorrect-options", inline, &mut it)?)
+            }
+            "--preview-text" => a.preview_text = Some(value("--preview-text", inline, &mut it)?),
+            "--add-entry" => a.add_entry = Some(value("--add-entry", inline, &mut it)?),
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -312,11 +346,40 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.external_links.is_none()
         && a.bibliography.is_none()
         && a.pdf_options.is_none()
+        && a.figures_index.is_none()
+        && a.autocorrect.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography or --pdf-options"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index or --autocorrect"
                 .into(),
+        );
+    }
+    if a.figures_index.is_none()
+        && (a.captions.is_some() || a.index_entries.is_some() || a.insert_section.is_some())
+    {
+        return Err("--captions/--index-entries/--insert need --figures-index <document>".into());
+    }
+    if a.figures_index.is_some() && a.captions.is_none() && a.index_entries.is_none() {
+        return Err(
+            "--figures-index needs --captions kind:number:page:title;... and/or --index-entries term:pages:see-also;..."
+                .into(),
+        );
+    }
+    if a.autocorrect.is_none()
+        && (a.entries.is_some()
+            || a.autocorrect_options.is_some()
+            || a.preview_text.is_some()
+            || a.add_entry.is_some())
+    {
+        return Err(
+            "--entries/--autocorrect-options/--preview-text/--add-entry need --autocorrect <profile>"
+                .into(),
+        );
+    }
+    if a.autocorrect.is_some() && a.entries.is_none() {
+        return Err(
+            "--autocorrect needs --entries trigger>replacement:kind:enabled:uses;...".into(),
         );
     }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
@@ -357,8 +420,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.update_link.is_none()
         && a.cite.is_none()
         && a.pdf_options.is_none()
+        && a.insert_section.is_none()
+        && a.add_entry.is_none()
     {
-        return Err("--confirm needs --remove, --break, --update, --cite or --pdf-options".into());
+        return Err(
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert or --add-entry"
+                .into(),
+        );
     }
     if a.tracked_changes.is_none()
         && (a.revised.is_some() || a.author.is_some() || a.resolve.is_some())
@@ -524,6 +592,30 @@ Usage: crabby-office [--app writer|sheets|slides]
                   structure and embedded fonts are plans
                   only; recording exports nothing and
                   passwords refuse
+  --figures-index <document>
+                  Table of figures + index (Leap-39):
+                  --captions kind:number:page:title;...
+                  (kind figure|table|equation) and
+                  --index-entries term:pages:see-also;...
+                  list the generated sections plus the
+                  numbering/page/cross-reference audit;
+                  --insert tof|index|both prints the
+                  insert plan and only --confirm records
+                  it in the model. --save-sidecar <dir>
+                  records the model (0600). Nothing is
+                  scanned or paginated; no file rewrites
+  --autocorrect <profile>
+                  Autocorrect / autotext (Leap-39):
+                  --entries trigger>replacement:kind:
+                  enabled:uses;... (kind correction|
+                  abbreviation|autotext) with
+                  --autocorrect-options capitalize=yes,
+                  two-caps=yes; --preview-text <text>
+                  names every change and edits nothing;
+                  --add-entry <spec> prints the entry and
+                  only --confirm records it.
+                  --save-sidecar <dir> records the model
+                  (0600)
   --help          This text
   --version       Print version and exit
 
@@ -1234,6 +1326,100 @@ fn run_pdf_options(args: &Args) -> i32 {
     }
 }
 
+/// Leap-39: headless `--figures-index` over the shared
+/// model. Exit 0, 2 refused. Insert records only with
+/// --confirm; nothing is scanned or paginated.
+fn run_figures_index(args: &Args) -> i32 {
+    let Some(document) = &args.figures_index else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::figures_index::FiguresIndex::parse_spec(
+            document,
+            args.captions.as_deref().unwrap_or_default(),
+            args.index_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(section) = &args.insert_section {
+            if args.confirm {
+                lines.extend(book.apply_insert(section)?);
+            } else {
+                lines.extend(book.insert_plan(section)?);
+                lines.push("plan only: re-run with --confirm to record the insert".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::figures_index::save_figures_index(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded figures/index at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: figures/index refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-39: headless `--autocorrect` over the shared
+/// model. Exit 0, 2 refused. Preview edits nothing; adding
+/// an entry records only with --confirm.
+fn run_autocorrect(args: &Args) -> i32 {
+    let Some(profile) = &args.autocorrect else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::autocorrect::AutocorrectBook::parse_spec(
+            profile,
+            args.autocorrect_options.as_deref().unwrap_or_default(),
+            args.entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(text) = &args.preview_text {
+            lines.extend(book.preview(text)?);
+        }
+        if let Some(spec) = &args.add_entry {
+            let entry = crabby_office::autocorrect::AutocorrectEntry::parse_spec(spec)?;
+            if args.confirm {
+                lines.extend(book.apply_add(entry)?);
+            } else {
+                lines.push(format!(
+                    "Add plan: record {} in profile {:?}",
+                    entry.line(),
+                    profile
+                ));
+                lines.push("plan only: re-run with --confirm to record the entry".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::autocorrect::save_autocorrect(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded autocorrect at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: autocorrect refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -1277,6 +1463,12 @@ fn main() {
     }
     if args.pdf_options.is_some() {
         std::process::exit(run_pdf_options(&args));
+    }
+    if args.figures_index.is_some() {
+        std::process::exit(run_figures_index(&args));
+    }
+    if args.autocorrect.is_some() {
+        std::process::exit(run_autocorrect(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -1672,6 +1864,18 @@ fn main() {
         // options over the labelled demo options.
         app.mode = AppMode::Writer;
         app.begin_pdf_options();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("figures-index") {
+        // Screenshot QA (Leap-39): Writer table of figures
+        // + index over the labelled demo captions/terms.
+        app.mode = AppMode::Writer;
+        app.begin_figures_index();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("autocorrect") {
+        // Screenshot QA (Leap-39): Writer autocorrect /
+        // autotext manager over the labelled demo entries.
+        app.mode = AppMode::Writer;
+        app.begin_autocorrect();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

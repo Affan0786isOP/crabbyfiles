@@ -145,6 +145,15 @@ pub mod compat;
 pub use compat::{
     compat_path, load_compat, save_compat, AppRequirements, CompatBook, DeviceProfile,
 };
+pub mod editorial;
+pub use editorial::{
+    editorial_path, load_editorial, save_editorial, Collection, CollectionState, EditorialBook,
+};
+pub mod parental;
+pub use parental::{
+    load_parental, parental_path, save_parental, AppRating, Approval, ApprovalState, FamilyProfile,
+    ParentalBook,
+};
 pub mod detail_media;
 pub use detail_media::{
     app_detail_path, load_app_detail, save_app_detail, AppDetail, MediaItem, MediaKind,

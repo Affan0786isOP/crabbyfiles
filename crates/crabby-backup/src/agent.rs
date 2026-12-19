@@ -2728,6 +2728,34 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "restore_remap_plan",
+                "Alternate-location restore plan for a job (recorded path remapping rules, mapped/unmapped files, collisions); plan only, nothing restored, copied or overwritten and the alternate location is not probed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_remap_record",
+                "Record an alternate-location restore plan (exact name, snapshot, remap rules and recorded files) in the job directory; records only, nothing is restored",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_deps_order",
+                "Backup job dependency order plan for a job directory (waves, exclusive groups, critical path, blocked jobs); plan only, nothing scheduled or run and the daemon does not enforce it yet",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_deps_record",
+                "Record one job node (name:deps:group:minutes:enabled) in the job directory dependency graph; cycles and duplicates refuse, nothing is scheduled or run",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3511,6 +3539,112 @@ impl AgentApi {
             true,
             "set recorded only; no job created, no backup ran",
         );
+        Ok(lines)
+    }
+
+    /// Alternate-location restore plan (Leap-39). Read-only;
+    /// empty `name` lists recorded plans.
+    pub fn restore_remap_plan(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("restore_remap_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_restore_remap(&job.job_dir())?.unwrap_or_default();
+        let lines = if name.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.plan_for(name)?
+        };
+        self.log(
+            now,
+            "restore_remap_plan",
+            format!("read restore remap plans for job {job_id}"),
+            true,
+            "plan only; nothing restored, copied or overwritten",
+        );
+        Ok(lines)
+    }
+
+    /// Record an alternate-location restore plan (Leap-39;
+    /// control + confirmation). Records only.
+    pub fn restore_remap_record(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        snapshot: &str,
+        rules: &str,
+        files: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("restore_remap_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let plan = crate::RestoreRemapPlan::parse_spec(name, snapshot, rules, files)?;
+        let mut book = crate::load_restore_remap(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(plan)?;
+        crate::save_restore_remap(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save restore remap plans: {e}"))?;
+        self.log(
+            now,
+            "restore_remap_record",
+            format!("recorded restore remap plan {name:?} for job {job_id}"),
+            true,
+            "plan recorded only; nothing restored",
+        );
+        Ok(vec![
+            format!("Recorded {line}"),
+            book.summary(),
+            "Plan only: nothing was restored, copied or overwritten.".into(),
+        ])
+    }
+
+    /// Job dependency order plan (Leap-39). Read-only.
+    pub fn job_deps_order(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("job_deps_order", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_deps(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "job_deps_order",
+            format!("read job dependency order for job {job_id}"),
+            true,
+            "plan only; nothing scheduled or run",
+        );
+        Ok(lines)
+    }
+
+    /// Record one job node (Leap-39; control +
+    /// confirmation). Cycles/duplicates refuse.
+    pub fn job_deps_record(
+        &mut self,
+        job_id: &str,
+        node_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_deps_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let node = crate::DepJobNode::parse_spec(node_spec)?;
+        let mut book = crate::load_job_deps(&job.job_dir())?.unwrap_or_default();
+        let line = book.record(node)?;
+        crate::save_job_deps(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job deps: {e}"))?;
+        self.log(
+            now,
+            "job_deps_record",
+            format!("recorded job node for job {job_id}: {line}"),
+            true,
+            "graph recorded only; nothing scheduled or run",
+        );
+        let mut lines = vec![format!("Recorded {line}"), book.summary()];
+        match book.order_plan() {
+            Ok(plan) => lines.extend(plan),
+            Err(e) => lines.push(format!("Order plan refused: {e}")),
+        }
         Ok(lines)
     }
 

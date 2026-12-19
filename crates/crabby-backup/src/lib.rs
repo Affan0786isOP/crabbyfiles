@@ -260,8 +260,10 @@ pub use signing::{
     SIGNATURE_NAME,
 };
 pub mod backup_set;
+pub mod job_deps;
 pub mod job_templates;
 pub mod recovery_kit;
+pub mod restore_remap;
 pub mod shared_store;
 pub mod target_health;
 pub mod timeline;
@@ -273,6 +275,9 @@ pub use backup_set::{
     backup_sets_path, load_backup_sets, save_backup_sets, BackupSet, BackupSets, ConflictStrategy,
     SetJob,
 };
+pub use job_deps::{
+    job_deps_path, load_job_deps, save_job_deps, JobDepsBook, JobNode as DepJobNode,
+};
 pub use job_templates::{
     job_templates_path, load_job_templates, save_job_templates, JobTemplate, JobTemplates,
 };
@@ -282,6 +287,11 @@ pub use planning::{
 };
 pub use recovery_kit::{
     kit_path, load_kit, save_kit, validate_fingerprint, EscrowChoice, RecoveryKitPlan,
+};
+pub use restore_remap::{
+    load_restore_remap, restore_remap_path, save_restore_remap,
+    ConflictStrategy as RemapConflictStrategy, RemapRule, RestoreFile, RestoreRemapBook,
+    RestoreRemapPlan,
 };
 pub use service::{
     assess_job_local, install_stop_signals, local_schedule_label, new_stop_flag, next_after_local,
@@ -5572,6 +5582,22 @@ pub struct Args {
     pub set_import: Option<String>,
     pub set_strategy: Option<String>,
     pub set_confirm: bool,
+    /// `--restore-remap <dir>` (Leap-39): list recorded
+    /// alternate-location restore plans; with
+    /// `--remap-add name|snapshot|rules|files` record one,
+    /// with `--remap-plan <name>` print the exact plan
+    /// (restores nothing).
+    pub restore_remap: Option<String>,
+    pub remap_add: Option<String>,
+    pub remap_plan: Option<String>,
+    /// `--job-deps <dir>` (Leap-39): print the dependency
+    /// order plan; with `--deps-add <node spec>` record a
+    /// job node, with `--deps-link <job>=<dependency>`
+    /// record one edge (cycles refuse). Runs nothing.
+    pub job_deps: Option<String>,
+    pub deps_add: Option<String>,
+    pub deps_link: Option<String>,
+    pub deps_order: bool,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -5826,6 +5852,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             }
             "--once" => a.once = true,
             "--set-confirm" => a.set_confirm = true,
+            "--deps-order" => a.deps_order = true,
             "--list-jobs" => a.list_jobs = true,
             "--skip-missed" => a.skip_missed = true,
             "--jobs" => {
@@ -6254,7 +6281,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--set-add"
             | "--set-export"
             | "--set-import"
-            | "--set-strategy" => {
+            | "--set-strategy"
+            | "--restore-remap"
+            | "--remap-add"
+            | "--remap-plan"
+            | "--job-deps"
+            | "--deps-add"
+            | "--deps-link" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6289,6 +6322,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--set-export" => a.set_export = Some(v),
                     "--set-import" => a.set_import = Some(v),
                     "--set-strategy" => a.set_strategy = Some(v),
+                    "--restore-remap" => a.restore_remap = Some(v),
+                    "--remap-add" => a.remap_add = Some(v),
+                    "--remap-plan" => a.remap_plan = Some(v),
+                    "--job-deps" => a.job_deps = Some(v),
+                    "--deps-add" => a.deps_add = Some(v),
+                    "--deps-link" => a.deps_link = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6486,6 +6525,35 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(strategy) = &a.set_strategy {
         crate::backup_set::ConflictStrategy::parse(strategy).map_err(BackupError::Invalid)?;
     }
+
+    if a.restore_remap.is_none() && (a.remap_add.is_some() || a.remap_plan.is_some()) {
+        return invalid("--remap-add/--remap-plan need --restore-remap <dir>");
+    }
+    if a.remap_add.is_some() && a.remap_plan.is_some() {
+        return invalid("--remap-add and --remap-plan cannot be combined");
+    }
+    if let Some(spec) = &a.remap_add {
+        let parts: Vec<&str> = spec.splitn(4, '|').collect();
+        if parts.len() != 4 {
+            return invalid("--remap-add wants name|snapshot|rules|files");
+        }
+        crate::restore_remap::RestoreRemapPlan::parse_spec(parts[0], parts[1], parts[2], parts[3])
+            .map_err(BackupError::Invalid)?;
+    }
+    if a.job_deps.is_none() && (a.deps_add.is_some() || a.deps_link.is_some() || a.deps_order) {
+        return invalid("--deps-add/--deps-link/--deps-order need --job-deps <dir>");
+    }
+    if let Some(spec) = &a.deps_add {
+        crate::job_deps::JobNode::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(link) = &a.deps_link {
+        let Some((job, dependency)) = link.split_once('=') else {
+            return invalid("--deps-link wants <job>=<dependency>");
+        };
+        if job.trim().is_empty() || dependency.trim().is_empty() {
+            return invalid("--deps-link wants <job>=<dependency>");
+        }
+    }
     if let Some(spec) = &a.target_record {
         crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
@@ -6591,7 +6659,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6702,6 +6770,31 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    prints the conflict plan, recording
                    only with --set-confirm. Importing
                    creates no job and runs no backup
+  --restore-remap <dir> [--remap-add <spec>]
+                   [--remap-plan <name>]
+                   List recorded alternate-location
+                   restore plans (Leap-39). Spec:
+                   name|snapshot|from>to:conflict;...
+                   |path:bytes;... (conflict skip|
+                   rename|overwrite-plan). --remap-add
+                   records the plan; --remap-plan prints
+                   mapped/unmapped files and collisions.
+                   Plan only: nothing is restored, copied
+                   or overwritten and the alternate
+                   location is not probed
+  --job-deps <dir> [--deps-add <spec>]
+                   [--deps-link <job>=<dependency>]
+                   [--deps-order]
+                   Dependency order plan (Leap-39).
+                   Spec: name:dep,dep:group:minutes:
+                   enabled. --deps-add records a job
+                   node; --deps-link records one edge
+                   (cycles refuse, graph unchanged);
+                   prints waves, exclusive groups,
+                   critical path and blocked jobs.
+                   Plan only: nothing is scheduled or
+                   run and the daemon does not enforce
+                   these dependencies yet
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

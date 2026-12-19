@@ -37,11 +37,13 @@
 //! Honest limits live in `GAPS.md` in this crate.
 
 pub mod agent;
+pub mod autocorrect;
 pub mod bibliography;
 pub mod chart;
 pub mod compare;
 pub mod export;
 pub mod external_links;
+pub mod figures_index;
 pub mod history;
 pub mod i18n;
 pub mod import;

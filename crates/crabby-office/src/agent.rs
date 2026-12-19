@@ -349,6 +349,40 @@ pub enum OfficeAction {
         options: String,
         output: String,
     },
+    /// Leap-39 table of figures + index (read): recorded
+    /// captions/index specs + insert plan for `section`
+    /// (tof|index|both) when given. Mutates/scans nothing.
+    FiguresIndexList {
+        document: String,
+        captions: String,
+        index_entries: String,
+        section: String,
+    },
+    /// Leap-39 table of figures + index (write): record
+    /// the insert of `section` in the recorded model.
+    /// Source file unchanged.
+    FiguresIndexInsert {
+        document: String,
+        captions: String,
+        index_entries: String,
+        section: String,
+    },
+    /// Leap-39 autocorrect (read): recorded entries +
+    /// preview over `text` when given. Edits nothing.
+    AutocorrectList {
+        profile: String,
+        options: String,
+        entries: String,
+        text: String,
+    },
+    /// Leap-39 autocorrect (write): record one `entry`
+    /// spec in the recorded model. Edits no document.
+    AutocorrectAdd {
+        profile: String,
+        options: String,
+        entries: String,
+        entry: String,
+    },
 }
 
 impl OfficeAction {
@@ -375,6 +409,8 @@ impl OfficeAction {
                 | Self::ExternalLinkUpdate { .. }
                 | Self::BibliographyCite { .. }
                 | Self::PdfOptionsSet { .. }
+                | Self::FiguresIndexInsert { .. }
+                | Self::AutocorrectAdd { .. }
         )
     }
 
@@ -427,6 +463,10 @@ impl OfficeAction {
             Self::BibliographyCite { .. } => "writer.bibliography_cite",
             Self::PdfOptionsPlan { .. } => "writer.pdf_options",
             Self::PdfOptionsSet { .. } => "writer.pdf_options_set",
+            Self::FiguresIndexList { .. } => "writer.figures_index",
+            Self::FiguresIndexInsert { .. } => "writer.figures_index_insert",
+            Self::AutocorrectList { .. } => "writer.autocorrect",
+            Self::AutocorrectAdd { .. } => "writer.autocorrect_add",
         }
     }
 }
@@ -1091,6 +1131,79 @@ impl OfficeAgent {
                     "Recorded options: {} (exports nothing; no password accepted or stored)",
                     options.summary()
                 ));
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::FiguresIndexList {
+                document,
+                captions,
+                index_entries,
+                section,
+            } => {
+                bounded(document)?;
+                bounded(captions)?;
+                bounded(index_entries)?;
+                bounded(section)?;
+                let book = crate::figures_index::FiguresIndex::parse_spec(
+                    document,
+                    captions,
+                    index_entries,
+                )?;
+                let mut lines = book.lines(50);
+                if !section.trim().is_empty() {
+                    lines.extend(book.insert_plan(section)?);
+                }
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::FiguresIndexInsert {
+                document,
+                captions,
+                index_entries,
+                section,
+            } => {
+                bounded(document)?;
+                bounded(captions)?;
+                bounded(index_entries)?;
+                bounded(section)?;
+                let mut book = crate::figures_index::FiguresIndex::parse_spec(
+                    document,
+                    captions,
+                    index_entries,
+                )?;
+                let lines = book.apply_insert(section)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::AutocorrectList {
+                profile,
+                options,
+                entries,
+                text,
+            } => {
+                bounded(profile)?;
+                bounded(options)?;
+                bounded(entries)?;
+                bounded(text)?;
+                let book =
+                    crate::autocorrect::AutocorrectBook::parse_spec(profile, options, entries)?;
+                let mut lines = book.lines(50);
+                if !text.is_empty() {
+                    lines.extend(book.preview(text)?);
+                }
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::AutocorrectAdd {
+                profile,
+                options,
+                entries,
+                entry,
+            } => {
+                bounded(profile)?;
+                bounded(options)?;
+                bounded(entries)?;
+                bounded(entry)?;
+                let mut book =
+                    crate::autocorrect::AutocorrectBook::parse_spec(profile, options, entries)?;
+                let entry = crate::autocorrect::AutocorrectEntry::parse_spec(entry)?;
+                let lines = book.apply_add(entry)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

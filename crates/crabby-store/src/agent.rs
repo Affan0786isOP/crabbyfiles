@@ -1045,6 +1045,121 @@ impl AgentApi {
         Ok(vec![format!("Recorded: {line}"), book.summary()])
     }
 
+    /// Editorial collections list / publish plan (Leap-39).
+    /// Read-only; local records only.
+    pub fn editorial_list(&mut self, collection_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("editorial_list", now)?;
+        let book = crate::editorial::load_editorial(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if collection_id.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.publish_plan(collection_id)?
+        };
+        self.log(
+            now,
+            "editorial_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing published",
+        );
+        Ok(lines)
+    }
+
+    /// Record one editorial collection (Leap-39; control +
+    /// confirmation). Local record only.
+    pub fn editorial_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("editorial_record", confirmed, now)?;
+        let (home, _) = self.library_state("editorial_record", now)?;
+        let mut book = crate::editorial::load_editorial(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = book.record(crate::editorial::Collection::parse_spec(spec)?)?;
+        crate::editorial::save_editorial(&home, &book)
+            .map_err(|e| format!("could not save editorial book: {e}"))?;
+        self.log(
+            now,
+            "editorial_record",
+            line.clone(),
+            true,
+            "local record only; nothing published to a server",
+        );
+        Ok(vec![format!("Recorded: {line}"), book.summary()])
+    }
+
+    /// Parental gate check (Leap-39). Read-only; empty
+    /// profile/app lists the recorded book.
+    pub fn parental_check(
+        &mut self,
+        profile: &str,
+        app_id: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("parental_check", now)?;
+        let book = crate::parental::load_parental(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if profile.trim().is_empty() && app_id.trim().is_empty() {
+            book.lines(50)
+        } else if profile.trim().is_empty() || app_id.trim().is_empty() {
+            return Err("refused: parental check needs both profile and app_id".into());
+        } else {
+            book.check(profile, app_id)?
+        };
+        self.log(
+            now,
+            "parental_check",
+            book.summary(),
+            true,
+            "read-only; recorded facts only, nothing installed or bought",
+        );
+        Ok(lines)
+    }
+
+    /// Decide a pending parental approval (Leap-39; control
+    /// + confirmation naming exact profile + app).
+    pub fn parental_approve(
+        &mut self,
+        profile: &str,
+        app_id: &str,
+        decision: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("parental_approve", confirmed, now)?;
+        let (home, _) = self.library_state("parental_approve", now)?;
+        let mut book = crate::parental::load_parental(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_decision(
+            profile,
+            app_id,
+            crate::parental::ApprovalState::parse(decision)?,
+        )?;
+        crate::parental::save_parental(&home, &book)
+            .map_err(|e| format!("could not save parental book: {e}"))?;
+        self.log(
+            now,
+            "parental_approve",
+            format!("decided approval for {profile:?} / {app_id:?}: {decision}"),
+            true,
+            "local gate only; nothing installed or bought",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -2740,6 +2855,42 @@ impl AgentApi {
             mk(
                 "app_compat_record",
                 "Record a device profile or per-app requirements for compatibility checks (recorded facts only; no device is probed, nothing downloaded or installed; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "editorial_list",
+                "Recorded editorial collections (curator, blurb, ordered apps, draft/published/archived) or one collection publish plan; local records only, no store server publishes them (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "editorial_record",
+                "Record one editorial collection (id|title|curator|blurb|apps|featured|state) locally; duplicates and unready published collections refuse, nothing is published to a server (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "parental_check",
+                "Parental age-rating gate check for an exact family profile + app over recorded ratings, blocked categories, purchase gate and approval state; recorded facts only, no age verified, no PIN stored, nothing installed or bought (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "parental_approve",
+                "Decide a pending parental approval request for an exact family profile + app (approved|denied); re-deciding refuses, local gate only, installs and buys nothing (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

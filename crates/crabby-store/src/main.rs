@@ -302,6 +302,20 @@ struct App {
     compat_blocked: Option<String>,
     compat_demo: bool,
     compat_plan_armed: bool,
+    /// Editorial collections dialog (Leap-39): recorded
+    /// curated collections; local only, no server.
+    editorial_dialog: bool,
+    editorial_book: EditorialBook,
+    editorial_blocked: Option<String>,
+    editorial_demo: bool,
+    editorial_plan_armed: bool,
+    /// Parental controls dialog (Leap-39): recorded
+    /// profiles/ratings/approvals; local gate only.
+    parental_dialog: bool,
+    parental_book: ParentalBook,
+    parental_blocked: Option<String>,
+    parental_demo: bool,
+    parental_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -577,6 +591,14 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (CompatBook::default(), Some(e)),
         };
+        let (editorial_book, editorial_blocked) = match load_editorial(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (EditorialBook::default(), Some(e)),
+        };
+        let (parental_book, parental_blocked) = match load_parental(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (ParentalBook::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -679,6 +701,16 @@ impl App {
             compat_blocked,
             compat_demo: false,
             compat_plan_armed: false,
+            editorial_dialog: false,
+            editorial_book,
+            editorial_blocked,
+            editorial_demo: false,
+            editorial_plan_armed: false,
+            parental_dialog: false,
+            parental_book,
+            parental_blocked,
+            parental_demo: false,
+            parental_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1491,6 +1523,83 @@ impl App {
             );
             return;
         }
+
+        if self.editorial_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "editorial-dialog",
+                HitMeta::button(self.t("editorial_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "editorial-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("editorial_title"),
+                    self.editorial_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "editorial-record",
+                HitMeta::button(self.t("editorial_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "editorial-plan",
+                HitMeta::button(self.t("editorial_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "editorial-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.parental_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "parental-dialog",
+                HitMeta::button(self.t("parental_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "parental-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("parental_title"),
+                    self.parental_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "parental-record",
+                HitMeta::button(self.t("parental_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "parental-plan",
+                HitMeta::button(self.t("parental_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "parental-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1934,6 +2043,20 @@ impl App {
                             HitMeta::button(self.t("compat_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_editorial {
+                        self.hits.push_semantic(
+                            btn,
+                            "editorial-open",
+                            HitMeta::button(self.t("editorial_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_parental {
+                        self.hits.push_semantic(
+                            btn,
+                            "parental-open",
+                            HitMeta::button(self.t("parental_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2329,6 +2452,22 @@ impl App {
             }
             "compat-record" => self.compat_record_gui(),
             "compat-plan" => self.compat_plan_gui(),
+            "editorial-open" => self.open_editorial_dialog(),
+            "editorial-close" => {
+                self.editorial_dialog = false;
+                self.editorial_plan_armed = false;
+                self.pending_focus = Some("editorial-open".into());
+            }
+            "editorial-record" => self.editorial_record_gui(),
+            "editorial-plan" => self.editorial_plan_gui(),
+            "parental-open" => self.open_parental_dialog(),
+            "parental-close" => {
+                self.parental_dialog = false;
+                self.parental_plan_armed = false;
+                self.pending_focus = Some("parental-open".into());
+            }
+            "parental-record" => self.parental_record_gui(),
+            "parental-plan" => self.parental_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2446,6 +2585,10 @@ impl App {
                     self.activate("media-close");
                 } else if self.compat_dialog {
                     self.activate("compat-close");
+                } else if self.editorial_dialog {
+                    self.activate("editorial-close");
+                } else if self.parental_dialog {
+                    self.activate("parental-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -4320,6 +4463,244 @@ impl App {
         self.open_compat_dialog();
         self.status =
             "Demo compat preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_editorial_dialog(&mut self) {
+        self.editorial_dialog = true;
+        self.editorial_plan_armed = false;
+        self.status = self.t("editorial_status").to_string();
+        self.pending_focus = Some("editorial-record".into());
+    }
+
+    fn editorial_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("editorial_note").to_string()];
+        if let Some(blocked) = &self.editorial_blocked {
+            lines.push(format!(
+                "Editorial file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.editorial_book.lines(6));
+        lines
+    }
+
+    /// Add the selected app to the local "field-work"
+    /// draft, creating that draft first when absent.
+    /// Demo refuses; nothing is published.
+    fn editorial_record_gui(&mut self) {
+        if self.editorial_demo {
+            self.status =
+                "Demo editorial preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.editorial_blocked {
+            self.status = format!("Editorial file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if self.editorial_book.get("field-work").is_none() {
+            if let Err(e) = self.editorial_book.record(Collection {
+                id: "field-work".into(),
+                title: "Field work".into(),
+                curator: "Local editor".into(),
+                blurb: String::new(),
+                app_ids: Vec::new(),
+                featured: false,
+                state: CollectionState::Draft,
+            }) {
+                self.status = format!("Editorial refused: {e}");
+                return;
+            }
+        }
+        let selected = self.selected.clone();
+        let result = self
+            .editorial_book
+            .add_app("field-work", &selected)
+            .and_then(|lines| save_editorial(&self.home, &self.editorial_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = format!(
+                    "{} (local draft only; nothing published)",
+                    lines.first().cloned().unwrap_or_default()
+                )
+            }
+            Err(e) => self.status = format!("Editorial refused: {e}"),
+        }
+    }
+
+    /// Two-step publish plan for the first draft (or first
+    /// collection). Demo refuses; plan only.
+    fn editorial_plan_gui(&mut self) {
+        if self.editorial_demo {
+            self.status =
+                "Demo editorial preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.editorial_blocked {
+            self.status = format!("Editorial file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(collection) = self
+            .editorial_book
+            .collections
+            .iter()
+            .find(|c| c.state == CollectionState::Draft)
+            .or_else(|| self.editorial_book.collections.first())
+        else {
+            self.status =
+                "Editorial refused: no collections recorded yet; record one via --editorial-record"
+                    .into();
+            return;
+        };
+        let id = collection.id.clone();
+        if !self.editorial_plan_armed {
+            match self.editorial_book.publish_plan(&id) {
+                Ok(_) => {
+                    self.editorial_plan_armed = true;
+                    self.status = format!(
+                        "Review the publish plan for collection {id:?}, then confirm to show readiness. Local only; nothing is published to a server."
+                    );
+                }
+                Err(e) => self.status = format!("Editorial refused: {e}"),
+            }
+            return;
+        }
+        self.editorial_plan_armed = false;
+        match self.editorial_book.publish_plan(&id) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| l.starts_with("Ready") || l.starts_with("Not ready"))
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Editorial refused: {e}"),
+        }
+    }
+
+    fn seed_editorial_demo(&mut self) {
+        self.persisted = false;
+        self.editorial_demo = true;
+        self.editorial_book = EditorialBook::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_editorial_dialog();
+        self.status =
+            "Demo editorial preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_parental_dialog(&mut self) {
+        self.parental_dialog = true;
+        self.parental_plan_armed = false;
+        self.status = self.t("parental_status").to_string();
+        self.pending_focus = Some("parental-record".into());
+    }
+
+    fn parental_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("parental_note").to_string()];
+        if let Some(blocked) = &self.parental_blocked {
+            lines.push(format!(
+                "Parental file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.parental_book.lines(6));
+        if let Some(profile) = self.parental_book.profiles.first() {
+            if let Ok(check) = self.parental_book.check(&profile.name, &self.selected) {
+                lines.extend(check);
+            }
+        }
+        lines
+    }
+
+    /// Request approval for the selected app under the
+    /// first recorded profile. Demo refuses; a missing
+    /// profile/rating refuses rather than inventing one.
+    fn parental_record_gui(&mut self) {
+        if self.parental_demo {
+            self.status =
+                "Demo parental preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.parental_blocked {
+            self.status = format!("Parental file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(profile) = self.parental_book.profiles.first().map(|p| p.name.clone()) else {
+            self.status =
+                "Parental refused: no family profile recorded; record one via --parental-profile"
+                    .into();
+            return;
+        };
+        let selected = self.selected.clone();
+        let result = self
+            .parental_book
+            .request_approval(&profile, &selected)
+            .and_then(|lines| save_parental(&self.home, &self.parental_book).map(|_| lines));
+        match result {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Parental refused: {e}"),
+        }
+    }
+
+    /// Two-step gate check for the selected app under the
+    /// first recorded profile. Demo refuses.
+    fn parental_plan_gui(&mut self) {
+        if self.parental_demo {
+            self.status =
+                "Demo parental preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.parental_blocked {
+            self.status = format!("Parental file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(profile) = self.parental_book.profiles.first().map(|p| p.name.clone()) else {
+            self.status =
+                "Parental refused: no family profile recorded; record one via --parental-profile"
+                    .into();
+            return;
+        };
+        if !self.parental_plan_armed {
+            match self.parental_book.check(&profile, &self.selected) {
+                Ok(_) => {
+                    self.parental_plan_armed = true;
+                    self.status = format!(
+                        "Review the parental check for {} under profile {profile:?}, then confirm to show the verdict. Recorded facts only; nothing is installed or bought.",
+                        self.selected
+                    );
+                }
+                Err(e) => self.status = format!("Parental refused: {e}"),
+            }
+            return;
+        }
+        self.parental_plan_armed = false;
+        match self.parental_book.check(&profile, &self.selected) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| l.starts_with("Allowed") || l.starts_with("Blocked"))
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Parental refused: {e}"),
+        }
+    }
+
+    fn seed_parental_demo(&mut self) {
+        self.persisted = false;
+        self.parental_demo = true;
+        self.parental_book = ParentalBook::demo();
+        self.selected = "com.example.arena".into();
+        self.view = View::Detail;
+        self.open_parental_dialog();
+        self.status =
+            "Demo parental preview (in-memory only): recording is disabled and nothing persists"
                 .into();
     }
 
@@ -6334,6 +6715,8 @@ struct Layout {
     detail_price: Option<Rect>,
     detail_media: Option<Rect>,
     detail_compat: Option<Rect>,
+    detail_editorial: Option<Rect>,
+    detail_parental: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -6392,6 +6775,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_price = None;
     let mut detail_media = None;
     let mut detail_compat = None;
+    let mut detail_editorial = None;
+    let mut detail_parental = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -6420,6 +6805,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_price = Some(Rect::new(cx + 452.0, top_h() + 250.0, 170.0, 38.0));
         detail_media = Some(Rect::new(cx + 634.0, top_h() + 250.0, 170.0, 38.0));
         detail_compat = Some(Rect::new(cx + 128.0, top_h() + 296.0, 220.0, 38.0));
+        detail_editorial = Some(Rect::new(cx + 360.0, top_h() + 296.0, 220.0, 38.0));
+        detail_parental = Some(Rect::new(cx + 592.0, top_h() + 296.0, 212.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -6504,6 +6891,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_price,
         detail_media,
         detail_compat,
+        detail_editorial,
+        detail_parental,
         check_updates,
         updates_btn,
         channel_btn,
@@ -6813,6 +7202,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.compat_dialog {
         draw_compat_dialog(app, text, &mut p, w, h);
+    }
+    if app.editorial_dialog {
+        draw_editorial_dialog(app, text, &mut p, w, h);
+    }
+    if app.parental_dialog {
+        draw_parental_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -7391,6 +7786,42 @@ fn draw_compat_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("compat_record"), false),
             (app.t("compat_plan"), app.compat_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_editorial_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "editorial_title",
+        "editorial_note",
+        &app.editorial_lines(),
+        [
+            (app.t("editorial_record"), false),
+            (app.t("editorial_plan"), app.editorial_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_parental_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "parental_title",
+        "parental_note",
+        &app.parental_lines(),
+        [
+            (app.t("parental_record"), false),
+            (app.t("parental_plan"), app.parental_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -8402,6 +8833,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_compat {
         draw_button(p, text, app, btn, app.t("compat_open"), false);
     }
+    if let Some(btn) = lay.detail_editorial {
+        draw_button(p, text, app, btn, app.t("editorial_open"), false);
+    }
+    if let Some(btn) = lay.detail_parental {
+        draw_button(p, text, app, btn, app.t("parental_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -8624,7 +9061,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -8743,6 +9180,47 @@ Usage:
   crabby-store --compat-check <app-id> [--home <dir>]
                (exact verdict with blockers named;
                check only, downloads/installs nothing)
+  crabby-store --editorial [--home <dir>]
+               (Leap-39 recorded editorial collections;
+               local only, no store server publishes
+               them, nothing featured to anyone else)
+  crabby-store --editorial-record <spec> [--home <dir>]
+               (record id|title|curator|blurb|apps|
+               featured|state; duplicates and unready
+               published collections refuse)
+  crabby-store --editorial-add <collection-id>
+               --app-id <id> [--home <dir>]
+               (add an app to a draft collection)
+  crabby-store --editorial-transition <collection-id>
+               --state draft|published|archived
+               [--confirm] [--home <dir>]
+               (two-step state change; --confirm
+               records it locally, publishes nothing
+               to a server)
+  crabby-store --editorial-plan <collection-id>
+               [--home <dir>] (publish readiness plan)
+  crabby-store --parental [--home <dir>]
+               (Leap-39 recorded family profiles, age
+               ratings and approvals; local gate only,
+               no age verification or PIN stored)
+  crabby-store --parental-profile <spec> [--home <dir>]
+               (record name|max_age|allow_purchases|
+               require_approval|blocked,blocked)
+  crabby-store --parental-rating <spec> [--home <dir>]
+               (record app_id|min_age|categories|
+               descriptors|paid)
+  crabby-store --parental-check <profile>:<app-id>
+               [--home <dir>] (exact gate verdict with
+               every blocker named; installs/buys
+               nothing)
+  crabby-store --parental-request <profile>:<app-id>
+               [--home <dir>] (record a pending
+               approval request; nobody notified)
+  crabby-store --parental-approve <profile>:<app-id>
+               --decision approved|denied [--confirm]
+               [--home <dir>] (two-step decision;
+               --confirm records it, re-deciding
+               refuses)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -10524,6 +11002,138 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+
+        if has("--editorial")
+            || has("--editorial-record")
+            || has("--editorial-add")
+            || has("--editorial-transition")
+            || has("--editorial-plan")
+        {
+            // Leap-39: recorded editorial collections;
+            // local only, no store server.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_editorial(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--editorial-record") {
+                let line = book.record(Collection::parse_spec(spec)?)?;
+                save_editorial(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(collection_id) = arg_value(args, "--editorial-add") {
+                let app_id =
+                    arg_value(args, "--app-id").ok_or("--editorial-add needs --app-id <id>")?;
+                for line in book.add_app(collection_id, app_id)? {
+                    println!("{line}");
+                }
+                save_editorial(&home, &book)?;
+            }
+            if let Some(collection_id) = arg_value(args, "--editorial-plan") {
+                for line in book.publish_plan(collection_id)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was published");
+                return Ok(());
+            }
+            if let Some(collection_id) = arg_value(args, "--editorial-transition") {
+                let next = CollectionState::parse(
+                    arg_value(args, "--state")
+                        .ok_or("--editorial-transition needs --state draft|published|archived")?,
+                )?;
+                if has("--confirm") {
+                    for line in book.transition(collection_id, next)? {
+                        println!("{line}");
+                    }
+                    save_editorial(&home, &book)?;
+                } else {
+                    for line in book.publish_plan(collection_id)? {
+                        println!("{line}");
+                    }
+                    println!(
+                        "plan only: re-run with --confirm to move {collection_id:?} to {} locally",
+                        next.key()
+                    );
+                    return Ok(());
+                }
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--parental")
+            || has("--parental-profile")
+            || has("--parental-rating")
+            || has("--parental-check")
+            || has("--parental-request")
+            || has("--parental-approve")
+        {
+            // Leap-39: parental controls / age-rating gate
+            // over recorded facts; local only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_parental(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--parental-profile") {
+                let line = book.record_profile(FamilyProfile::parse_spec(spec)?)?;
+                save_parental(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(spec) = arg_value(args, "--parental-rating") {
+                let line = book.record_rating(AppRating::parse_spec(spec)?)?;
+                save_parental(&home, &book)?;
+                println!("recorded {line}");
+            }
+            let pair = |flag: &str| -> Result<Option<(String, String)>, String> {
+                match arg_value(args, flag) {
+                    Some(value) => {
+                        let (profile, app_id) = value
+                            .split_once(':')
+                            .ok_or_else(|| format!("{flag} wants <profile>:<app-id>"))?;
+                        Ok(Some((profile.to_string(), app_id.to_string())))
+                    }
+                    None => Ok(None),
+                }
+            };
+            if let Some((profile, app_id)) = pair("--parental-request")? {
+                for line in book.request_approval(&profile, &app_id)? {
+                    println!("{line}");
+                }
+                save_parental(&home, &book)?;
+            }
+            if let Some((profile, app_id)) = pair("--parental-approve")? {
+                let decision = ApprovalState::parse(
+                    arg_value(args, "--decision")
+                        .ok_or("--parental-approve needs --decision approved|denied")?,
+                )?;
+                if has("--confirm") {
+                    for line in book.apply_decision(&profile, &app_id, decision)? {
+                        println!("{line}");
+                    }
+                    save_parental(&home, &book)?;
+                } else {
+                    for line in book.check(&profile, &app_id)? {
+                        println!("{line}");
+                    }
+                    println!(
+                        "plan only: re-run with --confirm to decide {profile:?} / {app_id:?} as {}",
+                        decision.key()
+                    );
+                    return Ok(());
+                }
+            }
+            if let Some((profile, app_id)) = pair("--parental-check")? {
+                for line in book.check(&profile, &app_id)? {
+                    println!("{line}");
+                }
+                println!("check only: nothing was installed or bought");
+                return Ok(());
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -11109,6 +11719,17 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--compat-device",
         "--compat-require",
         "--compat-check",
+        "--editorial",
+        "--editorial-record",
+        "--editorial-add",
+        "--editorial-transition",
+        "--editorial-plan",
+        "--parental",
+        "--parental-profile",
+        "--parental-rating",
+        "--parental-check",
+        "--parental-request",
+        "--parental-approve",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -11197,6 +11818,8 @@ fn main() {
                     Some("price") => View::Detail,
                     Some("media") => View::Detail,
                     Some("compat") => View::Detail,
+                    Some("editorial") => View::Detail,
+                    Some("parental") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -11395,6 +12018,16 @@ fn main() {
         // Labeled demo fixture with the compat dialog up;
         // recording refuses, nothing persists.
         app.seed_compat_demo();
+    }
+    if args.iter().any(|a| a == "editorial") {
+        // Labeled demo fixture with the editorial dialog
+        // up; recording refuses, nothing persists.
+        app.seed_editorial_demo();
+    }
+    if args.iter().any(|a| a == "parental") {
+        // Labeled demo fixture with the parental dialog
+        // up; recording refuses, nothing persists.
+        app.seed_parental_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -13368,6 +14001,54 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap39_editorial_and_parental_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap39-editorial-parental");
+        app.seed_editorial_demo();
+        assert!(app.editorial_dialog);
+        assert_eq!(app.editorial_book.collections.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"editorial-dialog"), "{ids:?}");
+        assert!(ids.contains(&"editorial-plan"), "{ids:?}");
+        app.activate("editorial-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!editorial_path(&dir).exists());
+        app.activate("editorial-close");
+        assert!(!app.editorial_dialog);
+        // Real publish plan over recorded facts: two-step.
+        app.editorial_demo = false;
+        app.editorial_book = EditorialBook::demo();
+        app.editorial_plan_gui();
+        assert!(app.editorial_plan_armed);
+        app.editorial_plan_gui();
+        assert!(app.status.contains("Not ready"), "{}", app.status);
+        assert!(!editorial_path(&dir).exists());
+
+        app.seed_parental_demo();
+        assert!(app.parental_dialog);
+        assert_eq!(app.parental_book.profiles.len(), 1);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"parental-dialog"), "{ids:?}");
+        assert!(ids.contains(&"parental-plan"), "{ids:?}");
+        app.activate("parental-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!parental_path(&dir).exists());
+        app.activate("parental-close");
+        assert!(!app.parental_dialog);
+        // Real gate check: arena is blocked for Family.
+        app.parental_demo = false;
+        app.parental_book = ParentalBook::demo();
+        app.selected = "com.example.arena".into();
+        app.parental_plan_gui();
+        assert!(app.parental_plan_armed);
+        app.parental_plan_gui();
+        assert!(app.status.contains("Blocked:"), "{}", app.status);
+        assert!(!parental_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

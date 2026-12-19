@@ -10,10 +10,12 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::autocorrect::{AutocorrectBook, AutocorrectEntry};
 use crate::bibliography::Bibliography;
 use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::external_links::ExternalLinks;
+use crate::figures_index::FiguresIndex;
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::inspector::{DocumentInspector, InspectorCategory};
@@ -212,6 +214,14 @@ pub struct OfficeApp {
     /// tagged/font plans. Demo refuses to record.
     pub pdf_options_panel: Option<PdfOptions>,
     pub pdf_options_pending_record: bool,
+    /// Writer table of figures + index (Leap-39): recorded
+    /// captions/terms + insert plan. Demo refuses apply.
+    pub figures_panel: Option<FiguresIndex>,
+    pub figures_pending_insert: bool,
+    /// Writer autocorrect / autotext (Leap-39): recorded
+    /// entries + preview. Demo refuses to add.
+    pub autocorrect_panel: Option<AutocorrectBook>,
+    pub autocorrect_pending_add: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -314,6 +324,10 @@ impl OfficeApp {
             bibliography_pending_cite: false,
             pdf_options_panel: None,
             pdf_options_pending_record: false,
+            figures_panel: None,
+            figures_pending_insert: false,
+            autocorrect_panel: None,
+            autocorrect_pending_add: false,
         }
     }
 
@@ -713,6 +727,12 @@ impl OfficeApp {
         } else if self.pdf_options_panel.take().is_some() {
             self.pdf_options_pending_record = false;
             self.status = "PDF export options closed. Nothing exported.".into();
+        } else if self.figures_panel.take().is_some() {
+            self.figures_pending_insert = false;
+            self.status = "Table of figures + index closed. Document unchanged.".into();
+        } else if self.autocorrect_panel.take().is_some() {
+            self.autocorrect_pending_add = false;
+            self.status = "Autocorrect closed. Document unchanged.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -1973,6 +1993,143 @@ impl OfficeApp {
         );
     }
 
+    /// Writer Insert > Figures (Leap-39): table of figures
+    /// + index over the shared model. Seeds the labelled
+    /// demo captions/terms; real ones arrive via CLI/agent.
+    pub fn begin_figures_index(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("figures.none").into();
+            return;
+        }
+        self.figures_panel = Some(FiguresIndex::demo());
+        self.figures_pending_insert = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("figures.title"),
+            if self.demo {
+                "(demo captions)"
+            } else {
+                "(demo captions; CLI/agent for real captions)"
+            }
+        );
+    }
+
+    pub fn figures_lines(&self) -> Vec<String> {
+        match &self.figures_panel {
+            Some(book) => book.lines(8),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step insert of both sections into the model.
+    /// Demo refuses and persists/applies nothing.
+    pub fn apply_figures_insert(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo figures/index preview (in-memory only): inserting is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.figures_panel else {
+            return;
+        };
+        if !self.figures_pending_insert {
+            match book.insert_plan("both") {
+                Ok(plan) => {
+                    self.figures_pending_insert = true;
+                    self.status = format!(
+                        "Review: {} Then confirm.",
+                        plan.iter()
+                            .filter(|l| l.starts_with("Insert plan:"))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    );
+                }
+                Err(e) => self.status = format!("Figures/index refused: {e}"),
+            }
+            return;
+        }
+        self.figures_pending_insert = false;
+        match book.apply_insert("both") {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Figures/index refused: {e}"),
+        }
+    }
+
+    /// Writer Proofing > Autocorrect (Leap-39): recorded
+    /// entries over the shared model. Seeds labelled demo
+    /// entries; real ones arrive via the CLI/agent.
+    pub fn begin_autocorrect(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("autocorrect.none").into();
+            return;
+        }
+        self.autocorrect_panel = Some(AutocorrectBook::demo());
+        self.autocorrect_pending_add = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("autocorrect.title"),
+            if self.demo {
+                "(demo entries)"
+            } else {
+                "(demo entries; CLI/agent for real entries)"
+            }
+        );
+    }
+
+    pub fn autocorrect_lines(&self) -> Vec<String> {
+        match &self.autocorrect_panel {
+            Some(book) => {
+                let mut lines = book.lines(6);
+                if let Ok(preview) = book.preview("teh field report is ready. sig") {
+                    lines.extend(preview.into_iter().take(3));
+                }
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step add of a fixed example entry. Demo refuses
+    /// and persists/applies nothing; a duplicate refuses.
+    pub fn apply_autocorrect_add(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo autocorrect preview (in-memory only): adding is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.autocorrect_panel else {
+            return;
+        };
+        let entry = match AutocorrectEntry::parse_spec("crabby>CrabbyFiles:abbreviation:yes:0") {
+            Ok(entry) => entry,
+            Err(e) => {
+                self.status = format!("Autocorrect refused: {e}");
+                return;
+            }
+        };
+        if !self.autocorrect_pending_add {
+            self.autocorrect_pending_add = true;
+            self.status = format!(
+                "Review: record {} in profile {:?}. Then confirm.",
+                entry.line(),
+                book.profile
+            );
+            return;
+        }
+        self.autocorrect_pending_add = false;
+        match book.apply_add(entry) {
+            Ok(lines) => {
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Autocorrect refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -2784,6 +2941,15 @@ impl OfficeApp {
         {
             return;
         }
+        if self.figures_panel.is_some() && !matches!(id, "act:figures-close" | "act:figures-insert")
+        {
+            return;
+        }
+        if self.autocorrect_panel.is_some()
+            && !matches!(id, "act:autocorrect-close" | "act:autocorrect-add")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -3320,6 +3486,12 @@ impl OfficeApp {
             (AppMode::Writer, "pdf-options") => self.begin_pdf_options(),
             (_, "pdfoptions-close") => self.escape(),
             (_, "pdfoptions-record") => self.apply_pdf_options_record(),
+            (AppMode::Writer, "figures-index") => self.begin_figures_index(),
+            (_, "figures-close") => self.escape(),
+            (_, "figures-insert") => self.apply_figures_insert(),
+            (AppMode::Writer, "autocorrect") => self.begin_autocorrect(),
+            (_, "autocorrect-close") => self.escape(),
+            (_, "autocorrect-add") => self.apply_autocorrect_add(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -3544,6 +3716,8 @@ impl OfficeApp {
             || self.links_panel.is_some()
             || self.bibliography_panel.is_some()
             || self.pdf_options_panel.is_some()
+            || self.figures_panel.is_some()
+            || self.autocorrect_panel.is_some()
         {
             return;
         }
@@ -3641,6 +3815,8 @@ impl OfficeApp {
             || self.links_panel.is_some()
             || self.bibliography_panel.is_some()
             || self.pdf_options_panel.is_some()
+            || self.figures_panel.is_some()
+            || self.autocorrect_panel.is_some()
         {
             return;
         }
@@ -4067,6 +4243,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:heading", "Heading", "heading"),
                     b("act:contents", "Contents", "contents"),
                     b("act:live-contents", "Live contents", "contents"),
+                    b("act:figures-index", "Figures", "contents"),
                 ],
             },
             RibbonGroup {
@@ -4074,6 +4251,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
+                    b("act:autocorrect", "Correct", "lint"),
                 ],
             },
         ],
@@ -8899,6 +9077,72 @@ fn draw_pdf_options_overlay(
     );
 }
 
+fn draw_figures_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.figures_panel.is_none() {
+        return;
+    }
+    let lines = app.figures_lines();
+    let insert = app.locale.t("figures.insert").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "figures.title",
+        "figures.note",
+        &lines,
+        "figures-summary",
+        &[
+            ("act:figures-insert", &insert),
+            ("act:figures-close", "Close"),
+        ],
+    );
+}
+
+fn draw_autocorrect_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.autocorrect_panel.is_none() {
+        return;
+    }
+    let lines = app.autocorrect_lines();
+    let add = app.locale.t("autocorrect.add").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "autocorrect.title",
+        "autocorrect.note",
+        &lines,
+        "autocorrect-summary",
+        &[
+            ("act:autocorrect-add", &add),
+            ("act:autocorrect-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -9103,6 +9347,8 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_links_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_bibliography_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_pdf_options_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_figures_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_autocorrect_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -9331,6 +9577,48 @@ mod tests {
         assert!(real.pdf_options_pending_record);
         real.apply_pdf_options_record();
         assert!(real.status.contains("Recorded options"), "{}", real.status);
+    }
+
+    #[test]
+    fn leap39_figures_and_autocorrect_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:figures-index");
+        assert!(app.figures_panel.is_some());
+        assert!(app
+            .figures_lines()
+            .join("\n")
+            .contains("Figure 1: Survey area overview"));
+        app.activate("act:figures-insert");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!app.figures_panel.as_ref().unwrap().inserted_tof);
+        app.activate("act:figures-close");
+        assert!(app.figures_panel.is_none());
+        app.activate("act:autocorrect");
+        assert!(app.autocorrect_panel.is_some());
+        assert!(app.autocorrect_lines().join("\n").contains("Preview:"));
+        app.activate("act:autocorrect-add");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("act:autocorrect-close");
+        assert!(app.autocorrect_panel.is_none());
+        // Real app: two-step insert + add apply to the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_figures_index();
+        real.apply_figures_insert();
+        assert!(real.figures_pending_insert);
+        real.apply_figures_insert();
+        assert!(real.figures_panel.as_ref().unwrap().inserted_tof);
+        assert!(real.figures_panel.as_ref().unwrap().inserted_index);
+        real.escape();
+        real.begin_autocorrect();
+        real.apply_autocorrect_add();
+        assert!(real.autocorrect_pending_add);
+        real.apply_autocorrect_add();
+        assert!(real
+            .autocorrect_panel
+            .as_ref()
+            .unwrap()
+            .get("crabby")
+            .is_some());
     }
 
     #[test]

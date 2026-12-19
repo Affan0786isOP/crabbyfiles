@@ -696,3 +696,16 @@ Recorded facts only: no device is probed, no store server
 backs the requirements, and checking downloads and
 installs nothing (the verified-install disk preflight
 still runs before any download).
+
+Editorial collections (draft/published/archived lifecycle,
+publish readiness) live in `editorial.txt` and parental
+controls / age ratings (family profiles, per-app ratings,
+approval decisions, named blockers) in `parental.txt`
+(both strict atomic 0600) behind the detail-view dialogs,
+CLI `--editorial*` / `--parental*`, and bus
+`store.editorial_list` + `store.editorial_record` +
+`store.parental_check` + `store.parental_approve`.
+Recorded facts only: no store server publishes or
+features collections, no age or identity is verified, no
+PIN exists in the model, and checking installs and buys
+nothing.

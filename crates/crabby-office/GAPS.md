@@ -830,3 +830,13 @@ What does **not** exist — no compatibility is claimed:
   never claimed as written. Password protection refuses
   (no secret accepted). The GUI panels seed labelled demo
   data (real sources/options arrive via CLI/agent).
+
+- Leap-39 table of figures + index and autocorrect/
+  autotext are recorded models (0600 sidecars): the
+  importer does not yet extract caption/index fields or
+  autocorrect entries from OOXML/ODF packages, inserting
+  records the plan in the model only (source file
+  unchanged, nothing scanned or paginated), and the
+  autocorrect preview edits no document and learns
+  nothing automatically. The GUI panels seed labelled
+  demo data (real captions/entries arrive via CLI/agent).

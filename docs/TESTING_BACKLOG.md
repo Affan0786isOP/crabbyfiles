@@ -2340,6 +2340,71 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-39 figures-index/autocorrect/restore-remap/job-deps/editorial/parental (2026-12-19, chief/bos-next24)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 302 lib + 27 bin passed;
+      crabby-office 276 lib + 3 bin passed; crabby-store
+      235 lib + 38 bin passed; crabby-agent catalog pin
+      838 measured (826 base dae2d618 + 12 Leap-39 verbs).
+      New tests: figures_index 3 + autocorrect 3 + office
+      GUI 1, restore_remap 3 + job_deps 3 + backup GUI 1,
+      editorial 3 + parental 3 + store GUI 1, run once in
+      the scoped suites; after screenshot-driven visual
+      fixes (ribbon label, health-dialog line fit) the two
+      affected GUI tests were re-run once each and passed.
+      Light/Dark/Glass renders visually read (15):
+      office-figures-index, office-autocorrect,
+      backup-restore-remap (health dialog showing both
+      remap and job-deps sections), store-editorial,
+      store-parental trios (Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2298
+      (Backup 96, Office 111, Store 93).
+      CLI smoke: office --figures-index report + insert
+      plan, --confirm record, token-caption refusal
+      (exit 2), figures-index.txt 0600; --autocorrect
+      preview naming 3 changes, add plan, duplicate-
+      trigger refusal (exit 2), autocorrect.txt 0600;
+      backup --restore-remap add + exact plan (mapped/
+      unmapped named), self-map refusal (exit 2),
+      restore-remap.txt 0600; --job-deps add/link/order
+      waves + critical path, cycle-link refusal (exit 2),
+      job-deps.txt 0600; store --editorial-record +
+      publish plan, published->draft refusal,
+      editorial.txt 0600; --parental-profile/-rating
+      records, 4-blocker check, request + denied
+      decision, re-decide refusal, parental.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      8 Leap-39 p1 BOS verbs are present on both sides
+      (office figures/autocorrect verbs are in the main
+      catalog).
+- [ ] Office figures/index + autocorrect: OOXML/ODF
+      caption/index-field extraction and autocorrect
+      interop, real caption/entry sources in the GUI
+      (demo today); live-host bus grants for
+      writer_figures_index* and writer_autocorrect*;
+      real pointer/screen reader/high-DPI,
+      native-speaker review of es/fr/de
+- [ ] Backup remap + job deps: real alternate-location
+      restore execution with conflict handling, daemon/
+      service enforcement of dependency order, real
+      targets/restores on Windows/macOS/Linux; live-host
+      bus grant/confirmation for restore_remap_record and
+      job_deps_record; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store editorial + parental: production Store
+      server/signing/checkout, real editorial publishing/
+      featuring, real age/identity verification and family
+      account backend (recorded facts only today);
+      live-host bus grants; real pointer/screen reader/
+      high-DPI, native review
+
 ## Backup + Office + Store Leap-38 bibliography/pdf-options/backup-sets/compat (2026-12-19, chief/bos-next23)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 296 lib + 26 bin passed;

@@ -595,6 +595,16 @@ struct App {
     /// set; demo refuses.
     set_pending: bool,
     set_note: String,
+    /// Alternate-location restore (Leap-39) in the health
+    /// dialog: two-step record of a remap plan for the
+    /// selected job; demo refuses, restores nothing.
+    remap_pending: bool,
+    remap_note: String,
+    /// Job dependency order (Leap-39) in the health
+    /// dialog: two-step record of the selected job as a
+    /// graph node; demo refuses, runs nothing.
+    deps_pending: bool,
+    deps_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -721,6 +731,10 @@ impl App {
             template_note: String::new(),
             set_pending: false,
             set_note: String::new(),
+            remap_pending: false,
+            remap_note: String::new(),
+            deps_pending: false,
+            deps_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1845,6 +1859,16 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.set_export", &[])),
             );
             self.hits.push_semantic(
+                health_remap_rect(d),
+                "health-remap-record",
+                HitMeta::button(tr(&self.locale, "health.remap_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_deps_rect(d),
+                "health-deps-record",
+                HitMeta::button(tr(&self.locale, "health.deps_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2251,11 +2275,15 @@ impl App {
                 self.target_pending = false;
                 self.template_pending = false;
                 self.set_pending = false;
+                self.remap_pending = false;
+                self.deps_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
             "health-template-clone" => self.template_clone_action(),
             "health-set-export" => self.set_export_action(),
+            "health-remap-record" => self.remap_record_action(),
+            "health-deps-record" => self.deps_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -4386,6 +4414,187 @@ impl App {
         }
     }
 
+    /// Leap-39 alternate-location restore lines for the
+    /// health dialog: demo fixture when demo, recorded book
+    /// beside the selected job otherwise.
+    fn remap_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.remap_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.remap_demo", &[]));
+            let book = RestoreRemapBook::demo();
+            if let Some(plan) = book.plans.first() {
+                lines.push(plan.line());
+            }
+        } else {
+            let job = self.selected_job();
+            match load_restore_remap(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No alternate-location plans recorded for job {} yet; recording stores a remap plan only and restores nothing.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Restore-remap file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.remap_note.is_empty() {
+            lines.push(self.remap_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-39: two-step record of an alternate-location
+    /// plan for the selected job (destination remapped to a
+    /// sibling alternate folder, sources as recorded files).
+    /// Demo refuses; nothing is restored.
+    fn remap_record_action(&mut self) {
+        if !self.real {
+            self.remap_note =
+                "Demo restore-remap preview (in-memory only): recording is disabled and nothing persists or is restored."
+                    .into();
+            self.status = self.remap_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_restore_remap(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.remap_note = format!("Restore-remap file refused ({e}); not overwriting it.");
+                self.status = self.remap_note.clone();
+                return;
+            }
+        };
+        let destination = job.destination.display().to_string();
+        let plan = RestoreRemapPlan {
+            name: format!("{} alternate", job.name),
+            snapshot: "latest recorded".into(),
+            rules: vec![RemapRule {
+                from_prefix: destination.clone(),
+                to_prefix: format!("{destination}-alternate"),
+                conflict: RemapConflictStrategy::Rename,
+            }],
+            files: job
+                .sources
+                .iter()
+                .map(|s| RestoreFile {
+                    path: s.display().to_string(),
+                    bytes: 0,
+                })
+                .collect(),
+        };
+        if !self.remap_pending {
+            self.remap_pending = true;
+            self.remap_note = format!(
+                "Review: record plan {:?} mapping {} to {}-alternate ({} recorded source(s), plan only, restores nothing). Then confirm.",
+                plan.name,
+                destination,
+                destination,
+                plan.files.len()
+            );
+            self.status = self.remap_note.clone();
+            return;
+        }
+        self.remap_pending = false;
+        match book
+            .record(plan)
+            .and_then(|line| save_restore_remap(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.remap_note = format!("Recorded {line} (plan only; nothing restored)");
+                self.status = self.remap_note.clone();
+            }
+            Err(e) => {
+                self.remap_note = format!("Restore remap refused: {e}");
+                self.status = self.remap_note.clone();
+            }
+        }
+    }
+
+    /// Leap-39 job dependency lines for the health dialog.
+    fn deps_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.deps_title", &[])];
+        if !self.real {
+            let book = JobDepsBook::demo();
+            lines.push(format!(
+                "{} {} job(s), {} edge(s).",
+                tr(&self.locale, "health.deps_demo", &[]),
+                book.nodes.len(),
+                book.nodes.iter().map(|n| n.depends_on.len()).sum::<usize>()
+            ));
+            if let Ok(plan) = book.order_plan() {
+                if let Some(wave) = plan.iter().find(|l| l.contains("wave 1:")) {
+                    lines.push(wave.trim().to_string());
+                }
+            }
+        } else {
+            let job = self.selected_job();
+            match load_job_deps(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No dependency graph recorded for job {} yet; recording stores its node only and runs nothing.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-deps file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.deps_note.is_empty() {
+            lines.push(self.deps_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-39: two-step record of the selected job as a
+    /// dependency-graph node. Demo refuses; runs nothing.
+    fn deps_record_action(&mut self) {
+        if !self.real {
+            self.deps_note =
+                "Demo job-deps preview (in-memory only): recording is disabled and nothing persists or runs."
+                    .into();
+            self.status = self.deps_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_deps(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.deps_note = format!("Job-deps file refused ({e}); not overwriting it.");
+                self.status = self.deps_note.clone();
+                return;
+            }
+        };
+        let node = DepJobNode {
+            name: job.name.clone(),
+            depends_on: Vec::new(),
+            group: "nightly".into(),
+            est_minutes: 30,
+            enabled: true,
+        };
+        if !self.deps_pending {
+            self.deps_pending = true;
+            self.deps_note = format!(
+                "Review: record job {:?} as a dependency node (group nightly, ~30 min, plan only, runs nothing). Then confirm.",
+                job.name
+            );
+            self.status = self.deps_note.clone();
+            return;
+        }
+        self.deps_pending = false;
+        match book
+            .record(node)
+            .and_then(|line| save_job_deps(&job.job_dir(), &book).map(|_| line))
+        {
+            Ok(line) => {
+                self.deps_note = format!("Recorded {line} (plan only; nothing runs)");
+                self.status = self.deps_note.clone();
+            }
+            Err(e) => {
+                self.deps_note = format!("Job deps refused: {e}");
+                self.status = self.deps_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -4793,6 +5002,8 @@ impl App {
             lines.extend(self.target_health_lines());
             lines.extend(self.template_lines());
             lines.extend(self.set_lines());
+            lines.extend(self.remap_lines());
+            lines.extend(self.deps_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -4875,6 +5086,8 @@ impl App {
         lines.extend(self.target_health_lines());
         lines.extend(self.template_lines());
         lines.extend(self.set_lines());
+        lines.extend(self.remap_lines());
+        lines.extend(self.deps_lines());
         lines
     }
 
@@ -5110,20 +5323,26 @@ fn restore_dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.health_lines();
     let dw = (w - 160.0).min(860.0);
-    let dh = (150.0 + lines.len() as f32 * 20.0).min(h - 40.0);
+    let dh = (198.0 + lines.len() as f32 * 19.0).min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
 fn health_target_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 220.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 220.0, 36.0)
 }
 fn health_template_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 256.0, d.bottom() - 56.0, 220.0, 36.0)
+    Rect::new(d.x() + 256.0, d.bottom() - 104.0, 220.0, 36.0)
 }
 fn health_set_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 488.0, d.bottom() - 56.0, 220.0, 36.0)
+    Rect::new(d.x() + 488.0, d.bottom() - 104.0, 220.0, 36.0)
+}
+fn health_remap_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 220.0, 36.0)
+}
+fn health_deps_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 256.0, d.bottom() - 56.0, 220.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -7231,7 +7450,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     let mut ly = d.y() + 78.0;
     for line in &lines {
-        if ly > d.bottom() - 64.0 {
+        if ly > d.bottom() - 112.0 {
             break;
         }
         text.draw(
@@ -7242,7 +7461,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             13.0,
             pal.text,
         );
-        ly += 20.0;
+        ly += 19.0;
     }
     button(
         app,
@@ -7277,6 +7496,30 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             &tr(&app.locale, "health.set_export", &[]),
             13.5,
             health_set_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_remap_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.remap_record", &[]),
+            13.5,
+            health_remap_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_deps_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.deps_record", &[]),
+            13.5,
+            health_deps_rect(d).width() - 12.0,
         ),
         false,
     );
@@ -7725,6 +7968,8 @@ enum RenderState {
     TargetHealth,
     JobTemplates,
     BackupSets,
+    RestoreRemap,
+    JobDeps,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -7754,6 +7999,8 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "target-health" => Some(RenderState::TargetHealth),
         "job-templates" => Some(RenderState::JobTemplates),
         "backup-sets" => Some(RenderState::BackupSets),
+        "restore-remap" => Some(RenderState::RestoreRemap),
+        "job-deps" => Some(RenderState::JobDeps),
         _ => None,
     }
 }
@@ -7996,6 +8243,21 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         RenderState::BackupSets => {
             // Health dialog: demo fixture backup-set
             // section (labelled) or the recorded book.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::RestoreRemap | RenderState::JobDeps => {
+            // Health dialog: demo fixture alternate-location
+            // + dependency sections (labelled) or the
+            // recorded books.
             if !app.real {
                 let last = list_snapshots(&App::demo_job())
                     .last()
@@ -9423,6 +9685,115 @@ fn main() {
                 Err(e) => {
                     eprintln!("crabby-backup: {e}");
                     std::process::exit(2);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.restore_remap {
+        // Leap-39: recorded alternate-location restore
+        // plans list / add / exact plan (restores nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_restore_remap(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.remap_add {
+            let parts: Vec<&str> = spec.splitn(4, '|').collect();
+            let plan = RestoreRemapPlan::parse_spec(parts[0], parts[1], parts[2], parts[3])
+                .unwrap_or_else(|e| {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                });
+            match book.record(plan) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_restore_remap(dir, &book) {
+                Ok(path) => println!("recorded restore remap plans at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(name) = &args.remap_plan {
+            match book.plan_for(name) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            return;
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_deps {
+        // Leap-39: dependency graph record node / link edge
+        // / order plan (runs nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_deps(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let mut changed = false;
+        if let Some(spec) = &args.deps_add {
+            let node = DepJobNode::parse_spec(spec).unwrap_or_else(|e| {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            });
+            match book.record(node) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if let Some(link) = &args.deps_link {
+            let (job, dependency) = link.split_once('=').expect("validated in parse_args");
+            match book.apply_link(job.trim(), dependency.trim()) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            match save_job_deps(dir, &book) {
+                Ok(path) => println!("recorded job deps at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
                 }
             }
         }
@@ -11123,6 +11494,42 @@ mod gui_wiring_tests {
             parse_render_state("backup-sets"),
             Some(RenderState::BackupSets)
         );
+    }
+
+    #[test]
+    fn leap39_remap_and_deps_health_sections_demo_refuse() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Alternate-location")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Documents to spare drive")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("dependency order")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-remap-record"), "{ids:?}");
+        assert!(ids.contains(&"health-deps-record"), "{ids:?}");
+        app.activate("health-remap-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("health-deps-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("restore-remap"),
+            Some(RenderState::RestoreRemap)
+        );
+        assert_eq!(parse_render_state("job-deps"), Some(RenderState::JobDeps));
     }
 
     #[test]

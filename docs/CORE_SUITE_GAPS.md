@@ -8,6 +8,38 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-39, chief/bos-next24)
+
+- Office: table of figures + index generator (recorded
+  captions/index terms, numbering/page-order/see-also
+  audit, generated ToF + grouped index, exact insert plan)
+  and autocorrect/autotext manager (recorded entries,
+  duplicate/loop audit, named-change preview) — shared
+  model + Writer GUI panels + CLI + bus verbs + i18n.
+  Still open: OOXML/ODF caption/index-field and
+  autocorrect interop, real GUI data sources instead of
+  demo seeds, live-host bus grants, Windows/macOS/
+  high-DPI/screen-reader proof, es/fr/de native review.
+- Backup: alternate-location restore remap plans
+  (longest-prefix rules, conflict strategies, collision/
+  unmapped naming) and job dependency/order graph
+  (cycle refusal, topological waves, blocked/critical-
+  path plan) — health dialog + CLI + bus verbs + i18n.
+  Still open: real alternate-location restore execution,
+  daemon/service enforcement of the dependency graph,
+  real targets/restores, live-host bus grants, hardware/
+  screen-reader proof, native review.
+- Store: editorial collections (draft/published/archived
+  lifecycle, publish readiness) and parental controls /
+  age-rating gate (profiles, ratings, approvals, named
+  blockers) — detail dialogs + CLI + bus verbs + i18n.
+  Still open: production Store server/signing/checkout,
+  real editorial publishing, real age/identity
+  verification and account backend, live-host bus grants,
+  hardware/screen-reader proof, native review.
+- Catalog pin 826 -> 838 measured (+12 verbs); gallery
+  2283 -> 2298 exact (Backup 96, Office 111, Store 93).
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-38, chief/bos-next23)
 
 - Office: bibliography/citations manager (recorded
