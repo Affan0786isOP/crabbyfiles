@@ -11,6 +11,9 @@
 //!   crabby-security [--theme light|dark|glass]
 //!   crabby-security --render out.png [--page overview|scan|privacy|agent|vault]
 //!   crabby-security --once | --json | --hash FILE | --scan FILE
+//!   crabby-security --totp-enroll ID | --totp-verify ID
+//!     (master password, then code for verify, on stdin only;
+//!     see `totp_verify` for the fail-closed contract)
 //! Env equivalents: CRABBY_SEC_THEME, CRABBY_SEC_RENDER.
 
 use std::cell::RefCell;
@@ -1981,7 +1984,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     for (i, line) in text
         .wrap(
-            "Live code from the published RFC 6238 test secret (demo only, not your account). Real accounts enroll by otpauth link or base32 secret, stored inside the encrypted vault. SHA-1, SHA-256 and SHA-512 supported.",
+            "Live code from the published RFC 6238 test secret (demo only, not your account). Real vault entries verify headlessly today: crabby-security --totp-enroll ID, then --totp-verify ID (password and code on stdin, replay-protected and throttled). In-window code entry is not offered yet.",
             12.5,
             card.width() - 48.0,
             4,
@@ -2392,6 +2395,138 @@ fn wipe_secret(s: &mut String) {
     s.clear();
 }
 
+// ---------- headless TOTP enroll/verify (see totp_verify) ----------
+
+/// Read one bounded line from stdin for a secret (master
+/// password or code). Secrets come from stdin only — never
+/// argv or the environment, which other local processes can
+/// read — and are never printed back. Only the line ending is
+/// stripped; interior/leading spaces in a password survive.
+/// Honest limit: terminal echo is not disabled (no terminal
+/// backend in this crate yet), so use a trusted terminal or
+/// pipe from a password manager.
+fn read_secret_line(reader: &mut impl std::io::BufRead, what: &str) -> Result<String, String> {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    // Bounded: an unbounded stdin must not grow memory without
+    // limit on a secret-entry path.
+    let read = reader
+        .by_ref()
+        .take(4097)
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read {what} from stdin: {e}"))?;
+    if read == 0 {
+        return Err(format!("{what} missing on stdin"));
+    }
+    if line.len() > 4096 {
+        wipe_string(&mut line);
+        return Err(format!("{what} on stdin is oversized"));
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+fn wipe_string(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+fn run_totp_enroll(entry_id: u64) -> i32 {
+    let Some(dir) = state_dir() else {
+        eprintln!("crabby-security: no state directory found; cannot enroll TOTP");
+        return 1;
+    };
+    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut password = match read_secret_line(&mut reader, "master password") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            return 2;
+        }
+    };
+    let result = totp_verify::enroll_from_vault(&dir, password.as_bytes(), entry_id, now_unix());
+    wipe_string(&mut password);
+    match result {
+        Ok(()) => {
+            println!("TOTP verification enrolled for vault entry {entry_id}.");
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            1
+        }
+    }
+}
+
+fn run_totp_verify(entry_id: u64) -> i32 {
+    let Some(dir) = state_dir() else {
+        eprintln!("crabby-security: no state directory found; cannot verify TOTP");
+        return 1;
+    };
+    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut password = match read_secret_line(&mut reader, "master password") {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            return 2;
+        }
+    };
+    let mut code = match read_secret_line(&mut reader, "TOTP code") {
+        Ok(c) => c,
+        Err(e) => {
+            wipe_string(&mut password);
+            eprintln!("crabby-security: {e}");
+            return 2;
+        }
+    };
+    let result = totp_verify::verify_from_vault(
+        &dir,
+        password.as_bytes(),
+        entry_id,
+        code.trim(),
+        now_unix(),
+    );
+    wipe_string(&mut password);
+    wipe_string(&mut code);
+    match result {
+        Ok(totp_verify::TotpVerifyOutcome::Accepted) => {
+            println!("TOTP code accepted for vault entry {entry_id}.");
+            0
+        }
+        Ok(totp_verify::TotpVerifyOutcome::Rejected) => {
+            eprintln!("crabby-security: TOTP code rejected for vault entry {entry_id}.");
+            3
+        }
+        Ok(totp_verify::TotpVerifyOutcome::Replay) => {
+            eprintln!(
+                "crabby-security: TOTP code already used for vault entry {entry_id}; replay refused."
+            );
+            3
+        }
+        Ok(totp_verify::TotpVerifyOutcome::LockedOut { retry_after_secs }) => {
+            eprintln!(
+                "crabby-security: too many failed TOTP attempts for vault entry {entry_id}; try again in {retry_after_secs}s."
+            );
+            4
+        }
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let argv = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -2410,6 +2545,12 @@ fn main() {
     if args.help {
         print!("{HELP}");
         return;
+    }
+    if let Some(entry_id) = args.totp_enroll {
+        std::process::exit(run_totp_enroll(entry_id));
+    }
+    if let Some(entry_id) = args.totp_verify {
+        std::process::exit(run_totp_verify(entry_id));
     }
     if let Some(file) = &args.hash {
         match hash_file(std::path::Path::new(file)) {

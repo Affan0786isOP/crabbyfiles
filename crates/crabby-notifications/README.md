@@ -32,7 +32,11 @@ shared store (atomic write-temp-then-rename): `--store PATH`,
 holders (GUI, `--serve-dbus`) fingerprint the file and
 three-way merge external writes in before saving, preserving
 unsaved local edits; a corrupt/unreadable newer store fails
-closed (no save) instead of being overwritten. `--demo` seeds
+closed (no save) instead of being overwritten. All writers
+serialize on an advisory lock file (`notifications.crabby.lock`
+beside the store, held across load/merge/save, 5s bounded
+wait then fail closed), so concurrent posters cannot lose
+each other's writes in a check-to-rename race. `--demo` seeds
 clearly labelled sample notifications and never touches a store.
 
 ## Posting from apps
@@ -69,15 +73,32 @@ write a store `load` would reject. Writes are atomic
 (create-new 0600 temp + rename + fsync, symlinked store
 parents refused; load is no-follow/non-blocking regular-file
 only, first focus record wins, unknown source/urgency rows
-are dropped rather than relabelled/escalated); `--post` additionally
-retries on top of a concurrent writer instead of clobbering
-it (optimistic fingerprint check, 3 attempts), and the GUI /
-`--serve-dbus` merge external writes three-way (deletion
-wins, permission/focus conflicts resolve restrictively, id
-collisions keep both rows) instead of load-once/save-blindly.
+are dropped rather than relabelled/escalated). Writers hold
+the advisory store lock file (`<store>.lock`, 0600,
+no-follow, symlink/fifo refused, never deleted, kernel
+released on process death) across the whole
+load/merge/fingerprint-check/rename sequence — `--post`,
+the GUI and `--serve-dbus` alike — closing the former
+check-to-rename race window between cooperating writers;
+the fingerprint re-check + bounded retry remain as defence
+against non-cooperating writers (old binary, hand edit),
+and the GUI / `--serve-dbus` still merge external writes
+three-way (deletion wins, permission/focus conflicts
+resolve restrictively, id collisions keep both rows)
+instead of load-once/save-blindly.
 D-Bus `Notify`/`CloseNotification` require the
 bus-authenticated unique sender, and only the creating
-connection may replace or close its notification. Queues are
+connection may replace or close its notification. A new
+notification's claimed `app_name`/`desktop-entry` is
+verified against the sender connection's bus-reported PID
+(`GetConnectionUnixProcessID`) and executable
+(`/proc/<pid>/exe`, start-time checked): only an exact
+executable-name match keeps the claimed app identity and
+its permission row. Mismatches, known proxies/interpreters
+(`notify-send`, `python3`, portals) and unavailable
+credentials are delivered under an `unverified-<exe>` app
+id with `(unverified)` in the display name — never
+inheriting the claimed app's focus/banner privileges. Queues are
 capped everywhere: inbox 200, history 500, permissions 512,
 schedules 16, banner queue 64, audit ring 1000, D-Bus event
 log 256 / pending signals 1024. Audit and D-Bus event logs are
@@ -152,17 +173,24 @@ library facade, not a network endpoint.
   shows this in-product.
 - Banners are drawn by this window, not the OS. Action
   buttons record the invocation; app callbacks are not wired.
-- The shared store still has no lock file: writers merge /
-  retry optimistically, but a writer racing the final
-  fingerprint-check-to-rename window (milliseconds) can
-  still lose an update.
-- D-Bus app identity (`app_name`/`desktop-entry`) is still
-  self-asserted for *new* notifications: the bus authenticates
-  the connection (and ownership of its notifications is
-  enforced), but the freedesktop spec has no app
-  authentication, so a same-user process can claim another
-  app's name. Verifying the claim against the sender's
-  PID/executable is owed.
+- The store lock is advisory: it excludes cooperating
+  Crabby writers, but a non-cooperating writer (old binary,
+  hand edit) or a same-user process unlinking/recreating
+  the lock file can still race it (detected by fingerprint
+  re-check and merged on retry, not prevented), and it
+  relies on the filesystem honouring `flock`/`LockFileEx`
+  (network shares are best-effort).
+- D-Bus app-identity verification is executable-name
+  matching, not authentication: a same-user process can
+  copy/rename its executable to match a claim, there is no
+  `.desktop`-file/package-ownership check, legitimate
+  variants (`firefox-esr` claiming `firefox`) and
+  proxy-posted notifications (`notify-send`, portals,
+  scripts) land as `(unverified)`, and on non-Linux Unix
+  (no `/proc`) identity is always unverified. The
+  freedesktop spec has no app authentication; this stops
+  casual impersonation and privilege inheritance, it does
+  not prove provenance.
 - No sound engine yet, so there are no per-app sound settings.
 - Quiet-hours/schedule clock uses a fixed local UTC offset
   (env / system `date`, `--offset-min` override); there is no

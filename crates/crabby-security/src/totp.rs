@@ -777,7 +777,25 @@ impl TotpAccount {
     /// Binding digest over the public account parameters (not
     /// the secret): a state file copied from another account,
     /// or left over after digits/period/algorithm changed, does
-    /// not validate for this account.
+    /// not validate for this account. Crate-visible so the
+    /// production verifier (`crate::totp_verify`) can bind its
+    /// throttle state to the same account identity.
+    pub(crate) fn binding_digest(&self) -> [u8; 32] {
+        self.replay_binding()
+    }
+
+    /// HMAC-SHA-256 keyed by the TOTP secret over
+    /// `domain || body`, for MAC-binding sibling verifier state
+    /// (throttling) without exposing the secret itself. The
+    /// domain must be a distinct constant per state-file kind
+    /// so a MAC from one file can never validate another.
+    pub(crate) fn state_mac(&self, domain: &[u8], body: &[u8]) -> [u8; 32] {
+        let mut mac_input = Vec::with_capacity(domain.len() + body.len());
+        mac_input.extend_from_slice(domain);
+        mac_input.extend_from_slice(body);
+        hmac_sha256(&self.secret, &mac_input)
+    }
+
     fn replay_binding(&self) -> [u8; 32] {
         let mut material = Vec::new();
         for part in [
@@ -931,7 +949,7 @@ impl Drop for ReplayLock {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
