@@ -134,6 +134,18 @@
 //! Go/systemd/verbose duration parsing with five formatting
 //! styles and CLDR-plural relative-time phrasing.
 //!
+//! Leap-16 adds `leap16`: NTP/SNTP wire packets (RFC 5905
+//! encode/decode, extension fields, Kiss-o'-Death and
+//! reference-id decoding, timestamp era resolution), NMEA
+//! 0183 GNSS sentences (GGA/RMC/ZDA/GSA/GSV/GLL/VTG,
+//! GPS week rollover), Quartz-style cron (`?`, `L`, `nW`,
+//! `x#n`, optional year), Hindu panchanga elements
+//! (tithi/nakshatra/yoga/karana/vara), major meteor
+//! showers (peak solar longitude, radiant, rate estimate),
+//! and timing-policy algorithms (token bucket, GCRA,
+//! fixed/sliding windows, jittered backoff, circuit
+//! breaker).
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -149,6 +161,7 @@ pub mod leap12;
 pub mod leap13;
 pub mod leap14;
 pub mod leap15;
+pub mod leap16;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -434,4 +447,28 @@ pub use leap15::{
     MAX_MASK_POINTS, MAX_ONCALENDAR_CHARS, MAX_ONCALENDAR_NEXT, MAX_ONCALENDAR_YEARS, MAX_PASSES,
     MAX_PASS_WINDOW_SECS, MAX_PHASE_NOISE_POINTS, MAX_PHASE_SAMPLES, MAX_PTP_LEG_NS, MAX_PTP_PEERS,
     MAX_SERVO_STEPS, MAX_TAU_POINTS, MAX_TLE_CHARS, MAX_UNIX_MAGNITUDE15, NANAKSHAHI_MONTHS15,
+};
+
+pub use leap16::{
+    gps_time_of_week16, gps_week_rollover16, karana_name16, lahiri_ayanamsa16, meteor_activity16,
+    meteor_outlook16, meteor_peak_unix16, meteor_rate_estimate16, nakshatra_end16,
+    next_meteor_peak16, nmea_build_sentence16, nmea_checksum16, nmea_dop_rating16,
+    nmea_fix_quality_label16, nmea_format_coordinate16, nmea_parse_coordinate16, nmea_parse_date16,
+    nmea_parse_gga16, nmea_parse_gll16, nmea_parse_gsa16, nmea_parse_gsv16, nmea_parse_rmc16,
+    nmea_parse_sentence16, nmea_parse_time16, nmea_parse_vtg16, nmea_parse_zda16,
+    nmea_talker_label16, ntp_client_request16, ntp_decode16, ntp_dispersion_at16, ntp_encode16,
+    ntp_fixed16_to_secs16, ntp_kiss_code16, ntp_kiss_meaning16, ntp_origin_matches16,
+    ntp_poll_interval_secs16, ntp_precision_secs16, ntp_reference_id_label16,
+    ntp_root_distance_secs16, ntp_secs_to_fixed16, ntp_secs_to_ufixed16, ntp_server_response16,
+    ntp_stratum_label16, ntp_validate16, panchanga16, quartz_next16, quartz_parse16,
+    retry_schedule16, tithi_end16, Backoff16, BackoffRng16, BreakerState16, CircuitBreaker16,
+    FixedWindow16, Gcra16, Jitter16, LimitDecision16, MeteorOutlook16, MeteorShower16, NmeaGga16,
+    NmeaGll16, NmeaGsa16, NmeaGsv16, NmeaRmc16, NmeaSatellite16, NmeaSentence16, NmeaVtg16,
+    NmeaZda16, NtpExtension16, NtpIssue16, NtpLeap16, NtpMode16, NtpPacket16, NtpTimestamp16,
+    Panchanga16, QuartzCron16, QuartzDom16, QuartzDow16, RetrySchedule16, SlidingWindow16,
+    TokenBucket16, GPS_EPOCH_UNIX16, KARANA_MOVABLE16, MAX_GSV_SATS16, MAX_METEOR_RESULTS16,
+    MAX_NMEA_CHARS16, MAX_NMEA_FIELDS16, MAX_NTP_EXTENSIONS16, MAX_NTP_PACKET16,
+    MAX_QUARTZ_CHARS16, MAX_QUARTZ_OCCURRENCES16, MAX_QUARTZ_SEARCH_DAYS16, MAX_RETRY_ATTEMPTS16,
+    MAX_UNIX_MAGNITUDE16, MAX_WINDOW_EVENTS16, METEOR_SHOWERS16, NAKSHATRA_NAMES16,
+    NTP_UNIX_EPOCH_OFFSET16, TITHI_NAMES16, VARA_NAMES16, YOGA_NAMES16,
 };

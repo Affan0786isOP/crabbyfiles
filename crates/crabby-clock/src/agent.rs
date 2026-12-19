@@ -1286,6 +1286,31 @@ impl AgentApi {
         Ok(Some((tle.catalog, tle.period_min(), perigee, apogee)))
     }
 
+    /// Next fire instant of a Quartz cron expression at
+    /// the clock offset (Leap-16), read-gated.
+    pub fn quartz_next(&self, expression: &str, after_unix: i64) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::quartz_next16(
+            expression,
+            after_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Hindu panchanga elements at an instant, weekday
+    /// read at the clock offset (Leap-16), read-gated.
+    pub fn panchanga(&self, now_unix: i64) -> Result<Option<crate::leap16::Panchanga16>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::panchanga16(now_unix, self.offset_min))
+    }
+
+    /// Next major meteor-shower peak (name, instant)
+    /// at or after an instant (Leap-16), read-gated.
+    pub fn next_meteor_peak(&self, now_unix: i64) -> Result<Option<(&'static str, i64)>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::next_meteor_peak16(now_unix).map(|(shower, when)| (shower.name, when)))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1599,6 +1624,18 @@ impl AgentApi {
             read(
                 "tle_summary",
                 "Satellite catalog, period and perigee/apogee from a TLE pair",
+            ),
+            read(
+                "quartz_next",
+                "Next fire instant of a Quartz cron expression at the clock offset",
+            ),
+            read(
+                "panchanga",
+                "Hindu panchanga elements (tithi, nakshatra, yoga, karana) at an instant",
+            ),
+            read(
+                "next_meteor_peak",
+                "Next major meteor-shower peak and its instant",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -2526,6 +2563,9 @@ mod tests {
                     "bahai_date",
                     "relative_time",
                     "tle_summary",
+                    "quartz_next",
+                    "panchanga",
+                    "next_meteor_peak",
                 ]
                 .contains(&a.name)
             {
@@ -3546,5 +3586,37 @@ mod leap3_tests {
             .is_err());
         assert!(denied.relative_time(-300, "en").is_err());
         assert!(denied.tle_summary("a", "b").is_err());
+    }
+
+    #[test]
+    fn leap16_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let next = api.quartz_next("0 0 12 * * ?", DEMO_NOW).unwrap().unwrap();
+        assert!(next > DEMO_NOW);
+        assert_eq!(next % 86_400, 12 * 3_600);
+        assert_eq!(api.quartz_next("not cron", DEMO_NOW).unwrap(), None);
+        let panchanga = api.panchanga(DEMO_NOW).unwrap().unwrap();
+        assert!(panchanga.tithi_index < 30);
+        assert!((1..=4).contains(&panchanga.pada));
+        let (name, when) = api.next_meteor_peak(DEMO_NOW).unwrap().unwrap();
+        assert!(!name.is_empty());
+        assert!(when >= DEMO_NOW);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["quartz_next", "panchanga", "next_meteor_peak"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.quartz_next("0 0 12 * * ?", DEMO_NOW).is_err());
+        assert!(denied.panchanga(DEMO_NOW).is_err());
+        assert!(denied.next_meteor_peak(DEMO_NOW).is_err());
     }
 }
