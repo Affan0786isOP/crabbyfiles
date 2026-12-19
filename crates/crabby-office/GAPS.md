@@ -564,6 +564,25 @@ external dependencies, no telemetry):
   is capped (periods past 1,000,000 are `#NUM!`). Unit tests
   against documented Excel examples; not recalculated in
   real Excel/LibreOffice for this bundle.
+- **Database function family**: `DSUM`, `DAVERAGE`, `DCOUNT`,
+  `DCOUNTA`, `DMAX`, `DMIN`, `DPRODUCT`, `DSTDEV`, `DSTDEVP`,
+  `DVAR`, `DVARP`, `DGET` over a header-row database range
+  with a label-or-index field and a criteria range (repeated
+  criteria headers AND, criteria rows OR, blank criteria
+  cells unconstrained, a blank condition row matching every
+  record). Plain text criteria match by prefix with
+  wildcards (Excel's database rule); `="=text"` demands exact
+  text; comparison criteria reuse the COUNTIF engine.
+  `DGET` is `#VALUE!` on no match and `#NUM!` on several;
+  no-match aggregates follow Excel (sum/count/extremes/
+  product 0, average/variance `#DIV/0!`). All pre-2007
+  names, bare in `.xlsx`, plain OpenFormula in `.ods`.
+  Limits: computed criteria (a criteria header naming no
+  database column) are `#VALUE!`, not evaluated; an error
+  cell in a tested column or in the aggregated field
+  propagates (except `DCOUNTA`, which counts it); the
+  record x criteria scan is capped. Unit tests only; not
+  recalculated in real Excel/LibreOffice for this bundle.
 
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied

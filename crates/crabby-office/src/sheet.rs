@@ -6988,6 +6988,176 @@ impl Sheet {
                     None => Err("#N/A".into()),
                 };
             }
+            "DSUM" | "DAVERAGE" | "DCOUNT" | "DCOUNTA" | "DMAX" | "DMIN" | "DPRODUCT"
+            | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" | "DGET" => {
+                // Database family: D*(database, field, criteria).
+                // The database's first row is the header row;
+                // field is a header label (case-insensitive) or
+                // a 1-based column index. The criteria range's
+                // first row names database headers (a header
+                // repeated is an AND of both conditions, the
+                // >=x / <=y idiom); each row below is an OR
+                // alternative, conditions in a row are ANDed,
+                // and a blank criteria cell is no condition.
+                // Plain text criteria match by prefix (Excel's
+                // database rule, unlike COUNTIF equality);
+                // comparison strings and `=text` exact forms go
+                // through the COUNTIF criteria engine. Computed
+                // criteria (a criteria header naming no database
+                // column) are #VALUE!, not approximated.
+                if args.len() != 3 {
+                    return Err("#VALUE!".into());
+                }
+                let database = self.eval_array(&args[0], visiting)?;
+                let criteria = self.eval_array(&args[2], visiting)?;
+                // Bound the record x criteria-row scan.
+                if (database.height() as u64)
+                    .saturating_mul(criteria.height() as u64)
+                    .saturating_mul(criteria.width() as u64)
+                    > 1_000_000
+                {
+                    return Err("#VALUE!".into());
+                }
+                let headers: Vec<String> = database.rows[0].iter().map(|v| v.display()).collect();
+                let field = match self.eval(&args[1], visiting)? {
+                    CellValue::Text(label) => headers
+                        .iter()
+                        .position(|h| h.trim().eq_ignore_ascii_case(label.trim()))
+                        .ok_or_else(|| "#VALUE!".to_string())?,
+                    CellValue::Number(n) => {
+                        let index = n.trunc();
+                        if index < 1.0 || index as usize > database.width() {
+                            return Err("#VALUE!".into());
+                        }
+                        index as usize - 1
+                    }
+                    CellValue::Error(e) => return Err(e),
+                    _ => return Err("#VALUE!".into()),
+                };
+                // Criteria columns resolved to database columns
+                // once; an unknown header refuses the whole
+                // call rather than silently matching everything.
+                let mut criteria_cols: Vec<usize> = Vec::with_capacity(criteria.width());
+                for header in &criteria.rows[0] {
+                    if let CellValue::Error(e) = header {
+                        return Err(e.clone());
+                    }
+                    let label = header.display();
+                    criteria_cols.push(
+                        headers
+                            .iter()
+                            .position(|h| h.trim().eq_ignore_ascii_case(label.trim()))
+                            .ok_or_else(|| "#VALUE!".to_string())?,
+                    );
+                }
+                let mut matched: Vec<&CellValue> = Vec::new();
+                for record in &database.rows[1..] {
+                    // No condition rows: every record matches.
+                    let mut row_matches = criteria.height() == 1;
+                    for condition_row in &criteria.rows[1..] {
+                        let mut all = true;
+                        for (col, criterion) in criteria_cols.iter().zip(condition_row.iter()) {
+                            match criterion {
+                                CellValue::Empty => {}
+                                CellValue::Error(e) => return Err(e.clone()),
+                                criterion => {
+                                    let value = &record[*col];
+                                    if let CellValue::Error(e) = value {
+                                        return Err(e.clone());
+                                    }
+                                    if !database_criteria_matches(value, criterion) {
+                                        all = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if all {
+                            row_matches = true;
+                            break;
+                        }
+                    }
+                    if row_matches {
+                        matched.push(&record[field]);
+                    }
+                }
+                if name == "DGET" {
+                    return match matched.len() {
+                        0 => Err("#VALUE!".into()),
+                        1 => Ok(match matched[0] {
+                            // A blank field cell reads as 0.
+                            CellValue::Empty => CellValue::Number(0.0),
+                            value => value.clone(),
+                        }),
+                        _ => Err("#NUM!".into()),
+                    };
+                }
+                if name == "DCOUNTA" {
+                    let count = matched
+                        .iter()
+                        .filter(|v| !matches!(v, CellValue::Empty))
+                        .count();
+                    return Ok(CellValue::Number(count as f64));
+                }
+                let mut numbers: Vec<f64> = Vec::new();
+                for value in &matched {
+                    match value {
+                        CellValue::Number(n) => numbers.push(*n),
+                        CellValue::Error(e) => return Err(e.clone()),
+                        _ => {}
+                    }
+                }
+                let n = numbers.len() as f64;
+                let sum: f64 = numbers.iter().sum();
+                let mean = sum / n;
+                let variance = |sample: bool| -> Result<f64, String> {
+                    let denom = if sample { n - 1.0 } else { n };
+                    if denom <= 0.0 {
+                        return Err("#DIV/0!".into());
+                    }
+                    Ok(numbers.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / denom)
+                };
+                let result = match name {
+                    "DSUM" => sum,
+                    "DCOUNT" => n,
+                    "DAVERAGE" => {
+                        if numbers.is_empty() {
+                            return Err("#DIV/0!".into());
+                        }
+                        mean
+                    }
+                    "DMAX" => {
+                        if numbers.is_empty() {
+                            0.0
+                        } else {
+                            numbers.iter().copied().fold(f64::MIN, f64::max)
+                        }
+                    }
+                    "DMIN" => {
+                        if numbers.is_empty() {
+                            0.0
+                        } else {
+                            numbers.iter().copied().fold(f64::MAX, f64::min)
+                        }
+                    }
+                    "DPRODUCT" => {
+                        if numbers.is_empty() {
+                            0.0
+                        } else {
+                            numbers.iter().product()
+                        }
+                    }
+                    "DSTDEV" => variance(true)?.sqrt(),
+                    "DSTDEVP" => variance(false)?.sqrt(),
+                    "DVAR" => variance(true)?,
+                    _ => variance(false)?,
+                };
+                return if result.is_finite() {
+                    Ok(CellValue::Number(result))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
             "COUNTIF" | "SUMIF" | "AVERAGEIF" => {
                 // COUNTIF(range, criteria); SUMIF/AVERAGEIF(range,
                 // criteria[, sum_range]). Criteria: a value for
@@ -11619,6 +11789,28 @@ fn has_wildcard(pattern: &str) -> bool {
     false
 }
 
+/// Database-family criteria test. Excel's database criteria
+/// differ from COUNTIF in one place: plain text matches by
+/// prefix, so the criterion `Dav` finds `David` (wildcards
+/// in the criterion work, still prefix-anchored), while
+/// `=Dav` — written in a cell as the formula `="=Dav"` —
+/// demands the exact text. Comparison strings, numbers and
+/// booleans behave exactly as in COUNTIF criteria.
+fn database_criteria_matches(value: &CellValue, criteria: &CellValue) -> bool {
+    if let (CellValue::Text(raw), CellValue::Text(text)) = (criteria, value) {
+        let t = raw.trim();
+        let comparison = t.starts_with(['>', '<', '=']);
+        if !comparison && !t.is_empty() {
+            return if has_wildcard(t) {
+                wildcard_match(&format!("{t}*"), text)
+            } else {
+                text.to_lowercase().starts_with(&t.to_lowercase())
+            };
+        }
+    }
+    criteria_matches(value, criteria)
+}
+
 /// COUNTIF-family criteria test: a comparison string (">5",
 /// ">=abc", "<>done", "=x") compares against the parsed operand;
 /// any other criteria value is an equality test (numbers compare
@@ -13610,6 +13802,126 @@ mod tests {
         ] {
             s.set(CellAddr::parse("C4").unwrap(), formula);
             assert_eq!(val(&s, "C4"), CellValue::Error(err.into()), "{formula}");
+        }
+    }
+
+    #[test]
+    fn database_family() {
+        let mut s = Sheet::new("t");
+        // Database A1:C6, criteria blocks in E:F.
+        for (addr, value) in [
+            ("A1", "Name"),
+            ("B1", "Dept"),
+            ("C1", "Salary"),
+            ("A2", "David"),
+            ("B2", "Sales"),
+            ("C2", "100"),
+            ("A3", "Davina"),
+            ("B3", "Sales"),
+            ("C3", "200"),
+            ("A4", "Dana"),
+            ("B4", "Ops"),
+            ("C4", "300"),
+            ("A5", "David"),
+            ("B5", "Ops"),
+            ("C5", "400"),
+            ("A6", "Eve"),
+            ("B6", "Sales"),
+            // Prefix criteria: Dav + Sales matches David and
+            // Davina in Sales (database text is a prefix test,
+            // unlike COUNTIF equality).
+            ("E1", "Name"),
+            ("F1", "Dept"),
+            ("E2", "Dav"),
+            ("F2", "Sales"),
+            // AND across columns, comparison criteria.
+            ("E4", "Name"),
+            ("F4", "Salary"),
+            ("E5", "David"),
+            ("F5", ">150"),
+            // Exact-text criteria via ="=David".
+            ("E7", "Name"),
+            ("E8", "=\"=David\""),
+            // Repeated header: both conditions AND.
+            ("E10", "Salary"),
+            ("F10", "Salary"),
+            ("E11", ">=200"),
+            ("F11", "<=300"),
+            // OR rows.
+            ("E13", "Name"),
+            ("E14", "Dana"),
+            ("E15", "Eve"),
+            // No-match criteria.
+            ("E17", "Dept"),
+            ("E18", "HR"),
+            // Unknown criteria header (computed criteria).
+            ("E20", "Nope"),
+            ("E21", "x"),
+            // Wildcard prefix criteria.
+            ("E23", "Name"),
+            ("E24", "D*v"),
+            // Blank condition row matches every record.
+            ("E26", "Name"),
+            ("F26", "Dept"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), value);
+        }
+        let cases = [
+            ("=DSUM(A1:C6,\"Salary\",E1:F2)", 300.0),
+            ("=DSUM(A1:C6,3,E1:F2)", 300.0),
+            ("=DSUM(A1:C6,\"salary\",E1:F2)", 300.0),
+            ("=DCOUNT(A1:C6,\"Salary\",E1:F2)", 2.0),
+            ("=DCOUNTA(A1:C6,\"Salary\",E1:F2)", 2.0),
+            ("=DAVERAGE(A1:C6,\"Salary\",E1:F2)", 150.0),
+            ("=DMAX(A1:C6,\"Salary\",E1:F2)", 200.0),
+            ("=DMIN(A1:C6,\"Salary\",E1:F2)", 100.0),
+            ("=DPRODUCT(A1:C6,\"Salary\",E1:F2)", 20000.0),
+            ("=DSTDEV(A1:C6,\"Salary\",E1:F2)", 5000f64.sqrt()),
+            ("=DSTDEVP(A1:C6,\"Salary\",E1:F2)", 50.0),
+            ("=DVAR(A1:C6,\"Salary\",E1:F2)", 5000.0),
+            ("=DVARP(A1:C6,\"Salary\",E1:F2)", 2500.0),
+            ("=DGET(A1:C6,\"Salary\",E4:F5)", 400.0),
+            ("=DSUM(A1:C6,\"Salary\",E7:E8)", 500.0),
+            ("=DSUM(A1:C6,\"Salary\",E10:F11)", 500.0),
+            // OR rows: Dana (300) and Eve (blank salary).
+            ("=DSUM(A1:C6,\"Salary\",E13:E15)", 300.0),
+            ("=DCOUNTA(A1:C6,\"Salary\",E13:E15)", 1.0),
+            ("=DCOUNTA(A1:C6,\"Name\",E13:E15)", 2.0),
+            // No matches: sums/counts/extremes are 0.
+            ("=DSUM(A1:C6,\"Salary\",E17:E18)", 0.0),
+            ("=DCOUNT(A1:C6,\"Salary\",E17:E18)", 0.0),
+            ("=DMAX(A1:C6,\"Salary\",E17:E18)", 0.0),
+            ("=DPRODUCT(A1:C6,\"Salary\",E17:E18)", 0.0),
+            // Wildcard prefix: David + Davina + David.
+            ("=DSUM(A1:C6,\"Salary\",E23:E24)", 700.0),
+            // Blank condition row: all records, blank ignored.
+            ("=DSUM(A1:C6,\"Salary\",E26:F27)", 1000.0),
+            ("=DCOUNT(A1:C6,\"Salary\",E26:F27)", 4.0),
+        ];
+        for (formula, want) in cases {
+            s.set(CellAddr::parse("A8").unwrap(), formula);
+            let got = num(&s, "A8");
+            assert!((got - want).abs() < 1e-9, "{formula}: {got} != {want}");
+        }
+        // DGET returns the field value itself, text included.
+        s.set(
+            CellAddr::parse("A8").unwrap(),
+            "=DGET(A1:C6,\"Name\",E4:F5)",
+        );
+        assert_eq!(val(&s, "A8"), CellValue::Text("David".into()));
+        for (formula, err) in [
+            ("=DGET(A1:C6,\"Salary\",E17:E18)", "#VALUE!"),
+            ("=DGET(A1:C6,\"Salary\",E7:E8)", "#NUM!"),
+            ("=DAVERAGE(A1:C6,\"Salary\",E17:E18)", "#DIV/0!"),
+            ("=DSTDEV(A1:C6,\"Salary\",E4:F5)", "#DIV/0!"),
+            ("=DSUM(A1:C6,\"Nope\",E1:F2)", "#VALUE!"),
+            ("=DSUM(A1:C6,9,E1:F2)", "#VALUE!"),
+            ("=DSUM(A1:C6,0,E1:F2)", "#VALUE!"),
+            ("=DSUM(A1:C6,\"Salary\",E20:E21)", "#VALUE!"),
+            ("=DSUM(A1:C6,\"Salary\")", "#VALUE!"),
+        ] {
+            s.set(CellAddr::parse("A8").unwrap(), formula);
+            assert_eq!(val(&s, "A8"), CellValue::Error(err.into()), "{formula}");
         }
     }
 
