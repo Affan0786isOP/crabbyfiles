@@ -136,6 +136,20 @@
 //! combinatorics/scheduling (maximum clique, vertex cover,
 //! DSATUR chromatic number, set cover, bin packing,
 //! Moore–Hodgson/Johnson/WSPT, CPM).
+//! Leap-20 adds `leap20`: orthogonal polynomials (Legendre,
+//! associated Legendre/spherical harmonics, Hermite, Laguerre,
+//! Jacobi, Chebyshev) with Golub–Welsch Gauss quadrature rules,
+//! Krylov/nonsymmetric linear algebra (Arnoldi, Lanczos,
+//! restarted GMRES, Hessenberg reduction, shifted-QR
+//! eigenvalues), stable matching and social choice
+//! (Gale–Shapley, hospital–residents, Schulze/Kemeny/IRV
+//! voting, divisor apportionment), finite automata and a
+//! Thompson-construction regex engine (minimisation,
+//! equivalence, subset construction), quantum statevectors
+//! (gates, QFT, Grover, Deutsch–Jozsa, Bernstein–Vazirani,
+//! partial trace, concurrence), and orbital mechanics
+//! (Kepler/Barker solvers, elements <-> state, Hohmann/
+//! bi-elliptic transfers, Lambert solver).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -158,6 +172,7 @@ pub mod leap16;
 pub mod leap17;
 pub mod leap18;
 pub mod leap19;
+pub mod leap20;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -473,4 +488,33 @@ pub use leap19::{
     MinCostFlowResult, MAX_BESSEL_ORDER, MAX_EXACT_NODES, MAX_EXACT_VERTICES, MAX_FLOW_MAGNITUDE,
     MAX_GRAPH_WORK, MAX_IP_CONSTRAINTS, MAX_IP_VARIABLES, MAX_IP_WORK, MAX_K_PATHS,
     MAX_SCHEDULE_ITEMS,
+};
+
+pub use leap20::{
+    apply_cnot, apply_controlled_phase, apply_cz, apply_single_qubit_gate, apply_swap,
+    apply_toffoli, apportion, arnoldi, associated_legendre, barker_solve, bernstein_vazirani,
+    bielliptic_transfer, bloch_vector, blocking_pairs, borda_scores, circular_velocity,
+    concurrence, condorcet_winner, deutsch_jozsa, dfa_accepts, dfa_complement, dfa_complete,
+    dfa_count_accepted, dfa_difference, dfa_equivalent, dfa_intersection, dfa_is_empty,
+    dfa_language_finite, dfa_minimize, dfa_shortest_accepted, eccentric_from_true_anomaly,
+    escape_velocity, gale_shapley, gate_hadamard, gate_pauli_x, gate_pauli_y, gate_pauli_z,
+    gate_phase, gate_rotation_x, gate_rotation_y, gate_rotation_z, gauss_chebyshev_first,
+    gauss_chebyshev_second, gauss_hermite, gauss_jacobi, gauss_laguerre,
+    gauss_laguerre_generalized, gauss_legendre, gmres, grover_optimal_iterations, grover_search,
+    hermite_physicists, hermite_probabilists, hessenberg_reduction, hohmann_transfer,
+    hospital_residents, instant_runoff, inverse_quantum_fourier_transform, jacobi_p,
+    kemeny_ranking, kepler_solve_elliptic, kepler_solve_hyperbolic, laguerre_generalized,
+    lambert_solve, lanczos, lanczos_ritz_values, legendre_expansion, legendre_p,
+    legendre_p_and_deriv, legendre_series_eval, mean_from_true_anomaly, nfa_accepts, nfa_to_dfa,
+    nonsymmetric_eigenvalues, orbital_elements_to_state, orbital_period, pairwise_wins,
+    pauli_expectation, quantum_basis_state, quantum_fidelity, quantum_fourier_transform,
+    quantum_inner, quantum_measure_seeded, quantum_measurement_counts, quantum_probabilities,
+    quantum_tensor, quantum_uniform_state, quantum_zero_state, reduced_density_matrix,
+    regex_full_match, regex_search, regex_to_nfa, rocket_delta_v, schulze_ranking,
+    single_qubit_entropy, spherical_harmonic, state_to_orbital_elements,
+    true_from_eccentric_anomaly, vis_viva, ApportionmentMethod, ArnoldiResult, Dfa, GmresResult,
+    HohmannTransfer, LanczosResult, Nfa, OrbitalElements, Pauli, MAX_AUTOMATON_STATES,
+    MAX_AUTOMATON_TEXT, MAX_GAUSS_ORDER, MAX_GMRES_ITERATIONS, MAX_KEMENY_CANDIDATES,
+    MAX_KRYLOV_DIM, MAX_KRYLOV_STEPS, MAX_MATCHING_SIZE, MAX_MEASUREMENT_SHOTS,
+    MAX_ORTH_POLY_DEGREE, MAX_QUBITS, MAX_REGEX_PATTERN,
 };
