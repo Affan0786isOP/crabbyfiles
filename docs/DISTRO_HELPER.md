@@ -275,8 +275,9 @@ real partitioning, or booting; the QEMU install harness
 - Secure Boot, dual-boot shrink safety and LUKS recovery
   are out of scope here and remain gates 4–5 work.
   Interrupted-install recovery has a journal and classifier
-  (next section), but no execution or recovery proof yet;
-  that proof is likewise gates 4–5 work.
+  (next section), and sandbox execution writes the journal
+  as it runs (`--journal`); real-execution journaling and
+  recovery proof are likewise gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.
 
@@ -478,3 +479,20 @@ real-disk proof still owed at gate 5 (fixture evidence only
 so far); secret zeroing is best-effort (no mlock/zeroize
 crate); and none of this substitutes for the real polkit
 daemon run, gate 3, or gate 5.
+
+Sandbox execution writes the journal: `execute_sandbox_journaled`
+(helper `--execute-sandbox <image> --target-root <dir>
+--journal <path>`) creates it validated/dispatched after
+preflight passes and before any write — a preflight refusal
+leaves no journal — then saves it atomically at every job
+start/done/failure (partition is journaled in plan order
+even though its GPT write runs last) and marks it
+`Completed` at the end. A pre-existing journal is never
+overwritten or deleted: its presence refuses with the
+classifier's verdict for the presented manifest, and an
+unreadable one refuses untouched. A journal save failure
+mid-run fails the run rather than continuing unjournaled.
+This is the sandbox (file-backed image) form only; where
+the journal lives during a real install (target vs live
+medium), resume after interruption, and power-loss proof
+remain gates 3/5 work, and real execution stays refused.
