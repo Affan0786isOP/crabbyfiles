@@ -230,6 +230,11 @@ enum Expr {
     /// Spill-range reference `A1#` (Leap-25): the whole
     /// dynamic-array result anchored at the ref.
     SpillRef(Option<String>, CellAddr),
+    /// Array constant `{1,2;3,4}`: comma separates columns,
+    /// semicolon separates rows. Elements are constants only
+    /// (numbers, text, TRUE/FALSE, error literals), as in
+    /// Excel; refs, names and calls inside the braces refuse.
+    Array(Vec<Vec<CellValue>>),
     Neg(Box<Expr>),
     Percent(Box<Expr>),
     Bin(Box<Expr>, BinOp, Box<Expr>),
@@ -268,8 +273,13 @@ enum Tok {
     LParen,
     RParen,
     Comma,
+    /// `;` — row separator inside an array constant, and
+    /// (outside one) an argument separator alias, as before.
+    Semi,
     Colon,
     Percent,
+    LBrace,
+    RBrace,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -288,8 +298,20 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 toks.push(Tok::RParen);
                 i += 1;
             }
-            ',' | ';' => {
+            ',' => {
                 toks.push(Tok::Comma);
+                i += 1;
+            }
+            ';' => {
+                toks.push(Tok::Semi);
+                i += 1;
+            }
+            '{' => {
+                toks.push(Tok::LBrace);
+                i += 1;
+            }
+            '}' => {
+                toks.push(Tok::RBrace);
                 i += 1;
             }
             ':' => {
@@ -545,6 +567,7 @@ impl Parser {
     fn parse_atom(&mut self) -> Result<Expr, String> {
         match self.next() {
             Some(Tok::Err(e)) => Ok(Expr::Err(e)),
+            Some(Tok::LBrace) => self.parse_array_constant(),
             Some(Tok::Num(n)) => Ok(Expr::Num(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::LParen) => {
@@ -566,7 +589,7 @@ impl Parser {
                     if self.peek() != Some(&Tok::RParen) {
                         loop {
                             args.push(self.parse_expr()?);
-                            if self.peek() == Some(&Tok::Comma) {
+                            if matches!(self.peek(), Some(Tok::Comma | Tok::Semi)) {
                                 self.next();
                             } else {
                                 break;
@@ -639,6 +662,69 @@ impl Parser {
             _ => Err("#VALUE!".into()),
         }
     }
+    /// After `{`: an array constant. Rows are separated by
+    /// `;`, columns by `,`, every row the same width (ragged
+    /// is `#VALUE!`, as Excel refuses it). Elements are
+    /// constants only — a signed/percent number, a string,
+    /// TRUE/FALSE, or an error literal; a ref, name, call,
+    /// nested array or empty element is `#VALUE!`, never
+    /// guessed. Total elements are capped like a spill.
+    fn parse_array_constant(&mut self) -> Result<Expr, String> {
+        let mut rows: Vec<Vec<CellValue>> = Vec::new();
+        let mut row: Vec<CellValue> = Vec::new();
+        let mut total = 0usize;
+        loop {
+            // One constant element.
+            let value = match self.next() {
+                Some(Tok::Num(n)) => CellValue::Number(n),
+                Some(Tok::Op(sign @ ("-" | "+"))) => match self.next() {
+                    Some(Tok::Num(n)) => CellValue::Number(if sign == "-" { -n } else { n }),
+                    _ => return Err("#VALUE!".into()),
+                },
+                Some(Tok::Str(t)) => CellValue::Text(t),
+                Some(Tok::Err(e)) => CellValue::Error(e),
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("true") => {
+                    CellValue::Bool(true)
+                }
+                Some(Tok::Ident(name)) if name.eq_ignore_ascii_case("false") => {
+                    CellValue::Bool(false)
+                }
+                _ => return Err("#VALUE!".into()),
+            };
+            let value = if self.peek() == Some(&Tok::Percent) {
+                self.next();
+                match value {
+                    CellValue::Number(n) => CellValue::Number(n / 100.0),
+                    _ => return Err("#VALUE!".into()),
+                }
+            } else {
+                value
+            };
+            if matches!(&value, CellValue::Number(n) if !n.is_finite()) {
+                return Err("#NUM!".into());
+            }
+            row.push(value);
+            total += 1;
+            if total > spill::MAX_SPILL_CELLS {
+                return Err("#VALUE!".into());
+            }
+            match self.next() {
+                Some(Tok::Comma) => {}
+                Some(Tok::Semi) => rows.push(std::mem::take(&mut row)),
+                Some(Tok::RBrace) => {
+                    rows.push(row);
+                    break;
+                }
+                _ => return Err("#VALUE!".into()),
+            }
+        }
+        let width = rows[0].len();
+        if width == 0 || rows.iter().any(|r| r.len() != width) {
+            return Err("#VALUE!".into());
+        }
+        Ok(Expr::Array(rows))
+    }
+
     /// After `Sheet!`: a ref, a range (`A1:B2` or
     /// `A1:Sheet!B2`), or a defined name on that sheet.
     fn parse_qualified(&mut self, sheet: String) -> Result<Expr, String> {
@@ -5817,7 +5903,7 @@ fn broadcast_get(grid: &ArrayGrid, row: usize, col: usize) -> CellValue {
 /// spill/elementwise call, broadcast arithmetic)?
 fn contains_array(e: &Expr) -> bool {
     match e {
-        Expr::Range(..) | Expr::SpillRef(..) => true,
+        Expr::Range(..) | Expr::SpillRef(..) | Expr::Array(..) => true,
         Expr::Name(..) => true,
         Expr::Neg(x) | Expr::Percent(x) => contains_array(x),
         Expr::Bin(a, _, b) => contains_array(a) || contains_array(b),
@@ -5883,7 +5969,7 @@ fn is_anchor_expr(e: &Expr) -> bool {
                 || (is_elementwise_function(name) && args.iter().any(contains_array))
         }
         Expr::Bin(..) | Expr::Neg(_) | Expr::Percent(_) => contains_array(e),
-        Expr::SpillRef(..) => true,
+        Expr::SpillRef(..) | Expr::Array(..) => true,
         _ => false,
     }
 }
@@ -5931,7 +6017,9 @@ impl Sheet {
             Expr::Str(s) => Ok(CellValue::Text(s.clone())),
             Expr::Bool(b) => Ok(CellValue::Bool(*b)),
             Expr::Ref(sheet, a) => self.eval_ref(sheet, *a, visiting),
-            Expr::Range(..) | Expr::Range3d(..) | Expr::SpillRef(..) => Err("#VALUE!".into()),
+            Expr::Range(..) | Expr::Range3d(..) | Expr::SpillRef(..) | Expr::Array(..) => {
+                Err("#VALUE!".into())
+            }
             Expr::Name(sheet, name) => match self.lookup_name(sheet.as_deref(), name)? {
                 // A name for one cell is that cell's value; a
                 // multi-cell name in scalar context is #VALUE!
@@ -6217,6 +6305,7 @@ impl Sheet {
                 }
                 ArrayGrid::new(out)
             }
+            Expr::Array(rows) => ArrayGrid::new(rows.clone()),
             Expr::Call(name, args) => self.eval_array_call(name, args, visiting),
             _ => Ok(ArrayGrid::scalar(self.eval(e, visiting)?)),
         }
@@ -6800,6 +6889,8 @@ impl Sheet {
                     ("COLUMN", _, Some((_, lo, _))) => lo.col as f64 + 1.0,
                     ("ROWS", _, Some((_, lo, hi))) => (hi.row - lo.row + 1) as f64,
                     ("COLUMNS", _, Some((_, lo, hi))) => (hi.col - lo.col + 1) as f64,
+                    ("ROWS", Expr::Array(rows), _) => rows.len() as f64,
+                    ("COLUMNS", Expr::Array(rows), _) => rows[0].len() as f64,
                     ("ROWS" | "COLUMNS", _, None) => 1.0,
                     _ => return Err("#VALUE!".into()),
                 };
@@ -6867,6 +6958,23 @@ impl Sheet {
                 }
                 if args.len() == 4 && self.eval(&args[3], visiting)?.as_number()? as i64 != 1 {
                     return Err("#REF!".into());
+                }
+                if let Expr::Array(grid) = &args[0] {
+                    let (rows, cols) = (grid.len() as i64, grid[0].len() as i64);
+                    let first = self.eval(&args[1], visiting)?.as_number()? as i64;
+                    let (row, col) = match args.get(2) {
+                        Some(e) => (first, self.eval(e, visiting)?.as_number()? as i64),
+                        None if rows == 1 && cols > 1 => (1, first),
+                        None if cols == 1 => (first, 1),
+                        None => return Err("#VALUE!".into()),
+                    };
+                    if row == 0 || col == 0 {
+                        return Err("#VALUE!".into());
+                    }
+                    if row < 0 || row > rows || col < 0 || col > cols {
+                        return Err("#REF!".into());
+                    }
+                    return Ok(grid[row as usize - 1][col as usize - 1].clone());
                 }
                 let (origin, rows, cols) = match self.resolve_range(&args[0])? {
                     Some((sheet, lo, hi)) => {
@@ -7219,6 +7327,9 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let shape = |e: &Expr| -> Result<(u32, u32), String> {
+                    if let Expr::Array(rows) = e {
+                        return Ok((rows[0].len() as u32, rows.len() as u32));
+                    }
                     Ok(match self.resolve_range(e)? {
                         Some((_, lo, hi)) => (hi.col - lo.col + 1, hi.row - lo.row + 1),
                         None => (1, 1),
@@ -7294,6 +7405,37 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let lookup = self.eval(&args[0], visiting)?;
+                // An array-constant table (the classic
+                // VLOOKUP(x,{0,"a";1,"b"},2,FALSE) banding form)
+                // searches its first column the same way.
+                if let Expr::Array(grid) = &args[1] {
+                    let col_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
+                    if col_idx < 1 || col_idx as usize > grid[0].len() {
+                        return Err("#REF!".into());
+                    }
+                    let exact = match args.get(3) {
+                        Some(e) => !self.eval(e, visiting)?.truthy()?,
+                        None => false,
+                    };
+                    let mut best: Option<usize> = None;
+                    for (r, row) in grid.iter().enumerate() {
+                        if exact {
+                            if lookup_eq(&row[0], &lookup) {
+                                best = Some(r);
+                                break;
+                            }
+                        } else if compare(&row[0], &lookup)
+                            .map(|o| o != std::cmp::Ordering::Greater)
+                            .unwrap_or(false)
+                        {
+                            best = Some(r);
+                        }
+                    }
+                    let Some(r) = best else {
+                        return Err("#N/A".into());
+                    };
+                    return Ok(grid[r][col_idx as usize - 1].clone());
+                }
                 let Some((sheet, lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
                 };
@@ -7342,6 +7484,34 @@ impl Sheet {
                 let lookup = self.eval(&args[0], visiting)?;
                 if let CellValue::Error(e) = &lookup {
                     return Err(e.clone());
+                }
+                if let Expr::Array(grid) = &args[1] {
+                    let row_idx = self.eval(&args[2], visiting)?.as_number()? as i64;
+                    if row_idx < 1 || row_idx as usize > grid.len() {
+                        return Err("#REF!".into());
+                    }
+                    let exact = match args.get(3) {
+                        Some(e) => !self.eval(e, visiting)?.truthy()?,
+                        None => false,
+                    };
+                    let mut best: Option<usize> = None;
+                    for (c, key) in grid[0].iter().enumerate() {
+                        if exact {
+                            if lookup_eq(key, &lookup) {
+                                best = Some(c);
+                                break;
+                            }
+                        } else if compare(key, &lookup)
+                            .map(|o| o != std::cmp::Ordering::Greater)
+                            .unwrap_or(false)
+                        {
+                            best = Some(c);
+                        }
+                    }
+                    let Some(c) = best else {
+                        return Err("#N/A".into());
+                    };
+                    return Ok(grid[row_idx as usize - 1][c].clone());
                 }
                 let Some((sheet, lo, hi)) = self.resolve_range(&args[1])? else {
                     return Err("#VALUE!".into());
@@ -11931,9 +12101,21 @@ fn rename_in_formula(formula: &str, old: &str, new: &str) -> String {
     let chars: Vec<char> = formula.chars().collect();
     let mut out = String::new();
     let mut i = 0usize;
+    // Inside an array constant `{...}` nothing is a name:
+    // copy verbatim (a string element is still copied by the
+    // '"' branch, so braces inside strings never count).
+    let mut array_depth = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if c == '\'' {
+        if c != '"' && (array_depth > 0 || c == '{') {
+            if c == '{' {
+                array_depth += 1;
+            } else if c == '}' {
+                array_depth = array_depth.saturating_sub(1);
+            }
+            out.push(c);
+            i += 1;
+        } else if c == '\'' {
             // Quoted sheet name 'My Sheet'! — verbatim; the ref
             // after ! still shifts (relative cross-sheet ref).
             out.push(c);
@@ -12037,9 +12219,19 @@ fn translate_formula(formula: &str, dcol: i64, drow: i64) -> String {
     let mut parts: Vec<Part> = Vec::new();
     let mut lit = String::new();
     let mut i = 0usize;
+    // Array constants hold no refs: verbatim, strings aside.
+    let mut array_depth = 0usize;
     while i < chars.len() {
         let c = chars[i];
-        if c == '\'' {
+        if c != '"' && (array_depth > 0 || c == '{') {
+            if c == '{' {
+                array_depth += 1;
+            } else if c == '}' {
+                array_depth = array_depth.saturating_sub(1);
+            }
+            lit.push(c);
+            i += 1;
+        } else if c == '\'' {
             // Quoted sheet name 'My Sheet'! — verbatim; the ref
             // after ! still shifts (relative cross-sheet ref).
             lit.push(c);
@@ -12252,8 +12444,19 @@ fn rewrite_refs(
     // self-qualified ref is likewise left alone — named
     // limitation). Track the qualifier for one word.
     let mut qualified = false;
+    // Array constants hold no refs: verbatim, strings aside
+    // (the '"' branch below still copies string elements).
+    let mut array_depth = 0usize;
     while i < chars.len() {
-        if chars[i] == '\'' {
+        if chars[i] != '"' && (array_depth > 0 || chars[i] == '{') {
+            if chars[i] == '{' {
+                array_depth += 1;
+            } else if chars[i] == '}' {
+                array_depth = array_depth.saturating_sub(1);
+            }
+            lit.push(chars[i]);
+            i += 1;
+        } else if chars[i] == '\'' {
             // Quoted sheet name, verbatim incl. the '!'.
             lit.push(chars[i]);
             i += 1;
@@ -15136,6 +15339,164 @@ mod tests {
         assert_eq!(back.display(CellAddr::parse("D4").unwrap()), "30");
         assert!(back.is_spill_ghost(CellAddr::parse("D2").unwrap()));
     }
+
+    #[test]
+    fn array_constants_aggregate_and_paired() {
+        let mut s = Sheet::new("t");
+        for (addr, formula, want) in [
+            ("A1", "=SUM({1,2;3,4})", 10.0),
+            ("A2", "=SUM({1;2;3})", 6.0),
+            ("A3", "=AVERAGE({2,4;6,8})", 5.0),
+            ("A4", "=SUMPRODUCT({1,2},{3,4})", 11.0),
+            ("A5", "=SUMXMY2({1,2},{3,4})", 8.0),
+            ("A6", "=SUM({-1,50%,+2})", 1.5),
+            // Semicolon still separates arguments outside braces.
+            ("A7", "=SUM(1;2)", 3.0),
+            ("A8", "=SUM({1;2};10)", 13.0),
+            ("A9", "=COUNT({1,\"x\",TRUE})", 1.0),
+            ("A10", "=ROWS({1,2;3,4})+COLUMNS({1,2;3,4})", 4.0),
+            ("A11", "=COUNTIFS({1,2;3,4},\">2\")", 2.0),
+            ("A12", "=MDETERM({1,2;3,4})", -2.0),
+            (
+                "A13",
+                "=DSUM({\"k\",\"v\";\"a\",1;\"a\",2;\"b\",4},\"v\",{\"k\";\"a\"})",
+                3.0,
+            ),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            assert_eq!(num(&s, addr), want, "{formula}");
+        }
+    }
+
+    #[test]
+    fn array_constants_spill_and_broadcast() {
+        let mut s = Sheet::new("t");
+        s.set(CellAddr::parse("A1").unwrap(), "={1,2;3,4}");
+        assert_eq!(num(&s, "A1"), 1.0);
+        assert_eq!(num(&s, "B1"), 2.0);
+        assert_eq!(num(&s, "A2"), 3.0);
+        assert_eq!(num(&s, "B2"), 4.0);
+        assert!(s.is_spill_ghost(CellAddr::parse("B2").unwrap()));
+        // Broadcast: column + row makes a 2x2 grid.
+        s.set(CellAddr::parse("D1").unwrap(), "={1;2}+{10,20}");
+        assert_eq!(num(&s, "D1"), 11.0);
+        assert_eq!(num(&s, "E1"), 21.0);
+        assert_eq!(num(&s, "D2"), 12.0);
+        assert_eq!(num(&s, "E2"), 22.0);
+        // Elementwise function and comparison spill.
+        s.set(CellAddr::parse("A4").unwrap(), "=ABS({-1,2})");
+        assert_eq!(num(&s, "A4"), 1.0);
+        assert_eq!(num(&s, "B4"), 2.0);
+        s.set(CellAddr::parse("A6").unwrap(), "=IF({1,2}>1,\"y\",\"n\")");
+        assert_eq!(val(&s, "A6"), CellValue::Text("n".into()));
+        assert_eq!(val(&s, "B6"), CellValue::Text("y".into()));
+        // Matrix product over constants spills.
+        s.set(
+            CellAddr::parse("D4").unwrap(),
+            "=MMULT({1,2;3,4},{5,6;7,8})",
+        );
+        assert_eq!(num(&s, "D4"), 19.0);
+        assert_eq!(num(&s, "E5"), 50.0);
+        // Obstructed bare array is #SPILL!, like any spill.
+        s.set(CellAddr::parse("A9").unwrap(), "={1,2}");
+        s.set(CellAddr::parse("B9").unwrap(), "taken");
+        assert_eq!(val(&s, "A9"), CellValue::Error("#SPILL!".into()));
+        // Own format keeps the anchor formula; ghosts rebuild.
+        let text = s.to_own_format();
+        assert!(text.contains("={1,2;3,4}"), "{text}");
+        let back = Sheet::from_own_format(&text).unwrap();
+        assert_eq!(num(&back, "B2"), 4.0);
+    }
+
+    #[test]
+    fn array_constants_lookups_and_scalar_index() {
+        let mut s = Sheet::new("t");
+        s.set(
+            CellAddr::parse("A1").unwrap(),
+            "=VLOOKUP(7,{0,\"low\";5,\"mid\";10,\"high\"},2,TRUE)",
+        );
+        assert_eq!(val(&s, "A1"), CellValue::Text("mid".into()));
+        s.set(
+            CellAddr::parse("A2").unwrap(),
+            "=VLOOKUP(\"b\",{\"a\",1;\"b\",2},2,FALSE)",
+        );
+        assert_eq!(num(&s, "A2"), 2.0);
+        s.set(
+            CellAddr::parse("A3").unwrap(),
+            "=HLOOKUP(\"b\",{\"a\",\"b\";1,2},2,FALSE)",
+        );
+        assert_eq!(num(&s, "A3"), 2.0);
+        s.set(CellAddr::parse("A4").unwrap(), "=MATCH(3,{1,2,3},0)");
+        assert_eq!(num(&s, "A4"), 3.0);
+        s.set(
+            CellAddr::parse("A5").unwrap(),
+            "=XLOOKUP(\"b\",{\"a\",\"b\"},{10,20})",
+        );
+        assert_eq!(num(&s, "A5"), 20.0);
+        // Scalar INDEX nested in a scalar function.
+        s.set(
+            CellAddr::parse("A6").unwrap(),
+            "=DATE(INDEX({2026,2027},1,2),1,1)",
+        );
+        s.set(CellAddr::parse("A7").unwrap(), "=DATE(2027,1,1)");
+        assert_eq!(num(&s, "A6"), num(&s, "A7"));
+        s.set(
+            CellAddr::parse("A8").unwrap(),
+            "=INDEX({\"a\",\"b\";\"c\",\"d\"},2,1)",
+        );
+        assert_eq!(val(&s, "A8"), CellValue::Text("c".into()));
+        // Error and boolean elements ride along.
+        s.set(CellAddr::parse("A9").unwrap(), "=INDEX({#N/A,TRUE},1,2)");
+        assert_eq!(val(&s, "A9"), CellValue::Bool(true));
+        s.set(CellAddr::parse("A10").unwrap(), "=INDEX({#N/A,TRUE},1,1)");
+        assert_eq!(val(&s, "A10"), CellValue::Error("#N/A".into()));
+    }
+
+    #[test]
+    fn array_constants_refuse_non_constants_and_ragged() {
+        let mut s = Sheet::new("t");
+        for (addr, formula) in [
+            ("A1", "=SUM({1,2;3})"),     // ragged rows
+            ("A2", "=SUM({})"),          // empty
+            ("A3", "=SUM({1,,2})"),      // empty element
+            ("A4", "=SUM({B1,2})"),      // ref element
+            ("A5", "=SUM({SUM(1),2})"),  // call element
+            ("A6", "=SUM({{1},2})"),     // nested array
+            ("A7", "=SUM({1,2)"),        // unclosed
+            ("A8", "=SUM({1,2,})"),      // trailing separator
+            ("A9", "=ROW({1,2})"),       // no host row for a constant
+            ("A10", "={1,2}+{1,2,3}"),   // broadcast mismatch
+            ("A11", "=SUM({Totals,2})"), // name element
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            assert_eq!(
+                val(&s, addr),
+                CellValue::Error("#VALUE!".into()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_constants_survive_formula_rewrites() {
+        // Copy/fill translation, insert-row shifting and
+        // defined-name rename must not touch the constant,
+        // including a ref-shaped string element.
+        assert_eq!(translate_formula("SUM({1,2})+A1", 1, 1), "SUM({1,2})+B2");
+        assert_eq!(
+            translate_formula("INDEX({\"A1\",\"B2\"},1,1)+A1", 1, 1),
+            "INDEX({\"A1\",\"B2\"},1,1)+B2"
+        );
+        assert_eq!(
+            shift_formula_refs("SUM({1;2})+A5", 0, 0, 1),
+            "SUM({1;2})+A6"
+        );
+        assert_eq!(
+            rename_in_formula("SUM({TRUE,FALSE})+Totals", "Totals", "Sums"),
+            "SUM({TRUE,FALSE})+Sums"
+        );
+    }
+
     #[test]
     fn leap26_dropdown_choices_and_apply() {
         let mut sheet = Sheet::new("Data");

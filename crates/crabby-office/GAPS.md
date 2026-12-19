@@ -559,8 +559,7 @@ external dependencies, no telemetry):
   documented 499 examples, not verified against Excel for
   every value; `XNPV`/`XIRR` dates must be serial numbers
   (imported date cells are ISO text, so those are `#VALUE!`);
-  array constants (`{1,2}`) still do not parse, so paired
-  functions take ranges/scalars; depreciation/loan iteration
+  depreciation/loan iteration
   is capped (periods past 1,000,000 are `#NUM!`). Unit tests
   against documented Excel examples; not recalculated in
   real Excel/LibreOffice for this bundle.
@@ -584,6 +583,35 @@ external dependencies, no telemetry):
   record x criteria scan is capped. Unit tests only; not
   recalculated in real Excel/LibreOffice for this bundle.
 
+- **Array constants**: `{1,2;3,4}` (comma = column,
+  semicolon = row) parse as a first-class array value —
+  bare `={1,2;3,4}` spills through the Leap-25 engine
+  (`#SPILL!` on obstruction), aggregates and paired/matrix
+  functions take them (`SUM`, `SUMPRODUCT`, `SUMXMY2`,
+  `MMULT`, `MDETERM`, database criteria), broadcast
+  arithmetic/comparisons and the elementwise whitelist
+  apply, and `INDEX`/`MATCH`/`XMATCH`/`XLOOKUP`/`VLOOKUP`/
+  `HLOOKUP`/`ROWS`/`COLUMNS`/`COUNTIFS`-family shapes read
+  them (including scalar-nested `INDEX` and the classic
+  `VLOOKUP(x,{0,"low";5,"mid"},2,TRUE)` banding table).
+  Elements are constants only — signed/percent numbers,
+  text, `TRUE`/`FALSE`, error literals; a ref, name, call,
+  nested array, empty element or ragged row is `#VALUE!`,
+  and total elements are capped at the 100,000 spill cap.
+  `;` still separates function arguments outside braces.
+  Copy/fill translation, insert/delete-row shifting and
+  defined-name rename leave constants verbatim (including
+  ref-shaped string elements). `.xlsx` carries the Excel
+  spelling verbatim both ways; `.ods` converts to/from the
+  OpenFormula `{1|2;3|4}` spelling (TRUE/FALSE bare inside
+  the braces; `TRUE()` on import normalises), and a
+  malformed ODS array refuses to the cached value with a
+  warning. Limits: scalar context is `#VALUE!` (no implicit
+  intersection, as for ranges); scalar functions outside
+  the elementwise whitelist flatten their arguments as they
+  already did for ranges, so e.g. `SIN({0,1})` does not
+  spill; LibreOffice recalculation of the ODS spelling is
+  unverified for this bundle (unit round-trips only).
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied
   today (`Sheet::reanchor_dynamic_filters`, Data >

@@ -1822,9 +1822,34 @@ fn crabby_formula_to_odf(body: &str) -> String {
             format!("$'{}'", name.replace('\'', "''"))
         }
     };
+    // Inside an array constant OpenFormula separates columns
+    // with `|` and rows with `;` (Crabby/Excel: `,` and `;`),
+    // and TRUE/FALSE stay bare constants, not TRUE().
+    let mut array_depth = 0usize;
     while i < chars.len() {
         let c = chars[i];
+        if array_depth > 0 && c != '"' {
+            match c {
+                ',' => out.push('|'),
+                '{' => {
+                    array_depth += 1;
+                    out.push(c);
+                }
+                '}' => {
+                    array_depth -= 1;
+                    out.push(c);
+                }
+                _ => out.push(c),
+            }
+            i += 1;
+            continue;
+        }
         match c {
+            '{' => {
+                array_depth += 1;
+                out.push(c);
+                i += 1;
+            }
             '\'' => {
                 // 'My Sheet'!A1[:B2] -> [$'My Sheet'.A1:.B2]
                 let mut name = String::new();
@@ -6593,7 +6618,68 @@ mod tests {
             crabby_formula_to_odf("CONCAT(\"say \"\"hi\"\"\",A1)"),
             "CONCAT(\"say \"\"hi\"\"\";[.A1])"
         );
+        // Array constants: OpenFormula columns split on `|`,
+        // rows on `;`; argument commas still become `;`, and
+        // TRUE/FALSE stay bare constants inside the braces.
+        assert_eq!(
+            crabby_formula_to_odf("SUM({1,2;3,4},A1)"),
+            "SUM({1|2;3|4};[.A1])"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("INDEX({TRUE,FALSE},1)"),
+            "INDEX({TRUE|FALSE};1)"
+        );
+        assert_eq!(
+            crabby_formula_to_odf("CONCAT({\"a,b}c\"},A1)"),
+            "CONCAT({\"a,b}c\"};[.A1])"
+        );
     }
+
+    #[test]
+    fn array_constants_xlsx_and_ods_round_trip() {
+        use crate::import::import_ods_bytes;
+        let mut sheet = Sheet::new("t");
+        sheet.set(CellAddr::parse("A1").unwrap(), "=SUM({1,2;3,4})");
+        sheet.set(
+            CellAddr::parse("A2").unwrap(),
+            "=VLOOKUP(7,{0,\"low\";5,\"mid\"},2,TRUE)",
+        );
+        // XLSX stores the Excel spelling verbatim.
+        let bytes = export_xlsx(&[sheet.clone()], 0);
+        let xml = part(&bytes, "xl/worksheets/sheet1.xml");
+        assert!(xml.contains("SUM({1,2;3,4})"), "{xml}");
+        let (back, _) = import_xlsx_bytes(&bytes).expect("reimport xlsx array");
+        assert_eq!(
+            back[0].input(CellAddr::parse("A1").unwrap()),
+            "=SUM({1,2;3,4})"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("A1").unwrap()),
+            CellValue::Number(10.0)
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("A2").unwrap()),
+            CellValue::Text("mid".into())
+        );
+        // ODS stores the OpenFormula spelling and reads it back.
+        let bytes = export_ods(&[sheet], 0);
+        let (back, _) = import_ods_bytes(&bytes).expect("reimport ods array");
+        assert_eq!(
+            back[0].input(CellAddr::parse("A1").unwrap()),
+            "=SUM({1,2;3,4})"
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("A1").unwrap()),
+            CellValue::Number(10.0)
+        );
+        assert_eq!(
+            back[0].value(CellAddr::parse("A2").unwrap()),
+            CellValue::Text("mid".into()),
+            "input {:?}",
+            back[0].input(CellAddr::parse("A2").unwrap())
+        );
+    }
+
     #[test]
     fn xlsx_xlookup_written_with_future_prefix_and_round_trips() {
         // Bare XLOOKUP would be #NAME? in Excel; the file format
