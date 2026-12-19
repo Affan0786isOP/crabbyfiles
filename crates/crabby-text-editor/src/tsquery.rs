@@ -113,27 +113,43 @@ pub struct Query {
 
 impl Query {
     /// Capture names used anywhere in the query, sorted/deduped.
+    /// Iterative with depth/node caps: `Pattern`/`Query` fields
+    /// are pub, so a hand-built tree can bypass the parser's
+    /// caps and must not overflow the stack here.
     pub fn capture_names(&self) -> Vec<String> {
-        fn walk(p: &Pattern, out: &mut Vec<String>) {
-            if let Pattern::Node { children, .. } = p {
-                for c in children {
-                    if let Some(cap) = &c.capture {
-                        out.push(cap.clone());
-                    }
-                    walk(&c.pattern, out);
-                }
-            } else if let Pattern::Alternation(alts) = p {
-                for a in alts {
-                    walk(a, out);
-                }
-            }
-        }
         let mut out = Vec::new();
-        for qp in &self.patterns {
+        let mut visited = 0usize;
+        for qp in self.patterns.iter().take(MAX_PATTERN_NODES) {
             if let Some(cap) = &qp.capture {
-                out.push(cap.clone());
+                if out.len() < MAX_PATTERN_NODES {
+                    out.push(cap.clone());
+                }
             }
-            walk(&qp.root, &mut out);
+            let mut stack: Vec<(&Pattern, usize)> = vec![(&qp.root, 0)];
+            while let Some((p, depth)) = stack.pop() {
+                visited += 1;
+                if visited > MAX_PATTERN_NODES || depth > MAX_QUERY_DEPTH {
+                    continue;
+                }
+                match p {
+                    Pattern::Node { children, .. } => {
+                        for c in children {
+                            if let Some(cap) = &c.capture {
+                                if out.len() < MAX_PATTERN_NODES {
+                                    out.push(cap.clone());
+                                }
+                            }
+                            stack.push((&c.pattern, depth + 1));
+                        }
+                    }
+                    Pattern::Alternation(alts) => {
+                        for a in alts {
+                            stack.push((a, depth + 1));
+                        }
+                    }
+                    Pattern::Literal(_) | Pattern::Wildcard => {}
+                }
+            }
         }
         out.sort();
         out.dedup();
@@ -529,10 +545,24 @@ impl<'a> Matcher<'a> {
 
     /// Does `pattern` match `node`, appending captures?
     /// On failure, captures are rolled back to entry length.
-    fn matches(&mut self, pattern: &Pattern, node: &Node, caps: &mut Vec<Capture>) -> bool {
+    /// `depth` is pattern nesting depth (not child count): pub
+    /// `Pattern` fields let a hand-built tree bypass the
+    /// parser's depth cap, so recursion is guarded here too —
+    /// the step budget alone would let a deep alternation chain
+    /// overflow the stack before it trips.
+    fn matches(
+        &mut self,
+        pattern: &Pattern,
+        node: &Node,
+        caps: &mut Vec<Capture>,
+        depth: usize,
+    ) -> bool {
         self.steps += 1;
         if self.steps > MAX_STEPS {
             self.budget_exceeded = true;
+            return false;
+        }
+        if depth > MAX_QUERY_DEPTH {
             return false;
         }
         let mark = caps.len();
@@ -542,7 +572,7 @@ impl<'a> Matcher<'a> {
             Pattern::Alternation(alts) => {
                 let mut any = false;
                 for alt in alts {
-                    if self.matches(alt, node, caps) {
+                    if self.matches(alt, node, caps, depth + 1) {
                         any = true;
                         break;
                     }
@@ -556,7 +586,16 @@ impl<'a> Matcher<'a> {
                 anchored_end,
             } => {
                 let kind_ok = kind.as_ref().is_none_or(|k| k == node.kind.name());
-                kind_ok && self.match_children(children, &node.children, 0, 0, *anchored_end, caps)
+                kind_ok
+                    && self.match_children(
+                        children,
+                        &node.children,
+                        0,
+                        0,
+                        *anchored_end,
+                        caps,
+                        depth,
+                    )
             }
         };
         if !ok {
@@ -575,10 +614,16 @@ impl<'a> Matcher<'a> {
         ki: usize,
         anchored_end: bool,
         caps: &mut Vec<Capture>,
+        depth: usize,
     ) -> bool {
         self.steps += 1;
         if self.steps > MAX_STEPS {
             self.budget_exceeded = true;
+            return false;
+        }
+        // `pi` recursion depth is the child-pattern count; a
+        // hand-built over-cap list must not overflow the stack.
+        if pats.len() > MAX_PATTERN_NODES {
             return false;
         }
         if pi == pats.len() {
@@ -617,7 +662,7 @@ impl<'a> Matcher<'a> {
                         return false;
                     }
                     let mark = caps.len();
-                    if self.matches(&pat.pattern, &kids[k], caps) {
+                    if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
@@ -628,7 +673,8 @@ impl<'a> Matcher<'a> {
                                 });
                             }
                         }
-                        if self.match_children(pats, kids, pi + 1, k + 1, anchored_end, caps) {
+                        if self.match_children(pats, kids, pi + 1, k + 1, anchored_end, caps, depth)
+                        {
                             return true;
                         }
                         caps.truncate(mark);
@@ -643,7 +689,7 @@ impl<'a> Matcher<'a> {
                 // Try match first, then skip.
                 if start_ki < kids.len() {
                     let mark = caps.len();
-                    if self.matches(&pat.pattern, &kids[start_ki], caps) {
+                    if self.matches(&pat.pattern, &kids[start_ki], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
@@ -654,14 +700,21 @@ impl<'a> Matcher<'a> {
                                 });
                             }
                         }
-                        if self.match_children(pats, kids, pi + 1, start_ki + 1, anchored_end, caps)
-                        {
+                        if self.match_children(
+                            pats,
+                            kids,
+                            pi + 1,
+                            start_ki + 1,
+                            anchored_end,
+                            caps,
+                            depth,
+                        ) {
                             return true;
                         }
                         caps.truncate(mark);
                     }
                 }
-                self.match_children(pats, kids, pi + 1, start_ki, anchored_end, caps)
+                self.match_children(pats, kids, pi + 1, start_ki, anchored_end, caps, depth)
             }
             Quantifier::ZeroOrMore | Quantifier::OneOrMore => {
                 // Collect matching children as a subsequence
@@ -672,7 +725,7 @@ impl<'a> Matcher<'a> {
                 let mut k = start_ki;
                 while k < kids.len() {
                     let mark = caps.len();
-                    if self.matches(&pat.pattern, &kids[k], caps) {
+                    if self.matches(&pat.pattern, &kids[k], caps, depth + 1) {
                         if let Some(cap) = &pat.capture {
                             if caps.len() < MAX_CAPTURES {
                                 caps.push(Capture {
@@ -697,7 +750,8 @@ impl<'a> Matcher<'a> {
                     let (next_ki, snapshot) = &positions[count];
                     let full = caps.clone();
                     *caps = snapshot.clone();
-                    if self.match_children(pats, kids, pi + 1, *next_ki, anchored_end, caps) {
+                    if self.match_children(pats, kids, pi + 1, *next_ki, anchored_end, caps, depth)
+                    {
                         return true;
                     }
                     *caps = full;
@@ -708,6 +762,9 @@ impl<'a> Matcher<'a> {
     }
 
     fn predicates_ok(&self, preds: &[Predicate], caps: &[Capture]) -> bool {
+        if preds.len() > MAX_PATTERN_NODES {
+            return false;
+        }
         preds.iter().all(|pred| {
             let (name, check): (&str, Box<dyn Fn(&str) -> bool>) = match pred {
                 Predicate::Eq { capture, text } => {
@@ -761,7 +818,7 @@ pub fn run_query(query: &Query, tree: &Tree, text: &str) -> (Vec<QueryMatch>, Qu
     'outer: for node in order {
         for (idx, qp) in query.patterns.iter().enumerate() {
             let mut caps = Vec::new();
-            if matcher.matches(&qp.root, node, &mut caps) {
+            if matcher.matches(&qp.root, node, &mut caps, 0) {
                 if let Some(cap) = &qp.capture {
                     caps.push(Capture {
                         name: cap.clone(),
@@ -886,6 +943,77 @@ mod tests {
             &text[matches[0].captures[0].start..matches[0].captures[0].end],
             "a"
         );
+    }
+
+    #[test]
+    fn hand_built_deep_pattern_is_guarded() {
+        // Pub fields bypass parser depth/node caps: a deep
+        // alternation chain and a deep node chain must neither
+        // overflow the stack in capture_names nor in matching.
+        let mut pat = Pattern::Wildcard;
+        for _ in 0..2_000 {
+            pat = Pattern::Alternation(vec![pat]);
+        }
+        let query = Query {
+            patterns: vec![QueryPattern {
+                root: pat,
+                capture: Some("x".to_string()),
+                predicates: Vec::new(),
+            }],
+        };
+        assert_eq!(query.capture_names(), vec!["x"]);
+        let text = "let x = 1;";
+        let tree = parse(text).unwrap();
+        let (matches, report) = run_query(&query, &tree, text);
+        assert!(matches.is_empty(), "deep pattern matched: {report:?}");
+
+        let mut pat = Pattern::Wildcard;
+        for _ in 0..2_000 {
+            pat = Pattern::Node {
+                kind: None,
+                children: vec![ChildPattern {
+                    pattern: pat,
+                    quantifier: Quantifier::One,
+                    capture: Some("deep".to_string()),
+                    anchored_before: false,
+                }],
+                anchored_end: false,
+            };
+        }
+        let query = Query {
+            patterns: vec![QueryPattern {
+                root: pat,
+                capture: None,
+                predicates: Vec::new(),
+            }],
+        };
+        // Names within the depth cap are still collected.
+        assert_eq!(query.capture_names(), vec!["deep"]);
+        let (matches, _) = run_query(&query, &tree, text);
+        assert!(matches.is_empty());
+
+        // A flat but over-cap child list is refused, not recursed.
+        let wide = Pattern::Node {
+            kind: None,
+            children: (0..5_000)
+                .map(|_| ChildPattern {
+                    pattern: Pattern::Wildcard,
+                    quantifier: Quantifier::Optional,
+                    capture: None,
+                    anchored_before: false,
+                })
+                .collect(),
+            anchored_end: false,
+        };
+        let query = Query {
+            patterns: vec![QueryPattern {
+                root: wide,
+                capture: None,
+                predicates: Vec::new(),
+            }],
+        };
+        let (matches, _) = run_query(&query, &tree, text);
+        assert!(matches.is_empty());
     }
 
     #[test]

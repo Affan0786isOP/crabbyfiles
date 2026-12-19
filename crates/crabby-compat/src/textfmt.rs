@@ -17,6 +17,41 @@ pub(crate) fn esc(field: &str) -> String {
     out
 }
 
+/// Escape stored/untrusted text for one-line display (the
+/// `profile_copy` rule set): backslash, tab, newline, and carriage
+/// return get their usual escapes; every other control character
+/// (ESC included), the Unicode line/paragraph separators, and
+/// bidi/format controls become `\\u{...}`. Stored text rendered
+/// through this can neither forge extra verdict lines nor drive
+/// the terminal. This is stricter than [`esc`], which is only a
+/// store-format escaper.
+pub fn esc_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{feff}'
+                ) =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn unesc(field: &str) -> String {
     let mut out = String::with_capacity(field.len());
     let mut chars = field.chars();
@@ -74,6 +109,29 @@ mod tests {
         assert_eq!(parse_tri(tri(Some(true))), Some(Some(true)));
         assert_eq!(parse_tri(tri(None)), Some(None));
         assert_eq!(parse_tri("?"), None);
+    }
+
+    #[test]
+    fn esc_display_covers_controls_bidi_and_separators() {
+        assert_eq!(
+            esc_display("a\\b\tc\nd\re\u{1b}[2Kf"),
+            "a\\\\b\\tc\\nd\\re\\u{1b}[2Kf"
+        );
+        for (raw, escaped) in [
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{202e}', "\\u{202e}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{200b}', "\\u{200b}"),
+            ('\u{200f}', "\\u{200f}"),
+            ('\u{feff}', "\\u{feff}"),
+            ('\u{7f}', "\\u{7f}"),
+        ] {
+            let rendered = esc_display(&format!("x{raw}status: ready"));
+            assert_eq!(rendered, format!("x{escaped}status: ready"));
+            assert!(!rendered.contains(raw));
+        }
+        assert_eq!(esc_display("plain name (1)"), "plain name (1)");
     }
 }
 
@@ -231,7 +289,7 @@ pub fn read_bounded_text(path: &std::path::Path, cap: u64) -> std::io::Result<St
     use std::io::Read;
     let mut buf = Vec::new();
     open_regular_file(path)?
-        .take(cap + 1)
+        .take(cap.saturating_add(1))
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > cap {
         return Err(std::io::Error::new(
@@ -313,6 +371,8 @@ mod parent_guard_tests {
         let small = dir.join("small.txt");
         std::fs::write(&small, "hello").unwrap();
         assert_eq!(super::read_bounded_text(&small, 16).unwrap(), "hello");
+        // cap == u64::MAX must not overflow computing cap+1.
+        assert_eq!(super::read_bounded_text(&small, u64::MAX).unwrap(), "hello");
         let big = dir.join("big.txt");
         std::fs::write(&big, "x".repeat(64)).unwrap();
         assert!(super::read_bounded_text(&big, 16).is_err());

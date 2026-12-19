@@ -1,0 +1,37 @@
+#!/bin/sh
+# System-wide Crabby session autostart (fallback). Openbox runs
+# ~/.config/openbox/autostart when it exists (the skel copy, which
+# mirrors this) and this file otherwise, so a home created without
+# skel -- or with the skel autostart deleted -- still gets the
+# shell, the polkit agent and the first-boot hook instead of a
+# bare Openbox desktop.
+# Polkit authentication agent: without it auth_admin prompts
+# (installer helper) can never appear. Guard double-start.
+if command -v lxpolkit >/dev/null 2>&1 \
+   && ! pgrep -x lxpolkit >/dev/null 2>&1; then
+  lxpolkit &
+fi
+# Crabby Shell is the desktop; Openbox is only the WM underneath.
+if ! pgrep -x crabby-shell >/dev/null 2>&1; then
+  crabby-shell &
+fi
+# One-time welcome/setup wizard (idempotent; see crabby-first-boot).
+(sleep 2; crabby-first-boot) &
+# Recovery boot (exact crabby.recovery=1 token): surface the
+# read-only recovery status instead of leaving the rescue boot
+# looking like a normal session. Written to a cache file and
+# notified; nothing is executed or restored.
+case " $(cat /proc/cmdline 2>/dev/null) " in
+  *" crabby.recovery=1 "*)
+    (
+      sleep 3
+      _dir="${XDG_CACHE_HOME:-$HOME/.cache}/crabby"
+      mkdir -p "$_dir" 2>/dev/null
+      crabby-recovery-status --status \
+        > "$_dir/recovery-status.txt" 2>&1
+      command -v notify-send >/dev/null 2>&1 && \
+        notify-send "Crabby recovery boot" \
+          "Recovery status written to $_dir/recovery-status.txt"
+    ) &
+    ;;
+esac

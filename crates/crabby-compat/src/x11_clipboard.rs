@@ -333,7 +333,6 @@ fn read_property_sliced(
 ) -> Result<(u8, u32, Vec<u8>), String> {
     const SLICE: u32 = 256 * 1024;
     let mut out: Vec<u8> = Vec::new();
-    let mut seen: Option<(u8, u32)> = None;
     loop {
         let want = SLICE.min((cap + 1 - out.len().min(cap + 1)) as u32);
         let (f, t, bytes_after, slice) =
@@ -341,7 +340,6 @@ fn read_property_sliced(
         if f == 0 {
             return Ok((0, 0, Vec::new()));
         }
-        seen = Some((f, t));
         out.extend_from_slice(&slice);
         if out.len() > cap {
             return Err(format!(
@@ -349,8 +347,7 @@ fn read_property_sliced(
             ));
         }
         if bytes_after == 0 {
-            let (format, ty) = seen.expect("a slice was read");
-            return Ok((format, ty, out));
+            return Ok((f, t, out));
         }
         if slice.is_empty() {
             return Err("clipboard owner made no progress on a sliced read".into());

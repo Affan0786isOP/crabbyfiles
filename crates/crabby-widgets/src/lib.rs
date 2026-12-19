@@ -51,8 +51,9 @@ pub use shell::{
     FocusDirection, LayoutReport, WidgetAccess,
 };
 pub use suite_data::{
-    load_suite_data, parse_calendar_ics, parse_clock_alarms, parse_notes_store, CalendarSummary,
-    ClockSummary, NextAlarm, NotesSummary, Source, SuiteData, SuitePaths, UpcomingEvent,
+    load_suite_data, parse_calendar_ics, parse_clock_alarms, parse_notes_store,
+    sanitize_card_title, CalendarSummary, ClockSummary, NextAlarm, NotesSummary, Source, SuiteData,
+    SuitePaths, UpcomingEvent, MAX_CARD_TITLE_CHARS,
 };
 pub use system::{
     cpu_busy_percent, format_bytes, parse_battery, parse_cpu_count, parse_cpu_times, parse_loadavg,

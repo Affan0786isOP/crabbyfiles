@@ -392,7 +392,15 @@ pub fn serialize_blob(note: &Note, notebook_name: Option<&str>) -> String {
         note.created_at, note.updated_at
     ));
     if let Some(r) = note.reminder {
-        out.push_str(&format!("reminder\t{}\t{}\n", r.at, r.done as u8));
+        match r.repeat {
+            Some(rep) => out.push_str(&format!(
+                "reminder\t{}\t{}\t{}\n",
+                r.at,
+                r.done as u8,
+                rep.encode()
+            )),
+            None => out.push_str(&format!("reminder\t{}\t{}\n", r.at, r.done as u8)),
+        }
     }
     for att in &note.attachments {
         out.push_str(&format!(
@@ -493,7 +501,7 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
                 note.created_at = c.parse().map_err(|_| err("bad blob created_at"))?;
                 note.updated_at = u.parse().map_err(|_| err("bad blob updated_at"))?;
             }
-            ["reminder", at, done] => {
+            ["reminder", at, done] | ["reminder", at, done, _] => {
                 // Older blobs lack this line (no reminder);
                 // duplicate/out-of-range is malformed, and the
                 // content hash check would refuse it anyway.
@@ -504,9 +512,18 @@ pub fn parse_blob(text: &str) -> Result<(Note, Option<String>)> {
                 if !crate::model::valid_reminder_at(at) {
                     return Err(err("blob reminder_at out of range"));
                 }
+                let repeat = match parts.as_slice() {
+                    [_, _, _, encoded] => Some(
+                        crate::model::ReminderRepeat::decode(encoded)
+                            .filter(|rep| rep.is_valid(at))
+                            .ok_or_else(|| err("bad blob reminder repeat"))?,
+                    ),
+                    _ => None,
+                };
                 note.reminder = Some(crate::model::Reminder {
                     at,
                     done: flag(done)?,
+                    repeat,
                 });
             }
             ["attachment", name, mime, size, sha, rel] => {

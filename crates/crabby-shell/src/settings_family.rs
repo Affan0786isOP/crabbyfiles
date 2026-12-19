@@ -242,6 +242,14 @@ impl ChildProfile {
     pub fn is_category_blocked(&self, category: &str) -> bool {
         self.blocked_categories.iter().any(|c| c == category)
     }
+
+    /// Whether `app` may launch for this child. An empty
+    /// allowed-apps list is documented as *unrestricted*
+    /// (no allowlist recorded); a non-empty list is an
+    /// exact-match allowlist and everything else is refused.
+    pub fn is_app_allowed(&self, app: &str) -> bool {
+        self.allowed_apps.is_empty() || self.allowed_apps.iter().any(|a| a == app)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -627,5 +635,20 @@ mod rows_tests {
         assert!(rows
             .iter()
             .any(|r| r.id == "family.require_parent_approval_for_purchases"));
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn allowed_apps_empty_unrestricted_nonempty_allowlist() {
+        let mut kid = ChildProfile::new("Kid", AgeBand::Under13).unwrap();
+        assert!(kid.is_app_allowed("Anything"));
+        kid.allowed_apps = vec!["Paint".into(), "Reader".into()];
+        assert!(kid.is_app_allowed("Paint"));
+        assert!(!kid.is_app_allowed("Browser"));
+        assert!(!kid.is_app_allowed("paint"), "exact match only");
     }
 }

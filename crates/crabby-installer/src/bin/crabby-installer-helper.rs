@@ -15,10 +15,10 @@
 //! gates and writes nothing. No disk is opened by this binary.
 
 use crabby_installer::helper::{
-    append_audit_log, audit_line, event_line, execution_gate_refusals, parse_manifest,
-    parse_request, peer_policy_refusal, refuse_symlinked_dir_components, secret_presence_refusal,
-    secret_requirement, validate_binding, validate_request, ParsedManifest, PeerCred, Secret,
-    SecretRequirement, MAX_REQUEST_BYTES, MAX_SECRET_BYTES,
+    append_audit_log, audit_line, event_line, execution_gate_refusals, install_secrets_refusals,
+    parse_manifest, parse_request, peer_policy_refusal, refuse_symlinked_dir_components,
+    secret_requirements, validate_binding, validate_request, InstallSecrets, ParsedManifest,
+    PeerCred, Secret, MAX_REQUEST_BYTES, MAX_SECRET_BYTES,
 };
 use crabby_installer::helper_exec::{
     execute_sandbox, execute_sandbox_journaled, execute_sandbox_resume,
@@ -36,7 +36,8 @@ const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute | \
                      --execute-sandbox <image> --target-root <dir> \
                      [--journal <path> | --journal-state-dir <dir>] [--resume]) \
                      [--request <file> | --socket <path>] [--audit-log <path>] \
-                     [--allow-uid <uid>] [--secret-fd <fd>]\n\
+                     [--allow-uid <uid>] [--user-password-fd <fd>] \
+                     [--luks-passphrase-fd <fd> | --secret-fd <fd>]\n\
                      One sealed-manifest request per invocation. --validate proves the\n\
                      plan against the helper's own probe; --execute additionally\n\
                      enumerates the execution gates that still refuse (no disk written).\n\
@@ -50,9 +51,16 @@ const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute | \
                      or --journal-state-dir <dir>, and resumes an interrupted\n\
                      journaled sandbox run instead of starting a fresh one.\n\
                      Socket peers are checked against --allow-uid (or PKEXEC_UID under\n\
-                     polkit) before the request is read. A LUKS passphrase, when the\n\
-                     plan needs one, arrives only on --secret-fd (inherited, read to\n\
-                     EOF after the request); it never travels in the request itself.";
+                     polkit) before the request is read; --allow-uid is only valid\n\
+                     with --socket. Two secrets, each on its own inherited fd read\n\
+                     to EOF after the request (user password first, then LUKS):\n\
+                     the user password, always required at execute, on\n\
+                     --user-password-fd; the LUKS passphrase, required at execute\n\
+                     iff the plan encrypts, on --luks-passphrase-fd (legacy alias\n\
+                     --secret-fd, mutually exclusive with it). Secrets never travel\n\
+                     in the request itself, and validation takes neither: it\n\
+                     reports secret_required kind=user-password|luks-passphrase\n\
+                     for what execute will need.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
@@ -68,7 +76,8 @@ struct Args {
     socket: Option<PathBuf>,
     audit_log: Option<PathBuf>,
     allow_uid: Option<u32>,
-    secret_fd: Option<i32>,
+    user_password_fd: Option<i32>,
+    luks_passphrase_fd: Option<i32>,
     sandbox_image: Option<PathBuf>,
     target_root: Option<PathBuf>,
     journal: Option<PathBuf>,
@@ -85,7 +94,13 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut socket: Option<PathBuf> = None;
     let mut audit_log: Option<PathBuf> = None;
     let mut allow_uid: Option<u32> = None;
-    let mut secret_fd: Option<i32> = None;
+    let mut user_password_fd: Option<i32> = None;
+    let mut luks_passphrase_fd: Option<i32> = None;
+    // Which spelling supplied the LUKS fd, so the legacy
+    // --secret-fd alias and --luks-passphrase-fd refuse
+    // together (and each refuses twice) instead of one
+    // silently winning.
+    let mut luks_fd_flag: Option<&'static str> = None;
     let mut sandbox_image: Option<PathBuf> = None;
     let mut target_root: Option<PathBuf> = None;
     let mut journal: Option<PathBuf> = None;
@@ -135,10 +150,24 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--request" => take_value(&mut request, "--request")?,
             "--socket" => take_value(&mut socket, "--socket")?,
             "--audit-log" => take_value(&mut audit_log, "--audit-log")?,
-            "--allow-uid" | "--secret-fd" => {
+            "--allow-uid" | "--user-password-fd" | "--luks-passphrase-fd" | "--secret-fd" => {
                 let name = arg.clone();
                 i += 1;
                 let value = args.get(i).ok_or_else(|| format!("{name} needs a value"))?;
+                // Digits only: a single-dash value ("-1",
+                // "-7"), a leading '+', or any flag-shaped
+                // value is a usage error, never a number
+                // that happens to parse.
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(format!(
+                        "{name} {value:?} is not a {}",
+                        if name == "--allow-uid" {
+                            "uid"
+                        } else {
+                            "file descriptor"
+                        }
+                    ));
+                }
                 if name == "--allow-uid" {
                     if allow_uid.is_some() {
                         return Err("--allow-uid given twice".into());
@@ -149,16 +178,39 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                             .map_err(|_| format!("--allow-uid {value:?} is not a uid"))?,
                     );
                 } else {
-                    if secret_fd.is_some() {
-                        return Err("--secret-fd given twice".into());
-                    }
                     let fd = value
                         .parse::<i32>()
-                        .map_err(|_| format!("--secret-fd {value:?} is not a file descriptor"))?;
+                        .map_err(|_| format!("{name} {value:?} is not a file descriptor"))?;
                     if fd < 3 {
-                        return Err("--secret-fd must be an inherited fd >= 3".into());
+                        return Err(format!("{name} must be an inherited fd >= 3"));
                     }
-                    secret_fd = Some(fd);
+                    if name == "--user-password-fd" {
+                        if user_password_fd.is_some() {
+                            return Err("--user-password-fd given twice".into());
+                        }
+                        user_password_fd = Some(fd);
+                    } else {
+                        // --secret-fd is the legacy alias for
+                        // the LUKS passphrase fd only; the two
+                        // spellings are mutually exclusive.
+                        match luks_fd_flag {
+                            Some(prev) if prev == name => {
+                                return Err(format!("{name} given twice"));
+                            }
+                            Some(_) => {
+                                return Err("--luks-passphrase-fd and --secret-fd are mutually \
+                                     exclusive (same LUKS passphrase fd)"
+                                    .into());
+                            }
+                            None => {}
+                        }
+                        luks_fd_flag = Some(if name == "--secret-fd" {
+                            "--secret-fd"
+                        } else {
+                            "--luks-passphrase-fd"
+                        });
+                        luks_passphrase_fd = Some(fd);
+                    }
                 }
             }
             other => return Err(format!("unknown argument {other:?}")),
@@ -167,6 +219,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     if request.is_some() && socket.is_some() {
         return Err("--request and --socket are mutually exclusive".into());
+    }
+    if allow_uid.is_some() && socket.is_none() {
+        return Err("--allow-uid is only valid with --socket".into());
+    }
+    if user_password_fd.is_some() && user_password_fd == luks_passphrase_fd {
+        return Err("--user-password-fd and the LUKS passphrase fd must be different fds".into());
     }
     let mode = mode.ok_or("exactly one of --validate/--execute/--execute-sandbox is required")?;
     if mode == Mode::ExecuteSandbox && target_root.is_none() {
@@ -211,7 +269,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         socket,
         audit_log,
         allow_uid,
-        secret_fd,
+        user_password_fd,
+        luks_passphrase_fd,
         sandbox_image,
         target_root,
         journal,
@@ -378,33 +437,34 @@ impl SocketSession {
     fn respond(self, _events: &str) {}
 }
 
-/// Read the secret from its inherited fd, bounded, after the
-/// request has been received (the GUI writes the request,
-/// then the secret, then closes both). The fd is duplicated
-/// so the caller's descriptor table is left as found; the
+/// Read one secret from its inherited fd, bounded, after
+/// the request has been received (the GUI writes the
+/// request, then the user password, then the LUKS
+/// passphrase, closing each pipe). The fd is duplicated so
+/// the caller's descriptor table is left as found; the
 /// bytes are validated by `Secret::from_bytes` and never
-/// logged.
+/// logged. `flag` names the fd in errors only.
 #[cfg(unix)]
-fn read_secret_fd(fd: i32) -> Result<Secret, String> {
+fn read_secret_fd(fd: i32, flag: &str) -> Result<Secret, String> {
     use std::os::fd::BorrowedFd;
-    // SAFETY: fd comes from --secret-fd, an inherited
+    // SAFETY: fd comes from a secret-fd flag, an inherited
     // descriptor the launcher created for this invocation;
     // it is only borrowed long enough to duplicate it.
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     let owned = borrowed
         .try_clone_to_owned()
-        .map_err(|e| format!("secret fd {fd}: {e}"))?;
+        .map_err(|e| format!("{flag} fd {fd}: {e}"))?;
     let mut buf = Vec::new();
     std::fs::File::from(owned)
         .take(MAX_SECRET_BYTES as u64 + 3)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("reading secret fd: {e}"))?;
+        .map_err(|e| format!("reading {flag} fd: {e}"))?;
     Secret::from_bytes(buf)
 }
 
 #[cfg(not(unix))]
-fn read_secret_fd(_fd: i32) -> Result<Secret, String> {
-    Err("--secret-fd requires a Unix platform".into())
+fn read_secret_fd(_fd: i32, flag: &str) -> Result<Secret, String> {
+    Err(format!("{flag} requires a Unix platform"))
 }
 
 fn helper_uid() -> Option<u32> {
@@ -523,19 +583,36 @@ fn run(args: Args) -> (String, u8) {
     };
     events.push_str(&event_line("request_received", &[]));
 
-    // Secret next, before parsing: the GUI writes request,
-    // then secret, then closes both, so it never blocks on a
-    // full pipe while we decide. Shape errors refuse; the
-    // bytes are held only in the redacted Secret wrapper.
+    // Secrets next, before parsing, in protocol order:
+    // request, then user password, then LUKS passphrase. The
+    // GUI writes in that order and closes each pipe, so it
+    // never blocks on a full pipe while we decide. Shape
+    // errors refuse per secret; the bytes are held only in
+    // the redacted InstallSecrets wrapper.
     let mut refusals: Vec<Refusal> = Vec::new();
-    let mut secret: Option<Secret> = None;
-    if let Some(fd) = args.secret_fd {
-        match read_secret_fd(fd) {
-            Ok(s) => secret = Some(s),
-            Err(e) => refusals.push(Refusal {
-                code: "secret-invalid",
-                message: e,
-            }),
+    let mut secrets = InstallSecrets::none();
+    for (fd, flag, label, slot) in [
+        (
+            args.user_password_fd,
+            "--user-password-fd",
+            "user password",
+            &mut secrets.user_password,
+        ),
+        (
+            args.luks_passphrase_fd,
+            "--luks-passphrase-fd",
+            "LUKS passphrase",
+            &mut secrets.luks_passphrase,
+        ),
+    ] {
+        if let Some(fd) = fd {
+            match read_secret_fd(fd, flag) {
+                Ok(secret) => *slot = Some(secret),
+                Err(e) => refusals.push(Refusal {
+                    code: "secret-invalid",
+                    message: format!("{label}: {e}"),
+                }),
+            }
         }
     }
 
@@ -557,26 +634,39 @@ fn run(args: Args) -> (String, u8) {
                     let probed = probe_live_system();
                     refusals.extend(validate_request(&req, &parsed, &probed.disks));
                 }
-                if let Some(r) =
-                    secret_presence_refusal(&parsed, secret.is_some(), args.mode == Mode::Execute)
-                {
-                    refusals.push(r);
-                } else if secret_requirement(&parsed) == SecretRequirement::LuksPassphrase
-                    && secret.is_none()
-                {
-                    events.push_str(&event_line(
-                        "secret_required",
-                        &[("kind", "luks-passphrase")],
-                    ));
+                // Two-secret gate: execute and execute-sandbox
+                // take exactly the required set (user password
+                // always, LUKS iff encrypting); validation
+                // takes neither and instead reports what
+                // execute will require, per secret not
+                // supplied.
+                let executing = matches!(args.mode, Mode::Execute | Mode::ExecuteSandbox);
+                refusals.extend(install_secrets_refusals(&parsed, &secrets, executing));
+                if !executing {
+                    let required = secret_requirements(&parsed);
+                    let supplied = secrets.presence();
+                    if required.user_password && !supplied.user_password {
+                        events
+                            .push_str(&event_line("secret_required", &[("kind", "user-password")]));
+                    }
+                    if required.luks_passphrase && !supplied.luks_passphrase {
+                        events.push_str(&event_line(
+                            "secret_required",
+                            &[("kind", "luks-passphrase")],
+                        ));
+                    }
                 }
                 manifest = Some(parsed);
             }
         },
     }
-    // The secret's only job today is proving the plumbing:
-    // execution is still gate-refused below, so it is dropped
-    // (and overwritten) here, never stored or logged.
-    drop(secret);
+    // The secrets' only job today is proving the plumbing:
+    // real execution is still gate-refused below and the
+    // sandbox executor never receives them, so they are
+    // cleared (overwritten) and dropped here, never stored
+    // or logged.
+    secrets.clear();
+    drop(secrets);
 
     let validated = refusals.is_empty();
     if validated {
@@ -715,34 +805,140 @@ mod tests {
         assert!(parse_args(&args(&["--validate", "--request", "--execute"])).is_err());
         assert!(parse_args(&args(&["--validate", "--request", "a", "--request", "b"])).is_err());
         assert!(parse_args(&args(&["--validate", "--request", "a", "--socket", "b"])).is_err());
-        assert!(parse_args(&args(&[
+        let two_secret = parse_args(&args(&[
             "--execute",
+            "--socket",
+            "/run/x.sock",
             "--allow-uid",
             "1000",
-            "--secret-fd",
-            "7"
+            "--user-password-fd",
+            "3",
+            "--luks-passphrase-fd",
+            "4",
         ]))
-        .is_ok());
-        assert!(parse_args(&args(&["--execute", "--allow-uid", "root"])).is_err());
-        assert!(parse_args(&args(&["--execute", "--allow-uid", "-1"])).is_err());
-        assert!(parse_args(&args(&["--execute", "--allow-uid"])).is_err());
+        .unwrap();
+        assert_eq!(two_secret.allow_uid, Some(1000));
+        assert_eq!(two_secret.user_password_fd, Some(3));
+        assert_eq!(two_secret.luks_passphrase_fd, Some(4));
+        // --secret-fd is the LUKS alias, landing in the same slot.
+        let alias = parse_args(&args(&[
+            "--execute",
+            "--user-password-fd",
+            "3",
+            "--secret-fd",
+            "7",
+        ]))
+        .unwrap();
+        assert_eq!(alias.luks_passphrase_fd, Some(7));
+        // --allow-uid without --socket is a usage error.
+        assert!(parse_args(&args(&["--execute", "--allow-uid", "1000"])).is_err());
+        assert!(parse_args(&args(&[
+            "--validate",
+            "--request",
+            "r.txt",
+            "--allow-uid",
+            "1000"
+        ]))
+        .is_err());
         assert!(parse_args(&args(&[
             "--execute",
+            "--socket",
+            "/run/x.sock",
+            "--allow-uid",
+            "root"
+        ]))
+        .is_err());
+        // Single-dash / signed / flag-shaped values refuse.
+        for bad in ["-1", "-1000", "+1000", "--socket", ""] {
+            assert!(
+                parse_args(&args(&[
+                    "--execute",
+                    "--socket",
+                    "/run/x.sock",
+                    "--allow-uid",
+                    bad
+                ]))
+                .is_err(),
+                "--allow-uid {bad:?}"
+            );
+            assert!(
+                parse_args(&args(&["--execute", "--user-password-fd", bad])).is_err(),
+                "--user-password-fd {bad:?}"
+            );
+            assert!(
+                parse_args(&args(&["--execute", "--luks-passphrase-fd", bad])).is_err(),
+                "--luks-passphrase-fd {bad:?}"
+            );
+            assert!(
+                parse_args(&args(&["--execute", "--secret-fd", bad])).is_err(),
+                "--secret-fd {bad:?}"
+            );
+        }
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--socket",
+            "/run/x.sock",
+            "--allow-uid"
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--socket",
+            "/run/x.sock",
             "--allow-uid",
             "1",
             "--allow-uid",
             "2"
         ]))
         .is_err());
-        assert!(parse_args(&args(&["--execute", "--secret-fd", "0"])).is_err());
-        assert!(parse_args(&args(&["--execute", "--secret-fd", "2"])).is_err());
-        assert!(parse_args(&args(&["--execute", "--secret-fd", "x"])).is_err());
+        // fd < 3, non-numeric, duplicates, alias conflict and
+        // identical fds all refuse, for every spelling.
+        for flag in ["--user-password-fd", "--luks-passphrase-fd", "--secret-fd"] {
+            for bad in ["0", "1", "2", "x"] {
+                assert!(
+                    parse_args(&args(&["--execute", flag, bad])).is_err(),
+                    "{flag} {bad}"
+                );
+            }
+            assert!(
+                parse_args(&args(&["--execute", flag, "7", flag, "8"])).is_err(),
+                "{flag} twice"
+            );
+            assert!(
+                parse_args(&args(&["--execute", flag])).is_err(),
+                "{flag} bare"
+            );
+        }
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--luks-passphrase-fd",
+            "4",
+            "--secret-fd",
+            "7"
+        ]))
+        .is_err());
         assert!(parse_args(&args(&[
             "--execute",
             "--secret-fd",
             "7",
+            "--luks-passphrase-fd",
+            "4"
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--user-password-fd",
+            "3",
+            "--luks-passphrase-fd",
+            "3"
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--user-password-fd",
+            "7",
             "--secret-fd",
-            "8"
+            "7"
         ]))
         .is_err());
         assert!(parse_args(&args(&[
