@@ -1,3 +1,10 @@
+# DO NOT SUBMIT - STALE 0.1.3 DRAFT - UNSIGNED - UNPUBLISHED.
+# Quarantined: no crabbyfiles-0.1.3-setup.exe was ever published
+# as a release asset, so InstallerUrl/InstallerSha256 are
+# placeholders and this set must never be submitted. The current
+# draft shape is draft-0.2.0/; regenerate from a real published
+# asset with tools/signing/generate-winget-manifest.py (see
+# README.md) and delete this header before any winget-pkgs PR.
 PackageIdentifier: RoshanKumarSingh.CrabbyFiles
 PackageVersion: 0.1.3
 PackageLocale: en-US

@@ -184,6 +184,7 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
         )
     };
     Snapshot {
+        captured_at: crate::now_unix_secs(),
         status: FirewallStatus {
             backend: Backend::WindowsDefender,
             available: true,
@@ -328,6 +329,7 @@ pub fn snapshot_from_macos(
         },
     );
     Snapshot {
+        captured_at: crate::now_unix_secs(),
         status: FirewallStatus {
             backend: Backend::MacPf,
             available,
@@ -347,10 +349,16 @@ pub fn snapshot_from_macos(
 
 #[cfg(any(windows, target_os = "macos"))]
 fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new(prog)
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not run {prog}: {e}"))?;
+    let out = crate::run_bounded_cmd(
+        prog,
+        args,
+        std::time::Duration::from_secs(15),
+        4 * 1024 * 1024,
+    )
+    .map_err(|e| format!("could not run {prog}: {e}"))?;
+    if out.timed_out {
+        return Err(format!("{prog} timed out after 15s"));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if out.status.success() {
         Ok(stdout)
@@ -385,6 +393,7 @@ pub(crate) fn detect_windows() -> Snapshot {
             snap
         }
         Err(e) => Snapshot {
+            captured_at: crate::now_unix_secs(),
             status: FirewallStatus {
                 backend: Backend::WindowsDefender,
                 available: false,

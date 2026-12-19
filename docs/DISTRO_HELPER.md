@@ -27,7 +27,9 @@ validated jobs against a file-backed image and target-root
 directory only — real GPT bytes (protective MBR, primary and
 backup headers/entries, CRC32s) at the manifest geometry,
 mount-point tree, machine-id, fstab, locale, keyboard, a
-locked user account (no secret travels in the protocol),
+a user account whose shadow entry carries the explicit
+`!CRABBY-PASSWORD-PENDING` marker (locked, password NOT
+set — no backend hashes it yet; see "Two-secret protocol"),
 display-manager, GRUB and persistence config. It never opens
 a block device, refuses symlinked/non-regular images,
 non-empty target roots and LUKS manifests (no cryptsetup path;
@@ -35,25 +37,160 @@ never an unencrypted root dressed as encrypted), creates no
 filesystem inside partitions and unpacks no packages
 (generated files materialise empty at their sealed mode
 unless a config job writes real content). Peer-credential
-(`SO_PEERCRED`) checks and secret-fd plumbing are
-implemented: socket peers must match `--allow-uid` (or
-`PKEXEC_UID` under polkit) exactly, checked before the
-request is read and recorded in the audit log; a LUKS
-passphrase arrives only on an inherited `--secret-fd`, is
-held in a redacted in-memory wrapper, and execution refuses
-without it (`secret-missing`) or with one the plan does not
-need (`secret-unexpected`). The GUI-side invocation client
+(`SO_PEERCRED`) checks and the two-secret fd plumbing are
+implemented in the core/client: socket peers must match
+`--allow-uid` (or `PKEXEC_UID` under polkit) exactly,
+checked before the request is read and recorded in the
+audit log; the user password (always, at execute) and the
+LUKS passphrase (iff the plan encrypts) arrive only on
+separate inherited fds, held in redacted in-memory
+wrappers, with per-secret presence refusals
+(`user-password-missing`, `luks-passphrase-missing`,
+`*-unexpected`, `*-too-short`). Wiring the helper binary's
+argument parser/read order to the two fds is the remaining
+step (see "Two-secret protocol"); until then the binary
+still speaks the legacy single `--secret-fd` LUKS form and
+must not be treated as enforcing the user password. The GUI-side invocation client
 exists (`helper_client.rs`, `crabby-installer
 --invoke-helper validate|execute`): it preflights the sealed
 manifest locally so a plan that cannot pass never triggers a
 polkit prompt, launches the helper under `pkexec` with a
 one-shot socket in a private 0700 directory, sends the
-request envelope, passes any LUKS secret only on the
-inherited pipe fd, and parses the event stream strictly
+request envelope, passes the user password and any LUKS
+passphrase only on their inherited pipe fds, and parses
+the event stream strictly
 into a verdict. Gates 3 (QEMU install test) and 5 (real
 hardware) remain unmet; the real execution backend and
 security review are owed before any destructive job can
 run.
+
+## Two-secret protocol
+
+An install needs two distinct secrets. They are not
+interchangeable and neither substitutes for the other:
+
+| Secret | Required | Forbidden | Transport |
+| --- | --- | --- | --- |
+| User password | every execute dispatch | validation | `--user-password-fd <fd>` (client: fd 3) |
+| LUKS passphrase | execute iff the plan encrypts root | validation; unencrypted plans | `--luks-passphrase-fd <fd>` (client: fd 4; legacy alias `--secret-fd`) |
+
+Rules, enforced helper-side (`helper::secret_presence_refusals`
+/ `install_secrets_refusals`) and identically in client
+preflight (`helper_client::preflight_secrets`) and wizard
+dispatch (`WizardRun::run_execute`):
+
+- Validation carries neither secret; supplying either
+  refuses (`user-password-unexpected` /
+  `luks-passphrase-unexpected`).
+- Execution carries exactly the required set; a missing
+  one refuses (`user-password-missing` /
+  `luks-passphrase-missing`) before any gate opens, and an
+  unneeded LUKS passphrase refuses
+  (`luks-passphrase-unexpected`). The helper never accepts
+  secret material it has no use for.
+- Each secret is a single bounded line (≤ 4096 bytes, no
+  NUL/newline), at least 8 characters
+  (`*-too-short` re-checked helper-side), held only in the
+  redacted `Secret` wrapper (Debug shows neither value nor
+  length), cleared after transport/use and overwritten on
+  drop. Secrets never appear in argv, the manifest, the
+  request envelope, events, the audit log, or rendered
+  views; the sealed `etc/crabby/install-secrets.conf`
+  records only the presence rules, never values.
+- The wizard captures the user password at
+  `WizardRun::prepare` (validated by the manifest build),
+  keeps it only in the wrapper, takes it at execute
+  dispatch, and clears it on cancel or a refused dispatch.
+  The LUKS passphrase comes from the Install-step entry
+  (`PassphraseEntry`, fully redacted Debug) at dispatch.
+- Argument discipline for the helper binary (strict usage
+  errors, exit 2): each fd flag at most once, fd ≥ 3,
+  `--secret-fd` and `--luks-passphrase-fd` mutually
+  exclusive, the two secret fds distinct. Read order
+  mirrors the client write order: request, user password,
+  LUKS passphrase, each to EOF, bounded.
+
+**Password hashing is still owed — honestly.** No
+execution backend hashes the user password yet. The
+generated shadow entry is
+`user:!CRABBY-PASSWORD-PENDING:...`: the `!` keeps the
+account locked and the marker makes the pending state
+explicit. That is not a set password and must never be
+described as one. Before any real install can finish, the
+backend must replace the marker with a crypt hash of the
+transported password (or leave the account locked and say
+so at first boot). Decision owed: yescrypt (`$y$`, Debian
+default via libxcrypt — check the live image ships it and
+PAM accepts it) vs argon2id (`$argon2id$`, needs
+libargon2 + PAM support in the target). Whichever is
+chosen, hashing happens helper-side from the fd bytes,
+the plaintext is cleared immediately after, and fixture
+tests must prove the marker is gone and the hash verifies
+before gate 3/5 claims change.
+
+**Binary wiring status:** the core rules, client transport
+(two pipes, fd 3/4), and wizard dispatch above are
+implemented and fixture-tested. The helper binary
+(`src/bin/crabby-installer-helper.rs`) still parses only
+the legacy `--secret-fd`; wiring it to
+`--user-password-fd`/`--luks-passphrase-fd` +
+`install_secrets_refusals` (execute and execute-sandbox
+both count as executing) is required before the protocol
+is enforced end to end, and the legacy
+`secret_presence_refusal` must then be deleted. The
+sandbox backend likewise still writes a plain locked
+shadow entry; it must write the password-pending marker
+and, once hashing exists, consume the user-password fd.
+
+## Boot configuration (generated plan text)
+
+`configgen` generates Debian-shaped boot config; the
+helper re-validates the sealed shape (firmware/partition/
+file agreement) before any backend runs:
+
+- **LUKS root:** `/etc/crypttab`
+  (`crabby-root UUID=<container> none luks`),
+  `/etc/cryptsetup-initramfs/conf-hook` (`CRYPTSETUP=y`),
+  kernel `cryptopts=target=crabby-root,source=UUID=<container>,luks`
+  (Debian initramfs-tools form; Arch `cryptdevice=` is
+  refused by validation), exactly one
+  `root=UUID=<inner-fs>`, GRUB `insmod cryptodisk` +
+  `insmod luks2` + `cryptomount -u <container>` +
+  `GRUB_ENABLE_CRYPTODISK=y`, search by inner-fs UUID.
+  Container, inner-filesystem, and ESP UUID placeholders
+  are distinct layers and must stay distinct when the
+  helper substitutes read-back UUIDs. The recovery entry
+  carries the identical unlock/root tokens as the main
+  entry (parity is validated).
+- **Firmware:** UEFI plans carry an ESP and no bios_grub;
+  BIOS+GPT plans carry a bios_grub (EF02, no filesystem,
+  never formatted/mounted) partition and no ESP, in erase,
+  alongside, and manual modes. GRUB insmods the module for
+  the actual root filesystem (`ext2` driver for ext4,
+  `btrfs`, `xfs`) plus `part_gpt`; a wrong-fs module
+  refuses validation.
+- **Kernel path:** Debian versioned
+  `/boot/vmlinuz-CRABBY-KERNEL-VERSION` /
+  `/boot/initrd.img-CRABBY-KERNEL-VERSION` placeholders;
+  the helper substitutes the installed kernel version read
+  back from the target. No `/vmlinuz` symlink is assumed.
+- **Manual mode:** MiB-precision sizes end to end (a
+  512 MiB ESP no longer floors to 0 GiB), distinct
+  root/ESP-or-bios_grub/home/swap selections with
+  filesystem checks (ESP fat32 never reformatted, home
+  ext4/btrfs/xfs kept or formatted by explicit choice,
+  swap must be an existing swap partition). Core
+  model/layout/validation is implemented; the Partitions
+  step rows that set the selections are GUI wiring.
+- **Usernames:** one shared reserved list
+  (`model::RESERVED_USERNAMES`, incl. `sudo`, `admin`,
+  `systemd-*`) for wizard and helper; the helper re-checks
+  the sealed username.
+
+All of this is fixture/plan-text evidence only. Booting
+the generated config (LUKS unlock at GRUB and initramfs,
+BIOS bios_grub boot, recovery parity) is gate 3 (QEMU)
+and gate 5 (real hardware) proof, still owed.
 
 ## Why a helper at all
 
@@ -69,7 +206,7 @@ polkit-style:
   digest-sealed install manifest (`manifest.rs`) and generated
   config bundle (`configgen.rs`), shows the Summary, and asks
   the user to type the target device and approve the digest.
-- **Helper (privileged, does not exist yet):** a small,
+- **Helper (privileged, exists — validation/IPC/audit plus sandbox backend; real destructive execution still gate-refused):** a small,
   single-purpose, auditable binary that receives *only* a sealed
   manifest plus the user's typed confirmation, re-validates
   everything itself, and executes the job list with argv-vector
@@ -114,18 +251,24 @@ Deliberately tiny, one request per helper invocation:
   checks (`SO_PEERCRED`). No TCP, no abstract-namespace socket
   without credentials, no environment-variable input.
 - Request: `{ schema, manifest_text, typed_device,
-  approved_digest }` plus secrets on a separate inherited fd
-  (user password, LUKS passphrase) — secrets never travel in
-  the manifest, argv, environment, or the audit log, matching
-  the existing "password never in plan text" rule.
+  approved_digest }` plus secrets on separate inherited fds
+  (user password, LUKS passphrase — see "Two-secret
+  protocol") — secrets never travel in the manifest, argv,
+  environment, events, or the audit log, matching the
+  existing "password never in plan text" rule.
 - Response: a stream of structured progress events
   (`job_started`, `job_progress`, `job_done`, `refused`,
   `failed`, `finished`) with stable machine-readable codes,
   mirroring the `Refusal { code, message }` shape already used
-  by preflight. The GUI renders; it cannot steer. Cancellation
-  is a single `cancel` message honoured only between jobs
-  (never mid-format), and a cancelled/failed run leaves the
-  audit log saying exactly how far it got.
+  by preflight. The GUI renders; it cannot steer. There is
+  no cancel message: the helper is one-shot per invocation,
+  so cancellation exists only before dispatch (the wizard
+  drops the run and clears the captured password). Once
+  execute is dispatched it cannot be recalled; a transport
+  failure after dispatch renders as outcome unknown, and
+  the audit log/journal say how far it got. (An earlier
+  draft designed a between-jobs `cancel` message; it was
+  never implemented and is not part of the protocol.)
 - Size/rate limits: one manifest (bounded, e.g. 1 MiB), one
   execution at a time (install lock, as the model already
   sketches), no retries inside the helper.
@@ -263,7 +406,11 @@ real partitioning, or booting; the QEMU install harness
   dispatch, helper events mapped onto Install progress,
   refusal explanations, cancel only before dispatch — the
   one-shot helper cannot be recalled). The rendered Install
-  step consuming `WizardRun` is still owed.
+  step consumes `WizardRun::install_step_view_with`
+  (masked LUKS entry, execute blocked until ready) in the
+  GUI; manual home/swap/bios_grub selection rows in the
+  Partitions step are the remaining GUI wiring for the
+  manual-mode core.
 - Peer-credential checking on the socket is implemented
   (SO_PEERCRED via direct `getsockopt`, exact-match
   `--allow-uid`/`PKEXEC_UID` policy checked before the
@@ -293,7 +440,16 @@ real partitioning, or booting; the QEMU install harness
   sandbox form via `--journal-state-dir PATH` (conflicts
   with `--journal`, `--resume` allowed), preparing the
   parent directory guarded (0700 creation, symlinked
-  components refused). Real-execution journaling and
+  components refused, and the immediate parent pinned:
+  no group/other permission bits and owned by the
+  effective uid where knowable — a pre-planted loose or
+  foreign-owned state directory is refused, never
+  silently repaired). Recovery identity re-probe matches
+  serial-first, so device-node renumbering across a
+  reboot does not hide the target; duplicate serial (or
+  duplicate path when no serial was sealed) is
+  `target-ambiguous` manual intervention, never a guessed
+  first match. Real-execution journaling and
   recovery proof remain gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.
@@ -405,7 +561,7 @@ re-validation and fresh authorisation above.
 | `fstab` | no | idempotent | resume: rewrite generated config from the sealed plan |
 | `locale` | no | idempotent | resume: rewrite generated config from the sealed plan |
 | `keyboard` | no | idempotent | resume: rewrite generated config from the sealed plan |
-| `users` | no | idempotent | resume: recreate the locked account from the sealed plan (no secret is in the journal) |
+| `users` | no | idempotent | resume: recreate the password-pending locked account from the sealed plan (no secret is in the journal; hashing still owed) |
 | `displaymanager` | no | idempotent | resume: rewrite generated config from the sealed plan |
 | `grub` | yes | idempotent | resume: re-running converges to the sealed bootloader state |
 | `persistence` | yes | idempotent | resume: re-running converges to the sealed persistence config |
@@ -501,6 +657,72 @@ classifying as manual intervention on QEMU (gate 3) and
 real hardware (gate 5) — is owed, and until then no
 interrupted install should be resumed on this evidence.
 
+### Power-loss harness (gate 3 groundwork)
+
+`packaging/distro/qemu-powerloss-test.sh` is the harness
+shape for the owed gate-3 proof: boot the ISO with a blank
+virtual disk, let the installer execute and journal as it
+goes, cut power mid-install (SIGKILL to the whole QEMU
+process group, no guest shutdown, journal left exactly as
+last synced), then reboot and require the recovery surface
+to classify the journal the power loss left behind. The
+scenario matrix is the journal state at the moment of the
+cut, and the expected `--journal-status` verdict for each:
+
+| Scenario | Journal state | Expected verdict |
+| --- | --- | --- |
+| `resume` | `partition` done, `mount` started | `verdict: resume: continue the install from job …` |
+| `manual-destructive` | `partition` started | `verdict: manual intervention required: destructive-job-interrupted: …` |
+| `not-started` | phase `Validated`, nothing dispatched | `verdict: not started: …` |
+| `completed` | phase `Completed`, every job done | `verdict: completed: …` |
+| `corrupt` | truncated/garbage journal | load refuses, exit 1, no verdict line |
+
+A swapped disk is deliberately not a harness scenario:
+identity refusal stays with the recovery re-probe above
+(`IdentityMismatch` when the re-probed serial or presented
+digest differs from the sealed one), and
+`--journal-status` does not re-probe, so no fixture here
+can stand in for it.
+
+Three modes, in the install harness's shape. `--dry-run
+[work-dir] [scenario]` (default `resume`) writes the
+scenario journal fixture and a manifest recording the
+expected verdict, exit code and recovery marker, and
+prints the install boot, power-loss kill and recovery
+boot steps that would run, ending in `DRY-RUN OK`; it
+refuses to overwrite an existing journal and refuses a
+symlinked work dir. `--fixture-classify [work-dir]`
+writes all five scenario journals and asserts the
+`--journal-status` verdicts and exit codes against them,
+ending in `FIXTURE-CLASSIFY OK`; it requires
+`CRABBY_INSTALLER_BIN` to name an executable regular file
+(symlinks refused) and exits 2 without one, never a fake
+green. The distro validator runs that mode against a stub
+installer, which proves the harness plumbing against the
+classifier contract only; proving the classifier itself
+takes the same mode with the real `crabby-installer`
+binary. Real mode, `<iso> [log-dir] [scenario]`, refuses
+with exit 1 on a missing ISO or missing qemu/xorriso, and
+without `CRABBY_POWERLOSS_HARNESS_ACK=execute-real-owed`
+exits 2: `execute_real` and guest journal writing do not
+exist yet, so the run could only time out, and a timeout
+is not evidence. With the ack it boots, cuts power and
+asserts the recovery marker, expected red until the guest
+work lands. Strict args and env (`QEMU_TIMEOUT_SECS`,
+`QEMU_MEMORY_MB`, `KEEP_WORK`) refuse with exit 2, as in
+the install harness.
+
+Honest limits: nothing here has cut power to anything.
+`execute_real`, the guest writing the journal during a
+real install, the recovery boot surface and its markers,
+and a green QEMU power-loss run are all still owed, and
+the harness does not settle journal placement or
+persistence across a reboot (the live-session tmpfs
+caveat above). Dry-run and fixture-classify prove
+fixture/plumbing and the classifier contract only; until
+the green run exists, no interrupted install should be
+resumed on this evidence.
+
 ## Security review (2026-12-18, glint)
 
 Internal review of the validation core (`helper.rs`), sandbox
@@ -532,8 +754,10 @@ remains gate-refused. Headline classes closed:
   (planted FIFO refuses instead of hanging); every audit and
   event field is sanitised against line forging; refusal
   collection and manifest cardinalities are capped.
-- **Client/bridge:** secret pipe is `pipe2(O_CLOEXEC)` with
-  single-owner fds (double-close fixed); pkexec and helper
+- **Client/bridge:** secret pipes are `pipe2(O_CLOEXEC)`
+  with single-owner fds (double-close fixed), one per
+  secret, staged in the child so fd 3/4 assignment cannot
+  clobber the other pipe; pkexec and helper
   paths are absolute and, under polkit, canonicalised and
   verified root-owned/non-writable against the policy path;
   the socket peer is credential-checked before the request

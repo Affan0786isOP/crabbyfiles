@@ -30,20 +30,28 @@ use crabby_lock::model::{
     LockPhase, MediaSession, NetworkKind, NetworkStatus, NotificationPrivacy, PlaybackState,
     SubmitResult, UnavailableAuthenticator, UserAccount,
 };
+use crabby_lock::persist::{default_path, LockPrefs};
 
-/// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set.
-/// A load failure is a printed warning and no gate — never a
-/// crash, and the preview still does not lock any session.
-fn family_gate_from_env() -> Option<FamilyGate> {
-    let path = std::env::var("CRABBY_FAMILY_GATE_FILE").ok()?;
+/// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
+/// `(gate, load_error)`. An explicitly configured file that
+/// fails to load is a printed warning plus a recorded error
+/// the controller fails closed on (corrupt-state block) —
+/// never silently "no gate", and never a crash.
+fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
+    let Ok(path) = std::env::var("CRABBY_FAMILY_GATE_FILE") else {
+        return (None, None);
+    };
     if path.is_empty() {
-        return None;
+        return (None, None);
     }
     match load_family_gate(std::path::Path::new(&path)) {
-        Ok(gate) => Some(gate),
+        Ok(gate) => (Some(gate), None),
         Err(e) => {
-            eprintln!("crabby-lock: warning: ignoring family gate file {path}: {e}");
-            None
+            eprintln!(
+                "crabby-lock: warning: family gate file {path} failed to load: {e}; \
+                 failing closed"
+            );
+            (None, Some(e.to_string()))
         }
     }
 }
@@ -119,6 +127,10 @@ struct App {
     last_media_tick: i64,
     caps_lock: bool,
     shake_started: Option<Instant>,
+    /// Auto-lock policy/accessibility prefs file (live mode
+    /// only; demo/render never load or save it).
+    prefs_path: Option<std::path::PathBuf>,
+    prefs_dirty: bool,
 }
 
 impl App {
@@ -129,6 +141,7 @@ impl App {
         offset_source: OffsetSource,
         frozen_now: Option<i64>,
         seed: SeedState,
+        prefs_path: Option<std::path::PathBuf>,
     ) -> Self {
         let time = match frozen_now {
             Some(t) => TimeSource::frozen(t),
@@ -211,9 +224,17 @@ impl App {
             last_media_tick: now,
             caps_lock: false,
             shake_started: None,
+            prefs_path: if demo { None } else { prefs_path },
+            prefs_dirty: false,
         };
-        app.controller
-            .set_family_gate(family_gate_from_env(), offset_min);
+        app.apply_prefs();
+        let (family_gate, family_gate_error) = family_gate_from_env();
+        match family_gate_error {
+            Some(error) => app
+                .controller
+                .set_family_gate_load_error(Some(error), offset_min),
+            None => app.controller.set_family_gate(family_gate, offset_min),
+        }
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
@@ -221,6 +242,38 @@ impl App {
         }
         app.seed(seed, now);
         app
+    }
+
+    /// Load persisted auto-lock policy + accessibility.
+    /// Deserialize is fail-safe (corrupt values keep safe
+    /// defaults, never weaken locking); auth behaviour is
+    /// unchanged.
+    fn apply_prefs(&mut self) {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        let prefs = LockPrefs::load_from(path);
+        self.policy = prefs.policy;
+        self.a11y = prefs.accessibility;
+    }
+
+    fn persist_prefs(&mut self) {
+        if self.demo || !self.prefs_dirty {
+            return;
+        }
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let prefs = LockPrefs {
+            policy: self.policy.clone(),
+            accessibility: self.a11y,
+        };
+        match prefs.save_to(&path) {
+            Ok(()) => self.prefs_dirty = false,
+            Err(e) => {
+                self.status = format!("Could not save lock preferences: {e}");
+            }
+        }
     }
 
     fn seed(&mut self, seed: SeedState, now: i64) {
@@ -348,6 +401,27 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        let prefs_relevant = matches!(
+            id,
+            "privacy-cycle"
+                | "idle-prev"
+                | "idle-next"
+                | "toggle-suspend"
+                | "toggle-lid"
+                | "grace-cycle"
+                | "toggle-media"
+                | "toggle-switching"
+        ) || id.starts_with("a11y-");
+        if prefs_relevant {
+            self.prefs_dirty = true;
+        }
+        self.activate_inner(id);
+        if prefs_relevant {
+            self.persist_prefs();
+        }
+    }
+
+    fn activate_inner(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -1569,6 +1643,7 @@ struct Args {
     state: SeedState,
     offset_min: Option<i32>,
     now: Option<i64>,
+    prefs: Option<String>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
@@ -1580,6 +1655,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         state: SeedState::Locked,
         offset_min: None,
         now: None,
+        prefs: None,
     };
     let mut seen_state = false;
     let mut count = 0usize;
@@ -1679,6 +1755,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 }
                 a.offset_min = Some(n);
             }
+            "--prefs" => {
+                dup(a.prefs.is_some(), "--prefs")?;
+                a.prefs = Some(value(&mut it, "--prefs", false)?);
+            }
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
@@ -1716,6 +1796,9 @@ Usage: crabby-lock [--theme light|dark|glass] [--demo]
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
   --now <unix>     Freeze the clock at this Unix time (QA)
+  --prefs <path>   Auto-lock policy/accessibility prefs file
+                   (env CRABBY_LOCK_PREFS; default: Crabby
+                   config directory; live mode only)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_LOCK_RENDER too)
   --help           This text
@@ -1823,7 +1906,29 @@ fn main() {
         None if demo => (-300, OffsetSource::Explicit),
         None => discover_offset_min(),
     };
-    let mut app = App::new(kind, demo, offset_min, offset_source, args.now, args.state);
+    let prefs_path = if demo {
+        None
+    } else {
+        args.prefs
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CRABBY_LOCK_PREFS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .map(std::path::PathBuf::from)
+            .or_else(default_path)
+    };
+    let mut app = App::new(
+        kind,
+        demo,
+        offset_min,
+        offset_source,
+        args.now,
+        args.state,
+        prefs_path,
+    );
     let text = Text::load();
 
     if let Some(path) = render {
@@ -1854,7 +1959,10 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         match window.next_event(Duration::from_millis(250)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                app.persist_prefs();
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -1940,6 +2048,7 @@ mod args_tests {
             vec!["--offset-min", "9999"],
             vec!["--now", "-1"],
             vec!["--bogus"],
+            vec!["--prefs", "a", "--prefs", "b"],
         ] {
             assert!(p(&bad).is_err(), "{bad:?}");
         }
@@ -1965,6 +2074,52 @@ mod args_tests {
         }
         assert!(check_render_destination(&base.join("real/new.png")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prefs_load_apply_save_live_only() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_lock::model::NotificationPrivacy;
+        use crabby_lock::persist::LockPrefs;
+        use crabby_lock::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-lock-prefs-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock-prefs.txt");
+        let mut prefs = LockPrefs::default();
+        prefs.policy.idle_minutes = Some(5);
+        prefs.policy.privacy = NotificationPrivacy::HideAll;
+        prefs.accessibility.large_text = true;
+        prefs.save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Locked,
+            Some(path.clone()),
+        );
+        assert_eq!(app.policy.idle_minutes, Some(5));
+        assert_eq!(app.policy.privacy, NotificationPrivacy::HideAll);
+        assert!(app.a11y.large_text);
+        app.activate("toggle-suspend");
+        let saved = LockPrefs::load_from(&path);
+        assert_eq!(saved.policy.lock_on_suspend, app.policy.lock_on_suspend);
+        assert_eq!(saved.policy.idle_minutes, Some(5));
+        let demo_app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Locked,
+            Some(path.clone()),
+        );
+        assert!(demo_app.prefs_path.is_none());
+        assert!(!demo_app.a11y.large_text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -955,8 +955,13 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
 
 fn meter(app: &App, p: &mut Painter, r: Rect, pct: f32, fill: Color) {
     p.rounded_rect(r, r.height() / 2.0, app.theme.control_hover);
-    let w =
-        (r.width() * (pct.clamp(0.0, 100.0) / 100.0)).max(if pct > 0.0 { r.height() } else { 0.0 });
+    // NaN/inf percents render as empty, never NaN geometry.
+    let pct = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let w = (r.width() * (pct / 100.0)).max(if pct > 0.0 { r.height() } else { 0.0 });
     if w > 0.0 {
         p.rounded_rect(
             Rect::new(r.x(), r.y(), w.min(r.width()), r.height()),
@@ -2519,19 +2524,24 @@ fn print_once(state: &RecoveryState) {
         }
     );
     for reason in &reasons {
-        println!("  - {reason}");
+        println!("  - {}", sanitize_text(reason));
     }
     println!("Providers:");
     for p in &state.providers {
-        println!("  {:<28} {:<16} {}", p.name(), p.status.label(), p.detail);
+        println!(
+            "  {:<28} {:<16} {}",
+            p.name(),
+            p.status.label(),
+            sanitize_text(&p.detail)
+        );
     }
     println!("Restore points ({}):", state.points.len());
     for point in &state.points {
         println!(
             "  {:<34} {:<16} {:<22} {}",
-            point.label,
-            point.provider_id,
-            point.created_label,
+            sanitize_text(&point.label),
+            sanitize_text(&point.provider_id),
+            sanitize_text(&point.created_label),
             point
                 .size_bytes
                 .map(format_bytes)
@@ -2542,14 +2552,14 @@ fn print_once(state: &RecoveryState) {
     for b in &state.backups {
         println!(
             "  {:<16} {:<16} {}",
-            b.provider_id,
+            sanitize_text(&b.provider_id),
             b.state.label(),
-            b.detail
+            sanitize_text(&b.detail)
         );
     }
     println!("Reset options (all disabled):");
     for r in &state.reset_options {
-        println!("  {:<40} {}", r.title, r.danger.label());
+        println!("  {:<40} {}", sanitize_text(&r.title), r.danger.label());
     }
     println!("Destructive actions are disabled; create stops at a gated plan.");
 }
@@ -2621,7 +2631,7 @@ fn render_png(app: &App, text: &Text, path: &str) {
         eprintln!("crabby-recovery: {e}");
         std::process::exit(2);
     }
-    println!("rendered {path} ({w}x{h})");
+    println!("rendered {} ({w}x{h})", sanitize_text(path));
 }
 
 fn main() {
@@ -2695,6 +2705,16 @@ fn main() {
     }
     // --render is hermetic: saved prefs never change a screenshot;
     // explicit --theme/--section/--locale (or theme env) still win.
+    // An empty CRABBY_RECOVERY_RENDER is a usage error, not a
+    // render to "" or a silent GUI launch.
+    if args.render.is_none()
+        && std::env::var_os("CRABBY_RECOVERY_RENDER")
+            .map(|v| v.is_empty())
+            .unwrap_or(false)
+    {
+        eprintln!("crabby-recovery: CRABBY_RECOVERY_RENDER is empty (try --help)");
+        std::process::exit(2);
+    }
     let rendering = args.render.is_some() || std::env::var_os("CRABBY_RECOVERY_RENDER").is_some();
     let prefs = if rendering {
         Prefs::default()
