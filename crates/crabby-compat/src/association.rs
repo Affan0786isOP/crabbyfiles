@@ -305,15 +305,41 @@ fn read_utf16z(bytes: &[u8], off: usize) -> Option<String> {
 pub const DESKTOP_ID: &str = "crabby-compat.desktop";
 
 /// The `.desktop` entry that makes Crabby the handler. `Exec`
-/// points at the crabby-compat binary with `%f` (single file);
-/// quoting follows the desktop-entry spec for paths with spaces.
-pub fn render_desktop_entry(exec_path: &Path) -> String {
-    let exec = exec_path.to_string_lossy();
-    let quoted = if exec.contains(char::is_whitespace) {
-        format!("\"{}\"", exec.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        exec.into_owned()
-    };
+/// points at the crabby-compat binary with `%f` (single file).
+///
+/// The exec path is always double-quoted per the desktop-entry
+/// spec, with `%` doubled (`%%`, so a path cannot smuggle a field
+/// code) and `"`, `\`, `$`, and backtick backslash-escaped inside
+/// the quotes. A path containing control characters (newline
+/// included) or non-UTF-8 bytes is rejected: either could forge
+/// extra desktop-entry lines (e.g. a second `Exec=`) or cannot be
+/// represented in the UTF-8 entry at all.
+pub fn try_render_desktop_entry(exec_path: &Path) -> Result<String, String> {
+    let exec = exec_path.to_str().ok_or_else(|| {
+        "exec path is not valid UTF-8 and cannot be written to a desktop entry".to_string()
+    })?;
+    if exec.is_empty() {
+        return Err("exec path is empty".to_string());
+    }
+    if exec.chars().any(char::is_control) {
+        return Err(
+            "exec path contains control characters; refusing to write a desktop entry for it"
+                .to_string(),
+        );
+    }
+    let mut quoted = String::with_capacity(exec.len() + 2);
+    quoted.push('"');
+    for ch in exec.chars() {
+        match ch {
+            '%' => quoted.push_str("%%"),
+            '"' | '\\' | '$' | '`' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
     let mimes: Vec<&str> = ASSOCIATED_EXTENSIONS.iter().map(|(_, m)| *m).collect();
     let mut unique: Vec<&str> = Vec::new();
     for m in mimes {
@@ -321,7 +347,7 @@ pub fn render_desktop_entry(exec_path: &Path) -> String {
             unique.push(m);
         }
     }
-    format!(
+    Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Crabby Compatibility\n\
@@ -332,18 +358,31 @@ pub fn render_desktop_entry(exec_path: &Path) -> String {
          Categories=Utility;\n\
          MimeType={};\n",
         unique.join(";")
-    )
+    ))
+}
+
+/// [`try_render_desktop_entry`] for callers that have already
+/// validated the exec path.
+///
+/// # Panics
+/// Panics if the exec path is empty, non-UTF-8, or contains
+/// control characters; use [`try_render_desktop_entry`] (as
+/// [`install_association`] does) to reject those instead.
+pub fn render_desktop_entry(exec_path: &Path) -> String {
+    try_render_desktop_entry(exec_path).expect("exec path must be renderable in a desktop entry")
 }
 
 /// Parse `mimeapps.list` into `(mime, desktop_ids)` for the
-/// `[Default Applications]` and `[Added Associations]` sections.
+/// `[Default Applications]` section only. `[Added Associations]`
+/// merely registers a handler as available; it does not make it
+/// the default, so it never counts here.
 pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     let mut in_section = false;
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('[') {
-            in_section = matches!(line, "[Default Applications]" | "[Added Associations]");
+            in_section = line == "[Default Applications]";
             continue;
         }
         if !in_section || line.is_empty() || line.starts_with('#') {
@@ -363,8 +402,10 @@ pub fn parse_mimeapps(text: &str) -> Vec<(String, Vec<String>)> {
 }
 
 /// Current default handler for a MIME type, searching config dirs
-/// in priority order (first `mimeapps.list` that names one wins,
-/// matching freedesktop lookup closely enough for display).
+/// in priority order: the first dir whose `[Default Applications]`
+/// names a handler for `mime` wins (a dir naming it only under
+/// `[Added Associations]`, or with an empty handler list, does not
+/// count and the search continues).
 pub fn current_default(config_dirs: &[PathBuf], mime: &str) -> Option<String> {
     for dir in config_dirs {
         if let Ok(text) = read_bounded_text(&dir.join("mimeapps.list"), MAX_TEXT_INPUT_BYTES) {
@@ -610,6 +651,10 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "association".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it: if create_new
+    // failed because something already sat at the predictable
+    // temp path, that pre-existing file is not ours to delete.
+    let mut created = false;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -620,12 +665,13 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
             opts.mode(0o644);
         }
         let mut file = opts.open(&tmp)?;
+        created = true;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if write.is_err() {
+    if write.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     write
@@ -640,6 +686,10 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// breaks double-click silently — and symlinked targets are
 /// refused rather than written through.
 pub fn install_association(config_dir: &Path, exec_path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    // Reject an unrenderable exec path (control characters,
+    // non-UTF-8) before touching anything on disk.
+    let desktop_entry = try_render_desktop_entry(exec_path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let meta = std::fs::metadata(exec_path).map_err(|e| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -669,7 +719,7 @@ pub fn install_association(config_dir: &Path, exec_path: &Path) -> std::io::Resu
     refuse_symlink_or_nonfile(&desktop_path, "desktop entry")?;
     refuse_symlink_or_nonfile(&mimeapps_path, "mimeapps.list")?;
     std::fs::create_dir_all(&apps_dir)?;
-    write_atomic(&desktop_path, &render_desktop_entry(exec_path))?;
+    write_atomic(&desktop_path, &desktop_entry)?;
     let existing = match read_bounded_text(&mimeapps_path, MAX_TEXT_INPUT_BYTES) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -840,7 +890,7 @@ mod tests {
             Some(DESKTOP_ID)
         );
         let entry = std::fs::read_to_string(config.join("applications").join(DESKTOP_ID)).unwrap();
-        assert!(entry.contains(&format!("Exec={} open %f", exec.display())));
+        assert!(entry.contains(&format!("Exec=\"{}\" open %f", exec.display())));
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -934,6 +984,148 @@ mod tests {
         std::fs::remove_file(config.join("applications")).unwrap();
         std::fs::write(config.join("applications"), "x").unwrap();
         assert!(install_association(&config, &exec).is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn desktop_entry_always_quotes_and_escapes_exec() {
+        // No spaces, still quoted; %, ", \, $, and backtick are
+        // escaped so the path cannot smuggle a field code or break
+        // out of the quoted argument.
+        let entry = try_render_desktop_entry(Path::new("/opt/crabby-compat")).unwrap();
+        assert!(
+            entry.contains("Exec=\"/opt/crabby-compat\" open %f\n"),
+            "{entry}"
+        );
+        let entry = try_render_desktop_entry(Path::new("/opt/a b/%f\"$`\\crabby")).unwrap();
+        assert!(
+            entry.contains("Exec=\"/opt/a b/%%f\\\"\\$\\`\\\\crabby\" open %f\n"),
+            "{entry}"
+        );
+        assert_eq!(entry.matches("Exec=").count(), 1, "{entry}");
+    }
+
+    #[test]
+    fn desktop_entry_rejects_control_chars_and_install_writes_nothing() {
+        for bad in [
+            "/opt/crabby\nExec=/bin/evil",
+            "/opt/crabby\ropen",
+            "/opt/crabby\tcompat",
+            "/opt/crabby\u{1b}[2K",
+            "/opt/crabby\u{7f}",
+            "",
+        ] {
+            assert!(
+                try_render_desktop_entry(Path::new(bad)).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        // Even a real executable file whose name carries a newline
+        // is refused at install, before anything is written.
+        // (A newline in a file name is only creatable on Unix.)
+        #[cfg(unix)]
+        {
+            let home = fixture_dir("assoc-control-exec");
+            let config = home.join("config");
+            std::fs::create_dir_all(&config).unwrap();
+            let exec = home.join("crabby\nExec=evil");
+            std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert!(install_association(&config, &exec).is_err());
+            assert!(!config.join("applications").join(DESKTOP_ID).exists());
+            assert!(!config.join("mimeapps.list").exists());
+            let _ = std::fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn mimeapps_added_associations_is_not_a_default() {
+        let text = "[Added Associations]\napplication/x-msi=added.desktop;\n\n\
+                    [Default Applications]\ntext/plain=editor.desktop;\n";
+        assert_eq!(
+            parse_mimeapps(text),
+            vec![("text/plain".to_string(), vec!["editor.desktop".to_string()])]
+        );
+
+        let home = fixture_dir("assoc-added-not-default");
+        let first = home.join("first");
+        let second = home.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        // First dir names the type only as an added association
+        // (and with an empty default for the other type): neither
+        // counts, so the second dir's default wins.
+        std::fs::write(
+            first.join("mimeapps.list"),
+            "[Added Associations]\napplication/x-msi=added.desktop;\n\
+             [Default Applications]\napplication/x-ms-dos-executable=;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            second.join("mimeapps.list"),
+            "[Default Applications]\napplication/x-msi=default.desktop;\n\
+             application/x-ms-dos-executable=exe.desktop;\n",
+        )
+        .unwrap();
+        let dirs = vec![first.clone(), second.clone()];
+        assert_eq!(
+            current_default(&dirs, "application/x-msi").as_deref(),
+            Some("default.desktop")
+        );
+        assert_eq!(
+            current_default(&dirs, "application/x-ms-dos-executable").as_deref(),
+            Some("exe.desktop")
+        );
+        // First dir naming a real default wins over later dirs.
+        std::fs::write(
+            first.join("mimeapps.list"),
+            "[Default Applications]\napplication/x-msi=first.desktop;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            current_default(&dirs, "application/x-msi").as_deref(),
+            Some("first.desktop")
+        );
+        // Added-only everywhere is no default at all.
+        std::fs::write(
+            second.join("mimeapps.list"),
+            "[Added Associations]\napplication/x-msi=added.desktop;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            first.join("mimeapps.list"),
+            "[Added Associations]\napplication/x-msi=added.desktop;\n",
+        )
+        .unwrap();
+        assert_eq!(current_default(&dirs, "application/x-msi"), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_never_deletes_preexisting_temp_file() {
+        let home = fixture_dir("assoc-foreign-tmp");
+        let config = home.join("config");
+        let apps = config.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        // A foreign file already sits at the predictable temp path
+        // for the desktop entry: install fails (create_new) and
+        // must leave that file exactly as it was.
+        let tmp = apps.join(format!(".{DESKTOP_ID}.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, "foreign sentinel").unwrap();
+        let exec = home.join("crabby-compat");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(install_association(&config, &exec).is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
+        assert!(!apps.join(DESKTOP_ID).exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 }

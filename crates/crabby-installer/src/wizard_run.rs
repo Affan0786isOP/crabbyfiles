@@ -30,14 +30,16 @@
 //! that verdict honestly instead of simulating success. The
 //! helper is one-shot, so once execute is dispatched there is
 //! no cancel; [`WizardRun::cancel`] says so rather than
-//! pretending. A LUKS secret, when the plan needs one, is
-//! consumed by the transport call and never stored on the
-//! run, logged, or rendered.
-
-use crate::helper::{HelperRequest, Secret, MAX_SECRET_BYTES};
+//! pretending. Two secrets ride the execute dispatch only:
+//! the user password (captured from the wizard state at
+//! prepare into a redacted `Secret`, taken and cleared at
+//! dispatch/cancel) and, iff the plan encrypts, the LUKS
+//! passphrase from the entry. Neither is logged or rendered;
+/// validation carries neither.
+use crate::helper::{HelperRequest, InstallSecrets, Secret, SecretPresence, MAX_SECRET_BYTES};
 use crate::helper_client::{
-    invoke, outcome_from_events_bound, preflight, HelperEvent, HelperInvocation, HelperMode,
-    HelperOutcome,
+    invoke, outcome_from_events_bound, preflight_secrets, HelperEvent, HelperInvocation,
+    HelperMode, HelperOutcome,
 };
 use crate::manifest::{build_manifest, InstallManifest, Refusal};
 use crate::model::{InstallerState, Progress};
@@ -116,7 +118,7 @@ pub trait HelperTransport {
         &mut self,
         request: &HelperRequest,
         mode: HelperMode,
-        secret: Option<Secret>,
+        secrets: InstallSecrets,
     ) -> Result<HelperOutcome, String>;
 }
 
@@ -145,12 +147,13 @@ impl HelperTransport for PkexecTransport {
         &mut self,
         request: &HelperRequest,
         mode: HelperMode,
-        secret: Option<Secret>,
+        secrets: InstallSecrets,
     ) -> Result<HelperOutcome, String> {
         let mut inv = HelperInvocation::new(mode, self.helper_path.clone());
         inv.use_pkexec = self.use_pkexec;
         inv.audit_log = self.audit_log.clone();
-        inv.secret = secret;
+        inv.user_password = secrets.user_password;
+        inv.secret = secrets.luks_passphrase;
         inv.timeout = self.timeout;
         invoke(request, inv)
     }
@@ -207,17 +210,33 @@ fn refusal_explanation(code: &str) -> (&'static str, String) {
             "prototype-build",
             "This is a prototype build: real installation is refused in code.",
         ),
-        "secret-missing" => (
-            "secret-missing",
-            "This plan encrypts the root filesystem; a passphrase is required.",
+        "secret-missing" | "luks-passphrase-missing" => (
+            "luks-passphrase-missing",
+            "This plan encrypts the root filesystem; a LUKS passphrase is required.",
         ),
-        "secret-unexpected" => (
-            "secret-unexpected",
-            "A passphrase was supplied but this plan does not encrypt the root filesystem.",
+        "secret-unexpected" | "luks-passphrase-unexpected" => (
+            "luks-passphrase-unexpected",
+            "A LUKS passphrase was supplied but this plan does not encrypt the root filesystem.",
+        ),
+        "user-password-missing" => (
+            "user-password-missing",
+            "Execution requires the user password; it travels only to the helper on execute.",
+        ),
+        "user-password-unexpected" => (
+            "user-password-unexpected",
+            "A user password was supplied for validation, which never needs secret material.",
+        ),
+        "user-password-too-short" => (
+            "user-password-too-short",
+            "The user password must be at least 8 characters.",
+        ),
+        "luks-passphrase-too-short" => (
+            "luks-passphrase-too-short",
+            "The LUKS passphrase must be at least 8 characters.",
         ),
         "secret-invalid" => (
             "secret-invalid",
-            "The supplied passphrase was not a single bounded line.",
+            "A supplied secret was not a single bounded line.",
         ),
         "peer-not-authorised" | "peer-unknown" => (
             "peer-not-authorised",
@@ -265,6 +284,11 @@ pub struct WizardRun {
     /// events: once true, a refusal can no longer be
     /// described as "before any disk write".
     saw_job_events: bool,
+    /// User password captured at prepare, held only in this
+    /// redacted wrapper, taken at execute dispatch and
+    /// cleared on cancel/terminal refusal. Never logged,
+    /// rendered, or put in the manifest/request.
+    user_password: Option<Secret>,
 }
 
 impl WizardRun {
@@ -273,6 +297,12 @@ impl WizardRun {
     pub fn prepare(state: &InstallerState) -> Result<Self, Vec<String>> {
         let manifest = build_manifest(state)?;
         let plan = state.build_plan()?;
+        // Capture the user password for the execute dispatch.
+        // build_manifest already validated it (>= 8 chars,
+        // confirm match); a shape failure here is a hard
+        // prepare error, never a silently passwordless run.
+        let user_password = Secret::from_bytes(state.user.password.as_bytes().to_vec())
+            .map_err(|e| vec![format!("user password cannot be transported: {e}")])?;
         let mut log = vec![format!(
             "plan sealed: {} destructive job(s), digest {}...",
             manifest.destructive_jobs,
@@ -289,6 +319,7 @@ impl WizardRun {
             current_job: None,
             dispatched: None,
             saw_job_events: false,
+            user_password: Some(user_password),
         })
     }
 
@@ -317,9 +348,35 @@ impl WizardRun {
     }
 
     /// Whether executing this plan will require a LUKS
-    /// passphrase on the secret fd.
+    /// passphrase (legacy name; the user password is always
+    /// required at execute — see `secret_requirements`).
     pub fn secret_required(&self) -> bool {
+        self.luks_passphrase_required()
+    }
+
+    pub fn luks_passphrase_required(&self) -> bool {
         self.manifest.encrypt_root || self.progress.plan.jobs.iter().any(|j| j.module == "luks")
+    }
+
+    /// The user password is required for every execute
+    /// dispatch, encrypted or not.
+    pub fn user_password_required(&self) -> bool {
+        true
+    }
+
+    pub fn secret_requirements(&self) -> SecretPresence {
+        SecretPresence {
+            user_password: true,
+            luks_passphrase: self.luks_passphrase_required(),
+        }
+    }
+
+    /// Drop the captured user password without dispatching
+    /// (GUI leaving the Install step / preparing a new run).
+    pub fn clear_user_password(&mut self) {
+        if let Some(mut secret) = self.user_password.take() {
+            secret.clear();
+        }
     }
 
     /// Bind the user's typed device + approved digest to the
@@ -349,7 +406,7 @@ impl WizardRun {
         };
         // Validate-mode preflight: parse + binding + secret
         // shape rules, without requiring the secret yet.
-        match preflight(&request, HelperMode::Validate, false) {
+        match preflight_secrets(&request, HelperMode::Validate, SecretPresence::none()) {
             Ok(_) => {
                 self.log.push(format!(
                     "confirmation bound to {} (digest {}...)",
@@ -375,26 +432,44 @@ impl WizardRun {
     /// ready-validated; refusal is terminal for this run —
     /// choices must change and a new run be prepared.
     pub fn run_validate(&mut self, transport: &mut dyn HelperTransport) -> Result<(), String> {
-        let request = self.begin(HelperMode::Validate, false)?;
+        let request = self.begin(HelperMode::Validate, SecretPresence::none())?;
         self.dispatched = Some(HelperMode::Validate);
-        let outcome = transport.run(&request, HelperMode::Validate, None);
+        let outcome = transport.run(&request, HelperMode::Validate, InstallSecrets::none());
         self.complete(HelperMode::Validate, outcome)
     }
 
-    /// Dispatch execution. The secret, when the plan needs
-    /// one, is consumed by this call. In this prototype
+    /// Dispatch execution. `luks_passphrase` is the LUKS
+    /// secret when the plan encrypts (consumed by this call);
+    /// the user password captured at prepare is taken here
+    /// and always transported. Presence is preflight-checked
+    /// per secret before the transport is called, so a
+    /// missing/extra secret refuses without burning a polkit
+    /// prompt — and the captured password is cleared either
+    /// way once execute is attempted. In this prototype
     /// build the helper answers with gate refusals; the run
     /// renders that verdict, it does not simulate success.
     pub fn run_execute(
         &mut self,
         transport: &mut dyn HelperTransport,
-        secret: Option<Secret>,
+        luks_passphrase: Option<Secret>,
     ) -> Result<(), String> {
-        let request = self.begin(HelperMode::Execute, secret.is_some())?;
+        let presence = SecretPresence {
+            user_password: self.user_password.is_some(),
+            luks_passphrase: luks_passphrase.is_some(),
+        };
+        let request = match self.begin(HelperMode::Execute, presence) {
+            Ok(request) => request,
+            Err(e) => {
+                self.clear_user_password();
+                drop(luks_passphrase);
+                return Err(e);
+            }
+        };
+        let secrets = InstallSecrets::new(self.user_password.take(), luks_passphrase);
         self.dispatched = Some(HelperMode::Execute);
         self.phase = RunPhase::Executing;
         self.log.push("execute dispatched to helper".into());
-        let outcome = transport.run(&request, HelperMode::Execute, secret);
+        let outcome = transport.run(&request, HelperMode::Execute, secrets);
         self.complete(HelperMode::Execute, outcome)
     }
 
@@ -406,6 +481,7 @@ impl WizardRun {
             RunPhase::AwaitingConfirmation | RunPhase::Ready { .. } => {
                 self.phase = RunPhase::Cancelled;
                 self.request = None;
+                self.clear_user_password();
                 self.log.push("cancelled before dispatch".into());
                 CancelOutcome::Cancelled
             }
@@ -418,7 +494,11 @@ impl WizardRun {
     /// binding + secret-presence) so a plan that cannot pass
     /// never triggers a polkit prompt. Preflight refusal is
     /// terminal and the transport is never called.
-    fn begin(&mut self, mode: HelperMode, secret_present: bool) -> Result<HelperRequest, String> {
+    fn begin(
+        &mut self,
+        mode: HelperMode,
+        supplied: SecretPresence,
+    ) -> Result<HelperRequest, String> {
         match self.phase {
             RunPhase::Ready { .. } => {}
             RunPhase::AwaitingConfirmation => {
@@ -438,7 +518,7 @@ impl WizardRun {
             .request
             .clone()
             .ok_or("confirmed request missing (internal state error)")?;
-        if let Err(refusals) = preflight(&request, mode, secret_present) {
+        if let Err(refusals) = preflight_secrets(&request, mode, supplied) {
             self.refusals = refusals;
             for r in &self.refusals {
                 self.log
@@ -569,8 +649,10 @@ impl WizardRun {
                 }
             }
             "secret_required" => {
-                self.log
-                    .push("helper reports a LUKS passphrase will be required".into());
+                let kind = event.field("kind").unwrap_or("secret");
+                self.log.push(format!(
+                    "helper reports a {kind} will be required at execute"
+                ));
             }
             "job_started" => {
                 self.saw_job_events = true;
@@ -656,6 +738,7 @@ impl WizardRun {
         if let Some(job) = &self.current_job {
             lines.push(format!("current job: {job}"));
         }
+        lines.push("user password: required at execute (sent only to the helper on its fd)".into());
         if self.secret_required() {
             lines.push("encryption: LUKS passphrase required at execute".into());
         }
@@ -788,6 +871,8 @@ impl WizardRun {
                 RunPhase::AwaitingConfirmation | RunPhase::Ready { .. }
             ),
             secret_required: self.secret_required(),
+            user_password_required: true,
+            luks_passphrase_required: self.luks_passphrase_required(),
             passphrase: if self.secret_required() && matches!(self.phase, RunPhase::Ready { .. }) {
                 Some(PassphraseView::from_entry(entry))
             } else {
@@ -850,7 +935,12 @@ pub struct InstallStepView {
     pub log_tail: Vec<String>,
     /// True only before dispatch (the helper is one-shot).
     pub cancel_available: bool,
+    /// Legacy name for `luks_passphrase_required`.
     pub secret_required: bool,
+    /// Always true: execute dispatch transports the user
+    /// password captured at prepare.
+    pub user_password_required: bool,
+    pub luks_passphrase_required: bool,
     /// Masked passphrase-entry state, present only when the
     /// plan encrypts and the run is Ready (execute reachable).
     pub passphrase: Option<PassphraseView>,
@@ -897,8 +987,9 @@ pub const MIN_PASSPHRASE_CHARS: usize = 8;
 
 /// GUI-side LUKS passphrase entry (passphrase + confirm).
 ///
-/// The entry is deliberately not `Clone`, its `Debug` shows
-/// lengths only, and buffers are overwritten on clear/drop.
+/// The entry is deliberately not `Clone`, its `Debug` is
+/// fully redacted (no value, no length), and buffers are
+/// overwritten on clear/drop.
 /// The only way out is [`Self::take_secret`], which consumes
 /// and clears both fields; the resulting [`Secret`] goes
 /// straight to the transport. Nothing here is rendered,
@@ -1020,13 +1111,9 @@ impl PassphraseEntry {
 
 impl std::fmt::Debug for PassphraseEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PassphraseEntry")
-            .field(
-                "passphrase_chars",
-                &self.char_len(PassphraseField::Passphrase),
-            )
-            .field("confirm_chars", &self.char_len(PassphraseField::Confirm))
-            .finish()
+        // No value, no exact length. Masked rendering uses
+        // char_len through the view, never Debug.
+        write!(f, "PassphraseEntry(<redacted>)")
     }
 }
 
@@ -1091,7 +1178,7 @@ mod tests {
     struct FixtureTransport {
         events: String,
         calls: usize,
-        saw_secret: bool,
+        saw_presence: SecretPresence,
     }
 
     impl FixtureTransport {
@@ -1099,7 +1186,7 @@ mod tests {
             FixtureTransport {
                 events: events.to_string(),
                 calls: 0,
-                saw_secret: false,
+                saw_presence: SecretPresence::none(),
             }
         }
     }
@@ -1109,10 +1196,11 @@ mod tests {
             &mut self,
             _request: &HelperRequest,
             _mode: HelperMode,
-            secret: Option<Secret>,
+            secrets: InstallSecrets,
         ) -> Result<HelperOutcome, String> {
             self.calls += 1;
-            self.saw_secret = secret.is_some();
+            self.saw_presence = secrets.presence();
+            drop(secrets);
             let events = parse_events(&self.events)?;
             crate::helper_client::outcome_from_events(events, Some(0))
         }
@@ -1124,7 +1212,7 @@ mod tests {
             &mut self,
             _request: &HelperRequest,
             _mode: HelperMode,
-            _secret: Option<Secret>,
+            _secrets: InstallSecrets,
         ) -> Result<HelperOutcome, String> {
             Err("helper binary missing".into())
         }
@@ -1270,17 +1358,68 @@ mod tests {
 
     #[test]
     fn secret_presence_rules_gate_dispatch() {
-        // Demo plan does not encrypt: a secret must refuse in
-        // preflight, transport never called, secret dropped.
+        // Plain plan: LUKS passphrase must refuse in preflight,
+        // transport never called, secrets dropped/cleared.
         let mut run = confirmed();
         assert!(!run.secret_required());
+        assert!(run.user_password_required());
         let secret = Secret::from_bytes(b"hunter2-example".to_vec()).unwrap();
         let mut transport = FixtureTransport::new("event=finished verdict=validated\n");
         assert!(run.run_execute(&mut transport, Some(secret)).is_err());
         assert_eq!(transport.calls, 0);
         assert_eq!(run.phase(), &RunPhase::Refused);
-        assert!(run.refusals().iter().any(|r| r.code == "secret-unexpected"));
+        assert!(run
+            .refusals()
+            .iter()
+            .any(|r| r.code == "luks-passphrase-unexpected"));
         assert!(!run.summary_lines().iter().any(|l| l.contains("hunter2")));
+        assert!(run.user_password.is_none(), "captured password cleared");
+
+        // Plain execute transports the user password, no LUKS.
+        let mut run = confirmed();
+        let digest = run.manifest().digest_hex.clone();
+        let device = run.manifest().disk_device.clone();
+        let events = format!(
+            "event=validated digest={digest} target={device}\n\
+             event=refused code=qemu-gate\nevent=finished verdict=refused\n"
+        );
+        let mut transport = FixtureTransport::new(&events);
+        run.run_execute(&mut transport, None).unwrap();
+        assert_eq!(
+            transport.saw_presence,
+            SecretPresence {
+                user_password: true,
+                luks_passphrase: false
+            }
+        );
+        assert!(!run.log().iter().any(|l| l.contains("correct-horse")));
+
+        // LUKS execute without passphrase refuses pre-dispatch.
+        let mut state = ready_state();
+        state.encrypt_root = true;
+        let mut run = WizardRun::prepare(&state).unwrap();
+        let device = run.manifest().disk_device.clone();
+        let digest = run.manifest().digest_hex.clone();
+        run.confirm(&device, &digest).unwrap();
+        let mut transport = FixtureTransport::new("event=finished verdict=validated\n");
+        assert!(run.run_execute(&mut transport, None).is_err());
+        assert_eq!(transport.calls, 0);
+        assert!(run
+            .refusals()
+            .iter()
+            .any(|r| r.code == "luks-passphrase-missing"));
+
+        // Validate transports neither secret.
+        let mut run = confirmed();
+        let digest = run.manifest().digest_hex.clone();
+        let device = run.manifest().disk_device.clone();
+        let events = format!(
+            "event=validated digest={digest} target={device}\nevent=finished verdict=validated\n"
+        );
+        let mut transport = FixtureTransport::new(&events);
+        run.run_validate(&mut transport).unwrap();
+        assert_eq!(transport.saw_presence, SecretPresence::none());
+        assert!(run.user_password.is_some(), "kept for execute");
     }
 
     #[test]
@@ -1378,8 +1517,10 @@ mod tests {
         let mut e = entry_with("correct-horse-9", "correct-horse-9");
         assert_eq!(e.status(), PassphraseStatus::Ready);
         assert!(e.ready());
-        // Debug never carries the secret.
-        assert!(!format!("{e:?}").contains("correct"));
+        // Debug never carries the secret or its exact length.
+        let dbg = format!("{e:?}");
+        assert!(!dbg.contains("correct"), "{dbg}");
+        assert!(!dbg.contains("15"), "{dbg}");
         let secret = e.take_secret().unwrap();
         assert_eq!(secret.len(), "correct-horse-9".len());
         // Taking consumes and clears both fields.

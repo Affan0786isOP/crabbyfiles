@@ -33,13 +33,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, HitMeta, Hits, Pal, PillTone, Text, CRAB, STATUS_H, TITLE_H};
-use crabby_installer::firstboot::{FirstBootState, FirstBootStep, ThemeChoice, ACCENTS};
+use crabby_installer::firstboot::{
+    config_home_from_env, FirstBootState, FirstBootStep, ThemeChoice, ACCENTS,
+};
 use crabby_installer::focus::{FocusControl, FocusKey, FocusKind, FocusModel, FocusOutcome};
 use crabby_installer::helper_client::default_helper_path;
-use crabby_installer::manifest::rendered_digest;
 use crabby_installer::journal_placement::{
     canonical_journal_path, discover_journal_path, JournalPlacement, JOURNAL_ENV, STATE_DIR_ENV,
 };
+use crabby_installer::manifest::rendered_digest;
 use crabby_installer::model::{
     derive_username, password_strength, InstallerState, PartitionMode, RootFs, Step, KEYBOARDS,
     LANGUAGES, TIMEZONES,
@@ -48,8 +50,7 @@ use crabby_installer::persistence::{
     check_conf, read_conf_file, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
 };
 use crabby_installer::recovery_surface::{
-    notice_lines, probe_recovery_path, probe_recovery_path_reprobed, recovery_journal_path,
-    RecoveryKind, RecoveryNotice,
+    notice_lines, probe_recovery_path, probe_recovery_path_reprobed, RecoveryKind, RecoveryNotice,
 };
 use crabby_installer::wizard_run::{
     JobRowState, PassphraseEntry, PassphraseField, PkexecTransport, RunPhase, WizardRun,
@@ -125,6 +126,55 @@ struct App {
     /// on the Welcome step: resume execution stays
     /// gate-refused, so the banner registers no hit regions.
     recovery: Option<RecoveryNotice>,
+    /// True only for a screenshot render over labelled demo
+    /// data. This is the sole context in which demo mutation
+    /// (auto erase-acknowledgement, sealing+confirming the
+    /// demo plan for the Install step) may happen: an
+    /// interactive launch — probed or demo — and a probed
+    /// render must never grant the acknowledgement or seal a
+    /// plan the user did not review on Summary.
+    demo_render: bool,
+    /// Config home first-boot Finish applies into; `None`
+    /// resolves XDG/HOME at finish time. Tests inject a
+    /// fixture directory so Finish never writes a real home.
+    fb_config_home: Option<PathBuf>,
+    /// First-boot choices have been applied (settings written
+    /// + done marker). Guards double-Finish re-applying and
+    /// lets the Done step report honestly.
+    fb_applied: bool,
+}
+
+/// Overwrite and clear the wizard state's password fields
+/// once `WizardRun::prepare` has captured the password into
+/// its redacted `Secret`: the plaintext must not linger in
+/// `InstallerState` (cloned for rendering, Debug-redacted
+/// but still resident) for the rest of the session. Going
+/// back to Summary after sealing therefore requires
+/// re-entering the password on the Users step — deliberate.
+fn clear_captured_password(state: &mut InstallerState) {
+    for field in [&mut state.user.password, &mut state.user.password_confirm] {
+        // SAFETY: zero bytes are valid UTF-8 (NUL), so the
+        // String invariant holds throughout; the field is
+        // emptied before anything can observe it.
+        let bytes = unsafe { field.as_mut_vec() };
+        for b in bytes.iter_mut() {
+            *b = 0;
+        }
+        std::hint::black_box(&*bytes);
+        field.clear();
+    }
+}
+
+/// MiB-precision size for partition display: sub-GiB
+/// partitions (512 MiB ESP, 2 MiB bios_grub) must not floor
+/// to "0 GiB"; whole GiB stays GiB, anything else is exact
+/// MiB rather than a rounded GiB.
+fn format_size_mib(size_mib: u64) -> String {
+    if size_mib >= 1024 && size_mib % 1024 == 0 {
+        format!("{} GiB", size_mib / 1024)
+    } else {
+        format!("{size_mib} MiB")
+    }
 }
 
 impl App {
@@ -149,6 +199,9 @@ impl App {
             passphrase: PassphraseEntry::new(),
             summary_digest: None,
             recovery: None,
+            demo_render: false,
+            fb_config_home: None,
+            fb_applied: false,
         }
     }
 
@@ -157,12 +210,20 @@ impl App {
     /// step shows the Ready view. The helper is never invoked
     /// for a render; the status line labels it demo data.
     fn ensure_wizard_demo(&mut self) {
+        if !self.demo_render {
+            // Interactive/probed state: never auto-acknowledge
+            // erase, never seal or confirm a plan from a step
+            // jump. The Install step renders its no-sealed-plan
+            // state instead.
+            return;
+        }
         if self.wizard.is_none() {
             self.state.erase_acknowledged = true;
             // Demo plan encrypts so the rendered Install step
             // shows the LUKS passphrase entry surface.
             self.state.encrypt_root = true;
             if let Ok(mut run) = WizardRun::prepare(&self.state) {
+                clear_captured_password(&mut self.state);
                 // Demo only: no Summary approval exists, so
                 // summary_digest stays None and the dispatch
                 // handler refuses validate/execute for this
@@ -444,6 +505,13 @@ impl App {
                             }
                         }
                         self.wizard = Some(run);
+                        // Prepare captured the password into
+                        // the run's Secret; the state copy
+                        // (and its confirm twin) is wiped. On
+                        // the digest-mismatch refusals above
+                        // the run is dropped and the state
+                        // password stays for re-review.
+                        clear_captured_password(&mut self.state);
                         self.typed_device.clear();
                         self.passphrase.clear();
                         self.pending_focus = Some("field:typed_device".into());
@@ -584,8 +652,15 @@ impl App {
                 return;
             }
             s.disk = idx;
+            // Manual indices name partitions of the old disk;
+            // every selection (and the home-format choice)
+            // resets rather than pointing at a stale index.
             s.manual_root = None;
             s.manual_esp = None;
+            s.manual_home = None;
+            s.manual_swap = None;
+            s.manual_bios_grub = None;
+            s.manual_home_format = false;
         } else if let Some(v) = id.strip_prefix("mode:") {
             s.mode = match v {
                 "alongside" => PartitionMode::Alongside,
@@ -596,6 +671,12 @@ impl App {
             s.manual_root = v.parse().ok();
         } else if let Some(v) = id.strip_prefix("manual-esp:") {
             s.manual_esp = v.parse().ok();
+        } else if let Some(v) = id.strip_prefix("manual-home:") {
+            s.manual_home = v.parse().ok();
+        } else if let Some(v) = id.strip_prefix("manual-swap:") {
+            s.manual_swap = v.parse().ok();
+        } else if let Some(v) = id.strip_prefix("manual-bios-grub:") {
+            s.manual_bios_grub = v.parse().ok();
         } else if id.starts_with("field:") {
             self.focus.focus(id);
             self.pending_focus = Some(id.to_string());
@@ -605,6 +686,12 @@ impl App {
                 "fs:ext4" => s.root_fs = RootFs::Ext4,
                 "fs:btrfs" => s.root_fs = RootFs::Btrfs,
                 "toggle:encrypt" => s.encrypt_root = !s.encrypt_root,
+                "toggle:manual-home-format" => s.manual_home_format = !s.manual_home_format,
+                // Optional manual selections clear explicitly
+                // (the role buttons are set-only radios, like
+                // root/ESP).
+                "manual-clear-home" => s.manual_home = None,
+                "manual-clear-swap" => s.manual_swap = None,
                 "toggle:home" => s.separate_home = !s.separate_home,
                 "toggle:swap" => s.swap = !s.swap,
                 "toggle:ack" => s.erase_acknowledged = !s.erase_acknowledged,
@@ -677,8 +764,32 @@ impl App {
                 self.status = format!("First-boot: {}", self.fb.step.title());
             }
             "fb:finish" => {
-                self.fb.step = FirstBootStep::Done;
-                self.status = "Choices ready; done marker written by the hook".into();
+                if self.fb_applied {
+                    self.status = "Choices already applied".into();
+                    return;
+                }
+                // Finish really applies: merge settings.toml,
+                // then the done marker (firstboot::apply).
+                // Failure surfaces the error and keeps the
+                // wizard open on Done with Finish available to
+                // retry — no marker, choices not discarded.
+                let config_home = match &self.fb_config_home {
+                    Some(dir) => Ok(dir.clone()),
+                    None => config_home_from_env(),
+                };
+                match config_home.and_then(|dir| self.fb.apply(&dir)) {
+                    Ok(report) => {
+                        self.fb_applied = true;
+                        self.fb.step = FirstBootStep::Done;
+                        self.status = format!(
+                            "Choices applied: {} written, done marker set",
+                            report.settings_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        self.status = format!("Could not apply choices: {e}");
+                    }
+                }
             }
             "fb:browser" => self.fb.browser_default = !self.fb.browser_default,
             "fb:mail" => self.fb.mail_default = !self.fb.mail_default,
@@ -2064,6 +2175,23 @@ fn draw_installer(
                         pal.warn,
                     );
                 }
+            } else {
+                // Reached by a step jump without sealing on
+                // Summary (interactive/probed): no plan was
+                // auto-acknowledged, sealed or confirmed.
+                text.draw_bold(p, "No sealed plan", x, y + 8.0, 17.0, pal.ink);
+                for (i, line) in text
+                    .wrap(
+                        "Review the Summary step and choose Install there to seal a plan. Jumping to this step never acknowledges the erase or seals a plan for you.",
+                        13.0,
+                        cw,
+                        3,
+                    )
+                    .iter()
+                    .enumerate()
+                {
+                    text.draw(p, line, x, y + 36.0 + i as f32 * 18.0, 13.0, pal.muted);
+                }
             }
         }
         Step::Finished => {
@@ -2358,83 +2486,170 @@ fn draw_partitions(
     }
     if app.state.mode == PartitionMode::Manual {
         if let Some(disk) = app.state.selected_disk().cloned() {
+            // One row per existing partition: identity at
+            // MiB precision (sub-GiB ESP/bios_grub must not
+            // read "0 GiB"), then a set-only radio button per
+            // role — root, the firmware's boot partition
+            // (ESP on UEFI, bios_grub/EF02 on BIOS), optional
+            // /home and swap. Keyboard/a11y follow the
+            // root/ESP pattern: RadioButton role, checked
+            // state, one group per role so arrows move
+            // within the role across partitions.
+            let uefi = app.state.requirements.uefi;
             for (i, part) in disk.partitions.iter().enumerate() {
                 let ry = y + i as f32 * 40.0;
+                let label = format!(
+                    "{}  {}  {}  {}{}",
+                    part.name,
+                    format_size_mib(part.effective_size_mib()),
+                    part.fs,
+                    part.label,
+                    if part.uuid.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  uuid:{}", &part.uuid[..part.uuid.len().min(13)])
+                    }
+                );
                 text.draw(
                     p,
-                    &format!(
-                        "{}  {} GiB  {}  {}{}",
-                        part.name,
-                        part.size_gib,
-                        part.fs,
-                        part.label,
-                        if part.uuid.is_empty() {
-                            String::new()
-                        } else {
-                            format!("  uuid:{}", &part.uuid[..part.uuid.len().min(13)])
-                        }
-                    ),
+                    &text.fit(&label, 12.5, cw - 404.0),
                     x,
                     ry + 22.0,
                     12.5,
                     pal.ink,
                 );
-                let root_r = Rect::new(x + cw - 210.0, ry, 96.0, 34.0);
-                let esp_r = Rect::new(x + cw - 102.0, ry, 96.0, 34.0);
-                chrome::button(
-                    text,
-                    p,
-                    root_r,
-                    "Use as /",
-                    if app.state.manual_root == Some(i) {
-                        Btn::Selected
+                let roles: [(&str, String, String, &str, bool); 4] = [
+                    (
+                        "Use as /",
+                        format!("manual-root:{i}"),
+                        format!("Use {} as root", part.name),
+                        "Root partition",
+                        app.state.manual_root == Some(i),
+                    ),
+                    if uefi {
+                        (
+                            "Use as EFI",
+                            format!("manual-esp:{i}"),
+                            format!("Use {} as EFI system partition", part.name),
+                            "EFI system partition",
+                            app.state.manual_esp == Some(i),
+                        )
                     } else {
-                        Btn::Normal
+                        (
+                            "Use as BIOS",
+                            format!("manual-bios-grub:{i}"),
+                            format!("Use {} as BIOS boot partition (bios_grub, EF02)", part.name),
+                            "BIOS boot partition",
+                            app.state.manual_bios_grub == Some(i),
+                        )
                     },
-                    pal,
-                    root_r.contains(app.hover),
-                    12.5,
-                );
-                chrome::button(
-                    text,
-                    p,
-                    esp_r,
-                    "Use as EFI",
-                    if app.state.manual_esp == Some(i) {
-                        Btn::Selected
-                    } else {
-                        Btn::Normal
-                    },
-                    pal,
-                    esp_r.contains(app.hover),
-                    12.5,
-                );
-                app.hits.push_semantic(
-                    root_r,
-                    format!("manual-root:{i}"),
-                    HitMeta::button(format!("Use {} as root", part.name))
-                        .role(ui::Role::RadioButton)
-                        .selected(app.state.manual_root == Some(i))
-                        .checked(app.state.manual_root == Some(i))
-                        .group("Root partition"),
-                );
-                app.hits.push_semantic(
-                    esp_r,
-                    format!("manual-esp:{i}"),
-                    HitMeta::button(format!("Use {} as EFI system partition", part.name))
-                        .role(ui::Role::RadioButton)
-                        .selected(app.state.manual_esp == Some(i))
-                        .checked(app.state.manual_esp == Some(i))
-                        .group("EFI system partition"),
-                );
+                    (
+                        "Use as /home",
+                        format!("manual-home:{i}"),
+                        format!("Use {} as home partition", part.name),
+                        "Home partition",
+                        app.state.manual_home == Some(i),
+                    ),
+                    (
+                        "Use as swap",
+                        format!("manual-swap:{i}"),
+                        format!("Use {} as swap partition", part.name),
+                        "Swap partition",
+                        app.state.manual_swap == Some(i),
+                    ),
+                ];
+                for (j, (button, id, a11y_label, group, selected)) in roles.into_iter().enumerate()
+                {
+                    let r = Rect::new(x + cw - 392.0 + j as f32 * 100.0, ry, 92.0, 34.0);
+                    chrome::button(
+                        text,
+                        p,
+                        r,
+                        button,
+                        if selected { Btn::Selected } else { Btn::Normal },
+                        pal,
+                        r.contains(app.hover),
+                        12.5,
+                    );
+                    app.hits.push_semantic(
+                        r,
+                        id,
+                        HitMeta::button(a11y_label)
+                            .role(ui::Role::RadioButton)
+                            .selected(selected)
+                            .checked(selected)
+                            .group(group),
+                    );
+                }
             }
-            y += disk.partitions.len() as f32 * 40.0 + 10.0;
+            y += disk.partitions.len() as f32 * 40.0 + 6.0;
+            // Home-format toggle plus explicit clears for the
+            // optional selections. The note states the format
+            // rules the plan enforces: home kept unless
+            // formatted here, swap always mkswap, ESP/bios_grub
+            // never formatted.
+            let mut tx = x;
+            tx += toggle(
+                text,
+                p,
+                tx,
+                y,
+                "Format /home partition",
+                app.state.manual_home_format,
+                pal,
+                &mut app.hits,
+                "toggle:manual-home-format",
+                false,
+            ) + 12.0;
+            for (label, id, enabled) in [
+                (
+                    "Clear /home",
+                    "manual-clear-home",
+                    app.state.manual_home.is_some(),
+                ),
+                (
+                    "Clear swap",
+                    "manual-clear-swap",
+                    app.state.manual_swap.is_some(),
+                ),
+            ] {
+                let r = Rect::new(tx, y, 108.0, 36.0);
+                chrome::button(
+                    text,
+                    p,
+                    r,
+                    label,
+                    if enabled { Btn::Normal } else { Btn::Disabled },
+                    pal,
+                    r.contains(app.hover),
+                    12.5,
+                );
+                app.hits.push_semantic(
+                    r,
+                    id.to_string(),
+                    HitMeta::button(label).disabled(!enabled),
+                );
+                tx += 120.0;
+            }
+            text.draw(
+                p,
+                &text.fit(
+                    "off keeps existing /home contents; swap is mkswap, ESP/BIOS boot never formatted",
+                    11.5,
+                    (x + cw - tx).max(0.0),
+                ),
+                tx,
+                y + 23.0,
+                11.5,
+                pal.muted,
+            );
+            y += 48.0;
         }
     }
 
     // Layout bar.
     let layout = app.state.layout();
-    let total: u32 = layout.iter().map(|p| p.size_gib).sum();
+    let total: u64 = layout.iter().map(|p| p.effective_size_mib()).sum();
     if total > 0 {
         chrome::heading(text, p, "Planned layout", x, y + 14.0, pal);
         let bar = Rect::new(x, y + 26.0, cw, 30.0);
@@ -2450,7 +2665,7 @@ fn draw_partitions(
         let flex = (bar.width() - min_seg * layout.len() as f32).max(0.0);
         let mut bx = bar.x();
         for (i, part) in layout.iter().enumerate() {
-            let bw = min_seg + flex * part.size_gib as f32 / total as f32;
+            let bw = min_seg + flex * part.effective_size_mib() as f32 / total as f32;
             p.fill_rect(
                 Rect::new(bx, bar.y(), bw.max(2.0), bar.height()),
                 colors[i % colors.len()],
@@ -2458,7 +2673,11 @@ fn draw_partitions(
             if bw > 90.0 {
                 text.draw_center(
                     p,
-                    &format!("{} {} GiB", part.mount, part.size_gib),
+                    &format!(
+                        "{} {}",
+                        part.mount,
+                        format_size_mib(part.effective_size_mib())
+                    ),
                     bx + bw / 2.0,
                     bar.center().y + 4.0,
                     11.5,
@@ -2471,7 +2690,15 @@ fn draw_partitions(
         p.border(bar, 6.0, 1.0, pal.border);
         let legend = layout
             .iter()
-            .map(|p| format!("{} {} GiB {} ({})", p.mount, p.size_gib, p.fs, p.note))
+            .map(|p| {
+                format!(
+                    "{} {} {} ({})",
+                    p.mount,
+                    format_size_mib(p.effective_size_mib()),
+                    p.fs,
+                    p.note
+                )
+            })
             .collect::<Vec<_>>()
             .join("   ·   ");
         for (i, line) in text.wrap(&legend, 11.5, cw, 2).iter().enumerate() {
@@ -3130,7 +3357,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             }
             seen.push(name);
         }
-        let mut value = |it: &mut std::iter::Peekable<I>, name: &str| match it.next() {
+        let value = |it: &mut std::iter::Peekable<I>, name: &str| match it.next() {
             None => Err(format!("{name} needs a value")),
             Some(v) if v.is_empty() || v.starts_with('-') => {
                 Err(format!("{name} needs a non-empty value, got {v:?}"))
@@ -3659,6 +3886,8 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --first-boot [--fb-step <step>] [--render out.png]
        crabby-installer --dry-run-plan [--json]
        crabby-installer --persistence-plan
+       crabby-installer --persistence-status
+                        (read-only persistence status probe)
        crabby-installer --check-persistence [persistence.conf]
        crabby-installer --first-boot-plan
        crabby-installer --config-bundle   (generated config + bootloader, dry run)
@@ -3711,10 +3940,11 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --invoke-helper validate|execute
                         --manifest FILE --typed-device DEV
                         --approved-digest HEX [--helper PATH]
-                        [--audit-log PATH] [--secret-fd N]
-                        [--timeout-secs N] [--no-pkexec] [--dry-run]
+                        [--audit-log PATH] [--user-password-fd N]
+                        [--secret-fd N] [--timeout-secs N]
+                        [--no-pkexec] [--dry-run]
                         (GUI-side gate-1 helper invocation via polkit;
-                        secret only on inherited fd, never argv)
+                        secrets only on inherited fds, never argv)
        crabby-installer --wizard-run validate|execute
                         --typed-device DEV --approved-digest HEX
                         [--helper PATH] [--no-pkexec] [--dry-run]
@@ -3729,7 +3959,7 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --probed          (force probed state even when rendering)
 
 Steps: welcome location keyboard partitions users summary install finished
-First-boot steps: welcome appearance defaults privacy updates done
+First-boot steps: welcome locale appearance defaults privacy updates done
 Env: CRABBY_INSTALLER_THEME / _RENDER / _STEP
      CRABBY_INSTALL_JOURNAL (recovery journal path for the GUI
      notice, when --recovery-journal is not given)
@@ -3955,14 +4185,16 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
 /// invocation failed, 2 usage error. `--dry-run` prints the
 /// exact argv plan (never any secret) and spawns nothing.
 fn run_invoke_helper_cli(args: &[String]) -> i32 {
-    use crabby_installer::helper::{HelperRequest, Secret, MAX_REQUEST_BYTES, MAX_SECRET_BYTES};
+    use crabby_installer::helper::{
+        HelperRequest, Secret, SecretPresence, MAX_REQUEST_BYTES, MAX_SECRET_BYTES,
+    };
     use crabby_installer::helper_client::{
-        default_helper_path, invoke, plan_argv, preflight, HelperInvocation, HelperMode,
+        default_helper_path, invoke, plan_argv, preflight_secrets, HelperInvocation, HelperMode,
     };
     let usage = "usage: crabby-installer --invoke-helper validate|execute --manifest FILE \
                  --typed-device DEV --approved-digest HEX [--helper PATH] \
-                 [--audit-log PATH] [--secret-fd N] [--timeout-secs N] \
-                 [--no-pkexec] [--dry-run]";
+                 [--audit-log PATH] [--user-password-fd N] [--secret-fd N] \
+                 [--timeout-secs N] [--no-pkexec] [--dry-run]";
     let mode = match args.get(1).map(|a| a.as_str()) {
         Some("validate") => HelperMode::Validate,
         Some("execute") => HelperMode::Execute,
@@ -3977,6 +4209,7 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
     let mut helper: Option<PathBuf> = None;
     let mut audit_log: Option<PathBuf> = None;
     let mut secret_fd: Option<i32> = None;
+    let mut user_password_fd: Option<i32> = None;
     let mut timeout_secs: Option<u64> = None;
     let mut no_pkexec = false;
     let mut dry_run = false;
@@ -4009,16 +4242,22 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
             "--approved-digest" => slot!(approved_digest, "--approved-digest", |v| v),
             "--helper" => slot!(helper, "--helper", PathBuf::from),
             "--audit-log" => slot!(audit_log, "--audit-log", PathBuf::from),
-            "--secret-fd" => {
-                if secret_fd.is_some() {
-                    eprintln!("crabby-installer: repeated argument --secret-fd (try --help)");
+            "--secret-fd" | "--user-password-fd" => {
+                let name = arg.as_str();
+                let slot = if name == "--secret-fd" {
+                    &mut secret_fd
+                } else {
+                    &mut user_password_fd
+                };
+                if slot.is_some() {
+                    eprintln!("crabby-installer: repeated argument {name} (try --help)");
                     return 2;
                 }
-                match value("--secret-fd") {
+                match value(name) {
                     Ok(v) => match v.parse::<i32>() {
-                        Ok(fd) if fd >= 3 => secret_fd = Some(fd),
+                        Ok(fd) if fd >= 3 => *slot = Some(fd),
                         _ => {
-                            eprintln!("crabby-installer: --secret-fd must be an inherited fd >= 3");
+                            eprintln!("crabby-installer: {name} must be an inherited fd >= 3");
                             return 2;
                         }
                     },
@@ -4048,6 +4287,10 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
                 return 2;
             }
         }
+    }
+    if secret_fd.is_some() && secret_fd == user_password_fd {
+        eprintln!("crabby-installer: --user-password-fd and --secret-fd must be different fds");
+        return 2;
     }
     let (Some(manifest), Some(typed_device), Some(approved_digest)) =
         (manifest, typed_device, approved_digest)
@@ -4098,44 +4341,65 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
         approved_digest,
         manifest_text,
     };
-    let secret = match secret_fd {
-        None => None,
-        Some(fd) => {
-            #[cfg(unix)]
-            {
-                use std::io::Read;
-                use std::os::unix::io::FromRawFd;
-                // SAFETY: caller named an inherited fd for
-                // exactly this; we take ownership and read it
-                // bounded, mirroring the helper's own read.
-                let file = unsafe { std::fs::File::from_raw_fd(fd) };
-                let mut bytes = Vec::new();
-                match file
-                    .take(MAX_SECRET_BYTES as u64 + 2)
-                    .read_to_end(&mut bytes)
+    // Two-secret protocol: user password (execute only) and
+    // LUKS passphrase (encrypting plans only), each on its own
+    // inherited fd, never argv/env. Presence rules are checked
+    // by preflight_secrets before any polkit prompt.
+    let read_secret = |fd: Option<i32>, name: &str| -> Result<Option<Secret>, i32> {
+        match fd {
+            None => Ok(None),
+            Some(fd) => {
+                #[cfg(unix)]
                 {
-                    Ok(_) => match Secret::from_bytes(bytes) {
-                        Ok(s) => Some(s),
+                    use std::io::Read;
+                    use std::os::unix::io::FromRawFd;
+                    // SAFETY: caller named an inherited fd for
+                    // exactly this; we take ownership and read it
+                    // bounded, mirroring the helper's own read.
+                    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                    let mut bytes = Vec::new();
+                    match file
+                        .take(MAX_SECRET_BYTES as u64 + 2)
+                        .read_to_end(&mut bytes)
+                    {
+                        Ok(_) => match Secret::from_bytes(bytes) {
+                            Ok(s) => Ok(Some(s)),
+                            Err(e) => {
+                                eprintln!("crabby-installer: {name} fd: {e}");
+                                return Err(1);
+                            }
+                        },
                         Err(e) => {
-                            eprintln!("crabby-installer: secret fd: {e}");
-                            return 1;
+                            eprintln!("crabby-installer: {name} fd: {e}");
+                            return Err(1);
                         }
-                    },
-                    Err(e) => {
-                        eprintln!("crabby-installer: secret fd: {e}");
-                        return 1;
                     }
                 }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = fd;
-                eprintln!("crabby-installer: --secret-fd requires Unix");
-                return 1;
+                #[cfg(not(unix))]
+                {
+                    let _ = fd;
+                    eprintln!("crabby-installer: {name} requires Unix");
+                    return Err(1);
+                }
             }
         }
     };
-    if let Err(rs) = preflight(&request, mode, secret.is_some()) {
+    let user_password = match read_secret(user_password_fd, "--user-password-fd") {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let secret = match read_secret(secret_fd, "--secret-fd") {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if let Err(rs) = preflight_secrets(
+        &request,
+        mode,
+        SecretPresence {
+            user_password: user_password.is_some(),
+            luks_passphrase: secret.is_some(),
+        },
+    ) {
         for r in &rs {
             eprintln!("refused [{}] {}", r.code, r.message);
         }
@@ -4144,6 +4408,7 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
     let mut inv = HelperInvocation::new(mode, helper.unwrap_or_else(default_helper_path));
     inv.use_pkexec = !no_pkexec;
     inv.audit_log = audit_log;
+    inv.user_password = user_password;
     inv.secret = secret;
     if let Some(n) = timeout_secs {
         inv.timeout = Duration::from_secs(n);
@@ -4248,7 +4513,10 @@ fn run_wizard_run_cli(args: &[String]) -> i32 {
     let mut state = InstallerState::demo();
     state.erase_acknowledged = true;
     let mut run = match WizardRun::prepare(&state) {
-        Ok(run) => run,
+        Ok(run) => {
+            clear_captured_password(&mut state);
+            run
+        }
         Err(errors) => {
             eprintln!("crabby-installer: plan invalid: {}", errors.join("; "));
             return 1;
@@ -4339,7 +4607,10 @@ fn run_a11y_tree_cli(args: &[String]) -> i32 {
             // The rendered Install step's real surface comes
             // from the run view; seal (never dispatch) to get it.
             match WizardRun::prepare(&state) {
-                Ok(run) => print!("{}", install_a11y(&run.install_step_view()).to_text()),
+                Ok(run) => {
+                    clear_captured_password(&mut state);
+                    print!("{}", install_a11y(&run.install_step_view()).to_text());
+                }
                 Err(errors) => {
                     print!("{}", step_a11y(&state, s).to_text());
                     for e in &errors {
@@ -4630,6 +4901,29 @@ fn launch_recovery_placement(
     discover_journal_path(explicit, env_journal, env_state_dir).map(Some)
 }
 
+/// `CRABBY_INSTALLER_THEME` validation: an invalid value is a
+/// usage error (rc2), exactly like an invalid `--theme`, never
+/// silently ignored in favour of the default.
+fn env_theme(value: Option<String>) -> Result<Option<ThemeKind>, String> {
+    match value {
+        None => Ok(None),
+        Some(v) => chrome::theme_from_str(&v)
+            .map(Some)
+            .ok_or_else(|| format!("unknown CRABBY_INSTALLER_THEME {v:?} (light|dark|glass)")),
+    }
+}
+
+/// `CRABBY_INSTALLER_STEP` validation, same strictness as
+/// `--step`: unknown values are rc2, not a silent Welcome.
+fn env_step(value: Option<String>) -> Result<Option<Step>, String> {
+    match value {
+        None => Ok(None),
+        Some(v) => Step::from_name(&v)
+            .map(Some)
+            .ok_or_else(|| format!("unknown CRABBY_INSTALLER_STEP {v:?}")),
+    }
+}
+
 fn main() {
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -4885,14 +5179,28 @@ fn main() {
         return;
     }
 
-    let kind = args
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_INSTALLER_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
+    let env_theme = match env_theme(std::env::var("CRABBY_INSTALLER_THEME").ok()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
+            std::process::exit(2);
+        }
+    };
+    let env_step = match env_step(std::env::var("CRABBY_INSTALLER_STEP").ok()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
+            std::process::exit(2);
+        }
+    };
+    if env_step.is_some() && args.first_boot {
+        eprintln!(
+            "crabby-installer: CRABBY_INSTALLER_STEP is the installer wizard; \
+             use --fb-step with --first-boot"
+        );
+        std::process::exit(2);
+    }
+    let kind = args.theme.or(env_theme).unwrap_or(ThemeKind::Light);
     let mode = if args.first_boot {
         GuiMode::FirstBoot
     } else {
@@ -4907,6 +5215,9 @@ fn main() {
         crabby_installer::probe::probed_state()
     };
     let mut app = App::new(kind, mode, state);
+    // Demo mutation (auto erase-ack, demo seal+confirm) is a
+    // screenshot-render affordance over demo data only.
+    app.demo_render = rendering && !args.probed;
     // Recovery notice: probe the discovered install journal
     // (flag beats CRABBY_INSTALL_JOURNAL beats the canonical
     // state-dir journal) once at launch so the Welcome step
@@ -4951,13 +5262,15 @@ fn main() {
             }
         }
     }
-    if let Some(step) = args.step.or_else(|| {
-        std::env::var("CRABBY_INSTALLER_STEP")
-            .ok()
-            .and_then(|v| Step::from_name(&v))
-    }) {
+    if let Some(step) = args.step.or(env_step) {
         app.state.step = step;
-        if step == Step::Summary {
+        // A step jump is navigation, not consent: only a demo
+        // screenshot render pre-ticks the erase acknowledgement
+        // / seals the demo plan so the rendered step shows its
+        // populated state. Interactive (probed or demo) and
+        // probed renders keep the acknowledgement unticked and
+        // no plan sealed.
+        if app.demo_render && step == Step::Summary {
             app.state.erase_acknowledged = true;
         }
         if step == Step::Install {
@@ -5220,6 +5533,9 @@ mod keyboard_nav_tests {
     fn install_step_blocked_execute_skipped_until_passphrase_ready() {
         let text = Text::load();
         let mut app = installer_at(Step::Install);
+        // Demo-render context: the only one that seals the
+        // labelled demo plan for the Install step.
+        app.demo_render = true;
         frame(&mut app, &text); // demo sealed plan, encrypting
         assert_eq!(
             order(&app),
@@ -5618,8 +5934,19 @@ mod keyboard_nav_tests {
         key(&mut app, &text, PKey::Right);
         assert_eq!(app.fb.accent, 1);
         // Whole first-boot flow by keyboard: Enter on Next
-        // each step, Finish on Done.
+        // each step, Finish on Done. Finish applies into a
+        // fixture config home, never the real one.
         let mut app = firstboot_at(FirstBootStep::Welcome);
+        let fb_config = std::env::temp_dir().join(format!(
+            "crabby-fb-kbd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&fb_config).unwrap();
+        app.fb_config_home = Some(fb_config.clone());
         frame(&mut app, &text);
         for expected in [
             FirstBootStep::Locale,
@@ -5635,7 +5962,110 @@ mod keyboard_nav_tests {
         }
         app.focus.focus("fb:finish");
         key(&mut app, &text, PKey::Enter);
-        assert!(app.status.contains("Choices ready"), "{}", app.status);
+        assert!(app.status.contains("Choices applied"), "{}", app.status);
+        assert!(app.fb_applied);
+        assert!(fb_config.join("crabby/settings.toml").exists());
+        assert!(fb_config.join("crabby/first-boot-done").exists());
+        let _ = std::fs::remove_dir_all(&fb_config);
+    }
+    #[test]
+    fn manual_partition_rows_home_swap_bios_and_format_toggle() {
+        assert_eq!(format_size_mib(2), "2 MiB");
+        assert_eq!(format_size_mib(512), "512 MiB");
+        assert_eq!(format_size_mib(1024), "1 GiB");
+        assert_eq!(format_size_mib(1536), "1536 MiB");
+        assert_eq!(format_size_mib(4096), "4 GiB");
+        let text = Text::load();
+        // UEFI manual: root/ESP/home/swap radios per
+        // partition plus the home-format toggle; clear
+        // buttons disabled (out of Tab order) until chosen.
+        let mut app = installer_at(Step::Partitions);
+        app.state.mode = PartitionMode::Manual;
+        frame(&mut app, &text);
+        let ids = order(&app);
+        for id in [
+            "manual-root:0",
+            "manual-esp:0",
+            "manual-home:0",
+            "manual-swap:0",
+            "manual-home:2",
+            "toggle:manual-home-format",
+        ] {
+            assert!(ids.contains(&id.to_string()), "{id} in {ids:?}");
+        }
+        assert!(!ids.contains(&"manual-bios-grub:0".to_string()), "{ids:?}");
+        assert!(!ids.contains(&"manual-clear-home".to_string()), "{ids:?}");
+        click_id(&mut app, &text, "manual-home:2");
+        assert_eq!(app.state.manual_home, Some(2));
+        click_id(&mut app, &text, "manual-swap:1");
+        assert_eq!(app.state.manual_swap, Some(1));
+        assert!(!app.state.manual_home_format);
+        click_id(&mut app, &text, "toggle:manual-home-format");
+        assert!(app.state.manual_home_format);
+        // Keyboard: focus the format toggle, Space flips it
+        // back, announcement names it.
+        app.focus.focus("toggle:manual-home-format");
+        key(&mut app, &text, PKey::Space);
+        assert!(!app.state.manual_home_format);
+        assert!(
+            app.status.contains("Format /home partition"),
+            "{}",
+            app.status
+        );
+        // Clear buttons now enabled; clearing home keeps swap.
+        frame(&mut app, &text);
+        assert!(order(&app).contains(&"manual-clear-home".to_string()));
+        click_id(&mut app, &text, "manual-clear-home");
+        assert_eq!(app.state.manual_home, None);
+        assert_eq!(app.state.manual_swap, Some(1));
+        // Disk change resets every manual selection.
+        app.state.manual_root = Some(1);
+        app.state.manual_esp = Some(0);
+        app.state.manual_home = Some(2);
+        app.state.manual_home_format = true;
+        app.activate("disk:1");
+        assert_eq!(app.state.manual_root, None);
+        assert_eq!(app.state.manual_esp, None);
+        assert_eq!(app.state.manual_home, None);
+        assert_eq!(app.state.manual_swap, None);
+        assert_eq!(app.state.manual_bios_grub, None);
+        assert!(!app.state.manual_home_format);
+        // BIOS manual: bios_grub radio replaces ESP.
+        let mut app = installer_at(Step::Partitions);
+        app.state.mode = PartitionMode::Manual;
+        app.state.requirements.uefi = false;
+        frame(&mut app, &text);
+        let ids = order(&app);
+        assert!(ids.contains(&"manual-bios-grub:0".to_string()), "{ids:?}");
+        assert!(!ids.contains(&"manual-esp:0".to_string()), "{ids:?}");
+        click_id(&mut app, &text, "manual-bios-grub:0");
+        assert_eq!(app.state.manual_bios_grub, Some(0));
+    }
+
+    #[test]
+    fn sealing_clears_state_password_after_prepare_captures_it() {
+        let text = Text::load();
+        let mut app = installer_at(Step::Summary);
+        app.state.erase_acknowledged = true;
+        assert!(!app.state.user.password.is_empty());
+        frame(&mut app, &text);
+        // Summary render alone does not clear: the plan is
+        // still being reviewed.
+        assert!(!app.state.user.password.is_empty());
+        // Digest drift refusal: run dropped, password kept
+        // for re-review.
+        let shown = app.summary_digest.clone().unwrap();
+        app.summary_digest = Some("0".repeat(64));
+        app.activate("nav:install");
+        assert!(app.wizard.is_none());
+        assert!(!app.state.user.password.is_empty());
+        // Successful seal: prepare captured it, state wiped.
+        app.summary_digest = Some(shown);
+        app.activate("nav:install");
+        assert_eq!(app.state.step, Step::Install);
+        assert!(app.wizard.is_some());
+        assert!(app.state.user.password.is_empty());
+        assert!(app.state.user.password_confirm.is_empty());
     }
 }
 
@@ -5694,5 +6124,90 @@ mod utf8_args_tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(utf8_args([OsString::from("ok"), bad].into_iter()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod demo_gate_and_env_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_env_theme_and_step_are_usage_errors() {
+        assert_eq!(env_theme(None).unwrap(), None);
+        assert_eq!(
+            env_theme(Some("dark".into())).unwrap(),
+            Some(ThemeKind::Dark)
+        );
+        assert!(env_theme(Some("neon".into())).is_err());
+        assert!(env_theme(Some(String::new())).is_err());
+        assert_eq!(env_step(None).unwrap(), None);
+        assert_eq!(
+            env_step(Some("summary".into())).unwrap(),
+            Some(Step::Summary)
+        );
+        assert!(env_step(Some("bogus".into())).is_err());
+        assert!(env_step(Some(String::new())).is_err());
+        // HELP names every first-boot step, locale included.
+        assert!(
+            HELP.contains("welcome locale appearance defaults privacy updates done"),
+            "HELP first-boot steps"
+        );
+    }
+
+    #[test]
+    fn demo_seal_only_for_demo_render() {
+        // Interactive/probed (demo_render false): a step jump to
+        // Install seals nothing and grants no acknowledgement.
+        let mut app = App::new(ThemeKind::Light, GuiMode::Installer, InstallerState::demo());
+        app.state.step = Step::Install;
+        app.ensure_wizard_demo();
+        assert!(app.wizard.is_none(), "no seal outside demo render");
+        assert!(!app.state.erase_acknowledged);
+        assert!(app.summary_digest.is_none());
+        // Demo screenshot render: the labelled demo seal binds
+        // the rendered Ready view, still with no Summary digest
+        // (dispatch stays refused for the demo run).
+        app.demo_render = true;
+        app.ensure_wizard_demo();
+        assert!(app.wizard.is_some(), "demo render seals demo plan");
+        assert!(app.state.erase_acknowledged);
+        assert!(app.summary_digest.is_none());
+    }
+
+    #[test]
+    fn firstboot_finish_failure_keeps_wizard_open_without_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-fb-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("crabby")).unwrap();
+        // Non-UTF8 existing settings: apply refuses, Finish
+        // surfaces it, no marker, wizard stays usable.
+        std::fs::write(base.join("crabby/settings.toml"), [0xff, 0xfe]).unwrap();
+        let mut app = App::new(ThemeKind::Light, GuiMode::FirstBoot, InstallerState::demo());
+        app.fb.step = FirstBootStep::Done;
+        app.fb_config_home = Some(base.clone());
+        app.activate("fb:finish");
+        assert!(!app.fb_applied);
+        assert!(
+            app.status.contains("Could not apply choices"),
+            "{}",
+            app.status
+        );
+        assert!(!base.join("crabby/first-boot-done").exists());
+        // Fix the blocker and Finish succeeds on retry.
+        std::fs::remove_file(base.join("crabby/settings.toml")).unwrap();
+        app.activate("fb:finish");
+        assert!(app.fb_applied, "{}", app.status);
+        assert!(base.join("crabby/settings.toml").exists());
+        assert!(base.join("crabby/first-boot-done").exists());
+        // Double Finish does not re-apply.
+        app.activate("fb:finish");
+        assert!(app.status.contains("already applied"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

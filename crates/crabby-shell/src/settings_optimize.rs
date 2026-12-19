@@ -15,6 +15,22 @@
 pub const MAX_DRIVES: usize = 64;
 pub const MAX_HISTORY: usize = 128;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Drive ids are mount points / volume ids; labels are
+/// display names. Both are length- and control-bounded so a
+/// hostile state file cannot smuggle terminal escapes or
+/// unbounded strings into rows/unit text.
+pub const MAX_DRIVE_ID_LEN: usize = 512;
+pub const MAX_DRIVE_LABEL_LEN: usize = 128;
+
+pub fn valid_drive_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_DRIVE_ID_LEN && !id.chars().any(|c| c.is_control())
+}
+
+pub fn valid_drive_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_DRIVE_LABEL_LEN
+        && !label.chars().any(|c| c.is_control())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -190,7 +206,15 @@ pub fn due_decision(drive: &Drive, schedule: &OptimizeSchedule, today: i64) -> D
     }
     match drive.last_optimized_day {
         None => DueDecision::Due(action),
-        Some(last) if today - last >= schedule.cadence.period_days() => DueDecision::Due(action),
+        // A future last-optimized day is a clock/record
+        // problem, flagged distinctly instead of being
+        // silently read as "optimized recently" forever.
+        Some(last) if last > today => {
+            DueDecision::NotDue("last optimized day is in the future; check the clock or record")
+        }
+        Some(last) if today.saturating_sub(last) >= schedule.cadence.period_days() => {
+            DueDecision::Due(action)
+        }
         Some(_) => DueDecision::NotDue("optimized recently"),
     }
 }
@@ -227,6 +251,12 @@ impl OptimizeSettings {
     }
 
     pub fn record(&mut self, entry: HistoryEntry) {
+        // Entries with an invalid drive id are dropped, not
+        // stored: they could never match a drive and would
+        // poison the serialized history.
+        if !valid_drive_id(&entry.drive_id) {
+            return;
+        }
         if entry.success {
             if let Some(d) = self.drives.iter_mut().find(|d| d.id == entry.drive_id) {
                 d.last_optimized_day = Some(entry.day);
@@ -243,6 +273,12 @@ impl OptimizeSettings {
     }
 
     pub fn upsert_drive(&mut self, drive: Drive) -> bool {
+        if !valid_drive_id(&drive.id)
+            || !valid_drive_label(&drive.label)
+            || drive.fragmentation_pct.is_some_and(|p| p > 100)
+        {
+            return false;
+        }
         if let Some(d) = self.drives.iter_mut().find(|d| d.id == drive.id) {
             *d = drive;
             return true;
@@ -281,45 +317,97 @@ impl OptimizeSettings {
                 lines.push(format!("drive.{}.fragmentation_pct={pct}", esc_id(&d.id)));
             }
         }
+        // Run history is part of the persisted state; it was
+        // previously dropped on every save/load round-trip.
+        for (i, h) in self.history.iter().enumerate() {
+            let (action, reason) = match h.action {
+                OptimizeAction::Trim => ("trim", "-".to_string()),
+                OptimizeAction::Defrag => ("defrag", "-".to_string()),
+                OptimizeAction::None(r) => ("none", esc(r)),
+            };
+            lines.push(format!(
+                "optimize.history{i}={}:{}:{}:{}:{}:{}",
+                esc_id(&h.drive_id),
+                h.day,
+                action,
+                h.success,
+                h.bytes_affected
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                reason
+            ));
+        }
         lines.join("\n")
     }
 
-    pub fn from_text(text: &str) -> OptimizeSettings {
-        let mut s = OptimizeSettings::default();
+    /// Counted parse for the backend boundary: oversize is
+    /// an error (never silently defaults), invalid booleans/
+    /// numbers/enums and unknown lines are skipped-and-
+    /// counted, and a drive with any corrupt field is
+    /// dropped whole rather than half-guessed.
+    pub fn from_text_counted(text: &str) -> Result<(OptimizeSettings, usize), String> {
         if text.len() > MAX_TEXT_BYTES {
-            return s;
+            return Err(format!(
+                "optimize settings text is {} bytes (max {MAX_TEXT_BYTES})",
+                text.len()
+            ));
         }
+        let mut s = OptimizeSettings::default();
+        let mut skipped = 0usize;
         let mut order: Vec<String> = Vec::new();
         let mut fields: Vec<(String, String, String)> = Vec::new();
+        let mut history: Vec<(usize, HistoryEntry)> = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
+                skipped += 1;
                 continue;
             };
             match key {
-                "optimize.enabled" => s.schedule.enabled = value.trim() == "true",
-                "optimize.cadence" => {
-                    if let Some(c) = Cadence::from_slug(value.trim()) {
-                        s.schedule.cadence = c;
+                "optimize.enabled" => match parse_bool(value.trim()) {
+                    Some(b) => s.schedule.enabled = b,
+                    None => skipped += 1,
+                },
+                "optimize.cadence" => match Cadence::from_slug(value.trim()) {
+                    Some(c) => s.schedule.cadence = c,
+                    None => skipped += 1,
+                },
+                "optimize.defrag_min_fragmentation_pct" => match value.trim().parse::<u8>() {
+                    Ok(n) if n <= 100 => {
+                        s.schedule.defrag_min_fragmentation_pct = n;
                     }
-                }
-                "optimize.defrag_min_fragmentation_pct" => {
-                    if let Ok(n) = value.trim().parse::<u8>() {
-                        s.schedule.defrag_min_fragmentation_pct = n.min(100);
-                    }
-                }
+                    _ => skipped += 1,
+                },
+                _ if key.starts_with("optimize.history") => match parse_history_line(key, value) {
+                    Some(entry) => history.push(entry),
+                    None => skipped += 1,
+                },
                 _ => {
-                    if let Some(rest) = key.strip_prefix("drive.") {
-                        if let Some((id, field)) = rest.rsplit_once('.') {
-                            let id = unesc(id);
+                    let parsed = key.strip_prefix("drive.").and_then(|rest| {
+                        rest.rsplit_once('.')
+                            .map(|(id, field)| (unesc(id), field.to_string(), unesc(value)))
+                    });
+                    match parsed {
+                        Some((id, field, v))
+                            if matches!(
+                                field.as_str(),
+                                "media"
+                                    | "label"
+                                    | "size_bytes"
+                                    | "excluded"
+                                    | "last_optimized_day"
+                                    | "fragmentation_pct"
+                            ) && !fields.iter().any(|(i, f, _)| *i == id && *f == field) =>
+                        {
                             if !order.contains(&id) {
                                 order.push(id.clone());
                             }
-                            fields.push((id, field.to_string(), unesc(value)));
+                            fields.push((id, field, v));
                         }
+                        _ => skipped += 1,
                     }
                 }
             }
@@ -331,32 +419,139 @@ impl OptimizeSettings {
                     .find(|(i, f, _)| *i == id && f == field)
                     .map(|(_, _, v)| v.clone())
             };
-            let Some(media) = get("media").and_then(|v| MediaKind::from_slug(&v)) else {
-                continue;
-            };
-            let label = get("label").unwrap_or_else(|| id.clone());
-            let size_bytes = get("size_bytes").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let last_optimized_day = get("last_optimized_day").and_then(|v| v.parse().ok());
-            let fragmentation_pct = get("fragmentation_pct")
-                .and_then(|v| v.parse::<u8>().ok())
-                .map(|n| n.min(100));
-            let excluded = get("excluded").map(|v| v == "true").unwrap_or(false);
-            s.upsert_drive(Drive {
-                label,
-                id,
-                media,
-                size_bytes,
-                last_optimized_day,
-                fragmentation_pct,
-                excluded,
-            });
+            let drive = (|| {
+                let media = MediaKind::from_slug(&get("media")?)?;
+                let label = get("label").unwrap_or_else(|| {
+                    // Long mount paths still need a bounded
+                    // display label when none was recorded.
+                    let mut end = id.len().min(MAX_DRIVE_LABEL_LEN);
+                    while end > 0 && !id.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    id[..end].to_string()
+                });
+                let size_bytes = match get("size_bytes") {
+                    Some(v) => v.parse::<u64>().ok()?,
+                    None => 0,
+                };
+                let last_optimized_day = match get("last_optimized_day") {
+                    Some(v) => Some(v.parse::<i64>().ok()?),
+                    None => None,
+                };
+                let fragmentation_pct = match get("fragmentation_pct") {
+                    Some(v) => {
+                        let n = v.parse::<u8>().ok()?;
+                        if n > 100 {
+                            return None;
+                        }
+                        Some(n)
+                    }
+                    None => None,
+                };
+                let excluded = match get("excluded") {
+                    Some(v) => parse_bool(&v)?,
+                    None => false,
+                };
+                Some(Drive {
+                    label,
+                    id: id.clone(),
+                    media,
+                    size_bytes,
+                    last_optimized_day,
+                    fragmentation_pct,
+                    excluded,
+                })
+            })();
+            match drive {
+                Some(d) => {
+                    if !s.upsert_drive(d) {
+                        skipped += 1;
+                    }
+                }
+                None => skipped += 1,
+            }
         }
-        s
+        history.sort_by_key(|(i, _)| *i);
+        let mut seen_idx: Vec<usize> = Vec::new();
+        for (i, entry) in history {
+            if seen_idx.contains(&i) {
+                skipped += 1;
+                continue;
+            }
+            seen_idx.push(i);
+            s.history.push(entry);
+        }
+        if s.history.len() > MAX_HISTORY {
+            let excess = s.history.len() - MAX_HISTORY;
+            s.history.drain(..excess);
+            skipped += excess;
+        }
+        Ok((s, skipped))
     }
+
+    /// Lossy convenience parse; backend uses counted.
+    pub fn from_text(text: &str) -> OptimizeSettings {
+        Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default()
+    }
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_history_line(key: &str, value: &str) -> Option<(usize, HistoryEntry)> {
+    let idx: usize = key.strip_prefix("optimize.history")?.parse().ok()?;
+    if idx >= MAX_HISTORY {
+        return None;
+    }
+    let parts: Vec<&str> = value.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let drive_id = unesc(parts[0]);
+    if !valid_drive_id(&drive_id) {
+        return None;
+    }
+    let action = match parts[2] {
+        "trim" => OptimizeAction::Trim,
+        "defrag" => OptimizeAction::Defrag,
+        // The reason is a &'static str in the model; the
+        // serialized reason is validated for shape but the
+        // canonical placeholder is used on load.
+        "none" => OptimizeAction::None("no action recorded"),
+        _ => return None,
+    };
+    Some((
+        idx,
+        HistoryEntry {
+            drive_id,
+            day: {
+                let day: i64 = parts[1].parse().ok()?;
+                if !(-1_000_000..=1_000_000).contains(&day) {
+                    return None;
+                }
+                day
+            },
+            action,
+            success: parse_bool(parts[3])?,
+            bytes_affected: if parts[4] == "-" {
+                None
+            } else {
+                Some(parts[4].parse().ok()?)
+            },
+        },
+    ))
 }
 
 fn esc(s: &str) -> String {
     s.replace('%', "%25")
+        .replace(':', "%3A")
         .replace('\n', "%0A")
         .replace('\r', "%0D")
         .replace('\t', "%09")
@@ -370,7 +565,8 @@ fn esc_id(s: &str) -> String {
 }
 
 fn unesc(s: &str) -> String {
-    s.replace("%2E", ".")
+    s.replace("%3A", ":")
+        .replace("%2E", ".")
         .replace("%3D", "=")
         .replace("%09", "\t")
         .replace("%0D", "\r")
@@ -574,5 +770,80 @@ mod rows_tests {
         ] {
             assert!(rows.iter().any(|r| r.id == id), "missing {id}");
         }
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn drive(id: &str, label: &str) -> Drive {
+        Drive {
+            id: id.into(),
+            label: label.into(),
+            media: MediaKind::Ssd,
+            size_bytes: 1,
+            last_optimized_day: None,
+            fragmentation_pct: None,
+            excluded: false,
+        }
+    }
+
+    #[test]
+    fn counted_parse_garbage_and_oversize() {
+        let (s, skipped) = OptimizeSettings::from_text_counted(
+            "optimize.enabled=banana\noptimize.cadence=yearly\n\
+             optimize.defrag_min_fragmentation_pct=250\nunknown.key=1\n",
+        )
+        .unwrap();
+        assert_eq!(skipped, 4);
+        assert!(s.schedule.enabled);
+        assert_eq!(s.schedule.defrag_min_fragmentation_pct, 5);
+        assert!(OptimizeSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn drive_id_label_validation() {
+        let mut s = OptimizeSettings::default();
+        assert!(!s.upsert_drive(drive("", "x")));
+        assert!(!s.upsert_drive(drive(&"x".repeat(MAX_DRIVE_ID_LEN + 1), "x")));
+        assert!(!s.upsert_drive(drive("/ok", "bad\u{7}label")));
+        assert!(!s.upsert_drive(drive("/ok", &"x".repeat(MAX_DRIVE_LABEL_LEN + 1))));
+        let mut bad_pct = drive("/ok", "ok");
+        bad_pct.fragmentation_pct = Some(101);
+        assert!(!s.upsert_drive(bad_pct));
+        assert!(s.upsert_drive(drive("/ok", "ok")));
+        assert_eq!(s.drives.len(), 1);
+    }
+
+    #[test]
+    fn history_round_trips_and_future_day_flagged() {
+        let mut s = OptimizeSettings::default();
+        s.upsert_drive(drive("/data", "Data"));
+        s.record(HistoryEntry {
+            drive_id: "/data".into(),
+            day: 20_000,
+            action: OptimizeAction::Trim,
+            success: true,
+            bytes_affected: Some(42),
+        });
+        s.record(HistoryEntry {
+            drive_id: "/data".into(),
+            day: 20_001,
+            action: OptimizeAction::Defrag,
+            success: false,
+            bytes_affected: None,
+        });
+        let (back, skipped) = OptimizeSettings::from_text_counted(&s.to_text()).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(back.history, s.history);
+        assert_eq!(back.drives, s.drives);
+        // Future last-optimized is flagged, not "recent".
+        let mut future = drive("/data", "Data");
+        future.last_optimized_day = Some(30_000);
+        assert_eq!(
+            due_decision(&future, &OptimizeSchedule::default(), 20_000),
+            DueDecision::NotDue("last optimized day is in the future; check the clock or record")
+        );
     }
 }

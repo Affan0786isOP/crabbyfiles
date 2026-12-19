@@ -21,22 +21,37 @@ use crate::persist;
 pub const COALESCE_WINDOW_SECS: i64 = 60;
 pub const STORE_ENV: &str = "CRABBY_NOTIFICATIONS_STORE";
 
-/// Default shared store: `$CRABBY_NOTIFICATIONS_STORE`, else
+/// Default shared store: `$CRABBY_NOTIFICATIONS_STORE` (an
+/// explicit path, honoured as given), else
 /// `$XDG_DATA_HOME/crabby/notifications.crabby`, else
-/// `~/.local/share/crabby/notifications.crabby`.
-pub fn default_store_path() -> PathBuf {
-    if let Ok(p) = std::env::var(STORE_ENV) {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
+/// `~/.local/share/crabby/notifications.crabby`. XDG/HOME
+/// bases must be absolute (relative XDG is invalid per
+/// freedesktop); there is deliberately no cwd fallback, so
+/// `None` means no usable base is known and callers must
+/// ask for `--store` instead of writing into the cwd.
+pub fn default_store_path() -> Option<PathBuf> {
+    default_store_path_from(
+        std::env::var_os(STORE_ENV).map(PathBuf::from),
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+/// Pure core of [`default_store_path`].
+pub fn default_store_path_from(
+    store_env: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = store_env.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
     }
-    if let Ok(x) = std::env::var("XDG_DATA_HOME") {
-        if !x.trim().is_empty() {
-            return PathBuf::from(x).join("crabby/notifications.crabby");
-        }
+    let absolute = |p: &PathBuf| p.is_absolute();
+    if let Some(x) = xdg_data_home.filter(absolute) {
+        return Some(x.join("crabby/notifications.crabby"));
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/crabby/notifications.crabby")
+    home.filter(absolute)
+        .map(|h| h.join(".local/share/crabby/notifications.crabby"))
 }
 
 /// Apply coalescing, then post. Shared by both routes.
@@ -122,6 +137,17 @@ pub fn post_to_store(
     new: NewNotification,
     now_unix: i64,
 ) -> Result<PostOutcome, String> {
+    post_to_store_with_offset(store, new, now_unix, crate::schedule::discover_offset_min())
+}
+
+/// Like [`post_to_store`] with an explicit local UTC offset
+/// (minutes) for quiet-hours/focus-schedule decisions.
+pub fn post_to_store_with_offset(
+    store: &Path,
+    new: NewNotification,
+    now_unix: i64,
+    offset_min: i32,
+) -> Result<PostOutcome, String> {
     // Optimistic concurrency: if another poster/GUI rewrote the
     // store between our load and save, reload and re-post on
     // top of their state instead of clobbering it. Bounded
@@ -137,7 +163,7 @@ pub fn post_to_store(
             Err(e) if store.exists() => return Err(e),
             Err(_) => Center::default(),
         };
-        center.set_clock_from_unix(now_unix, 0);
+        center.set_clock_from_unix(now_unix, offset_min);
         let outcome = post_coalescing(&mut center, new.clone(), now_unix)?;
         if let Some(parent) = store.parent() {
             if !parent.as_os_str().is_empty() {
@@ -157,11 +183,20 @@ pub fn post_to_store(
 /// One-line machine-readable summary of a store, for `--summary`
 /// and other lanes' health checks. Counts only, no bodies.
 pub fn store_summary_line(store: &Path, now_unix: i64) -> Result<String, String> {
-    let center = match persist::load(store) {
+    store_summary_line_with_offset(store, now_unix, crate::schedule::discover_offset_min())
+}
+
+pub fn store_summary_line_with_offset(
+    store: &Path,
+    now_unix: i64,
+    offset_min: i32,
+) -> Result<String, String> {
+    let mut center = match persist::load(store) {
         Ok(center) => center,
         Err(e) if store.exists() => return Err(e),
         Err(_) => Center::default(),
     };
+    center.set_clock_from_unix(now_unix, offset_min);
     Ok(format!(
         "live={} unread={} snoozed={} critical={} history={} focus={}",
         center.items().len(),
@@ -248,12 +283,39 @@ mod tests {
     }
 
     #[test]
-    fn default_store_path_honours_env() {
-        std::env::set_var(STORE_ENV, "/tmp/crabby-notify-env.crabby");
+    fn default_store_path_absolute_bases_only_no_cwd() {
         assert_eq!(
-            default_store_path(),
-            PathBuf::from("/tmp/crabby-notify-env.crabby")
+            default_store_path_from(
+                Some(PathBuf::from("/tmp/crabby-notify-env.crabby")),
+                None,
+                None
+            ),
+            Some(PathBuf::from("/tmp/crabby-notify-env.crabby"))
         );
-        std::env::remove_var(STORE_ENV);
+        assert_eq!(
+            default_store_path_from(None, Some(PathBuf::from("/xdg-data")), None),
+            Some(PathBuf::from("/xdg-data/crabby/notifications.crabby"))
+        );
+        // Relative XDG ignored; absolute HOME used.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            Some(PathBuf::from(
+                "/home/u/.local/share/crabby/notifications.crabby"
+            ))
+        );
+        // No absolute base: None, never a cwd-relative path.
+        assert_eq!(
+            default_store_path_from(
+                None,
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("also-relative"))
+            ),
+            None
+        );
+        assert_eq!(default_store_path_from(None, None, None), None);
     }
 }

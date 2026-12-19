@@ -12,6 +12,7 @@
 
 use crate::launch::RuntimeChoice;
 use crate::prefix::{ManagedPrefix, PrefixHealth, PrefixInspection, PrefixKind};
+use crate::textfmt::esc_display;
 use std::path::Path;
 
 /// Find the registered prefix with exactly `id` and verify its
@@ -30,37 +31,43 @@ pub fn resolve_registered_prefix(
 ) -> Result<ManagedPrefix, String> {
     let Some(prefix) = entries.iter().find(|entry| entry.id == id) else {
         return Err(format!(
-            "no registered prefix with id '{id}'; run 'prefix registry list' to see registered prefixes"
+            "no registered prefix with id '{}'; run 'prefix registry list' to see registered prefixes",
+            esc_display(id)
         ));
     };
     let meta = match std::fs::symlink_metadata(&prefix.path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!(
-                "registered prefix '{id}' path {} does not exist (missing); \
+                "registered prefix '{}' path {} does not exist (missing); \
                  run 'prefix registry orphans' to review stale entries, then \
                  'prefix registry remove' to unregister it",
-                prefix.path.display()
+                esc_display(id),
+                esc_display(&prefix.path.to_string_lossy())
             ));
         }
         Err(err) => {
             return Err(format!(
-                "registered prefix '{id}' path {} cannot be inspected: {err}",
-                prefix.path.display()
+                "registered prefix '{}' path {} cannot be inspected: {}",
+                esc_display(id),
+                esc_display(&prefix.path.to_string_lossy()),
+                esc_display(&err.to_string())
             ));
         }
     };
     if meta.file_type().is_symlink() {
         return Err(format!(
-            "registered prefix '{id}' path {} is a symlink; refusing to follow it \
+            "registered prefix '{}' path {} is a symlink; refusing to follow it \
              (target left untouched) — register the real directory instead",
-            prefix.path.display()
+            esc_display(id),
+            esc_display(&prefix.path.to_string_lossy())
         ));
     }
     if !meta.is_dir() {
         return Err(format!(
-            "registered prefix '{id}' path {} is not a directory; refusing to launch into it",
-            prefix.path.display()
+            "registered prefix '{}' path {} is not a directory; refusing to launch into it",
+            esc_display(id),
+            esc_display(&prefix.path.to_string_lossy())
         ));
     }
     Ok(prefix.clone())
@@ -91,15 +98,15 @@ pub fn launch_problems(prefix: &ManagedPrefix, inspection: &PrefixInspection) ->
     if inspection.health != PrefixHealth::Initialized {
         problems.push(format!(
             "prefix '{}' is not initialized: health is {}",
-            prefix.id,
-            inspection.health.label()
+            esc_display(&prefix.id),
+            esc_display(&inspection.health.label())
         ));
     }
     if let Some(found) = inspection.kind {
         if found != prefix.kind {
             problems.push(format!(
                 "prefix '{}' kind drift: registered as {} but inspection found {}",
-                prefix.id,
+                esc_display(&prefix.id),
                 prefix.kind.label(),
                 found.label()
             ));
@@ -118,7 +125,7 @@ pub fn launch_warnings(prefix: &ManagedPrefix, inspection: &PrefixInspection) ->
             warnings.push(format!(
                 "prefix '{}' arch drift (heuristic/inferred): registered as {} \
                  but inspection inferred {}",
-                prefix.id,
+                esc_display(&prefix.id),
                 prefix.arch.label(),
                 found.label()
             ));
@@ -139,14 +146,17 @@ pub fn render_header(prefix: &ManagedPrefix, program: &Path) -> String {
         Some(runtime_id) if !runtime_id.is_empty() => runtime_id.as_str(),
         _ => "(kind default)",
     };
+    // Stored/observed strings are esc_display-escaped so a
+    // newline/ESC/bidi control in an id, path, runtime, or
+    // program cannot forge extra header lines.
     format!(
         "prefix: {} ({})\n  kind: {}  arch: {}  runtime: {}\n  program: {}",
-        prefix.id,
-        prefix.path.display(),
+        esc_display(&prefix.id),
+        esc_display(&prefix.path.to_string_lossy()),
         prefix.kind.label(),
         prefix.arch.label(),
-        runtime,
-        program.display()
+        esc_display(runtime),
+        esc_display(&program.to_string_lossy())
     )
 }
 
@@ -359,6 +369,34 @@ mod tests {
         assert!(
             header.contains("kind: Proton compatdata  arch: win32  runtime: proton-9"),
             "{header}"
+        );
+    }
+
+    #[test]
+    fn header_and_problems_escape_stored_text() {
+        let evil = "evil\n  program: /bin/evil\u{1b}[2K\u{202e}";
+        let mut prefix = entry(evil, PathBuf::from(format!("/tmp/{evil}")));
+        prefix.runtime_id = Some(evil.to_string());
+        let rendered = render_header(&prefix, Path::new(&format!("/games/{evil}.exe")));
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert_eq!(rendered.lines().count(), 3, "{rendered:?}");
+        assert!(
+            !rendered.lines().any(|line| line == "  program: /bin/evil"),
+            "forged program line: {rendered:?}"
+        );
+        // Launch problems/warnings are printed verbatim by the
+        // CLI, so the id is escaped there too.
+        let mut insp = inspection(&prefix);
+        insp.health = PrefixHealth::Missing;
+        let problems = launch_problems(&prefix, &insp);
+        assert_eq!(problems.len(), 1);
+        assert!(!problems[0].contains('\n'), "{problems:?}");
+        assert!(!problems[0].contains('\u{202e}'), "{problems:?}");
+        let err = resolve_registered_prefix(&[prefix], evil).unwrap_err();
+        assert!(
+            !err.contains('\u{1b}') && !err.contains('\u{202e}'),
+            "{err:?}"
         );
     }
 }

@@ -1,11 +1,13 @@
 # Owning the CPU: GDT/IDT, paging, stack, APIC timer, PS/2 IRQ
 
-This rung (branch `research/kernel-cpu-irq`) takes the machine state
-the UEFI hello prototype borrowed from firmware — descriptor tables,
-page tables, stack, interrupt routing — and makes it ours. It is
-still a research prototype: BSP only, no scheduler, no heap, no
-userspace. What changed is that the ground those things will stand
-on now exists and is verified by booting.
+This rung takes the machine state the UEFI hello prototype borrowed
+from firmware — descriptor tables, page tables, stack, interrupt
+routing — and makes it ours. At this rung it was BSP only with no
+scheduler, heap, or userspace; later rungs added all three on this
+ground (`SCHED_HEAP.md`, `USERSPACE.md`, PCI probe in
+`DRIVERS.md`), and where this doc's present tense disagrees with
+those, they win. It is still a research prototype, verified by
+booting under QEMU/OVMF only.
 
 ## Boot sequence after ExitBootServices
 
@@ -63,15 +65,15 @@ Stage 2 runs on our stack:
   beyond the stacks. A higher-half kernel with RX/RW split is the
   follow-up, and it wants the bootloader/kernel split first.
 - No TLB shootdown (single CPU), no PCID, no huge-page splitting
-  beyond the MMIO case, no demand paging: a page fault is fatal
-  except for the deliberate guard-page self-test.
+  beyond the MMIO case, no demand paging: a kernel page fault is
+  fatal except for the deliberate guard-page self-test (a ring-3
+  fault kills the process instead — `USERSPACE.md`).
 
 ## Descriptor tables
 
-- GDT: null, kernel code/data, user code/data (reserved; nothing
-  runs at ring 3), 16-byte TSS descriptor. FS/GS are left as
-  firmware set them — a ring-3 design needs swapgs discipline we
-  do not have yet.
+- GDT: null, kernel code/data, user code/data (used by the ring-3
+  processes in `USERSPACE.md`), 16-byte TSS descriptor. FS/GS are
+  left as firmware set them — no swapgs discipline yet.
 - TSS: RSP0 = kernel stack top, IST1 = double-fault stack,
   IST2 = NMI stack, no I/O bitmap.
 - IDT: all 256 vectors populated with interrupt gates (IF cleared
@@ -108,9 +110,11 @@ loading, ISR stubs, dispatch, CR/MSR/CPUID, stack switch),
 `uefi/apic_hw.rs` (LAPIC/IOAPIC/PIC/PIT, MADT discovery),
 `uefi/ps2_hw.rs` (8042 init, IRQ intake).
 
-## What this does not do
+## What this rung did not do
 
 SMP/AP startup, scheduler, threads, heap, userspace/syscalls, PCI
 enumeration, MSI-X, HPET, RTC, USB, storage, network, W^X,
 higher-half kernel, Secure Boot, real-hardware verification.
-QEMU/OVMF only, like the rung before it.
+Scheduler/heap/userspace/PCI-probe landed in later rungs (see
+their docs); the rest still does not exist. QEMU/OVMF only, like
+every rung so far.
