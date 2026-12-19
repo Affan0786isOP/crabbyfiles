@@ -52,6 +52,7 @@ pub mod manifest;
 pub mod model;
 pub mod persistence;
 pub mod probe;
+pub mod recovery_surface;
 pub mod sandbox;
 pub mod wizard_run;
 pub use crabby_suite_ui::png;
