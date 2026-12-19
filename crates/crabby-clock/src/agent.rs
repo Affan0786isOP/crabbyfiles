@@ -1208,6 +1208,30 @@ impl AgentApi {
         Ok(crate::leap13::marzullo_intersection(peers))
     }
 
+    /// Leap-second / TAI / GPS offsets at an instant
+    /// (Leap-14), read-gated.
+    pub fn leap_second_info(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap14::LeapSecondInfo>, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::leap_second_info(now_unix))
+    }
+
+    /// ISO 8601 week date of a Gregorian date (Leap-14),
+    /// read-gated.
+    pub fn iso_week_date(&self, date: CivilDate) -> Result<crate::leap14::IsoWeekDate, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::iso_week_date(date))
+    }
+
+    /// Moon illumination/distance state at an instant
+    /// (Leap-14), read-gated.
+    pub fn moon_state(&self, now_unix: i64) -> Result<Option<crate::leap14::MoonState14>, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::moon_state14(now_unix))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1499,6 +1523,15 @@ impl AgentApi {
             read(
                 "sync_estimate",
                 "Marzullo clock-sync intersection with falseticker detection",
+            ),
+            read(
+                "leap_second_info",
+                "TAI/GPS/TT offsets and leap-second state at an instant",
+            ),
+            read("iso_week_date", "ISO 8601 week date of a Gregorian date"),
+            read(
+                "moon_state",
+                "Moon illumination, distance and elongation at an instant",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -2419,6 +2452,9 @@ mod tests {
                     "visible_stars",
                     "holiday_calendar",
                     "sync_estimate",
+                    "leap_second_info",
+                    "iso_week_date",
+                    "moon_state",
                 ]
                 .contains(&a.name)
             {
@@ -3354,5 +3390,37 @@ mod leap3_tests {
         assert!(denied.visible_stars(51.5, 0.0, DEMO_NOW).is_err());
         assert!(denied.holiday_calendar("england", 2026).is_err());
         assert!(denied.sync_estimate(&[]).is_err());
+    }
+
+    #[test]
+    fn leap14_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let info = api.leap_second_info(DEMO_NOW).unwrap().unwrap();
+        assert_eq!(info.tai_minus_utc, 37);
+        let week = api
+            .iso_week_date(CivilDate::new(2026, 12, 18).unwrap())
+            .unwrap();
+        assert_eq!((week.iso_year, week.week, week.weekday), (2026, 51, 5));
+        let moon = api.moon_state(DEMO_NOW).unwrap().unwrap();
+        assert!((0.0..=1.0).contains(&moon.illumination));
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["leap_second_info", "iso_week_date", "moon_state"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.leap_second_info(DEMO_NOW).is_err());
+        assert!(denied
+            .iso_week_date(CivilDate::new(2026, 12, 18).unwrap())
+            .is_err());
+        assert!(denied.moon_state(DEMO_NOW).is_err());
     }
 }
