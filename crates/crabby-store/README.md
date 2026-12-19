@@ -470,7 +470,21 @@ caps, and reports `is_signable()` when the gate restriction
 would be lost in signed text. `max_satisfying` /
 `min_satisfying` pick from a candidate catalog and
 `explain_mismatch` names the failing comparators (or the
-prerelease gate) of the closest alternative.
+prerelease gate) of the closest alternative. Ranges also
+decide emptiness exactly (`is_empty`, by candidate
+construction per alternative — bounds, `=` pins, `!=`
+exclusions and the prerelease gate all accounted for, so
+`>=1.0.0 <1.0.1 !=1.0.0` is empty because the filling
+prereleases are gate-excluded), simplify without changing
+meaning (`simplify`: empty alternatives dropped, strongest
+bounds and in-interval exclusions kept, gate triples kept
+via a carrier comparator so parsed ranges stay signable,
+an empty range becoming explicit `>=0.0.0 <0.0.0`), and
+union (`union`, capped alternatives, refused rather than
+truncated). Empty required ranges are named as admitting
+no version at all in the optional planner, the signed
+single-install gate, and batch resolution blockers, instead
+of blaming the offered/installed build.
 
 ## Tests
 

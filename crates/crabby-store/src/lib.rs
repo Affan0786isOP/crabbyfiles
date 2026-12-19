@@ -180,7 +180,7 @@ pub use version_range::{
     signed_range_blockers, IncludedApp, InclusionAction, OfferedApp, OptionalPlan, OptionalPolicy,
     RangedRelation, RelationKind, SignedRangeRelation, SkippedApp, VersionRange,
     MAX_INTERSECT_ALTERNATIVES, MAX_INTERSECT_COMPARATORS, MAX_OPTIONAL_APPS,
-    MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN,
+    MAX_OPTIONAL_RELATIONS, MAX_RANGE_TEXT_LEN, MAX_UNION_ALTERNATIVES,
 };
 
 pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
