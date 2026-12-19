@@ -1067,6 +1067,146 @@ impl AgentApi {
         Ok(crate::workspace_restore::summary(&plan))
     }
 
+    /// Leap-11 planner (read-gated, audited): plan opening a
+    /// hyperlink/OSC 8 target given its visible text. Verdict
+    /// and risk codes only — the URI (which may carry tokens)
+    /// never reaches the caller summary or the audit, and
+    /// nothing is opened.
+    pub fn plan_link_open(&mut self, uri: &str, visible: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_link_open",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let plan = crate::link_policy::plan_link_open(uri, visible);
+        self.log(
+            now,
+            "plan_link_open",
+            format!(
+                "planned link open: {}, {} risk(s)",
+                plan.verdict.name(),
+                plan.risks.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::link_policy::summary(&plan))
+    }
+
+    /// Leap-11 planner (read-gated, audited): quantize an RGB
+    /// colour to a named depth (mono/ansi16/xterm256/truecolor).
+    pub fn quantize_color(
+        &mut self,
+        r: u8,
+        g: u8,
+        b: u8,
+        depth: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "quantize_color",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let depth = crate::color_quantize::ColorDepth::parse(depth).ok_or_else(|| {
+            format!(
+                "unknown colour depth: {}",
+                depth.chars().take(32).collect::<String>()
+            )
+        })?;
+        let q = crate::color_quantize::quantize(crate::color_scheme::Rgb::new(r, g, b), depth);
+        self.log(
+            now,
+            "quantize_color",
+            format!(
+                "quantized colour: depth={}, distance={}",
+                depth.name(),
+                q.distance
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::color_quantize::summary(&q))
+    }
+
+    /// Leap-11 planner (read-gated, audited): validate an IME
+    /// preedit snapshot (text + cursor). Counts only — preedit
+    /// is user input and never reaches the summary or audit.
+    pub fn check_ime_preedit(
+        &mut self,
+        text: &str,
+        cursor: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "check_ime_preedit",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let mut session = crate::ime_plan::ImeSession::new();
+        session
+            .update_preedit(text, cursor, Vec::new())
+            .map_err(|e| e.to_string())?;
+        self.log(
+            now,
+            "check_ime_preedit",
+            format!("checked ime preedit: {} char(s)", text.chars().count()),
+            true,
+            "read-only",
+        );
+        Ok(crate::ime_plan::summary(&session))
+    }
+
+    /// Leap-11 planner (read-gated, audited): estimate the
+    /// scrollback trigram-index cost for `lines` lines
+    /// averaging `avg_chars` characters. Estimate only; no
+    /// scrollback is read or indexed.
+    pub fn estimate_scrollback_index(
+        &mut self,
+        lines: usize,
+        avg_chars: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "estimate_scrollback_index",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let bytes = crate::scrollback_index::estimate_index_bytes(lines, avg_chars);
+        self.log(
+            now,
+            "estimate_scrollback_index",
+            format!("estimated scrollback index: {bytes} byte(s)"),
+            true,
+            "read-only",
+        );
+        Ok(format!(
+            "scrollback index estimate: {bytes} byte(s) for {} line(s) averaging {} char(s)",
+            lines.min(crate::scrollback_index::MAX_INDEXED_LINES),
+            avg_chars.min(crate::scrollback_index::MAX_INDEXED_LINE_CHARS)
+        ))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1120,7 +1260,11 @@ impl AgentApi {
             info("plan_terminfo", "Parse terminfo source and report provable features plus TERM fallback (planner)", p.can_read, false, read_reason.clone()),
             info("plan_image", "Size an image into a viewport and choose kitty/iTerm2/sixel (planner, no rendering)", p.can_read, false, read_reason.clone()),
             info("plan_remote_session", "Plan a mosh/eternal-terminal/ssh+mux session for a target (planner, no connection)", p.can_read, false, read_reason.clone()),
-            info("plan_workspace_restore", "Plan a saved-session restore: spawn/defer/skip counts only (planner, no spawning)", p.can_read, false, read_reason),
+            info("plan_workspace_restore", "Plan a saved-session restore: spawn/defer/skip counts only (planner, no spawning)", p.can_read, false, read_reason.clone()),
+            info("plan_link_open", "Plan opening a hyperlink/OSC 8 target: verdict and risk codes only (planner, nothing opens)", p.can_read, false, read_reason.clone()),
+            info("quantize_color", "Quantize an RGB colour to mono/ansi16/xterm256/truecolor (planner)", p.can_read, false, read_reason.clone()),
+            info("check_ime_preedit", "Validate an IME preedit snapshot, counts only (planner, no input sent)", p.can_read, false, read_reason.clone()),
+            info("estimate_scrollback_index", "Estimate scrollback trigram-index cost for a line count (planner, no scrollback read)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -2068,6 +2212,58 @@ mod tests {
             "plan_image",
             "plan_remote_session",
             "plan_workspace_restore",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap11_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_400;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let link = api
+            .plan_link_open(
+                "https://evil.example/reset?token=supersecret",
+                "https://bank.example/reset",
+                now,
+            )
+            .unwrap();
+        assert!(link.contains("confirm-first"), "{link}");
+        assert!(link.contains("visible-text-host-mismatch"), "{link}");
+        assert!(!link.contains("supersecret"), "{link}");
+        assert!(!link.contains("evil.example"), "{link}");
+        let colour = api.quantize_color(255, 0, 0, "xterm256", now).unwrap();
+        assert!(colour.contains("palette index 9"), "{colour}");
+        assert!(api.quantize_color(0, 0, 0, "bogus", now).is_err());
+        let ime = api.check_ime_preedit("かんじ", 3, now).unwrap();
+        assert!(ime.contains("3 char(s)"), "{ime}");
+        assert!(!ime.contains("かんじ"), "{ime}");
+        assert!(api.check_ime_preedit("bad\u{1b}[31m", 0, now).is_err());
+        let est = api.estimate_scrollback_index(100_000, 120, now).unwrap();
+        assert!(est.contains("byte(s)"), "{est}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("supersecret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("かんじ"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied
+            .plan_link_open("https://example.com/", "", now)
+            .is_err());
+        assert!(denied.quantize_color(1, 2, 3, "ansi16", now).is_err());
+        assert!(denied.check_ime_preedit("x", 1, now).is_err());
+        assert!(denied.estimate_scrollback_index(10, 10, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "plan_link_open",
+            "quantize_color",
+            "check_ime_preedit",
+            "estimate_scrollback_index",
         ] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),
