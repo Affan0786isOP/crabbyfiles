@@ -29,7 +29,8 @@ gaming import <settings.txt> [--program <exe>] |
   powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
   [tag] [--execute] |
   vm guest <registry.txt> <name> plan |
-  status [--status-file PATH] |
+  status [--status-file PATH [--require-stamp]
+  [--max-age-secs N]] |
   serve [--execute] [guest-agent serve flags...] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
@@ -944,43 +945,69 @@ refuse to launch, and `assoc decide` stays decision-only.
   silently without it; a bind failure still publishes
   `failed`/`bind-error`); later publish failures warn and
   fail the exit code without killing a live session.
-  `guest-agent status <status-file>` strictly parses and
-  prints the snapshot. Snapshots are v2
+  `guest-agent status <status-file> [--require-stamp]
+  [--max-age-secs N]` strictly parses and prints the
+  snapshot (flags strict: unknown, repeated, missing
+  value, or a non-canonical/zero-padded/negative `N` is
+  usage, exit 2; `N` is a canonical decimal `u64`, 0
+  allowed). Snapshots are v2
   (`crabby-guest-serve-status 2`): every publish is stamped
   with `writer-pid`, `updated-epoch-secs`, and the bound
   socket's `socket-dev`/`socket-ino` (0 = unknown/unbound;
   the bind-error publish is stamped with no socket
   identity, and the initial publish happens after bind, so
   its socket identity is real). Legacy v1 snapshots still
-  parse, with zero stamp fields. Both status readers print
-  a freshness verdict from the stamp: `live` (writer pid
-  exists and, where the socket path is known and an
-  identity was stamped, it still names the same file),
-  `writer-gone`, `socket-mismatch` (socket path missing or
-  naming a different file), or `legacy snapshot` (no
-  stamp; freshness unknown), with the writer pid and
-  snapshot age where stamped. The stamp proves
-  writer/socket identity at publish and writer liveness
-  now, but it is still not a heartbeat — counts are
-  last-reported state and nothing proves a guest is
-  attached; a reused pid also reads as `live`, so `live`
-  means "not proven gone", not proof of identity.
-  `guest-agent status` exits 1 when a `listening`/`serving`
-  snapshot's stamp proves it stale (`writer-gone` or
-  `socket-mismatch`); legacy and terminal snapshots keep
-  exit 0. Evidence is fixture/socket CLI tests
-  (listening-to-ended across a real client session,
-  symlink/bind/corrupt refusals, dead-writer/live-writer/
-  legacy freshness exit codes); no live QEMU guest or
-  shell consumer verified yet.
+  parse, with zero stamp fields, but that acceptance is a
+  migration window with a sunset: the legacy verdict says
+  so, and `--require-stamp` refuses unstamped snapshots
+  (v1 or unstamped v2) with exit 1 in any state. Both
+  status readers print a freshness verdict from the
+  stamp: `live` (writer pid exists and, where the socket
+  path is known and an identity was stamped, it still
+  names the same file), `writer-gone`, `socket-mismatch`
+  (socket path missing or naming a different file),
+  `clock-skew` (stamp ahead of the reader's clock by more
+  than a 120-second tolerance; not proof of life),
+  `stale-age` (a `listening`/`serving` snapshot older
+  than `--max-age-secs`; a terminal snapshot is supposed
+  to be old and is never `stale-age`), or `legacy
+  snapshot` (no stamp; freshness unknown), with the
+  writer pid and snapshot age where stamped. Without
+  `--max-age-secs` the printed age is advisory only — an
+  old live snapshot still reads `live` if its writer pid
+  exists. Where a socket path is known but the snapshot
+  bound no socket identity, the reader says the socket
+  identity is unbound in the snapshot and was not
+  verified, rather than implying the check happened. The
+  stamp proves writer/socket identity at publish and
+  writer liveness now, but it is still not a heartbeat —
+  counts are last-reported state and nothing proves a
+  guest is attached; a reused pid also reads as `live`,
+  so `live` means "not proven gone", not proof of
+  identity. `guest-agent status` exits 1 when a
+  `listening`/`serving` snapshot's verdict is stale
+  (`writer-gone`, `socket-mismatch`, `clock-skew`, or
+  `stale-age`), and under `--require-stamp` for any
+  unstamped snapshot; legacy without the flag and
+  terminal snapshots keep exit 0, and a corrupt or
+  missing snapshot is refused with exit 1. Evidence is
+  fixture/socket CLI tests (listening-to-ended across a
+  real client session, symlink/bind/corrupt refusals,
+  dead-writer/live-writer/legacy freshness exit codes,
+  `--require-stamp`/`--max-age-secs`/`clock-skew`/
+  unbound-identity cases and strict flag refusals); no
+  live QEMU guest or shell consumer verified yet.
   The managed route consumes that seam:
   `vm guest <registry.txt> <name> status
-  --status-file PATH` composes the no-connect socket probe
-  above with strict parsing of the snapshot
-  (`read_serve_status`). Arguments are validated strictly
-  (exit 2) before the registry is read: `--status-file
-  PATH` at most once, and an unknown flag, a repeat, or a
-  missing value is refused. With the flag, the socket
+  --status-file PATH [--require-stamp] [--max-age-secs N]`
+  composes the no-connect socket probe above with strict
+  parsing of the snapshot (`read_serve_status`).
+  Arguments are validated strictly (exit 2) before the
+  registry is read: `--status-file PATH` at most once and
+  first, then `--require-stamp`/`--max-age-secs N` in any
+  order, each at most once; the freshness flags without
+  `--status-file`, an unknown flag, a repeat, a missing
+  value, or a non-canonical `N` is refused. With the flag, the socket
   verdict prints first, then the snapshot's state and
   stopped tokens and its session/message/window-control
   counts, with the last-reported, not-proof-of-life note.
@@ -994,12 +1021,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   stamped socket identity is checked against the file
   now at that path. Exit 0 requires the socket present,
   the seam parsing strictly, the state `listening` or
-  `serving`, and freshness `live` or `legacy` (legacy
-  keeps the old behaviour with the unknown-freshness
-  caveat printed); a live state whose stamp proves it
-  stale (`writer-gone`/`socket-mismatch`) exits 1 with an
+  `serving`, and freshness `live`, or `legacy` without
+  `--require-stamp` (legacy keeps the old behaviour with
+  the unknown-freshness and migration-window caveats
+  printed; under `--require-stamp` an unstamped snapshot
+  exits 1 in any state); a live state with a stale
+  verdict (`writer-gone`/`socket-mismatch`/`clock-skew`/
+  `stale-age` past `--max-age-secs`) exits 1 with an
   explicit stale note even when a socket file is present
-  — two stale artefacts no longer agree into exit 0.
+  — two stale artefacts no longer agree into exit 0. A
+  stamped snapshot that bound no socket identity prints
+  that the identity is unbound and was not verified, so a
+  present socket plus a `live` verdict is never read as a
+  socket-identity check that did not happen.
   Anything else exits 1. Even then the snapshot is
   last-reported state, not proof of life — the socket
   probe does not connect, so neither half proves a guest
