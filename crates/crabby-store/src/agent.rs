@@ -1358,6 +1358,103 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// Developer responses (Leap-42). Read-only.
+    pub fn dev_responses_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("dev_responses_list", now)?;
+        let book = crate::dev_responses::load_dev_responses(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "dev_responses_list",
+            book.summary(),
+            true,
+            "read-only; local records only, nothing published",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one response / lifecycle step (Leap-42;
+    /// control + confirmation). Local record only.
+    pub fn dev_responses_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("dev_responses_record", confirmed, now)?;
+        let (home, _) = self.library_state("dev_responses_record", now)?;
+        let mut book = crate::dev_responses::load_dev_responses(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::dev_responses::save_dev_responses(&home, &book)
+            .map_err(|e| format!("could not save developer responses book: {e}"))?;
+        self.log(
+            now,
+            "dev_responses_record",
+            book.summary(),
+            true,
+            "local record only; nothing published",
+        );
+        Ok(lines)
+    }
+
+    /// Search facets (Leap-42). Read-only; filter spec
+    /// category|free|paid|any|max-price|min-rating|
+    /// platform|max-age, empty means any.
+    pub fn search_facets_list(
+        &mut self,
+        filter_spec: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let filter = crate::search_facets::FacetFilter::parse_spec(filter_spec)?;
+        let (home, _) = self.library_state("search_facets_list", now)?;
+        let book = crate::search_facets::load_search_facets(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "search_facets_list",
+            book.summary(),
+            true,
+            "read-only; recorded catalog model only, no server searched",
+        );
+        Ok(book.lines_filtered(&filter, 50))
+    }
+
+    /// Record one facet entry (Leap-42; control +
+    /// confirmation). Local record only.
+    pub fn search_facets_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("search_facets_record", confirmed, now)?;
+        let (home, _) = self.library_state("search_facets_record", now)?;
+        let mut book = crate::search_facets::load_search_facets(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::search_facets::save_search_facets(&home, &book)
+            .map_err(|e| format!("could not save search facets book: {e}"))?;
+        self.log(
+            now,
+            "search_facets_record",
+            book.summary(),
+            true,
+            "local record only; no server searched",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -3161,6 +3258,42 @@ impl AgentApi {
             mk(
                 "sandbox_grants_record",
                 "Record one sandbox grant or legal state transition (app-id|permission|scope|state|expires-day) locally; illegal transitions and duplicates refuse, no live host grant is issued (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "dev_responses_list",
+                "Recorded developer responses to reviews (draft/published/edited/moderation states, unanswered low-rating audit); local records only, nothing published (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "dev_responses_record",
+                "Record one developer response or lifecycle step (respond/publish/edit/moderate/remove) locally; illegal transitions refuse, nothing is published (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "search_facets_list",
+                "Recorded catalog entries filtered by category/price/rating/platform/age with facet counts; recorded model only, no server searched (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "search_facets_record",
+                "Record one catalog facet entry (app-id|category|rating-x10|price-cents|size-mb|age|platforms) locally; duplicates refuse, no server is searched (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

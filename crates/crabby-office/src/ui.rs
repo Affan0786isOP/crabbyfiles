@@ -26,11 +26,13 @@ use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, L
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
 use crate::pdf_options::PdfOptions;
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
+use crate::print_titles::PrintTitlesBook;
 use crate::readability::ReadabilityBook;
 use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
     SheetClipboard,
 };
+use crate::slide_master::SlideMasterBook;
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::subtotals::SubtotalsBook;
 use crate::tracked_changes::TrackedChanges;
@@ -247,6 +249,14 @@ pub struct OfficeApp {
     /// plan preview. Demo refuses to record.
     pub handouts_panel: Option<HandoutsBook>,
     pub handouts_pending_record: bool,
+    /// Slides master editor (Leap-42): recorded layouts,
+    /// theme colours/fonts + audit. Demo refuses.
+    pub slide_master_panel: Option<SlideMasterBook>,
+    pub slide_master_pending_record: bool,
+    /// Sheets print titles (Leap-42): repeat rows/cols,
+    /// print area, page setup + preview plan. Demo refuses.
+    pub print_titles_panel: Option<PrintTitlesBook>,
+    pub print_titles_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -363,6 +373,10 @@ impl OfficeApp {
             consolidation_pending_record: false,
             handouts_panel: None,
             handouts_pending_record: false,
+            slide_master_panel: None,
+            slide_master_pending_record: false,
+            print_titles_panel: None,
+            print_titles_pending_record: false,
         }
     }
 
@@ -783,6 +797,12 @@ impl OfficeApp {
         } else if self.handouts_panel.take().is_some() {
             self.handouts_pending_record = false;
             self.status = "Handouts closed. Deck unchanged; nothing printed.".into();
+        } else if self.slide_master_panel.take().is_some() {
+            self.slide_master_pending_record = false;
+            self.status = "Slide master closed. Deck unchanged; nothing exported.".into();
+        } else if self.print_titles_panel.take().is_some() {
+            self.print_titles_pending_record = false;
+            self.status = "Print titles closed. Sheet unchanged; nothing printed.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -2473,6 +2493,114 @@ impl OfficeApp {
         }
     }
 
+    /// Slides > Master (Leap-42): recorded master layouts
+    /// and theme over the shared editor model.
+    pub fn begin_slide_master(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("slide_master.none").into();
+            return;
+        }
+        self.slide_master_panel = Some(SlideMasterBook::demo());
+        self.slide_master_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("slide_master.title"),
+            if self.demo {
+                "(demo master)"
+            } else {
+                "(demo master; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn slide_master_lines(&self) -> Vec<String> {
+        match &self.slide_master_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of a Caption layout. Demo refuses
+    /// and persists/exports nothing.
+    pub fn apply_slide_master_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo slide-master preview (in-memory only): recording is disabled and nothing persists or exports"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.slide_master_panel else {
+            return;
+        };
+        if !self.slide_master_pending_record {
+            self.slide_master_pending_record = true;
+            self.status = format!(
+                "Review: record Caption layout (title, image, slide-number) in deck {:?}. Then confirm.",
+                book.deck
+            );
+            return;
+        }
+        self.slide_master_pending_record = false;
+        match book.apply_record("Caption|caption|title,image,slide-number|2") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Slide master refused: {e}"),
+        }
+    }
+
+    /// Sheets Formulas > Print titles (Leap-42): recorded
+    /// repeat rows/cols and page setup over the model.
+    pub fn begin_print_titles(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("print_titles.none").into();
+            return;
+        }
+        self.print_titles_panel = Some(PrintTitlesBook::demo());
+        self.print_titles_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("print_titles.title"),
+            if self.demo {
+                "(demo setup)"
+            } else {
+                "(demo setup; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn print_titles_lines(&self) -> Vec<String> {
+        match &self.print_titles_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of scale=70. Demo refuses and
+    /// persists/prints nothing.
+    pub fn apply_print_titles_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo print-titles preview (in-memory only): recording is disabled and nothing persists or prints"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.print_titles_panel else {
+            return;
+        };
+        if !self.print_titles_pending_record {
+            self.print_titles_pending_record = true;
+            self.status = format!(
+                "Review: record scale=70 for sheet {:?}. Then confirm.",
+                book.sheet
+            );
+            return;
+        }
+        self.print_titles_pending_record = false;
+        match book.apply_record("scale=70") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Print titles refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -3318,6 +3446,16 @@ impl OfficeApp {
         {
             return;
         }
+        if self.slide_master_panel.is_some()
+            && !matches!(id, "act:slide-master-close" | "act:slide-master-record")
+        {
+            return;
+        }
+        if self.print_titles_panel.is_some()
+            && !matches!(id, "act:print-titles-close" | "act:print-titles-record")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -3875,6 +4013,12 @@ impl OfficeApp {
             (AppMode::Slides, "handouts") => self.begin_handouts(),
             (_, "handouts-close") => self.escape(),
             (_, "handouts-record") => self.apply_handouts_record(),
+            (AppMode::Slides, "slide-master") => self.begin_slide_master(),
+            (_, "slide-master-close") => self.escape(),
+            (_, "slide-master-record") => self.apply_slide_master_record(),
+            (AppMode::Sheets, "print-titles") => self.begin_print_titles(),
+            (_, "print-titles-close") => self.escape(),
+            (_, "print-titles-record") => self.apply_print_titles_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -4106,6 +4250,8 @@ impl OfficeApp {
             || self.defined_names_panel.is_some()
             || self.consolidation_panel.is_some()
             || self.handouts_panel.is_some()
+            || self.slide_master_panel.is_some()
+            || self.print_titles_panel.is_some()
         {
             return;
         }
@@ -4210,6 +4356,8 @@ impl OfficeApp {
             || self.defined_names_panel.is_some()
             || self.consolidation_panel.is_some()
             || self.handouts_panel.is_some()
+            || self.slide_master_panel.is_some()
+            || self.print_titles_panel.is_some()
         {
             return;
         }
@@ -4723,6 +4871,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:sum", "AutoSum", "sum"),
                     b("act:recalc", "Recalc", "recalc"),
+                    b("act:print-titles", "Print titles", "contents"),
                 ],
             },
         ],
@@ -4778,6 +4927,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:new-slide", "New slide", "plus"),
                     b("act:duplicate", "Duplicate", "copy"),
                     b("act:delete-slide", "Delete", "trash"),
+                    b("act:slide-master", "Master", "contents"),
                 ],
             },
             RibbonGroup {
@@ -9712,6 +9862,72 @@ fn draw_handouts_overlay(
     );
 }
 
+fn draw_slide_master_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.slide_master_panel.is_none() {
+        return;
+    }
+    let lines = app.slide_master_lines();
+    let record = app.locale.t("slide_master.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "slide_master.title",
+        "slide_master.note",
+        &lines,
+        "slide-master-summary",
+        &[
+            ("act:slide-master-record", &record),
+            ("act:slide-master-close", "Close"),
+        ],
+    );
+}
+
+fn draw_print_titles_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.print_titles_panel.is_none() {
+        return;
+    }
+    let lines = app.print_titles_lines();
+    let record = app.locale.t("print_titles.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "print_titles.title",
+        "print_titles.note",
+        &lines,
+        "print-titles-summary",
+        &[
+            ("act:print-titles-record", &record),
+            ("act:print-titles-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -9923,6 +10139,8 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_defined_names_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_consolidation_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_handouts_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_slide_master_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_print_titles_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -10151,6 +10369,59 @@ mod tests {
         assert!(real.pdf_options_pending_record);
         real.apply_pdf_options_record();
         assert!(real.status.contains("Recorded options"), "{}", real.status);
+    }
+
+    #[test]
+    fn leap42_slide_master_print_titles_panels_demo_refuse_real_apply() {
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        slides.activate("act:slide-master");
+        assert!(slides.slide_master_panel.is_some());
+        assert!(slides
+            .slide_master_lines()
+            .join("\n")
+            .contains("missing-placeholder: layout \"Section\""));
+        slides.activate("act:slide-master-record");
+        assert!(
+            slides.status.contains("in-memory only"),
+            "{}",
+            slides.status
+        );
+        assert_eq!(slides.slide_master_panel.as_ref().unwrap().layouts.len(), 4);
+        slides.activate("act:slide-master-close");
+        assert!(slides.slide_master_panel.is_none());
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        sheets.activate("act:print-titles");
+        assert!(sheets.print_titles_panel.is_some());
+        assert!(sheets
+            .print_titles_lines()
+            .join("\n")
+            .contains("repeat rows 1:2"));
+        sheets.activate("act:print-titles-record");
+        assert!(
+            sheets.status.contains("in-memory only"),
+            "{}",
+            sheets.status
+        );
+        assert_eq!(sheets.print_titles_panel.as_ref().unwrap().scale_pct, 85);
+        sheets.activate("act:print-titles-close");
+        assert!(sheets.print_titles_panel.is_none());
+        // Real app: two-step records apply in the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        real.begin_slide_master();
+        real.apply_slide_master_record();
+        assert!(real.slide_master_pending_record);
+        real.apply_slide_master_record();
+        assert_eq!(real.slide_master_panel.as_ref().unwrap().layouts.len(), 5);
+        real.escape();
+        let mut real_sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real_sheets.begin_print_titles();
+        real_sheets.apply_print_titles_record();
+        assert!(real_sheets.print_titles_pending_record);
+        real_sheets.apply_print_titles_record();
+        assert_eq!(
+            real_sheets.print_titles_panel.as_ref().unwrap().scale_pct,
+            70
+        );
     }
 
     #[test]

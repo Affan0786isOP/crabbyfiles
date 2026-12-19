@@ -446,6 +446,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-41: audit plans name jobs and
                 // encryption posture.
                 | "encryption_audit_plan"
+                // Leap-42: tag/priority plans name jobs
+                // and restore points.
+                | "restore_tags_plan" | "job_priority_plan"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -482,6 +485,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-41: notes diff names app/versions;
                 // grants name apps/permissions.
                 | "update_notes_diff_list" | "sandbox_grants_list"
+                // Leap-42: responses name reviews/apps;
+                // facets name recorded catalog apps.
+                | "dev_responses_list" | "search_facets_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10518,6 +10524,26 @@ impl SemanticApp for BackupApp {
                     "encryption_audit_record",
                     &[("job_id", "string", true), ("entry", "string", true)],
                 ),
+                // Leap-42 restore tags + job priority
+                // (recorded models only).
+                verb(
+                    "restore_tags_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "restore_tags_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
+                verb(
+                    "job_priority_plan",
+                    false,
+                    &[("job_id", "string", true), ("today_day", "integer", false)],
+                ),
+                destructive(
+                    "job_priority_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10940,6 +10966,16 @@ impl SemanticApp for BackupApp {
                     .split('|')
                     .next()
                     .unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "restore_tags_record" => format!(
+                "Record restore point/step {:?} in backup job {}'s directory (duplicates and illegal repeats refuse; recorded points only, nothing pinned or deleted on any backend)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_priority_record" => format!(
+                "Record priority job/transition {:?} in backup job {}'s directory (illegal transitions refuse; queue model only, nothing started or reordered)",
+                arg_str(args, "entry").unwrap_or("?"),
                 arg_str(args, "job_id").unwrap_or("?")
             ),
             other => format!("backup.{other}"),
@@ -12813,6 +12849,65 @@ impl SemanticApp for BackupApp {
                     "facts recorded only; nothing re-encrypted",
                 )
             }
+            "restore_tags_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day").unwrap_or(0);
+                let lines = self
+                    .api
+                    .restore_tags_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded points only; nothing pinned or deleted"),
+                    ),
+                ]))
+            }
+            "restore_tags_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .restore_tags_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded points only; nothing pinned or deleted",
+                )
+            }
+            "job_priority_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let today_day = opt_u64(args, "today_day").unwrap_or(0);
+                let lines = self
+                    .api
+                    .job_priority_plan(&job_id, today_day, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("queue model only; no scheduler touched")),
+                ]))
+            }
+            "job_priority_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .job_priority_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "queue model only; nothing started or reordered",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -14064,6 +14159,12 @@ impl SemanticApp for StoreApp {
                     &[("today_day", "integer", false)],
                 ),
                 destructive("sandbox_grants_record", &[("spec", "string", true)]),
+                // Leap-42 developer responses + search
+                // facets (local records/models only).
+                verb("dev_responses_list", false, &[]),
+                destructive("dev_responses_record", &[("spec", "string", true)]),
+                verb("search_facets_list", false, &[("filter", "string", false)]),
+                destructive("search_facets_record", &[("spec", "string", true)]),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -14276,6 +14377,14 @@ impl SemanticApp for StoreApp {
             ),
             "sandbox_grants_record" => format!(
                 "Record sandbox grant/transition {:?} in the local store home (illegal transitions refuse; local decision only, no live host grant is issued or revoked)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "dev_responses_record" => format!(
+                "Record developer response/step {:?} in the local store home (illegal transitions refuse; local record only, nothing is published)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "search_facets_record" => format!(
+                "Record catalog facet entry {:?} in the local store home (duplicates refuse; recorded model only, no server is searched)",
                 arg_str(args, "spec").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
@@ -15940,6 +16049,49 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("lines", strs_json(&lines))]),
                     "local decision only; no live host grant",
+                )
+            }
+            "dev_responses_list" => {
+                let lines = self.api.dev_responses_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; nothing published")),
+                ]))
+            }
+            "dev_responses_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .dev_responses_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; nothing published",
+                )
+            }
+            "search_facets_list" => {
+                let filter = arg_str(args, "filter").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .search_facets_list(&filter, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded catalog model only; no server searched"),
+                    ),
+                ]))
+            }
+            "search_facets_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .search_facets_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local record only; no server searched",
                 )
             }
             "reclaim_library" => {

@@ -166,6 +166,18 @@ struct Args {
     layout: Option<String>,
     handout_slides: Option<String>,
     add_slide: Option<String>,
+    /// `--slide-master <deck>` (Leap-42): recorded master
+    /// layouts/theme + audit + apply plan.
+    slide_master: Option<String>,
+    master_theme: Option<String>,
+    master_layouts: Option<String>,
+    add_layout: Option<String>,
+    /// `--print-titles <workbook>` (Leap-42): repeat
+    /// rows/cols, print area, page setup + preview plan.
+    print_titles: Option<String>,
+    titles: Option<String>,
+    print_setup: Option<String>,
+    add_print_setup: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -255,6 +267,14 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         layout: None,
         handout_slides: None,
         add_slide: None,
+        slide_master: None,
+        master_theme: None,
+        master_layouts: None,
+        add_layout: None,
+        print_titles: None,
+        titles: None,
+        print_setup: None,
+        add_print_setup: None,
         confirm: false,
         revised: None,
         author: None,
@@ -392,6 +412,18 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
                 a.handout_slides = Some(value("--handout-slides", inline, &mut it)?)
             }
             "--add-slide" => a.add_slide = Some(value("--add-slide", inline, &mut it)?),
+            "--slide-master" => a.slide_master = Some(value("--slide-master", inline, &mut it)?),
+            "--master-theme" => a.master_theme = Some(value("--master-theme", inline, &mut it)?),
+            "--master-layouts" => {
+                a.master_layouts = Some(value("--master-layouts", inline, &mut it)?)
+            }
+            "--add-layout" => a.add_layout = Some(value("--add-layout", inline, &mut it)?),
+            "--print-titles" => a.print_titles = Some(value("--print-titles", inline, &mut it)?),
+            "--titles" => a.titles = Some(value("--titles", inline, &mut it)?),
+            "--print-setup" => a.print_setup = Some(value("--print-setup", inline, &mut it)?),
+            "--add-print-setup" => {
+                a.add_print_setup = Some(value("--add-print-setup", inline, &mut it)?)
+            }
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -437,10 +469,12 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.defined_names.is_none()
         && a.consolidation.is_none()
         && a.handouts.is_none()
+        && a.slide_master.is_none()
+        && a.print_titles.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation or --handouts"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master or --print-titles"
                 .into(),
         );
     }
@@ -530,6 +564,30 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     if a.handouts.is_some() && a.handout_slides.is_none() {
         return Err("--handouts needs --handout-slides title|notes_words;...".into());
     }
+    if a.slide_master.is_none()
+        && (a.master_theme.is_some() || a.master_layouts.is_some() || a.add_layout.is_some())
+    {
+        return Err(
+            "--master-theme/--master-layouts/--add-layout need --slide-master <deck>".into(),
+        );
+    }
+    if a.slide_master.is_some() && a.master_layouts.is_none() {
+        return Err(
+            "--slide-master needs --master-layouts name|kind|placeholders|using;...".into(),
+        );
+    }
+    if a.print_titles.is_none()
+        && (a.titles.is_some() || a.print_setup.is_some() || a.add_print_setup.is_some())
+    {
+        return Err(
+            "--titles/--print-setup/--add-print-setup need --print-titles <workbook>".into(),
+        );
+    }
+    if a.print_titles.is_some() && a.titles.is_none() {
+        return Err(
+            "--print-titles needs --titles sheet|repeat-rows|repeat-cols|print-area".into(),
+        );
+    }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
     }
@@ -576,9 +634,11 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.delete_name.is_none()
         && a.add_source_row.is_none()
         && a.add_slide.is_none()
+        && a.add_layout.is_none()
+        && a.add_print_setup.is_none()
     {
         return Err(
-            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row or --add-slide"
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout or --add-print-setup"
                 .into(),
         );
     }
@@ -823,6 +883,28 @@ Usage: crabby-office [--app writer|sheets|slides]
                   lists the preview page plan and
                   readiness findings; --add-slide
                   <spec> only records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is printed
+  --slide-master <deck>
+                  Slide master editor (Leap-42):
+                  --master-layouts name|kind|
+                  placeholders|using;... with
+                  --master-theme theme|background|ink|
+                  accent|heading|body (#RRGGBB) lists
+                  layouts, missing-placeholder/contrast
+                  audit and the apply plan; --add-layout
+                  <spec> only records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is exported
+  --print-titles <workbook>
+                  Print titles (Leap-42): --titles
+                  sheet|repeat-rows|repeat-cols|
+                  print-area with --print-setup
+                  orientation|paper|scale|margin|
+                  header|footer|rows|cols lists the
+                  audit and preview page plan;
+                  --add-print-setup field=value only
+                  records with --confirm.
                   --save-sidecar <dir> records the
                   model (0600). Nothing is printed
   --help          This text
@@ -1879,6 +1961,93 @@ fn run_handouts(args: &Args) -> i32 {
     }
 }
 
+/// Leap-42: headless `--slide-master` over the shared
+/// editor model. Exit 0, 2 refused. Adding a layout
+/// records only with --confirm; nothing is exported.
+fn run_slide_master(args: &Args) -> i32 {
+    let Some(deck) = &args.slide_master else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::slide_master::SlideMasterBook::parse_spec(
+            deck,
+            args.master_theme.as_deref().unwrap_or_default(),
+            args.master_layouts.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_layout {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                let layout = crabby_office::slide_master::MasterLayout::parse_spec(spec)?;
+                lines.push(format!("Add plan: {} in deck {deck:?}", layout.line()));
+                lines.push("plan only: re-run with --confirm to record the layout".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::slide_master::save_slide_master(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded slide master at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: slide-master refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-42: headless `--print-titles` over the shared
+/// page model. Exit 0, 2 refused. Setup changes record
+/// only with --confirm; nothing is printed.
+fn run_print_titles(args: &Args) -> i32 {
+    let Some(workbook) = &args.print_titles else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::print_titles::PrintTitlesBook::parse_spec(
+            workbook,
+            args.titles.as_deref().unwrap_or_default(),
+            args.print_setup.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_print_setup {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Record plan: {spec} for sheet {:?}", book.sheet));
+                lines.push("plan only: re-run with --confirm to record the setup".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::print_titles::save_print_titles(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded print titles at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: print-titles refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -1943,6 +2112,12 @@ fn main() {
     }
     if args.handouts.is_some() {
         std::process::exit(run_handouts(&args));
+    }
+    if args.slide_master.is_some() {
+        std::process::exit(run_slide_master(&args));
+    }
+    if args.print_titles.is_some() {
+        std::process::exit(run_print_titles(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -2380,6 +2555,18 @@ fn main() {
         // over the labelled demo deck.
         app.mode = AppMode::Slides;
         app.begin_handouts();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("slide-master") {
+        // Screenshot QA (Leap-42): Slides master editor
+        // over the labelled demo master.
+        app.mode = AppMode::Slides;
+        app.begin_slide_master();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("print-titles") {
+        // Screenshot QA (Leap-42): Sheets print titles
+        // over the labelled demo setup.
+        app.mode = AppMode::Sheets;
+        app.begin_print_titles();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

@@ -432,3 +432,11 @@ Honest limits / not yet:
   stored, no target is probed and nothing is
   re-encrypted or rotated; enforcement and real
   rotation remain owed daemon/service work.
+
+- Leap-42 restore-point tagging/pinning and job
+  priority/queue are recorded books (0600 beside one
+  job): tags/pins with a retention plan and priorities/
+  weights/queue states with a run-order plan. No
+  snapshot is pinned, expired or deleted and no
+  scheduler is touched; backend pinning/expiry and
+  queue execution remain owed daemon/service work.

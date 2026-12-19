@@ -344,6 +344,20 @@ struct App {
     grants_blocked: Option<String>,
     grants_demo: bool,
     grants_plan_armed: bool,
+    /// Developer responses dialog (Leap-42): recorded
+    /// response lifecycle; local only, nothing published.
+    responses_dialog: bool,
+    responses_book: DevResponsesBook,
+    responses_blocked: Option<String>,
+    responses_demo: bool,
+    responses_plan_armed: bool,
+    /// Search facets dialog (Leap-42): recorded catalog
+    /// filters/facet counts; no server searched.
+    facets_dialog: bool,
+    facets_book: SearchFacetsBook,
+    facets_blocked: Option<String>,
+    facets_demo: bool,
+    facets_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -643,6 +657,14 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (SandboxGrantsBook::default(), Some(e)),
         };
+        let (responses_book, responses_blocked) = match load_dev_responses(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (DevResponsesBook::default(), Some(e)),
+        };
+        let (facets_book, facets_blocked) = match load_search_facets(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (SearchFacetsBook::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -775,6 +797,16 @@ impl App {
             grants_blocked,
             grants_demo: false,
             grants_plan_armed: false,
+            responses_dialog: false,
+            responses_book,
+            responses_blocked,
+            responses_demo: false,
+            responses_plan_armed: false,
+            facets_dialog: false,
+            facets_book,
+            facets_blocked,
+            facets_demo: false,
+            facets_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1816,6 +1848,82 @@ impl App {
             );
             return;
         }
+        if self.responses_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "responses-dialog",
+                HitMeta::button(self.t("responses_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "responses-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("responses_title"),
+                    self.responses_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "responses-record",
+                HitMeta::button(self.t("responses_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "responses-plan",
+                HitMeta::button(self.t("responses_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "responses-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.facets_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "facets-dialog",
+                HitMeta::button(self.t("facets_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "facets-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("facets_title"),
+                    self.facets_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "facets-record",
+                HitMeta::button(self.t("facets_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "facets-plan",
+                HitMeta::button(self.t("facets_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "facets-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -2301,6 +2409,20 @@ impl App {
                             HitMeta::button(self.t("grants_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_responses {
+                        self.hits.push_semantic(
+                            btn,
+                            "responses-open",
+                            HitMeta::button(self.t("responses_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_facets {
+                        self.hits.push_semantic(
+                            btn,
+                            "facets-open",
+                            HitMeta::button(self.t("facets_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2744,6 +2866,22 @@ impl App {
             }
             "grants-record" => self.grants_record_gui(),
             "grants-plan" => self.grants_plan_gui(),
+            "responses-open" => self.open_responses_dialog(),
+            "responses-close" => {
+                self.responses_dialog = false;
+                self.responses_plan_armed = false;
+                self.pending_focus = Some("responses-open".into());
+            }
+            "responses-record" => self.responses_record_gui(),
+            "responses-plan" => self.responses_plan_gui(),
+            "facets-open" => self.open_facets_dialog(),
+            "facets-close" => {
+                self.facets_dialog = false;
+                self.facets_plan_armed = false;
+                self.pending_focus = Some("facets-open".into());
+            }
+            "facets-record" => self.facets_record_gui(),
+            "facets-plan" => self.facets_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2873,6 +3011,10 @@ impl App {
                     self.activate("notes-diff-close");
                 } else if self.grants_dialog {
                     self.activate("grants-close");
+                } else if self.responses_dialog {
+                    self.activate("responses-close");
+                } else if self.facets_dialog {
+                    self.activate("facets-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -5423,6 +5565,173 @@ impl App {
                 .into();
     }
 
+    fn open_responses_dialog(&mut self) {
+        self.responses_dialog = true;
+        self.responses_plan_armed = false;
+        self.status = self.t("responses_status").to_string();
+        self.pending_focus = Some("responses-record".into());
+    }
+
+    fn responses_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("responses_note").to_string()];
+        if let Some(blocked) = &self.responses_blocked {
+            lines.push(format!(
+                "Developer-responses file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.responses_book.lines(8));
+        lines
+    }
+
+    /// Draft a fix-coming response to the oldest
+    /// unanswered review. Demo refuses; nothing publishes.
+    fn responses_record_gui(&mut self) {
+        if self.responses_demo {
+            self.status =
+                "Demo developer-responses preview (in-memory only): recording is disabled and nothing persists or publishes"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.responses_blocked {
+            self.status =
+                format!("Developer-responses file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let Some(entry) = self
+            .responses_book
+            .entries
+            .iter()
+            .find(|e| e.state == "unanswered")
+        else {
+            self.status = "No unanswered review recorded; nothing to draft.".into();
+            return;
+        };
+        let spec = format!("respond:{}:fix-coming:-", entry.review_id);
+        let result = self
+            .responses_book
+            .apply_record(&spec)
+            .and_then(|lines| save_dev_responses(&self.home, &self.responses_book).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Developer responses refused: {e}"),
+        }
+    }
+
+    /// Two-step response audit. Demo refuses.
+    fn responses_plan_gui(&mut self) {
+        if self.responses_demo {
+            self.status =
+                "Demo developer-responses preview (in-memory only): recording is disabled and nothing persists or publishes"
+                    .into();
+            return;
+        }
+        if !self.responses_plan_armed {
+            self.responses_plan_armed = true;
+            self.status =
+                "Review the recorded developer responses, then confirm to show the audit. Local only; nothing publishes."
+                    .into();
+            return;
+        }
+        self.responses_plan_armed = false;
+        let findings = self.responses_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.responses_book.summary());
+    }
+
+    fn seed_responses_demo(&mut self) {
+        self.persisted = false;
+        self.responses_demo = true;
+        self.responses_book = DevResponsesBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_responses_dialog();
+        self.status =
+            "Demo developer-responses preview (in-memory only): recording is disabled and nothing persists or publishes"
+                .into();
+    }
+
+    fn open_facets_dialog(&mut self) {
+        self.facets_dialog = true;
+        self.facets_plan_armed = false;
+        self.status = self.t("facets_status").to_string();
+        self.pending_focus = Some("facets-record".into());
+    }
+
+    fn facets_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("facets_note").to_string()];
+        if let Some(blocked) = &self.facets_blocked {
+            lines.push(format!(
+                "Search-facets file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.facets_book.lines(8));
+        lines
+    }
+
+    /// Record the selected app as a facet entry. Demo
+    /// refuses; no server is searched.
+    fn facets_record_gui(&mut self) {
+        if self.facets_demo {
+            self.status =
+                "Demo search-facets preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.facets_blocked {
+            self.status = format!("Search-facets file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!(
+            "{}|productivity|45|0|50|everyone|windows,linux",
+            self.selected
+        );
+        let result = self
+            .facets_book
+            .apply_record(&spec)
+            .and_then(|lines| save_search_facets(&self.home, &self.facets_book).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Search facets refused: {e}"),
+        }
+    }
+
+    /// Two-step facet counts. Demo refuses.
+    fn facets_plan_gui(&mut self) {
+        if self.facets_demo {
+            self.status =
+                "Demo search-facets preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if !self.facets_plan_armed {
+            self.facets_plan_armed = true;
+            self.status =
+                "Review the recorded catalog entries, then confirm to show facet counts. Local model only; no server searched."
+                    .into();
+            return;
+        }
+        self.facets_plan_armed = false;
+        let counts = self.facets_book.facet_counts(&FacetFilter::default());
+        self.status = counts
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.facets_book.summary());
+    }
+
+    fn seed_facets_demo(&mut self) {
+        self.persisted = false;
+        self.facets_demo = true;
+        self.facets_book = SearchFacetsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_facets_dialog();
+        self.status =
+            "Demo search-facets preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
     fn open_batch_dialog(&mut self) {
         self.batch_dialog = true;
         self.batch_pending = None;
@@ -7440,6 +7749,8 @@ struct Layout {
     detail_addons: Option<Rect>,
     detail_notes_diff: Option<Rect>,
     detail_grants: Option<Rect>,
+    detail_responses: Option<Rect>,
+    detail_facets: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -7504,6 +7815,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_addons = None;
     let mut detail_notes_diff = None;
     let mut detail_grants = None;
+    let mut detail_responses = None;
+    let mut detail_facets = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -7541,6 +7854,10 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_addons = Some(Rect::new(cx + 296.0, top_h() + 342.0, 160.0, 38.0));
         detail_notes_diff = Some(Rect::new(cx + 464.0, top_h() + 342.0, 160.0, 38.0));
         detail_grants = Some(Rect::new(cx + 632.0, top_h() + 342.0, 160.0, 38.0));
+        // Leap-42 sixth row; the About body shifts down
+        // by the same 46px in draw_detail.
+        detail_responses = Some(Rect::new(cx + 128.0, top_h() + 388.0, 160.0, 38.0));
+        detail_facets = Some(Rect::new(cx + 296.0, top_h() + 388.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -7631,6 +7948,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_addons,
         detail_notes_diff,
         detail_grants,
+        detail_responses,
+        detail_facets,
         check_updates,
         updates_btn,
         channel_btn,
@@ -7958,6 +8277,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.grants_dialog {
         draw_grants_dialog(app, text, &mut p, w, h);
+    }
+    if app.responses_dialog {
+        draw_responses_dialog(app, text, &mut p, w, h);
+    }
+    if app.facets_dialog {
+        draw_facets_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -8644,6 +8969,42 @@ fn draw_grants_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("grants_record"), false),
             (app.t("grants_plan"), app.grants_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_responses_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "responses_title",
+        "responses_note",
+        &app.responses_lines(),
+        [
+            (app.t("responses_record"), false),
+            (app.t("responses_plan"), app.responses_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_facets_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "facets_title",
+        "facets_note",
+        &app.facets_lines(),
+        [
+            (app.t("facets_record"), false),
+            (app.t("facets_plan"), app.facets_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -9673,6 +10034,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_grants {
         draw_button(p, text, app, btn, app.t("grants_open"), false);
     }
+    if let Some(btn) = lay.detail_responses {
+        draw_button(p, text, app, btn, app.t("responses_open"), false);
+    }
+    if let Some(btn) = lay.detail_facets {
+        draw_button(p, text, app, btn, app.t("facets_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -9694,7 +10061,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     // body: about + facts + release notes. The five detail
     // button rows run 126px past the header card, so the
     // body starts below them instead of under the buttons.
-    let mut y = header.origin.y + header.size.height + 126.0;
+    let mut y = header.origin.y + header.size.height + 172.0;
     text.draw(p, app.t("about"), cx, y, 16.0, theme.text);
     y += 22.0;
     for line in text.wrap(&entry.description, 13.5, cw - 280.0, 4) {
@@ -9897,7 +10264,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -10119,6 +10486,24 @@ Usage:
                state|expires-day; illegal transitions
                refuse; local decisions only, no live
                host grant is issued or revoked)
+  crabby-store --dev-responses [--home <dir>]
+               [--response-record <spec>]
+               (Leap-42 recorded developer responses
+               to reviews; spec review-id|app-id|
+               rating|state|template|text or
+               respond:/publish:/edit:/moderate:/
+               remove: steps; illegal transitions
+               refuse; local only, nothing published)
+  crabby-store --search-facets [--home <dir>]
+               [--facets-filter <spec>]
+               [--facets-record <spec>]
+               (Leap-42 recorded catalog search
+               filters/facets; filter category|
+               free|paid|any|max-price|min-rating|
+               platform|max-age; record app-id|
+               category|rating-x10|price-cents|
+               size-mb|age|platforms; no server
+               is searched)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -12214,6 +12599,51 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--dev-responses") || has("--response-record") {
+            // Leap-42: recorded developer responses; local
+            // only, nothing published.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_dev_responses(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--response-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_dev_responses(&home, &book)?;
+                println!(
+                    "recorded developer responses at {}",
+                    dev_responses_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--search-facets") || has("--facets-record") {
+            // Leap-42: recorded search filters/facets; no
+            // server is searched.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_search_facets(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--facets-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_search_facets(&home, &book)?;
+                println!(
+                    "recorded search facets at {}",
+                    search_facets_path(&home).display()
+                );
+            }
+            let filter = FacetFilter::parse_spec(arg_value(args, "--facets-filter").unwrap_or(""))?;
+            for line in book.lines_filtered(&filter, 128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -12825,6 +13255,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--notes-record",
         "--sandbox-grants",
         "--grant-record",
+        "--dev-responses",
+        "--response-record",
+        "--search-facets",
+        "--facets-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -12919,6 +13353,8 @@ fn main() {
                     Some("addons") => View::Detail,
                     Some("notes-diff") => View::Detail,
                     Some("grants") => View::Detail,
+                    Some("responses") => View::Detail,
+                    Some("facets") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -13147,6 +13583,16 @@ fn main() {
         // Labeled demo fixture with the sandbox-grants
         // dialog up; recording refuses, nothing persists.
         app.seed_grants_demo();
+    }
+    if args.iter().any(|a| a == "responses") {
+        // Labeled demo fixture with the developer-responses
+        // dialog up; recording refuses, nothing persists.
+        app.seed_responses_demo();
+    }
+    if args.iter().any(|a| a == "facets") {
+        // Labeled demo fixture with the search-facets
+        // dialog up; recording refuses, nothing persists.
+        app.seed_facets_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -15120,6 +15566,51 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap42_responses_and_facets_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap42-responses-facets");
+        app.seed_responses_demo();
+        assert!(app.responses_dialog);
+        assert_eq!(app.responses_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"responses-dialog"), "{ids:?}");
+        assert!(ids.contains(&"responses-plan"), "{ids:?}");
+        app.activate("responses-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!dev_responses_path(&dir).exists());
+        app.activate("responses-close");
+        assert!(!app.responses_dialog);
+        app.responses_demo = false;
+        app.responses_book = DevResponsesBook::demo();
+        app.responses_plan_gui();
+        assert!(app.responses_plan_armed);
+        app.responses_plan_gui();
+        assert!(app.status.contains("unanswered-low:"), "{}", app.status);
+        assert!(!dev_responses_path(&dir).exists());
+
+        app.seed_facets_demo();
+        assert!(app.facets_dialog);
+        assert_eq!(app.facets_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"facets-dialog"), "{ids:?}");
+        assert!(ids.contains(&"facets-plan"), "{ids:?}");
+        app.activate("facets-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!search_facets_path(&dir).exists());
+        app.activate("facets-close");
+        assert!(!app.facets_dialog);
+        app.facets_demo = false;
+        app.facets_book = SearchFacetsBook::demo();
+        app.facets_plan_gui();
+        assert!(app.facets_plan_armed);
+        app.facets_plan_gui();
+        assert!(app.status.contains("Facets over 4"), "{}", app.status);
+        assert!(!search_facets_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

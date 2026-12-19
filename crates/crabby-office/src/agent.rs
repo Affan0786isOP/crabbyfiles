@@ -463,6 +463,35 @@ pub enum OfficeAction {
         slides: String,
         slide: String,
     },
+    /// Leap-42 slide master (read): recorded layouts,
+    /// theme colours/fonts, audit and apply plan.
+    SlideMasterList {
+        deck: String,
+        theme: String,
+        layouts: String,
+    },
+    /// Leap-42 slide master (write): record one layout.
+    SlideMasterRecord {
+        deck: String,
+        theme: String,
+        layouts: String,
+        layout: String,
+    },
+    /// Leap-42 print titles (read): repeat rows/cols,
+    /// print area, page setup audit and preview plan.
+    PrintTitlesList {
+        workbook: String,
+        titles: String,
+        setup: String,
+    },
+    /// Leap-42 print titles (write): record one setup
+    /// field change (field=value).
+    PrintTitlesRecord {
+        workbook: String,
+        titles: String,
+        setup: String,
+        change: String,
+    },
 }
 
 impl OfficeAction {
@@ -496,6 +525,8 @@ impl OfficeAction {
                 | Self::DefinedNamesRecord { .. }
                 | Self::ConsolidationRecord { .. }
                 | Self::HandoutsRecord { .. }
+                | Self::SlideMasterRecord { .. }
+                | Self::PrintTitlesRecord { .. }
         )
     }
 
@@ -562,6 +593,10 @@ impl OfficeAction {
             Self::ConsolidationRecord { .. } => "sheets.consolidation_record",
             Self::HandoutsList { .. } => "slides.handouts",
             Self::HandoutsRecord { .. } => "slides.handouts_record",
+            Self::SlideMasterList { .. } => "slides.slide_master",
+            Self::SlideMasterRecord { .. } => "slides.slide_master_record",
+            Self::PrintTitlesList { .. } => "sheets.print_titles",
+            Self::PrintTitlesRecord { .. } => "sheets.print_titles_record",
         }
     }
 }
@@ -1440,6 +1475,59 @@ impl OfficeAgent {
                 bounded(slide)?;
                 let mut book = crate::handouts::HandoutsBook::parse_spec(deck, layout, slides)?;
                 let lines = book.apply_record(slide)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::SlideMasterList {
+                deck,
+                theme,
+                layouts,
+            } => {
+                bounded(deck)?;
+                bounded(theme)?;
+                bounded(layouts)?;
+                let book = crate::slide_master::SlideMasterBook::parse_spec(deck, theme, layouts)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::SlideMasterRecord {
+                deck,
+                theme,
+                layouts,
+                layout,
+            } => {
+                bounded(deck)?;
+                bounded(theme)?;
+                bounded(layouts)?;
+                bounded(layout)?;
+                let mut book =
+                    crate::slide_master::SlideMasterBook::parse_spec(deck, theme, layouts)?;
+                let lines = book.apply_record(layout)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::PrintTitlesList {
+                workbook,
+                titles,
+                setup,
+            } => {
+                bounded(workbook)?;
+                bounded(titles)?;
+                bounded(setup)?;
+                let book =
+                    crate::print_titles::PrintTitlesBook::parse_spec(workbook, titles, setup)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::PrintTitlesRecord {
+                workbook,
+                titles,
+                setup,
+                change,
+            } => {
+                bounded(workbook)?;
+                bounded(titles)?;
+                bounded(setup)?;
+                bounded(change)?;
+                let mut book =
+                    crate::print_titles::PrintTitlesBook::parse_spec(workbook, titles, setup)?;
+                let lines = book.apply_record(change)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

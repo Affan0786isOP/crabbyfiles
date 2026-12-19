@@ -146,9 +146,11 @@ pub use compat::{
     compat_path, load_compat, save_compat, AppRequirements, CompatBook, DeviceProfile,
 };
 pub mod addons;
+pub mod dev_responses;
 pub mod editorial;
 pub mod preorder;
 pub mod sandbox_grants;
+pub mod search_facets;
 pub mod update_notes_diff;
 pub use editorial::{
     editorial_path, load_editorial, save_editorial, Collection, CollectionState, EditorialBook,
@@ -157,6 +159,9 @@ pub mod parental;
 pub use addons::{
     addons_path, load_addons, save_addons, Addon, AddonKind, AddonState, AddonsBook, Ownership,
     OwnershipState,
+};
+pub use dev_responses::{
+    dev_responses_path, load_dev_responses, save_dev_responses, DevResponse, DevResponsesBook,
 };
 pub use parental::{
     load_parental, parental_path, save_parental, AppRating, Approval, ApprovalState, FamilyProfile,
@@ -170,9 +175,13 @@ pub use sandbox_grants::{
     load_sandbox_grants, sandbox_grants_path, save_sandbox_grants, GrantScope, GrantState,
     Permission, SandboxGrant, SandboxGrantsBook,
 };
+pub use search_facets::{
+    load_search_facets, save_search_facets, search_facets_path, FacetEntry, FacetFilter,
+    SearchFacetsBook,
+};
 pub use update_notes_diff::{
-    load_update_notes_diff, save_update_notes_diff, update_notes_diff_path, NoteCategory,
-    DiffNote, UpdateNotesDiffBook,
+    load_update_notes_diff, save_update_notes_diff, update_notes_diff_path, DiffNote, NoteCategory,
+    UpdateNotesDiffBook,
 };
 pub mod detail_media;
 pub use detail_media::{

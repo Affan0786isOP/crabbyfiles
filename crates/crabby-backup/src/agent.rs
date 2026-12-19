@@ -2798,6 +2798,34 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "restore_tags_plan",
+                "Recorded restore points with tags and pins plus retention plan for a job directory; recorded points only, nothing pinned or deleted on any backend",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_tags_record",
+                "Record one restore point (point|day|size-mb|tags|pinned|note) or pin/unpin/tag step in the job directory; duplicates and illegal repeats refuse, nothing is pinned or deleted",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "job_priority_plan",
+                "Recorded job priorities and queue states with computed run order and starvation findings for a job directory; queue model only, no scheduler touched",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_priority_record",
+                "Record one priority job (job|priority|weight|queued-day|est-minutes|state) or state transition in the job directory; illegal transitions refuse, nothing is started or reordered",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3854,6 +3882,99 @@ impl AgentApi {
             "Recorded facts only: no key material was accepted and nothing was re-encrypted."
                 .into(),
         ])
+    }
+
+    /// Restore tags/pins (Leap-42). Read-only; day 0
+    /// skips day checks and says so.
+    pub fn restore_tags_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("restore_tags_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_restore_tags(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines_as_of(today_day, 50);
+        self.log(
+            now,
+            "restore_tags_plan",
+            format!("read restore tags for job {job_id}"),
+            true,
+            "recorded points only; nothing pinned or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Record one restore point / pin step (Leap-42;
+    /// control + confirmation).
+    pub fn restore_tags_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("restore_tags_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_restore_tags(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_restore_tags(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save restore tags: {e}"))?;
+        self.log(
+            now,
+            "restore_tags_record",
+            format!("recorded restore point for job {job_id}"),
+            true,
+            "recorded points only; nothing pinned or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Job priority/queue (Leap-42). Read-only.
+    pub fn job_priority_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("job_priority_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_priority(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines_as_of(today_day, 50);
+        self.log(
+            now,
+            "job_priority_plan",
+            format!("read job priority for job {job_id}"),
+            true,
+            "queue model only; no scheduler touched",
+        );
+        Ok(lines)
+    }
+
+    /// Record one priority job / transition (Leap-42;
+    /// control + confirmation).
+    pub fn job_priority_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_priority_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_job_priority(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_job_priority(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job priority: {e}"))?;
+        self.log(
+            now,
+            "job_priority_record",
+            format!("recorded job priority for job {job_id}"),
+            true,
+            "queue model only; nothing started or reordered",
+        );
+        Ok(lines)
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {

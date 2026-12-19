@@ -863,3 +863,14 @@ What does **not** exist — no compatibility is claimed:
   panels seed labelled demo data (real entries/rows/
   slides arrive via CLI/agent). Slide master editing and
   print titles remain open.
+
+- Leap-42 slide master editor and print titles are
+  recorded models (0600 sidecars): the master editor
+  audits recorded layouts/placeholders/theme over the
+  existing fixed export master but renders/changes/
+  exports nothing, and print titles record repeat
+  rows/columns, print area and page setup with a preview
+  page plan (nothing printed; per-page counts are a
+  stated estimate). The GUI panels seed labelled demo
+  data (real layouts/setup arrive via CLI/agent). OOXML/
+  ODF master and print-title interop remain open.

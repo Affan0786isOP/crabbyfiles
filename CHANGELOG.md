@@ -7,6 +7,81 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-42 (2026-12-19)
+- **Office slide master editor**: recorded master layouts
+  (title/title-content/section/two-content/blank/caption,
+  placeholders, slides using each) plus theme colours
+  (#RRGGBB) and heading/body fonts, with missing-
+  placeholder, unused-layout and WCAG contrast audit and
+  an apply-to-slides plan, behind the Slides "Master"
+  panel, `--slide-master` CLI (`--add-layout` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.slides_slide_master{,_record}`. The export
+  writer still emits its fixed master; this adds the
+  missing editor layer as a recorded model only — no
+  deck is read and nothing is rendered, changed or
+  exported.
+- **Office print titles**: recorded repeat rows/columns,
+  print area and page setup (orientation, paper, scaling,
+  margins, header/footer, stated sheet dimensions) with a
+  page-setup audit and a print-preview page plan (stated
+  per-page estimate), behind the Sheets Home "Print
+  titles" panel, `--print-titles` CLI
+  (`--add-print-setup field=value` plan unless
+  `--confirm`, `--save-sidecar`) and
+  `office.sheets_print_titles{,_record}`. Nothing is
+  rendered or printed.
+- **Backup restore-point tagging/pinning**: recorded
+  restore points (day, size, tags, pinned, note) with
+  pin/unpin/tag steps, untagged/future/expiry-candidate
+  findings and a retention plan (pinned kept), behind
+  the health dialog, `--restore-tags` CLI (`--tags-add`,
+  `--tags-as-of`) and `backup.restore_tags_{plan,record}`.
+  Recorded points only: no snapshot is pinned, created
+  or deleted on any backend.
+- **Backup job priority/queue**: recorded priorities
+  (critical/high/normal/low), weights, queued day,
+  estimates and queue states with legal transitions, a
+  computed run order with cumulative minutes, and
+  starvation/critical-paused/long-job findings, behind
+  the health dialog (buttons now 160px, four across),
+  `--job-priority` CLI and
+  `backup.job_priority_{plan,record}`. Queue model only:
+  no scheduler is touched.
+- **Store developer responses**: recorded response
+  lifecycle (unanswered/draft/published/edited/
+  moderated/removed), response templates
+  (thanks/apology/fix-coming/support) and an audit of
+  unanswered low-rating reviews, behind the detail-view
+  dialog (new sixth button row), `--dev-responses` CLI
+  and `store.dev_responses_{list,record}`. Local only:
+  nothing is published and no reviewer is contacted.
+- **Store search filters/facets**: recorded catalog
+  entries (category, rating, price, size, age rating,
+  platforms) with a strict filter model
+  (category/free-paid/max-price/min-rating/platform/
+  max-age, contradictions refuse) and facet counts over
+  the filtered set, behind the detail-view dialog,
+  `--search-facets` CLI and
+  `store.search_facets_{list,record}`. Recorded model
+  only: no server is searched.
+- All six: strict atomic 0600 sidecars
+  (`slide-master.txt`, `print-titles.txt`,
+  `restore-tags.txt`, `job-priority.txt`,
+  `dev-responses.txt`, `search-facets.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 862 -> 874 measured
+  (+12 Leap-42 verbs, sensitive reads,
+  confirmation-gated writes with approver plans naming
+  exact targets). Gallery 2334 -> 2352 exact. This
+  closes the last three named BOS candidates (slide
+  master, print titles, developer responses); the audit
+  candidates built alongside were restore tagging,
+  job priority and search facets.
+
 ### Backup + Office + Store Leap-41 (2026-12-19)
 - **Office defined-names manager**: manager/audit surface
   over recorded defined names (sheet, reference validated

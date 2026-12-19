@@ -2340,6 +2340,85 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-42 slide-master/print-titles/restore-tags/job-priority/dev-responses/search-facets (2026-12-19, chief/bos-next27)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 300 lib + 3
+      bins, crabby-backup 317 lib + 28 bins, crabby-store
+      253 lib + 41 bins, all passing. New tests: 3 model
+      tests per surface (18) + Office panel test + Backup
+      health-section test (incl. health button
+      non-overlap) + Store dialog test. Catalog pin
+      measured 874 from the pin test failure output
+      (left 874, right 862), pin updated with reason, pin
+      test re-run passing. p1_registry: 13 passed, 1
+      failed (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan); all
+      Leap-42 p1 verbs present on both sides. Not chased
+      (other lanes).
+- [x] Re-run disclosures: Office first full run 299 lib
+      passed + 1 failed (freeze_and_filter ribbon hit:
+      the new Print titles button in the Formulas/Data
+      ribbon pushed Data > Freeze off 1280px); Print
+      titles kept on the Home-tab Formulas group only,
+      subset re-run green, then full Office lib re-run
+      300 passing. Store agent dispatch first landed in
+      the approver-plan match (compile error), moved to
+      the dispatch match, then pin measured. Backup
+      health_lines first duplicated tags/priority in the
+      empty-snapshots branch and missed the snapshots
+      branch (screenshot showed no Leap-42 sections);
+      fixed, backup rebuilt and its trios re-rendered.
+- [x] CLI smoke with isolated dirs: Office slide master
+      list/add plan/confirm+save-sidecar, blank-layout-
+      with-placeholder refusal exit 2; print titles plan
+      + scale=70 confirm + save, backwards repeat-rows
+      refusal exit 2. Backup restore tags add + as-of
+      retention plan, duplicate refusal exit 2; job
+      priority add + queue plan, queued->done illegal
+      refusal exit 2. Store dev responses record +
+      respond draft, publish-after-publish refusal
+      exit 1; search facets record + filtered facet
+      counts, free-with-max-price contradiction refusal
+      exit 1. All six sidecars verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-slide-master, office-print-titles,
+      backup-restore-tags and backup-job-priority health
+      dialog scrolled to the Leap-42 sections with Pin
+      point / Record priority buttons, store-dev-responses,
+      store-search-facets), visually read: Glass modals
+      opaque, no overlap/truncation of controls, Master
+      button in the Slides group, Print titles in the
+      Sheets Home Formulas group at 1280px, health
+      buttons four-across 160px with no overlap (also
+      unit-asserted). Store detail view checked
+      separately: new sixth row (Dev responses / Search
+      filters) fits and About/What's-new sit below it;
+      the install-plan panel no longer fits at 760px and
+      is dropped by its existing guard. Gallery recount
+      exact: header == refs == disk == TOC == 2352
+      (Backup 111, Office 132, Store 111).
+- [ ] Owed proof (unchanged): Office OOXML/ODF master
+      and print-title interop (export still emits a fixed
+      master) and real GUI data sources instead of demo
+      seeds; actual rendering/printing; daemon/service
+      enforcement, real snapshot pinning/expiry and
+      scheduler execution; production Store server/
+      signing/checkout, publishing responses, live
+      catalog search; live-host bus grants;
+      Windows/macOS/high-DPI/screen-reader proof;
+      es/fr/de native review. Remaining audited BOS
+      candidates: Office themes/variants depth, sheets
+      conditional-format manager depth, writer cross-
+      references/bookmarks manager, slides animation/
+      trigger model, store app bundles depth, store
+      currency/region pricing model.
+
 ## Backup + Office + Store Leap-41 defined-names/consolidation/handouts/encryption-audit/notes-diff/sandbox-grants (2026-12-19, chief/bos-next26)
 
 - [x] Scoped offline tests (cargo --offline -j2,

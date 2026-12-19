@@ -263,10 +263,12 @@ pub mod backup_set;
 pub mod encryption_audit;
 pub mod hooks;
 pub mod job_deps;
+pub mod job_priority;
 pub mod job_templates;
 pub mod media_rotation;
 pub mod recovery_kit;
 pub mod restore_remap;
+pub mod restore_tags;
 pub mod shared_store;
 pub mod target_health;
 pub mod timeline;
@@ -286,6 +288,9 @@ pub use hooks::{hooks_path, load_hooks, save_hooks, Hook, HookFailure, HookPhase
 pub use job_deps::{
     job_deps_path, load_job_deps, save_job_deps, JobDepsBook, JobNode as DepJobNode,
 };
+pub use job_priority::{
+    job_priority_path, load_job_priority, save_job_priority, JobPriorityBook, PriorityJob,
+};
 pub use job_templates::{
     job_templates_path, load_job_templates, save_job_templates, JobTemplate, JobTemplates,
 };
@@ -304,6 +309,9 @@ pub use restore_remap::{
     load_restore_remap, restore_remap_path, save_restore_remap,
     ConflictStrategy as RemapConflictStrategy, RemapRule, RestoreFile, RestoreRemapBook,
     RestoreRemapPlan,
+};
+pub use restore_tags::{
+    load_restore_tags, restore_tags_path, save_restore_tags, RestorePoint, RestoreTagsBook,
 };
 pub use service::{
     assess_job_local, install_stop_signals, local_schedule_label, new_stop_flag, next_after_local,
@@ -5638,6 +5646,23 @@ pub struct Args {
     pub encryption_audit: Option<String>,
     pub audit_add: Option<String>,
     pub audit_as_of: Option<String>,
+    /// `--restore-tags <dir>` (Leap-42): recorded restore
+    /// points with tags/pins + retention plan; with
+    /// `--tags-add <spec>` record one entry or pin/unpin/
+    /// tag step, with `--tags-as-of <day>` day checks.
+    /// Recorded points only: nothing is pinned or deleted
+    /// on any backend.
+    pub restore_tags: Option<String>,
+    pub tags_add: Option<String>,
+    pub tags_as_of: Option<String>,
+    /// `--job-priority <dir>` (Leap-42): recorded job
+    /// priorities/queue + run-order plan; with
+    /// `--priority-add <spec>` record one job or state
+    /// transition, with `--priority-as-of <day>` checks.
+    /// Queue model only: no scheduler is touched.
+    pub job_priority: Option<String>,
+    pub priority_add: Option<String>,
+    pub priority_as_of: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6338,7 +6363,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--media-transition"
             | "--encryption-audit"
             | "--audit-add"
-            | "--audit-as-of" => {
+            | "--audit-as-of"
+            | "--restore-tags"
+            | "--tags-add"
+            | "--tags-as-of"
+            | "--job-priority"
+            | "--priority-add"
+            | "--priority-as-of" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6390,6 +6421,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--encryption-audit" => a.encryption_audit = Some(v),
                     "--audit-add" => a.audit_add = Some(v),
                     "--audit-as-of" => a.audit_as_of = Some(v),
+                    "--restore-tags" => a.restore_tags = Some(v),
+                    "--tags-add" => a.tags_add = Some(v),
+                    "--tags-as-of" => a.tags_as_of = Some(v),
+                    "--job-priority" => a.job_priority = Some(v),
+                    "--priority-add" => a.priority_add = Some(v),
+                    "--priority-as-of" => a.priority_as_of = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6668,6 +6705,22 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             BackupError::Invalid(format!("--audit-as-of wants a day number, got {day:?}"))
         })?;
     }
+    if a.restore_tags.is_none() && (a.tags_add.is_some() || a.tags_as_of.is_some()) {
+        return invalid("--tags-add/--tags-as-of need --restore-tags <dir>");
+    }
+    if let Some(day) = &a.tags_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--tags-as-of wants a day number, got {day:?}"))
+        })?;
+    }
+    if a.job_priority.is_none() && (a.priority_add.is_some() || a.priority_as_of.is_some()) {
+        return invalid("--priority-add/--priority-as-of need --job-priority <dir>");
+    }
+    if let Some(day) = &a.priority_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--priority-as-of wants a day number, got {day:?}"))
+        })?;
+    }
     if let Some(spec) = &a.target_record {
         crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
@@ -6773,7 +6826,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6946,6 +6999,26 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    plus the remediation plan. Recorded
                    facts only: no key material is
                    accepted and nothing is re-encrypted
+  --restore-tags <dir> [--tags-add <spec>]
+                   [--tags-as-of <day>]
+                   Recorded restore-point tags/pins
+                   (Leap-42). Spec: point|day|size-mb|
+                   tags|pinned|note, or pin:<point>,
+                   unpin:<point>, tag:<point>:<tag>.
+                   --tags-add records one step;
+                   --tags-as-of adds expiry checks plus
+                   the retention plan. Recorded points
+                   only: nothing is pinned or deleted
+  --job-priority <dir> [--priority-add <spec>]
+                   [--priority-as-of <day>]
+                   Recorded job priority/queue
+                   (Leap-42). Spec: job|priority|
+                   weight|queued-day|est-minutes|state
+                   or state:<job>:<state> (illegal
+                   transitions refuse). --priority-add
+                   records one step; --priority-as-of
+                   adds starvation checks. Queue model
+                   only: no scheduler is touched
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

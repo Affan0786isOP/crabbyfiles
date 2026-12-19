@@ -8,6 +8,49 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-42, chief/bos-next27)
+
+- Office: slide master editor (recorded layouts/
+  placeholders/theme colours/fonts, missing-placeholder
+  and contrast audit, apply-to-slides plan over the
+  existing fixed export master) and print titles (repeat
+  rows/columns, print area, page-setup audit, preview
+  page plan) — shared models + GUI panels + CLI + bus
+  verbs + i18n. Still open: OOXML/ODF master/print-title
+  interop (export still emits a fixed master), real GUI
+  data sources instead of demo seeds, actual rendering/
+  printing, live-host bus grants, Windows/macOS/high-DPI/
+  screen-reader proof, es/fr/de native review.
+- Backup: restore-point tagging/pinning (tags, pin
+  state, retention plan) and job priority/queue
+  (priorities, weights, legal queue transitions, run
+  order, starvation findings) — health dialog + CLI +
+  bus verbs + i18n. Still open: daemon/service
+  enforcement, real snapshot pinning/expiry and scheduler
+  execution, live-host bus grants, hardware/screen-reader
+  proof, native review.
+- Store: developer responses to reviews (lifecycle,
+  templates, unanswered-low-rating audit) and search
+  filters/facets (strict filter model, facet counts) —
+  detail dialogs + CLI + bus verbs + i18n. Still open:
+  production Store server/signing/checkout, publishing
+  responses or searching a live catalog, live-host bus
+  grants, hardware/screen-reader proof, native review.
+- Catalog pin 862 -> 874 measured (+12 Leap-42 verbs,
+  sensitive reads, confirmation-gated writes with
+  approver plans naming exact targets); gallery
+  2334 -> 2352 exact.
+- BOS candidate backlog: the three remaining named
+  candidates from Leap-41 (slide master editor, print
+  titles, developer responses) are now built, plus three
+  audit surfaces (restore tagging/pinning, job
+  priority/queue, search filters/facets). Remaining
+  audited candidates not built: Office themes/variants
+  depth, sheets conditional-format manager depth, writer
+  cross-references/bookmarks manager, slides animation/
+  trigger model, store app bundles depth, store
+  currency/region pricing model.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-41, chief/bos-next26)
 
 - Office: defined-names manager (scope/use counts,

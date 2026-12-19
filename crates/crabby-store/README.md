@@ -737,3 +737,15 @@ the detail-view dialogs, CLI `--update-notes-diff` /
 only: no store server backs the notes, no update is
 downloaded or installed, and no live host grant is
 issued, revoked or enforced.
+
+Developer responses (response lifecycle with templates
+and unanswered-low-rating audit) live in
+`dev-responses.txt` and search filters/facets (strict
+filter model with facet counts over recorded entries)
+in `search-facets.txt` (both strict atomic 0600) behind
+the detail-view dialogs, CLI `--dev-responses` /
+`--search-facets`, and bus `store.dev_responses_list` +
+`store.dev_responses_record` + `store.search_facets_list`
++ `store.search_facets_record`. Local records/models
+only: nothing is published, no reviewer is contacted,
+and no server is searched.

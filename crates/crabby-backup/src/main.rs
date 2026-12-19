@@ -622,6 +622,14 @@ struct App {
     /// demo refuses, no key material accepted.
     audit_pending: bool,
     audit_note: String,
+    /// Restore tags/pins (Leap-42) in the health dialog:
+    /// two-step pin record; demo refuses.
+    tags_pending: bool,
+    tags_note: String,
+    /// Job priority/queue (Leap-42) in the health dialog:
+    /// two-step priority record; demo refuses.
+    priority_pending: bool,
+    priority_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -759,6 +767,10 @@ impl App {
             media_note: String::new(),
             audit_pending: false,
             audit_note: String::new(),
+            tags_pending: false,
+            tags_note: String::new(),
+            priority_pending: false,
+            priority_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1908,6 +1920,16 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.audit_record", &[])),
             );
             self.hits.push_semantic(
+                health_tags_rect(d),
+                "health-tags-record",
+                HitMeta::button(tr(&self.locale, "health.tags_record", &[])),
+            );
+            self.hits.push_semantic(
+                health_priority_rect(d),
+                "health-priority-record",
+                HitMeta::button(tr(&self.locale, "health.priority_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2320,6 +2342,8 @@ impl App {
                 self.hooks_pending = false;
                 self.media_pending = false;
                 self.audit_pending = false;
+                self.tags_pending = false;
+                self.priority_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
@@ -2330,6 +2354,8 @@ impl App {
             "health-hooks-record" => self.hooks_record_action(),
             "health-media-record" => self.media_record_action(),
             "health-audit-record" => self.audit_record_action(),
+            "health-tags-record" => self.tags_record_action(),
+            "health-priority-record" => self.priority_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -4913,6 +4939,165 @@ impl App {
         }
     }
 
+    /// Leap-42 restore-tags lines for the health dialog.
+    fn tags_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.tags_title", &[])];
+        if !self.real {
+            let book = RestoreTagsBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.tags_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings(500)
+                .into_iter()
+                .find(|l| l.starts_with("expiry-candidate:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_restore_tags(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No restore points recorded for job {} yet; recording stores tags/pins only, no snapshot is pinned.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Restore-tags file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.tags_note.is_empty() {
+            lines.push(self.tags_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-42: two-step pin record for the selected job.
+    /// Demo refuses; no snapshot is pinned on a backend.
+    fn tags_record_action(&mut self) {
+        if !self.real {
+            self.tags_note =
+                "Demo restore-tags preview (in-memory only): recording is disabled and nothing persists or is pinned."
+                    .into();
+            self.status = self.tags_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_restore_tags(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.tags_note = format!("Restore-tags file refused ({e}); not overwriting it.");
+                self.status = self.tags_note.clone();
+                return;
+            }
+        };
+        let spec = format!("{}-manual|0|0|manual|1|panel pin", job.id);
+        if !self.tags_pending {
+            self.tags_pending = true;
+            self.tags_note = format!(
+                "Review: record pinned point {:?} for job {:?} (record only, no snapshot pinned). Then confirm.",
+                format!("{}-manual", job.id), job.name
+            );
+            self.status = self.tags_note.clone();
+            return;
+        }
+        self.tags_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_restore_tags(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.tags_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.tags_note.clone();
+            }
+            Err(e) => {
+                self.tags_note = format!("Restore tags refused: {e}");
+                self.status = self.tags_note.clone();
+            }
+        }
+    }
+
+    /// Leap-42 job-priority lines for the health dialog.
+    fn priority_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.priority_title", &[])];
+        if !self.real {
+            let book = JobPriorityBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.priority_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings(500)
+                .into_iter()
+                .find(|l| l.starts_with("starvation:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_job_priority(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No job priority recorded for job {} yet; recording stores the queue model only.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-priority file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.priority_note.is_empty() {
+            lines.push(self.priority_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-42: two-step priority record for the selected
+    /// job. Demo refuses; no scheduler is touched.
+    fn priority_record_action(&mut self) {
+        if !self.real {
+            self.priority_note =
+                "Demo job-priority preview (in-memory only): recording is disabled and nothing persists or runs."
+                    .into();
+            self.status = self.priority_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_priority(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.priority_note =
+                    format!("Job-priority file refused ({e}); not overwriting it.");
+                self.status = self.priority_note.clone();
+                return;
+            }
+        };
+        let spec = format!("{}|normal|50|0|60|queued", job.id);
+        if !self.priority_pending {
+            self.priority_pending = true;
+            self.priority_note = format!(
+                "Review: record job {:?} as normal priority weight 50 queued (model only). Then confirm.",
+                job.name
+            );
+            self.status = self.priority_note.clone();
+            return;
+        }
+        self.priority_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_job_priority(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.priority_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.priority_note.clone();
+            }
+            Err(e) => {
+                self.priority_note = format!("Job priority refused: {e}");
+                self.status = self.priority_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -5325,6 +5510,8 @@ impl App {
             lines.extend(self.hooks_lines());
             lines.extend(self.media_lines());
             lines.extend(self.audit_lines());
+            lines.extend(self.tags_lines());
+            lines.extend(self.priority_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -5412,6 +5599,8 @@ impl App {
         lines.extend(self.hooks_lines());
         lines.extend(self.media_lines());
         lines.extend(self.audit_lines());
+        lines.extend(self.tags_lines());
+        lines.extend(self.priority_lines());
         lines
     }
 
@@ -5654,30 +5843,36 @@ fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
 fn health_target_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 152.0, 220.0, 36.0)
+    // Leap-42: health buttons are 160px, four across, so
+    // tags/priority fit without a fourth row.
+    Rect::new(d.x() + 24.0, d.bottom() - 152.0, 160.0, 36.0)
 }
 fn health_template_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 256.0, d.bottom() - 152.0, 220.0, 36.0)
+    Rect::new(d.x() + 196.0, d.bottom() - 152.0, 160.0, 36.0)
 }
 fn health_set_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 488.0, d.bottom() - 152.0, 220.0, 36.0)
+    Rect::new(d.x() + 368.0, d.bottom() - 152.0, 160.0, 36.0)
 }
 fn health_remap_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 220.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 160.0, 36.0)
 }
 fn health_deps_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 256.0, d.bottom() - 104.0, 220.0, 36.0)
+    Rect::new(d.x() + 196.0, d.bottom() - 104.0, 160.0, 36.0)
 }
 fn health_hooks_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 220.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 160.0, 36.0)
 }
 fn health_media_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 256.0, d.bottom() - 56.0, 220.0, 36.0)
+    Rect::new(d.x() + 196.0, d.bottom() - 56.0, 160.0, 36.0)
 }
 fn health_audit_rect(d: Rect) -> Rect {
-    // Free third slot on the remap/deps row; the bottom
-    // row already holds hooks/media/close at 860px wide.
-    Rect::new(d.x() + 488.0, d.bottom() - 104.0, 220.0, 36.0)
+    Rect::new(d.x() + 368.0, d.bottom() - 104.0, 160.0, 36.0)
+}
+fn health_tags_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 540.0, d.bottom() - 152.0, 160.0, 36.0)
+}
+fn health_priority_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 540.0, d.bottom() - 104.0, 160.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -7918,6 +8113,30 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app,
         text,
         p,
+        health_tags_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.tags_record", &[]),
+            13.5,
+            health_tags_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_priority_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.priority_record", &[]),
+            13.5,
+            health_priority_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
         &tr(&app.locale, "action.close", &[]),
         false,
@@ -8364,6 +8583,8 @@ enum RenderState {
     JobHooks,
     MediaRotation,
     EncryptionAudit,
+    RestoreTags,
+    JobPriority,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -8398,6 +8619,8 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "job-hooks" => Some(RenderState::JobHooks),
         "media-rotation" => Some(RenderState::MediaRotation),
         "encryption-audit" => Some(RenderState::EncryptionAudit),
+        "restore-tags" => Some(RenderState::RestoreTags),
+        "job-priority" => Some(RenderState::JobPriority),
         _ => None,
     }
 }
@@ -8655,7 +8878,9 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         | RenderState::JobDeps
         | RenderState::JobHooks
         | RenderState::MediaRotation
-        | RenderState::EncryptionAudit => {
+        | RenderState::EncryptionAudit
+        | RenderState::RestoreTags
+        | RenderState::JobPriority => {
             // Health dialog: demo fixture alternate-location
             // + dependency sections (labelled) or the
             // recorded books.
@@ -8671,7 +8896,11 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             app.health_dialog = true;
             if matches!(
                 state,
-                RenderState::JobHooks | RenderState::MediaRotation | RenderState::EncryptionAudit
+                RenderState::JobHooks
+                    | RenderState::MediaRotation
+                    | RenderState::EncryptionAudit
+                    | RenderState::RestoreTags
+                    | RenderState::JobPriority
             ) {
                 // Leap-40 sections sit below the fold;
                 // scroll to them (clamped in draw).
@@ -10392,6 +10621,90 @@ fn main() {
             for line in book.remediation_plan(today_day) {
                 println!("{line}");
             }
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.restore_tags {
+        // Leap-42: recorded restore points list / add /
+        // as-of findings + retention plan (records only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_restore_tags(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.tags_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_restore_tags(dir, &book) {
+                Ok(path) => println!("recorded restore tags at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .tags_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_priority {
+        // Leap-42: recorded job priority/queue list / add /
+        // as-of findings + run-order plan (model only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_priority(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.priority_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_job_priority(dir, &book) {
+                Ok(path) => println!("recorded job priority at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .priority_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
         }
         return;
     }
@@ -12136,6 +12449,71 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("media-rotation"),
             Some(RenderState::MediaRotation)
+        );
+    }
+
+    #[test]
+    fn leap42_tags_and_priority_health_sections_demo_refuse() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Restore tags/pins")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("expiry-candidate:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Job priority/queue")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("starvation:")), "{lines:?}");
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-tags-record"), "{ids:?}");
+        assert!(ids.contains(&"health-priority-record"), "{ids:?}");
+        // Four-across 160px buttons never overlap each other
+        // or the Close button at dialog width.
+        let d = health_dialog_rect(&app, 1180.0, 760.0);
+        let rects = [
+            health_target_rect(d),
+            health_template_rect(d),
+            health_set_rect(d),
+            health_tags_rect(d),
+            health_remap_rect(d),
+            health_deps_rect(d),
+            health_audit_rect(d),
+            health_priority_rect(d),
+            health_hooks_rect(d),
+            health_media_rect(d),
+            health_close_rect(d),
+        ];
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "health buttons overlap: {a:?} {b:?}");
+            }
+        }
+        app.activate("health-tags-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("health-priority-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("restore-tags"),
+            Some(RenderState::RestoreTags)
+        );
+        assert_eq!(
+            parse_render_state("job-priority"),
+            Some(RenderState::JobPriority)
         );
     }
 
