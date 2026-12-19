@@ -40,6 +40,7 @@ pub mod guest_agent_daemon;
 pub mod guest_serve_status;
 pub mod guest_transport;
 pub mod hyprland_window_control;
+pub mod image_status;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
@@ -105,6 +106,7 @@ pub use guest_transport::{
     serve_session_with_files_and_window_control, ServeWindowControlOptions, TransportReport,
     WindowControlRequest, DEFAULT_MAX_MESSAGES, MAX_WINDOW_CONTROL_REQUESTS,
 };
+pub use image_status::{assess_image, ImageSnapshotStatus, ImageStatus};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
