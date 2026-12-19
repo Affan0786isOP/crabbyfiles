@@ -208,27 +208,11 @@ pub(crate) fn trailer_carry_forward(data: &[u8]) -> String {
 }
 
 pub(crate) fn dict_ref(dict: &str, key: &str) -> Option<u32> {
-    let needle = format!("/{key}");
-    let mut rest = dict;
-    loop {
-        let at = rest.find(&needle)?;
-        let after = &rest[at + needle.len()..];
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            rest = after;
-            continue;
-        }
-        return parse_ref(after.trim_start());
-    }
+    parse_ref(crate::scan::key_value_rest(dict, key)?.trim_start())
 }
 
 pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
-    let needle = format!("/{key}");
-    let at = dict.find(&needle)?;
-    let after = &dict[at + needle.len()..];
+    let after = crate::scan::key_value_rest(dict, key)?;
     let open = after.find('[')?;
     let close = after.find(']')?;
     if close < open {
@@ -265,10 +249,10 @@ pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
 
 /// Existing /Annots refs on a page dict (array or single ref).
 pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
-    let Some(at) = dict.find("/Annots") else {
+    let Some(rest) = crate::scan::key_value_rest(dict, "Annots") else {
         return Ok(Vec::new());
     };
-    let after = dict[at + "/Annots".len()..].trim_start();
+    let after = rest.trim_start();
     if let Some(arr) = after.strip_prefix('[') {
         let Some(close) = arr.find(']') else {
             return err("unterminated /Annots array");
@@ -301,10 +285,9 @@ pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
 
 /// Remove the /Annots entry (array or ref form) from a page dict.
 pub(crate) fn strip_annots(dict: &str) -> Result<String> {
-    let Some(at) = dict.find("/Annots") else {
+    let Some((at, after_start)) = crate::scan::find_key_span(dict, "/Annots") else {
         return Ok(dict.to_string());
     };
-    let after_start = at + "/Annots".len();
     let after = dict[after_start..].trim_start();
     let skipped_ws = dict[after_start..].len() - after.len();
     let value_end = if let Some(arr) = after.strip_prefix('[') {
@@ -459,7 +442,8 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
             }
             let contents = parse_pdf_string_value(adict, "Contents").unwrap_or_default();
             let author = parse_pdf_string_value(adict, "T");
-            let resolved = adict.contains("/CrabbyResolved true");
+            let resolved = crate::scan::key_value_rest(adict, "CrabbyResolved")
+                .is_some_and(|v| v.trim_start().starts_with("true"));
             if subtype == "Text" {
                 let x = rect[0].min(rect[2]);
                 let top = height - rect[1].max(rect[3]);
@@ -751,7 +735,11 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
     let mut written: Vec<(u32, usize)> = Vec::new(); // (obj num, offset)
     let mut write_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
         written.push((num, out.len()));
-        out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        // Dict text from object_set is latin-1; write it back
+        // byte-for-byte instead of UTF-8-expanding high bytes.
+        out.extend_from_slice(&crate::scan::latin1_bytes(body));
+        out.extend_from_slice(b"\nendobj\n");
     };
 
     for (page_idx, page_obj) in scanned.page_objects.iter().enumerate() {

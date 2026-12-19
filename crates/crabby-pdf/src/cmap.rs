@@ -44,6 +44,18 @@ const MAX_CODESPACES: usize = 1024;
 /// length past every legal use, so they are dropped, never
 /// truncated into a valid-looking mapping.
 const MAX_TOKEN_BYTES: usize = 128;
+/// Tokens retained from one CMap stream. The entry cap alone
+/// does not bound tokenisation: a 64 MiB stream of `<00>`
+/// fragments is millions of heap tokens before the parser
+/// drops a single entry. A full legitimate map needs at most
+/// ~2 tokens per entry plus codespaces, so this is generous;
+/// mappings past the cap are dropped like entries past
+/// `MAX_ENTRIES`.
+const MAX_TOKENS: usize = 1_200_000;
+/// Decoded-text cap for one `decode` call: a destination can
+/// expand one source byte to `MAX_DST_UNITS` UTF-16 units, so
+/// output is not bounded by input size.
+const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct ToUnicode {
@@ -71,7 +83,7 @@ impl ToUnicode {
     pub fn decode(&self, bytes: &[u8]) -> String {
         let mut out = String::new();
         let mut i = 0;
-        while i < bytes.len() {
+        while i < bytes.len() && out.len() < MAX_DECODED_BYTES {
             let mut chosen: Option<(u8, &String)> = None;
             for &len in &self.code_lengths {
                 let len = len as usize;
@@ -194,7 +206,7 @@ enum Tok {
 fn tokenize(data: &[u8]) -> Vec<Tok> {
     let mut toks = Vec::new();
     let mut i = 0;
-    while i < data.len() {
+    while i < data.len() && toks.len() < MAX_TOKENS {
         match data[i] {
             b'%' => {
                 while i < data.len() && data[i] != b'\n' {
@@ -304,6 +316,7 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                         if !lo.is_empty()
                             && lo.len() <= 4
                             && lo.len() == hi.len()
+                            && code_value(lo) <= code_value(hi)
                             && cmap.codespaces.len() < MAX_CODESPACES
                         {
                             let len = lo.len() as u8;
@@ -490,6 +503,15 @@ mod tests {
         // No codespace section: lengths inferred from bfchar srcs.
         let cmap = parse_cmap(b"1 beginbfchar <0001> <0058> endbfchar");
         assert_eq!(cmap.decode(&[0, 1]), "X");
+    }
+
+    #[test]
+    fn token_flood_is_capped() {
+        let mut data = Vec::new();
+        for _ in 0..(MAX_TOKENS + 100_000) {
+            data.extend_from_slice(b"<00> ");
+        }
+        assert_eq!(tokenize(&data).len(), MAX_TOKENS);
     }
 
     #[test]
