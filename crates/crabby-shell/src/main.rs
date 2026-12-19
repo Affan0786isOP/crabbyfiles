@@ -139,10 +139,13 @@
 //! With --status-file the loop also publishes a counts-only
 //! status seam (state, tick/action/family/audit/status error
 //! counts, next wake, dry-run and family-child flags, epoch
-//! stamps; no names, paths, or command text) on start, each
-//! tick, and finish; publishing errors are counted, never
-//! fatal. The --status reader loads that seam and prints one
-//! summary line (load/parse failure exits 1).
+//! stamps, writer pid; no names, paths, or command text) on
+//! start, each tick, and finish; publishing errors are
+//! counted, never fatal. The --status reader loads that
+//! seam and prints one summary line including writer pid,
+//! freshness (legacy/live/writer-gone/finished), and age;
+//! load/parse failure exits 1, and so does a starting/
+//! running seam whose writer process is gone.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10459,7 +10462,8 @@ usage: crabby-shell session-services [--once | --max-ticks N]
          [--session-kind x11|wayland|unknown]
          [--status-file PATH]
        crabby-shell session-services --status
-         --status-file PATH
+         --status-file PATH [--require-stamp]
+         [--max-age-secs N]
        crabby-shell session-services --touch-activity
          --activity-file PATH
   --once               run exactly one tick (conflicts with --max-ticks)
@@ -10510,7 +10514,8 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        --dry-run/--family-child/
                        --no-family-gate-publish/
                        --activity-input-dir/--power-root/
-                       --session-kind/--status-file/--status)
+                       --session-kind/--status-file/--status/
+                       --require-stamp/--max-age-secs)
   --power-root PATH    power-supply sysfs root
                        (default /sys/class/power_supply)
   --session-kind KIND  x11|wayland|unknown (default: detect from
@@ -10518,17 +10523,49 @@ usage: crabby-shell session-services [--once | --max-ticks N]
   --status-file PATH   counts-only status seam: the loop publishes
                        its state and tick/action/family/audit/
                        status-error counts, next wake, dry-run and
-                       family-child flags, and epoch stamps (no
-                       names, paths, or command text) to PATH on
-                       start, each tick, and finish; publishing
-                       errors are counted, never fatal. Conflicts
-                       with --touch-activity
+                       family-child flags, epoch stamps, and its
+                       writer pid (no names, paths, or command
+                       text) to PATH on start, each tick, and
+                       finish; publishing errors are counted,
+                       never fatal. Conflicts with
+                       --touch-activity
   --status             reader mode: load the --status-file seam,
-                       print one summary line, and exit; requires
-                       --status-file and conflicts with every loop
-                       flag except --status-file (including
-                       --touch-activity and --activity-file).
-                       A load/parse failure exits 1
+                       print one summary line (including writer
+                       pid, freshness legacy/live/writer-gone/
+                       finished/clock-skew/stale-age, and age
+                       in seconds), and exit; requires
+                       --status-file and conflicts with every
+                       loop flag except --status-file,
+                       --require-stamp, and --max-age-secs
+                       (including --touch-activity and
+                       --activity-file). A load/parse failure
+                       exits 1, as does a starting/running seam
+                       whose writer process is gone
+                       (freshness=writer-gone), whose stamp is
+                       ahead of the reader clock beyond
+                       tolerance (freshness=clock-skew), or
+                       that is judged stale by --max-age-secs
+                       (freshness=stale-age); live and finished
+                       seams exit 0, and a legacy seam exits 0
+                       unless --require-stamp is given
+  --require-stamp      reader only (with --status): a legacy
+                       unstamped (v1, no writer pid) seam
+                       exits 1 instead of 0 -- the v1 sunset
+                       switch for callers that must not accept
+                       freshness-unknown seams; stamped seams
+                       are judged as usual. Without --status
+                       it is a usage error
+  --max-age-secs N     reader only (with --status): judge the
+                       seam's age -- a starting/running
+                       stamped seam older than N seconds is
+                       freshness=stale-age and exits 1 (an age
+                       exactly N is still live; N is a
+                       canonical decimal, N >= 0). Without
+                       it the printed age-secs is advisory
+                       only and a merely old seam is judged
+                       by writer liveness alone. Finished and
+                       legacy seams are never age-judged.
+                       Without --status it is a usage error
 WARNING: --dry-run is OFF by default. Without it, idle deadlines
 run real commands (systemctl suspend/hibernate, loginctl
 lock-session, xset dpms) through the command executor.";
@@ -10568,6 +10605,14 @@ struct SessionServicesArgs {
     /// instead of running the loop (parse guarantees the
     /// file is set and no loop flag is present).
     status: bool,
+    /// Reader-only v1 sunset switch: a legacy unstamped
+    /// seam exits 1 instead of 0 (parse guarantees reader
+    /// mode when set).
+    require_stamp: bool,
+    /// Reader-only maximum seam age to judge against:
+    /// `None` leaves the printed age advisory (parse
+    /// guarantees reader mode when set).
+    max_age_secs: Option<u64>,
     power_root: std::path::PathBuf,
     session_kind: Option<crabby_shell::idle_actuators::SessionKind>,
 }
@@ -10592,6 +10637,23 @@ fn session_services_number<T: std::str::FromStr>(flag: &str, value: &str) -> Res
         .map_err(|_| format!("{flag}: {value:?} is not a valid number"))
 }
 
+/// Canonical `u64` decimal for `--max-age-secs`: digits
+/// only, no sign, and no leading zero unless the value is
+/// exactly `0` (which is allowed), mirroring the status
+/// seam's own canonical-decimal rule so a script cannot
+/// smuggle in a signed or padded spelling.
+fn session_services_canonical_u64(flag: &str, value: &str) -> Result<u64, String> {
+    if value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
+        return Err(format!("{flag}: {value:?} is not a canonical u64 decimal"));
+    }
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("{flag}: {value:?} is not a canonical u64 decimal"))
+}
+
 /// Strict parse: every argument is optional, but unknown,
 /// repeated, conflicting, out-of-range, or value-less flags
 /// are all errors (the caller prints usage and exits 2).
@@ -10611,6 +10673,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut touch_activity = false;
     let mut status_file: Option<std::path::PathBuf> = None;
     let mut status = false;
+    let mut require_stamp = false;
+    let mut max_age_secs: Option<u64> = None;
     let mut power_root: Option<std::path::PathBuf> = None;
     let mut session_kind: Option<SessionKind> = None;
     let mut i = 0;
@@ -10645,6 +10709,19 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--status given more than once".into());
                 }
                 status = true;
+            }
+            "--require-stamp" => {
+                if require_stamp {
+                    return Err("--require-stamp given more than once".into());
+                }
+                require_stamp = true;
+            }
+            "--max-age-secs" => {
+                if max_age_secs.is_some() {
+                    return Err("--max-age-secs given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--max-age-secs")?;
+                max_age_secs = Some(session_services_canonical_u64("--max-age-secs", &value)?);
             }
             "--max-ticks" => {
                 if max_ticks.is_some() {
@@ -10781,12 +10858,20 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     if tz_file.is_some() && tz_offset_secs.is_some() {
         return Err("--tz-file conflicts with --tz-offset-secs".into());
     }
+    if !status && require_stamp {
+        return Err("--require-stamp requires --status".into());
+    }
+    if !status && max_age_secs.is_some() {
+        return Err("--max-age-secs requires --status".into());
+    }
     if status {
         // Reader mode loads the status seam and exits; every
         // loop-shaping flag (and the producer mode) is
         // meaningless there, so each is a conflict rather
         // than silently ignored. Only --status-file, which
-        // names the seam to read, may accompany --status.
+        // names the seam to read, and the reader-only
+        // --require-stamp/--max-age-secs judgements may
+        // accompany --status.
         let conflict = if once {
             Some("--once")
         } else if max_ticks.is_some() {
@@ -10879,6 +10964,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         touch_activity,
         status_file,
         status,
+        require_stamp,
+        max_age_secs,
         power_root: power_root
             .unwrap_or_else(|| std::path::PathBuf::from("/sys/class/power_supply")),
         session_kind,
@@ -11038,20 +11125,29 @@ fn session_services_one_line(text: &str) -> String {
 /// by the `--status` reader. Counts and flags only, mirroring
 /// what the seam itself carries (no names, paths, or command
 /// text); `next-wake=none` when the loop has no scheduled
-/// wake (e.g. finished), booleans as `0`/`1`.
+/// wake (e.g. finished), booleans as `0`/`1`. The reader's
+/// freshness verdict and the seam's age trail the seam's own
+/// fields: `writer-pid=none` for a legacy pid-less seam.
 fn format_session_services_status(
     status: &crabby_shell::session_services_status::SessionServicesStatus,
+    freshness: &crabby_shell::session_services_status::StatusFreshness,
+    age_secs: i64,
 ) -> String {
     let next_wake = status
         .next_wake_delay_secs
         .map(|secs| secs.to_string())
+        .unwrap_or_else(|| "none".into());
+    let writer_pid = status
+        .writer_pid
+        .map(|pid| pid.to_string())
         .unwrap_or_else(|| "none".into());
     format!(
         "session-services status state={} ticks={} executed={} \
          refusals={} failures={} family-blocks={} \
          family-gate-publishes={} family-gate-errors={} \
          audit-errors={} status-errors={} next-wake={next_wake} \
-         dry-run={} family-child={} updated={}",
+         dry-run={} family-child={} updated={} \
+         writer-pid={writer_pid} freshness={} age-secs={age_secs}",
         status.state.as_str(),
         status.ticks,
         status.executed,
@@ -11065,7 +11161,31 @@ fn format_session_services_status(
         u8::from(status.dry_run),
         u8::from(status.family_child_configured),
         status.updated_epoch_secs,
+        freshness.as_str(),
     )
+}
+
+/// Exit code for a successfully loaded `--status` seam: 1
+/// when the seam claims starting/running but its writer
+/// process is gone (a crashed or killed loop left it
+/// behind), when its stamp is ahead of the reader clock
+/// beyond tolerance (`clock-skew`), or when the reader
+/// judged it older than `--max-age-secs` (`stale-age`); a
+/// legacy unstamped seam exits 1 only under
+/// `--require-stamp` (the v1 sunset switch), else 0; live
+/// and finished seams exit 0.
+fn session_services_status_exit_code(
+    freshness: &crabby_shell::session_services_status::StatusFreshness,
+    require_stamp: bool,
+) -> i32 {
+    use crabby_shell::session_services_status::StatusFreshness;
+    match freshness {
+        StatusFreshness::WriterGone
+        | StatusFreshness::ClockSkew { .. }
+        | StatusFreshness::StaleAge { .. } => 1,
+        StatusFreshness::Legacy => i32::from(require_stamp),
+        StatusFreshness::Live | StatusFreshness::Finished => 0,
+    }
 }
 
 /// Per-tick report: one summary line, plus a line per family
@@ -11137,9 +11257,15 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// `touch_activity_seam`), print one confirmation line, and
 /// exit without loading services or running any command.
 /// With `--status` this is the status seam's reader instead:
-/// load `--status-file`, print one counts-only summary line,
-/// and exit (load/parse failure exits 1) without loading
-/// services or running any command; in loop mode
+/// load `--status-file`, print one counts-only summary line
+/// (with writer pid, freshness, and age), and exit without
+/// loading services or running any command: load/parse
+/// failure exits 1, as does a starting/running seam whose
+/// writer is gone, whose stamp is clock-skewed ahead of
+/// the reader, or that `--max-age-secs` judges stale, and
+/// a legacy unstamped seam exits 1 only under
+/// `--require-stamp`, while live/finished (and legacy
+/// without `--require-stamp`) exit 0; in loop mode
 /// `--status-file` publishes that seam on start, each tick,
 /// and finish, with publishing errors counted, never fatal.
 /// Honest limits: user activity is the `--activity-file`
@@ -11187,8 +11313,27 @@ fn session_services_cli(args: &[String]) -> i32 {
         };
         return match crabby_shell::session_services_status::load_status(path) {
             Ok(status) => {
-                println!("{}", format_session_services_status(&status));
-                0
+                // A pre-epoch system clock cannot age the
+                // seam; fall back to its own stamp (age 0)
+                // rather than panicking or inventing an age.
+                let now_epoch_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+                    .unwrap_or(status.updated_epoch_secs);
+                let freshness = status.freshness_at(
+                    std::path::Path::new("/proc"),
+                    now_epoch_secs,
+                    parsed.max_age_secs,
+                );
+                println!(
+                    "{}",
+                    format_session_services_status(
+                        &status,
+                        &freshness,
+                        status.age_secs(now_epoch_secs),
+                    )
+                );
+                session_services_status_exit_code(&freshness, parsed.require_stamp)
             }
             Err(error) => {
                 eprintln!(
@@ -14004,6 +14149,163 @@ mod session_services_cli_tests {
     }
 
     #[test]
+    fn session_services_status_reader_freshness_flags_parse_and_strict() {
+        // Both reader judgements parse beside --status, in
+        // either order; 0 is a canonical max age.
+        for args in [
+            ss_args(&[
+                "--status",
+                "--status-file",
+                "/tmp/status",
+                "--require-stamp",
+                "--max-age-secs",
+                "0",
+            ]),
+            ss_args(&[
+                "--max-age-secs",
+                "90",
+                "--require-stamp",
+                "--status-file",
+                "/tmp/status",
+                "--status",
+            ]),
+        ] {
+            let parsed = parse_session_services_args(&args).expect("reader flags parse");
+            assert!(parsed.status);
+            assert!(parsed.require_stamp);
+            assert!(parsed.max_age_secs.is_some());
+        }
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--status",
+            "--status-file",
+            "/tmp/status",
+            "--max-age-secs",
+            "18446744073709551615",
+        ]))
+        .expect("u64::MAX max age parses");
+        assert_eq!(parsed.max_age_secs, Some(u64::MAX));
+        assert!(!parsed.require_stamp);
+        // Plain reader and loop modes carry no judgement.
+        let parsed =
+            parse_session_services_args(&ss_args(&["--status", "--status-file", "/tmp/status"]))
+                .expect("plain reader parses");
+        assert!(!parsed.require_stamp);
+        assert_eq!(parsed.max_age_secs, None);
+        // Repeated reader flags are usage errors.
+        for (args, flag) in [
+            (
+                ss_args(&[
+                    "--status",
+                    "--status-file",
+                    "/tmp/status",
+                    "--require-stamp",
+                    "--require-stamp",
+                ]),
+                "--require-stamp",
+            ),
+            (
+                ss_args(&[
+                    "--status",
+                    "--status-file",
+                    "/tmp/status",
+                    "--max-age-secs",
+                    "1",
+                    "--max-age-secs",
+                    "2",
+                ]),
+                "--max-age-secs",
+            ),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .expect("repeated reader flag is an error");
+            assert_eq!(err, format!("{flag} given more than once"));
+            assert_eq!(session_services_cli(&args), 2, "repeat exits 2");
+        }
+        // --max-age-secs takes canonical u64 decimal only:
+        // no sign, no leading zeros, no junk, no overflow,
+        // and a missing value is a usage error.
+        for value in [
+            "-1",
+            "+1",
+            "01",
+            "00",
+            "1.0",
+            "abc",
+            "",
+            "18446744073709551616",
+        ] {
+            let args = ss_args(&[
+                "--status",
+                "--status-file",
+                "/tmp/status",
+                "--max-age-secs",
+                value,
+            ]);
+            let err = parse_session_services_args(&args)
+                .err()
+                .unwrap_or_else(|| panic!("--max-age-secs {value:?} must be refused"));
+            assert!(
+                err.contains("--max-age-secs") && err.contains("canonical"),
+                "{value:?}: {err}"
+            );
+            assert_eq!(session_services_cli(&args), 2, "invalid max age exits 2");
+        }
+        for args in [
+            ss_args(&["--status", "--status-file", "/tmp/status", "--max-age-secs"]),
+            ss_args(&[
+                "--status",
+                "--status-file",
+                "/tmp/status",
+                "--max-age-secs",
+                "--require-stamp",
+            ]),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .expect("value-less --max-age-secs is an error");
+            assert!(err.contains("--max-age-secs needs a value"), "{err}");
+            assert_eq!(session_services_cli(&args), 2, "usage error exits 2");
+        }
+        // Reader-only: either flag without --status (loop
+        // mode, producer mode, or bare) is a usage error,
+        // never silently ignored.
+        for (args, flag) in [
+            (ss_args(&["--require-stamp"]), "--require-stamp"),
+            (
+                ss_args(&["--once", "--status-file", "/tmp/status", "--require-stamp"]),
+                "--require-stamp",
+            ),
+            (
+                ss_args(&[
+                    "--touch-activity",
+                    "--activity-file",
+                    "/tmp/seam",
+                    "--require-stamp",
+                ]),
+                "--require-stamp",
+            ),
+            (ss_args(&["--max-age-secs", "60"]), "--max-age-secs"),
+            (
+                ss_args(&[
+                    "--once",
+                    "--status-file",
+                    "/tmp/status",
+                    "--max-age-secs",
+                    "60",
+                ]),
+                "--max-age-secs",
+            ),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .unwrap_or_else(|| panic!("{flag} without --status must be refused"));
+            assert_eq!(err, format!("{flag} requires --status"));
+            assert_eq!(session_services_cli(&args), 2, "reader-only exits 2");
+        }
+    }
+
+    #[test]
     fn session_services_status_reader_missing_file_exits_1() {
         let dir = seam_dir("status-reader");
         let missing = dir.join("no-such-status");
@@ -14021,7 +14323,9 @@ mod session_services_cli_tests {
 
     #[test]
     fn session_services_status_line_format() {
-        use crabby_shell::session_services_status::{SessionServicesState, SessionServicesStatus};
+        use crabby_shell::session_services_status::{
+            SessionServicesState, SessionServicesStatus, StatusFreshness,
+        };
         let status = SessionServicesStatus {
             state: SessionServicesState::Running,
             started_epoch_secs: 1_700_000_000,
@@ -14038,15 +14342,17 @@ mod session_services_cli_tests {
             next_wake_delay_secs: Some(42),
             dry_run: true,
             family_child_configured: false,
+            writer_pid: Some(4242),
         };
         assert_eq!(
-            format_session_services_status(&status),
+            format_session_services_status(&status, &StatusFreshness::Live, 90),
             format!(
                 "session-services status state={} ticks=3 executed=2 \
                  refusals=1 failures=0 family-blocks=4 \
                  family-gate-publishes=5 family-gate-errors=6 \
                  audit-errors=7 status-errors=8 next-wake=42 \
-                 dry-run=1 family-child=0 updated=1700000060",
+                 dry-run=1 family-child=0 updated=1700000060 \
+                 writer-pid=4242 freshness=live age-secs=90",
                 SessionServicesState::Running.as_str()
             )
         );
@@ -14068,16 +14374,87 @@ mod session_services_cli_tests {
             next_wake_delay_secs: None,
             dry_run: false,
             family_child_configured: true,
+            writer_pid: None,
         };
-        let line = format_session_services_status(&status);
+        let line = format_session_services_status(&status, &StatusFreshness::Finished, 3_600);
         assert!(line.contains("next-wake=none"), "{line}");
         assert!(line.contains("dry-run=0 family-child=1"), "{line}");
+        assert!(
+            line.ends_with("writer-pid=none freshness=finished age-secs=3600"),
+            "{line}"
+        );
         assert!(
             line.starts_with(&format!(
                 "session-services status state={} ",
                 SessionServicesState::Finished.as_str()
             )),
             "{line}"
+        );
+        // The clock-judgement verdicts render as their
+        // freshness tokens on the same one-line shape.
+        let line = format_session_services_status(
+            &status,
+            &StatusFreshness::ClockSkew { ahead_secs: 3_600 },
+            -3_600,
+        );
+        assert!(
+            line.ends_with("freshness=clock-skew age-secs=-3600"),
+            "{line}"
+        );
+        let line = format_session_services_status(
+            &status,
+            &StatusFreshness::StaleAge { age_secs: 7_200 },
+            7_200,
+        );
+        assert!(
+            line.ends_with("freshness=stale-age age-secs=7200"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn session_services_status_exit_code_matrix() {
+        use crabby_shell::session_services_status::StatusFreshness;
+        // Writer-gone, clock-skew, and stale-age are loaded-
+        // seam failures under either --require-stamp
+        // setting; live and finished always succeed; legacy
+        // succeeds only without --require-stamp (the v1
+        // sunset switch).
+        for require_stamp in [false, true] {
+            assert_eq!(
+                session_services_status_exit_code(&StatusFreshness::WriterGone, require_stamp),
+                1
+            );
+            assert_eq!(
+                session_services_status_exit_code(
+                    &StatusFreshness::ClockSkew { ahead_secs: 3_600 },
+                    require_stamp
+                ),
+                1
+            );
+            assert_eq!(
+                session_services_status_exit_code(
+                    &StatusFreshness::StaleAge { age_secs: 7_200 },
+                    require_stamp
+                ),
+                1
+            );
+            assert_eq!(
+                session_services_status_exit_code(&StatusFreshness::Live, require_stamp),
+                0
+            );
+            assert_eq!(
+                session_services_status_exit_code(&StatusFreshness::Finished, require_stamp),
+                0
+            );
+        }
+        assert_eq!(
+            session_services_status_exit_code(&StatusFreshness::Legacy, false),
+            0
+        );
+        assert_eq!(
+            session_services_status_exit_code(&StatusFreshness::Legacy, true),
+            1
         );
     }
 }

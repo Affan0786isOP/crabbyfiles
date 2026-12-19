@@ -25,6 +25,11 @@ pub const MAX_STORE_BYTES: u64 = 1024 * 1024;
 /// Same-kind failures on one runtime before it is avoided.
 pub const AVOID_AFTER: u32 = 2;
 
+/// Cap on a normalized stderr signature's length in bytes, as
+/// enforced by [`normalize_signature`]. A longer stored signature
+/// was not written by this code (hand-edited or merged store).
+pub const MAX_SIGNATURE_LEN: usize = 120;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
     MissingDll,
@@ -191,7 +196,7 @@ pub fn normalize_signature(stderr_tail: &str) -> String {
         } else {
             out.push(ch.to_ascii_lowercase());
         }
-        if out.len() >= 120 {
+        if out.len() >= MAX_SIGNATURE_LEN {
             break;
         }
     }
@@ -708,6 +713,14 @@ impl FailureStore {
     /// Number of (program, runtime) success-count entries.
     pub fn success_entries(&self) -> usize {
         self.successes.len()
+    }
+
+    /// The (program, runtime_id, count) success entries, in
+    /// stored order. Recording merges repeat successes into one
+    /// entry, so duplicate pairs here mean a hand-edited or
+    /// merged store (see `learn_status`).
+    pub fn successes(&self) -> &[(String, String, u32)] {
+        &self.successes
     }
 }
 

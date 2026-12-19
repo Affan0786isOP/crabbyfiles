@@ -5,14 +5,22 @@
 //! Format (fixed key order, tab-separated, trailing newline):
 //!
 //! ```text
-//! crabby-family-gate 1
+//! crabby-family-gate 2
 //! child\t<name>
 //! date\tYYYY-MM-DD
 //! hour\t<0-23>
 //! decision\tallowed|bedtime|screen-time-exhausted|category-blocked|no-profile
 //! remaining-mins\t<N|none>
 //! category\t<name|none>
+//! writer-pid\t<N>
+//! updated-epoch-secs\t<N>
 //! ```
+//!
+//! Version 2 stamps the writer pid and publish epoch so a
+//! reader can tell a live, refreshed verdict from an artefact
+//! left by a dead session (see [`FamilyGate::freshness_at`]).
+//! Version 1 files (no stamp lines) still parse as legacy;
+//! their freshness is unknowable and judged by date/hour only.
 //!
 //! The parser is strict on purpose: this file decides whether a
 //! child may sign in, so anything the writer did not exactly
@@ -37,7 +45,17 @@ pub const MAX_FAMILY_GATE_BYTES: usize = 4096;
 /// Child/category names are capped at 64 bytes, no control chars.
 pub const MAX_GATE_NAME_BYTES: usize = 64;
 
-const HEADER: &str = "crabby-family-gate 1";
+const HEADER_V1: &str = "crabby-family-gate 1";
+const HEADER_V2: &str = "crabby-family-gate 2";
+/// How far ahead of the reader clock a stamp may be before it
+/// is clock skew rather than a fresh verdict.
+pub const MAX_GATE_CLOCK_SKEW_SECS: u64 = 120;
+/// Age past which a stamped verdict is unrefreshed. The
+/// session loop republishes at least every
+/// [`GATE_REFRESH_SECS`], so this is several missed refreshes.
+pub const MAX_FAMILY_GATE_AGE_SECS: u64 = 600;
+/// Writer refresh cadence for an unchanged verdict.
+pub const GATE_REFRESH_SECS: u64 = 120;
 const KEYS: [&str; 6] = [
     "child",
     "date",
@@ -46,6 +64,7 @@ const KEYS: [&str; 6] = [
     "remaining-mins",
     "category",
 ];
+const STAMP_KEYS: [&str; 2] = ["writer-pid", "updated-epoch-secs"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateDecision {
@@ -106,6 +125,50 @@ pub struct FamilyGate {
     pub remaining_mins: Option<u32>,
     /// Blocked category name; present iff `CategoryBlocked`.
     pub category: Option<String>,
+    /// Publishing process (v2 only; `None` for legacy v1).
+    pub writer_pid: Option<u32>,
+    /// Publish time, epoch seconds (v2 only).
+    pub updated_epoch_secs: Option<u64>,
+}
+
+/// Freshness of a stamped verdict at a reader instant.
+/// Precedence: clock skew, then stale age, then writer-gone,
+/// so an old artefact is stale even if its pid was reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateFreshness {
+    /// Legacy v1 file: no stamp, freshness unknowable.
+    Legacy,
+    /// Stamped, within skew/age bounds, writer alive (or
+    /// liveness unknowable on this platform).
+    Live { age_secs: u64 },
+    /// Stamped and within age bounds, but the writer process
+    /// is gone: a one-shot snapshot, usable until it ages out.
+    WriterGone { age_secs: u64 },
+    /// Stamp is more than [`MAX_GATE_CLOCK_SKEW_SECS`] ahead
+    /// of the reader clock: not a trustworthy "now".
+    ClockSkew,
+    /// Stamp is older than the caller's max age: the verdict
+    /// has not been refreshed and must not be trusted fresh.
+    StaleAge { age_secs: u64 },
+}
+
+impl GateFreshness {
+    pub fn token(self) -> &'static str {
+        match self {
+            GateFreshness::Legacy => "legacy",
+            GateFreshness::Live { .. } => "live",
+            GateFreshness::WriterGone { .. } => "writer-gone",
+            GateFreshness::ClockSkew => "clock-skew",
+            GateFreshness::StaleAge { .. } => "stale-age",
+        }
+    }
+    /// True when the stamp cannot support a fresh verdict.
+    pub fn unrefreshed(self) -> bool {
+        matches!(
+            self,
+            GateFreshness::ClockSkew | GateFreshness::StaleAge { .. }
+        )
+    }
 }
 
 /// The gate consulted for a specific child at a specific local
@@ -179,16 +242,96 @@ impl FamilyGate {
             decision => GateVerdict::Blocked(decision),
         }
     }
+
+    pub fn is_stamped(&self) -> bool {
+        self.writer_pid.is_some() && self.updated_epoch_secs.is_some()
+    }
+
+    /// Freshness at `now_epoch_secs`, with writer liveness
+    /// supplied by the caller (tests, other platforms).
+    pub fn freshness_at_with(
+        &self,
+        now_epoch_secs: i64,
+        max_age_secs: Option<u64>,
+        pid_alive: impl Fn(u32) -> bool,
+    ) -> GateFreshness {
+        let (Some(pid), Some(updated)) = (self.writer_pid, self.updated_epoch_secs) else {
+            return GateFreshness::Legacy;
+        };
+        if updated > now_epoch_secs.max(0) as u64 + MAX_GATE_CLOCK_SKEW_SECS {
+            return GateFreshness::ClockSkew;
+        }
+        let age_secs = (now_epoch_secs.max(0) as u64).saturating_sub(updated);
+        if let Some(max_age) = max_age_secs {
+            if age_secs > max_age {
+                return GateFreshness::StaleAge { age_secs };
+            }
+        }
+        if pid_alive(pid) {
+            GateFreshness::Live { age_secs }
+        } else {
+            GateFreshness::WriterGone { age_secs }
+        }
+    }
+
+    /// Freshness using OS pid liveness (`/proc` on Linux;
+    /// elsewhere liveness is unknowable and treated as live,
+    /// so age/skew remain the guards there). Pid reuse can
+    /// make a dead writer look live; the age bound is the
+    /// backstop, which is why stale-age outranks writer-gone.
+    pub fn freshness_at(&self, now_epoch_secs: i64, max_age_secs: Option<u64>) -> GateFreshness {
+        self.freshness_at_with(now_epoch_secs, max_age_secs, pid_alive)
+    }
+
+    /// [`Self::evaluate`] plus stamp freshness: a stamped
+    /// verdict that is clock-skewed or older than
+    /// `max_age_secs` is unrefreshed and fails closed as
+    /// `Stale { was_blocking: true }` even when it said
+    /// `allowed` (limits may have tightened since). Legacy
+    /// v1 and writer-gone-but-young snapshots keep the
+    /// date/hour verdict. Other-child/no-profile never block.
+    pub fn evaluate_at(
+        &self,
+        child: &str,
+        date: &str,
+        hour: u8,
+        now_epoch_secs: i64,
+        max_age_secs: Option<u64>,
+    ) -> GateVerdict {
+        let verdict = self.evaluate(child, date, hour);
+        if verdict == GateVerdict::NoProfile {
+            return verdict;
+        }
+        if self
+            .freshness_at(now_epoch_secs, max_age_secs)
+            .unrefreshed()
+        {
+            return GateVerdict::Stale { was_blocking: true };
+        }
+        verdict
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FamilyGateError {
     /// Larger than [`MAX_FAMILY_GATE_BYTES`].
     TooLarge,
-    /// First line is not exactly `crabby-family-gate 1`.
+    /// First line is neither `crabby-family-gate 1` nor `2`.
     BadHeader,
-    /// Not exactly the header plus the six key lines in order,
-    /// or no trailing newline.
+    /// Not exactly the header plus the key lines in order
+    /// (six for v1, eight for v2), or no trailing newline.
     BadStructure,
     /// Child name empty, over 64 bytes, or has control/format
     /// characters.
@@ -205,15 +348,19 @@ pub enum FamilyGateError {
     /// Category is malformed, missing on `category-blocked`,
     /// or present on any other decision.
     BadCategory,
+    /// V2 writer-pid is not canonical decimal >= 1.
+    BadWriterPid,
+    /// V2 updated-epoch-secs is not canonical decimal.
+    BadUpdatedEpoch,
 }
 
 impl std::fmt::Display for FamilyGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
             FamilyGateError::TooLarge => "family gate file is too large",
-            FamilyGateError::BadHeader => "family gate header is not 'crabby-family-gate 1'",
+            FamilyGateError::BadHeader => "family gate header is not 'crabby-family-gate 1' or '2'",
             FamilyGateError::BadStructure => {
-                "family gate file is not the header plus six key lines in order"
+                "family gate file is not the header plus its key lines in order"
             }
             FamilyGateError::BadChild => "family gate child name is invalid",
             FamilyGateError::BadDate => "family gate date is not YYYY-MM-DD",
@@ -221,6 +368,8 @@ impl std::fmt::Display for FamilyGateError {
             FamilyGateError::BadDecision => "family gate decision token is unknown",
             FamilyGateError::BadRemainingMins => "family gate remaining-mins is invalid",
             FamilyGateError::BadCategory => "family gate category is invalid",
+            FamilyGateError::BadWriterPid => "family gate writer-pid is invalid",
+            FamilyGateError::BadUpdatedEpoch => "family gate updated-epoch-secs is invalid",
         };
         f.write_str(msg)
     }
@@ -239,6 +388,16 @@ fn valid_name(name: &str) -> bool {
 /// Canonical decimal: digits only, no leading zeros except `0`
 /// itself, no sign, fits `u32`.
 fn parse_canonical_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_canonical_u64(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -278,14 +437,24 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
         return Err(FamilyGateError::BadStructure);
     };
     let lines: Vec<&str> = body.split('\n').collect();
-    if lines.len() != KEYS.len() + 1 {
+    let stamped = match lines.first().copied() {
+        Some(HEADER_V1) => false,
+        Some(HEADER_V2) => true,
+        _ if lines.len() == KEYS.len() + 1 || lines.len() == KEYS.len() + STAMP_KEYS.len() + 1 => {
+            return Err(FamilyGateError::BadHeader);
+        }
+        _ => return Err(FamilyGateError::BadStructure),
+    };
+    let keys: Vec<&str> = if stamped {
+        KEYS.iter().chain(STAMP_KEYS.iter()).copied().collect()
+    } else {
+        KEYS.to_vec()
+    };
+    if lines.len() != keys.len() + 1 {
         return Err(FamilyGateError::BadStructure);
     }
-    if lines[0] != HEADER {
-        return Err(FamilyGateError::BadHeader);
-    }
-    let mut values = [""; 6];
-    for (i, key) in KEYS.iter().enumerate() {
+    let mut values = vec![""; keys.len()];
+    for (i, key) in keys.iter().enumerate() {
         let Some((found, value)) = lines[i + 1].split_once('\t') else {
             return Err(FamilyGateError::BadStructure);
         };
@@ -294,7 +463,18 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
         }
         values[i] = value;
     }
-    let [child, date, hour, decision, remaining, category] = values;
+    let [child, date, hour, decision, remaining, category] = [
+        values[0], values[1], values[2], values[3], values[4], values[5],
+    ];
+    let (writer_pid, updated_epoch_secs) = if stamped {
+        let pid = parse_canonical_u32(values[6])
+            .filter(|pid| *pid >= 1)
+            .ok_or(FamilyGateError::BadWriterPid)?;
+        let updated = parse_canonical_u64(values[7]).ok_or(FamilyGateError::BadUpdatedEpoch)?;
+        (Some(pid), Some(updated))
+    } else {
+        (None, None)
+    };
 
     if !valid_name(child) {
         return Err(FamilyGateError::BadChild);
@@ -337,6 +517,8 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
         decision,
         remaining_mins,
         category,
+        writer_pid,
+        updated_epoch_secs,
     })
 }
 
@@ -422,6 +604,8 @@ mod tests {
                 decision: GateDecision::Allowed,
                 remaining_mins: Some(45),
                 category: None,
+                writer_pid: None,
+                updated_epoch_secs: None,
             }
         );
         // Allowed + none = unlimited.
@@ -502,7 +686,7 @@ mod tests {
         );
         // Header variants.
         for header in [
-            "crabby-family-gate 2",
+            "crabby-family-gate 3",
             "crabby-family-gate",
             "crabby-family-gate 1 ",
             "CRABBY-FAMILY-GATE 1",
@@ -744,6 +928,124 @@ mod tests {
         assert!(screen.contains("Screen time"));
         assert!(category.contains("category"));
         assert!(bedtime != screen && screen != category && bedtime != category);
+    }
+
+    fn stamped_text(decision: &str, remaining: &str, pid: &str, updated: &str) -> String {
+        format!(
+            "crabby-family-gate 2\nchild\troshan\ndate\t2026-12-18\nhour\t21\n\
+             decision\t{decision}\nremaining-mins\t{remaining}\ncategory\tnone\n\
+             writer-pid\t{pid}\nupdated-epoch-secs\t{updated}\n"
+        )
+    }
+
+    #[test]
+    fn v2_stamp_parses_and_refuses_bad_stamp() {
+        let g = parse_family_gate(&stamped_text("allowed", "45", "4242", "1000000")).unwrap();
+        assert!(g.is_stamped());
+        assert_eq!(g.writer_pid, Some(4242));
+        assert_eq!(g.updated_epoch_secs, Some(1_000_000));
+        for pid in ["0", "042", "-1", "", "99999999999999999999"] {
+            assert_eq!(
+                parse_family_gate(&stamped_text("allowed", "45", pid, "1000000")),
+                Err(FamilyGateError::BadWriterPid),
+                "{pid:?}"
+            );
+        }
+        for updated in ["0100", "-1", "", "99999999999999999999999999"] {
+            assert_eq!(
+                parse_family_gate(&stamped_text("allowed", "45", "42", updated)),
+                Err(FamilyGateError::BadUpdatedEpoch),
+                "{updated:?}"
+            );
+        }
+        // V2 header with v1 body and vice versa are structure errors.
+        let v1 = valid("allowed", "45", "none");
+        assert_eq!(
+            parse_family_gate(&v1.replacen("crabby-family-gate 1", "crabby-family-gate 2", 1)),
+            Err(FamilyGateError::BadStructure)
+        );
+        let v2 = stamped_text("allowed", "45", "42", "1000000");
+        assert_eq!(
+            parse_family_gate(&v2.replacen("crabby-family-gate 2", "crabby-family-gate 1", 1)),
+            Err(FamilyGateError::BadStructure)
+        );
+        // Legacy v1 is unstamped.
+        assert!(!parse_family_gate(&v1).unwrap().is_stamped());
+    }
+
+    #[test]
+    fn freshness_matrix_and_evaluate_at_fails_closed() {
+        let g = parse_family_gate(&stamped_text("allowed", "45", "4242", "1000000")).unwrap();
+        let alive = |_| true;
+        let dead = |_| false;
+        assert_eq!(
+            g.freshness_at_with(1_000_100, Some(600), alive),
+            GateFreshness::Live { age_secs: 100 }
+        );
+        assert_eq!(
+            g.freshness_at_with(1_000_100, Some(600), dead),
+            GateFreshness::WriterGone { age_secs: 100 }
+        );
+        // Age == max is live; past it stale even if pid alive/reused.
+        assert_eq!(
+            g.freshness_at_with(1_000_600, Some(600), alive),
+            GateFreshness::Live { age_secs: 600 }
+        );
+        assert_eq!(
+            g.freshness_at_with(1_000_601, Some(600), alive),
+            GateFreshness::StaleAge { age_secs: 601 }
+        );
+        // No max age: old but writer-alive is live.
+        assert_eq!(
+            g.freshness_at_with(2_000_000, None, alive),
+            GateFreshness::Live {
+                age_secs: 1_000_000
+            }
+        );
+        // Skew tolerance boundary.
+        assert_eq!(
+            g.freshness_at_with(1_000_000 - 120, Some(600), alive),
+            GateFreshness::Live { age_secs: 0 }
+        );
+        assert_eq!(
+            g.freshness_at_with(1_000_000 - 121, Some(600), alive),
+            GateFreshness::ClockSkew
+        );
+        assert_eq!(GateFreshness::ClockSkew.token(), "clock-skew");
+        assert!(GateFreshness::StaleAge { age_secs: 1 }.unrefreshed());
+        assert!(!GateFreshness::WriterGone { age_secs: 1 }.unrefreshed());
+
+        // evaluate_at: fresh allowed passes, unrefreshed allowed blocks.
+        let fresh = g.evaluate_at("roshan", "2026-12-18", 21, 1_000_100, Some(600));
+        assert_eq!(
+            fresh,
+            GateVerdict::Allowed {
+                remaining_mins: Some(45)
+            }
+        );
+        let stale = g.evaluate_at("roshan", "2026-12-18", 21, 1_000_601, Some(600));
+        assert_eq!(stale, GateVerdict::Stale { was_blocking: true });
+        assert!(stale.blocks_login());
+        assert!(stale.reason().is_some());
+        let skewed = g.evaluate_at("roshan", "2026-12-18", 21, 999_000, Some(600));
+        assert_eq!(skewed, GateVerdict::Stale { was_blocking: true });
+        // Other child never blocks, however stale the stamp.
+        assert_eq!(
+            g.evaluate_at("family", "2026-12-18", 21, 2_000_000, Some(600)),
+            GateVerdict::NoProfile
+        );
+        // Legacy v1 keeps date/hour semantics at any epoch.
+        let legacy = parse_family_gate(&valid("allowed", "45", "none")).unwrap();
+        assert_eq!(
+            legacy.freshness_at(2_000_000, Some(600)),
+            GateFreshness::Legacy
+        );
+        assert_eq!(
+            legacy.evaluate_at("roshan", "2026-12-18", 21, 2_000_000, Some(600)),
+            GateVerdict::Allowed {
+                remaining_mins: Some(45)
+            }
+        );
     }
 
     // ----- load guards -----
