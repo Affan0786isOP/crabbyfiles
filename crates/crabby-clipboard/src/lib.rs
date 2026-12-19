@@ -46,7 +46,13 @@
 //! planning (rules, floors, linting, simulation),
 //! frecency ranking with diversity re-ranking and
 //! profile comparison, and script/language detection
-//! with directionality and homoglyph hygiene.
+//! with directionality and homoglyph hygiene, and
+//! Leap-12 depth: safe Markdown conversion/outline/link
+//! audit, vCard/iCalendar card parsing/rendering,
+//! typo-tolerant fuzzy search with suggestions,
+//! cross-device handoff planning (channels, frames,
+//! resume), and retention scheduling (per-kind TTLs,
+//! grace, quiet hours, pin review).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -62,6 +68,7 @@ pub mod analytics;
 pub mod announce;
 pub mod bundle;
 pub mod capture;
+pub mod cards;
 pub mod codec;
 pub mod collections;
 pub mod convert;
@@ -70,13 +77,16 @@ pub mod exchange;
 pub mod fingerprint;
 pub mod forensics;
 pub mod frecency;
+pub mod fuzzy;
 pub mod grid;
+pub mod handoff;
 pub mod i18n;
 pub mod insights;
 pub mod interchange;
 pub mod journal;
 pub mod langdetect;
 pub mod lineage;
+pub mod markdown;
 pub mod metrics;
 pub mod mime;
 pub mod model;
@@ -84,6 +94,7 @@ pub mod paste;
 pub mod persist;
 pub mod query;
 pub mod rich;
+pub mod schedule;
 pub mod share;
 pub mod storage;
 pub mod structured;
@@ -276,4 +287,29 @@ pub use syncproto::{
     plan_conflict_resolutions, plan_delta, validate_device_id, ClockOrder, ConflictResolution,
     ConflictStrategy, DeltaAction, DeltaConfig, DeltaPlan, DeltaStep, Manifest, ManifestEntry,
     SkewAssessment, SkewVerdict, TransferBatch, VectorClock, MAX_MANIFEST_ENTRIES,
+};
+
+pub use cards::{
+    card_summary_for_entry, detect_card, event_for_entry, parse_card_datetime, parse_icalendar,
+    parse_rrule, parse_vcard, render_icalendar, render_vcard, vcard_for_entry, CalendarEvent,
+    CardDateTime, CardKind, Recurrence, VCard, MAX_CARD_INPUT_BYTES,
+};
+pub use fuzzy::{
+    classify_term, damerau_levenshtein, edit_budget, explain_fuzzy, fuzzy_search, soundex,
+    suggest_terms, FuzzyHit, FuzzyReport, Suggestion, TermMatch, MAX_FUZZY_HITS,
+};
+pub use handoff::{
+    build_frames, compare_channels, plan_handoff, plan_resume, verify_frames, HandoffChannel,
+    HandoffFrame, HandoffPlan, PlannedEntry, ResumePlan, SkipReason, MAX_HANDOFF_FRAMES,
+};
+pub use markdown::{
+    audit_links, audit_links_for_entry, convert_entry_markdown, heading_census, heading_slug,
+    html_to_markdown, is_safe_destination, markdown_outline, markdown_to_html, markdown_to_plain,
+    outline_for_entry, HeadingCensus, LinkAudit, LinkReport, MarkdownConversion, Outline,
+    OutlineHeading, MAX_MARKDOWN_INPUT_BYTES,
+};
+pub use schedule::{
+    compare_schedules, defer_out_of_quiet, in_quiet_hours, next_prune_instants, schedule_entry,
+    schedule_report, DayBucket, EntrySchedule, PolicyOutcome, RuleScope, ScheduleComparison,
+    SchedulePolicy, ScheduleReport, Stage, TtlRule, MAX_PROJECTION_DAYS,
 };
