@@ -102,7 +102,14 @@
 //! Pollard p-1 and ECM factorisation with Pratt primality
 //! certificates, adaptive Gauss-Kronrod and tanh-sinh
 //! quadrature, and yield-curve bootstrapping with
-//! VaR/expected-shortfall depth.
+//! VaR/expected-shortfall depth. Leap-15 adds `leap15`:
+//! affine arithmetic (correlation-tracking enclosures),
+//! elliptic curves over `F_p` (point counting, discrete
+//! logs, ECDH), LLL lattice reduction with Babai and exact
+//! CVP/SVP enumeration, Walsh-Hadamard / NTT / Haar / DCT
+//! transforms, MCMC (Metropolis, HMC, Gibbs, ESS/R-hat
+//! diagnostics), and proximal convex optimisation
+//! (simplex/ball projections, ISTA/FISTA/ADMM lasso).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -120,6 +127,7 @@ pub mod leap11;
 pub mod leap12;
 pub mod leap13;
 pub mod leap14;
+pub mod leap15;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -354,4 +362,18 @@ pub use leap14::{
     MAX_ISOLATION_STEPS, MAX_KRONROD_PANELS, MAX_PORTFOLIO_DIM, MAX_STURM_DEGREE,
     MAX_TANH_SINH_LEVELS, MAX_TAPE_INPUTS, MAX_TAPE_NODES, MAX_TAPE_OUTPUTS, MAX_VAR_SAMPLES,
     MIN_FLOAT_PRECISION,
+};
+
+pub use leap15::{
+    affine_eval_poly, babai_nearest_plane, box_least_squares, chain_autocorrelation, chain_means,
+    chain_sds, closest_vector_exact, dct_ii, effective_sample_size, fwht, gibbs_bivariate_normal,
+    gram_schmidt, haar_denoise, haar_dwt, haar_idwt, hadamard_matrix, hasse_bound_holds, hmc,
+    idct_ii, importance_estimate, is_lll_reduced, lasso_admm, lasso_ista_fista,
+    lattice_determinant, least_squares_lipschitz, legendre_symbol_fp, lll_reduce, log_sum_exp,
+    mcse, metropolis, ntt, ntt_convolution, orthogonality_defect, project_box, project_l1_ball,
+    project_l2_ball, project_simplex, project_simplex_box, shortest_vector_exact, soft_threshold,
+    softmax, split_rhat, AffineForm, ConvexSolution, EcCurve, EcPoint, McmcResult,
+    MAX_AFFINE_TERMS, MAX_CONVEX_DIM, MAX_CONVEX_ITERATIONS, MAX_EC_COUNT_PRIME, MAX_EC_SEARCH,
+    MAX_ENUM_DIM, MAX_ENUM_NODES, MAX_LATTICE_DIM, MAX_LATTICE_ENTRY, MAX_MCMC_DIM,
+    MAX_MCMC_SAMPLES, MAX_NTT_LEN, MAX_TRANSFORM_LEN, NTT_MODULUS,
 };
