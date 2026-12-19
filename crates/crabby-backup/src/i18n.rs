@@ -47,6 +47,10 @@ pub const KEYS: &[&str] = &[
     "editor.schedule_hint",
     "editor.retention",
     "editor.retention_hint",
+    "editor.orchestration",
+    "editor.orchestration_hint",
+    "editor.signing_key",
+    "editor.signing_key_hint",
     "editor.enabled",
     "editor.delete",
     "editor.confirm_delete",
@@ -223,6 +227,13 @@ pub const KEYS: &[&str] = &[
     "bundle.trust_note",
     "detail.signing_on",
     "detail.signing_off",
+    "action.rotate_key",
+    "dialog.rotate_title",
+    "rotate.seed_label",
+    "rotate.plan",
+    "rotate.confirm",
+    "rotate.note",
+    "a11y.rotate_dialog",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -349,6 +360,16 @@ const EN: &[(&str, &str)] = &[
     ),
     ("editor.retention", "Retention"),
     ("editor.retention_hint", "keep-last or keep-last/keep-days"),
+    ("editor.orchestration", "Orchestration"),
+    (
+        "editor.orchestration_hint",
+        "after:job-a,job-b group:name priority:5 cpu:2 io:1 (empty = default)",
+    ),
+    ("editor.signing_key", "Auto-sign key file"),
+    (
+        "editor.signing_key_hint",
+        "Seed file path; empty = snapshots are not auto-signed",
+    ),
     ("editor.enabled", "Enabled"),
     ("editor.delete", "Delete job..."),
     ("editor.confirm_delete", "Confirm delete"),
@@ -534,6 +555,13 @@ const EN: &[(&str, &str)] = &[
     ("bundle.trust_note", "Signature verdicts show in results; untrusted is never shown as trusted. Import lands under the selected job destination."),
     ("detail.signing_on", "auto-sign on ({path})"),
     ("detail.signing_off", "auto-sign off"),
+    ("action.rotate_key", "Rotate key..."),
+    ("dialog.rotate_title", "Rotate signing key"),
+    ("rotate.seed_label", "New signing seed file path"),
+    ("rotate.plan", "Plan rotation"),
+    ("rotate.confirm", "Confirm rotation"),
+    ("rotate.note", "Re-signs every snapshot with the new key and points auto-sign at it. Invalid signatures block rotation; the old seed is retired, never deleted here."),
+    ("a11y.rotate_dialog", "Rotate signing key dialog"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -760,6 +788,13 @@ const ES: &[(&str, &str)] = &[
     ("bundle.trust_note", "Los veredictos de firma aparecen en los resultados; sin confianza nunca se muestra como confiable. La importación llega al destino del trabajo seleccionado."),
     ("detail.signing_on", "firma automática activada ({path})"),
     ("detail.signing_off", "firma automática desactivada"),
+    ("action.rotate_key", "Rotar clave..."),
+    ("dialog.rotate_title", "Rotar clave de firma"),
+    ("rotate.seed_label", "Ruta del nuevo archivo de semilla de firma"),
+    ("rotate.plan", "Planificar rotación"),
+    ("rotate.confirm", "Confirmar rotación"),
+    ("rotate.note", "Vuelve a firmar cada instantánea con la clave nueva y apunta la firma automática a ella. Las firmas inválidas bloquean la rotación; la semilla antigua se retira, nunca se borra aquí."),
+    ("a11y.rotate_dialog", "Diálogo de rotación de clave de firma"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -986,6 +1021,13 @@ const DE: &[(&str, &str)] = &[
     ("bundle.trust_note", "Signatururteile stehen in den Ergebnissen; nicht vertrauenswürdig wird nie als vertrauenswürdig gezeigt. Import landet im Ziel des gewählten Auftrags."),
     ("detail.signing_on", "Auto-Signatur an ({path})"),
     ("detail.signing_off", "Auto-Signatur aus"),
+    ("action.rotate_key", "Schlüssel rotieren..."),
+    ("dialog.rotate_title", "Signaturschlüssel rotieren"),
+    ("rotate.seed_label", "Pfad der neuen Signatur-Seed-Datei"),
+    ("rotate.plan", "Rotation planen"),
+    ("rotate.confirm", "Rotation bestätigen"),
+    ("rotate.note", "Signiert jeden Snapshot mit dem neuen Schlüssel neu und richtet die Auto-Signatur darauf aus. Ungültige Signaturen blockieren die Rotation; der alte Seed wird hier nie gelöscht."),
+    ("a11y.rotate_dialog", "Dialog zum Rotieren des Signaturschlüssels"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1212,6 +1254,13 @@ const FR: &[(&str, &str)] = &[
     ("bundle.trust_note", "Les verdicts de signature figurent dans les résultats ; non fiable n'est jamais affiché comme fiable. L'import arrive dans la destination de la tâche sélectionnée."),
     ("detail.signing_on", "signature auto activée ({path})"),
     ("detail.signing_off", "signature auto désactivée"),
+    ("action.rotate_key", "Faire tourner la clé..."),
+    ("dialog.rotate_title", "Rotation de la clé de signature"),
+    ("rotate.seed_label", "Chemin du nouveau fichier de graine de signature"),
+    ("rotate.plan", "Planifier la rotation"),
+    ("rotate.confirm", "Confirmer la rotation"),
+    ("rotate.note", "Re-signe chaque instantané avec la nouvelle clé et y pointe la signature automatique. Les signatures invalides bloquent la rotation ; l'ancienne graine n'est jamais supprimée ici."),
+    ("a11y.rotate_dialog", "Boîte de dialogue de rotation de clé de signature"),
 ];
 
 #[cfg(test)]

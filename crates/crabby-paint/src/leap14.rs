@@ -80,6 +80,11 @@ pub const MAX_WAVELET_LEVELS: usize = 12;
 pub const MAX_CORRESPONDENCES: usize = 65_536;
 /// Most RANSAC iterations for homography estimation.
 pub const MAX_RANSAC_ITERATIONS: u32 = 100_000;
+/// Most RANSAC pair evaluations (`iterations * pairs`);
+/// the iteration count is clamped down to fit, as with
+/// Navier–Stokes inpainting, so a large correspondence set
+/// cannot multiply the iteration cap into unbounded work.
+pub const MAX_RANSAC_WORK: u64 = 16_777_216;
 /// Largest panorama output side / pixel count.
 pub const MAX_PANORAMA_DIM: u32 = 8192;
 /// Most pixels in a stitched panorama.
@@ -88,6 +93,12 @@ pub const MAX_PANORAMA_PIXELS: usize = 16_777_216;
 pub const MAX_QUILT_PIXELS: usize = 4_194_304;
 /// Largest quilting block side.
 pub const MAX_QUILT_BLOCK: u32 = 256;
+/// Most quilting candidate-scan visits
+/// (`candidate positions * blocks placed * block * block`):
+/// the inner scan visits the whole block per candidate, so
+/// the block area is part of the product, not just the
+/// position and block counts.
+pub const MAX_QUILT_WORK: u64 = 2_000_000_000;
 /// Most Navier–Stokes relaxation iterations.
 pub const MAX_NS_ITERATIONS: u32 = 20_000;
 /// Largest Telea fill radius.
@@ -337,6 +348,31 @@ pub struct WaveletDecomposition {
 }
 
 impl WaveletDecomposition {
+    /// Validate the public fields against each other, as
+    /// [`idwt_2d`] does: level count within
+    /// [`MAX_WAVELET_LEVELS`], padded dimensions non-zero and
+    /// divisible by `2^levels`, and `coeffs.len()` exactly
+    /// the padded area. Returns `(padded_width,
+    /// padded_height)`. A hand-built decomposition that fails
+    /// this has no meaningful subband geometry, so the
+    /// accessors below refuse it (empty / zero / `None`)
+    /// instead of trusting `levels` or the padded dimensions
+    /// for capacities and loop bounds.
+    fn validated_geometry(&self) -> Option<(usize, usize)> {
+        if self.levels > MAX_WAVELET_LEVELS {
+            return None;
+        }
+        let pw = self.padded_width as usize;
+        let ph = self.padded_height as usize;
+        if pw == 0 || ph == 0 {
+            return None;
+        }
+        let mult = 1usize << self.levels;
+        if pw % mult != 0 || ph % mult != 0 || self.coeffs.len() != pw.checked_mul(ph)? {
+            return None;
+        }
+        Some((pw, ph))
+    }
     /// `(width, height)` of the coarsest approximation band.
     pub fn approx_size(&self) -> (usize, usize) {
         let s = 1usize << self.levels.min(31);
@@ -350,10 +386,14 @@ impl WaveletDecomposition {
     pub fn energy(&self) -> f64 {
         self.coeffs.iter().map(|c| c * c).sum()
     }
-    /// Energy in the coarsest approximation band.
+    /// Energy in the coarsest approximation band. Zero for a
+    /// hand-built decomposition with inconsistent geometry
+    /// (see `validated_geometry`).
     pub fn approx_energy(&self) -> f64 {
+        let Some((pw, _)) = self.validated_geometry() else {
+            return 0.0;
+        };
         let (aw, ah) = self.approx_size();
-        let pw = self.padded_width as usize;
         let mut e = 0.0;
         for y in 0..ah {
             for x in 0..aw {
@@ -364,10 +404,13 @@ impl WaveletDecomposition {
         }
         e
     }
-    /// Per-level detail energy, finest level first.
+    /// Per-level detail energy, finest level first. Empty
+    /// for a hand-built decomposition with inconsistent
+    /// geometry (see `validated_geometry`).
     pub fn detail_energies(&self) -> Vec<f64> {
-        let pw = self.padded_width as usize;
-        let ph = self.padded_height as usize;
+        let Some((pw, ph)) = self.validated_geometry() else {
+            return Vec::new();
+        };
         let mut out = Vec::with_capacity(self.levels);
         // Level l (1 = finest) details live in the border of
         // the (pw/2^(l-1)) x (ph/2^(l-1)) block outside its
@@ -603,13 +646,17 @@ pub fn median(values: &[f64]) -> Option<f64> {
 
 /// MAD noise-sigma estimate from the finest HH subband:
 /// `median(|HH|) / 0.6745` (Donoho–Johnstone). `None` when
-/// the decomposition has no detail level.
+/// the decomposition has no detail level, or when a
+/// hand-built decomposition's geometry is inconsistent
+/// with its coefficient count.
 pub fn wavelet_noise_sigma(decomp: &WaveletDecomposition) -> Option<f64> {
     if decomp.levels == 0 {
         return None;
     }
-    let pw = decomp.padded_width as usize;
-    let ph = decomp.padded_height as usize;
+    // Validated first: the capacity and loop bounds below
+    // are derived from the padded dimensions, which must
+    // agree with `coeffs.len()` before they are trusted.
+    let (pw, ph) = decomp.validated_geometry()?;
     let mut hh = Vec::with_capacity((pw / 2) * (ph / 2));
     for y in ph / 2..ph {
         for x in pw / 2..pw {
@@ -1170,14 +1217,14 @@ pub fn trimap_from_rect(
         return None;
     }
     let (rx, ry, rw, rh) = rect;
+    // End coordinates in i64: casting a `rw`/`rh` above
+    // i32::MAX to i32 would wrap negative and silently
+    // empty the rectangle.
+    let (x_end, y_end) = (rx as i64 + rw as i64, ry as i64 + rh as i64);
     let mut out = vec![TrimapLabel::SureBackground; n as usize];
     for y in 0..height as i32 {
         for x in 0..width as i32 {
-            if x >= rx
-                && y >= ry
-                && x < rx.saturating_add(rw as i32)
-                && y < ry.saturating_add(rh as i32)
-            {
+            if x >= rx && y >= ry && (x as i64) < x_end && (y as i64) < y_end {
                 out[y as usize * width as usize + x as usize] = TrimapLabel::Unknown;
             }
         }
@@ -2189,14 +2236,14 @@ pub fn hole_from_rect(width: u32, height: u32, rect: (i32, i32, u32, u32)) -> Op
         return None;
     }
     let (rx, ry, rw, rh) = rect;
+    // End coordinates in i64: casting a `rw`/`rh` above
+    // i32::MAX to i32 would wrap negative and silently
+    // empty the rectangle.
+    let (x_end, y_end) = (rx as i64 + rw as i64, ry as i64 + rh as i64);
     let mut out = vec![false; n as usize];
     for y in 0..height as i32 {
         for x in 0..width as i32 {
-            if x >= rx
-                && y >= ry
-                && x < rx.saturating_add(rw as i32)
-                && y < ry.saturating_add(rh as i32)
-            {
+            if x >= rx && y >= ry && (x as i64) < x_end && (y as i64) < y_end {
                 out[y as usize * width as usize + x as usize] = true;
             }
         }
@@ -2447,6 +2494,9 @@ pub struct RansacHomography {
 /// Seeded RANSAC homography: sample minimal 4-point sets,
 /// score by inlier count at `threshold_px`, refit on the
 /// best inlier set. Deterministic for a given seed.
+/// `iterations` is clamped to [`MAX_RANSAC_ITERATIONS`] and
+/// further clamped so `iterations * pairs.len()` stays
+/// within [`MAX_RANSAC_WORK`] pair evaluations.
 pub fn ransac_homography(
     pairs: &[((f64, f64), (f64, f64))],
     threshold_px: f64,
@@ -2459,7 +2509,13 @@ pub fn ransac_homography(
     if !threshold_px.is_finite() || threshold_px <= 0.0 {
         return None;
     }
-    let iterations = iterations.clamp(1, MAX_RANSAC_ITERATIONS);
+    // Combined work cap: every hypothesis is scored over
+    // all pairs, so bound the product, not just each factor
+    // (100k iterations x 65,536 pairs would otherwise be
+    // ~6.5B evaluations). Clamp iterations down to fit, as
+    // Navier–Stokes inpainting does.
+    let work_budget = (MAX_RANSAC_WORK / pairs.len() as u64).clamp(1, MAX_RANSAC_ITERATIONS as u64);
+    let iterations = (iterations as u64).clamp(1, work_budget) as u32;
     let mut rng = Rng::new(seed);
     let mut best: Option<(HomographyMatrix, Vec<usize>)> = None;
     let mut evaluated = 0u32;
@@ -2531,7 +2587,11 @@ pub struct WarpBounds {
 }
 
 /// Plan warp output bounds; `None` when a corner maps to the
-/// horizon or the extent exceeds panorama caps.
+/// horizon, the extent exceeds panorama caps, or the min
+/// corner sits so far from the origin that the `i32` offset
+/// (and the callers' arithmetic on it) could overflow — a
+/// huge pure translation has a tiny extent but no usable
+/// offset, so size caps alone do not bound it.
 pub fn warp_bounds(h: &HomographyMatrix, width: u32, height: u32) -> Option<WarpBounds> {
     if width == 0 || height == 0 {
         return None;
@@ -2563,9 +2623,22 @@ pub fn warp_bounds(h: &HomographyMatrix, width: u32, height: u32) -> Option<Warp
     if out_w * out_h > MAX_PANORAMA_PIXELS as f64 {
         return None;
     }
+    // Origin cap: keep the offset far enough inside i32
+    // that adding/subtracting any in-bounds coordinate
+    // (0..MAX_PANORAMA_DIM) or negating it can never
+    // overflow. Checked in f64 before the cast, which
+    // would otherwise saturate silently.
+    let offset_limit = i32::MAX as f64 - MAX_PANORAMA_DIM as f64 - 1.0;
+    let offset_x = -min_x.floor();
+    let offset_y = -min_y.floor();
+    if !(-offset_limit..=offset_limit).contains(&offset_x)
+        || !(-offset_limit..=offset_limit).contains(&offset_y)
+    {
+        return None;
+    }
     Some(WarpBounds {
-        offset_x: -min_x.floor() as i32,
-        offset_y: -min_y.floor() as i32,
+        offset_x: offset_x as i32,
+        offset_y: offset_y as i32,
         width: out_w as u32,
         height: out_h as u32,
     })
@@ -2581,7 +2654,12 @@ pub fn warp_homography(canvas: &Canvas, h: &HomographyMatrix) -> Option<Canvas> 
     let mut pixels = vec![0u32; bounds.width as usize * bounds.height as usize];
     for y in 0..bounds.height as i32 {
         for x in 0..bounds.width as i32 {
-            let (u, v) = (x - bounds.offset_x, y - bounds.offset_y);
+            // i64 so the offset subtraction cannot overflow
+            // even at the edge of the accepted offset range.
+            let (u, v) = (
+                x as i64 - bounds.offset_x as i64,
+                y as i64 - bounds.offset_y as i64,
+            );
             if let Some((sx, sy)) = inverse.apply(u as f64, v as f64) {
                 if let Some(c) = sample_bilinear(canvas, sx as f32, sy as f32) {
                     pixels[y as usize * bounds.width as usize + x as usize] = pack(0xff, c);
@@ -2688,22 +2766,29 @@ pub fn stitch_pair(
     checked(reference, MAX_LEAP14_PIXELS)?;
     checked(moving, MAX_LEAP14_PIXELS)?;
     let moving_bounds = warp_bounds(h_moving_to_ref, moving.width, moving.height)?;
-    // Union of reference rect (0,0,rw,rh) and warped moving.
-    let min_x = (-moving_bounds.offset_x).min(0);
-    let min_y = (-moving_bounds.offset_y).min(0);
-    let max_x = (reference.width as i32).max(-moving_bounds.offset_x + moving_bounds.width as i32);
-    let max_y =
-        (reference.height as i32).max(-moving_bounds.offset_y + moving_bounds.height as i32);
-    let out_w = (max_x - min_x) as u32;
-    let out_h = (max_y - min_y) as u32;
-    if out_w == 0
-        || out_h == 0
-        || out_w > MAX_PANORAMA_DIM
-        || out_h > MAX_PANORAMA_DIM
-        || out_w as u64 * out_h as u64 > MAX_PANORAMA_PIXELS as u64
+    // Union of reference rect (0,0,rw,rh) and warped moving,
+    // in i64: negating/adding the i32 offset cannot overflow
+    // here even at the edge of the accepted offset range.
+    let min_x = (-(moving_bounds.offset_x as i64)).min(0);
+    let min_y = (-(moving_bounds.offset_y as i64)).min(0);
+    let max_x =
+        (reference.width as i64).max(-(moving_bounds.offset_x as i64) + moving_bounds.width as i64);
+    let max_y = (reference.height as i64)
+        .max(-(moving_bounds.offset_y as i64) + moving_bounds.height as i64);
+    let (out_w64, out_h64) = (max_x - min_x, max_y - min_y);
+    if out_w64 <= 0
+        || out_h64 <= 0
+        || out_w64 > MAX_PANORAMA_DIM as i64
+        || out_h64 > MAX_PANORAMA_DIM as i64
+        || out_w64 as u64 * out_h64 as u64 > MAX_PANORAMA_PIXELS as u64
     {
         return None;
     }
+    // Output fits the panorama caps and the union includes
+    // the reference origin, so the min corner is within one
+    // output extent of zero and casts back to i32 safely.
+    let (out_w, out_h) = (out_w64 as u32, out_h64 as u32);
+    let (min_x, min_y) = (min_x as i32, min_y as i32);
     let inverse = h_moving_to_ref.inverse()?;
     let border_weight = |x: f64, y: f64, w: u32, h: u32| -> f64 {
         let d = x.min(y).min(w as f64 - 1.0 - x).min(h as f64 - 1.0 - y);
@@ -2860,7 +2945,12 @@ pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltR
     }
     let overlap = (spec.overlap as usize).clamp(1, block - 1);
     let tolerance = sane(spec.tolerance, 0.0, 10.0, 0.1) as f64;
-    // Candidate search work cap: positions * blocks * overlap.
+    // Candidate search work cap: positions * blocks placed
+    // * block area. The inner scan visits the whole
+    // block x block square for every candidate (only the
+    // overlap strip scores, but every cell is visited), so
+    // omitting the block area would understate the real
+    // work by up to MAX_QUILT_BLOCK^2.
     let positions_x = sw - block + 1;
     let positions_y = sh - block + 1;
     let step = block - overlap;
@@ -2868,8 +2958,11 @@ pub fn quilt_texture(sample: &Canvas, spec: QuiltSpec) -> Option<(Canvas, QuiltR
     let blocks_y = oh.div_ceil(step);
     let work = (positions_x as u64)
         .checked_mul(positions_y as u64)?
-        .checked_mul((blocks_x * blocks_y) as u64)?;
-    if work > 2_000_000_000 {
+        .checked_mul(blocks_x as u64)?
+        .checked_mul(blocks_y as u64)?
+        .checked_mul(block as u64)?
+        .checked_mul(block as u64)?;
+    if work > MAX_QUILT_WORK {
         return None;
     }
     let sample_rgb: Vec<[f64; 3]> = sample
@@ -3377,6 +3470,91 @@ mod tests {
     }
 
     #[test]
+    fn wavelet_accessors_refuse_hostile_geometry() {
+        // Pub fields let a caller hand-build geometry that
+        // dwt_2d would never produce. The accessors must
+        // validate against coeffs.len() instead of trusting
+        // levels/padded dims for capacities and loop bounds
+        // (levels: usize::MAX used to panic on capacity
+        // overflow in detail_energies).
+        let hostile = [
+            // Absurd level count, otherwise consistent.
+            WaveletDecomposition {
+                kind: WaveletKind::Haar,
+                levels: usize::MAX,
+                width: 4,
+                height: 4,
+                padded_width: 4,
+                padded_height: 4,
+                coeffs: vec![1.0; 16],
+            },
+            // Level count above the cap.
+            WaveletDecomposition {
+                kind: WaveletKind::Haar,
+                levels: MAX_WAVELET_LEVELS + 1,
+                width: 4,
+                height: 4,
+                padded_width: 4,
+                padded_height: 4,
+                coeffs: vec![1.0; 16],
+            },
+            // Padded dims wildly larger than the coeffs:
+            // approx_energy/noise-sigma must not loop or
+            // allocate from the unvalidated dims.
+            WaveletDecomposition {
+                kind: WaveletKind::Haar,
+                levels: 1,
+                width: 2,
+                height: 2,
+                padded_width: u32::MAX,
+                padded_height: u32::MAX,
+                coeffs: vec![1.0; 4],
+            },
+            // Coefficient count short of the padded area.
+            WaveletDecomposition {
+                kind: WaveletKind::Haar,
+                levels: 1,
+                width: 4,
+                height: 4,
+                padded_width: 4,
+                padded_height: 4,
+                coeffs: vec![1.0; 3],
+            },
+            // Zero padded dimension.
+            WaveletDecomposition {
+                kind: WaveletKind::Haar,
+                levels: 0,
+                width: 0,
+                height: 0,
+                padded_width: 0,
+                padded_height: 0,
+                coeffs: Vec::new(),
+            },
+        ];
+        for decomp in &hostile {
+            assert!(decomp.detail_energies().is_empty(), "{decomp:?}");
+            assert_eq!(decomp.approx_energy(), 0.0, "{decomp:?}");
+            assert!(wavelet_noise_sigma(decomp).is_none(), "{decomp:?}");
+            assert!(idwt_2d(decomp).is_none(), "{decomp:?}");
+        }
+        // A consistent hand-built decomposition still works:
+        // 2x2, one level, approx band is coeffs[0] alone and
+        // HH is coeffs[3].
+        let ok = WaveletDecomposition {
+            kind: WaveletKind::Haar,
+            levels: 1,
+            width: 2,
+            height: 2,
+            padded_width: 2,
+            padded_height: 2,
+            coeffs: vec![3.0, 0.0, 0.0, 0.6745],
+        };
+        assert_eq!(ok.approx_energy(), 9.0);
+        assert_eq!(ok.detail_energies().len(), 1);
+        assert!((wavelet_noise_sigma(&ok).unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
     fn shrinkage_rules() {
         assert_eq!(shrink(0.5, 1.0, Shrinkage::Soft), 0.0);
         assert!((shrink(2.5, 1.0, Shrinkage::Soft) - 1.5).abs() < 1e-12);
@@ -3565,6 +3743,26 @@ mod tests {
         assert!(trimap_from_rect(0, 10, (0, 0, 1, 1)).is_none());
     }
 
+    #[test]
+    fn rect_extents_beyond_i32_do_not_wrap() {
+        // rw/rh above i32::MAX used to wrap negative in the
+        // u32 -> i32 cast, silently emptying the rectangle.
+        let trimap = trimap_from_rect(8, 8, (0, 0, u32::MAX, u32::MAX)).unwrap();
+        assert!(trimap.iter().all(|l| *l == TrimapLabel::Unknown));
+        let hole = hole_from_rect(8, 8, (0, 0, u32::MAX, u32::MAX)).unwrap();
+        assert!(hole.iter().all(|h| *h));
+        // Huge extent from a negative origin still covers
+        // the whole frame; a huge extent starting past the
+        // frame still covers none of it.
+        let hole = hole_from_rect(8, 8, (-4, -4, u32::MAX, u32::MAX)).unwrap();
+        assert!(hole.iter().all(|h| *h));
+        let hole = hole_from_rect(8, 8, (100, 0, u32::MAX, u32::MAX)).unwrap();
+        assert!(hole.iter().all(|h| !*h));
+        // Ordinary clipping is unchanged.
+        let hole = hole_from_rect(8, 8, (6, 6, 10, 10)).unwrap();
+        assert_eq!(hole.iter().filter(|h| **h).count(), 4);
+    }
+
     // --- inpainting ---
 
     #[test]
@@ -3689,6 +3887,42 @@ mod tests {
     }
 
     #[test]
+    fn ransac_work_cap_clamps_iterations() {
+        // Combined cap: iterations * pairs must stay within
+        // MAX_RANSAC_WORK even when both factors are asked
+        // for at their individual maxima. 4096 pairs at
+        // MAX_RANSAC_ITERATIONS would be ~410M evaluations;
+        // the budget clamps it to MAX_RANSAC_WORK / 4096
+        // hypotheses. Outliers keep it from breaking early
+        // on an all-inlier hypothesis.
+        let h = HomographyMatrix::translation(5.0, 3.0);
+        let mut pairs = Vec::new();
+        for i in 0..3072 {
+            let (x, y) = ((i % 64) as f64 * 4.0, (i / 64) as f64 * 4.0);
+            pairs.push(((x, y), h.apply(x, y).unwrap()));
+        }
+        for i in 0..1024 {
+            let (x, y) = ((i % 32) as f64 * 8.0, (i / 32) as f64 * 8.0);
+            pairs.push(((x, y), (x + 500.0, y - 500.0)));
+        }
+        assert_eq!(pairs.len(), 4096);
+        let result = ransac_homography(&pairs, 1.5, MAX_RANSAC_ITERATIONS, 9).unwrap();
+        let budget = (MAX_RANSAC_WORK / pairs.len() as u64) as u32;
+        assert!(
+            result.iterations <= budget,
+            "evaluated {} > budget {budget}",
+            result.iterations
+        );
+        assert!(result.iterations > 0);
+        // The clamped search still finds the inlier set.
+        assert!(
+            result.inliers.len() >= 3000,
+            "inliers {}",
+            result.inliers.len()
+        );
+    }
+
+    #[test]
     fn warp_and_stitch_pair() {
         let left = canvas_from(40, 30, |x, _| grey(40 + x * 4));
         let right = canvas_from(40, 30, |x, _| grey(40 + (x + 20) * 4));
@@ -3709,6 +3943,37 @@ mod tests {
             m: [1000.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 0.0, 0.0, 1.0],
         };
         assert!(warp_bounds(&huge, 40, 30).is_none());
+    }
+
+    #[test]
+    fn warp_huge_translation_refused_not_panicking() {
+        // A huge pure translation has a tiny extent, so size
+        // caps pass; the offset used to saturate to
+        // i32::MIN/MAX and then overflow in warp_homography
+        // (x - offset) and stitch_pair (-offset).
+        let canvas = canvas_from(4, 4, |x, y| grey(x * 10 + y));
+        for (dx, dy) in [
+            (1e18, 0.0),
+            (-1e18, 0.0),
+            (0.0, 1e18),
+            (0.0, -1e18),
+            (1e18, -1e18),
+        ] {
+            let h = HomographyMatrix::translation(dx, dy);
+            assert!(warp_bounds(&h, 4, 4).is_none(), "({dx}, {dy})");
+            assert!(warp_homography(&canvas, &h).is_none(), "({dx}, {dy})");
+            assert!(stitch_pair(&canvas, &canvas, &h).is_none(), "({dx}, {dy})");
+        }
+        // A large but representable translation still plans
+        // and warps; stitching it is refused by the union
+        // size caps, not by overflow.
+        let h = HomographyMatrix::translation(1_000_000.0, -1_000_000.0);
+        let bounds = warp_bounds(&h, 4, 4).unwrap();
+        assert_eq!((bounds.offset_x, bounds.offset_y), (-1_000_000, 1_000_000));
+        assert_eq!((bounds.width, bounds.height), (4, 4));
+        let warped = warp_homography(&canvas, &h).unwrap();
+        assert_eq!((warped.width, warped.height), (4, 4));
+        assert!(stitch_pair(&canvas, &canvas, &h).is_none());
     }
 
     #[test]
@@ -3780,6 +4045,37 @@ mod tests {
         // Block larger than sample refused.
         let bad = QuiltSpec { block: 64, ..spec };
         assert!(quilt_texture(&sample, bad).is_none());
+    }
+
+    #[test]
+    fn quilt_work_cap_includes_block_area() {
+        // Positions * blocks alone is small here
+        // (257^2 positions x 25 blocks ~ 1.7M), but every
+        // candidate scan visits block*block = 65,536 cells,
+        // so the real work is ~108B visits and must be
+        // refused by MAX_QUILT_WORK.
+        let sample = canvas_from(512, 512, |x, y| grey((x + y) % 256));
+        let spec = QuiltSpec {
+            output_width: 512,
+            output_height: 512,
+            block: MAX_QUILT_BLOCK,
+            overlap: 128,
+            tolerance: 0.1,
+            seed: 5,
+        };
+        assert!(quilt_texture(&sample, spec).is_none());
+        // A modest sample/block/output stays well inside
+        // the cap and still quilts.
+        let small = canvas_from(64, 64, |x, y| grey((x * 3 + y) % 256));
+        let ok = QuiltSpec {
+            output_width: 32,
+            output_height: 32,
+            block: 16,
+            overlap: 4,
+            tolerance: 0.1,
+            seed: 5,
+        };
+        assert!(quilt_texture(&small, ok).is_some());
     }
 
     // --- depth from defocus ---

@@ -1,5 +1,7 @@
 //! Settings deep links: `crabby-settings://<page>` (optionally
-//! `crabby-settings://<page>/<row-id>` to focus one row).
+//! `crabby-settings://<page>/<row-id>` to focus one row), and
+//! the registry/agent-search spelling
+//! `settings://<category>/<row-id>` for the same target.
 //!
 //! This is the contract Crabby Search's settings catalog emits
 //! (its `settings:<slug>` items carry the link in preview
@@ -10,12 +12,16 @@
 //! rejected with a reason, never guessed. Aliases cover the
 //! search catalog slugs (`appearance`, `accounts`, `keyboard`,
 //! `search`, `about`, `wallpaper`, `notifications`) beside the
-//! sixteen real settings categories, so every catalog entry
-//! lands on a real page. A row id is carried through for the
+//! sixteen real settings categories, extension-module slugs
+//! (`notifications`, `search`, `multitasking`, ...), and core
+//! page ids (`system.display`), so every catalog entry lands
+//! on a real page — the category the registry actually hosts
+//! the module under. A row id is carried through for the
 //! settings UI to focus; it is validated as an identifier and
 //! never executed or used as a path.
 
 use crate::settings::Category;
+use crate::{settings_core, settings_registry};
 
 /// Longest accepted link; anything longer is not a deep link.
 pub const MAX_DEEPLINK_CHARS: usize = 256;
@@ -91,10 +97,13 @@ const PAGE_ALIASES: &[(&str, Category)] = &[
     ("privacy", Category::Privacy),
     ("security", Category::Privacy),
     ("accessibility", Category::Accessibility),
-    // Catalog pages without a dedicated category land on the
-    // closest real page rather than nowhere.
-    ("notifications", Category::Privacy),
-    ("search", Category::Privacy),
+    // Catalog pages without a dedicated category land where
+    // the registry hosts their extension module
+    // (notifications under Sound, search under Startup), so a
+    // deep link and the panel agree; the module header row is
+    // focused by the parser below.
+    ("notifications", Category::Sound),
+    ("search", Category::Startup),
     ("about", Category::Update),
 ];
 
@@ -113,9 +122,11 @@ fn valid_row_id(row: &str) -> bool {
         && row.chars().count() <= MAX_ROW_ID_CHARS
         && row
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        && !row.starts_with('.')
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+        && !row.starts_with(['.', ':'])
+        && !row.ends_with(['.', ':'])
         && !row.contains("..")
+        && !row.contains("::")
 }
 
 impl SettingsDeepLink {
@@ -127,8 +138,37 @@ impl SettingsDeepLink {
     }
 }
 
-/// Parse `crabby-settings://<page>[/<row>]`, a bare page slug,
-/// or the search item id form `settings:<slug>`.
+/// Resolve a page head that is not a category slug/alias: an
+/// extension-module slug or a core page id. Returns the host
+/// category and the row to focus when the link names no row
+/// (the module header, or the page id itself for sibling /
+/// locked pages with no extension section).
+fn resolve_module_or_core_page(head: &str) -> Option<(Category, Option<String>)> {
+    if let Some(page) = settings_core::page_by_id(head) {
+        let row = match page.ext_module {
+            Some(module) => format!("ext.{module}.__header"),
+            None => page.id.to_string(),
+        };
+        return Some((page.category, Some(row)));
+    }
+    if let Some(page) = settings_registry::page_for_module(head) {
+        return Some((page.category, Some(format!("ext.{}.__header", page.module))));
+    }
+    None
+}
+
+/// Parse a settings deep link in any spelling the shell,
+/// registry, or agent search emits:
+///
+/// - `crabby-settings://<page>[/<row>]` (canonical)
+/// - `settings://<category>/<row>` (registry / agent search)
+/// - `settings:<slug>` (search item id) and bare slugs
+/// - extension-module slugs (`notifications`, `search`,
+///   `multitasking`, `config_editor`, ...) with or without a
+///   row (`settings://notifications/notifications.dnd`)
+/// - core page ids (`system.display`, also as
+///   `settings://system.display`)
+/// - row ids containing `:` (`startup.entry:foo.desktop`)
 pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
     let text = raw.trim();
     if text.is_empty() {
@@ -144,6 +184,7 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
     }
     let rest = text
         .strip_prefix("crabby-settings://")
+        .or_else(|| text.strip_prefix("settings://"))
         .or_else(|| text.strip_prefix("settings:"))
         .unwrap_or(text);
     if rest.contains(['?', '#', '\\', '@']) {
@@ -158,11 +199,66 @@ pub fn parse_settings_deeplink(raw: &str) -> Result<SettingsDeepLink, String> {
     if page.is_empty() {
         return Err("settings link names no page".into());
     }
-    let category =
-        category_for_slug(page).ok_or_else(|| format!("unknown settings page '{page}'"))?;
+    // A bare extension row id (`ext.<module>.<row>`, the form
+    // search hits carry) resolves through its module.
+    if row.is_none() {
+        if let Some(category) = settings_registry::category_for_ext_id(page) {
+            if !valid_row_id(page) {
+                return Err("invalid settings row id in link".into());
+            }
+            // `ext.<module>` alone means the module header.
+            let row_id = if page.matches('.').count() == 1 {
+                format!("{page}.__header")
+            } else {
+                page.to_string()
+            };
+            return Ok(SettingsDeepLink {
+                category,
+                slug: category_slug(category),
+                row: Some(row_id),
+            });
+        }
+    }
+    let (category, default_row) = match category_for_slug(page) {
+        // Canonical category slugs name the category alone;
+        // alias/module slugs that are also extension modules
+        // (notifications, search, apps, accounts, devices...)
+        // focus that module's header so the link lands on the
+        // section it named, not the top of the category.
+        Some(category) => {
+            let default_row = if category_slug(category) == page {
+                None
+            } else {
+                settings_registry::page_for_module(page)
+                    .filter(|p| p.category == category)
+                    .map(|p| format!("ext.{}.__header", p.module))
+            };
+            (category, default_row)
+        }
+        None => resolve_module_or_core_page(page)
+            .ok_or_else(|| format!("unknown settings page '{page}'"))?,
+    };
     let row = match row {
-        None => None,
-        Some(r) if valid_row_id(r) => Some(r.to_string()),
+        None => default_row,
+        Some(r) if valid_row_id(r) => {
+            // `settings://<module>/<native-row>` and the
+            // pages-listing form `settings://<cat>/ext.<module>`
+            // normalize to the full registry row id.
+            if let Some(module) = r.strip_prefix("ext.") {
+                if !module.contains('.') && settings_registry::page_for_module(module).is_some() {
+                    Some(format!("ext.{module}.__header"))
+                } else {
+                    Some(r.to_string())
+                }
+            } else if settings_registry::page_for_module(page).is_some()
+                && category_slug(category) != page
+                && !r.starts_with("ext.")
+            {
+                Some(format!("ext.{page}.{r}"))
+            } else {
+                Some(r.to_string())
+            }
+        }
         Some(_) => return Err("invalid settings row id in link".into()),
     };
     Ok(SettingsDeepLink {
@@ -260,5 +356,100 @@ mod tests {
             assert!(parse_settings_deeplink(bad).is_err(), "{bad:?} must fail");
         }
         assert!(parse_settings_deeplink(&"x".repeat(300)).is_err());
+    }
+    #[test]
+    fn chunk3_registry_and_agent_spellings_round_trip() {
+        // settings://<category>/<row> as the registry and agent
+        // search emit it, including colon row ids.
+        let link = parse_settings_deeplink("settings://display/display.brightness").unwrap();
+        assert_eq!(link.category, Category::Display);
+        assert_eq!(link.row.as_deref(), Some("display.brightness"));
+        let link = parse_settings_deeplink("settings://startup/startup.entry:foo.desktop").unwrap();
+        assert_eq!(link.category, Category::Startup);
+        assert_eq!(link.row.as_deref(), Some("startup.entry:foo.desktop"));
+        // Round-trip: canonical URI parses back to the same link.
+        for raw in [
+            "settings://display/ext.display.__header",
+            "crabby-settings://sound/ext.notifications.__header",
+            "settings://startup/startup.entry:foo.desktop",
+        ] {
+            let link = parse_settings_deeplink(raw).unwrap();
+            assert_eq!(
+                parse_settings_deeplink(&link.to_uri()).unwrap(),
+                link,
+                "{raw}"
+            );
+        }
+        // Every registry deep link parses and lands on its own
+        // category (the unification invariant).
+        for page in settings_registry::PAGES {
+            let raw = settings_registry::deep_link(
+                page.category,
+                &format!("ext.{}.__header", page.module),
+            );
+            let link = parse_settings_deeplink(&raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(link.category, page.category, "{raw}");
+            assert_eq!(
+                link.row.as_deref(),
+                Some(format!("ext.{}.__header", page.module).as_str()),
+                "{raw}"
+            );
+        }
+        // Every core page deep link parses to its host category.
+        for page in settings_core::CORE_PAGES {
+            let raw = settings_core::deep_link(page);
+            let link = parse_settings_deeplink(&raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(link.category, page.category, "{raw}");
+        }
+    }
+
+    #[test]
+    fn chunk3_module_slugs_core_ids_and_alias_agreement() {
+        // Aliases agree with registry hosting.
+        let n = parse_settings_deeplink("notifications").unwrap();
+        assert_eq!(n.category, Category::Sound);
+        assert_eq!(n.row.as_deref(), Some("ext.notifications.__header"));
+        let s = parse_settings_deeplink("settings://search").unwrap();
+        assert_eq!(s.category, Category::Startup);
+        assert_eq!(s.row.as_deref(), Some("ext.search.__header"));
+        // Extension-module slugs, bare and with a native row.
+        let m = parse_settings_deeplink("multitasking").unwrap();
+        assert_eq!(m.category, Category::Personalization);
+        assert_eq!(m.row.as_deref(), Some("ext.multitasking.__header"));
+        let m = parse_settings_deeplink("settings://notifications/notifications.dnd").unwrap();
+        assert_eq!(m.category, Category::Sound);
+        assert_eq!(
+            m.row.as_deref(),
+            Some("ext.notifications.notifications.dnd")
+        );
+        let c = parse_settings_deeplink("config_editor").unwrap();
+        assert_eq!(c.category, Category::Update);
+        // Core page ids, bare and in URI form.
+        for raw in [
+            "system.display",
+            "settings://system.display",
+            "crabby-settings://system.display",
+        ] {
+            let link = parse_settings_deeplink(raw).unwrap();
+            assert_eq!(link.category, Category::Display, "{raw}");
+            assert_eq!(link.row.as_deref(), Some("ext.display.__header"), "{raw}");
+        }
+        let sib = parse_settings_deeplink("devices.device-manager").unwrap();
+        assert_eq!(sib.category, Category::Bluetooth);
+        assert_eq!(sib.row.as_deref(), Some("devices.device-manager"));
+        // Bare ext row id and module-only ext form.
+        let e = parse_settings_deeplink("ext.privacy_security.privacy.location").unwrap();
+        assert_eq!(e.category, Category::Privacy);
+        let e = parse_settings_deeplink("settings://display/ext.display").unwrap();
+        assert_eq!(e.row.as_deref(), Some("ext.display.__header"));
+        // Hostile row ids still refused.
+        for bad in [
+            "settings://display/:evil",
+            "settings://display/evil:",
+            "settings://display/a::b",
+            "settings://display/..",
+        ] {
+            assert!(parse_settings_deeplink(bad).is_err(), "{bad:?}");
+        }
     }
 }

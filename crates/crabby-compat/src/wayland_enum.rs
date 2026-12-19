@@ -48,6 +48,11 @@ const MANAGER_MAX_VERSION: u32 = 3;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_MESSAGES: usize = 16384;
 const MAX_HANDLES: usize = 1024;
+/// Server-allocated Wayland object ids start here; a handle
+/// id below it is in the client-allocated range and would
+/// collide with this client's own objects (display/registry/
+/// manager/callbacks), so it is refused, never tracked.
+const SERVER_ID_MIN: u32 = 0xff00_0000;
 
 // Object ids allocated by this client.
 const ID_DISPLAY: u32 = 1;
@@ -198,7 +203,13 @@ impl Conn {
                 // toplevel event: new handle id.
                 let mut cur = Cursor::new(body);
                 let handle = cur.u32()?;
-                if handle == 0 || handles.contains_key(&handle) {
+                if handle < SERVER_ID_MIN {
+                    return Err(format!(
+                        "compositor sent handle id {handle} outside the \
+                         server-allocated range (>= {SERVER_ID_MIN:#x}); refusing"
+                    ));
+                }
+                if handles.contains_key(&handle) {
                     return Err(format!("compositor sent duplicate handle id {handle}"));
                 }
                 if handles.len() >= MAX_HANDLES {
@@ -427,7 +438,10 @@ mod tests {
 
     /// Fixture compositor: answers registry/sync, then (when
     /// `offer_manager`) bind + a fixed toplevel burst.
-    fn fixture(offer_manager: bool) -> (PathBuf, std::thread::JoinHandle<Vec<u8>>) {
+    fn fixture(
+        offer_manager: bool,
+        first_handle: u32,
+    ) -> (PathBuf, std::thread::JoinHandle<Vec<u8>>) {
         let dir = std::env::temp_dir().join(format!(
             "crabby-wayland-test-{}-{}",
             std::process::id(),
@@ -474,22 +488,28 @@ mod tests {
                     // bind + sync arrived; send the burst.
                     phase = 2;
                     let mut out = Vec::new();
-                    for handle in [10u32, 11, 12, 13] {
+                    let handles = [
+                        first_handle,
+                        first_handle + 1,
+                        first_handle + 2,
+                        first_handle + 3,
+                    ];
+                    for handle in handles {
                         out.extend(msg(ID_MANAGER, 0, &handle.to_ne_bytes()));
                     }
-                    out.extend(string_event(10, 0, "Editor — notes.txt"));
-                    out.extend(string_event(10, 1, "crabby-text-editor"));
-                    out.extend(state_event(10, &[STATE_ACTIVATED]));
-                    out.extend(msg(10, 5, &[]));
-                    out.extend(string_event(11, 0, "Minimized thing"));
-                    out.extend(state_event(11, &[STATE_MINIMIZED]));
-                    out.extend(msg(11, 5, &[]));
-                    out.extend(string_event(12, 0, "Terminal"));
-                    out.extend(state_event(12, &[]));
-                    out.extend(msg(12, 5, &[]));
-                    // 13: untitled, skipped.
-                    out.extend(state_event(13, &[]));
-                    out.extend(msg(13, 5, &[]));
+                    out.extend(string_event(handles[0], 0, "Editor — notes.txt"));
+                    out.extend(string_event(handles[0], 1, "crabby-text-editor"));
+                    out.extend(state_event(handles[0], &[STATE_ACTIVATED]));
+                    out.extend(msg(handles[0], 5, &[]));
+                    out.extend(string_event(handles[1], 0, "Minimized thing"));
+                    out.extend(state_event(handles[1], &[STATE_MINIMIZED]));
+                    out.extend(msg(handles[1], 5, &[]));
+                    out.extend(string_event(handles[2], 0, "Terminal"));
+                    out.extend(state_event(handles[2], &[]));
+                    out.extend(msg(handles[2], 5, &[]));
+                    // handles[3]: untitled, skipped.
+                    out.extend(state_event(handles[3], &[]));
+                    out.extend(msg(handles[3], 5, &[]));
                     out.extend(msg(ID_SYNC2, 0, &0u32.to_ne_bytes()));
                     stream.write_all(&out).unwrap();
                     break;
@@ -502,11 +522,11 @@ mod tests {
 
     #[test]
     fn enumerates_toplevels_with_focus_and_skips() {
-        let (socket, server) = fixture(true);
+        let (socket, server) = fixture(true, SERVER_ID_MIN + 10);
         let windows = enumerate_wayland_windows_at(&socket, Duration::from_secs(5)).unwrap();
         let received = server.join().unwrap();
         assert_eq!(windows.len(), 2);
-        assert_eq!(windows[0].id, 10);
+        assert_eq!(windows[0].id, SERVER_ID_MIN + 10);
         assert_eq!(windows[0].title, "Editor — notes.txt");
         assert!(windows[0].focused);
         assert_eq!(windows[1].title, "Terminal");
@@ -520,11 +540,25 @@ mod tests {
 
     #[test]
     fn missing_manager_is_an_honest_error() {
-        let (socket, server) = fixture(false);
+        let (socket, server) = fixture(false, SERVER_ID_MIN + 10);
         let err = enumerate_wayland_windows_at(&socket, Duration::from_secs(5)).unwrap_err();
         let _ = server.join();
         assert!(err.contains(MANAGER_INTERFACE), "{err}");
         let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn client_range_handle_id_is_refused() {
+        // A handle id in the client-allocated range (here 10,
+        // and just below the server floor) could alias this
+        // client's own objects; it must refuse, not enumerate.
+        for first in [10u32, SERVER_ID_MIN - 4] {
+            let (socket, server) = fixture(true, first);
+            let err = enumerate_wayland_windows_at(&socket, Duration::from_secs(5)).unwrap_err();
+            let _ = server.join();
+            assert!(err.contains("server-allocated range"), "{err}");
+            let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+        }
     }
 
     #[test]

@@ -168,6 +168,11 @@ pub use carddav::{
     Discovery as CardDavDiscovery, RemoteCard, SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES,
     MAX_CARDDAV_RESOURCES,
 };
+pub mod carddav_transport;
+pub use carddav_transport::{
+    CardDavSession, CardDavSyncModel, CardDavSyncRow, DavAuth, DavEndpoint, DavResponse, DavResult,
+    DavTransportError, SyncRoundReport as CardDavSyncRoundReport,
+};
 pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,

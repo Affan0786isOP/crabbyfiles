@@ -773,6 +773,619 @@ impl AgentApi {
         Ok(summary)
     }
 
+    /// Leap-9 planner (read-gated, audited): resolve one
+    /// alias against caller-supplied ssh_config text and
+    /// return the content-light plan summary plus risk
+    /// codes. Nothing connects; `ProxyCommand` is reported
+    /// as blocked, never planned; identity paths and command
+    /// text never reach the caller or the audit.
+    pub fn plan_ssh_host(
+        &mut self,
+        config_text: &str,
+        alias: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_ssh_host",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let report = crate::ssh_config::parse(config_text);
+        let ctx = crate::ssh_config::ResolveContext::default();
+        let plan = crate::ssh_config::plan_connection(&report.config, alias, &ctx)?;
+        self.log(
+            now,
+            "plan_ssh_host",
+            format!(
+                "planned ssh host: {} hop(s), {} risk(s), {} parse error(s), blocked={}",
+                plan.hops.len(),
+                plan.risks.len(),
+                report.errors.len(),
+                plan.blocked.is_some()
+            ),
+            true,
+            "read-only",
+        );
+        let mut summary = crate::ssh_config::summary(&plan);
+        if !report.errors.is_empty() {
+            summary.push_str(&format!("; {} parse error(s)", report.errors.len()));
+        }
+        Ok(summary)
+    }
+
+    /// Leap-9 planner (read-gated, audited): describe a tmux
+    /// layout string (checksum verified) or solve a named
+    /// preset (`even-horizontal`, `tiled`, …) for `panes`
+    /// panes in a `cols`x`rows` area. Geometry only; no pane
+    /// is created.
+    pub fn describe_mux_layout(
+        &mut self,
+        spec: &str,
+        panes: usize,
+        cols: u16,
+        rows: u16,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "describe_mux_layout",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let node = match crate::mux_layout::Preset::from_name(spec) {
+            Some(preset) => {
+                if panes == 0 || panes > crate::mux_layout::MAX_PANES {
+                    return Err(format!(
+                        "pane count must be 1..={}",
+                        crate::mux_layout::MAX_PANES
+                    ));
+                }
+                let ids: Vec<u32> = (0..panes as u32).collect();
+                crate::mux_layout::preset_layout(
+                    preset,
+                    &ids,
+                    crate::mux_layout::Rect::new(cols, rows, 0, 0),
+                    0,
+                )?
+            }
+            None => crate::mux_layout::parse_layout(spec)?,
+        };
+        self.log(
+            now,
+            "describe_mux_layout",
+            format!("described mux layout: {} pane(s)", node.leaf_count()),
+            true,
+            "read-only",
+        );
+        Ok(format!(
+            "{}; tmux layout {}",
+            crate::mux_layout::describe(&node),
+            crate::mux_layout::serialize_layout(&node)
+        ))
+    }
+
+    /// Leap-9 planner (read-gated, audited): validate a
+    /// prompt-theme format string and preview it against a
+    /// fixed fictional context (never the user's real
+    /// user/host/paths). Returns the preview, its cell
+    /// width, and any validation issues.
+    pub fn check_prompt_theme(&mut self, format: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "check_prompt_theme",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let issues = crate::prompt_theme::validate_format(format);
+        let ctx = crate::prompt_theme::PromptContext {
+            user: "user".into(),
+            host: "host.example.com".into(),
+            cwd: "/home/user/projects/demo".into(),
+            home: "/home/user".into(),
+            shell: "bash".into(),
+            exit_status: Some(0),
+            ..Default::default()
+        };
+        let rendered = crate::prompt_theme::render(
+            format,
+            &ctx,
+            &crate::prompt_theme::RenderOptions::default(),
+        )?;
+        self.log(
+            now,
+            "check_prompt_theme",
+            format!(
+                "checked prompt theme: {} cell(s), {} issue(s)",
+                rendered.width,
+                issues.len() + rendered.warnings.len()
+            ),
+            true,
+            "read-only",
+        );
+        let mut out = format!("preview {:?} ({} cell(s))", rendered.plain, rendered.width);
+        for issue in issues.iter().chain(rendered.warnings.iter()) {
+            out.push_str(&format!("; issue: {issue}"));
+        }
+        Ok(out)
+    }
+
+    /// Leap-10 planner (read-gated, audited): parse caller-
+    /// supplied terminfo source and report provable features
+    /// plus the TERM fallback chain. Capability strings (escape
+    /// sequences) never reach the caller or the audit.
+    pub fn plan_terminfo(&mut self, source: &str, term: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_terminfo",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let report = crate::terminfo::parse_entry(source)?;
+        self.log(
+            now,
+            "plan_terminfo",
+            format!(
+                "planned terminfo: {} cap(s), {} issue(s)",
+                report.entry.caps.len(),
+                report.issues.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::terminfo::summary(&report, term))
+    }
+
+    /// Leap-10 planner (read-gated, audited): size an image of
+    /// `width_px`x`height_px` into a `cols`x`rows` viewport and
+    /// choose among kitty/iTerm2/sixel by the support flags.
+    /// Geometry only; no image bytes are accepted or rendered.
+    pub fn plan_image(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+        cols: u32,
+        rows: u32,
+        support: crate::image_plan::ProtocolSupport,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_image",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let request = crate::image_plan::ImageRequest {
+            intrinsic_w_px: width_px,
+            intrinsic_h_px: height_px,
+            viewport_cols: cols,
+            viewport_rows: rows,
+            support,
+            ..Default::default()
+        };
+        let plan = crate::image_plan::plan_image(&request)?;
+        self.log(
+            now,
+            "plan_image",
+            format!(
+                "planned image: {} {}x{} cells",
+                plan.protocol.name(),
+                plan.cols,
+                plan.rows
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::image_plan::summary(&plan))
+    }
+
+    /// Leap-10 planner (read-gated, audited): plan a roaming
+    /// remote session (mosh/eternal-terminal/ssh+mux) for a
+    /// `[user@]host[:port]` target under default link facts.
+    /// Nothing connects; the summary carries no argv values.
+    pub fn plan_remote_session(&mut self, target: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_remote_session",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let target = crate::remote_session::parse_target(target)?;
+        let plan = crate::remote_session::plan_session(
+            &target,
+            &crate::remote_session::LinkFacts::default(),
+        )?;
+        self.log(
+            now,
+            "plan_remote_session",
+            format!("planned remote session: {}", plan.transport.name()),
+            true,
+            "read-only",
+        );
+        Ok(crate::remote_session::summary(&plan))
+    }
+
+    /// Leap-10 planner (read-gated, audited): parse caller-
+    /// supplied session-file text and plan its restore (spawn
+    /// now vs deferred vs skipped). Counts only — saved cwds
+    /// and titles never reach the caller or the audit, and no
+    /// shell is spawned. Existence facts are empty, so every
+    /// tab plans against the fallback directory; the verdict
+    /// shape is what an agent review needs.
+    pub fn plan_workspace_restore(
+        &mut self,
+        session_text: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_workspace_restore",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let state = crate::persistence::SessionState::parse(session_text)?;
+        let facts = crate::workspace_restore::RestoreFacts::new(std::path::PathBuf::from("/"));
+        let plan = crate::workspace_restore::plan_restore(&state, &facts)?;
+        self.log(
+            now,
+            "plan_workspace_restore",
+            format!(
+                "planned restore: {} now, {} deferred, {} skipped",
+                plan.spawn_now, plan.deferred, plan.skipped
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::workspace_restore::summary(&plan))
+    }
+
+    /// Leap-11 planner (read-gated, audited): plan opening a
+    /// hyperlink/OSC 8 target given its visible text. Verdict
+    /// and risk codes only — the URI (which may carry tokens)
+    /// never reaches the caller summary or the audit, and
+    /// nothing is opened.
+    pub fn plan_link_open(&mut self, uri: &str, visible: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_link_open",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let plan = crate::link_policy::plan_link_open(uri, visible);
+        self.log(
+            now,
+            "plan_link_open",
+            format!(
+                "planned link open: {}, {} risk(s)",
+                plan.verdict.name(),
+                plan.risks.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::link_policy::summary(&plan))
+    }
+
+    /// Leap-11 planner (read-gated, audited): quantize an RGB
+    /// colour to a named depth (mono/ansi16/xterm256/truecolor).
+    pub fn quantize_color(
+        &mut self,
+        r: u8,
+        g: u8,
+        b: u8,
+        depth: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "quantize_color",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let depth = crate::color_quantize::ColorDepth::parse(depth).ok_or_else(|| {
+            format!(
+                "unknown colour depth: {}",
+                depth.chars().take(32).collect::<String>()
+            )
+        })?;
+        let q = crate::color_quantize::quantize(crate::color_scheme::Rgb::new(r, g, b), depth);
+        self.log(
+            now,
+            "quantize_color",
+            format!(
+                "quantized colour: depth={}, distance={}",
+                depth.name(),
+                q.distance
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::color_quantize::summary(&q))
+    }
+
+    /// Leap-11 planner (read-gated, audited): validate an IME
+    /// preedit snapshot (text + cursor). Counts only — preedit
+    /// is user input and never reaches the summary or audit.
+    pub fn check_ime_preedit(
+        &mut self,
+        text: &str,
+        cursor: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "check_ime_preedit",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let mut session = crate::ime_plan::ImeSession::new();
+        session
+            .update_preedit(text, cursor, Vec::new())
+            .map_err(|e| e.to_string())?;
+        self.log(
+            now,
+            "check_ime_preedit",
+            format!("checked ime preedit: {} char(s)", text.chars().count()),
+            true,
+            "read-only",
+        );
+        Ok(crate::ime_plan::summary(&session))
+    }
+
+    /// Leap-11 planner (read-gated, audited): estimate the
+    /// scrollback trigram-index cost for `lines` lines
+    /// averaging `avg_chars` characters. Estimate only; no
+    /// scrollback is read or indexed.
+    pub fn estimate_scrollback_index(
+        &mut self,
+        lines: usize,
+        avg_chars: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "estimate_scrollback_index",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let bytes = crate::scrollback_index::estimate_index_bytes(lines, avg_chars);
+        self.log(
+            now,
+            "estimate_scrollback_index",
+            format!("estimated scrollback index: {bytes} byte(s)"),
+            true,
+            "read-only",
+        );
+        Ok(format!(
+            "scrollback index estimate: {bytes} byte(s) for {} line(s) averaging {} char(s)",
+            lines.min(crate::scrollback_index::MAX_INDEXED_LINES),
+            avg_chars.min(crate::scrollback_index::MAX_INDEXED_LINE_CHARS)
+        ))
+    }
+
+    /// Leap-12 planner gate: read permission, audited refusal.
+    fn planner_gate(&mut self, action: &str, now: i64) -> Result<(), String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                action,
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        Ok(())
+    }
+
+    /// Leap-12 planner (read-gated, audited): run bytes through
+    /// the incremental VT reassembler in small chunks (proving
+    /// split-sequence handling). Counts only; no text/payload.
+    pub fn check_vt_stream(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_vt_stream", now)?;
+        let mut stream = crate::vt_stream::VtStream::new();
+        for chunk in payload.chunks(7) {
+            stream.feed(chunk);
+        }
+        stream.finish();
+        let text = crate::vt_stream::summary(&stream.stats());
+        self.log(now, "check_vt_stream", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): scan text for
+    /// secrets. Counts only — neither the secrets nor the
+    /// redacted text reach the summary or audit.
+    pub fn scan_redaction(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("scan_redaction", now)?;
+        let report = crate::redact::redact(text);
+        let text = crate::redact::summary(&report);
+        self.log(now, "scan_redaction", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): parse shell
+    /// history file content (`format` may be "auto"). Counts
+    /// only; command text never reaches summary or audit.
+    pub fn check_history_file(
+        &mut self,
+        content: &str,
+        format: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("check_history_file", now)?;
+        let format = if format == "auto" {
+            None
+        } else {
+            Some(
+                crate::history_file::HistoryFormat::parse(format).ok_or_else(|| {
+                    format!(
+                        "unknown history format: {}",
+                        format.chars().take(32).collect::<String>()
+                    )
+                })?,
+            )
+        };
+        let report = crate::history_file::parse(content.as_bytes(), format);
+        let text = crate::history_file::summary(&report);
+        self.log(now, "check_history_file", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): feed tmux
+    /// control-mode lines to the state tracker. Counts only;
+    /// pane output and names never reach summary or audit.
+    pub fn check_tmux_control(&mut self, lines: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("check_tmux_control", now)?;
+        let mut state = crate::tmux_control::ControlState::new();
+        let mut malformed = 0usize;
+        for line in lines.lines().take(10_000) {
+            if state.feed_line(line).is_err() {
+                malformed += 1;
+            }
+        }
+        let text = format!(
+            "{}; {} malformed line(s)",
+            crate::tmux_control::summary(&state),
+            malformed
+        );
+        self.log(now, "check_tmux_control", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-12 planner (read-gated, audited): estimate the
+    /// render-damage frame plan for scattered dirty cells.
+    pub fn estimate_damage(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        dirty_cells: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("estimate_damage", now)?;
+        let (plan, cells, rects) = crate::damage::estimate_plan(cols, rows, dirty_cells);
+        let text = format!(
+            "damage estimate: {plan} plan, {cells} repaint cell(s), {rects} rect(s)              for {}x{} grid with {} dirty cell(s)",
+            cols.min(crate::damage::MAX_GRID_CELLS),
+            rows.min(crate::damage::MAX_GRID_CELLS),
+            dirty_cells,
+        );
+        self.log(now, "estimate_damage", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-13 planner (read-gated, audited): analyse text for
+    /// bidi-override / confusable hazards. Counts and verdict
+    /// only; the text never reaches the summary or audit.
+    pub fn check_bidi_text(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("check_bidi_text", now)?;
+        let report = crate::bidi_guard::analyze(text);
+        let text = crate::bidi_guard::summary(&report);
+        self.log(now, "check_bidi_text", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-13 planner (read-gated, audited): plan the shortest
+    /// SGR transition between two parameter strings at a colour
+    /// depth. Strategy and byte counts only.
+    pub fn plan_sgr_transition(
+        &mut self,
+        from_params: &str,
+        to_params: &str,
+        depth: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("plan_sgr_transition", now)?;
+        let depth = crate::color_quantize::ColorDepth::parse(depth).ok_or_else(|| {
+            format!(
+                "unknown colour depth: {}",
+                depth.chars().take(32).collect::<String>()
+            )
+        })?;
+        let mut from = crate::sgr_state::Attrs::default();
+        from.apply_params(from_params)
+            .map_err(|e| format!("bad from_params: {e}"))?;
+        let mut to = crate::sgr_state::Attrs::default();
+        to.apply_params(to_params)
+            .map_err(|e| format!("bad to_params: {e}"))?;
+        let transition = crate::sgr_state::transition(from, to, depth);
+        let text = format!(
+            "sgr transition: {:?}, {} param byte(s), saved {} vs reset-rebuild at {}",
+            transition.kind,
+            transition.params.len(),
+            transition.saved_vs_reset,
+            depth.name()
+        );
+        self.log(now, "plan_sgr_transition", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-13 planner (read-gated, audited): estimate the
+    /// compressed scrollback archive size for a line count.
+    /// No scrollback is read or compressed.
+    pub fn estimate_scrollback_archive(
+        &mut self,
+        lines: usize,
+        avg_bytes: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("estimate_scrollback_archive", now)?;
+        let stats = crate::scrollback_codec::estimate(lines, avg_bytes);
+        let text = crate::scrollback_codec::summary(&stats);
+        self.log(
+            now,
+            "estimate_scrollback_archive",
+            text.clone(),
+            true,
+            "read-only",
+        );
+        Ok(text)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -819,7 +1432,26 @@ impl AgentApi {
             info("describe_graphics", "Describe a sixel/kitty payload and caps verdict (planner, no rendering)", p.can_read, false, read_reason.clone()),
             info("plan_mode_query", "Answer a DECRQM mode query against power-on state (planner)", p.can_read, false, read_reason.clone()),
             info("describe_window_op", "Classify an XTWINOPS request and default-policy verdict (planner)", p.can_read, false, read_reason.clone()),
-            info("check_macro", "Validate a macro definition, content-free summary only (planner, no typing)", p.can_read, false, read_reason),
+            info("check_macro", "Validate a macro definition, content-free summary only (planner, no typing)", p.can_read, false, read_reason.clone()),
+            info("plan_ssh_host", "Resolve an ssh_config alias and audit risks (planner, no connection)", p.can_read, false, read_reason.clone()),
+            info("describe_mux_layout", "Verify a tmux layout string or solve a preset layout (planner)", p.can_read, false, read_reason.clone()),
+            info("check_prompt_theme", "Validate a prompt theme format and preview it on a fictional context (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_terminfo", "Parse terminfo source and report provable features plus TERM fallback (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_image", "Size an image into a viewport and choose kitty/iTerm2/sixel (planner, no rendering)", p.can_read, false, read_reason.clone()),
+            info("plan_remote_session", "Plan a mosh/eternal-terminal/ssh+mux session for a target (planner, no connection)", p.can_read, false, read_reason.clone()),
+            info("plan_workspace_restore", "Plan a saved-session restore: spawn/defer/skip counts only (planner, no spawning)", p.can_read, false, read_reason.clone()),
+            info("plan_link_open", "Plan opening a hyperlink/OSC 8 target: verdict and risk codes only (planner, nothing opens)", p.can_read, false, read_reason.clone()),
+            info("quantize_color", "Quantize an RGB colour to mono/ansi16/xterm256/truecolor (planner)", p.can_read, false, read_reason.clone()),
+            info("check_ime_preedit", "Validate an IME preedit snapshot, counts only (planner, no input sent)", p.can_read, false, read_reason.clone()),
+            info("estimate_scrollback_index", "Estimate scrollback trigram-index cost for a line count (planner, no scrollback read)", p.can_read, false, read_reason.clone()),
+            info("check_vt_stream", "Reassemble/classify a VT byte stream in chunks, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("scan_redaction", "Scan text for secrets, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_history_file", "Parse shell history file content, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_tmux_control", "Track tmux control-mode lines, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("estimate_damage", "Estimate render-damage frame plan for dirty cells (planner)", p.can_read, false, read_reason.clone()),
+            info("check_bidi_text", "Analyse text for bidi-override/confusable hazards, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_sgr_transition", "Plan shortest SGR transition between two states, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("estimate_scrollback_archive", "Estimate compressed scrollback archive size for a line count (planner, no scrollback read)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -1659,6 +2291,271 @@ mod tests {
             assert!(
                 actions.iter().find(|a| a.name == name).unwrap().allowed,
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn leap9_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_200;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let config = "Host bastion\n HostName bastion.example.com\n User ops\n IdentityFile ~/.ssh/id_secret_name\nHost *\n StrictHostKeyChecking no\n";
+        let summary = api.plan_ssh_host(config, "bastion", now).unwrap();
+        assert!(summary.contains("ops@bastion.example.com:22"), "{summary}");
+        assert!(summary.contains("hostkey-checking-off"), "{summary}");
+        assert!(!summary.contains("id_secret_name"), "{summary}");
+        let layout = api.describe_mux_layout("tiled", 4, 80, 24, now).unwrap();
+        assert!(layout.contains("4 pane(s)"), "{layout}");
+        let parsed = api
+            .describe_mux_layout("80x24,0,0{40x24,0,0,1,39x24,41,0,2}", 0, 0, 0, now)
+            .unwrap();
+        assert!(parsed.contains("2 pane(s)"), "{parsed}");
+        let theme = api
+            .check_prompt_theme("[$username@$hostname](bold fg:green) $character ", now)
+            .unwrap();
+        assert!(theme.contains("user@host"), "{theme}");
+        // Audit carries counts only: no alias, host, or paths.
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("bastion"), "{}", entry.detail);
+            assert!(!entry.detail.contains("id_secret"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.plan_ssh_host(config, "bastion", now).is_err());
+        assert!(denied.describe_mux_layout("tiled", 4, 80, 24, now).is_err());
+        assert!(denied.check_prompt_theme("$character", now).is_err());
+        let actions = api.actions();
+        for name in ["plan_ssh_host", "describe_mux_layout", "check_prompt_theme"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap10_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_300;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let terminfo = api
+            .plan_terminfo(
+                "xterm-256color|xterm with 256 colors,\n am, colors#256, sitm=\\E[3m,\n",
+                "xterm-kitty",
+                now,
+            )
+            .unwrap();
+        assert!(terminfo.contains("xterm-256color"), "{terminfo}");
+        assert!(!terminfo.contains('\u{1b}'), "{terminfo}");
+        let image = api
+            .plan_image(
+                800,
+                600,
+                80,
+                24,
+                crate::image_plan::ProtocolSupport {
+                    kitty: true,
+                    sixel: false,
+                    iterm2: false,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(image.contains("kitty"), "{image}");
+        let remote = api
+            .plan_remote_session("alice@host.example.com", now)
+            .unwrap();
+        assert!(remote.contains("mosh"), "{remote}");
+        assert!(!remote.contains("alice"), "{remote}");
+        let session = "crabby-terminal-session 1\nactive 0\nfont-size 13\ntheme dark\ntab\tbash\t/secret/path\tTitle\n";
+        let restore = api.plan_workspace_restore(session, now).unwrap();
+        assert!(restore.contains("spawn now"), "{restore}");
+        assert!(!restore.contains("secret"), "{restore}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("alice"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.plan_terminfo("x|x,\n am,\n", "x", now).is_err());
+        assert!(denied
+            .plan_image(
+                10,
+                10,
+                80,
+                24,
+                crate::image_plan::ProtocolSupport::default(),
+                now
+            )
+            .is_err());
+        assert!(denied.plan_remote_session("host.example.com", now).is_err());
+        assert!(denied.plan_workspace_restore(session, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "plan_terminfo",
+            "plan_image",
+            "plan_remote_session",
+            "plan_workspace_restore",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap11_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_400;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let link = api
+            .plan_link_open(
+                "https://evil.example/reset?token=supersecret",
+                "https://bank.example/reset",
+                now,
+            )
+            .unwrap();
+        assert!(link.contains("confirm-first"), "{link}");
+        assert!(link.contains("visible-text-host-mismatch"), "{link}");
+        assert!(!link.contains("supersecret"), "{link}");
+        assert!(!link.contains("evil.example"), "{link}");
+        let colour = api.quantize_color(255, 0, 0, "xterm256", now).unwrap();
+        assert!(colour.contains("palette index 9"), "{colour}");
+        assert!(api.quantize_color(0, 0, 0, "bogus", now).is_err());
+        let ime = api.check_ime_preedit("かんじ", 3, now).unwrap();
+        assert!(ime.contains("3 char(s)"), "{ime}");
+        assert!(!ime.contains("かんじ"), "{ime}");
+        assert!(api.check_ime_preedit("bad\u{1b}[31m", 0, now).is_err());
+        let est = api.estimate_scrollback_index(100_000, 120, now).unwrap();
+        assert!(est.contains("byte(s)"), "{est}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("supersecret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("かんじ"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied
+            .plan_link_open("https://example.com/", "", now)
+            .is_err());
+        assert!(denied.quantize_color(1, 2, 3, "ansi16", now).is_err());
+        assert!(denied.check_ime_preedit("x", 1, now).is_err());
+        assert!(denied.estimate_scrollback_index(10, 10, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "plan_link_open",
+            "quantize_color",
+            "check_ime_preedit",
+            "estimate_scrollback_index",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap12_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_500;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let stream = api
+            .check_vt_stream(b"hi\x1b]52;c;c2VjcmV0\x07", now)
+            .unwrap();
+        assert!(stream.contains("1 sensitive"), "{stream}");
+        assert!(!stream.contains("c2VjcmV0"), "{stream}");
+        let scan = api.scan_redaction("API_KEY=supersecretvalue", now).unwrap();
+        assert!(scan.contains("1 secret(s)"), "{scan}");
+        assert!(!scan.contains("supersecretvalue"), "{scan}");
+        let hist = api
+            .check_history_file(
+                "#1700000000\nls\nexport TOKEN=supersecretvalue\n",
+                "auto",
+                now,
+            )
+            .unwrap();
+        assert!(hist.contains("2 entr(ies)"), "{hist}");
+        assert!(!hist.contains("supersecretvalue"), "{hist}");
+        assert!(api.check_history_file("ls", "bogus", now).is_err());
+        let tmux = api
+            .check_tmux_control(
+                "%session-changed $0 main\n%window-add @1\n%output %1 hello\n",
+                now,
+            )
+            .unwrap();
+        assert!(tmux.contains("1 window(s)"), "{tmux}");
+        assert!(!tmux.contains("hello"), "{tmux}");
+        let damage = api.estimate_damage(80, 24, 10, now).unwrap();
+        assert!(damage.contains("damage estimate:"), "{damage}");
+        for entry in api.audit() {
+            assert!(
+                !entry.detail.contains("supersecretvalue"),
+                "{}",
+                entry.detail
+            );
+            assert!(!entry.detail.contains("c2VjcmV0"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_vt_stream(b"x", now).is_err());
+        assert!(denied.scan_redaction("x", now).is_err());
+        assert!(denied.check_history_file("ls", "auto", now).is_err());
+        assert!(denied.check_tmux_control("%exit", now).is_err());
+        assert!(denied.estimate_damage(80, 24, 1, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_vt_stream",
+            "scan_redaction",
+            "check_history_file",
+            "check_tmux_control",
+            "estimate_damage",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap13_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_600;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let bidi = api.check_bidi_text("report\u{202E}fdp.exe", now).unwrap();
+        assert!(bidi.contains("1 override(s)"), "{bidi}");
+        assert!(!bidi.contains("report"), "{bidi}");
+        let sgr = api
+            .plan_sgr_transition("1;2;31", "2;31", "truecolor", now)
+            .unwrap();
+        assert!(sgr.contains("Incremental"), "{sgr}");
+        assert!(api
+            .plan_sgr_transition("38;5", "1", "truecolor", now)
+            .is_err());
+        assert!(api.plan_sgr_transition("1", "2", "bogus", now).is_err());
+        let archive = api.estimate_scrollback_archive(100_000, 80, now).unwrap();
+        assert!(archive.contains("100000 line(s)"), "{archive}");
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_bidi_text("x", now).is_err());
+        assert!(denied.plan_sgr_transition("1", "2", "ansi16", now).is_err());
+        assert!(denied.estimate_scrollback_archive(10, 10, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_bidi_text",
+            "plan_sgr_transition",
+            "estimate_scrollback_archive",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
             );
         }
     }
