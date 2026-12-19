@@ -15,8 +15,14 @@ Type=simple
 #   [Service]
 #   ExecStart=
 #   ExecStart=/usr/local/bin/crabby-shell session-services --activity-file %t/crabby-session/activity.seam
-# Activity is an mtime seam file only; no input devices are
-# read. The shell/session touches it on user activity via:
+# Activity defaults to the mtime seam file only. A drop-in
+# may instead/additionally append --activity-input-dir
+# /dev/input for opt-in input-device activity: only
+# event<digits> entry mtime metadata is scanned (bounded;
+# input devices are never opened and no input events are
+# read; a missing/unreadable directory counts as no
+# activity). The packaged default does not enable it.
+# The shell/session touches the seam on user activity via:
 #   crabby-shell session-services --touch-activity --activity-file %t/crabby-session/activity.seam
 # If nothing touches the seam, idle time accrues from service
 # start, which is exactly why real actions are opt-in.

@@ -14,6 +14,7 @@ use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
+use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
 use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
     SheetClipboard,
@@ -119,6 +120,10 @@ pub struct OfficeApp {
     /// Sheets data-validation prompt (Leap-22): same shape
     /// as the conditional prompt; Enter adds the rule.
     pub dv_prompt: Option<(CellAddr, CellAddr, String)>,
+    /// Sheets pivot-builder prompt (Leap-25): (source lo,
+    /// source hi, spec buffer) while up; Enter builds the
+    /// pivot into a new sheet tab, Esc cancels.
+    pub pivot_prompt: Option<(CellAddr, CellAddr, String)>,
     /// Slides presenter view: slide fills the window content,
     /// arrows/Enter/click advance, Esc exits. Notes stay hidden
     /// from the audience surface (status line shows them to the
@@ -188,6 +193,7 @@ impl OfficeApp {
             filter_prompt: None,
             cf_prompt: None,
             dv_prompt: None,
+            pivot_prompt: None,
             presenting: false,
             notes_focus: false,
             sort_ascending: false,
@@ -590,6 +596,8 @@ impl OfficeApp {
             self.status = "Conditional formatting unchanged.".into();
         } else if self.dv_prompt.take().is_some() {
             self.status = "Data validation unchanged.".into();
+        } else if self.pivot_prompt.take().is_some() {
+            self.status = "Pivot builder cancelled; sheet unchanged.".into();
         } else if self.filter_prompt.take().is_some() {
             self.status = "Filter criterion unchanged.".into();
         } else if self.replace_prompt.take().is_some() {
@@ -1015,6 +1023,99 @@ impl OfficeApp {
         }
     }
 
+    /// Data > Pivot (Leap-25): prompt for a pivot spec over
+    /// the selected range (or used range; its top row is the
+    /// header row). Enter materialises the table into a new
+    /// sheet tab; the source sheet is never modified.
+    pub fn begin_pivot(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Pivot builder is a Sheets action.".into();
+            return;
+        }
+        let (lo, hi) = match self.sheet_range() {
+            Some(range) if range.0.row < range.1.row => range,
+            _ => match self.sheet.used_range() {
+                Some((max_col, max_row)) if max_row >= 1 => {
+                    (CellAddr::new(0, 0), CellAddr::new(max_col, max_row))
+                }
+                _ => {
+                    self.status =
+                        "Pivot builder: need a header row plus at least one data row.".into();
+                    return;
+                }
+            },
+        };
+        let headers = sheet_headers(&self.sheet, lo.row, lo.col, hi.col);
+        self.open_error = None;
+        self.pivot_prompt = Some((lo, hi, String::new()));
+        self.status = format!(
+            "Pivot {}:{} headers [{}]: rows:Region cols:Quarter values:sum:Sales, calc:Margin=[Revenue]-[Cost], filter:Quarter=Q1|Q2, date:Date=month, sort:value-desc, top:5, percent:grand. Enter builds a new sheet; Esc cancels.",
+            lo.name(),
+            hi.name(),
+            headers.join(", ")
+        );
+    }
+
+    /// Enter in the pivot prompt: parse the spec, build, and
+    /// land the table on a fresh Pivot sheet tab. A refused
+    /// spec keeps the prompt up; nothing is half-built.
+    pub fn confirm_pivot(&mut self) {
+        let Some((lo, hi, buf)) = self.pivot_prompt.clone() else {
+            return;
+        };
+        let headers = sheet_headers(&self.sheet, lo.row, lo.col, hi.col);
+        let spec = match parse_pivot_spec(&headers, &buf) {
+            Ok(spec) => spec,
+            Err(e) => {
+                self.status = format!("Pivot spec refused: {e}");
+                return;
+            }
+        };
+        let table = match pivot_from_sheet(&self.sheet, lo.row, lo.col, hi.col, hi.row, &spec) {
+            Ok(table) => table,
+            Err(e) => {
+                self.status = format!("Pivot refused: {e}");
+                return;
+            }
+        };
+        // Fresh tab, unique name, source sheet untouched.
+        let taken: Vec<String> = std::iter::once(self.sheet.name.clone())
+            .chain(self.extra_sheets.iter().map(|(_, sh)| sh.name.clone()))
+            .collect();
+        let mut name = "Pivot".to_string();
+        let mut n = 2;
+        while taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+            name = format!("Pivot{n}");
+            n += 1;
+        }
+        let mut pivot_sheet = Sheet::new(name.clone());
+        if let Err(e) = write_pivot_to_sheet(&table, &mut pivot_sheet, CellAddr::new(0, 0)) {
+            self.status = format!("Pivot refused: {e}");
+            return;
+        }
+        let index = self
+            .extra_sheets
+            .iter()
+            .map(|(i, _)| *i)
+            .chain([self.sheet_index])
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let old = std::mem::replace(&mut self.sheet, pivot_sheet);
+        self.extra_sheets.push((self.sheet_index, old));
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
+        self.sheet_index = index;
+        self.sheet_edit = None;
+        self.sheet_anchor = None;
+        self.pivot_prompt = None;
+        self.dirty = true;
+        self.recalc_workbook_ui();
+        self.status = format!(
+            "Pivot built on {name}: {}. Source sheet unchanged; values are materialised (rebuild after source edits).",
+            table.summary()
+        );
+    }
+
     /// Review > Lint / Ctrl+L: run the Leap-14 lint planner
     /// over the current surface only (Writer document, the
     /// whole workbook in tab order, or the deck) and show
@@ -1254,6 +1355,8 @@ impl OfficeApp {
                             } else if let Some((_, _, buf)) = &mut self.cf_prompt {
                                 *buf = text;
                             } else if let Some((_, _, buf)) = &mut self.dv_prompt {
+                                *buf = text;
+                            } else if let Some((_, _, buf)) = &mut self.pivot_prompt {
                                 *buf = text;
                             } else if let Some((_, buf)) = &mut self.filter_prompt {
                                 *buf = text;
@@ -1517,7 +1620,9 @@ impl OfficeApp {
                 self.sheet_anchor = None;
                 self.sheet_edit = None;
                 let v = self.sheet.display(addr);
-                self.status = if self.sheet.is_formula(addr) {
+                self.status = if let Some(spill) = self.sheet.spill_at(addr).cloned() {
+                    format!("{n} = {v} ({})", spill.summary())
+                } else if self.sheet.is_formula(addr) {
                     format!("{n}  {}  =  {v}", self.sheet.input(addr))
                 } else if v.is_empty() {
                     format!("{n} is empty. Type a value or =formula, then Enter.")
@@ -1964,10 +2069,13 @@ impl OfficeApp {
             (AppMode::Sheets, "clear-conditional") => self.clear_conditional(),
             (AppMode::Sheets, "validate") => self.begin_validate(),
             (AppMode::Sheets, "clear-validate") => self.clear_validate(),
+            (AppMode::Sheets, "pivot") => self.begin_pivot(),
             (_, "cf-confirm") => self.confirm_conditional(),
             (_, "cf-close") => self.escape(),
             (_, "dv-confirm") => self.confirm_validate(),
             (_, "dv-close") => self.escape(),
+            (_, "pivot-confirm") => self.confirm_pivot(),
+            (_, "pivot-close") => self.escape(),
             (_, "filter-confirm") => self.confirm_filter(),
             (_, "filter-close") => self.escape(),
             (_, "copy-cells") => {
@@ -2175,6 +2283,10 @@ impl OfficeApp {
             buf.push_str(s);
             return;
         }
+        if let Some((_, _, buf)) = &mut self.pivot_prompt {
+            buf.push_str(s);
+            return;
+        }
         if let Some((_, buf)) = &mut self.filter_prompt {
             buf.push_str(s);
             return;
@@ -2256,6 +2368,10 @@ impl OfficeApp {
             buf.pop();
             return;
         }
+        if let Some((_, _, buf)) = &mut self.pivot_prompt {
+            buf.pop();
+            return;
+        }
         if let Some((_, buf)) = &mut self.filter_prompt {
             buf.pop();
             return;
@@ -2332,6 +2448,10 @@ impl OfficeApp {
         }
         if self.dv_prompt.is_some() {
             self.confirm_validate();
+            return;
+        }
+        if self.pivot_prompt.is_some() {
+            self.confirm_pivot();
             return;
         }
         if self.filter_prompt.is_some() {
@@ -2716,6 +2836,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:conditional", "Conditional", "conditional"),
                     b("act:clear-conditional", "Clear cond.", "clear-conditional"),
                     b("act:validate", "Validate", "validate"),
+                    b("act:pivot", "Pivot", "pivot"),
                     b("act:clear-validate", "Clear valid.", "clear-validate"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
@@ -4493,6 +4614,18 @@ fn draw_sheets(
             if dv_violation.is_some() {
                 p.border(r.inflate(-2.0), 9.0, 1.8, pal.danger);
             }
+            // Dynamic-array spill (Leap-25): landed spills get
+            // an accent outline per cell so ghost values read
+            // as one result; an obstructed anchor is danger.
+            if merge.is_none() {
+                if let Some(spill) = app.sheet.spill_at(addr) {
+                    if spill.landed() {
+                        p.border(r.inflate(-1.0), 2.0, 1.2, pal.accent.with_alpha(190));
+                    } else if addr == spill.anchor {
+                        p.border(r.inflate(-2.0), 3.0, 1.8, pal.danger);
+                    }
+                }
+            }
             if merge.is_none() && app.sheet.is_formula(addr) {
                 p.polygon(
                     &[
@@ -4559,7 +4692,14 @@ fn draw_sheets(
             app.hits.push_semantic(
                 r,
                 format!("cell:{}", addr.name()),
-                HitMeta::button(if let Some(v) = &dv_violation {
+                HitMeta::button(if let Some(spill) = app.sheet.spill_at(addr) {
+                    format!(
+                        "Cell {}, {}, {}",
+                        addr.name(),
+                        app.sheet.display(addr),
+                        spill.summary()
+                    )
+                } else if let Some(v) = &dv_violation {
                     format!(
                         "Cell {}, {}, invalid: {}",
                         addr.name(),
@@ -5687,6 +5827,7 @@ fn draw_open_overlay(
         && app.filter_prompt.is_none()
         && app.cf_prompt.is_none()
         && app.dv_prompt.is_none()
+        && app.pivot_prompt.is_none()
         && app.pending_confirm.is_none()
     {
         return;
@@ -5912,6 +6053,65 @@ fn draw_open_overlay(
             card,
             pal,
             &[("act:dv-close", "Cancel"), ("act:dv-confirm", "Add rule")],
+        );
+    } else if let Some((lo, hi, buf)) = app.pivot_prompt.clone() {
+        chrome::heading(
+            text,
+            p,
+            &format!("Pivot builder {}:{}", lo.name(), hi.name()),
+            x,
+            card.y() + 34.0,
+            pal,
+        );
+        for (i, line) in text
+            .wrap(
+                "rows:Region,Product cols:Quarter values:sum:Sales; also calc:Margin=[Revenue]-[Cost], filter:Quarter=Q1|Q2, date:Date=month, sort:value-desc, top:5, percent:grand, grand:off. Enter builds a new Pivot sheet; Esc cancels.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        app.hits.push_semantic(
+            field,
+            "prompt-field",
+            HitMeta::button("Prompt text field").role(ui::Role::TextField),
+        );
+        let shown = if buf.is_empty() {
+            "rows:Region values:sum:Sales".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:pivot-close", "Cancel"),
+                ("act:pivot-confirm", "Build pivot"),
+            ],
         );
     } else if let Some((col, buf)) = app.filter_prompt.clone() {
         chrome::heading(
@@ -7103,6 +7303,69 @@ mod gui_wiring_tests {
             app.extend_selection_to(CellAddr::parse("B3").unwrap());
             app.activate("act:clear-validate");
             assert!(app.sheet.dv_rules.is_empty(), "{}", app.status);
+        }
+    }
+
+    #[test]
+    fn pivot_builder_prompt_builds_new_sheet_all_themes() {
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = OfficeApp::new(kind, AppMode::Sheets, false);
+            app.sheet = Sheet::from_csv(
+                "Data",
+                "Region,Quarter,Sales\nEast,Q1,100\nWest,Q1,50\nEast,Q2,25\n",
+            );
+            app.ribbon_tab = 4;
+            let ids: Vec<&str> = ribbon_groups(AppMode::Sheets, 4)
+                .iter()
+                .flat_map(|g| g.buttons.iter().map(|b| b.id))
+                .collect();
+            assert!(
+                ids.contains(&"act:pivot"),
+                "Data ribbon lacks pivot: {ids:?}"
+            );
+            app.activate("act:pivot");
+            assert!(app.pivot_prompt.is_some(), "{}", app.status);
+            assert!(
+                app.status.contains("Region, Quarter, Sales"),
+                "{}",
+                app.status
+            );
+            // A refused spec keeps the prompt up, builds nothing.
+            app.type_text("rows:Nope values:sum:Sales");
+            app.enter();
+            assert!(app.pivot_prompt.is_some());
+            assert!(app.status.contains("refused"), "{}", app.status);
+            assert!(app.extra_sheets.is_empty());
+            app.escape();
+            assert!(app.pivot_prompt.is_none());
+            app.activate("act:pivot");
+            app.type_text("rows:Region cols:Quarter values:sum:Sales");
+            // Prompt overlay draws in every theme with semantics.
+            let text = Text::load();
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert!(app
+                .hits
+                .entries()
+                .any(|(_, id, _)| id == "act:pivot-confirm"));
+            app.enter();
+            assert!(app.pivot_prompt.is_none(), "{}", app.status);
+            assert_eq!(app.sheet.name, "Pivot");
+            assert_eq!(app.sheet.display(CellAddr::parse("B2").unwrap()), "100");
+            assert_eq!(app.sheet.display(CellAddr::parse("D2").unwrap()), "125");
+            assert_eq!(app.extra_sheets.len(), 1);
+            assert!(app.dirty);
+            // Spill ghost + outline semantics on the source sheet.
+            assert!(app.switch_sheet(0));
+            app.sheet
+                .set(CellAddr::parse("E1").unwrap(), "=SORT(C2:C4)");
+            assert_eq!(app.sheet.display(CellAddr::parse("E3").unwrap()), "100");
+            let mut fb = Framebuffer::new(1280, 820);
+            draw(&mut app, &text, &mut fb, 1280.0, 820.0, 1.0);
+            assert!(app
+                .hits
+                .entries()
+                .any(|(_, id, meta)| { id == "cell:E2" && meta.label.contains("spills") }));
         }
     }
 }

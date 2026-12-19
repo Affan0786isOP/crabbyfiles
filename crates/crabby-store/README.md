@@ -394,10 +394,10 @@ cleared last. `--recover-uninstalls` rolls a pending journal
 forward, or refuses with the journal kept when the installed
 version drifted from the journal (reinstalled meanwhile).
 Superseded versions and staged copies of removed apps are
-kept and counted for the library reclaim decision. The agent
-facade still drives the state machine only (it has no store
-home); GUI batch uninstall and bus registration are still
-owed. Nothing executes an uninstaller binary.
+kept and counted for the library reclaim decision. (Leap-25
+gave the agent facade a store home, below.) GUI batch
+uninstall and bus registration are still owed. Nothing
+executes an uninstaller binary.
 
 ## On-disk batch install execution (Leap-24)
 
@@ -428,10 +428,36 @@ the journal pin, otherwise rolls the unrecorded items back
 (the batch lands whole or not at all), and refuses with the
 journal kept on version drift, a recorded item whose
 artifact no longer verifies, or unknown files in a rollback
-target. The agent facade still drives the state machine only
-(it has no store home); GUI batch install and bus
-registration are still owed. Nothing downloads or executes
-an installer.
+target. GUI batch install and bus registration are still
+owed. Nothing downloads or executes an installer.
+
+## Agent on-disk batch verbs + GUI batch recovery (Leap-25)
+
+`AgentApi::with_store_home` binds the facade to a real store
+home. Four control verbs then run the journaled executors
+under the usual gate/confirmation/audit:
+`install_batch_on_disk` (host-supplied artifact *files*,
+re-hashed against the verified manifest; refuses without a
+home, a verified manifest, or on an expired manifest;
+signed relations always apply, caller relations may only
+add/tighten), `uninstall_batch_on_disk` (no signing key
+needed — it removes, never trusts new bytes), and
+`recover_install_batch_on_disk` / `recover_uninstalls_on_disk`
+(no journal is a clean no-op; drift refuses with the journal
+kept). After each, the in-memory state machine re-syncs from
+persisted state (disk is the truth; transient states do not
+survive). `actions()` reports the missing piece (home /
+manifest / key / confirmation) per verb. Without a home the
+verbs refuse and the in-memory verbs are unaffected.
+
+The GUI now recovers all three journals at startup (single
+install, install batch, uninstall batch) before reading
+state, naming the recovery in the status line. More than
+one pending journal recovers none and keeps all for a human
+decision (executors refuse while another journal is pending,
+so multiples were not written by them). Still owed: GUI
+batch install/uninstall dialogs (artifact picking), bus
+registration.
 
 ## Tests
 

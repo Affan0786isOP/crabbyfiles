@@ -11,9 +11,15 @@
 //!
 //! Honest scope:
 //! - Signing is explicit (`--sign-manifest` /
-//!   `--sign-all-manifests` CLI with a seed file). Backups do
-//!   not auto-sign yet: the daemon/GUI have no key custody story,
-//!   and inventing one silently would be worse than saying so.
+//!   `--sign-all-manifests` CLI with a seed file), or
+//!   configured per job (Leap-25): a jobs-file
+//!   `signing-key-file <path>` line makes every backup of
+//!   that job sign its manifest before the snapshot lands,
+//!   failing the run before ingest when the key file is
+//!   unreadable. `--generate-signing-key <path>` creates a
+//!   seed file (owner-only on Unix, never overwriting).
+//!   There is still no key-rotation UI; rotation is
+//!   generate + re-sign + trust the new key.
 //! - The seed never passes through the agent facade (it would
 //!   land in audit trails); the agent gets a read-only
 //!   verification verb only. Seed files are 64 hex chars, read
@@ -729,4 +735,108 @@ mod tests {
         assert!(!report.ok(true));
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn generate_signing_key_creates_owner_only_and_refuses_overwrite() {
+        let root = tempdir("genkey");
+        let path = root.join("keys").join("seed.txt");
+        let public = generate_signing_key(&path).unwrap();
+        let seed = load_signing_seed(&path).unwrap();
+        assert_eq!(public_key_for_seed(&seed), public);
+        assert_eq!(key_id(&public).len(), 16);
+        // Second generation over the same file refuses and
+        // leaves the original seed untouched.
+        assert!(generate_signing_key(&path).is_err());
+        assert_eq!(load_signing_seed(&path).unwrap(), seed);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "seed file must be owner-only");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn auto_sign_custody_signs_before_landing_and_bad_key_fails_fast() {
+        let root = tempdir("autosign");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "alpha").unwrap();
+        let seed_path = root.join("seed.txt");
+        let public = generate_signing_key(&seed_path).unwrap();
+        let mut job = BackupJob::new("Auto", vec![src.clone()], root.join("dest"));
+        job.signing_key_file = Some(seed_path.clone());
+        let report = run_backup(&job, 1_700_000_000).unwrap();
+        assert_eq!(
+            report.signed_key_id.as_deref(),
+            Some(key_id(&public).as_str())
+        );
+        assert!(report.snapshot_dir.join(SIGNATURE_NAME).is_file());
+        let verdicts = verify_job_signatures(&job, &[public]);
+        assert_eq!(verdicts.trusted, 1);
+        assert!(verdicts.ok(true));
+        // A bad key path fails before any snapshot lands.
+        let mut bad = BackupJob::new("Bad", vec![src], root.join("dest2"));
+        bad.signing_key_file = Some(root.join("missing-seed.txt"));
+        assert!(run_backup(&bad, 1_700_000_000).is_err());
+        assert!(list_snapshots(&bad).is_empty(), "no snapshot on bad key");
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+/// Public key for a signing seed (display/trust lists).
+pub fn public_key_for_seed(seed: &[u8; 32]) -> [u8; 32] {
+    ed25519_public_key(seed)
+}
+
+/// Generate a fresh signing seed file (Leap-25): 32 bytes
+/// from the OS entropy source, written as one hex line,
+/// create-new (an existing file is refused, never
+/// overwritten), owner-only permissions on Unix. Returns
+/// the public key; the seed itself is only in the file.
+/// Non-Unix hosts have no entropy source wired here and
+/// refuse honestly instead of inventing randomness.
+pub fn generate_signing_key(path: &Path) -> Result<[u8; 32]> {
+    #[cfg(unix)]
+    let seed = {
+        let mut seed = [0u8; 32];
+        let mut f = fs::File::open("/dev/urandom")
+            .map_err(|e| BackupError::Invalid(format!("entropy source unavailable: {e}")))?;
+        f.read_exact(&mut seed)
+            .map_err(|e| BackupError::Invalid(format!("entropy read failed: {e}")))?;
+        seed
+    };
+    #[cfg(not(unix))]
+    let seed: [u8; 32] = {
+        let _ = path;
+        return invalid("signing-key generation needs an OS entropy source (Unix /dev/urandom); create a 64-hex seed file with your platform tool instead");
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        BackupError::Invalid(format!(
+            "signing key file {} not created (refusing to overwrite?): {e}",
+            path.display()
+        ))
+    })?;
+    file.write_all(
+        format!(
+            "# Crabby Backup signing seed - keep owner-only, out of the backup destination\n{}\n",
+            hex(&seed)
+        )
+        .as_bytes(),
+    )?;
+    file.sync_all()?;
+    Ok(ed25519_public_key(&seed))
 }

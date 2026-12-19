@@ -27,6 +27,23 @@ version (currently 0.2.0, pre-release; packaging prep on
   fixture evidence only, real-hardware/QEMU recovery proof
   still owed.
 
+### Session input-device activity (2026-12-18)
+- **Opt-in, metadata-only input activity for
+  `crabby-shell session-services`**: new
+  `--activity-input-dir PATH` (e.g. `/dev/input`; strict
+  rc2 args — duplicate/missing/empty value, conflicts
+  with `--touch-activity`) lets the loop count an
+  advancing mtime on an `event<digits>` entry in that
+  directory as user activity, alongside or instead of
+  the `--activity-file` seam (`SysfsProbe::
+  with_input_activity_dir`). The scan is bounded and
+  metadata-only: input devices are never opened and no
+  input events are read, and a missing/unreadable
+  directory counts as no activity. The packaged unit
+  default is unchanged (seam-only, `--dry-run`; the
+  input dir is a drop-in opt-in). Fixture evidence only;
+  live-session proof against real `/dev/input` activity
+  still owed.
 ### Installer recovery surface (2026-12-18)
 - **Interrupted installs are surfaced in the wizard**: new
   `recovery_surface` module probes an install journal

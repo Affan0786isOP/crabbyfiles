@@ -251,10 +251,10 @@ pub use retention::{
 pub mod service;
 pub mod signing;
 pub use signing::{
-    key_id as signing_key_id, load_public_key, load_signature_text, load_signing_seed,
-    parse_hex_32, sign_all_manifests, sign_manifest, signature_path, verify_job_signatures,
-    verify_manifest_signature, verify_signature_text, ManifestSignature, SignatureReport,
-    SignatureVerdict, MAX_TRUSTED_KEYS, SIGNATURE_NAME,
+    generate_signing_key, key_id as signing_key_id, load_public_key, load_signature_text,
+    load_signing_seed, parse_hex_32, public_key_for_seed, sign_all_manifests, sign_manifest,
+    signature_path, verify_job_signatures, verify_manifest_signature, verify_signature_text,
+    ManifestSignature, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS, SIGNATURE_NAME,
 };
 pub mod shared_store;
 pub mod timeline;
@@ -615,6 +615,11 @@ pub struct BackupJob {
     /// dependencies, exclusive group, resource estimates.
     /// Default = no dependencies, unit resources.
     pub orchestration: orchestration::JobOrchestration,
+    /// Auto-signing key custody (Leap-25): when set, every
+    /// backup signs its manifest with this seed file before
+    /// the snapshot lands. The seed never passes through the
+    /// agent facade; the jobs file holds only the path.
+    pub signing_key_file: Option<PathBuf>,
 }
 
 impl BackupJob {
@@ -630,6 +635,7 @@ impl BackupJob {
             enabled: true,
             excludes: vec!["*.tmp".into(), ".DS_Store".into()],
             orchestration: orchestration::JobOrchestration::default(),
+            signing_key_file: None,
         }
     }
 
@@ -2545,6 +2551,10 @@ pub struct RunReport {
     pub skipped_symlinks: usize,
     pub skipped_special: usize,
     pub skipped_excluded: usize,
+    /// Key id of the auto-signing key when the job is
+    /// configured with `signing-key-file` (Leap-25); the
+    /// snapshot's `manifest.sig` was written before landing.
+    pub signed_key_id: Option<String>,
 }
 
 /// Phase of a running backup, reported through
@@ -2613,6 +2623,19 @@ pub fn run_backup_with_progress(
     if !job.enabled {
         return invalid(format!("job {:?} is disabled", job.name));
     }
+    // Auto-sign custody (Leap-25): load the seed before any
+    // ingest so a missing/corrupt key file fails the run
+    // with no snapshot created, never an unsigned snapshot
+    // the operator believes is signed.
+    let signing_seed = match &job.signing_key_file {
+        Some(path) => Some(signing::load_signing_seed(path).map_err(|e| {
+            BackupError::Invalid(format!(
+                "auto-sign key file {} unusable, backup not started: {e}",
+                path.display()
+            ))
+        })?),
+        None => None,
+    };
     // Held across scan, ingest, manifest landing and history:
     // GC/retention/restore/a second backup of this job refuse
     // with the owner named instead of racing the chunk store.
@@ -2831,6 +2854,32 @@ pub fn run_backup_with_progress(
         files: current,
     };
     fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
+    // Sign inside the partial folder so the sidecar lands
+    // atomically with the snapshot rename; a signing failure
+    // removes the partial and records the failure, exactly
+    // like a build failure.
+    let signed_key_id = match &signing_seed {
+        Some(seed) => match signing::sign_manifest(&partial, &job.id, seed, now_unix) {
+            Ok(sig) => Some(signing::key_id(&sig.public_key)),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&partial);
+                let _ = append_history(
+                    &job.job_dir(),
+                    &HistoryEntry {
+                        unix: now_unix,
+                        job_id: job.id.clone(),
+                        event: HistoryEvent::BackupFailed,
+                        snapshot_id: snapshot_id.clone(),
+                        files: 0,
+                        bytes: 0,
+                        message: format!("auto-sign failed: {e}"),
+                    },
+                );
+                return Err(e);
+            }
+        },
+        None => None,
+    };
     let snapshot_dir = snapshots_dir.join(&snapshot_id);
     fs::rename(&partial, &snapshot_dir)?;
 
@@ -2843,7 +2892,10 @@ pub fn run_backup_with_progress(
             snapshot_id: snapshot_id.clone(),
             files: manifest.files.len(),
             bytes: manifest.total_bytes(),
-            message: diff.summary(),
+            message: match &signed_key_id {
+                Some(key) => format!("{}; manifest signed (key {key})", diff.summary()),
+                None => diff.summary(),
+            },
         },
     )?;
 
@@ -2880,6 +2932,7 @@ pub fn run_backup_with_progress(
         skipped_symlinks: scan.skipped_symlinks,
         skipped_special: scan.skipped_special,
         skipped_excluded: scan.skipped_excluded,
+        signed_key_id,
     })
 }
 
@@ -5578,6 +5631,10 @@ pub struct Args {
     pub sign_all_manifests: Option<String>,
     /// `--signing-key-file <path>`: 64-hex-char Ed25519 seed.
     pub signing_key_file: Option<String>,
+    /// `--generate-signing-key <path>`: create a fresh seed
+    /// file (Leap-25, create-new, owner-only on Unix) and
+    /// print its public key; needs no jobs file.
+    pub generate_signing_key: Option<String>,
     /// `--verify-signatures <job-id>`: verify manifest.sig
     /// sidecars + parent chain; exit 1 on invalid/untrusted/
     /// chain break (and on unsigned with --require-signed).
@@ -5817,6 +5874,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--signing-key-file" => {
                 a.signing_key_file = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--signing-key-file needs a seed file path".into())
+                })?);
+            }
+            "--generate-signing-key" => {
+                a.generate_signing_key = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--generate-signing-key needs a seed file path".into())
                 })?);
             }
             "--verify-signatures" => {
@@ -6257,8 +6319,14 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --sign-all-manifests <job-id> --signing-key-file <seed>
                    Write Ed25519 manifest.sig sidecars (seed file:
                    64 hex chars; keep it owner-only and outside
-                   the backup destination). Signing is explicit;
-                   backups do not auto-sign yet
+                   the backup destination). A job with a
+                   signing-key-file line in the jobs file
+                   auto-signs every new snapshot before it lands
+  --generate-signing-key <seed>
+                   Create a fresh Ed25519 seed file (refuses
+                   to overwrite; owner-only on Unix) and print
+                   the public key + key id to trust. Keep the
+                   seed outside the backup destination
   --verify-signatures <job-id> [--trusted-key <64-hex>...]
                    [--trusted-key-file <path>...] [--require-signed]
                    Verify manifest signatures + parent digest
