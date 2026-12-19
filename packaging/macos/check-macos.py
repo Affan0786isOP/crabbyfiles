@@ -87,8 +87,23 @@ def check(cond, msg):
 
 
 def load_plist(path):
-    with open(path, "rb") as fh:
-        return plistlib.load(fh)
+    """Parsed plist dict, or {} after a recorded failure.
+
+    Bounded regular-file read (a fifo Info.plist hung the
+    checker; open() bypassed read_bytes_bounded) and malformed
+    or non-dict plists are a clean FAIL, not a plistlib
+    traceback / .get AttributeError.
+    """
+    try:
+        data = plistlib.loads(read_bytes_bounded(path))
+    except Exception as exc:  # plistlib raises several types
+        check(False, f"{path.name} does not parse as a plist "
+                     f"({type(exc).__name__})")
+        return {}
+    if not isinstance(data, dict):
+        check(False, f"{path.name} plist root is not a dict")
+        return {}
+    return data
 
 
 def main():
@@ -122,14 +137,24 @@ def main():
     check(core.get("LSMinimumSystemVersion") == "11.0",
           "core minimum system version is 11.0")
     doc_types = core.get("CFBundleDocumentTypes", [])
-    check(any("public.folder" in d.get("LSItemContentTypes", [])
+    if not isinstance(doc_types, list):
+        doc_types = []
+    check(any(isinstance(d, dict)
+              and isinstance(d.get("LSItemContentTypes"), list)
+              and "public.folder" in d["LSItemContentTypes"]
               for d in doc_types),
           "core plist declares the folder document type")
     url_types = core.get("CFBundleURLTypes", [])
-    check(any("crabby-share" in u.get("CFBundleURLSchemes", [])
+    if not isinstance(url_types, list):
+        url_types = []
+    check(any(isinstance(u, dict)
+              and isinstance(u.get("CFBundleURLSchemes"), list)
+              and "crabby-share" in u["CFBundleURLSchemes"]
               for u in url_types),
           "core plist declares the crabby-share:// URL scheme")
-    check("_crabby-share._tcp" in core.get("NSBonjourServices", []),
+    bonjour = core.get("NSBonjourServices", [])
+    check(isinstance(bonjour, list)
+          and "_crabby-share._tcp" in bonjour,
           "core plist declares the _crabby-share._tcp Bonjour service")
     check(bool(core.get("NSLocalNetworkUsageDescription")),
           "core plist explains local-network use")
