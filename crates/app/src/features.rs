@@ -4266,6 +4266,9 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.file_tools_key(key) {
+            return Some(false);
+        }
         if self.crumb_overflow_key(key) {
             return Some(false);
         }

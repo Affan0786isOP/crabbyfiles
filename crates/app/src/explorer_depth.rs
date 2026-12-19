@@ -974,6 +974,759 @@ impl App {
     }
 }
 
+// ---- File Tools dialog (split / join / secure erase / attributes) --
+//
+// Chrome over crabby-core `file_tools` + `xattr`: tabbed modal in
+// the same visual language as Tags & Rating (padded card, chips,
+// right-aligned action pair), theme-driven so Light/Dark/Glass all
+// render from the same code. Actions run synchronously like
+// archive compress; results land in the dialog body and the status
+// bar, and the listing reloads after anything that changes files.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileToolsTab {
+    Split,
+    Join,
+    Erase,
+    Attrs,
+}
+
+pub(crate) struct FileToolsDlg {
+    pub paths: Vec<PathBuf>,
+    pub tab: FileToolsTab,
+    /// Index into SPLIT_SIZES.
+    pub split_size: usize,
+    /// 0 = 1 pass, 1 = DoD 3-pass, 2 = 7-pass.
+    pub erase_preset: usize,
+    /// Two-step erase confirmation.
+    pub erase_armed: bool,
+    /// Body lines for the active tab (plan info / results).
+    pub lines: Vec<String>,
+}
+
+const SPLIT_SIZES: [(&str, u64); 5] = [
+    ("10 MB", 10 * 1024 * 1024),
+    ("100 MB", 100 * 1024 * 1024),
+    ("700 MB", 700 * 1024 * 1024),
+    ("1 GB", 1024 * 1024 * 1024),
+    ("4 GB", 4 * 1024 * 1024 * 1024),
+];
+const ERASE_PRESETS: [&str; 3] = ["1 pass", "3 passes (DoD)", "7 passes"];
+
+impl FileToolsDlg {
+    fn rect(w: f32, h: f32) -> Rect {
+        let bw = 640.0f32.min(w - 40.0);
+        let bh = 520.0f32.min(h - 40.0);
+        Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(20.0), bw, bh)
+    }
+    fn tab_rect(r: Rect, i: usize) -> Rect {
+        let tw = (r.width() - 48.0 - 24.0) / 4.0;
+        Rect::new(
+            r.left() + 24.0 + i as f32 * (tw + 8.0),
+            r.top() + 92.0,
+            tw,
+            36.0,
+        )
+    }
+    fn chip_rect(r: Rect, i: usize, count: usize) -> Rect {
+        let tw = (r.width() - 48.0 - (count as f32 - 1.0) * 8.0) / count as f32;
+        Rect::new(
+            r.left() + 24.0 + i as f32 * (tw + 8.0),
+            r.top() + 196.0,
+            tw,
+            34.0,
+        )
+    }
+    fn action_rect(r: Rect) -> Rect {
+        Rect::new(r.right() - 24.0 - 190.0, r.bottom() - 60.0, 190.0, 36.0)
+    }
+    fn secondary_rect(r: Rect) -> Rect {
+        Rect::new(r.left() + 24.0, r.bottom() - 60.0, 170.0, 36.0)
+    }
+    fn close_rect(r: Rect) -> Rect {
+        Rect::new(
+            r.right() - 24.0 - 190.0 - 118.0,
+            r.bottom() - 60.0,
+            110.0,
+            36.0,
+        )
+    }
+    fn tabs() -> [(FileToolsTab, &'static str); 4] {
+        [
+            (FileToolsTab::Split, "tools.split"),
+            (FileToolsTab::Join, "tools.join"),
+            (FileToolsTab::Erase, "tools.erase"),
+            (FileToolsTab::Attrs, "tools.attrs"),
+        ]
+    }
+}
+
+impl App {
+    pub(crate) fn open_file_tools(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.tab().status = i18n::t("tools.select_first");
+            return;
+        }
+        // Land on the tab that matches the selection: a part file
+        // or manifest opens Join, anything else opens Split.
+        let first_name = paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tab = if crabby_core::file_tools::parse_part_name(&first_name).is_some()
+            || crabby_core::file_tools::is_manifest_name(&first_name)
+        {
+            FileToolsTab::Join
+        } else {
+            FileToolsTab::Split
+        };
+        self.file_tools = Some(FileToolsDlg {
+            paths,
+            tab,
+            split_size: 1,
+            erase_preset: 0,
+            erase_armed: false,
+            lines: Vec::new(),
+        });
+        self.refresh_file_tools_lines();
+        self.focus = Focus::None;
+    }
+
+    fn refresh_file_tools_lines(&mut self) {
+        let Some(dlg) = &self.file_tools else { return };
+        let lines = match dlg.tab {
+            FileToolsTab::Split => {
+                let path = &dlg.paths[0];
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut lines = vec![i18n::tf(
+                    "tools.split_hint",
+                    &[("name", &name), ("size", &i18n::fmt_size(size))],
+                )];
+                if dlg.paths.len() > 1 {
+                    lines.push(format!(
+                        "{} item(s) selected; split uses the first file.",
+                        dlg.paths.len()
+                    ));
+                }
+                if let Ok(sizes) = crabby_core::file_tools::plan_split(
+                    size,
+                    crabby_core::file_tools::SplitMode::BySize(SPLIT_SIZES[dlg.split_size].1),
+                ) {
+                    lines.push(format!(
+                        "{} part(s): {} … {}",
+                        sizes.len(),
+                        crabby_core::file_tools::part_name(&name, 0, sizes.len() as u32),
+                        crabby_core::file_tools::part_name(
+                            &name,
+                            sizes.len() as u32 - 1,
+                            sizes.len() as u32
+                        )
+                    ));
+                    lines.push(format!(
+                        "Manifest: {}",
+                        crabby_core::file_tools::manifest_name(&name)
+                    ));
+                }
+                lines
+            }
+            FileToolsTab::Join => {
+                match crabby_core::file_tools::plan_join(
+                    &dlg.paths[0],
+                    &crabby_core::file_tools::JoinOptions::default(),
+                ) {
+                    Ok(plan) => {
+                        let mut lines = vec![
+                            format!(
+                                "{} part(s) → {} ({})",
+                                plan.parts.len(),
+                                plan.original_name,
+                                i18n::fmt_size(plan.total_size)
+                            ),
+                            if plan.manifest.is_some() {
+                                "Hash manifest found: parts and result will be verified."
+                                    .to_string()
+                            } else {
+                                "No manifest: hashes cannot be verified.".to_string()
+                            },
+                        ];
+                        lines.extend(plan.notes.iter().cloned());
+                        lines.extend(plan.problems.iter().map(|p| format!("⚠ {p}")));
+                        lines
+                    }
+                    Err(e) => vec![e.to_string()],
+                }
+            }
+            FileToolsTab::Erase => {
+                let mut lines = vec![i18n::t("tools.erase_hint")];
+                for path in dlg.paths.iter().take(6) {
+                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    lines.push(format!(
+                        "{}  ({})",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        i18n::fmt_size(size)
+                    ));
+                }
+                if dlg.paths.len() > 6 {
+                    lines.push(format!("… and {} more", dlg.paths.len() - 6));
+                }
+                lines.push(crabby_core::file_tools::ERASE_CAVEAT.to_string());
+                lines
+            }
+            FileToolsTab::Attrs => {
+                let mut lines = vec![i18n::t("tools.attrs_hint")];
+                match crabby_core::xattr::os_backend_support() {
+                    Ok(backend) => lines.push(format!("Backend: {backend}")),
+                    Err(why) => lines.push(why.to_string()),
+                }
+                let backend = crabby_core::xattr::OsBackend;
+                match crabby_core::xattr::snapshot(&backend, &dlg.paths[0]) {
+                    Ok(snap) => {
+                        if snap.entries.is_empty() {
+                            lines.push("No extended attributes on this file.".to_string());
+                        }
+                        for entry in snap.entries.iter().take(10) {
+                            lines.push(format!(
+                                "{}  —  {}",
+                                entry.name,
+                                entry
+                                    .interpretation
+                                    .clone()
+                                    .unwrap_or_else(|| entry.display.summary())
+                            ));
+                        }
+                        for (name, why) in &snap.unreadable {
+                            lines.push(format!("⚠ {name}: {why}"));
+                        }
+                    }
+                    Err(e) => lines.push(e.to_string()),
+                }
+                lines
+            }
+        };
+        if let Some(dlg) = &mut self.file_tools {
+            dlg.lines = lines;
+        }
+    }
+
+    fn file_tools_action(&mut self) {
+        let Some(dlg) = &self.file_tools else { return };
+        let (tab, paths, split_size, erase_preset, armed) = (
+            dlg.tab,
+            dlg.paths.clone(),
+            dlg.split_size,
+            dlg.erase_preset,
+            dlg.erase_armed,
+        );
+        let mut progress = |_: u64, _: u64| true;
+        let result: Result<String, String> = match tab {
+            FileToolsTab::Split => crabby_core::file_tools::split_file(
+                &paths[0],
+                &crabby_core::file_tools::SplitOptions {
+                    mode: crabby_core::file_tools::SplitMode::BySize(SPLIT_SIZES[split_size].1),
+                    ..Default::default()
+                },
+                &mut progress,
+            )
+            .map(|r| {
+                format!(
+                    "Split into {} part(s), SHA-256 {}…",
+                    r.parts.len(),
+                    &r.source_sha256_hex[..16]
+                )
+            })
+            .map_err(|e| e.to_string()),
+            FileToolsTab::Join => crabby_core::file_tools::join_file(
+                &paths[0],
+                &crabby_core::file_tools::JoinOptions::default(),
+                &mut progress,
+            )
+            .map(|r| {
+                format!(
+                    "Joined {} part(s) → {} ({}{})",
+                    r.parts_joined,
+                    r.dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    i18n::fmt_size(r.size),
+                    if r.hash_verified {
+                        ", hash verified"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .map_err(|e| e.to_string()),
+            FileToolsTab::Erase => {
+                if !armed {
+                    if let Some(dlg) = &mut self.file_tools {
+                        dlg.erase_armed = true;
+                    }
+                    return;
+                }
+                let options = match erase_preset {
+                    1 => crabby_core::file_tools::EraseOptions::dod3(),
+                    2 => crabby_core::file_tools::EraseOptions::seven_pass(),
+                    _ => crabby_core::file_tools::EraseOptions::default(),
+                };
+                let options = crabby_core::file_tools::EraseOptions {
+                    recursive: true,
+                    ..options
+                };
+                crabby_core::file_tools::secure_erase(&paths, &options, &mut progress)
+                    .map(|r| r.summary())
+                    .map_err(|e| e.to_string())
+            }
+            FileToolsTab::Attrs => {
+                let backend = crabby_core::xattr::OsBackend;
+                let opts = crabby_core::xattr::XattrWriteOptions {
+                    allow_quarantine_removal: false,
+                    allow_foreign_apple: true,
+                };
+                crabby_core::xattr::stamp_checksum(&backend, &paths[0], &opts)
+                    .map(|hex| format!("SHA-256 stamped: {}…", &hex[..16]))
+                    .map_err(|e| e.to_string())
+            }
+        };
+        match result {
+            Ok(summary) => {
+                self.tab().status = i18n::tf("tools.done", &[("summary", &summary)]);
+                if tab == FileToolsTab::Erase {
+                    self.file_tools = None;
+                } else if let Some(dlg) = &mut self.file_tools {
+                    dlg.erase_armed = false;
+                    dlg.lines = vec![summary];
+                }
+                self.reload();
+            }
+            Err(error) => {
+                self.tab().status = i18n::tf("tools.failed", &[("error", &error)]);
+                if let Some(dlg) = &mut self.file_tools {
+                    dlg.erase_armed = false;
+                    dlg.lines = vec![error];
+                }
+            }
+        }
+    }
+
+    /// Secondary Attrs-tab action: verify the checksum stamp, or
+    /// write sidecar tags onto the file as Finder/xdg tags.
+    fn file_tools_secondary(&mut self) {
+        let Some(dlg) = &self.file_tools else { return };
+        if dlg.tab != FileToolsTab::Attrs {
+            return;
+        }
+        let paths = dlg.paths.clone();
+        let backend = crabby_core::xattr::OsBackend;
+        let opts = crabby_core::xattr::XattrWriteOptions {
+            allow_quarantine_removal: false,
+            allow_foreign_apple: true,
+        };
+        // Tags from the sidecar library, written natively so Finder
+        // and Dolphin see them too.
+        let mut add: Vec<crabby_core::xattr::FinderTag> = Vec::new();
+        for path in &paths {
+            if let Some(meta) = self.library.meta(path) {
+                for tag in &meta.tags {
+                    if !add.iter().any(|t| t.name.eq_ignore_ascii_case(tag)) {
+                        add.push(crabby_core::xattr::FinderTag {
+                            name: tag.clone(),
+                            color: crabby_core::xattr::TagColor::None,
+                        });
+                    }
+                }
+            }
+        }
+        let summary = if !add.is_empty() {
+            let reports = crabby_core::xattr::batch_edit_tags(&backend, &paths, &add, &[], &opts);
+            let ok = reports.iter().filter(|r| r.error.is_none()).count();
+            format!("Tags written to {ok}/{} file(s)", reports.len())
+        } else {
+            match crabby_core::xattr::verify_checksum(&backend, &paths[0]) {
+                Ok(crabby_core::xattr::ChecksumVerdict::Match) => {
+                    "SHA-256 stamp matches the file.".to_string()
+                }
+                Ok(crabby_core::xattr::ChecksumVerdict::Mismatch { .. }) => {
+                    "SHA-256 stamp does NOT match — file changed since stamping.".to_string()
+                }
+                Ok(crabby_core::xattr::ChecksumVerdict::NoStamp) => {
+                    "No SHA-256 stamp on this file yet.".to_string()
+                }
+                Ok(crabby_core::xattr::ChecksumVerdict::MalformedStamp(s)) => {
+                    format!("Malformed SHA-256 stamp: {s}")
+                }
+                Err(e) => e.to_string(),
+            }
+        };
+        self.tab().status = summary.clone();
+        if let Some(dlg) = &mut self.file_tools {
+            dlg.lines = vec![summary];
+        }
+    }
+
+    pub(crate) fn draw_file_tools(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(dlg) = &self.file_tools else { return };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let r = FileToolsDlg::rect(w, h);
+        p.shadow(
+            r,
+            8.0,
+            Point::new(0.0, 8.0),
+            24.0,
+            Color::from_argb_u32(0x3800_0000),
+        );
+        p.rounded_rect(r, 8.0, t.dialog_surface());
+        p.border(r, 8.0, 1.0, t.border);
+        text.draw(
+            p,
+            &i18n::t("tools.title"),
+            r.left() + 24.0,
+            r.top() + 44.0,
+            20.0,
+            t.text,
+        );
+        let sub = if dlg.paths.len() == 1 {
+            dlg.paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            i18n::tf(
+                "org.items_selected",
+                &[("count", &i18n::fmt_int(dlg.paths.len() as i64))],
+            )
+        };
+        text.draw(
+            p,
+            &text.fit(&sub, 13.0, r.width() - 48.0),
+            r.left() + 24.0,
+            r.top() + 68.0,
+            13.0,
+            t.text_muted,
+        );
+        // Tabs as chips.
+        for (i, (tab, key)) in FileToolsDlg::tabs().iter().enumerate() {
+            let tr = FileToolsDlg::tab_rect(r, i);
+            let active = dlg.tab == *tab;
+            p.rounded_rect(tr, 6.0, if active { t.accent } else { t.control });
+            if !active {
+                p.border(tr, 6.0, 1.0, t.border);
+            }
+            let label = i18n::t(key);
+            text.draw(
+                p,
+                &text.fit(&label, 13.0, tr.width() - 12.0),
+                tr.center().x - text.width(&text.fit(&label, 13.0, tr.width() - 12.0), 13.0) / 2.0,
+                tr.center().y + 5.0,
+                13.0,
+                if active { t.accent_text } else { t.text },
+            );
+        }
+        // Option chips for Split / Erase.
+        let chips: Vec<(String, bool)> = match dlg.tab {
+            FileToolsTab::Split => SPLIT_SIZES
+                .iter()
+                .enumerate()
+                .map(|(i, (label, _))| (label.to_string(), i == dlg.split_size))
+                .collect(),
+            FileToolsTab::Erase => ERASE_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(i, label)| (label.to_string(), i == dlg.erase_preset))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !chips.is_empty() {
+            text.draw(
+                p,
+                &i18n::t(if dlg.tab == FileToolsTab::Split {
+                    "tools.part_size"
+                } else {
+                    "tools.erase"
+                }),
+                r.left() + 24.0,
+                r.top() + 164.0,
+                11.0,
+                t.text_muted,
+            );
+            for (i, (label, active)) in chips.iter().enumerate() {
+                let cr = FileToolsDlg::chip_rect(r, i, chips.len());
+                p.rounded_rect(cr, 6.0, if *active { t.accent } else { t.control });
+                if !active {
+                    p.border(cr, 6.0, 1.0, t.border);
+                }
+                text.draw(
+                    p,
+                    label,
+                    cr.center().x - text.width(label, 12.5) / 2.0,
+                    cr.center().y + 4.5,
+                    12.5,
+                    if *active { t.accent_text } else { t.text },
+                );
+            }
+        }
+        // Body lines, wrapped by character budget.
+        let body_top = if chips.is_empty() { 152.0 } else { 252.0 };
+        let mut y = r.top() + body_top;
+        for line in &dlg.lines {
+            for wrapped in wrap_line(line, 92) {
+                if y > r.bottom() - 84.0 {
+                    break;
+                }
+                text.draw(
+                    p,
+                    &text.fit(&wrapped, 13.0, r.width() - 48.0),
+                    r.left() + 24.0,
+                    y,
+                    13.0,
+                    t.text,
+                );
+                y += 21.0;
+            }
+        }
+        // Buttons.
+        let action_label = i18n::t(match dlg.tab {
+            FileToolsTab::Split => "tools.split_action",
+            FileToolsTab::Join => "tools.join_action",
+            FileToolsTab::Erase => {
+                if dlg.erase_armed {
+                    "tools.erase_confirm"
+                } else {
+                    "tools.erase_action"
+                }
+            }
+            FileToolsTab::Attrs => "tools.stamp",
+        });
+        let action = FileToolsDlg::action_rect(r);
+        let danger = dlg.tab == FileToolsTab::Erase && dlg.erase_armed;
+        p.rounded_rect(
+            action,
+            6.0,
+            if danger {
+                Color::rgb(220, 38, 38)
+            } else {
+                t.accent
+            },
+        );
+        text.draw(
+            p,
+            &text.fit(&action_label, 13.5, action.width() - 16.0),
+            action.center().x
+                - text.width(&text.fit(&action_label, 13.5, action.width() - 16.0), 13.5) / 2.0,
+            action.center().y + 5.0,
+            13.5,
+            t.accent_text,
+        );
+        let close = FileToolsDlg::close_rect(r);
+        p.rounded_rect(close, 6.0, t.control);
+        p.border(close, 6.0, 1.0, t.border);
+        let close_label = i18n::t("common.close");
+        text.draw(
+            p,
+            &close_label,
+            close.center().x - text.width(&close_label, 13.5) / 2.0,
+            close.center().y + 5.0,
+            13.5,
+            t.text,
+        );
+        if dlg.tab == FileToolsTab::Attrs {
+            let secondary = FileToolsDlg::secondary_rect(r);
+            p.rounded_rect(secondary, 6.0, t.control);
+            p.border(secondary, 6.0, 1.0, t.border);
+            let label = i18n::t("tools.write_tags");
+            text.draw(
+                p,
+                &text.fit(&label, 13.0, secondary.width() - 16.0),
+                secondary.center().x
+                    - text.width(&text.fit(&label, 13.0, secondary.width() - 16.0), 13.0) / 2.0,
+                secondary.center().y + 5.0,
+                13.0,
+                t.text,
+            );
+        }
+    }
+
+    pub(crate) fn file_tools_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.file_tools.is_none() {
+            return false;
+        }
+        let r = FileToolsDlg::rect(w, h);
+        let pt = Point::new(x, y);
+        if FileToolsDlg::action_rect(r).contains(pt) {
+            self.file_tools_action();
+            return true;
+        }
+        if FileToolsDlg::close_rect(r).contains(pt) || !r.contains(pt) {
+            self.file_tools = None;
+            return true;
+        }
+        if FileToolsDlg::secondary_rect(r).contains(pt) {
+            self.file_tools_secondary();
+            return true;
+        }
+        for (i, (tab, _)) in FileToolsDlg::tabs().iter().enumerate() {
+            if FileToolsDlg::tab_rect(r, i).contains(pt) {
+                if let Some(dlg) = &mut self.file_tools {
+                    dlg.tab = *tab;
+                    dlg.erase_armed = false;
+                }
+                self.refresh_file_tools_lines();
+                return true;
+            }
+        }
+        let chip_count = match self.file_tools.as_ref().map(|d| d.tab) {
+            Some(FileToolsTab::Split) => SPLIT_SIZES.len(),
+            Some(FileToolsTab::Erase) => ERASE_PRESETS.len(),
+            _ => 0,
+        };
+        for i in 0..chip_count {
+            if FileToolsDlg::chip_rect(r, i, chip_count).contains(pt) {
+                if let Some(dlg) = &mut self.file_tools {
+                    match dlg.tab {
+                        FileToolsTab::Split => dlg.split_size = i,
+                        FileToolsTab::Erase => {
+                            dlg.erase_preset = i;
+                            dlg.erase_armed = false;
+                        }
+                        _ => {}
+                    }
+                }
+                self.refresh_file_tools_lines();
+                return true;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn file_tools_key(&mut self, key: Key) -> bool {
+        if self.file_tools.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => self.file_tools = None,
+            Key::Enter => self.file_tools_action(),
+            Key::Tab => {
+                if let Some(dlg) = &mut self.file_tools {
+                    dlg.tab = match dlg.tab {
+                        FileToolsTab::Split => FileToolsTab::Join,
+                        FileToolsTab::Join => FileToolsTab::Erase,
+                        FileToolsTab::Erase => FileToolsTab::Attrs,
+                        FileToolsTab::Attrs => FileToolsTab::Split,
+                    };
+                    dlg.erase_armed = false;
+                }
+                self.refresh_file_tools_lines();
+            }
+            Key::Char(c @ '1'..='4') => {
+                let tab = FileToolsDlg::tabs()[(c as u8 - b'1') as usize].0;
+                if let Some(dlg) = &mut self.file_tools {
+                    dlg.tab = tab;
+                    dlg.erase_armed = false;
+                }
+                self.refresh_file_tools_lines();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Open a Windows/macOS saved search or library file as a
+    /// CrabbyFiles collection view. Returns true when handled.
+    pub(crate) fn try_open_saved_search(&mut self, path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let lower = name.to_ascii_lowercase();
+        let is_library = lower.ends_with(".library-ms");
+        if !is_library && !lower.ends_with(".search-ms") && !lower.ends_with(".savedsearch") {
+            return false;
+        }
+        let Ok(data) = std::fs::read(path) else {
+            return false;
+        };
+        if is_library {
+            match crabby_core::saved_search::parse_library_ms(&name, &data) {
+                Ok(lib) => {
+                    let search = crabby_core::saved_search::library_to_saved_search(&lib);
+                    self.library.upsert_collection(search.to_collection());
+                    self.save_library();
+                    self.tab().status = i18n::tf(
+                        "tools.library",
+                        &[
+                            ("name", &lib.name),
+                            ("count", &i18n::fmt_int(lib.locations.len() as i64)),
+                        ],
+                    );
+                    self.open_collection(&search.name, &search.query);
+                }
+                Err(e) => {
+                    self.tab().status = i18n::tf("tools.failed", &[("error", &e)]);
+                }
+            }
+            return true;
+        }
+        match crabby_core::saved_search::parse_saved_search(&name, &data) {
+            Ok(search) => {
+                let unsupported = search.unsupported.len();
+                self.library.upsert_collection(search.to_collection());
+                self.save_library();
+                self.tab().status = if unsupported > 0 {
+                    format!(
+                        "{} {}",
+                        i18n::tf("tools.imported", &[("name", &search.name)]),
+                        i18n::tf(
+                            "tools.import_unsupported",
+                            &[("count", &i18n::fmt_int(unsupported as i64))]
+                        )
+                    )
+                } else {
+                    i18n::tf("tools.imported", &[("name", &search.name)])
+                };
+                self.open_collection(&search.name, &search.query);
+            }
+            Err(e) => {
+                self.tab().status = i18n::tf("tools.failed", &[("error", &e)]);
+            }
+        }
+        true
+    }
+}
+
+/// Greedy word wrap by character budget (dialog body text).
+fn wrap_line(line: &str, budget: usize) -> Vec<String> {
+    if line.chars().count() <= budget {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in line.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + word.chars().count() > budget {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,6 +2050,48 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             {
                 app.poll_thumbs();
                 std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        "file-tools" | "file-tools-attrs" => {
+            // File Tools dialog over the listing: Split tab (or
+            // Attributes) for the first file, seeded with native
+            // Finder/xdg tags + a checksum stamp when the
+            // filesystem supports xattrs, so the Attributes tab
+            // shows real decoded metadata in every theme.
+            if let Some(entry) = (0..app.tab_ref().visible.len())
+                .filter_map(|vi| app.visible_entry(vi).cloned())
+                .find(|e| !e.is_dir)
+            {
+                app.tab().selected = HashSet::from([entry.path.clone()]);
+                let backend = crabby_core::xattr::OsBackend;
+                let opts = crabby_core::xattr::XattrWriteOptions {
+                    allow_quarantine_removal: false,
+                    allow_foreign_apple: true,
+                };
+                let _ = crabby_core::xattr::batch_edit_tags(
+                    &backend,
+                    std::slice::from_ref(&entry.path),
+                    &[
+                        crabby_core::xattr::FinderTag {
+                            name: "Work".into(),
+                            color: crabby_core::xattr::TagColor::Blue,
+                        },
+                        crabby_core::xattr::FinderTag {
+                            name: "Urgent".into(),
+                            color: crabby_core::xattr::TagColor::Red,
+                        },
+                    ],
+                    &[],
+                    &opts,
+                );
+                let _ = crabby_core::xattr::stamp_checksum(&backend, &entry.path, &opts);
+                app.open_file_tools();
+                if scene == "file-tools-attrs" {
+                    if let Some(dlg) = &mut app.file_tools {
+                        dlg.tab = FileToolsTab::Attrs;
+                    }
+                    app.refresh_file_tools_lines();
+                }
             }
         }
         "properties-permissions" => {
