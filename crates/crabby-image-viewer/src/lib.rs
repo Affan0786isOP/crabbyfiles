@@ -26,8 +26,9 @@
 //!   JPEG/PNG/WebP containers.
 //! - [`tools`]: duplicate detection with keeper recommendation,
 //!   batch export and contact sheets (Leap-3 library tools).
-//! - [`tiff`]: baseline TIFF decoding (strips/tiles,
-//!   LZW/PackBits/Deflate, palette/gray/RGB/CMYK, every page of
+//! - [`tiff`]: TIFF/BigTIFF decoding (strips/tiles,
+//!   LZW/PackBits/Deflate/JPEG, predictors 1/2/3,
+//!   palette/gray/RGB/CMYK/YCbCr/CIELAB, every page of
 //!   multi-page files).
 //!
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,

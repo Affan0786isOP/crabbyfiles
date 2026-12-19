@@ -87,7 +87,8 @@
 //!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
 //! dynamic pseudo-classes (`:hover`/`:focus`/`:target`) never
-//! match a static render and pseudo-elements generate no boxes;
+//! match a static render; `::before`/`::after` generate boxes
+//! from string/`attr()` content only;
 //! `@media` unknown features fail the query; WOFF2 webfonts
 //! need Brotli and `local()` faces are
 //! unresolved (WEBFONTS.md); service workers intercept controlled
@@ -95,8 +96,11 @@
 //! and grid are the subset above (no baseline alignment, no grid
 //! areas/named lines, shrink-to-fit is estimated from text),
 //! synchronous fetch. Custom properties have no `@property`
-//! registration and no JS `getComputedStyle`/`style.setProperty`
-//! surface yet, `revert` on a custom property approximates as
+//! registration; the JS CSSOM surface (`getComputedStyle`
+//! incl. `::before`/`::after`, `element.style` declaration
+//! API) reads the real cascade with `!important` tiers, but
+//! only modeled properties serialize. `revert` on a custom
+//! property approximates as
 //! `inherit`, and a substituted value that is invalid for its
 //! property (e.g. `color: var(--length)`) leaves the earlier
 //! cascaded value instead of unsetting. SVG images decode via
@@ -2998,8 +3002,27 @@ pub(crate) fn split_top_level(text: &str, sep: char) -> Vec<&str> {
 pub struct StyleRule {
     pub selector: Selector,
     pub declarations: Vec<(String, String)>,
+    /// `!important` flag per declaration, parallel to
+    /// `declarations` (same length; a short vec reads as
+    /// all-normal for hand-built rules).
+    pub important: Vec<bool>,
     /// `@media` condition guarding this rule, if any.
     pub media: Option<MediaQueryList>,
+}
+
+impl StyleRule {
+    /// Declarations with priorities, in authored order.
+    pub fn declarations_full(&self) -> Vec<Declaration> {
+        self.declarations
+            .iter()
+            .enumerate()
+            .map(|(i, (name, value))| Declaration {
+                name: name.clone(),
+                value: value.clone(),
+                important: self.important.get(i).copied().unwrap_or(false),
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3223,7 +3246,7 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
             // @page/unknown: skipped whole.
             continue;
         } else {
-            let decls = parse_declarations(body);
+            let decls = parse_declarations_full(body);
             if decls.is_empty() {
                 continue;
             }
@@ -3231,7 +3254,11 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
                 if let Some(selector) = parse_selector(one.trim()) {
                     sheet.rules.push(StyleRule {
                         selector,
-                        declarations: decls.clone(),
+                        declarations: decls
+                            .iter()
+                            .map(|d| (d.name.clone(), d.value.clone()))
+                            .collect(),
+                        important: decls.iter().map(|d| d.important).collect(),
                         media: media.clone(),
                     });
                 }
@@ -3266,6 +3293,126 @@ fn parse_import(prelude: &str) -> Option<String> {
 /// engine actually applies. Supports `not`/`and`/`or` and
 /// parenthesized `(property: value)` / `(property)` tests;
 /// `selector(...)` tests parse the selector.
+/// Properties `apply_declarations` understands (keep in
+/// sync). Shared by `@supports` evaluation and the CSSOM
+/// surface: a known-but-unset property reads as "" on
+/// `element.style`, an unknown one as `undefined`, and
+/// `@supports (prop: value)` is true exactly for these
+/// (plus custom properties).
+pub const KNOWN_PROPERTIES: &[&str] = &[
+    "color",
+    "background",
+    "background-color",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "font-family",
+    "text-align",
+    "text-decoration",
+    "line-height",
+    "display",
+    "visibility",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "margin",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "border",
+    "border-width",
+    "border-color",
+    "flex-direction",
+    "flex-wrap",
+    "justify-content",
+    "align-items",
+    "align-self",
+    "align-content",
+    "gap",
+    "row-gap",
+    "column-gap",
+    "flex",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "order",
+    "grid-template-columns",
+    "grid-template-rows",
+    "grid-column",
+    "grid-row",
+    "float",
+    "clear",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "inset",
+    "z-index",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "contain",
+    "contain-intrinsic-size",
+    "contain-intrinsic-width",
+    "contain-intrinsic-height",
+    "flex-flow",
+    "grid-area",
+    "grid-column-end",
+    "grid-row-end",
+    "grid-column-start",
+    "grid-row-start",
+    "grid-template-areas",
+    "grid-auto-flow",
+    "justify-items",
+    "justify-self",
+    "place-items",
+    "place-content",
+    "place-self",
+    "border-top",
+    "border-bottom",
+    "border-radius",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "border-start-start-radius",
+    "border-start-end-radius",
+    "border-end-end-radius",
+    "border-end-start-radius",
+    "animation",
+    "animation-name",
+    "animation-duration",
+    "animation-delay",
+    "animation-timing-function",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+    "transition",
+    "transition-property",
+    "transition-duration",
+    "transition-delay",
+    "transition-timing-function",
+    "opacity",
+    "text-transform",
+    "content",
+    "text-decoration-line",
+];
+
+pub fn is_known_property(name: &str) -> bool {
+    KNOWN_PROPERTIES.contains(&name)
+}
+
 fn supports_condition(cond: &str) -> bool {
     let cond = cond.trim();
     if let Some(inner) = cond.strip_prefix("not ") {
@@ -3319,113 +3466,7 @@ fn supports_condition(cond: &str) -> bool {
     if is_custom_property_name(&property) {
         return true;
     }
-    // Properties apply_declarations understands (keep in sync).
-    const KNOWN: &[&str] = &[
-        "color",
-        "background",
-        "background-color",
-        "font-size",
-        "font-weight",
-        "font-style",
-        "font-family",
-        "text-align",
-        "text-decoration",
-        "line-height",
-        "display",
-        "visibility",
-        "width",
-        "height",
-        "min-width",
-        "max-width",
-        "min-height",
-        "max-height",
-        "margin",
-        "margin-top",
-        "margin-right",
-        "margin-bottom",
-        "margin-left",
-        "padding",
-        "padding-top",
-        "padding-right",
-        "padding-bottom",
-        "padding-left",
-        "border",
-        "border-width",
-        "border-color",
-        "flex-direction",
-        "flex-wrap",
-        "justify-content",
-        "align-items",
-        "align-self",
-        "align-content",
-        "gap",
-        "row-gap",
-        "column-gap",
-        "flex",
-        "flex-grow",
-        "flex-shrink",
-        "flex-basis",
-        "order",
-        "grid-template-columns",
-        "grid-template-rows",
-        "grid-column",
-        "grid-row",
-        "float",
-        "clear",
-        "position",
-        "top",
-        "right",
-        "bottom",
-        "left",
-        "inset",
-        "z-index",
-        "overflow",
-        "overflow-x",
-        "overflow-y",
-        "contain",
-        "contain-intrinsic-size",
-        "contain-intrinsic-width",
-        "contain-intrinsic-height",
-        "flex-flow",
-        "grid-area",
-        "grid-column-end",
-        "grid-row-end",
-        "grid-column-start",
-        "grid-row-start",
-        "grid-template-areas",
-        "grid-auto-flow",
-        "justify-items",
-        "justify-self",
-        "place-items",
-        "place-content",
-        "place-self",
-        "border-top",
-        "border-bottom",
-        "border-radius",
-        "border-top-left-radius",
-        "border-top-right-radius",
-        "border-bottom-right-radius",
-        "border-bottom-left-radius",
-        "border-start-start-radius",
-        "border-start-end-radius",
-        "border-end-end-radius",
-        "border-end-start-radius",
-        "animation",
-        "animation-name",
-        "animation-duration",
-        "animation-delay",
-        "animation-timing-function",
-        "animation-iteration-count",
-        "animation-direction",
-        "animation-fill-mode",
-        "animation-play-state",
-        "transition",
-        "transition-property",
-        "transition-duration",
-        "transition-delay",
-        "transition-timing-function",
-    ];
-    KNOWN.contains(&property.as_str())
+    is_known_property(&property)
 }
 
 /// Functional pseudo-class nesting cap (`:not(:is(:has(...)))`),
@@ -3914,7 +3955,40 @@ fn parse_pseudo(
     }
 }
 
+/// One parsed CSS declaration with its cascade priority.
+/// `parse_declarations` drops the priority for the many
+/// consumers that only need name/value pairs (keyframes,
+/// `@font-face`, ...); the cascade and the CSSOM surface use
+/// this full form so `!important` tiers order correctly
+/// (author normal < inline normal < author important <
+/// inline important).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    pub name: String,
+    pub value: String,
+    pub important: bool,
+}
+
+impl Declaration {
+    /// Serialize as `name: value` plus ` !important` when set
+    /// (no trailing semicolon; callers join).
+    pub fn to_css(&self) -> String {
+        if self.important {
+            format!("{}: {} !important", self.name, self.value)
+        } else {
+            format!("{}: {}", self.name, self.value)
+        }
+    }
+}
+
 pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
+    parse_declarations_full(text)
+        .into_iter()
+        .map(|d| (d.name, d.value))
+        .collect()
+}
+
+pub fn parse_declarations_full(text: &str) -> Vec<Declaration> {
     // Split on ';' at paren depth 0 outside quotes, so
     // url(data:font/woff;base64,...) values survive intact.
     let mut decls: Vec<&str> = Vec::new();
@@ -3964,10 +4038,13 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
             // `!important` / `! important`, any case. A quoted
             // value ending in the literal text keeps it: the
             // suffix check then sees the closing quote first.
+            let mut important = false;
             let lower = value.to_ascii_lowercase();
             if lower.ends_with("!important") {
+                important = true;
                 value = value[..value.len() - "!important".len()].trim_end();
             } else if lower.ends_with("! important") {
+                important = true;
                 value = value[..value.len() - "! important".len()].trim_end();
             }
             // An empty custom property value (`--x:;`) is a
@@ -3975,7 +4052,11 @@ pub fn parse_declarations(text: &str) -> Vec<(String, String)> {
             if name.is_empty() || (value.is_empty() && !name.starts_with("--")) {
                 None
             } else {
-                Some((name, value.to_string()))
+                Some(Declaration {
+                    name,
+                    value: value.to_string(),
+                    important,
+                })
             }
         })
         .collect()
@@ -4676,6 +4757,12 @@ pub struct ComputedStyle {
     pub animations: Vec<crate::css_anim::AnimationSpec>,
     /// Parsed `transition` specs (not inherited).
     pub transitions: Vec<crate::css_anim::TransitionSpec>,
+    /// `visibility: hidden|collapse` (inherited). Layout maps
+    /// it to `display: none` (labeled subset: no box is kept,
+    /// so a child cannot re-show itself); the flag is kept so
+    /// computed-style reads report the authored value instead
+    /// of claiming `visible`.
+    pub visibility_hidden: bool,
 }
 
 impl ComputedStyle {
@@ -4802,6 +4889,7 @@ impl Default for ComputedStyle {
             custom_properties: Vec::new(),
             animations: Vec::new(),
             transitions: Vec::new(),
+            visibility_hidden: false,
         }
     }
 }
@@ -4872,6 +4960,7 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
         line_height: parent.line_height,
         monospace: parent.monospace,
         custom_properties: parent.custom_properties.clone(),
+        visibility_hidden: parent.visibility_hidden,
         ..ComputedStyle::default()
     };
     let tag = el.tag.as_str();
@@ -5831,7 +5920,11 @@ fn restore_unset(style: &mut ComputedStyle, snapshot: &ComputedStyle, name: &str
         }
         "text-align" => style.align = snapshot.align,
         "text-decoration" | "text-decoration-line" => style.underline = snapshot.underline,
-        "display" | "visibility" => style.display = snapshot.display,
+        "display" => style.display = snapshot.display,
+        "visibility" => {
+            style.display = snapshot.display;
+            style.visibility_hidden = snapshot.visibility_hidden;
+        }
         "margin" => {
             style.margin = snapshot.margin;
             style.margin_auto_lr = snapshot.margin_auto_lr;
@@ -6003,6 +6096,12 @@ fn apply_declarations(
         resolve_custom_properties(&mut style.custom_properties, &declared);
     }
     let snapshot = style.clone();
+    // Display value before `visibility: hidden` forced it to
+    // none in this cascade, so a later `visibility: visible`
+    // (higher tier) restores the box instead of leaving the
+    // element gone. An authored `display` declaration after
+    // the visibility one clears this (it wins outright).
+    let mut visibility_forced_display: Option<Display> = None;
     for (name, value) in decls {
         if is_custom_property_name(name) {
             continue;
@@ -6153,12 +6252,24 @@ fn apply_declarations(
                     "grid" | "inline-grid" => Display::Grid,
                     _ => Display::Block,
                 };
+                visibility_forced_display = None;
             }
-            "visibility" => {
-                if v.trim() == "hidden" {
+            "visibility" => match v.trim().to_ascii_lowercase().as_str() {
+                "hidden" | "collapse" => {
+                    if visibility_forced_display.is_none() && style.display != Display::None {
+                        visibility_forced_display = Some(style.display);
+                    }
+                    style.visibility_hidden = true;
                     style.display = Display::None;
                 }
-            }
+                "visible" => {
+                    style.visibility_hidden = false;
+                    if let Some(display) = visibility_forced_display.take() {
+                        style.display = display;
+                    }
+                }
+                _ => {}
+            },
             "margin" => apply_box(
                 &mut style.margin,
                 &mut style.margin_auto_lr,
@@ -6930,7 +7041,7 @@ fn apply_box(box4: &mut [f32; 4], auto_lr: &mut bool, v: &str, font_size: f32) {
 fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> ComputedStyle {
     let el = path.last().unwrap();
     let mut style = ua_style(el, parent);
-    let mut matched: Vec<((u32, u32, u32), usize, &Vec<(String, String)>)> = Vec::new();
+    let mut matched: Vec<((u32, u32, u32), usize, &StyleRule)> = Vec::new();
     let mut order = 0usize;
     for sheet in &doc.stylesheets {
         for rule in &sheet.rules {
@@ -6939,7 +7050,7 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
                 .as_ref()
                 .is_none_or(|media| media.matches(&doc.media_env));
             if media_ok && rule.selector.pseudo_element().is_none() && rule.selector.matches(path) {
-                matched.push((rule.selector.specificity, order, &rule.declarations));
+                matched.push((rule.selector.specificity, order, rule));
             }
             order += 1;
         }
@@ -6948,15 +7059,495 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
     // One cascade-ordered list, applied in a single call so
     // `var()` sees custom properties from every matched rule
     // and the inline style, wherever they were declared.
+    // Order is the cascade tiers, lowest first, because
+    // apply_declarations lets later declarations win:
+    // author normal (specificity, then order), inline
+    // normal, author `!important` (specificity, then
+    // order), inline `!important`. There is no user/UA
+    // `!important` origin in this engine (UA styles are the
+    // base style, not declarations).
+    let inline = el
+        .attr("style")
+        .map(parse_declarations_full)
+        .unwrap_or_default();
     let mut decls: Vec<(String, String)> = Vec::new();
-    for (_, _, rule_decls) in matched {
-        decls.extend(rule_decls.iter().cloned());
-    }
-    if let Some(inline) = el.attr("style") {
-        decls.extend(parse_declarations(inline));
+    for tier_important in [false, true] {
+        for (_, _, rule) in &matched {
+            for decl in rule.declarations_full() {
+                if decl.important == tier_important {
+                    decls.push((decl.name, decl.value));
+                }
+            }
+        }
+        for decl in &inline {
+            if decl.important == tier_important {
+                decls.push((decl.name.clone(), decl.value.clone()));
+            }
+        }
     }
     apply_declarations(&mut style, &decls, &parent.custom_properties);
     style
+}
+
+/// Computed style of the element at a child-index path (the
+/// JS/layout addressing: root is `[]`, each step indexes
+/// `children`, text nodes included), plus its parent's
+/// computed style. Ancestors are cascaded in turn so
+/// inheritance and custom properties are the real ones
+/// layout uses. `None` when the path does not address an
+/// element.
+pub fn computed_style_at(
+    doc: &Document,
+    index_path: &[usize],
+) -> Option<(ComputedStyle, ComputedStyle)> {
+    fn walk<'a>(
+        doc: &Document,
+        el: &'a Element,
+        rest: &[usize],
+        el_path: &mut Vec<&'a Element>,
+        parent: &ComputedStyle,
+    ) -> Option<(ComputedStyle, ComputedStyle)> {
+        el_path.push(el);
+        let style = computed_style(doc, el_path, parent);
+        let out = match rest.split_first() {
+            None => Some((style, parent.clone())),
+            Some((&index, tail)) => match el.children.get(index) {
+                Some(Node::Element(child)) => walk(doc, child, tail, el_path, &style),
+                _ => None,
+            },
+        };
+        el_path.pop();
+        out
+    }
+    walk(
+        doc,
+        &doc.root,
+        index_path,
+        &mut Vec::new(),
+        &ComputedStyle::default(),
+    )
+}
+
+/// Computed style of a detached element (not in the
+/// document): UA defaults for its tag plus its inline style,
+/// no author sheets -- what browsers report for an element
+/// that was never inserted. Parent style is the initial one.
+pub fn computed_style_detached(el: &Element) -> (ComputedStyle, ComputedStyle) {
+    let parent = ComputedStyle::default();
+    let mut style = ua_style(el, &parent);
+    if let Some(inline) = el.attr("style") {
+        let decls: Vec<(String, String)> = parse_declarations_full(inline)
+            .into_iter()
+            .filter(|d| !d.important)
+            .chain(
+                parse_declarations_full(inline)
+                    .into_iter()
+                    .filter(|d| d.important),
+            )
+            .map(|d| (d.name, d.value))
+            .collect();
+        apply_declarations(&mut style, &decls, &parent.custom_properties);
+    }
+    (style, parent)
+}
+
+/// Computed style of an element's `::before`/`::after`
+/// pseudo box at a child-index path, whether or not a
+/// `content` declaration generates a box (browsers report
+/// the style either way). `which` is `"before"`/`"after"`.
+pub fn pseudo_computed_style_at(
+    doc: &Document,
+    index_path: &[usize],
+    which: &str,
+) -> Option<(ComputedStyle, ComputedStyle)> {
+    let pseudo = match which {
+        "before" => PseudoClass::Before,
+        "after" => PseudoClass::After,
+        _ => return None,
+    };
+    // Rebuild the element path for selector matching.
+    let mut el_path: Vec<&Element> = vec![&doc.root];
+    let mut el = &doc.root;
+    for &index in index_path {
+        match el.children.get(index) {
+            Some(Node::Element(child)) => {
+                el = child;
+                el_path.push(child);
+            }
+            _ => return None,
+        }
+    }
+    let (element_style, _) = computed_style_at(doc, index_path)?;
+    Some((
+        pseudo_style(doc, &el_path, &element_style, &pseudo),
+        element_style,
+    ))
+}
+
+/// Serialize a computed style as CSS longhand declarations
+/// for the CSSOM `getComputedStyle` surface. Only properties
+/// the engine actually models are listed (plus custom
+/// properties in scope); a property the engine does not
+/// model is absent rather than reported with a fabricated
+/// initial value, so `getPropertyValue` returns "" for it
+/// exactly as for an unknown property. Lengths are px (the
+/// computed unit here), percentages stay percentages where
+/// the model keeps them unresolved, colors are
+/// `rgb()`/`rgba()`. `parent` is needed to report the
+/// element's own `opacity` (the field stores the inherited
+/// accumulation).
+pub fn serialize_computed_style(
+    style: &ComputedStyle,
+    parent: &ComputedStyle,
+) -> Vec<(String, String)> {
+    fn num(v: f32) -> String {
+        if v == v.trunc() && v.abs() < 1e7 {
+            format!("{}", v as i64)
+        } else {
+            let text = format!("{v:.3}");
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+    }
+    fn px(v: f32) -> String {
+        format!("{}px", num(v))
+    }
+    fn color(c: CssColor) -> String {
+        if c.a == 255 {
+            format!("rgb({}, {}, {})", c.r, c.g, c.b)
+        } else {
+            format!(
+                "rgba({}, {}, {}, {})",
+                c.r,
+                c.g,
+                c.b,
+                num(c.a as f32 / 255.0)
+            )
+        }
+    }
+    fn length_pct(px_v: Option<f32>, pct: Option<f32>) -> String {
+        match (px_v, pct) {
+            (Some(a), Some(b)) => format!("calc({}% + {}px)", num(b), num(a)),
+            (Some(a), None) => px(a),
+            (None, Some(b)) => format!("{}%", num(b)),
+            (None, None) => "auto".into(),
+        }
+    }
+    fn justify(j: Justify) -> &'static str {
+        match j {
+            Justify::Stretch => "normal",
+            Justify::Start => "flex-start",
+            Justify::Center => "center",
+            Justify::End => "flex-end",
+            Justify::SpaceBetween => "space-between",
+            Justify::SpaceAround => "space-around",
+            Justify::SpaceEvenly => "space-evenly",
+        }
+    }
+    fn align_items(a: AlignItems) -> &'static str {
+        match a {
+            AlignItems::Stretch => "stretch",
+            AlignItems::Start => "flex-start",
+            AlignItems::Center => "center",
+            AlignItems::End => "flex-end",
+        }
+    }
+    fn overflow(o: Overflow) -> &'static str {
+        match o {
+            Overflow::Visible => "visible",
+            Overflow::Clip => "clip",
+            Overflow::Hidden => "hidden",
+            Overflow::Auto => "auto",
+            Overflow::Scroll => "scroll",
+        }
+    }
+    fn tracks(tracks: &[TrackSize]) -> String {
+        if tracks.is_empty() {
+            return "none".into();
+        }
+        tracks
+            .iter()
+            .map(|t| match t {
+                TrackSize::Px(v) => px(*v),
+                TrackSize::Pct(v) => format!("{}%", num(*v)),
+                TrackSize::Fr(v) => format!("{}fr", num(*v)),
+                TrackSize::Auto => "auto".into(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    let own_opacity = if parent.opacity > 0.0 {
+        (style.opacity / parent.opacity).clamp(0.0, 1.0)
+    } else {
+        style.opacity
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |name: &str, value: String| out.push((name.to_string(), value));
+    push(
+        "display",
+        match style.display {
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::Flex => "flex",
+            Display::Grid => "grid",
+            Display::None => "none",
+        }
+        .into(),
+    );
+    push(
+        "position",
+        match style.position {
+            Position::Static => "static",
+            Position::Relative => "relative",
+            Position::Absolute => "absolute",
+            Position::Fixed => "fixed",
+            Position::Sticky => "sticky",
+        }
+        .into(),
+    );
+    push(
+        "float",
+        match style.float {
+            FloatSide::None => "none",
+            FloatSide::Left => "left",
+            FloatSide::Right => "right",
+        }
+        .into(),
+    );
+    push(
+        "clear",
+        match style.clear {
+            Clear::None => "none",
+            Clear::Left => "left",
+            Clear::Right => "right",
+            Clear::Both => "both",
+        }
+        .into(),
+    );
+    push(
+        "visibility",
+        if style.visibility_hidden {
+            "hidden".into()
+        } else {
+            "visible".into()
+        },
+    );
+    push("color", color(style.color));
+    push(
+        "background-color",
+        color(style.background.unwrap_or(CssColor {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        })),
+    );
+    push("opacity", num(own_opacity));
+    push("font-size", px(style.font_size));
+    push(
+        "font-family",
+        if style.font_family.is_empty() {
+            if style.monospace {
+                "monospace".into()
+            } else {
+                "sans-serif".into()
+            }
+        } else {
+            style.font_family.join(", ")
+        },
+    );
+    // The model keeps bold as a boolean; 700/400 is the
+    // honest serialization of that, not a recovered weight.
+    push(
+        "font-weight",
+        if style.bold {
+            "700".into()
+        } else {
+            "400".into()
+        },
+    );
+    push(
+        "font-style",
+        if style.italic {
+            "italic".into()
+        } else {
+            "normal".into()
+        },
+    );
+    push(
+        "text-align",
+        match style.align {
+            Align::Left => "left",
+            Align::Center => "center",
+            Align::Right => "right",
+        }
+        .into(),
+    );
+    push(
+        "text-transform",
+        match style.text_transform {
+            TextTransform::None => "none",
+            TextTransform::Uppercase => "uppercase",
+            TextTransform::Lowercase => "lowercase",
+            TextTransform::Capitalize => "capitalize",
+        }
+        .into(),
+    );
+    push(
+        "text-decoration-line",
+        if style.underline {
+            "underline".into()
+        } else {
+            "none".into()
+        },
+    );
+    push("line-height", px(style.line_height * style.font_size));
+    for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+        let margin = if style.margin_auto_lr && (i == 1 || i == 3) {
+            "auto".into()
+        } else {
+            px(style.margin[i])
+        };
+        push(&format!("margin-{side}"), margin);
+        push(&format!("padding-{side}"), px(style.padding[i]));
+    }
+    push("width", length_pct(style.width, style.width_pct));
+    push("height", length_pct(style.height, style.height_pct));
+    push(
+        "min-width",
+        style.min_width.map(px).unwrap_or_else(|| "auto".into()),
+    );
+    push(
+        "min-height",
+        style.min_height.map(px).unwrap_or_else(|| "auto".into()),
+    );
+    push(
+        "max-width",
+        style.max_width.map(px).unwrap_or_else(|| "none".into()),
+    );
+    for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+        push(
+            side,
+            match style.offsets[i] {
+                Some(Offset::Px(v)) => px(v),
+                Some(Offset::Pct(v)) => format!("{}%", num(v)),
+                Some(Offset::Calc { px: a, pct: b }) => {
+                    format!("calc({}% + {}px)", num(b), num(a))
+                }
+                None => "auto".into(),
+            },
+        );
+    }
+    push(
+        "z-index",
+        style
+            .z_index
+            .map(|z| z.to_string())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    push("overflow-x", overflow(style.overflow_x).into());
+    push("overflow-y", overflow(style.overflow_y).into());
+    push("border-top-width", px(style.border_width));
+    push("border-right-width", px(style.border_width));
+    push("border-bottom-width", px(style.border_width));
+    push("border-left-width", px(style.border_width));
+    push(
+        "border-top-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    push(
+        "border-right-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    push(
+        "border-bottom-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    push(
+        "border-left-color",
+        color(style.border_color.unwrap_or(style.color)),
+    );
+    for (i, corner) in [
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (rx, ry) = style.border_radius.corners[i];
+        let fmt = |v: RadiusValue| match v {
+            RadiusValue::Zero => "0px".to_string(),
+            RadiusValue::Px(v) => px(v),
+            RadiusValue::Pct(v) => format!("{}%", num(v)),
+        };
+        push(
+            corner,
+            if rx == ry {
+                fmt(rx)
+            } else {
+                format!("{} {}", fmt(rx), fmt(ry))
+            },
+        );
+    }
+    push(
+        "flex-direction",
+        match style.flex_direction {
+            FlexDirection::Row => "row",
+            FlexDirection::RowReverse => "row-reverse",
+            FlexDirection::Column => "column",
+            FlexDirection::ColumnReverse => "column-reverse",
+        }
+        .into(),
+    );
+    push(
+        "flex-wrap",
+        if style.flex_wrap {
+            "wrap".into()
+        } else {
+            "nowrap".into()
+        },
+    );
+    push("justify-content", justify(style.justify).into());
+    push("align-content", justify(style.align_content).into());
+    push("align-items", align_items(style.align_items).into());
+    push(
+        "align-self",
+        style
+            .align_self
+            .map(|a| align_items(a).to_string())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    push("justify-items", align_items(style.justify_items).into());
+    push(
+        "justify-self",
+        style
+            .justify_self
+            .map(|a| align_items(a).to_string())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    push("row-gap", px(style.gap_row));
+    push("column-gap", px(style.gap_col));
+    push("flex-grow", num(style.flex_grow));
+    push("flex-shrink", num(style.flex_shrink));
+    push(
+        "flex-basis",
+        length_pct(style.flex_basis, style.flex_basis_pct),
+    );
+    push("order", style.order.to_string());
+    push("grid-template-columns", tracks(&style.grid_cols));
+    push("grid-template-rows", tracks(&style.grid_rows));
+    push(
+        "content",
+        style.content.clone().unwrap_or_else(|| "normal".into()),
+    );
+    for (name, value) in &style.custom_properties {
+        // Guaranteed-invalid custom properties serialize as
+        // the empty string in computed style.
+        push(name, value.clone().unwrap_or_default());
+    }
+    out
 }
 
 // ------------------------------------------------------------------
@@ -7346,13 +7937,17 @@ pub(crate) fn apply_animated_values(
 /// concatenated; `none`/`normal`/empty-with-no-string and
 /// `display: none` generate no box). Counters, `url()` and
 /// quote keywords are not modeled and contribute nothing.
-fn pseudo_content(
+/// Computed style of a `::before`/`::after` pseudo box:
+/// inherited properties from the originating element, then
+/// matching pseudo rules in cascade tiers (normal, then
+/// `!important`; specificity/order inside each). Reported
+/// whether or not `content` generates a box.
+fn pseudo_style(
     doc: &Document,
     path: &[&Element],
     element_style: &ComputedStyle,
     which: &PseudoClass,
-) -> Option<(String, ComputedStyle)> {
-    let el = path.last().unwrap();
+) -> ComputedStyle {
     let mut style = ComputedStyle {
         color: element_style.color,
         opacity: element_style.opacity,
@@ -7365,9 +7960,10 @@ fn pseudo_content(
         line_height: element_style.line_height,
         monospace: element_style.monospace,
         custom_properties: element_style.custom_properties.clone(),
+        visibility_hidden: element_style.visibility_hidden,
         ..ComputedStyle::default()
     };
-    let mut matched: Vec<((u32, u32, u32), usize, &Vec<(String, String)>)> = Vec::new();
+    let mut matched: Vec<((u32, u32, u32), usize, &StyleRule)> = Vec::new();
     let mut order = 0usize;
     for sheet in &doc.stylesheets {
         for rule in &sheet.rules {
@@ -7379,20 +7975,34 @@ fn pseudo_content(
                 && rule.selector.pseudo_element().as_ref() == Some(which)
                 && rule.selector.matches(path)
             {
-                matched.push((rule.selector.specificity, order, &rule.declarations));
+                matched.push((rule.selector.specificity, order, rule));
             }
             order += 1;
         }
     }
-    if matched.is_empty() {
-        return None;
-    }
     matched.sort_by_key(|(spec, ord, _)| (*spec, *ord));
     let mut decls: Vec<(String, String)> = Vec::new();
-    for (_, _, rule_decls) in matched {
-        decls.extend(rule_decls.iter().cloned());
+    for tier_important in [false, true] {
+        for (_, _, rule) in &matched {
+            for decl in rule.declarations_full() {
+                if decl.important == tier_important {
+                    decls.push((decl.name, decl.value));
+                }
+            }
+        }
     }
     apply_declarations(&mut style, &decls, &element_style.custom_properties);
+    style
+}
+
+fn pseudo_content(
+    doc: &Document,
+    path: &[&Element],
+    element_style: &ComputedStyle,
+    which: &PseudoClass,
+) -> Option<(String, ComputedStyle)> {
+    let el = path.last().unwrap();
+    let style = pseudo_style(doc, path, element_style, which);
     if style.display == Display::None {
         return None;
     }
@@ -16826,6 +17436,141 @@ mod tests {
         // @supports knows the property now.
         assert!(supports_condition("(contain: layout)"));
         assert!(supports_condition("(contain-intrinsic-size: 10px)"));
+    }
+
+    fn path_of_id(el: &Element, id: &str, path: &mut Vec<usize>) -> bool {
+        if el.attr("id") == Some(id) {
+            return true;
+        }
+        for (index, child) in el.children.iter().enumerate() {
+            if let Node::Element(child_el) = child {
+                path.push(index);
+                if path_of_id(child_el, id, path) {
+                    return true;
+                }
+                path.pop();
+            }
+        }
+        false
+    }
+
+    fn computed_of(doc: &Document, id: &str) -> Vec<(String, String)> {
+        let mut path = Vec::new();
+        assert!(path_of_id(&doc.root, id, &mut path), "no #{id}");
+        let (style, parent) = computed_style_at(doc, &path).unwrap();
+        serialize_computed_style(&style, &parent)
+    }
+
+    fn decl_value<'a>(decls: &'a [(String, String)], name: &str) -> &'a str {
+        decls
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("<absent>")
+    }
+
+    #[test]
+    fn important_cascade_tiers() {
+        // Author !important beats inline normal; inline
+        // !important beats author !important; specificity
+        // orders inside the author-important tier.
+        let doc = parse_html(
+            "<html><head><style>\
+             #a { color: rgb(1, 1, 1) !important; }\
+             p { color: rgb(2, 2, 2) !important; background-color: rgb(3, 3, 3); }\
+             #b { color: rgb(4, 4, 4) !important; }\
+             </style></head><body>\
+             <p id=\"a\" style=\"color: rgb(9, 9, 9)\">a</p>\
+             <p id=\"b\" style=\"color: rgb(8, 8, 8) !important\">b</p>\
+             <p id=\"c\" style=\"background-color: rgb(7, 7, 7)\">c</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(decl_value(&computed_of(&doc, "a"), "color"), "rgb(1, 1, 1)");
+        assert_eq!(decl_value(&computed_of(&doc, "b"), "color"), "rgb(8, 8, 8)");
+        // Inline normal still beats author normal.
+        assert_eq!(
+            decl_value(&computed_of(&doc, "c"), "background-color"),
+            "rgb(7, 7, 7)"
+        );
+        // Author-important custom property wins over inline
+        // normal, and var() sees the winning value.
+        let doc = parse_html(
+            "<html><head><style>\
+             :root { --brand: rgb(1, 2, 3) !important; }\
+             p { color: var(--brand); }\
+             </style></head><body>\
+             <p id=\"a\" style=\"--brand: rgb(9, 9, 9)\">a</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        assert_eq!(decl_value(&decls, "color"), "rgb(1, 2, 3)");
+        assert_eq!(decl_value(&decls, "--brand"), "rgb(1, 2, 3)");
+    }
+
+    #[test]
+    fn computed_style_serialization_and_pseudo() {
+        let doc = parse_html(
+            "<html><head><style>\
+             body { color: rgb(10, 20, 30); font-size: 20px; }\
+             #a { margin: 1px 2px; width: 50%; opacity: 0.5;\
+                  visibility: hidden; }\
+             #a::before { content: \"x\"; color: rgb(1, 1, 1) !important; }\
+             #a::after { color: rgb(2, 2, 2); }\
+             </style></head><body><p id=\"a\">a</p></body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        // Inherited from body, not the old hardcoded defaults.
+        assert_eq!(decl_value(&decls, "color"), "rgb(10, 20, 30)");
+        assert_eq!(decl_value(&decls, "font-size"), "20px");
+        assert_eq!(decl_value(&decls, "display"), "block");
+        assert_eq!(decl_value(&decls, "margin-top"), "1px");
+        assert_eq!(decl_value(&decls, "margin-right"), "2px");
+        assert_eq!(decl_value(&decls, "width"), "50%");
+        assert_eq!(decl_value(&decls, "opacity"), "0.5");
+        assert_eq!(decl_value(&decls, "visibility"), "hidden");
+        // Unmodeled properties are absent, not fabricated.
+        assert_eq!(decl_value(&decls, "transform"), "<absent>");
+
+        let mut path = Vec::new();
+        assert!(path_of_id(&doc.root, "a", &mut path));
+        let (before, parent) = pseudo_computed_style_at(&doc, &path, "before").unwrap();
+        let before = serialize_computed_style(&before, &parent);
+        assert_eq!(decl_value(&before, "content"), "\"x\"");
+        assert_eq!(decl_value(&before, "color"), "rgb(1, 1, 1)");
+        // Pseudo with no content still reports its style.
+        let (after, parent) = pseudo_computed_style_at(&doc, &path, "after").unwrap();
+        let after = serialize_computed_style(&after, &parent);
+        assert_eq!(decl_value(&after, "color"), "rgb(2, 2, 2)");
+        assert_eq!(decl_value(&after, "content"), "normal");
+        assert!(pseudo_computed_style_at(&doc, &path, "marker").is_none());
+        assert!(computed_style_at(&doc, &[99]).is_none());
+    }
+
+    #[test]
+    fn visibility_visible_restores_display() {
+        // A higher-tier visibility:visible undoes the
+        // display:none mapping of an earlier hidden.
+        let doc = parse_html(
+            "<html><head><style>\
+             #a { visibility: hidden; }\
+             #b { visibility: hidden; display: flex; }\
+             </style></head><body>\
+             <p id=\"a\" style=\"visibility: visible\">a</p>\
+             <p id=\"b\">b</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let a = computed_of(&doc, "a");
+        assert_eq!(decl_value(&a, "visibility"), "visible");
+        assert_eq!(decl_value(&a, "display"), "block");
+        // Authored display after hidden wins outright; the
+        // visibility flag still reports hidden.
+        let b = computed_of(&doc, "b");
+        assert_eq!(decl_value(&b, "visibility"), "hidden");
+        assert_eq!(decl_value(&b, "display"), "flex");
     }
 
     #[test]
