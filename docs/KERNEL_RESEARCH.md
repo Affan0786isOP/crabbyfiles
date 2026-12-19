@@ -1,10 +1,16 @@
 # Rust kernel research (Leap 9 — last, never a launch blocker)
 
-Status: research plan only. No Crabby kernel exists, none is being
-written, and nothing in this document is a claim about running code.
-Leap 9 is sequenced last (see `docs/AGENT_DIVISION.md` and
-`docs/ROADMAP.md` Phase 4/5): the distro (Leap 6) runs on the Linux
-kernel meanwhile, and kernel research never blocks launch.
+Status: research plan for the Leap 9 tracks below. Those tracks
+(Redox port, Rust-for-Linux contributions) have no code and make no
+running-code claim. Separately, a quarantined bare-metal research
+prototype does exist in `research/kernel/` (UEFI boot, own
+paging/IDT, PCI probe, ring-3 ELF processes; QEMU/OVMF-verified,
+not shipped, not in CI — see `research/kernel/README.md` for its
+honest status matrix). It is a bring-up experiment, not the Leap 9
+kernel and not a product commitment. Leap 9 is sequenced last (see
+`docs/AGENT_DIVISION.md` and `docs/ROADMAP.md` Phase 4/5): the
+distro (Leap 6) runs on the Linux kernel meanwhile, and kernel
+research never blocks launch.
 
 ## What this is not
 
@@ -369,7 +375,10 @@ Research graduates to engineering only when all of these hold
   (`docs/AGENT_DIVISION.md`). That percentage is plan arithmetic,
   not a measure of kernel readiness.
 - No Redox port exists. No Rust-for-Linux contribution has been
-  made. No kernel code of any kind is in this repository.
+  made. The only kernel code in this repository is the quarantined
+  `research/kernel/` prototype described at the top; it boots
+  under QEMU/OVMF only, is unsigned, and has never run on real
+  hardware.
 - The dated interface inventory above was filled in from the
   codebase on 2026-12-18, and Track A questions 1–4 (Orbital
   contract, scheme-IPC mapping, RedoxFS semantics, device-class

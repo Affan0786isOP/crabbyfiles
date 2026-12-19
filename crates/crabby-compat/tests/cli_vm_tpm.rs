@@ -49,6 +49,13 @@ fn fixture(with_socket: bool) -> Fixture {
         SEQ.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // The swtpm socket parent must not be group/world
+    // accessible (chunk-4 guard); make the fixture dir 0700.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let disk = dir.join("disk.qcow2");
     std::fs::write(&disk, b"fixture").unwrap();
     let registry = dir.join("vms.txt");
