@@ -13,7 +13,9 @@
 //! it (MMIO would be invalid then); we do not switch modes
 //! ourselves — QEMU/OVMF verifies the xAPIC MMIO path.
 
-use crabby_kernel_core::acpi::{parse_rsdp, parse_sdt, xsdt_entry, xsdt_entry_count};
+use crabby_kernel_core::acpi::{
+    parse_fadt, parse_hpet, parse_rsdp, parse_sdt, xsdt_entry, xsdt_entry_count, Fadt, Hpet,
+};
 use crabby_kernel_core::apic::{
     ioapic_redir_entry, lapic_reg, lvt_timer_value, parse_madt, svr_value, timer_divide_value,
     timer_initial_for_hz, MadtInfo, Polarity, Trigger, DEFAULT_IOAPIC_BASE,
@@ -162,6 +164,23 @@ pub fn discover_madt(rsdp_addr: u64) -> Option<MadtInfo> {
     }
     let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
     parse_madt(bytes).ok()
+}
+
+/// Discover the FADT (FACP). Log-only today: the parsed
+/// fields are reported at boot, but nothing drives the fixed
+/// PM registers or reset path yet, and no AML is interpreted.
+pub fn discover_fadt(rsdp_addr: u64) -> Option<Fadt> {
+    let (addr, len) = find_table(rsdp_addr, b"FACP")?;
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    parse_fadt(bytes).ok()
+}
+
+/// Discover the HPET table. Log-only today: operating the
+/// HPET and calibrating against it needs its own rung.
+pub fn discover_hpet(rsdp_addr: u64) -> Option<Hpet> {
+    let (addr, len) = find_table(rsdp_addr, b"HPET")?;
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    parse_hpet(bytes).ok()
 }
 
 /// Remap the legacy 8259 PIC pair to vectors 0x20/0x28 and mask
