@@ -53,6 +53,14 @@
 //! planning and roster expansion, TAI/GPS/NTP and other
 //! alternative time scales, and harmonic tide prediction.
 //!
+//! Leap-8 adds `leap8`: world-calendar conversion (Julian,
+//! Coptic, Ethiopic, tabular Islamic, Hebrew, arithmetic
+//! Jalali, Maya Long Count, sexagenary years), computing-
+//! epoch interchange (FILETIME, .NET ticks, WebKit, Cocoa,
+//! Excel/OLE serials, classic Mac), a quiet-hours alarm
+//! policy, analog hand geometry and SMPTE timecode, and
+//! ISO 8601 interval / repeating-interval expansion.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -64,6 +72,7 @@ pub mod analytics;
 pub mod dst;
 pub mod leap6;
 pub mod leap7;
+pub mod leap8;
 pub mod model;
 pub mod persist;
 pub mod planner;
@@ -169,4 +178,24 @@ pub use leap7::{
     MAX_JETLAG_DAYS, MAX_ROSTER_DAYS, MAX_TIDE_CONSTITUENTS, MAX_TIDE_EXTREMA, MAX_TIMESTAMP_CHARS,
     SIDEREAL_DAY_SECS, SIDEREAL_YEAR_DAYS, TAI_MINUS_GPS_SECS, TIDE_CONSTITUENT_PERIODS,
     TROPICAL_YEAR_DAYS,
+};
+
+pub use leap8::{
+    angle_between_hands_deg, apply_quiet_policy, cocoa_to_unix, convert_calendar,
+    dotnet_ticks_to_unix, epoch_readings, evaluate_quiet, excel_1900_serial_to_unix,
+    excel_1904_serial_to_unix, expand_repeating_interval, filetime_to_unix, format_iso_interval,
+    frames_duration_secs, frames_to_timecode, gregorian_from_mayan, hand_angles_deg,
+    mac_classic_to_unix, mayan_from_gregorian, mirror_time, next_allowed_instant,
+    next_hand_event_secs, next_sexagenary_year, ole_date_to_unix, parse_iso_interval,
+    parse_repeating_interval, parse_timecode, quiet_overlap_minutes, sexagenary_year,
+    snooze_through_quiet, summarize_quiet, swapped_hands_valid, timecode_add_frames,
+    timecode_to_frames, unix_micros_to_secs, unix_millis_to_secs, unix_nanos_to_secs,
+    unix_secs_to_micros, unix_secs_to_millis, unix_secs_to_nanos, unix_to_cocoa,
+    unix_to_dotnet_ticks, unix_to_excel_1900_serial, unix_to_excel_1904_serial, unix_to_filetime,
+    unix_to_mac_classic, unix_to_ole_date, unix_to_webkit_micros, webkit_micros_to_unix,
+    weekday_at, world_calendar, CalendarDate, CalendarKind, EpochReadings, FrameRate, HandEvent,
+    IsoInterval, MayanDate, QuietDecision, QuietOutcome, QuietPolicy, QuietSummary, QuietWindow,
+    RepeatingInterval, SexagenaryYear, Timecode, WorldCalendar, COCOA_EPOCH_UNIX,
+    EXCEL_1900_EPOCH_UNIX, FILETIME_EPOCH_UNIX, MAC_EPOCH_UNIX, MAX_ISO_INTERVAL_CHARS,
+    MAX_QUIET_BATCH, MAX_REPEATING_INTERVALS, MAX_TIMECODE_CHARS, OLE_EPOCH_UNIX,
 };
