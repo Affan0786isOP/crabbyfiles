@@ -359,6 +359,24 @@ pub fn verify_rendered(text: &str) -> bool {
         && sha256_hex(body.as_bytes()) == claimed
 }
 
+/// The sealed digest of a rendered manifest, but only when
+/// the rendering actually verifies ([`verify_rendered`]):
+/// `Some(digest)` for an intact manifest, `None` for a
+/// tampered, truncated or malformed one (including a missing
+/// digest line). Callers binding identity to a presented
+/// manifest must use this rather than scraping the
+/// `digest_sha256=` line themselves, so an edited manifest
+/// can never present the digest it was sealed with before
+/// the edit.
+pub fn rendered_digest(text: &str) -> Option<String> {
+    if !verify_rendered(text) {
+        return None;
+    }
+    let pos = text.rfind("digest_sha256=")?;
+    let claimed = text[pos..].trim().strip_prefix("digest_sha256=")?;
+    Some(claimed.to_string())
+}
+
 // ---------- preflight refusal gate ----------
 
 /// Facts only the privileged helper could establish. The GUI
@@ -513,6 +531,27 @@ mod tests {
         assert!(!verify_rendered(&tampered));
         assert!(!verify_rendered("digest_sha256=00\n"));
         assert!(!verify_rendered(&a.canonical_body()));
+    }
+
+    #[test]
+    fn rendered_digest_only_for_verified_rendered_manifest() {
+        let m = build_manifest(&ready()).unwrap();
+        // Valid rendered manifest round-trips to its digest.
+        assert_eq!(
+            rendered_digest(&m.render_text()),
+            Some(m.digest_hex.clone())
+        );
+        // Tampered body: the claimed digest line is still
+        // present, but it no longer seals the body.
+        let tampered = m.render_text().replace("erase-disk", "alongside");
+        assert_eq!(rendered_digest(&tampered), None);
+        // Missing digest line (canonical body alone).
+        assert_eq!(rendered_digest(&m.canonical_body()), None);
+        // Truncated and malformed renderings yield nothing.
+        let rendered = m.render_text();
+        assert_eq!(rendered_digest(&rendered[..rendered.len() - 10]), None);
+        assert_eq!(rendered_digest("digest_sha256=00\n"), None);
+        assert_eq!(rendered_digest(""), None);
     }
 
     #[test]

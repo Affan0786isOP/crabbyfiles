@@ -39,6 +39,7 @@ use crabby_installer::helper_client::default_helper_path;
 use crabby_installer::journal_placement::{
     canonical_journal_path, discover_journal_path, JournalPlacement, JOURNAL_ENV, STATE_DIR_ENV,
 };
+use crabby_installer::manifest::rendered_digest;
 use crabby_installer::model::{
     derive_username, password_strength, InstallerState, PartitionMode, RootFs, Step, KEYBOARDS,
     LANGUAGES, TIMEZONES,
@@ -47,7 +48,7 @@ use crabby_installer::persistence::{
     check_conf, read_conf_file, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
 };
 use crabby_installer::recovery_surface::{
-    notice_lines, probe_recovery_path, RecoveryKind, RecoveryNotice,
+    notice_lines, probe_recovery_path, probe_recovery_path_reprobed, RecoveryKind, RecoveryNotice,
 };
 use crabby_installer::wizard_run::{
     JobRowState, PassphraseEntry, PassphraseField, PkexecTransport, RunPhase, WizardRun,
@@ -3041,6 +3042,7 @@ struct Args {
     journal_status: Option<String>,
     recovery_journal: Option<String>,
     recovery_notice: Option<String>,
+    recovery_manifest: Option<String>,
     demo: bool,
     probed: bool,
     help: bool,
@@ -3082,6 +3084,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         journal_status: None,
         recovery_journal: None,
         recovery_notice: None,
+        recovery_manifest: None,
         demo: false,
         probed: false,
         help: false,
@@ -3109,6 +3112,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             "--journal-status" => Some("--journal-status"),
             "--recovery-journal" => Some("--recovery-journal"),
             "--recovery-notice" => Some("--recovery-notice"),
+            "--recovery-manifest" => Some("--recovery-manifest"),
             "--write-install-probe-token" => Some("--write-install-probe-token"),
             "--demo" => Some("--demo"),
             "--probed" => Some("--probed"),
@@ -3153,6 +3157,9 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
                 a.recovery_journal = Some(value(&mut it, "--recovery-journal")?)
             }
             "--recovery-notice" => a.recovery_notice = Some(value(&mut it, "--recovery-notice")?),
+            "--recovery-manifest" => {
+                a.recovery_manifest = Some(value(&mut it, "--recovery-manifest")?)
+            }
             "--write-install-probe-token" => {
                 a.install_probe_root = Some(value(&mut it, "--write-install-probe-token")?);
                 a.install_probe_token = Some(value(&mut it, "--write-install-probe-token")?);
@@ -3233,6 +3240,17 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             "--json only applies to --dry-run-plan, --install-manifest, --probe-disks".to_string(),
         );
     }
+    // --recovery-manifest is a modifier, not a mode: it
+    // combines with the GUI launch (like --recovery-journal)
+    // and with --recovery-notice, and conflicts with every
+    // other standalone mode exactly as --recovery-journal
+    // does.
+    if a.recovery_manifest.is_some() && !modes.is_empty() && modes[0] != "--recovery-notice" {
+        return Err(format!(
+            "{} cannot combine with --recovery-manifest (recovery modifier)",
+            modes[0]
+        ));
+    }
     if !modes.is_empty() {
         let gui: Vec<&str> = [
             ("--theme", a.theme.is_some()),
@@ -3310,6 +3328,39 @@ mod cli_tests {
         assert!(parse(&["--recovery-journal", "journal.txt", "--probed"]).is_ok());
         let a = parse(&["--recovery-notice", "journal.txt"]).unwrap();
         assert_eq!(a.recovery_notice.as_deref(), Some("journal.txt"));
+        // --recovery-manifest is a modifier: it combines
+        // with --recovery-notice and with the GUI launch
+        // (alone, with --recovery-journal, and with the
+        // other GUI flags), never standing as a mode.
+        let a = parse(&[
+            "--recovery-notice",
+            "journal.txt",
+            "--recovery-manifest",
+            "manifest.txt",
+        ])
+        .unwrap();
+        assert_eq!(a.recovery_manifest.as_deref(), Some("manifest.txt"));
+        assert!(parse(&["--recovery-manifest", "manifest.txt"]).is_ok());
+        assert!(parse(&[
+            "--recovery-journal",
+            "journal.txt",
+            "--recovery-manifest",
+            "manifest.txt",
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "--recovery-manifest",
+            "manifest.txt",
+            "--render",
+            "o.png",
+            "--step",
+            "welcome",
+            "--theme",
+            "dark",
+            "--demo",
+        ])
+        .is_ok());
+        assert!(parse(&["--recovery-manifest", "manifest.txt", "--probed"]).is_ok());
     }
 
     #[test]
@@ -3349,6 +3400,10 @@ mod cli_tests {
             vec!["--recovery-notice"],
             vec!["--recovery-notice", "--probe-disks"],
             vec!["--recovery-notice", ""],
+            vec!["--recovery-manifest", "a", "--recovery-manifest", "b"],
+            vec!["--recovery-manifest"],
+            vec!["--recovery-manifest", "--recovery-notice", "j"],
+            vec!["--recovery-manifest", ""],
         ] {
             assert!(parse(&v).is_err(), "{v:?}");
         }
@@ -3418,6 +3473,37 @@ mod cli_tests {
             // modes refuse it like --theme.
             vec!["--journal-status", "j", "--recovery-journal", "k"],
             vec!["--probe-disks", "--recovery-journal", "k"],
+            // --recovery-manifest conflicts with every
+            // standalone mode except --recovery-notice,
+            // mirroring --recovery-journal's rows.
+            vec!["--journal-status", "j", "--recovery-manifest", "m"],
+            vec!["--probe-disks", "--recovery-manifest", "m"],
+            vec!["--dry-run-plan", "--recovery-manifest", "m"],
+            vec!["--first-boot-plan", "--recovery-manifest", "m"],
+            vec!["--install-manifest", "--recovery-manifest", "m"],
+            vec![
+                "--recovery-notice",
+                "j",
+                "--recovery-manifest",
+                "m",
+                "--json",
+            ],
+            vec![
+                "--recovery-notice",
+                "j",
+                "--recovery-manifest",
+                "m",
+                "--theme",
+                "dark",
+            ],
+            vec![
+                "--recovery-notice",
+                "j",
+                "--recovery-manifest",
+                "m",
+                "--recovery-journal",
+                "k",
+            ],
         ] {
             assert!(parse(&v).is_err(), "{v:?}");
         }
@@ -3489,6 +3575,78 @@ mod cli_tests {
         assert!(super::HELP.contains("/var/lib/crabby-installer/install-journal.txt"));
         assert!(super::HELP.contains("tmpfs"));
     }
+
+    #[test]
+    fn recovery_manifest_read_is_bounded_and_verified() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-recovery-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A sealed manifest (the --install-manifest render)
+        // presents its digest.
+        let mut state = super::InstallerState::demo();
+        state.erase_acknowledged = true;
+        let manifest = crabby_installer::build_manifest(&state).unwrap();
+        let good = dir.join("manifest.txt");
+        std::fs::write(&good, manifest.render_text()).unwrap();
+        assert_eq!(
+            super::read_recovery_manifest_digest(good.to_str().unwrap()),
+            Ok(manifest.digest_hex.clone())
+        );
+        // Tampered body: the digest no longer seals it.
+        let bad = dir.join("tampered.txt");
+        std::fs::write(
+            &bad,
+            manifest.render_text().replace("erase-disk", "alongside"),
+        )
+        .unwrap();
+        assert!(super::read_recovery_manifest_digest(bad.to_str().unwrap()).is_err());
+        // Missing, non-regular, oversized and non-UTF-8
+        // presentations all refuse.
+        assert!(
+            super::read_recovery_manifest_digest(dir.join("missing.txt").to_str().unwrap())
+                .is_err()
+        );
+        assert!(super::read_recovery_manifest_digest(dir.to_str().unwrap()).is_err());
+        let big = dir.join("big.txt");
+        std::fs::write(
+            &big,
+            vec![b'x'; (super::RECOVERY_MANIFEST_CAP + 1) as usize],
+        )
+        .unwrap();
+        assert!(super::read_recovery_manifest_digest(big.to_str().unwrap()).is_err());
+        let bin = dir.join("bin.txt");
+        std::fs::write(&bin, [0xff, 0xfe]).unwrap();
+        assert!(super::read_recovery_manifest_digest(bin.to_str().unwrap()).is_err());
+        // A symlink to a sealed manifest is refused, never
+        // followed; a fifo refuses instead of blocking.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            assert!(super::read_recovery_manifest_digest(link.to_str().unwrap()).is_err());
+            let fifo = dir.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(super::read_recovery_manifest_digest(fifo.to_str().unwrap()).is_err());
+        }
+        // No manifest named is Ok(None), not an error.
+        assert_eq!(super::recovery_manifest_digest(None), Ok(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_manifest_refusal_notice_disables_actions() {
+        let notice = super::recovery_manifest_refused_notice("boom", None);
+        assert_eq!(notice.kind, super::RecoveryKind::CorruptRefused);
+        assert!(!notice.resume_enabled);
+        assert!(!notice.start_over_enabled);
+        assert!(!notice.identity_verified);
+        assert!(notice.lines.join("\n").contains("boom"));
+    }
 }
 
 const HELP: &str = "\
@@ -3496,6 +3654,7 @@ Crabby Installer — Calamares-style installer prototype + first-boot wizard
 
 Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
                         [--render out.png] [--recovery-journal PATH]
+                        [--recovery-manifest PATH]
        crabby-installer --first-boot [--fb-step <step>] [--render out.png]
        crabby-installer --dry-run-plan [--json]
        crabby-installer --persistence-plan
@@ -3517,11 +3676,16 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
                         journal: recorded plan/target/job phases
                         plus recovery verdict; writes nothing)
        crabby-installer --recovery-notice PATH
+                        [--recovery-manifest PATH]
                         (read-only recovery notice for an
                         interrupted-install journal: headline,
-                        progress and Resume/Start-over verdict;
+                        progress and Resume/Start-over verdict,
+                        with disk identity re-probed live and,
+                        when a manifest is presented, its sealed
+                        digest checked against the journal;
                         writes nothing; exit 1 if the journal
-                        is corrupt and recovery is refused)
+                        is corrupt, or the presented manifest
+                        cannot be read or verified)
        --recovery-journal PATH (GUI modifier: probe that install
                         journal at launch and show its recovery
                         notice on the Welcome step; notice only,
@@ -3531,6 +3695,13 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
                         journal below; a missing journal shows
                         no notice, and renders never probe the
                         canonical journal)
+                        resume execution stays gate-refused)
+       --recovery-manifest PATH (modifier for --recovery-notice
+                        and the installer GUI: present the sealed
+                        install manifest so its digest can verify
+                        the journal identity; an unreadable or
+                        unverifiable manifest is refused, never
+                        silently ignored)
        crabby-installer --sandbox-image IMG --sandbox-digest HEX
                         (apply sealed demo plan layout to a pre-sized regular
                         file only; inert metadata, devices/symlinks refused)
@@ -4245,17 +4416,174 @@ fn run_journal_status_cli(path: &str) -> i32 {
     0
 }
 
+/// Cap for a presented recovery manifest, matching the
+/// crate's 1 MiB bookkeeping-text cap (`MAX_TEXT_FILE_BYTES`
+/// in lib.rs, which is crate-private, so the bin restates
+/// it): a sealed manifest is a few KiB of canonical text,
+/// and anything larger is not a file this crate wrote.
+const RECOVERY_MANIFEST_CAP: u64 = 1_048_576;
+
+/// Read the operator-presented recovery manifest at `path`
+/// and return the digest that seals it. The read is a
+/// bounded regular-file read: a symlink, fifo or other
+/// non-regular file is refused (never followed or blocked
+/// on), oversize is proven by reading cap+1 bytes rather
+/// than trusting metadata, and the text must verify via
+/// [`rendered_digest`] — `None` there means the digest
+/// line does not seal the body, so the presented manifest
+/// proves nothing about identity and is refused rather
+/// than silently ignored.
+fn read_recovery_manifest_digest(path: &str) -> Result<String, String> {
+    use std::io::Read;
+    let path = std::path::Path::new(path);
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+            return Err(format!(
+                "{} is not a regular file; refusing symlinked/non-regular manifest",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK so a fifo swapped in after the stat
+        // cannot block the open; O_NOFOLLOW so a symlink
+        // swapped in after the stat is refused by the open
+        // itself, not followed.
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o4000 | 0o400000;
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0004 | 0x0100;
+        opts.custom_flags(FLAGS);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut buf = Vec::new();
+    file.take(RECOVERY_MANIFEST_CAP + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if buf.len() as u64 > RECOVERY_MANIFEST_CAP {
+        return Err(format!(
+            "{} is larger than {RECOVERY_MANIFEST_CAP} bytes; refusing",
+            path.display()
+        ));
+    }
+    let text =
+        String::from_utf8(buf).map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+    rendered_digest(&text).ok_or_else(|| {
+        format!(
+            "{}: digest does not seal the manifest body; presented manifest              could not be verified",
+            path.display()
+        )
+    })
+}
+
+/// Resolve the `--recovery-manifest` modifier to the digest
+/// it presents: `Ok(None)` when the operator named no
+/// manifest (identity then rests on the live disk re-probe
+/// alone), `Err` when they named one that cannot be read
+/// or verified — never a silent downgrade to unverified,
+/// which could hide an identity failure.
+fn recovery_manifest_digest(path: Option<&str>) -> Result<Option<String>, String> {
+    match path {
+        None => Ok(None),
+        Some(path) => read_recovery_manifest_digest(path).map(Some),
+    }
+}
+
+/// Live disks for the recovery identity re-probe, via the
+/// same read-only probe `--probe-disks` reports. An
+/// unavailable probe yields an empty vec, which the
+/// re-probe treats as target-not-present, never as a match.
+fn live_disks() -> Vec<crabby_installer::model::Disk> {
+    crabby_installer::probe::probe_live_system()
+        .disks
+        .into_iter()
+        .map(|probed| probed.disk)
+        .collect()
+}
+
+/// Corrupt-style refusal notice for a presented recovery
+/// manifest that could not be read or verified at GUI
+/// launch. The operator explicitly named the manifest, so
+/// its failure must surface on the Welcome banner with
+/// resume and start-over disabled — falling back to the
+/// unverified probe would hide exactly the identity
+/// failure the manifest was presented to check. The
+/// journal's own unverified notice lines are appended when
+/// there is one, so no recorded state is hidden either.
+fn recovery_manifest_refused_notice(
+    error: &str,
+    journal_notice: Option<RecoveryNotice>,
+) -> RecoveryNotice {
+    let mut lines = vec![
+        format!("The presented recovery manifest could not be verified: {error}"),
+        "An explicitly presented manifest is never silently ignored; it may          be the identity check that would refuse a swapped disk."
+            .to_string(),
+        "Resume and start-over stay disabled until a human inspects the manifest."
+            .to_string(),
+    ];
+    if let Some(notice) = journal_notice {
+        lines.push(format!(
+            "Journal notice (identity unverified): {}",
+            notice.headline
+        ));
+        lines.extend(notice.lines);
+    } else {
+        lines.push(
+            "This notice only reports the recorded journal state; nothing has been run."
+                .to_string(),
+        );
+    }
+    RecoveryNotice {
+        kind: RecoveryKind::CorruptRefused,
+        headline: "Presented recovery manifest is unverifiable; recovery refused".to_string(),
+        lines,
+        resume_enabled: false,
+        start_over_enabled: false,
+        jobs_done: 0,
+        jobs_total: 0,
+        resume_module: None,
+        identity_verified: false,
+    }
+}
+
 /// Read-only recovery notice for the install journal at
 /// `path` (`recovery_surface` module): print the same
-/// notice the Welcome banner shows, one line per line.
-/// Nothing is written, probed beyond the journal file, or
-/// resumed. Exit codes: 0 no journal there (nothing to
-/// recover) or a notice was printed, 1 the journal is
-/// corrupt and recovery is refused. Usage errors never
-/// reach here — the strict parser refuses them with rc2
-/// in `main`.
-fn run_recovery_notice_cli(path: &str) -> i32 {
-    match probe_recovery_path(std::path::Path::new(path)) {
+/// notice the Welcome banner shows, one line per line,
+/// with disk identity re-probed live and, when
+/// `manifest` names a presented sealed manifest, its
+/// digest checked against the journal. Nothing is
+/// written or resumed. Exit codes: 0 no journal there
+/// (nothing to recover) or a notice was printed, 1 the
+/// journal is corrupt and recovery is refused, or the
+/// presented manifest could not be read or verified (no
+/// notice is printed then — the operator named it, and
+/// silently ignoring it could hide an identity failure).
+/// Usage errors never reach here — the strict parser
+/// refuses them with rc2 in `main`.
+fn run_recovery_notice_cli(path: &str, manifest: Option<&str>) -> i32 {
+    let digest = match recovery_manifest_digest(manifest) {
+        Ok(digest) => digest,
+        Err(e) => {
+            eprintln!("crabby-installer: recovery-manifest: {e}");
+            return 1;
+        }
+    };
+    match probe_recovery_path_reprobed(std::path::Path::new(path), &live_disks(), digest) {
         None => {
             println!("no install journal at {path}; nothing to recover");
             0
@@ -4340,7 +4668,10 @@ fn main() {
         std::process::exit(run_journal_status_cli(path));
     }
     if let Some(path) = &args.recovery_notice {
-        std::process::exit(run_recovery_notice_cli(path));
+        std::process::exit(run_recovery_notice_cli(
+            path,
+            args.recovery_manifest.as_deref(),
+        ));
     }
     if args.dry_run_plan {
         let mut state = InstallerState::demo();
@@ -4578,12 +4909,18 @@ fn main() {
     // Recovery notice: probe the discovered install journal
     // (flag beats CRABBY_INSTALL_JOURNAL beats the canonical
     // state-dir journal) once at launch so the Welcome step
-    // can banner an interrupted install. Installer mode
-    // only; first-boot never shows it, and renders never
-    // probe the canonical journal (deterministic screenshots).
-    // A misconfigured path is a usage error (rc2), a missing
-    // journal — canonical included — simply means nothing to
-    // recover and shows no notice.
+    // can banner an interrupted install, with disk identity
+    // re-probed live and the digest of a presented
+    // --recovery-manifest checked against the journal, so
+    // the banner can show verified identity or a swapped-disk
+    // mismatch. Installer mode only; first-boot never shows
+    // it, and renders never probe the canonical journal
+    // (deterministic screenshots). A misconfigured path is a
+    // usage error (rc2), a missing journal — canonical
+    // included — simply means nothing to recover, and a
+    // presented manifest that cannot be read or verified
+    // surfaces as a corrupt-style refusal notice (never a
+    // silent fallback to the unverified probe).
     if mode == GuiMode::Installer {
         let env_journal = std::env::var(JOURNAL_ENV).ok();
         let env_state_dir = std::env::var(STATE_DIR_ENV).ok();
@@ -4593,8 +4930,22 @@ fn main() {
             env_state_dir.as_deref(),
             rendering,
         ) {
-            Ok(Some(placement)) => app.recovery = probe_recovery_path(&placement.path),
-            Ok(None) => {}
+            Ok(placement) => {
+                let journal_path = placement.map(|p| p.path);
+                match recovery_manifest_digest(args.recovery_manifest.as_deref()) {
+                    Ok(digest) => {
+                        if let Some(path) = &journal_path {
+                            app.recovery =
+                                probe_recovery_path_reprobed(path, &live_disks(), digest);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("crabby-installer: recovery-manifest: {e}");
+                        let journal_notice = journal_path.as_deref().and_then(probe_recovery_path);
+                        app.recovery = Some(recovery_manifest_refused_notice(&e, journal_notice));
+                    }
+                }
+            }
             Err(e) => {
                 eprintln!("crabby-installer: {e}");
                 std::process::exit(2);

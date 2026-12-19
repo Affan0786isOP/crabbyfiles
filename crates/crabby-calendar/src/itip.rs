@@ -90,7 +90,11 @@ impl ItipMethod {
         }
     }
     /// Methods the proposal planner can turn into store
-    /// proposals (the direct `apply_itip` path handles all).
+    /// proposals. All eight RFC 5546 methods are planned:
+    /// COUNTER/DECLINECOUNTER/REFRESH joined the planner
+    /// (they were previously reported `Unsupported` there
+    /// even though the direct `apply_itip` path handled
+    /// them), so no known method is left unplanned.
     pub fn is_supported(self) -> bool {
         matches!(
             self,
@@ -99,6 +103,9 @@ impl ItipMethod {
                 | ItipMethod::Reply
                 | ItipMethod::Add
                 | ItipMethod::Cancel
+                | ItipMethod::Refresh
+                | ItipMethod::Counter
+                | ItipMethod::DeclineCounter
         )
     }
     /// Does this method expect the recipient to answer?
@@ -889,7 +896,23 @@ pub enum ProposalKind {
     /// Same SEQUENCE but different content, or an authority
     /// problem: a human must look before anything changes.
     NeedsReview,
-    /// Method we do not process (COUNTER, REFRESH, ...).
+    /// An attendee counter-proposed new details
+    /// (METHOD:COUNTER). Confirming accepts the proposal:
+    /// the local event moves and SEQUENCE bumps. Declining
+    /// is a separate DECLINECOUNTER draft
+    /// (`build_proposal_reply`); nothing is sent either way.
+    CounterProposal,
+    /// The organizer declined our counter-proposal
+    /// (METHOD:DECLINECOUNTER). Confirming only
+    /// acknowledges it; the local event is unchanged.
+    CounterDeclined,
+    /// An attendee asked for the current copy
+    /// (METHOD:REFRESH). Confirming acknowledges the
+    /// request; the answer is a REQUEST draft built by
+    /// `build_proposal_reply`, never auto-sent.
+    RefreshRequest,
+    /// Method we do not process. No RFC 5546 method maps
+    /// here any more; kept for future/unknown methods.
     Unsupported,
 }
 
@@ -904,6 +927,11 @@ pub struct ItipProposal {
     pub incoming: Option<Event>,
     /// For AttendeeReply: who replied and how.
     pub reply: Option<(Attendee, PartStat)>,
+    /// For CounterProposal: the proposing attendee; for
+    /// RefreshRequest: the requesting attendee; for
+    /// CounterDeclined: the organizer who declined.
+    /// Normalized address, when it could be identified.
+    pub counterparty: Option<String>,
     pub incoming_sequence: u32,
     pub local_sequence: Option<u32>,
 }
@@ -995,6 +1023,7 @@ pub fn plan_itip(
             summary,
             incoming: Some(incoming.clone()),
             reply: None,
+            counterparty: None,
             incoming_sequence: incoming.sequence,
             local_sequence: local.map(|e| e.sequence),
         };
@@ -1215,7 +1244,215 @@ pub fn plan_itip(
                     }
                 }
             }
-            _ => unreachable!("unsupported methods handled above"),
+            ItipMethod::Counter | ItipMethod::DeclineCounter | ItipMethod::Refresh => {
+                // Counter/refresh flow attendee -> organizer;
+                // decline-counter flows organizer -> proposer.
+                // Authority is checked the same way as REPLY:
+                // a known sender who is not who the document
+                // claims is NeedsReview, never trusted.
+                let Some(local_event) = local else {
+                    proposals.push(base(
+                        ProposalKind::NeedsReview,
+                        vec![format!(
+                            "{} for an event that is not in the local store; nothing to act on",
+                            method.ics_name()
+                        )],
+                    ));
+                    continue;
+                };
+                if incoming.sequence < local_event.sequence {
+                    proposals.push(base(
+                        ProposalKind::Stale,
+                        vec![format!(
+                            "{} SEQUENCE {} is older than local {}; ignored",
+                            method.ics_name(),
+                            incoming.sequence,
+                            local_event.sequence
+                        )],
+                    ));
+                    continue;
+                }
+                let organizer = if local_event.organizer.is_empty() {
+                    incoming.organizer.clone()
+                } else {
+                    local_event.organizer.clone()
+                };
+                let organizer_is_self = !organizer.is_empty()
+                    && self_addresses.iter().any(|me| same_person(me, &organizer));
+                // Who the document says is acting: the first
+                // attendee line (proposer/requester), falling
+                // back to the parsed attendee list.
+                let claimed_actor = message
+                    .attendees_for(&uid)
+                    .first()
+                    .map(|a| normalize_addr(&a.address))
+                    .or_else(|| incoming.attendees.first().map(|a| normalize_addr(a)));
+                match method {
+                    ItipMethod::Counter | ItipMethod::Refresh => {
+                        if !self_addresses.is_empty() && !organizer.is_empty() && !organizer_is_self
+                        {
+                            proposals.push(base(
+                                ProposalKind::NeedsReview,
+                                vec![format!(
+                                    "{} received but the organizer is {}; only the organizer answers it",
+                                    method.ics_name(),
+                                    organizer
+                                )],
+                            ));
+                            continue;
+                        }
+                        if let (Some(from), Some(claimed)) = (sender, claimed_actor.as_deref()) {
+                            if !same_person(from, claimed) {
+                                proposals.push(base(
+                                    ProposalKind::NeedsReview,
+                                    vec![format!(
+                                        "{} claims {claimed} is acting but the sender is {from}; not trusted",
+                                        method.ics_name()
+                                    )],
+                                ));
+                                continue;
+                            }
+                        }
+                        let actor = sender.map(normalize_addr).or_else(|| claimed_actor.clone());
+                        if let Some(actor) = &actor {
+                            if !local_event.attendees.iter().any(|a| same_person(a, actor)) {
+                                proposals.push(base(
+                                    ProposalKind::NeedsReview,
+                                    vec![format!(
+                                        "{actor} sent {} but is not on the local attendee list",
+                                        method.ics_name()
+                                    )],
+                                ));
+                                continue;
+                            }
+                        }
+                        if method == ItipMethod::Refresh {
+                            let mut summary = vec![format!(
+                                "{} asked for the current copy; confirming acknowledges it and the answer is a REQUEST draft for review, never auto-sent",
+                                actor.as_deref().unwrap_or("an attendee")
+                            )];
+                            if incoming.sequence > local_event.sequence {
+                                summary.push(format!(
+                                    "requester references SEQUENCE {}, newer than local {}; check for a missed update before answering",
+                                    incoming.sequence, local_event.sequence
+                                ));
+                            }
+                            let mut p = base(ProposalKind::RefreshRequest, summary);
+                            p.counterparty = actor;
+                            proposals.push(p);
+                        } else {
+                            // The COUNTER attendee list carries
+                            // only the proposer, so compare the
+                            // fields a counter can actually
+                            // propose instead of `event_changes`.
+                            let mut changes = Vec::new();
+                            if local_event.title != incoming.title {
+                                changes.push(format!(
+                                    "title: {:?} -> {:?}",
+                                    local_event.title, incoming.title
+                                ));
+                            }
+                            if local_event.start != incoming.start
+                                || local_event.end != incoming.end
+                            {
+                                changes.push(format!(
+                                    "time: {}..{} -> {}..{}",
+                                    fmt_dt(local_event.start),
+                                    fmt_dt(local_event.end),
+                                    fmt_dt(incoming.start),
+                                    fmt_dt(incoming.end)
+                                ));
+                            }
+                            if local_event.location != incoming.location {
+                                changes.push(format!(
+                                    "location: {:?} -> {:?}",
+                                    local_event.location, incoming.location
+                                ));
+                            }
+                            if local_event.description != incoming.description {
+                                changes.push("description/comment changed".into());
+                            }
+                            if local_event.recurrence != incoming.recurrence {
+                                changes.push("recurrence changed".into());
+                            }
+                            if changes.is_empty() {
+                                let mut p = base(
+                                    ProposalKind::Duplicate,
+                                    vec![
+                                        "counter-proposal matches the current event; nothing to change"
+                                            .into(),
+                                    ],
+                                );
+                                p.counterparty = actor;
+                                proposals.push(p);
+                                continue;
+                            }
+                            let mut summary = vec![format!(
+                                "counter-proposal from {}; confirming accepts it (event moves, SEQUENCE bumps, REQUEST update is a separate draft); declining builds a DECLINECOUNTER draft; nothing is sent automatically",
+                                actor.as_deref().unwrap_or("an attendee")
+                            )];
+                            summary.extend(changes);
+                            let mut p = base(ProposalKind::CounterProposal, summary);
+                            p.counterparty = actor;
+                            proposals.push(p);
+                        }
+                    }
+                    _ => {
+                        // DECLINECOUNTER: organizer -> proposer.
+                        if organizer_is_self {
+                            proposals.push(base(
+                                ProposalKind::NeedsReview,
+                                vec![
+                                    "decline-counter received but you are the organizer; not recorded"
+                                        .into(),
+                                ],
+                            ));
+                            continue;
+                        }
+                        if let Some(from) = sender {
+                            if !organizer.is_empty() && !same_person(from, &organizer) {
+                                proposals.push(base(
+                                    ProposalKind::NeedsReview,
+                                    vec![format!(
+                                        "decline-counter sender {from} is not the organizer {organizer}; verify before accepting it"
+                                    )],
+                                ));
+                                continue;
+                            }
+                        }
+                        if !incoming.organizer.is_empty()
+                            && !organizer.is_empty()
+                            && !same_person(&incoming.organizer, &organizer)
+                        {
+                            proposals.push(base(
+                                ProposalKind::NeedsReview,
+                                vec![format!(
+                                    "decline-counter names organizer {} but the local organizer is {organizer}; verify before accepting it",
+                                    incoming.organizer
+                                )],
+                            ));
+                            continue;
+                        }
+                        let mut p = base(
+                            ProposalKind::CounterDeclined,
+                            vec![format!(
+                                "organizer {} declined the counter-proposal; confirming only acknowledges it, the local event stays as scheduled",
+                                if organizer.is_empty() {
+                                    "the organizer"
+                                } else {
+                                    &organizer
+                                }
+                            )],
+                        );
+                        p.counterparty = if organizer.is_empty() {
+                            None
+                        } else {
+                            Some(normalize_addr(&organizer))
+                        };
+                        proposals.push(p);
+                    }
+                }
+            }
         }
     }
     proposals
@@ -1291,6 +1528,57 @@ pub fn apply_proposal(
                 "marked {touched} component(s) cancelled (kept for history; delete is separate)"
             ))
         }
+        ProposalKind::CounterProposal => {
+            // Accepting a counter moves the event and bumps
+            // SEQUENCE (same semantics as `accept_counter`),
+            // keeping local identity, organizer, attendees
+            // and their PARTSTATs. The REQUEST update to
+            // attendees is a separate reviewed draft.
+            let incoming = proposal
+                .incoming
+                .clone()
+                .ok_or("counter proposal without an event")?;
+            let local = store
+                .events
+                .iter_mut()
+                .find(|e| e.uid() == proposal.uid && e.recurrence_id == incoming.recurrence_id)
+                .ok_or("event no longer in the store")?;
+            local.start = incoming.start;
+            local.end = incoming.end;
+            if !incoming.location.is_empty() {
+                local.location = incoming.location.clone();
+            }
+            if !incoming.title.is_empty() {
+                local.title = incoming.title.clone();
+            }
+            local.sequence = local.sequence.saturating_add(1);
+            Ok(format!(
+                "accepted counter-proposal for {:?} (now {}..{}, SEQUENCE {}); build and review the REQUEST update draft before sending anything",
+                local.title,
+                fmt_dt(local.start),
+                fmt_dt(local.end),
+                local.sequence
+            ))
+        }
+        ProposalKind::CounterDeclined => {
+            if !store.events.iter().any(|e| e.uid() == proposal.uid) {
+                return Err("event no longer in the store".into());
+            }
+            Ok(format!(
+                "acknowledged the declined counter-proposal for {:?}; local event unchanged, nothing sent",
+                proposal.title
+            ))
+        }
+        ProposalKind::RefreshRequest => {
+            if !store.events.iter().any(|e| e.uid() == proposal.uid) {
+                return Err("event no longer in the store".into());
+            }
+            Ok(format!(
+                "acknowledged the refresh request for {:?}; build the REQUEST answer draft for {} and review it before sending, nothing sent automatically",
+                proposal.title,
+                proposal.counterparty.as_deref().unwrap_or("the requester")
+            ))
+        }
         ProposalKind::AttendeeReply => {
             let (attendee, partstat) = proposal
                 .reply
@@ -1315,6 +1603,43 @@ pub fn apply_proposal(
                 partstat.label()
             ))
         }
+    }
+}
+
+/// Build the reviewed reply draft for a counter/refresh
+/// proposal, or `None` when the proposal needs no answer
+/// (CounterDeclined, and every non-counter/refresh kind).
+/// For CounterProposal this is the DECLINECOUNTER draft
+/// (accepting instead goes through `apply_proposal`, after
+/// which `build_request` produces the attendee update).
+/// For RefreshRequest it is a REQUEST carrying the current
+/// local copy. Returns (recipient, document) when the
+/// recipient is known. Building is not sending: transport
+/// stays with the caller, as everywhere in this module.
+pub fn build_proposal_reply(
+    store: &CalendarStore,
+    proposal: &ItipProposal,
+    dtstamp_utc: DateTime,
+) -> Result<Option<(Option<String>, String)>, String> {
+    let local = store
+        .events
+        .iter()
+        .find(|e| e.uid() == proposal.uid)
+        .ok_or("event no longer in the store")?;
+    let calendar = store
+        .calendar(&local.calendar_id)
+        .cloned()
+        .unwrap_or_else(|| Calendar::new(&local.calendar_id, "Calendar", "#3b82f6"));
+    match proposal.kind {
+        ProposalKind::CounterProposal => Ok(Some((
+            proposal.counterparty.clone(),
+            build_decline_counter(&calendar, local, dtstamp_utc),
+        ))),
+        ProposalKind::RefreshRequest => Ok(Some((
+            proposal.counterparty.clone(),
+            build_request(&calendar, local, dtstamp_utc),
+        ))),
+        _ => Ok(None),
     }
 }
 
@@ -2254,5 +2579,171 @@ mod tests {
             handoff_file_name("REPLY", "u1", "A@Example.com", "ICS"),
             handoff_file_name("reply", "u1", "a@example.com", "ICS")
         );
+    }
+    #[test]
+    fn planner_counter_decline_refresh_are_review_first() {
+        // COUNTER from an attendee, planned for the organizer:
+        // confirm accepts (moves + bumps SEQUENCE), decline is
+        // a separate draft, nothing mutates while planning.
+        let mut store = store_with_event();
+        let counter = doc("COUNTER", "ATTENDEE:mailto:alice@example.com\r\n", 2)
+            .replace("DTSTART:20261221T140000Z", "DTSTART:20261221T180000Z")
+            .replace("DTEND:20261221T150000Z", "DTEND:20261221T190000Z");
+        let message = parse_itip(&counter, "work").unwrap();
+        let proposals = plan_itip(
+            &store,
+            &message,
+            &["organizer@example.com"],
+            Some("alice@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::CounterProposal);
+        assert_eq!(
+            proposals[0].counterparty.as_deref(),
+            Some("alice@example.com")
+        );
+        assert!(proposals[0].summary.iter().any(|l| l.contains("time:")));
+        assert_eq!(
+            store.events[0].start,
+            dt(21, 14),
+            "planning must not mutate"
+        );
+        let (to, decline) = build_proposal_reply(&store, &proposals[0], dt(20, 12))
+            .unwrap()
+            .unwrap();
+        assert_eq!(to.as_deref(), Some("alice@example.com"));
+        assert!(decline.contains("METHOD:DECLINECOUNTER"), "{decline}");
+        assert!(apply_proposal(&mut store, &proposals[0], false).is_err());
+        let note = apply_proposal(&mut store, &proposals[0], true).unwrap();
+        assert!(note.contains("SEQUENCE 3"), "{note}");
+        assert_eq!(store.events[0].start, dt(21, 18));
+        assert_eq!(store.events[0].sequence, 3);
+        assert_eq!(store.events[0].attendees.len(), 2, "attendees kept");
+
+        // Spoofed proposer, stranger proposer, non-organizer
+        // recipient, stale and no-change counters all gate.
+        let mut store = store_with_event();
+        for (sender, me, kind) in [
+            (
+                Some("mallory@example.com"),
+                "organizer@example.com",
+                ProposalKind::NeedsReview,
+            ),
+            (
+                Some("alice@example.com"),
+                "me@example.com",
+                ProposalKind::NeedsReview,
+            ),
+        ] {
+            let proposals = plan_itip(&store, &message, &[me], sender);
+            assert_eq!(proposals[0].kind, kind, "{sender:?} {me}");
+        }
+        let stranger = doc("COUNTER", "ATTENDEE:mailto:mallory@example.com\r\n", 2)
+            .replace("DTSTART:20261221T140000Z", "DTSTART:20261221T180000Z");
+        let proposals = plan_itip(
+            &store,
+            &parse_itip(&stranger, "work").unwrap(),
+            &["organizer@example.com"],
+            Some("mallory@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::NeedsReview);
+        let stale = doc("COUNTER", "ATTENDEE:mailto:alice@example.com\r\n", 1)
+            .replace("DTSTART:20261221T140000Z", "DTSTART:20261221T180000Z");
+        let proposals = plan_itip(
+            &store,
+            &parse_itip(&stale, "work").unwrap(),
+            &["organizer@example.com"],
+            Some("alice@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::Stale);
+        assert!(apply_proposal(&mut store, &proposals[0], true).is_err());
+        let no_change = doc("COUNTER", "ATTENDEE:mailto:alice@example.com\r\n", 2);
+        let proposals = plan_itip(
+            &store,
+            &parse_itip(&no_change, "work").unwrap(),
+            &["organizer@example.com"],
+            Some("alice@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::Duplicate);
+
+        // REFRESH from an attendee: acknowledge + REQUEST draft
+        // of the current copy; stranger/non-organizer gate.
+        let refresh = doc("REFRESH", "ATTENDEE:mailto:alice@example.com\r\n", 2);
+        let message = parse_itip(&refresh, "work").unwrap();
+        let proposals = plan_itip(
+            &store,
+            &message,
+            &["organizer@example.com"],
+            Some("alice@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::RefreshRequest);
+        let (to, answer) = build_proposal_reply(&store, &proposals[0], dt(20, 12))
+            .unwrap()
+            .unwrap();
+        assert_eq!(to.as_deref(), Some("alice@example.com"));
+        assert!(answer.contains("METHOD:REQUEST"), "{answer}");
+        let note = apply_proposal(&mut store, &proposals[0], true).unwrap();
+        assert!(note.contains("nothing sent automatically"), "{note}");
+        assert_eq!(store.events[0].sequence, 2, "refresh must not mutate");
+        let proposals = plan_itip(
+            &store,
+            &message,
+            &["organizer@example.com"],
+            Some("mallory@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::NeedsReview);
+
+        // DECLINECOUNTER from the organizer to us (attendee):
+        // acknowledge only; forged sender / organizer-is-self
+        // gate; unknown event needs review for all three.
+        let decline = doc("DECLINECOUNTER", "ATTENDEE:mailto:me@example.com\r\n", 2);
+        let message = parse_itip(&decline, "work").unwrap();
+        let proposals = plan_itip(
+            &store,
+            &message,
+            &["me@example.com"],
+            Some("organizer@example.com"),
+        );
+        assert_eq!(proposals[0].kind, ProposalKind::CounterDeclined);
+        assert_eq!(
+            proposals[0].counterparty.as_deref(),
+            Some("organizer@example.com")
+        );
+        assert!(build_proposal_reply(&store, &proposals[0], dt(20, 12))
+            .unwrap()
+            .is_none());
+        let note = apply_proposal(&mut store, &proposals[0], true).unwrap();
+        assert!(note.contains("unchanged"), "{note}");
+        assert_eq!(store.events[0].start, dt(21, 14));
+        for (sender, me) in [
+            (Some("mallory@example.com"), "me@example.com"),
+            (Some("organizer@example.com"), "organizer@example.com"),
+        ] {
+            let proposals = plan_itip(&store, &message, &[me], sender);
+            assert_eq!(proposals[0].kind, ProposalKind::NeedsReview, "{sender:?}");
+        }
+        let empty = CalendarStore::new();
+        for method in ["COUNTER", "REFRESH", "DECLINECOUNTER"] {
+            let text = doc(method, "ATTENDEE:mailto:alice@example.com\r\n", 2);
+            let proposals = plan_itip(
+                &empty,
+                &parse_itip(&text, "work").unwrap(),
+                &["organizer@example.com"],
+                Some("alice@example.com"),
+            );
+            assert_eq!(proposals[0].kind, ProposalKind::NeedsReview, "{method}");
+        }
+        // Every RFC 5546 method is planner-supported now.
+        for method in [
+            ItipMethod::Publish,
+            ItipMethod::Request,
+            ItipMethod::Reply,
+            ItipMethod::Add,
+            ItipMethod::Cancel,
+            ItipMethod::Refresh,
+            ItipMethod::Counter,
+            ItipMethod::DeclineCounter,
+        ] {
+            assert!(method.is_supported(), "{method:?}");
+        }
     }
 }

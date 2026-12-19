@@ -808,6 +808,9 @@ struct App {
             Result<String, String>,
         )>,
     >,
+    /// Leap-22: event id whose Microsoft delete is armed
+    /// (first Delete click); the second click confirms.
+    graph_delete_armed: Option<String>,
     /// Semantic hit registry rebuilt each draw: the single
     /// source for pointer, keyboard and AT (issue #9).
     hits: suite::Hits,
@@ -920,7 +923,11 @@ impl App {
                 .fill(self.locale.caldav_error_template, &[&c.last_error]),
             Some(c) => match c.last_sync_unix {
                 Some(t) => self.locale.fill(
-                    self.locale.caldav_synced_template,
+                    if self.is_graph_account() {
+                        self.locale.graph_synced_template
+                    } else {
+                        self.locale.caldav_synced_template
+                    },
                     &[
                         if c.calendar_name.is_empty() {
                             self.locale.calendar_lower
@@ -930,7 +937,13 @@ impl App {
                         &DateTime::from_epoch_seconds_utc(t).time.hhmm(),
                     ],
                 ),
-                None => self.locale.caldav_not_synced.into(),
+                None => {
+                    if self.is_graph_account() {
+                        self.locale.graph_not_synced.into()
+                    } else {
+                        self.locale.caldav_not_synced.into()
+                    }
+                }
             },
         }
     }
@@ -1244,6 +1257,45 @@ impl App {
                 String::new()
             },
             auth_mode: form.auth_mode.as_str().to_string(),
+            // Graph delta cursor + pending writes survive a
+            // config re-save for the same account; changing
+            // account drops both (they name the old account's
+            // calendar and events).
+            graph_account: if same_account {
+                previous.graph_account
+            } else {
+                String::new()
+            },
+            graph_calendar_id: if same_account {
+                previous.graph_calendar_id
+            } else {
+                String::new()
+            },
+            graph_local_calendar_id: if same_account {
+                previous.graph_local_calendar_id
+            } else {
+                String::new()
+            },
+            graph_delta_link: if same_account {
+                previous.graph_delta_link
+            } else {
+                String::new()
+            },
+            graph_window_start_unix: if same_account {
+                previous.graph_window_start_unix
+            } else {
+                0
+            },
+            graph_window_end_unix: if same_account {
+                previous.graph_window_end_unix
+            } else {
+                0
+            },
+            graph_pending_writes: if same_account {
+                previous.graph_pending_writes
+            } else {
+                String::new()
+            },
         });
         if !same_account {
             self.caldav_session = SyncSession::new();
@@ -1251,6 +1303,152 @@ impl App {
         self.status = self.locale.caldav_saved_status.into();
         self.persist();
         true
+    }
+
+    /// True when the configured account syncs over
+    /// Microsoft Graph (Bearer + Microsoft surface), never
+    /// CalDAV. Shared by the sync round and GUI writes.
+    fn is_graph_account(&self) -> bool {
+        self.meta.caldav.as_ref().is_some_and(|c| {
+            DavAuthMode::parse(&c.auth_mode).secret_is_token()
+                && (c.server_url.contains("graph.microsoft.com")
+                    || calendar_oauth_provider_for_account(&c.username, &c.server_url)
+                        .is_some_and(|p| p.surface() == CalendarSurface::MicrosoftGraph))
+        })
+    }
+
+    fn graph_mapped_calendar_id(&self) -> Option<String> {
+        if !self.is_graph_account() {
+            return None;
+        }
+        self.meta
+            .caldav
+            .as_ref()
+            .map(|c| c.local_calendar_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.store.calendars.first().map(|c| c.id.clone()))
+    }
+
+    fn graph_pending_count(&self) -> usize {
+        self.meta
+            .caldav
+            .as_ref()
+            .map(|c| {
+                GraphWriteQueue::deserialize(&c.graph_pending_writes)
+                    .0
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Enqueue one GUI write for Microsoft and persist the
+    /// queue. Returns the honest status suffix: queued
+    /// (with count) or queue-full local-only. The write is
+    /// never reported sent here; only a sync round that
+    /// Graph accepts can say that.
+    fn enqueue_graph_write(&mut self, write: GraphPendingWrite) -> String {
+        let Some(caldav) = &mut self.meta.caldav else {
+            return String::new();
+        };
+        let (mut queue, _skipped) = GraphWriteQueue::deserialize(&caldav.graph_pending_writes);
+        let outcome = queue.enqueue(write);
+        caldav.graph_pending_writes = queue.serialize();
+        match outcome {
+            GraphEnqueueOutcome::QueueFull => {
+                format!(" {}", self.locale.graph_queue_full)
+            }
+            GraphEnqueueOutcome::CancelledCreate => String::new(),
+            _ => format!(
+                " {}",
+                self.locale.fill(
+                    self.locale.graph_queued_template,
+                    &[&queue.len().to_string()]
+                )
+            ),
+        }
+    }
+
+    /// After a local save, mirror the edit into the
+    /// Microsoft pending-write queue when the event lives
+    /// in (or just left) the Graph-mapped calendar, then
+    /// attempt a sync round immediately when a token is
+    /// already in hand. Without credentials the edit stays
+    /// honestly queued for the next sync.
+    fn after_event_saved_graph(&mut self, event_id: &str, was_mapped: bool) {
+        let Some(mapped) = self.graph_mapped_calendar_id() else {
+            return;
+        };
+        let Some(event) = self.store.event(event_id).cloned() else {
+            return;
+        };
+        let graph_calendar_id = self
+            .meta
+            .caldav
+            .as_ref()
+            .map(|c| c.graph_calendar_id.clone())
+            .unwrap_or_default();
+        let body = local_event_to_graph_json(&event);
+        let suffix = if let Some(graph_id) = event.id.strip_prefix("graph:") {
+            if event.calendar_id == mapped {
+                self.enqueue_graph_write(GraphPendingWrite::Update {
+                    local_event_id: event.id.clone(),
+                    graph_event_id: graph_id.to_string(),
+                    title: event.title.clone(),
+                    body_json: body,
+                })
+            } else if was_mapped {
+                // Moved out of the Microsoft calendar: delete
+                // it there, keep the local copy under a fresh
+                // local id so delta pruning cannot touch it.
+                let suffix = self.enqueue_graph_write(GraphPendingWrite::Delete {
+                    local_event_id: event.id.clone(),
+                    graph_event_id: graph_id.to_string(),
+                    title: event.title.clone(),
+                });
+                self.next_id += 1;
+                let new_id = format!("crabby-{}@crabby-calendar", self.next_id);
+                if let Some(stored) = self.store.events.iter_mut().find(|e| e.id == event.id) {
+                    stored.id = new_id;
+                }
+                suffix
+            } else {
+                String::new()
+            }
+        } else if event.calendar_id == mapped {
+            let pending_create = self.meta.caldav.as_ref().is_some_and(|c| {
+                GraphWriteQueue::deserialize(&c.graph_pending_writes)
+                    .0
+                    .writes
+                    .iter()
+                    .any(|w| {
+                        matches!(w, GraphPendingWrite::Create { local_event_id, .. } if local_event_id == &event.id)
+                    })
+            });
+            if pending_create {
+                self.enqueue_graph_write(GraphPendingWrite::Update {
+                    local_event_id: event.id.clone(),
+                    graph_event_id: String::new(),
+                    title: event.title.clone(),
+                    body_json: body,
+                })
+            } else {
+                self.enqueue_graph_write(GraphPendingWrite::Create {
+                    local_event_id: event.id.clone(),
+                    graph_calendar_id,
+                    title: event.title.clone(),
+                    body_json: body,
+                })
+            }
+        } else {
+            String::new()
+        };
+        if !suffix.is_empty() {
+            self.status.push_str(&suffix);
+            self.persist();
+            if !self.caldav_password.is_empty() || self.caldav_oauth_vault.is_some() {
+                self.start_caldav_sync();
+            }
+        }
     }
 
     fn start_caldav_sync(&mut self) {
@@ -1356,7 +1554,7 @@ impl App {
                 match secret {
                     Err(e) => Err(e),
                     Ok(token) => {
-                        graph_sync_once(&mut store, &meta, &token, now).map(|mut summary| {
+                        graph_sync_once(&mut store, &mut meta, &token, now).map(|mut summary| {
                             if let Some(warning) = &mint_warning {
                                 summary.push_str(&format!("; {warning}"));
                             }
@@ -1586,6 +1784,16 @@ impl App {
         };
         let date = form.date;
         let editing_id = form.editing_id.clone();
+        // Leap-22: remember whether the edited event lived
+        // in the Microsoft-mapped calendar before this save
+        // (moving it out queues a Graph delete).
+        let was_graph_mapped = editing_id.as_ref().is_some_and(|id| {
+            self.graph_mapped_calendar_id().is_some_and(|mapped| {
+                self.store
+                    .event(id)
+                    .is_some_and(|e| e.calendar_id == mapped)
+            })
+        });
         // Validate the repeat schedule before touching the
         // store; an invalid one keeps the dialog open with the
         // reason in its hint line instead of saving a guess.
@@ -1738,6 +1946,10 @@ impl App {
                 .fill(self.locale.saved_warnings_template, &[&problems.join(", ")])
         };
         self.persist();
+        let saved_id = editing_id
+            .clone()
+            .unwrap_or_else(|| format!("crabby-{}@crabby-calendar", self.next_id));
+        self.after_event_saved_graph(&saved_id, was_graph_mapped);
     }
 
     fn cancel_occurrence_action(&mut self, event_id: &str, occurrence_start: DateTime) {
@@ -2236,6 +2448,7 @@ impl App {
     }
 
     fn close_dialog(&mut self) {
+        self.graph_delete_armed = None;
         self.dialog = None;
         self.editing = true;
         self.pending_focus = Some(self.day_focus_id());
@@ -2635,7 +2848,29 @@ impl App {
             "detail:delete" => {
                 if let Some(Dialog::Detail { event_id, .. }) = &self.dialog {
                     let event_id = event_id.clone();
-                    let removed = match self.store.event(&event_id).cloned() {
+                    let event = self.store.event(&event_id).cloned();
+                    let graph_id = event
+                        .as_ref()
+                        .and_then(|e| e.id.strip_prefix("graph:").map(str::to_string));
+                    let graph_mapped = self.graph_mapped_calendar_id().is_some_and(|mapped| {
+                        event.as_ref().is_some_and(|e| e.calendar_id == mapped)
+                    });
+                    // Destructive Microsoft delete needs an
+                    // explicit second click; the first only
+                    // arms it and says what will happen.
+                    if graph_id.is_some()
+                        && graph_mapped
+                        && self.graph_delete_armed.as_deref() != Some(event_id.as_str())
+                    {
+                        self.graph_delete_armed = Some(event_id.clone());
+                        self.status = self.locale.fill(
+                            self.locale.graph_delete_confirm_template,
+                            &[event.as_ref().map(|e| e.title.as_str()).unwrap_or("")],
+                        );
+                        return;
+                    }
+                    self.graph_delete_armed = None;
+                    let removed = match &event {
                         Some(event) if !event.is_override() => {
                             self.store.remove_series(event.uid())
                         }
@@ -2644,7 +2879,34 @@ impl App {
                     if removed > 0 {
                         self.reminder_engine.dismiss_event(&event_id);
                         self.status = self.locale.event_series_deleted.into();
+                        // Mirror into the Microsoft queue: a
+                        // Graph event queues a server delete;
+                        // a local event with a pending create
+                        // just cancels that create.
+                        if graph_mapped {
+                            if let (Some(event), Some(graph_id)) = (&event, &graph_id) {
+                                let suffix = self.enqueue_graph_write(GraphPendingWrite::Delete {
+                                    local_event_id: event.id.clone(),
+                                    graph_event_id: graph_id.clone(),
+                                    title: event.title.clone(),
+                                });
+                                self.status.push_str(&suffix);
+                            } else if let Some(event) = &event {
+                                let suffix = self.enqueue_graph_write(GraphPendingWrite::Delete {
+                                    local_event_id: event.id.clone(),
+                                    graph_event_id: String::new(),
+                                    title: event.title.clone(),
+                                });
+                                self.status.push_str(&suffix);
+                            }
+                        }
                         self.persist();
+                        if graph_mapped
+                            && (!self.caldav_password.is_empty()
+                                || self.caldav_oauth_vault.is_some())
+                        {
+                            self.start_caldav_sync();
+                        }
                     }
                     self.close_dialog();
                 }
@@ -4044,9 +4306,16 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
             12.0,
             fg,
         );
+        let pending_line;
         text.draw(
             p,
-            if app.incremental_sync() {
+            if app.graph_pending_count() > 0 {
+                pending_line = app.locale.fill(
+                    app.locale.graph_pending_template,
+                    &[&app.graph_pending_count().to_string()],
+                );
+                &pending_line
+            } else if app.incremental_sync() {
                 app.locale.incremental_configure
             } else {
                 app.locale.click_configure_caldav
@@ -6343,13 +6612,26 @@ impl App {
     }
 }
 
-/// One Microsoft Graph sync round (Leap-21): list calendars,
-/// read the default (or first editable) calendar window via
-/// calendarView, merge into the configured local calendar.
-/// Window re-read each sync (no delta token persisted yet).
+/// One Microsoft Graph sync round (Leap-21/22): replay
+/// queued GUI writes first (so the read that follows sees
+/// them), then delta-sync the default (or first editable)
+/// calendar into the configured local calendar, persisting
+/// the new delta cursor bound to account/calendar/window.
+/// A replay failure stops the round honestly with the
+/// queue intact; a full resync merges with pruning.
 fn graph_sync_once(
     store: &mut CalendarStore,
-    meta: &StoreMeta,
+    meta: &mut StoreMeta,
+    access_token: &str,
+    now_unix: i64,
+) -> Result<String, String> {
+    graph_sync_with_transport(&HttpsGraphTransport, store, meta, access_token, now_unix)
+}
+
+fn graph_sync_with_transport(
+    transport: &dyn GraphTransport,
+    store: &mut CalendarStore,
+    meta: &mut StoreMeta,
     access_token: &str,
     now_unix: i64,
 ) -> Result<String, String> {
@@ -6360,28 +6642,138 @@ fn graph_sync_once(
         .filter(|id| !id.is_empty())
         .or_else(|| store.calendars.first().map(|c| c.id.clone()))
         .ok_or_else(|| "no local calendar to sync Graph events into".to_string())?;
-    let transport = HttpsGraphTransport;
-    let calendars = graph_list_calendars(&transport, access_token)?;
+    let account = meta
+        .caldav
+        .as_ref()
+        .map(|c| c.username.clone())
+        .unwrap_or_default();
+    let calendars = graph_list_calendars(transport, access_token)?;
+    // Prefer the calendar the delta cursor / queued writes
+    // already name; otherwise default, then first editable.
+    let bound_calendar_id = meta
+        .caldav
+        .as_ref()
+        .map(|c| c.graph_calendar_id.clone())
+        .unwrap_or_default();
     let calendar = calendars
         .iter()
-        .find(|c| c.is_default)
+        .find(|c| !bound_calendar_id.is_empty() && c.id == bound_calendar_id)
+        .or_else(|| calendars.iter().find(|c| c.is_default))
         .or_else(|| calendars.iter().find(|c| c.can_edit))
         .or_else(|| calendars.first())
-        .ok_or_else(|| "Microsoft Graph returned no calendars for this account".to_string())?;
+        .ok_or_else(|| "Microsoft Graph returned no calendars for this account".to_string())?
+        .clone();
+
+    // 1. Replay queued GUI writes in order.
+    let mut notes: Vec<String> = Vec::new();
+    let (mut queue, skipped) = meta
+        .caldav
+        .as_ref()
+        .map(|c| GraphWriteQueue::deserialize(&c.graph_pending_writes))
+        .unwrap_or_default();
+    if skipped > 0 {
+        notes.push(format!(
+            "{skipped} unreadable queued Microsoft change(s) dropped"
+        ));
+    }
+    if !queue.is_empty() {
+        // Creates queued before the first sync do not know
+        // the Graph calendar id yet; bind them now.
+        for write in &mut queue.writes {
+            if let GraphPendingWrite::Create {
+                graph_calendar_id, ..
+            } = write
+            {
+                if graph_calendar_id.is_empty() {
+                    *graph_calendar_id = calendar.id.clone();
+                }
+            }
+        }
+        let replay = replay_graph_writes(transport, access_token, store, &mut queue);
+        notes.push(replay.summary());
+        notes.extend(replay.warnings.iter().cloned());
+        if let Some(caldav) = &mut meta.caldav {
+            caldav.graph_pending_writes = queue.serialize();
+            caldav.graph_calendar_id = calendar.id.clone();
+        }
+        if let Some(error) = replay.error {
+            // Queue (minus sent writes) is persisted by the
+            // caller through meta; local edits stay queued,
+            // never reported as sent.
+            return Err(format!("{}; {}", error, notes.join("; ")));
+        }
+    }
+
+    // 2. Delta-aware read.
     let start = DateTime::from_epoch_seconds_utc(now_unix - 30 * 86_400);
     let end = DateTime::from_epoch_seconds_utc(now_unix + 90 * 86_400);
-    let fetch = graph_fetch_calendar_view(
-        &transport,
+    let saved = meta.caldav.as_ref().and_then(|c| {
+        if c.graph_delta_link.is_empty() {
+            None
+        } else {
+            Some(GraphDeltaState {
+                account: c.graph_account.clone(),
+                graph_calendar_id: c.graph_calendar_id.clone(),
+                local_calendar_id: c.graph_local_calendar_id.clone(),
+                delta_link: c.graph_delta_link.clone(),
+                window_start_unix: c.graph_window_start_unix,
+                window_end_unix: c.graph_window_end_unix,
+            })
+        }
+    });
+    let round = graph_fetch_calendar_delta(
+        transport,
         access_token,
         &calendar.id,
         &local_calendar_id,
         start,
         end,
+        saved.as_ref(),
+        &account,
+        now_unix,
     )?;
-    let report = merge_graph_fetch(store, fetch);
-    let mut summary = format!("{} ({})", report.summary(), calendar.name);
-    if !report.warnings.is_empty() {
-        summary.push_str(&format!("; {}", report.warnings.join("; ")));
+    if let Some(reason) = &round.resync_reason {
+        notes.push(reason.clone());
+    }
+    let new_delta_link = round.fetch.delta_link.clone();
+    let report = if round.full_resync {
+        // Prune against the window the initial delta query
+        // actually read.
+        merge_graph_fetch_full(store, round.fetch, &local_calendar_id, start, end)
+    } else {
+        merge_graph_fetch(store, round.fetch)
+    };
+    if let Some(caldav) = &mut meta.caldav {
+        caldav.graph_account = account;
+        caldav.graph_calendar_id = calendar.id.clone();
+        caldav.graph_local_calendar_id = local_calendar_id.clone();
+        caldav.calendar_name = calendar.name.clone();
+        caldav.last_sync_unix = Some(now_unix);
+        caldav.last_error = String::new();
+        match new_delta_link {
+            Some(link) => {
+                caldav.graph_delta_link = link;
+                if round.full_resync {
+                    caldav.graph_window_start_unix = now_unix - 30 * 86_400;
+                    caldav.graph_window_end_unix = now_unix + 90 * 86_400;
+                }
+            }
+            None => {
+                // No cursor returned: next round is an
+                // honest full read, not a stale-token spend.
+                caldav.graph_delta_link = String::new();
+                notes.push(
+                    "Microsoft returned no delta token; next sync re-reads the window".into(),
+                );
+            }
+        }
+    }
+    let mode = if round.used_delta { "delta" } else { "full" };
+    let mut summary = format!("{} ({}, {mode})", report.summary(), calendar.name);
+    let mut warnings = report.warnings.clone();
+    warnings.extend(notes);
+    if !warnings.is_empty() {
+        summary.push_str(&format!("; {}", warnings.join("; ")));
     }
     Ok(summary)
 }
@@ -6397,6 +6789,10 @@ USAGE:
   crabby-calendar --render out.png     headless screenshot, then exit
   crabby-calendar --once               print the next 14 days, then exit
   crabby-calendar --export-ics out.ics export calendars to ICS, then exit
+  crabby-calendar --jscalendar in.json import JSCalendar (RFC 8984);
+                  with --store it merges and persists, alone in memory
+  crabby-calendar --export-jscalendar out.json
+                  export calendars as JSCalendar Groups, then exit
   crabby-calendar --version            print version and exit (-V too)
   --locale <tag>  UI language en|es|fr|de (a tag like es-ES
                   works; unsupported tags are an error).
@@ -6419,6 +6815,7 @@ Env: CRABBY_CAL_THEME, CRABBY_CAL_RENDER, CRABBY_CAL_VIEW,
 CRABBY_LOCALE (UI language, --locale overrides it).
 CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus;
 caldav-auth renders the CalDAV auth-mode dialog;
+graph-queue renders a Microsoft account with queued writes;
 detail-invite renders an event with attendees (Invite via
 Crabby Mail) for screenshots. Scheduling replies and
 invitations are handed to Crabby Mail (Scheduling replies
@@ -6442,6 +6839,8 @@ struct Args {
     week_start: Option<Weekday>,
     render: Option<String>,
     export_ics: Option<String>,
+    jscalendar: Option<String>,
+    export_jscalendar: Option<String>,
     once: bool,
     help: bool,
     version: bool,
@@ -6488,6 +6887,8 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
         week_start: None,
         render: None,
         export_ics: None,
+        jscalendar: None,
+        export_jscalendar: None,
         once: false,
         help: false,
         version: false,
@@ -6548,6 +6949,10 @@ fn parse_args<I: Iterator<Item = String>>(args: I) -> Result<Args, String> {
             "--search" => out.search = Some(value("--search", inline)?),
             "--render" => out.render = Some(value("--render", inline)?),
             "--export-ics" => out.export_ics = Some(value("--export-ics", inline)?),
+            "--jscalendar" => out.jscalendar = Some(value("--jscalendar", inline)?),
+            "--export-jscalendar" => {
+                out.export_jscalendar = Some(value("--export-jscalendar", inline)?)
+            }
             other => return Err(format!("unknown argument {other:?} (see --help)")),
         }
     }
@@ -6560,17 +6965,20 @@ fn build_app(args: &Args) -> Result<App, String> {
     // --render is deterministic demo data unless the caller
     // explicitly names a store/import, so screenshots never
     // show the user's real events.
-    let render_demo = args.render.is_some() && args.store.is_none() && args.ics.is_none();
+    let render_demo = args.render.is_some()
+        && args.store.is_none()
+        && args.ics.is_none()
+        && args.jscalendar.is_none();
     let use_demo = args.demo || render_demo;
-    if use_demo && (args.store.is_some() || args.ics.is_some()) {
-        return Err("--demo cannot combine with --store/--ics".into());
+    if use_demo && (args.store.is_some() || args.ics.is_some() || args.jscalendar.is_some()) {
+        return Err("--demo cannot combine with --store/--ics/--jscalendar".into());
     }
     let store_path: Option<std::path::PathBuf> = if use_demo {
         None
     } else if let Some(path) = &args.store {
         Some(std::path::PathBuf::from(path))
-    } else if args.ics.is_some() {
-        None // ICS-only session stays in memory, labelled below.
+    } else if args.ics.is_some() || args.jscalendar.is_some() {
+        None // Import-only session stays in memory, labelled below.
     } else {
         Some(default_store_path())
     };
@@ -6753,6 +7161,50 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
     }
 
+    if let Some(path) = &args.jscalendar {
+        // Leap-22 JSCalendar (RFC 8984) import surface:
+        // bounded read, dedupe by event id, conversion
+        // losses reported instead of silently dropped.
+        let size = std::fs::metadata(path)
+            .map_err(|e| format!("cannot read {path}: {e}"))?
+            .len();
+        if size > MAX_JSCAL_BYTES as u64 {
+            return Err(format!(
+                "{path}: JSCalendar file is {size} bytes, over the {MAX_JSCAL_BYTES}-byte import limit"
+            ));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        if store.calendar("imported").is_none() {
+            store.add_calendar(Calendar::new("imported", "Imported", "#2563EB"));
+        }
+        let report = import_jscalendar(&text, "imported").map_err(|e| format!("{path}: {e}"))?;
+        for loss in &report.losses {
+            eprintln!("crabby-calendar: JSCalendar loss: {loss}");
+        }
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        for event in report.events {
+            if event.id.is_empty() || store.event(&event.id).is_some() {
+                skipped += 1;
+                continue;
+            }
+            store.add_event(event);
+            added += 1;
+        }
+        status = format!(
+            "Imported {added} JSCalendar event(s) ({skipped} duplicate(s) skipped{})",
+            if report.losses.is_empty() {
+                String::new()
+            } else {
+                format!("; losses: {}", report.losses.join("; "))
+            }
+        );
+        if let Some(path) = &store_path {
+            save_store_with_meta(&store, &meta, path)
+                .map_err(|e| format!("cannot save store {}: {e}", path.display()))?;
+        }
+    }
+
     if let Some(week_start) = args.week_start {
         meta.week_start = week_start;
     }
@@ -6819,6 +7271,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         caldav_password,
         caldav_oauth_vault: None,
         sync_rx: None,
+        graph_delete_armed: None,
         hits: suite::Hits::default(),
         a11y,
         a11y_shared: ui::A11yShared::new(),
@@ -7092,6 +7545,42 @@ fn export_ics(app: &App, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Leap-22: export each calendar as a JSCalendar Group
+/// document (RFC 8984), mirroring `--export-ics` file
+/// naming when more than one calendar exists.
+fn export_jscalendar(app: &App, path: &str) -> Result<(), String> {
+    if app.store.calendars.len() == 1 {
+        let cal = &app.store.calendars[0];
+        let events: Vec<Event> = app
+            .store
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == cal.id)
+            .cloned()
+            .collect();
+        write_file_atomic(path, &export_jscalendar_group(&events, &cal.name))?;
+        println!("exported {} ({} events) to {path}", cal.name, events.len());
+        return Ok(());
+    }
+    let (stem, ext) = match path.rsplit_once('.') {
+        Some((s, e)) => (s.to_string(), format!(".{e}")),
+        None => (path.to_string(), ".json".to_string()),
+    };
+    for cal in &app.store.calendars {
+        let events: Vec<Event> = app
+            .store
+            .events
+            .iter()
+            .filter(|e| e.calendar_id == cal.id)
+            .cloned()
+            .collect();
+        let file = format!("{stem}-{}{ext}", cal.id);
+        write_file_atomic(&file, &export_jscalendar_group(&events, &cal.name))?;
+        println!("exported {} ({} events) to {file}", cal.name, events.len());
+    }
+    Ok(())
+}
+
 fn render_png(app: &mut App, text: &Text, path: &str) {
     let (w, h) = (1280u32, 800u32);
     let mut fb = Framebuffer::new(w, h);
@@ -7126,6 +7615,42 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             local_calendar_idx: 0,
         }));
         app.status = "Bearer: blank token mints from shared keychain sign-in (demo)".into();
+    }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("graph-queue") {
+        // Microsoft account with queued GUI writes waiting
+        // for the next sync round. Demo values only;
+        // nothing is contacted and no token exists here.
+        let mut queue = GraphWriteQueue::default();
+        queue.enqueue(GraphPendingWrite::Create {
+            local_event_id: "demo-local".into(),
+            graph_calendar_id: "demo-calendar".into(),
+            title: "Planning sync".into(),
+            body_json: "{}".into(),
+        });
+        queue.enqueue(GraphPendingWrite::Delete {
+            local_event_id: "graph:demo".into(),
+            graph_event_id: "demo".into(),
+            title: "Old review".into(),
+        });
+        app.meta.caldav = Some(CalDavMeta {
+            server_url: "https://graph.microsoft.com/v1.0".into(),
+            username: "ada@outlook.com".into(),
+            calendar_name: "Calendar".into(),
+            local_calendar_id: app
+                .store
+                .calendars
+                .first()
+                .map(|c| c.id.clone())
+                .unwrap_or_default(),
+            auth_mode: "bearer".into(),
+            graph_account: "ada@outlook.com".into(),
+            graph_pending_writes: queue.serialize(),
+            ..CalDavMeta::default()
+        });
+        app.status = app.locale.fill(
+            app.locale.graph_queued_template,
+            &[&app.graph_pending_count().to_string()],
+        );
     }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();
@@ -7174,6 +7699,13 @@ fn main() {
     }
     if let Some(path) = &args.export_ics {
         if let Err(e) = export_ics(&app, path) {
+            eprintln!("crabby-calendar: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(path) = &args.export_jscalendar {
+        if let Err(e) = export_jscalendar(&app, path) {
             eprintln!("crabby-calendar: {e}");
             std::process::exit(1);
         }
@@ -7965,6 +8497,8 @@ mod a11y_tests {
             week_start: None,
             render: None,
             export_ics: None,
+            jscalendar: None,
+            export_jscalendar: None,
             once: false,
             help: false,
             version: false,
@@ -8371,5 +8905,146 @@ mod a11y_tests {
             .hits
             .entries()
             .any(|(_, id, _)| id == "year-day:2026-12-17"));
+    }
+    fn graph_demo_app() -> App {
+        let mut app = drawn_app(ViewKind::Month);
+        let local_id = app.store.calendars[0].id.clone();
+        app.meta.caldav = Some(CalDavMeta {
+            server_url: "https://graph.microsoft.com/v1.0".into(),
+            username: "ada@outlook.com".into(),
+            local_calendar_id: local_id,
+            auth_mode: "bearer".into(),
+            graph_calendar_id: "c1".into(),
+            ..CalDavMeta::default()
+        });
+        app
+    }
+
+    #[test]
+    fn graph_gui_save_queues_create_and_delete_needs_confirm() {
+        let mut app = graph_demo_app();
+        let local_id = app.store.calendars[0].id.clone();
+        // New event in the Microsoft-mapped calendar queues
+        // a create; status says queued, never sent.
+        app.open_new_event();
+        if let Some(Dialog::New(form)) = &mut app.dialog {
+            form.title = "Queued planning".into();
+            form.calendar_idx = 0;
+        }
+        app.save_new_event();
+        assert_eq!(app.graph_pending_count(), 1, "status: {}", app.status);
+        assert!(app.status.contains("queued"), "{}", app.status);
+        let (queue, _) =
+            GraphWriteQueue::deserialize(&app.meta.caldav.as_ref().unwrap().graph_pending_writes);
+        assert!(matches!(
+            &queue.writes[0],
+            GraphPendingWrite::Create { title, graph_calendar_id, .. }
+                if title == "Queued planning" && graph_calendar_id == "c1"
+        ));
+
+        // Deleting a Graph event: first click only arms.
+        let start = DateTime::at(Date::new(2026, 12, 20).unwrap(), 9, 0);
+        app.store.add_event(Event::new(
+            "graph:srv-9",
+            &local_id,
+            "Server event",
+            start,
+            start.add_minutes(60),
+        ));
+        app.dialog = Some(Dialog::Detail {
+            event_id: "graph:srv-9".into(),
+            occurrence_start: start,
+        });
+        app.activate("detail:delete");
+        assert!(app.store.event("graph:srv-9").is_some(), "armed only");
+        assert!(app.status.contains("Microsoft too"), "{}", app.status);
+        assert_eq!(app.graph_pending_count(), 1);
+        app.activate("detail:delete");
+        assert!(app.store.event("graph:srv-9").is_none());
+        assert_eq!(app.graph_pending_count(), 2);
+        let (queue, _) =
+            GraphWriteQueue::deserialize(&app.meta.caldav.as_ref().unwrap().graph_pending_writes);
+        assert!(matches!(
+            &queue.writes[1],
+            GraphPendingWrite::Delete { graph_event_id, .. } if graph_event_id == "srv-9"
+        ));
+    }
+
+    struct ScriptedGraph {
+        responses: std::sync::Mutex<Vec<GraphResponse>>,
+        requests: std::sync::Mutex<Vec<(String, String)>>,
+    }
+    impl GraphTransport for ScriptedGraph {
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            _token: &str,
+            _body: Option<&str>,
+        ) -> Result<GraphResponse, String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((method.into(), url.into()));
+            let mut responses = self.responses.lock().unwrap();
+            if responses.is_empty() {
+                return Err("no scripted response".into());
+            }
+            Ok(responses.remove(0))
+        }
+    }
+
+    #[test]
+    fn graph_sync_round_replays_then_delta_and_persists_cursor() {
+        let now = 1_800_000_000i64;
+        let mut app = graph_demo_app();
+        let local_id = app.store.calendars[0].id.clone();
+        let start = DateTime::from_epoch_seconds_utc(now + 86_400);
+        app.store.add_event(Event::new(
+            "local-new",
+            &local_id,
+            "Offline edit",
+            start,
+            start.add_minutes(30),
+        ));
+        let mut queue = GraphWriteQueue::default();
+        queue.enqueue(GraphPendingWrite::Create {
+            local_event_id: "local-new".into(),
+            graph_calendar_id: String::new(),
+            title: "Offline edit".into(),
+            body_json: "{}".into(),
+        });
+        app.meta.caldav.as_mut().unwrap().graph_pending_writes = queue.serialize();
+        let ok = |body: &str| GraphResponse {
+            status: 200,
+            body: body.into(),
+            retry_after_secs: None,
+        };
+        let transport = ScriptedGraph {
+            responses: std::sync::Mutex::new(vec![
+                ok(
+                    r#"{"value":[{"id":"c1","name":"Calendar","isDefaultCalendar":true,"canEdit":true}]}"#,
+                ),
+                ok(r#"{"id":"srv-new"}"#),
+                ok(
+                    r#"{"value":[{"id":"srv-new","subject":"Offline edit","start":{"dateTime":"2027-01-16T08:00:00","timeZone":"UTC"},"end":{"dateTime":"2027-01-16T08:30:00","timeZone":"UTC"}}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView/delta?$deltatoken=t1"}"#,
+                ),
+            ]),
+            requests: std::sync::Mutex::new(Vec::new()),
+        };
+        let summary =
+            graph_sync_with_transport(&transport, &mut app.store, &mut app.meta, "tok", now)
+                .unwrap();
+        assert!(summary.contains("1 Microsoft change(s) sent"), "{summary}");
+        assert!(summary.contains("full"), "{summary}");
+        assert!(app.store.event("graph:srv-new").is_some());
+        let caldav = app.meta.caldav.as_ref().unwrap();
+        assert!(caldav.graph_delta_link.contains("t1"));
+        assert_eq!(caldav.graph_account, "ada@outlook.com");
+        assert!(caldav.graph_pending_writes.is_empty());
+        assert_eq!(caldav.last_sync_unix, Some(now));
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests[1].0, "POST");
+        assert!(requests[2].1.contains("/calendarView/delta?"));
     }
 }

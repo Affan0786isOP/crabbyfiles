@@ -238,6 +238,16 @@ app, the testing still owed before the app can be called done.
 
 ### Calendar (chief)
 
+- [ ] Mail/Calendar Leap-22 live proof: real Microsoft
+      account delta sync (initial + incremental +
+      tombstone + expired-token resync), GUI
+      create/edit/delete replay incl. offline queue across
+      restart, 429 throttling behavior; JSCalendar
+      import/export against a real JMAP-for-Calendars
+      server file. VM proof: scripted-transport tests
+      only (crabby-calendar 333 lib + 21 bin + 3
+      integration), graph-queue screenshots
+      Light/Dark/Glass.
 - [ ] Standard end gate for the completed app (whole-app run
       2026-12-17: gate evidence in its PR; this box checks
       only when CI + cross-review land)
@@ -1159,8 +1169,8 @@ app, the testing still owed before the app can be called done.
       until identity re-probed verified, execution stays
       gate-refused; Light/Dark/Glass renders (gallery
       2139); installer 235 lib + 17 bin tests, offline.
-      Fixture evidence only; identity re-probe wiring and
-      real-execution item below stay owed
+      Fixture evidence only; identity re-probe wiring
+      landed below; real-execution item stays owed
 - [x] Canonical install-journal placement (2026-12-18,
       glint): `journal_placement` discovery explicit >
       `CRABBY_INSTALL_JOURNAL` > canonical
@@ -1173,9 +1183,25 @@ app, the testing still owed before the app can be called done.
       sandbox journaling/resume (conflicts `--journal`,
       strict rc2) and wizard canonical probing by default
       on GUI launch (missing = no notice, renders never
-      probe); installer 245 lib + 19 bin tests, offline.
+      probe); installer 253 lib + 21 bin tests, offline.
       Fixture evidence only; real-execution item below
       stays owed
+      Identity re-probe wiring landed 2026-12-18 (glint):
+      `--recovery-notice` and the GUI launch probe live
+      disks (`probe_live_system`) and classify against the
+      re-probed identity, and the new `--recovery-manifest
+      PATH` modifier (GUI + `--recovery-notice` only,
+      strict rc2 conflicts mirroring `--recovery-journal`)
+      presents a sealed manifest whose digest is checked
+      against the journal — bounded 1 MiB regular-file
+      read, symlink/fifo/non-regular refused, unreadable
+      or unverifiable manifest exits 1 with no notice on
+      the CLI and shows a corrupt-style refusal banner in
+      the GUI, never a silent unverified fallback; strict
+      arg-parser + manifest-read fixture tests, offline.
+      Fixture evidence only; real-execution item below
+      (QEMU gate 3 / real-hardware gate 5, incl. swapped-
+      disk identity refusal) stays owed
 - [ ] Helper writes the recovery journal during real
       execution + real recovery resume proof: canonical
       placement above proven to persist across reboot/

@@ -121,6 +121,14 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod trust_reporting;
+pub use trust_reporting::{
+    mta_sts_mx_matches, mta_sts_policy_url, parse_bimi_record, parse_mta_sts_policy,
+    parse_mta_sts_txt, parse_tls_rpt_record, plan_bimi_display, plan_mta_sts_delivery,
+    summarize_tls_rpt_report, trust_posture_lines, BimiDisplayPlan, BimiRecord, MtaStsDecision,
+    MtaStsMode, MtaStsPolicy, MtaStsTxtRecord, TlsRptRecord, TlsRptSummary, MAX_MTA_STS_MAX_AGE,
+    MAX_MTA_STS_MX_PATTERNS, MAX_TLS_RPT_ENDPOINTS, MAX_TRUST_RECORD_BYTES,
+};
 pub mod arc;
 pub mod jmap;
 pub use arc::{

@@ -78,12 +78,13 @@ pub mod itip;
 pub mod keychain;
 pub use itip::{
     accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
-    build_counter, build_decline_counter, build_imip_body, build_invite_handoffs, build_publish,
-    build_refresh, build_refresh_request, build_reply_handoff, build_request, event_changes,
-    extract_imip, extract_method, handoff_file_name, imip_subject, outcome_status_line, parse_itip,
-    plan_itip, plan_reply_transport, reply_handoff_file_name, serialize_reply_handoff, ItipAction,
-    ItipMessage, ItipMethod, ItipOutcome, ItipProposal, ProposalKind as ItipProposalKind,
-    ReplyTransportPlan, ReplyTransportState, ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
+    build_counter, build_decline_counter, build_imip_body, build_invite_handoffs,
+    build_proposal_reply, build_publish, build_refresh, build_refresh_request, build_reply_handoff,
+    build_request, event_changes, extract_imip, extract_method, handoff_file_name, imip_subject,
+    outcome_status_line, parse_itip, plan_itip, plan_reply_transport, reply_handoff_file_name,
+    serialize_reply_handoff, ItipAction, ItipMessage, ItipMethod, ItipOutcome, ItipProposal,
+    ProposalKind as ItipProposalKind, ReplyTransportPlan, ReplyTransportState,
+    ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
 pub mod jscalendar;
@@ -184,10 +185,14 @@ pub use exceptions::{
 };
 pub use graph::{
     create_event as graph_create_event, delete_event as graph_delete_event,
-    fetch_calendar_view as graph_fetch_calendar_view, graph_error,
-    list_calendars as graph_list_calendars, merge_graph_fetch, update_event as graph_update_event,
-    GraphCalendar, GraphFetch, GraphMergeReport, GraphResponse, GraphTransport,
-    HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
+    fetch_calendar_delta as graph_fetch_calendar_delta,
+    fetch_calendar_view as graph_fetch_calendar_view, graph_error, is_delta_expired_response,
+    list_calendars as graph_list_calendars, local_event_to_graph_json, merge_graph_fetch,
+    merge_graph_fetch_full, replay_graph_writes, update_event as graph_update_event, GraphCalendar,
+    GraphDeltaFetch, GraphDeltaState, GraphEnqueueOutcome, GraphFetch, GraphMergeReport,
+    GraphPendingWrite, GraphReplayReport, GraphResponse, GraphTransport, GraphWriteError,
+    GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
+    MAX_GRAPH_PENDING_WRITES,
 };
 pub use i18n::LocaleNames;
 pub use ics::{

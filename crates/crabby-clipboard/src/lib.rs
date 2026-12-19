@@ -21,7 +21,13 @@
 //! simulation, privacy auditing, multi-format bundle
 //! packaging/verification, three-way sync-conflict
 //! resolution, transformation-recipe validation, and
-//! screen-reader announcement planning for shell surfaces.
+//! screen-reader announcement planning for shell surfaces,
+//! and Leap-8 depth: history forensics (sessions, gaps,
+//! bursts, re-copy chains), a content-addressed dedupe
+//! index (shingling, SimHash, MinHash, LSH), interchange
+//! formats (CF_HTML, uri-list, image containers), and a
+//! redaction vault (checksum-validated spans, reversible
+//! tokens that never store originals).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -39,8 +45,11 @@ pub mod bundle;
 pub mod codec;
 pub mod collections;
 pub mod exchange;
+pub mod fingerprint;
+pub mod forensics;
 pub mod i18n;
 pub mod insights;
+pub mod interchange;
 pub mod metrics;
 pub mod mime;
 pub mod model;
@@ -49,6 +58,7 @@ pub mod rich;
 pub mod share;
 pub mod structured;
 pub mod transform;
+pub mod vault;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView, InsightsBundle};
@@ -144,4 +154,29 @@ pub use bundle::{
     RecipeIssueKind, RecipeReport, Representation, SyncDecision, SyncPlan, SyncResolution,
     SyncSide, BUNDLE_HEADER, MAX_BUNDLE_BYTES, MAX_BUNDLE_ENTRIES, MAX_BUNDLE_PAYLOAD_BYTES,
     MAX_BUNDLE_REPRESENTATIONS, MAX_RECIPES, MAX_SYNC_RECORDS,
+};
+
+pub use fingerprint::{
+    dedupe_clusters, hamming_distance, jaccard, minhash_estimate, minhash_signature, shingle_set,
+    simhash, tokenize, ClusterReport, ContentAddress, DedupeCluster, DedupeIndex, DedupeMatch,
+    IndexedEntry, DEFAULT_CLUSTER_THRESHOLD, DEFAULT_SHINGLE_WIDTH, LSH_BANDS, LSH_ROWS,
+    MAX_INDEX_ENTRIES, MINHASH_PERMUTATIONS,
+};
+pub use forensics::{
+    normalize_for_chain, reconstruct_timeline, Burst, DuplicateChain, ForensicConfig, IdleGap,
+    InterArrival, Session, TimelineAnomaly, TimelineReport, DEFAULT_BURST_MIN_ENTRIES,
+    DEFAULT_BURST_WINDOW_SECS, DEFAULT_GAP_REPORT_SECS, DEFAULT_SESSION_GAP_SECS,
+    MAX_FORENSIC_ENTRIES,
+};
+pub use interchange::{
+    build_cf_html, build_uri_list, inspect_image_container, parse_cf_html,
+    parse_gnome_copied_files, parse_uri_list, uri_list_for_entry, CfHtml, ContainerItem,
+    FileDropAction, GnomeCopiedFiles, ImageContainer, ParsedUri, UriKind, UriList,
+    MAX_CONTAINER_ITEMS, MAX_INTERCHANGE_BYTES, MAX_URIS,
+};
+pub use vault::{
+    btc_base58check_form, btc_bech32_form, card_brand, eth_address_case, iban_valid, jwt_alg_label,
+    nino_valid, redaction_plan_for_entry, restore_text, scan_text, sha256, ssn_parts_valid,
+    tokenize_entry, tokenize_text, RedactionPlan, TokenizedText, Validation, VaultEntry, VaultKind,
+    VaultSpan, MAX_VAULT_SPANS,
 };
