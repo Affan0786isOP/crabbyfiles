@@ -488,13 +488,15 @@ pub use triangulate::{
 pub use fusion::{
     exposure_weight_map, focus_measure, focus_stack, fuse_exposures, mean_stack, median_stack,
     merge_hdr, render_hdr, sigma_clipped_stack, stack_report, FocusMeasure, FusionWeights,
-    HdrImage, StackReport, MAX_FUSION_FRAMES, MAX_FUSION_LEVELS, MAX_FUSION_PIXELS,
+    HdrImage, StackReport, MAX_FUSION_FRAMES, MAX_FUSION_FRAME_PIXELS, MAX_FUSION_LEVELS,
+    MAX_FUSION_PIXELS,
 };
 pub use hough::{
     dominant_orientations, edge_points, hough_circles, hough_lines, hough_lines_from_edges,
     line_report, line_segments, symmetry_axis, vanishing_point, vanishing_point_ransac, EdgePoint,
     HoughCircle, HoughLine, LineReport, LineSegment, SymmetryReport, MAX_CIRCLE_RADIUS,
-    MAX_DETECTIONS, MAX_HOUGH_PIXELS, MAX_RADIUS_STEPS, MAX_THETA_STEPS,
+    MAX_DETECTIONS, MAX_HOUGH_PIXELS, MAX_HOUGH_VOTES, MAX_RADIUS_STEPS, MAX_SYMMETRY_WORK,
+    MAX_THETA_STEPS,
 };
 pub use optical_flow::{
     block_matching, curl, divergence, flow_to_canvas, forward_backward_error, horn_schunck,

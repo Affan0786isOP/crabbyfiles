@@ -38,6 +38,11 @@ pub const MAX_FUSION_FRAMES: usize = 32;
 pub const MAX_FUSION_PIXELS: usize = 4_194_304;
 /// Most pyramid levels in exposure fusion.
 pub const MAX_FUSION_LEVELS: usize = 10;
+/// Most frame-pixels (frames x pixels per frame) in one
+/// stack operation. Capping frames and pixels separately
+/// still allowed 32 frames x 4M px, whose f32 weight maps,
+/// RGB fields and pyramids hold well over 2 GB.
+pub const MAX_FUSION_FRAME_PIXELS: usize = 8_388_608;
 
 /// Exponents for the Mertens weight terms. `1, 1, 1` is the
 /// paper default; zero disables a term.
@@ -130,6 +135,13 @@ fn validate_stack(frames: &[Canvas]) -> Option<(usize, usize)> {
     if frames
         .iter()
         .any(|f| !is_consistent_canvas(f) || f.width != first.width || f.height != first.height)
+    {
+        return None;
+    }
+    if frames
+        .len()
+        .checked_mul(first.pixels.len())
+        .map_or(true, |fp| fp > MAX_FUSION_FRAME_PIXELS)
     {
         return None;
     }
@@ -429,18 +441,32 @@ pub fn focus_measure(
     }
     let r = smooth_radius.min(16) as i32;
     if r > 0 {
+        // Box-smooth via an integral image: O(pixels) at any
+        // radius. The naive window sum is
+        // O(pixels * (2r+1)^2) — radius 16 on a 4M-pixel
+        // frame was ~4.3B operations.
         let src = out.clone();
+        let stride = w + 1;
+        let mut integral = vec![0.0f64; stride * (h + 1)];
+        for y in 0..h {
+            let mut row_sum = 0.0f64;
+            for x in 0..w {
+                row_sum += src[y * w + x] as f64;
+                integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + row_sum;
+            }
+        }
         for y in 0..h as i32 {
+            let y0 = (y - r).max(0) as usize;
+            let y1 = (y + r).min(h as i32 - 1) as usize;
             for x in 0..w as i32 {
-                let mut sum = 0.0f32;
-                let mut count = 0usize;
-                for wy in (y - r).max(0)..=(y + r).min(h as i32 - 1) {
-                    for wx in (x - r).max(0)..=(x + r).min(w as i32 - 1) {
-                        sum += src[wy as usize * w + wx as usize];
-                        count += 1;
-                    }
-                }
-                out[y as usize * w + x as usize] = sum / count as f32;
+                let x0 = (x - r).max(0) as usize;
+                let x1 = (x + r).min(w as i32 - 1) as usize;
+                let sum = integral[(y1 + 1) * stride + x1 + 1]
+                    - integral[y0 * stride + x1 + 1]
+                    - integral[(y1 + 1) * stride + x0]
+                    + integral[y0 * stride + x0];
+                let count = ((x1 - x0 + 1) * (y1 - y0 + 1)) as f64;
+                out[y as usize * w + x as usize] = (sum / count) as f32;
             }
         }
     }
@@ -877,5 +903,61 @@ mod tests {
         };
         let fused = fuse_exposures(&[a.clone(), a], w).unwrap();
         assert!(fused.pixels.iter().all(|&p| p == 0xff80_8080));
+    }
+
+    #[test]
+    fn frame_pixel_product_cap_refuses() {
+        // Regression (Glint Leap-13 review): frames and
+        // pixels were capped separately, so 32 frames x 4M
+        // px held >2 GB of f32 fields. The product is now
+        // capped in validate_stack, covering every stack op.
+        let frame = Canvas::new(1024, 1024, 0xff80_8080);
+        let over: Vec<Canvas> = (0..9).map(|_| frame.clone()).collect();
+        assert!(over.len() * frame.pixels.len() > MAX_FUSION_FRAME_PIXELS);
+        assert!(mean_stack(&over).is_none());
+        assert!(median_stack(&over).is_none());
+        assert!(fuse_exposures(&over, FusionWeights::default()).is_none());
+        assert!(focus_stack(&over, FocusMeasure::Tenengrad).is_none());
+        assert!(merge_hdr(&over, &[1.0; 9], 2.2).is_none());
+        assert!(stack_report(&over).is_none());
+        // Within the product cap the same frame size works.
+        let within: Vec<Canvas> = (0..4).map(|_| frame.clone()).collect();
+        assert!(mean_stack(&within).is_some());
+    }
+
+    #[test]
+    fn focus_measure_smoothing_matches_naive_window() {
+        // The box smoothing is an integral image now
+        // (O(pixels) at any radius instead of
+        // O(pixels * window)); it must reproduce the naive
+        // clipped-window mean of the unsmoothed map,
+        // including at radius 16 on a larger frame.
+        let c = grey(48, 40, |x, y| (x * 37 + y * 91) % 256);
+        let raw = focus_measure(&c, FocusMeasure::Tenengrad, 0).unwrap();
+        for r in [1u32, 3, 16] {
+            let smoothed = focus_measure(&c, FocusMeasure::Tenengrad, r).unwrap();
+            let ri = r as i32;
+            for y in 0..40i32 {
+                for x in 0..48i32 {
+                    let (mut sum, mut count) = (0.0f64, 0usize);
+                    for wy in (y - ri).max(0)..=(y + ri).min(39) {
+                        for wx in (x - ri).max(0)..=(x + ri).min(47) {
+                            sum += raw[wy as usize * 48 + wx as usize] as f64;
+                            count += 1;
+                        }
+                    }
+                    let expect = (sum / count as f64) as f32;
+                    let got = smoothed[y as usize * 48 + x as usize];
+                    assert!(
+                        (got - expect).abs() < 1e-5,
+                        "r{r} ({x},{y}) {got} vs {expect}"
+                    );
+                }
+            }
+        }
+        // Radius 16 on a megapixel frame completes via the
+        // integral image (naive: ~1.1B window visits).
+        let big = Canvas::new(1024, 1024, 0xff80_8080);
+        assert!(focus_measure(&big, FocusMeasure::Laplacian, 16).is_some());
     }
 }

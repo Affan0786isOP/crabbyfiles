@@ -222,6 +222,33 @@ impl Psf {
     pub fn mass(&self) -> f32 {
         self.kernel.iter().sum()
     }
+
+    /// Re-validate a possibly hand-constructed PSF. The
+    /// fields are public, so every entry point that indexes
+    /// `kernel[ky * width + kx]` must check the invariants
+    /// [`Psf::from_kernel`] establishes — odd sides within
+    /// [`MAX_PSF_SIDE`], `kernel.len() == width * height`,
+    /// entries finite and non-negative with positive mass —
+    /// rather than trusting them. A forged
+    /// `Psf { width: 100_000, height: 100_000, kernel: vec![1.0] }`
+    /// otherwise passes a length-based work check and then
+    /// panics out of bounds (or loops unboundedly).
+    fn is_valid(&self) -> bool {
+        if self.width == 0 || self.height == 0 || self.width % 2 == 0 || self.height % 2 == 0 {
+            return false;
+        }
+        if self.width > MAX_PSF_SIDE || self.height > MAX_PSF_SIDE {
+            return false;
+        }
+        if self.kernel.len() != self.width * self.height {
+            return false;
+        }
+        if self.kernel.iter().any(|&k| !k.is_finite() || k < 0.0) {
+            return false;
+        }
+        let mass: f64 = self.kernel.iter().map(|&k| k as f64).sum();
+        mass > 0.0 && mass.is_finite()
+    }
 }
 
 fn airy_intensity(q: f32) -> f32 {
@@ -294,13 +321,19 @@ fn convolve_field(field: &[f32], w: usize, h: usize, psf: &Psf) -> Vec<f32> {
 }
 
 fn work_ok(n: usize, psf: &Psf, iterations: u32) -> bool {
-    n.checked_mul(psf.kernel.len())
+    // Callers validate the PSF first, so width * height ==
+    // kernel.len(); charge the true kernel area either way.
+    n.checked_mul(psf.width)
+        .and_then(|x| x.checked_mul(psf.height))
         .and_then(|x| x.checked_mul(iterations.max(1) as usize))
         .map_or(false, |work| work <= 536_870_912)
 }
 
 /// Blur `canvas` by `psf` (edge-clamped; alpha preserved).
 pub fn convolve_psf(canvas: &Canvas, psf: &Psf) -> Option<Canvas> {
+    if !psf.is_valid() {
+        return None;
+    }
     let (w, h, rgb) = channels(canvas)?;
     if !work_ok(w * h, psf, 1) {
         return None;
@@ -319,6 +352,9 @@ pub fn convolve_psf(canvas: &Canvas, psf: &Psf) -> Option<Canvas> {
 /// is the useful range for photographs. The estimate stays
 /// non-negative by construction.
 pub fn richardson_lucy(canvas: &Canvas, psf: &Psf, iterations: u32) -> Option<Canvas> {
+    if !psf.is_valid() {
+        return None;
+    }
     let (w, h, observed) = channels(canvas)?;
     let iters = iterations.clamp(1, MAX_RL_ITERATIONS);
     if !work_ok(w * h, psf, iters.saturating_mul(2)) {
@@ -380,7 +416,7 @@ fn fft2(data: &mut [(f64, f64)], w: usize, h: usize, inverse: bool) -> bool {
 /// to powers of two, so the convolution is circular —
 /// expect some wrap-around at the edges on strong blurs.
 pub fn wiener_deconvolve(canvas: &Canvas, psf: &Psf, noise_to_signal: f32) -> Option<Canvas> {
-    if !noise_to_signal.is_finite() || noise_to_signal <= 0.0 {
+    if !noise_to_signal.is_finite() || noise_to_signal <= 0.0 || !psf.is_valid() {
         return None;
     }
     let (w, h, rgb) = channels(canvas)?;
@@ -910,5 +946,85 @@ mod tests {
         // Huge iteration counts clamp instead of hanging:
         // (work cap refuses this combination outright).
         assert!(richardson_lucy(&a, &Psf::box_psf(63).unwrap(), u32::MAX).is_none());
+    }
+
+    #[test]
+    fn forged_psf_refused_not_panicking() {
+        // Regression (Glint Leap-13 review): Psf fields are
+        // public, so entry points must re-validate. The
+        // first case used to pass the kernel-length work
+        // check and panic indexing kernel[ky*width+kx].
+        let a = Canvas::new(16, 16, 0xff80_8080);
+        let forged = [
+            // Huge sides, tiny kernel.
+            Psf {
+                width: 100_000,
+                height: 100_000,
+                kernel: vec![1.0],
+            },
+            // Kernel shorter than width*height.
+            Psf {
+                width: 5,
+                height: 5,
+                kernel: vec![1.0; 3],
+            },
+            // Kernel longer than width*height.
+            Psf {
+                width: 3,
+                height: 3,
+                kernel: vec![1.0; 25],
+            },
+            // Even side (no centre).
+            Psf {
+                width: 4,
+                height: 4,
+                kernel: vec![1.0; 16],
+            },
+            // Side beyond the cap, consistent length.
+            Psf {
+                width: 65,
+                height: 65,
+                kernel: vec![1.0; 65 * 65],
+            },
+            // Non-finite / negative / zero-mass entries.
+            Psf {
+                width: 3,
+                height: 3,
+                kernel: vec![f32::NAN; 9],
+            },
+            Psf {
+                width: 3,
+                height: 3,
+                kernel: vec![f32::INFINITY; 9],
+            },
+            Psf {
+                width: 3,
+                height: 3,
+                kernel: vec![-1.0; 9],
+            },
+            Psf {
+                width: 3,
+                height: 3,
+                kernel: vec![0.0; 9],
+            },
+            Psf {
+                width: 0,
+                height: 0,
+                kernel: vec![],
+            },
+        ];
+        for psf in &forged {
+            assert!(convolve_psf(&a, psf).is_none(), "{psf:?}");
+            assert!(richardson_lucy(&a, psf, 10).is_none(), "{psf:?}");
+            assert!(wiener_deconvolve(&a, psf, 1e-3).is_none(), "{psf:?}");
+        }
+        // A hand-built but valid (unnormalised) kernel works.
+        let ok = Psf {
+            width: 3,
+            height: 3,
+            kernel: vec![1.0; 9],
+        };
+        assert!(convolve_psf(&a, &ok).is_some());
+        assert!(wiener_deconvolve(&a, &ok, 1e-3).is_some());
     }
 }
