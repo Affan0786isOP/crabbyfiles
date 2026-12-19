@@ -53,6 +53,11 @@ CURRENT_BLOCK = re.compile(
     r"<!-- current-state:start -->(.*?)<!-- current-state:end -->", re.S)
 
 STALE = [
+    "two-boot",
+    "guest-probe-owed",
+    "per-app icons do not exist",
+    "pr #289",
+    "pr #290",
     "not in prototype",
     "not added yet",
     "no installer",
@@ -150,14 +155,24 @@ def current_surfaces(root, problems=None):
         surfaces.append((rel + " [current-state block]",
                          "\n".join(blocks) if blocks else None))
     for rel in ("packaging/distro/README.md",
-                "packaging/distro/PERSISTENCE.md"):
+                "packaging/distro/PERSISTENCE.md",
+                "packaging/distro/fixtures/README.md"):
         surfaces.append((rel, read(root, rel, problems)))
-    build = read(root, "packaging/distro/build-iso.sh", problems)
-    header = None
-    if build is not None:
-        header = "\n".join(l for l in build.splitlines()
-                           if l.startswith("#"))
-    surfaces.append(("packaging/distro/build-iso.sh [header]", header))
+    # Script headers are current-state prose too: harness usage,
+    # ack values and marker contracts live there and drifted
+    # before (stale ack value, stale PR numbers, two-boot).
+    for rel in ("packaging/distro/build-iso.sh",
+                "packaging/distro/qemu-install-test.sh",
+                "packaging/distro/qemu-persistence-test.sh",
+                "packaging/distro/qemu-powerloss-test.sh",
+                "packaging/distro/live-build/config/includes.chroot"
+                "/usr/local/bin/crabby-persistence-setup"):
+        text = read(root, rel, problems)
+        header = None
+        if text is not None:
+            header = "\n".join(l for l in text.splitlines()
+                               if l.startswith("#"))
+        surfaces.append((rel + " [header]", header))
     return surfaces
 
 
@@ -177,7 +192,7 @@ def check(root):
     installer_tests = 0
     src = root / "crates/crabby-installer/src"
     if src.is_dir():
-        for rs in sorted(src.glob("*.rs")):
+        for rs in sorted(src.rglob("*.rs")):
             text = read(root, rs.relative_to(root).as_posix(), problems)
             installer_tests += (text or "").count("#[test]")
 
@@ -205,8 +220,9 @@ def check(root):
     # Installer test count claim (whole doc: its Tests section
     # is current-state prose even outside the block).
     installer_doc = read(root, "docs/DISTRO_INSTALLER.md", problems) or ""
-    claims = re.findall(r"cargo test -p crabby-installer` — (\d+) tests",
-                        installer_doc)
+    claims = re.findall(
+        r"cargo test -p crabby-installer` — (\d+) (?:tests|`#\[test\]` in `src/`)",
+        installer_doc)
     if not claims:
         fail("docs/DISTRO_INSTALLER.md: no installer test-count claim")
     elif int(claims[0]) != installer_tests:
@@ -303,6 +319,11 @@ SELF_TEST_FILES = [
     "packaging/distro/PERSISTENCE.md",
     "packaging/distro/build-iso.sh",
     "packaging/distro/qemu-persistence-test.sh",
+    "packaging/distro/qemu-install-test.sh",
+    "packaging/distro/qemu-powerloss-test.sh",
+    "packaging/distro/fixtures/README.md",
+    "packaging/distro/live-build/config/includes.chroot"
+    "/usr/local/bin/crabby-persistence-setup",
     "packaging/distro/check-persistence.py",
     "packaging/distro/fixtures/persistence/persistence.conf",
     "packaging/distro/fixtures/boot-menu/grub.cfg",
@@ -325,8 +346,10 @@ def self_test(root):
             shutil.copyfile(root / rel, dest)
         src = tree / "crates/crabby-installer/src"
         src.mkdir(parents=True)
-        for rs in (root / "crates/crabby-installer/src").glob("*.rs"):
-            shutil.copyfile(rs, src / rs.name)
+        for rs in (root / "crates/crabby-installer/src").rglob("*.rs"):
+            dest = src / rs.relative_to(root / "crates/crabby-installer/src")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rs, dest)
 
         clean = check(tree)
         assert not clean, f"self-test clean tree drifted: {clean}"
@@ -401,7 +424,14 @@ def main():
                   "[--self-test]", file=sys.stderr)
             return 2
     if self_test_flag:
-        return self_test(root)
+        # Clean failure, never a traceback: a drifted tree (e.g.
+        # the installer test count, owned elsewhere) is a listed
+        # FAIL with rc1, not an assert crash.
+        try:
+            return self_test(root)
+        except (AssertionError, OSError) as exc:
+            print(f"FAIL: doc-drift self-test: {exc}")
+            return 1
     problems = check(root)
     for problem in problems:
         print(f"FAIL: doc drift: {problem}")
