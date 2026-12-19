@@ -61,9 +61,12 @@ impl Text {
         let k = p.scale();
         let ds = size * k;
         let mut pen = x;
-        for ch in s.chars() {
+        for ch in s.chars().take(4096) {
             let key = (ch, (ds * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
+            if cache.len() >= 4096 && !cache.contains_key(&key) {
+                cache.clear();
+            }
             if !cache.contains_key(&key) {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
@@ -104,25 +107,39 @@ impl Text {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
+        // Incremental width with a char ceiling: re-measuring a
+        // growing prefix per char is O(n^2) on a hostile label
+        // (e.g. hundreds of thousands of zero-width chars).
+        let ellipsis_w = self.width("…", size);
         let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
-                break;
+        let mut w = 0.0f32;
+        for ch in s.chars().take(512) {
+            let cw = self.width(&ch.to_string(), size);
+            if w + cw > max {
+                if w + ellipsis_w > max {
+                    while !out.is_empty() && w + ellipsis_w > max {
+                        let removed = out.pop().unwrap();
+                        w -= self.width(&removed.to_string(), size);
+                    }
+                }
+                out.push('…');
+                return out;
             }
+            w += cw;
             out.push(ch);
         }
-        out.push('…');
+        if s.chars().count() > 512 {
+            out.push('…');
+        }
         out
     }
     fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
-        for word in s.split_whitespace() {
+        for word in s.split_whitespace().take(256) {
+            let word: String = word.chars().take(256).collect();
             let cand = if cur.is_empty() {
-                word.to_string()
+                word.clone()
             } else {
                 format!("{cur} {word}")
             };
@@ -133,7 +150,7 @@ impl Text {
                 if lines.len() >= max_lines {
                     return lines;
                 }
-                cur = word.to_string();
+                cur = word;
             }
         }
         if !cur.is_empty() && lines.len() < max_lines {
@@ -286,8 +303,10 @@ impl App {
             .selected
             .as_ref()
             .and_then(|id| self.state.points.iter().position(|p| &p.id == id))
-            .unwrap_or(0) as i32;
-        let next = (cur + delta).clamp(0, self.state.points.len() as i32 - 1) as usize;
+            .unwrap_or(0)
+            .min(i32::MAX as usize) as i32;
+        let last = (self.state.points.len() - 1).min(i32::MAX as usize) as i32;
+        let next = cur.saturating_add(delta).clamp(0, last) as usize;
         self.selected = Some(self.state.points[next].id.clone());
         if next < self.scroll {
             self.scroll = next;
@@ -1329,8 +1348,10 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 p,
                 if point.verified {
                     "Verified on disk"
-                } else {
+                } else if app.state.sample_data {
                     "Sample data"
+                } else {
+                    "Unverified"
                 },
                 detail.right() - 16.0,
                 detail.y() + 22.0,
@@ -1486,10 +1507,40 @@ fn draw_backup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let rows_bottom = top + app.state.backups.len() as f32 * 102.0;
     if l.content.bottom() - rows_bottom > 120.0 {
         let (score, reasons) = app.state.readiness(now_unix());
-        let items: Vec<(bool, String)> = reasons
+        // Structured checks, not string prefixes: a stale or
+        // future-dated reason must not render as a green check.
+        let now = now_unix();
+        let fresh_verified = app
+            .state
+            .points
             .iter()
-            .map(|r| (!r.starts_with("No "), r.clone()))
-            .collect();
+            .filter(|p| p.verified)
+            .filter_map(|p| p.created_unix)
+            .any(|t| {
+                crabby_recovery::sane_point_time(t, now) && now.saturating_sub(t) <= 7 * 86_400
+            });
+        let items: Vec<(bool, String)> = vec![
+            (
+                app.state.usable_providers() > 0,
+                "A snapshot provider is available.".into(),
+            ),
+            (
+                app.state.points.iter().any(|p| p.verified),
+                "A verified restore point exists.".into(),
+            ),
+            (
+                fresh_verified,
+                "The latest verified point is within 7 days.".into(),
+            ),
+            (
+                app.state
+                    .backups
+                    .iter()
+                    .any(|b| b.state == BackupState::Healthy),
+                "A backup is confirmed up to date.".into(),
+            ),
+        ];
+        let _ = &reasons;
         checklist_panel(
             app,
             text,
@@ -1658,8 +1709,12 @@ fn draw_reset(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             "Before any reset (vendor flow)",
             &[
                 (
-                    app.state.usable_providers() > 0,
-                    "A snapshot provider is available and its latest point is recent.".into(),
+                    app.state.usable_providers() > 0
+                        && app.state.points.iter().filter(|p| p.verified).filter_map(|p| p.created_unix).any(|t| {
+                            crabby_recovery::sane_point_time(t, now_unix())
+                                && now_unix().saturating_sub(t) <= 7 * 86_400
+                        }),
+                    "A snapshot provider is available and its latest verified point is recent.".into(),
                 ),
                 (
                     app.state
@@ -2472,7 +2527,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             let table = points_table(l.content);
             let rows_top = table.y() + table_header_h() + 4.0;
             if pt.x >= table.x() && pt.x <= table.right() && pt.y >= rows_top {
-                let idx = app.scroll + ((pt.y - rows_top) / row_h()).floor().max(0.0) as usize;
+                let idx = app
+                    .scroll
+                    .saturating_add(((pt.y - rows_top) / row_h()).floor().max(0.0) as usize);
                 if idx < app.scroll + visible_rows(table) {
                     if let Some(point) = app.state.points.get(idx) {
                         app.selected = Some(point.id.clone());
@@ -2572,8 +2629,18 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(format!(
                 "refusing symlinked/non-regular render destination {}",
-                path.display()
+                sanitize_text(&path.display().to_string())
             ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(format!(
+                    "refusing hard-linked render destination {}",
+                    sanitize_text(&path.display().to_string())
+                ));
+            }
         }
     }
     let mut cur = path.parent();
@@ -2585,7 +2652,8 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     let canonical = std::fs::canonicalize(dir).unwrap_or_default();
-                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    let exempt = cfg!(target_os = "macos")
+                        && matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
                         && canonical
                             .to_str()
                             .map(|c| c.starts_with("/private/"))
@@ -2593,17 +2661,20 @@ fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
                     if !exempt {
                         return Err(format!(
                             "refusing symlinked render parent {}",
-                            dir.display()
+                            sanitize_text(&dir.display().to_string())
                         ));
                     }
                 } else if !meta.is_dir() {
                     return Err(format!(
                         "render parent is not a directory: {}",
-                        dir.display()
+                        sanitize_text(&dir.display().to_string())
                     ));
                 }
             }
-            Err(_) => break,
+            // Missing component: keep walking existing ancestors
+            // so a symlinked grandparent is refused before
+            // create_dir_all creates anything inside its target.
+            Err(_) => {}
         }
         cur = dir.parent();
     }
@@ -2619,7 +2690,30 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
             check_render_destination(dest)?;
         }
     }
-    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+    // Open with O_NOFOLLOW and write via the fd: a destination
+    // swapped for a symlink after the check is refused by the
+    // open itself, not written through. (Parent-component swap
+    // in the same window remains a named residual race.)
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(O_NOFOLLOW).mode(0o644);
+    }
+    let mut file = opts
+        .open(dest)
+        .map_err(|e| format!("write screenshot png: {e}"))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err("refusing non-regular render destination".into());
+    }
+    file.write_all(png)
+        .map_err(|e| format!("write screenshot png: {e}"))
 }
 
 fn render_png(app: &App, text: &Text, path: &str) {
@@ -2654,11 +2748,21 @@ fn main() {
         return;
     }
     if args.boot_status {
-        let path = args
-            .cmdline_file
-            .clone()
-            .or_else(|| std::env::var("CRABBY_CMDLINE_FILE").ok())
-            .unwrap_or_else(|| "/proc/cmdline".to_string());
+        let path = match args.cmdline_file.clone() {
+            Some(p) => p,
+            None => match std::env::var_os("CRABBY_CMDLINE_FILE") {
+                Some(v) => match v.into_string() {
+                    Ok(p) if !p.is_empty() => p,
+                    _ => {
+                        eprintln!(
+                            "crabby-recovery: CRABBY_CMDLINE_FILE is empty or not UTF-8 (try --help)"
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                None => "/proc/cmdline".to_string(),
+            },
+        };
         // Lossy UTF-8: a hostile/non-UTF8 command line must classify
         // (or fail closed), never panic.
         let status = match boot_mode::read_cmdline_file(std::path::Path::new(&path)) {
@@ -2707,13 +2811,15 @@ fn main() {
     // explicit --theme/--section/--locale (or theme env) still win.
     // An empty CRABBY_RECOVERY_RENDER is a usage error, not a
     // render to "" or a silent GUI launch.
-    if args.render.is_none()
-        && std::env::var_os("CRABBY_RECOVERY_RENDER")
-            .map(|v| v.is_empty())
-            .unwrap_or(false)
-    {
-        eprintln!("crabby-recovery: CRABBY_RECOVERY_RENDER is empty (try --help)");
-        std::process::exit(2);
+    if args.render.is_none() {
+        if let Some(v) = std::env::var_os("CRABBY_RECOVERY_RENDER") {
+            if v.is_empty() || v.to_str().is_none() {
+                eprintln!(
+                    "crabby-recovery: CRABBY_RECOVERY_RENDER is empty or not UTF-8 (try --help)"
+                );
+                std::process::exit(2);
+            }
+        }
     }
     let rendering = args.render.is_some() || std::env::var_os("CRABBY_RECOVERY_RENDER").is_some();
     let prefs = if rendering {
@@ -2819,14 +2925,23 @@ fn main() {
                     let page = visible_rows(points_table(layout(w as f32, h as f32).content));
                     let max_scroll = app.state.points.len().saturating_sub(page);
                     let step = (delta_y * 3.0).round() as i32;
-                    app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                    let cur = app.scroll.min(i32::MAX as usize) as i32;
+                    let max = max_scroll.min(i32::MAX as usize) as i32;
+                    app.scroll = cur.saturating_add(step).clamp(0, max) as usize;
                 }
             }
             Some(Event::Text(s)) => {
                 if matches!(app.dialog, Some(Dialog::Create)) {
+                    let room = |cur: &String| 256usize.saturating_sub(cur.chars().count());
                     match app.focus {
-                        Field::Label => app.create_label.push_str(&s),
-                        Field::Phrase => app.create_phrase.push_str(&s),
+                        Field::Label => {
+                            let take = room(&app.create_label);
+                            app.create_label.extend(s.chars().take(take));
+                        }
+                        Field::Phrase => {
+                            let take = room(&app.create_phrase);
+                            app.create_phrase.extend(s.chars().take(take));
+                        }
                     }
                     app.dialog_result = None;
                 } else {

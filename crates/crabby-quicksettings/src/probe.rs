@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::model::{Battery, PowerProfile, QuickState};
+use crate::model::{Battery, QuickState};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Readout {
@@ -34,15 +34,54 @@ pub struct Probe {
 }
 
 fn read(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
+    use std::io::Read;
+    // Bounded, non-blocking, regular-file only: a hostile
+    // sysfs-shaped tree (FIFO, huge file) cannot hang/OOM us.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o4000; // O_NONBLOCK (sysfs entries may be symlinks)
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text).ok()?;
+    if text.len() > 4096 {
+        return None;
+    }
+    Some(text.trim().to_string())
+}
+fn clean_name(name: &str) -> String {
+    name.chars()
+        .take(128)
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 fn list(dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+            rd.take(512)
+                .filter_map(|e| e.ok())
+                .map(|e| clean_name(&e.file_name().to_string_lossy()))
+                .filter(|n| !n.is_empty())
                 .collect()
         })
         .unwrap_or_default();
@@ -64,7 +103,11 @@ pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery
     Some(Battery {
         percent,
         charging: status.eq_ignore_ascii_case("Charging"),
-        plugged: !status.eq_ignore_ascii_case("Discharging"),
+        // Only known AC states prove plugged; Unknown/garbage
+        // must not suppress low-battery logic.
+        plugged: ["Charging", "Full", "Not charging"]
+            .iter()
+            .any(|s| status.eq_ignore_ascii_case(s)),
         minutes_left: None,
         source: format!("/sys/class/power_supply/{name}"),
     })
@@ -147,18 +190,40 @@ pub fn probe_linux() -> Probe {
                 let mut bat = parse_battery(&cap, &st, &name);
                 if let Some(b) = bat.as_mut() {
                     // Time estimate from energy_now/power_now or
-                    // charge_now/current_now when present.
+                    // charge_now/current_now when present. That
+                    // ratio is time-to-empty; while charging use
+                    // (full-now)/rate, never label it time-to-full
+                    // from the discharging ratio.
                     let num = |f: &str| read(&dir.join(f)).and_then(|s| s.parse::<f64>().ok());
-                    b.minutes_left = match (num("energy_now"), num("power_now")) {
-                        (Some(e), Some(w)) => estimate_minutes(e, w),
-                        _ => match (num("charge_now"), num("current_now")) {
-                            (Some(c), Some(i)) => estimate_minutes(c, i),
-                            _ => None,
-                        },
+                    b.minutes_left = if b.charging {
+                        match (num("energy_full"), num("energy_now"), num("power_now")) {
+                            (Some(full), Some(now), Some(w)) if full > now => {
+                                estimate_minutes(full - now, w)
+                            }
+                            _ => {
+                                match (num("charge_full"), num("charge_now"), num("current_now")) {
+                                    (Some(full), Some(now), Some(i)) if full > now => {
+                                        estimate_minutes(full - now, i)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        }
+                    } else {
+                        match (num("energy_now"), num("power_now")) {
+                            (Some(e), Some(w)) => estimate_minutes(e, w),
+                            _ => match (num("charge_now"), num("current_now")) {
+                                (Some(c), Some(i)) => estimate_minutes(c, i),
+                                _ => None,
+                            },
+                        }
                     };
                 }
-                p.battery = bat;
-                break;
+                if bat.is_some() {
+                    p.battery = bat;
+                    break;
+                }
+                // Invalid first battery must not hide a valid second.
             }
         }
     }
@@ -268,16 +333,20 @@ pub fn probe_linux() -> Probe {
             .iter()
             .map(|n| read(&rf.join(n).join("state")).and_then(|s| parse_rfkill_state(&s)))
             .collect();
-        p.rfkill_blocked = Some(states.iter().all(|s| *s == Some(true)));
+        p.rfkill_blocked = if states.iter().any(|s| s.is_none()) {
+            None // unknown radio state is not "not blocked"
+        } else {
+            Some(states.iter().all(|s| *s == Some(true)))
+        };
         row(
             "Airplane (rfkill)",
             format!(
                 "{} radio(s), {}",
                 radios.len(),
-                if p.rfkill_blocked == Some(true) {
-                    "all blocked"
-                } else {
-                    "not all blocked"
+                match p.rfkill_blocked {
+                    Some(true) => "all blocked",
+                    Some(false) => "not all blocked",
+                    None => "state unknown",
                 }
             ),
             "/sys/class/rfkill",
@@ -339,26 +408,18 @@ impl Probe {
         if let Some(v) = self.brightness_pct {
             state.brightness = v.max(5);
         }
-        if self.wifi_present {
-            state.wifi = self.wifi_up;
-        }
-        if self.bluetooth_present {
-            state.bluetooth = true;
-        }
+        // Adapter presence / interface operstate do not prove
+        // radio power (unassociated wifi is operstate down with
+        // the radio on; a present BT adapter may be powered
+        // off). Only rfkill-blocked (below) is a power fact.
+        let _ = (self.wifi_present, self.wifi_up, self.bluetooth_present);
         if let Some(blocked) = self.rfkill_blocked {
             state.airplane = blocked;
         }
-        // Only a recognized governor overrides the (possibly
-        // persisted) profile; an unknown/absent governor is not
-        // evidence for Balanced.
-        match self.cpu_governor.as_deref() {
-            Some("powersave") => state.power_profile = PowerProfile::PowerSaver,
-            Some("performance") => state.power_profile = PowerProfile::Performance,
-            Some("schedutil") | Some("ondemand") | Some("conservative") => {
-                state.power_profile = PowerProfile::Balanced
-            }
-            _ => {}
-        }
+        // Governor is a hint, not the power profile (ppd often
+        // leaves the governor alone); never overwrite the
+        // persisted/actual profile from it.
+        let _ = &self.cpu_governor;
         // Seeding can combine readouts into an inconsistent
         // state (rfkill blocked while an interface reports up);
         // repair cross-toggle invariants before anyone renders it.
@@ -433,6 +494,27 @@ mod tests {
     }
 
     #[test]
+    fn depth_unknown_battery_status_and_adapter_presence_are_not_claims() {
+        let b = parse_battery("50", "Unknown", "BAT0").unwrap();
+        assert!(!b.plugged && !b.charging);
+        let b = parse_battery("50", "garbage", "BAT0").unwrap();
+        assert!(!b.plugged && !b.charging);
+        assert!(parse_battery("50", "Not charging", "BAT0").unwrap().plugged);
+        assert!(parse_battery("50", "Full", "BAT0").unwrap().plugged);
+        let probe = Probe {
+            bluetooth_present: true,
+            ..Default::default()
+        };
+        let mut state = QuickState::default();
+        state.bluetooth = false;
+        probe.seed_state(&mut state);
+        assert!(
+            !state.bluetooth,
+            "adapter present does not prove powered on"
+        );
+    }
+
+    #[test]
     fn seed_state_repairs_invariants_and_keeps_profile() {
         let probe = Probe {
             wifi_present: true,
@@ -442,14 +524,14 @@ mod tests {
             ..Default::default()
         };
         let mut state = QuickState::default();
-        state.power_profile = PowerProfile::Performance;
+        state.power_profile = crate::model::PowerProfile::Performance;
         probe.seed_state(&mut state);
         assert!(state.airplane);
         assert!(!state.wifi, "airplane invariant repaired after seeding");
         assert_eq!(state.saved_radios(), Some((true, false)));
         assert_eq!(
             state.power_profile,
-            PowerProfile::Performance,
+            crate::model::PowerProfile::Performance,
             "unknown governor must not overwrite the profile"
         );
         let probe = Probe {
@@ -457,6 +539,10 @@ mod tests {
             ..Default::default()
         };
         probe.seed_state(&mut state);
-        assert_eq!(state.power_profile, PowerProfile::Balanced);
+        assert_eq!(
+            state.power_profile,
+            crate::model::PowerProfile::Performance,
+            "governor is a hint, not the profile"
+        );
     }
 }

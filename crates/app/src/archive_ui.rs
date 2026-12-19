@@ -74,8 +74,9 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Compound extensions, longest first, stripped for display stems.
 const ARCHIVE_SUFFIXES: &[&str] = &[
-    ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".tzst", ".zip", ".tar",
-    ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst",
+    ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tgz", ".txz", ".tbz2", ".tzst",
+    ".zip", ".tar", ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".lz4", ".cab", ".iso", ".deb",
+    ".cpio", ".ar", ".rpm",
 ];
 
 /// Does this file name look like an archive we can browse? (Magic
@@ -126,6 +127,26 @@ pub(crate) fn archive_stem(name: &str) -> String {
         Some((stem, _)) if !stem.is_empty() => stem.to_string(),
         _ => name.to_string(),
     }
+}
+
+/// Display label for an archive's bytes, including the cabinet and
+/// LZ4 formats the core facade handles by magic (they are not
+/// `ArchiveFormat` variants yet; see `detect_format`). `None` when
+/// the bytes are not a recognized archive.
+pub(crate) fn archive_format_label(data: &[u8]) -> Option<&'static str> {
+    if crabby_core::cab::is_cab(data) {
+        return Some("CAB");
+    }
+    if crabby_core::lz4::is_lz4(data) {
+        return Some("LZ4");
+    }
+    if crabby_core::rpm::is_rpm(data) {
+        return Some("RPM");
+    }
+    if crabby_core::deb::is_deb(data) {
+        return Some("DEB");
+    }
+    detect_format(data).map(format_label)
 }
 
 pub(crate) fn format_label(format: ArchiveFormat) -> &'static str {
@@ -763,7 +784,8 @@ pub(crate) struct ArchiveSession {
     pub path: PathBuf,
     /// Name shown in the header (the archive's file name).
     pub display: String,
-    pub format: ArchiveFormat,
+    /// Display label ("ZIP", "CAB", "LZ4", ...).
+    pub format: &'static str,
     /// Archive bytes, shared with a pending password prompt
     /// when one is waiting on this session's operation.
     pub data: Arc<[u8]>,
@@ -958,7 +980,7 @@ pub(crate) enum ArchiveJob {
 pub(crate) struct OpenedArchive {
     pub path: PathBuf,
     pub display: String,
-    pub format: ArchiveFormat,
+    pub format: &'static str,
     pub data: Arc<[u8]>,
     pub entries: Vec<ArchiveEntry>,
     pub rar_set: Option<crabby_core::rar::RarVolumeSet>,
@@ -1288,10 +1310,10 @@ fn open_archive_source(
         }
         None => Arc::from(std::fs::read(path)?),
     };
-    let Some(format) = detect_format(&data) else {
+    let Some(format) = archive_format_label(&data) else {
         return Err(ArchiveError::Invalid("not an archive"));
     };
-    if format == ArchiveFormat::Rar {
+    if detect_format(&data) == Some(ArchiveFormat::Rar) {
         let set = crabby_core::rar::load_rar_volume_set_with_limit_and_password(
             path,
             MAX_ARCHIVE_BYTES,
@@ -1463,7 +1485,7 @@ impl App {
                 }
             }
         };
-        if detect_format(&head).is_none() {
+        if archive_format_label(&head).is_none() {
             return false; // named like an archive, isn't one
         }
         self.start_archive_open_pending(
@@ -1481,7 +1503,7 @@ impl App {
         &mut self,
         path: PathBuf,
         display: String,
-        format: ArchiveFormat,
+        format: &'static str,
         data: Arc<[u8]>,
         entries: Vec<ArchiveEntry>,
         rar_set: Option<crabby_core::rar::RarVolumeSet>,
@@ -1512,7 +1534,7 @@ impl App {
         session.status = crate::i18n::tf(
             "archive.status",
             &[
-                ("format", format_label(format)),
+                ("format", format),
                 ("count", &crate::i18n::fmt_int(session.entries.len() as i64)),
                 ("size", &crate::i18n::fmt_size(session.total_size())),
                 (
@@ -1902,7 +1924,7 @@ impl App {
     /// raise the password prompt).
     fn finish_open_entry(&mut self, name: &str, bytes: Vec<u8>) {
         if is_archive_name(name) {
-            if detect_format(&bytes).is_some() {
+            if archive_format_label(&bytes).is_some() {
                 // Nested archive: listing decode on the worker
                 // (the temp copy is written there); an encrypted
                 // header raises the prompt from the typed
@@ -2869,6 +2891,26 @@ mod tests {
         assert_eq!(archive_stem("old.r00"), "old");
         assert_eq!(archive_stem("backup.tgz"), "backup");
         assert_eq!(archive_stem("noext"), "noext");
+        // Cabinet / LZ4 / container formats core can list.
+        for name in [
+            "setup.cab",
+            "backup.tar.lz4",
+            "notes.lz4",
+            "disc.iso",
+            "pkg.deb",
+            "initrd.cpio",
+            "lib.ar",
+        ] {
+            assert!(is_archive_name(name), "{name}");
+        }
+        assert_eq!(archive_stem("backup.tar.lz4"), "backup");
+        assert_eq!(archive_stem("setup.cab"), "setup");
+        assert_eq!(archive_format_label(b"MSCF...."), Some("CAB"));
+        assert_eq!(archive_format_label(&[0x04, 0x22, 0x4D, 0x18]), Some("LZ4"));
+        assert_eq!(archive_format_label(b"plain text"), None);
+        let mut deb = b"!<arch>\ndebian-binary/  ".to_vec();
+        deb.resize(8 + 60, b' ');
+        assert_eq!(archive_format_label(&deb), Some("DEB"));
     }
 
     #[test]

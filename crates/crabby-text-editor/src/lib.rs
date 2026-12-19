@@ -24,12 +24,15 @@ pub mod agent;
 pub mod analysis;
 pub mod annotations;
 pub mod autopair;
+pub mod bidi;
 pub mod brackets;
 pub mod breadcrumbs;
 pub mod colors;
 pub mod column;
+pub mod completion;
 pub mod concordance;
 pub mod conflicts;
+pub mod crdt;
 pub mod diff;
 pub mod editorconfig;
 pub mod emmet;
@@ -41,8 +44,19 @@ pub mod grammar;
 pub mod grapheme;
 pub mod guides;
 pub mod heading_ops;
+pub mod histogram;
 pub mod keymap;
 pub mod largefile;
+pub mod leap15;
+pub mod leap16;
+pub mod leap17;
+pub mod leap18;
+pub mod leap19;
+pub mod leap20;
+pub mod leap21;
+pub mod leap22;
+pub mod leap22_models;
+pub mod leap22_strings;
 pub mod links;
 pub mod lsp;
 pub mod macros;
@@ -75,6 +89,7 @@ pub mod table;
 pub mod table_ops;
 pub mod textobjects;
 pub mod transforms;
+pub mod tsquery;
 pub mod undo_tree;
 pub mod unicode_audit;
 pub mod workspace;
@@ -120,6 +135,27 @@ pub use guides::{
     WhitespaceMark, WhitespaceMode,
 };
 pub use largefile::{index_stats, IndexStats, LargeFilePolicy, LineIndex, LineIndexBuilder};
+pub use leap15::{
+    align_columns_width, base64_decode, base64_encode, canonically_equivalent, combining_class,
+    compatibly_equivalent, count_words_uax29, deletion_variants, display_char_width, expand_tabs,
+    hex_decode, hex_encode, idna_decode_domain, idna_decode_label, idna_encode_domain,
+    idna_encode_label, is_normalized, multi_search, next_word_boundary, normalization_report,
+    normalize, pad_to_width, percent_decode, percent_decode_form, percent_decode_utf8,
+    percent_encode, prev_word_boundary, punycode_decode, punycode_encode, segment_words,
+    string_width, to_nfc, to_nfd, to_nfkc, to_nfkd, truncate_to_width, width_report,
+    width_with_tabs, word_at, word_boundaries, word_class, word_segment_report, AcMatch, AcOptions,
+    AcReplace, AcReport, AhoCorasick, Align, AmbiguousWidth, BkTree, DeleteIndex, IndexBuildStats,
+    IndexHit, IndexReport, NormForm, NormalizationReport, PercentSet, SegmentKind, WidthReport,
+    WordClass, WordSegReport, WordSegment,
+};
+pub use leap16::{
+    code_metrics, compare_selectors, cron_time, cron_timestamp, find_clones, max_satisfying,
+    parse_cron, parse_gitignore, parse_range, parse_version, selector_report, sort_selectors,
+    sort_versions, specificity, specificity_list, BumpKind, CloneGroup, CloneOccurrence,
+    CloneOptions, CloneReport, CmpOp, CodeMetrics, Comparator, CronExpr, CronTime, FunctionMetric,
+    Halstead, IgnoreAudit, IgnoreDecision, IgnoreRule, IgnoreSet, PreId, SelectorPart,
+    SelectorPartKind, SelectorReport, Specificity, Version, VersionRange,
+};
 pub use lsp::{
     CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
     FormattingOptions as LspFormattingOptions, Hover as LspHover, Location as LspLocation,
@@ -237,10 +273,29 @@ pub use links::{
     LinkKind, LinkReport, LinkStats, TargetKind,
 };
 
+pub use bidi::{
+    bidi_class, bidi_report, mirrored as bidi_mirrored, paragraph_direction,
+    resolve_levels as bidi_resolve_levels, visual_order as bidi_visual_order,
+    visual_string as bidi_visual_string, BaseDirection, BidiClass, BidiReport, VisualChar,
+};
 pub use brackets::{
     apply_repair, depth_histogram, depth_profile, diagnose as diagnose_brackets, enclosing_chain,
     pair_at, repair as repair_brackets, repair_plan, BracketChar, BracketDiagnosis, BracketIssue,
     DiagnoseOptions, EnclosingPair, IssueKind, RepairEdit, RepairPlan, RepairStrategy,
+};
+pub use completion::{
+    apply_completion, complete as complete_at, completion_report, harvest as harvest_identifiers,
+    score_match as completion_score, signature_help_at, word_prefix_at, Candidate, CandidateKind,
+    CompletionItem, CompletionReport, Param as SignatureParam, Signature, SignatureHelp,
+};
+pub use crdt::{
+    from_text as crdt_from_text, Crdt, CrdtStats, Id as CrdtId, Integrated as CrdtIntegrated,
+    Op as CrdtOp,
+};
+pub use histogram::{
+    detect_moves, histogram_diff as histogram_line_diff, histogram_report, refine_pair,
+    similarity as diff_similarity, HOp, HistogramDiff, HistogramStats, MovedBlock, RefinedSpan,
+    TokenKind as RefineTokenKind,
 };
 pub use ot::{
     map_position as ot_map_position, rebase as ot_rebase, transform as ot_transform,
@@ -269,6 +324,10 @@ pub use syntax_tree::{
     node_text as syntax_node_text, parse as parse_syntax_tree, Edit as SyntaxEdit,
     Node as SyntaxNode, NodeKind as SyntaxNodeKind, ReuseStats as SyntaxReuseStats,
     Tree as SyntaxTree, TreeStats as SyntaxTreeStats,
+};
+pub use tsquery::{
+    parse_query, query_report as ts_query_report, run_query, Capture as QueryCapture,
+    Predicate as QueryPredicate, Query as TsQuery, QueryError, QueryMatch, QueryReport,
 };
 pub use undo_tree::{
     diff_delta as undo_diff_delta, HistoryNode, HistoryStats, NodeId as HistoryNodeId,

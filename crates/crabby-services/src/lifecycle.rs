@@ -75,11 +75,26 @@ pub struct UnitDependencies {
 
 pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
     let mut deps = UnitDependencies::default();
-    for line in show_text.lines() {
+    // Bounded, validated, de-duplicated: hostile `show` text must not
+    // allocate an unbounded list or smuggle path/flag-shaped ids into
+    // the graph (where they would read as missing-but-plausible deps).
+    let mut seen_keys: HashSet<&str> = HashSet::new();
+    for line in show_text.lines().take(4096) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let list: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+        // First occurrence wins: a duplicated key must not replace
+        // the real dependency list with a spoofed one.
+        if !seen_keys.insert(key.trim()) {
+            continue;
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        let list: Vec<String> = value
+            .split_whitespace()
+            .filter(|v| validate_service_id(v).is_ok() && v.contains('.') && seen.insert(v))
+            .take(256)
+            .map(str::to_string)
+            .collect();
         match key.trim() {
             "Requires" => deps.requires = list,
             "Wants" => deps.wants = list,
@@ -98,6 +113,9 @@ pub fn parse_systemd_dependencies(show_text: &str) -> UnitDependencies {
 #[derive(Clone, Debug, Default)]
 pub struct DependencyGraph {
     deps: HashMap<String, Vec<String>>,
+    /// Edge set for O(1) duplicate checks (a Vec scan per insert is
+    /// quadratic on a unit with many dependencies).
+    edges: HashSet<(String, String)>,
 }
 
 impl DependencyGraph {
@@ -121,9 +139,13 @@ impl DependencyGraph {
             return Err(format!("{id} cannot depend on itself"));
         }
         self.deps.entry(dependency.to_string()).or_default();
-        let entry = self.deps.entry(id.to_string()).or_default();
-        if !entry.iter().any(|d| d == dependency) {
-            entry.push(dependency.to_string());
+        if self.edges.insert((id.to_string(), dependency.to_string())) {
+            self.deps
+                .entry(id.to_string())
+                .or_default()
+                .push(dependency.to_string());
+        } else {
+            self.deps.entry(id.to_string()).or_default();
         }
         Ok(())
     }
@@ -149,41 +171,61 @@ impl DependencyGraph {
     /// service once. Unknown targets and dependency cycles are
     /// errors naming the problem; nothing is silently dropped.
     pub fn start_order(&self, targets: &[&str]) -> Result<Vec<String>, String> {
-        let mut order = Vec::new();
-        let mut done: HashSet<String> = HashSet::new();
+        // Iterative DFS with an explicit stack + position map: a deep
+        // chain (hostile unit set) must not overflow the call stack,
+        // and cycle checks must not be a linear scan per node.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            Visiting,
+            Done,
+        }
+        let mut order: Vec<String> = Vec::new();
+        let mut marks: HashMap<&str, Mark> = HashMap::new();
         for target in targets {
             if !self.deps.contains_key(*target) {
                 return Err(format!("unknown service {target}"));
             }
-            let mut stack: Vec<String> = Vec::new();
-            self.visit(target, &mut done, &mut stack, &mut order)?;
+            if marks.get(target) == Some(&Mark::Done) {
+                continue;
+            }
+            // (node, next dependency index)
+            let mut stack: Vec<(&str, usize)> = vec![(target, 0)];
+            let mut pos: HashMap<&str, usize> = HashMap::new();
+            pos.insert(target, 0);
+            marks.insert(target, Mark::Visiting);
+            while let Some(&(node, idx)) = stack.last() {
+                let deps = self.dependencies_of(node);
+                if idx < deps.len() {
+                    stack.last_mut().expect("stack non-empty").1 += 1;
+                    let dep = deps[idx].as_str();
+                    match marks.get(dep) {
+                        Some(Mark::Done) => {}
+                        Some(Mark::Visiting) => {
+                            if let Some(&p) = pos.get(dep) {
+                                let mut cycle: Vec<&str> =
+                                    stack[p..].iter().map(|(n, _)| *n).collect();
+                                cycle.push(dep);
+                                return Err(format!("dependency cycle: {}", cycle.join(" -> ")));
+                            }
+                        }
+                        None => {
+                            if !self.deps.contains_key(dep) {
+                                return Err(format!("unknown service {dep}"));
+                            }
+                            pos.insert(dep, stack.len());
+                            marks.insert(dep, Mark::Visiting);
+                            stack.push((dep, 0));
+                        }
+                    }
+                } else {
+                    stack.pop();
+                    pos.remove(node);
+                    marks.insert(node, Mark::Done);
+                    order.push(node.to_string());
+                }
+            }
         }
         Ok(order)
-    }
-
-    fn visit(
-        &self,
-        id: &str,
-        done: &mut HashSet<String>,
-        stack: &mut Vec<String>,
-        order: &mut Vec<String>,
-    ) -> Result<(), String> {
-        if done.contains(id) {
-            return Ok(());
-        }
-        if let Some(pos) = stack.iter().position(|s| s == id) {
-            let mut cycle: Vec<&str> = stack[pos..].iter().map(String::as_str).collect();
-            cycle.push(id);
-            return Err(format!("dependency cycle: {}", cycle.join(" -> ")));
-        }
-        stack.push(id.to_string());
-        for dep in self.dependencies_of(id).to_vec() {
-            self.visit(&dep, done, stack, order)?;
-        }
-        stack.pop();
-        done.insert(id.to_string());
-        order.push(id.to_string());
-        Ok(())
     }
 
     /// Safe stop order for `targets` (+ transitive dependents that
@@ -197,6 +239,14 @@ impl DependencyGraph {
         states: &HashMap<String, ServiceState>,
     ) -> Result<Vec<String>, String> {
         // Affected = targets + everything that transitively needs them.
+        // Reverse index built once: dependents_of() per node rescans
+        // every edge, which is quadratic on a large graph.
+        let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (id, ds) in &self.deps {
+            for d in ds {
+                dependents.entry(d.as_str()).or_default().push(id.as_str());
+            }
+        }
         let mut affected: HashSet<String> = HashSet::new();
         let mut queue: Vec<String> = targets.iter().map(|s| s.to_string()).collect();
         while let Some(id) = queue.pop() {
@@ -204,7 +254,9 @@ impl DependencyGraph {
                 return Err(format!("unknown service {id}"));
             }
             if affected.insert(id.clone()) {
-                queue.extend(self.dependents_of(&id).iter().map(|s| s.to_string()));
+                if let Some(ds) = dependents.get(id.as_str()) {
+                    queue.extend(ds.iter().map(|s| s.to_string()));
+                }
             }
         }
         let affected_refs: Vec<&str> = affected.iter().map(String::as_str).collect();
@@ -417,7 +469,12 @@ impl RestartPolicy {
                 };
             }
         }
-        let attempt = effective + 1;
+        let Some(attempt) = effective.checked_add(1) else {
+            return RestartDecision::GiveUp {
+                reason: "restart counter exhausted; leaving it failed for a human to inspect"
+                    .into(),
+            };
+        };
         RestartDecision::Restart {
             delay_secs: self.delay_for_attempt(attempt),
             attempt,
@@ -459,7 +516,10 @@ fn parse_systemd_span_secs(s: &str) -> Option<u64> {
     }
     let mut total = 0u64;
     let mut any = false;
-    for part in s.split_whitespace() {
+    for (i, part) in s.split_whitespace().enumerate() {
+        if i >= 64 {
+            return None;
+        }
         let (num, mult) = if let Some(n) = part.strip_suffix("min") {
             (n, 60)
         } else if let Some(n) = part.strip_suffix('s') {
@@ -467,7 +527,7 @@ fn parse_systemd_span_secs(s: &str) -> Option<u64> {
         } else {
             (part.strip_suffix('h')?, 3600)
         };
-        total += num.parse::<u64>().ok()? * mult;
+        total = total.checked_add(num.parse::<u64>().ok()?.checked_mul(mult)?)?;
         any = true;
     }
     any.then_some(total)
@@ -629,5 +689,45 @@ mod tests {
             RestartDecision::NoRestart { .. }
         ));
         assert_eq!(p.delay_for_attempt(30), 10);
+    }
+
+    #[test]
+    fn hostile_span_restart_and_deps_do_not_overflow_or_spoof() {
+        assert_eq!(parse_systemd_span_secs("18446744073709551615h"), None);
+        assert_eq!(parse_systemd_span_secs("18446744073709551615s 1s"), None);
+        let p = RestartPolicy {
+            max_restarts: None,
+            ..RestartPolicy::default()
+        };
+        assert!(matches!(
+            p.decide(false, u32::MAX, 0),
+            RestartDecision::GiveUp { .. }
+        ));
+        let many = format!(
+            "Requires={} ../../etc x.service x.service\nRequires=evil.service\n",
+            "a.service ".repeat(1000)
+        );
+        let d = parse_systemd_dependencies(&many);
+        assert!(d.requires.len() <= 256);
+        assert!(!d.requires.iter().any(|x| x.contains('/')));
+        assert_eq!(d.requires.iter().filter(|x| *x == "x.service").count(), 1);
+    }
+
+    #[test]
+    fn deep_dependency_chain_and_stop_order() {
+        let mut g = DependencyGraph::new();
+        let n = 20_000;
+        for i in 0..n - 1 {
+            g.add_dependency(&format!("s{i}.service"), &format!("s{}.service", i + 1))
+                .unwrap();
+        }
+        let order = g.start_order(&["s0.service"]).unwrap();
+        assert_eq!(order.len(), n);
+        assert_eq!(order[0], format!("s{}.service", n - 1));
+        let stop = g
+            .stop_order(&[&format!("s{}.service", n - 1)], &HashMap::new())
+            .unwrap();
+        assert_eq!(stop.len(), n);
+        assert_eq!(stop[0], "s0.service");
     }
 }

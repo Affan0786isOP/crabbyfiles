@@ -91,6 +91,9 @@ pub enum PagingError {
     /// Leaf flags outside the encodable set (address bits in a
     /// flags word would silently retarget the mapping).
     InvalidFlags(u64),
+    /// Table store handed back a frame already in use as a table:
+    /// linking it would alias two levels into one frame.
+    DuplicateFrame(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,12 +131,15 @@ pub fn build_identity<S: TableStore>(
     // contents are mutated on failure.)
     let needed = gib as usize + 2;
     let mut frames = [0u64; 514];
-    for frame in frames.iter_mut().take(needed) {
+    for i in 0..needed {
         let f = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
         if f & !ADDR_MASK != 0 {
             return Err(PagingError::Misaligned(f));
         }
-        *frame = f;
+        if frames[..i].contains(&f) {
+            return Err(PagingError::DuplicateFrame(f));
+        }
+        frames[i] = f;
     }
     let (root, pdpt) = (frames[0], frames[1]);
     store.table_mut(root)[0] = pdpt | flags::PRESENT | flags::WRITABLE;
@@ -192,16 +198,33 @@ pub fn map_page_4k<S: TableStore>(
         return Err(PagingError::InvalidFlags(leaf_flags));
     }
     let (i4, i3, i2, i1) = indices(va);
+    // Existing path entries must be encodable: reserved bits or
+    // NX on an intermediate would fault/block the leaf we are
+    // about to link, and upgrading flags in place would preserve
+    // the corruption. Reject before any mutation.
     // USER propagates to intermediates: the CPU ANDs U/S across
     // levels, so a user leaf under supervisor intermediates is
     // unreachable from ring 3. Granting USER on the path alone
     // exposes nothing — every leaf still decides.
+    const PATH_ALLOWED: u64 = ADDR_MASK
+        | flags::PRESENT
+        | flags::WRITABLE
+        | flags::USER
+        | flags::WRITE_THROUGH
+        | flags::CACHE_DISABLE
+        | flags::ACCESSED
+        | flags::HUGE
+        | flags::NO_EXECUTE
+        | 0xE00; // available-to-software bits 9..=11
     let intermediate = flags::PRESENT | flags::WRITABLE | (leaf_flags & flags::USER);
 
     // Walk first, allocate every needed table, then link: a
     // failure partway must not leave intermediate tables linked
     // or USER bits upgraded for a mapping that never happened.
     let e4 = store.table(root_phys)[i4];
+    if is_present(e4) && e4 & !PATH_ALLOWED != 0 {
+        return Err(PagingError::InvalidFlags(e4));
+    }
     let e3 = if is_present(e4) {
         if e4 & flags::HUGE != 0 {
             return Err(PagingError::HugePageInTheWay(e4));
@@ -210,6 +233,9 @@ pub fn map_page_4k<S: TableStore>(
     } else {
         0
     };
+    if is_present(e3) && e3 & !PATH_ALLOWED != 0 {
+        return Err(PagingError::InvalidFlags(e3));
+    }
     let e2 = if is_present(e3) {
         if e3 & flags::HUGE != 0 {
             return Err(PagingError::HugePageInTheWay(e3));
@@ -218,6 +244,28 @@ pub fn map_page_4k<S: TableStore>(
     } else {
         0
     };
+    if is_present(e2) {
+        // A huge leaf's flags become every split leaf's flags;
+        // reserved/NX bits there are as invalid as in the path.
+        // (DIRTY is legitimate on a huge leaf.)
+        if e2 & !(PATH_ALLOWED | flags::DIRTY | flags::GLOBAL | (1 << 12)) != 0 {
+            return Err(PagingError::InvalidFlags(e2));
+        }
+        if e2 & flags::HUGE == 0 && e2 & (flags::DIRTY | flags::GLOBAL | (1 << 12)) != 0 {
+            return Err(PagingError::InvalidFlags(e2));
+        }
+    }
+    // XD on any intermediate blocks execution below it and cannot
+    // be cleared by the flag upgrade (that would widen access):
+    // an executable leaf under it would be silently unreachable.
+    if leaf_flags & flags::NO_EXECUTE == 0
+        && ([e4, e3]
+            .iter()
+            .any(|e| is_present(*e) && e & flags::NO_EXECUTE != 0)
+            || (is_present(e2) && e2 & flags::HUGE == 0 && e2 & flags::NO_EXECUTE != 0))
+    {
+        return Err(PagingError::InvalidFlags(leaf_flags));
+    }
     let needed = if !is_present(e4) {
         3
     } else if !is_present(e3) {
@@ -228,12 +276,23 @@ pub fn map_page_4k<S: TableStore>(
         0
     };
     let mut prealloc = [0u64; 3];
-    for frame in prealloc.iter_mut().take(needed) {
+    // Frames already in use on this path: a fresh table aliasing
+    // one would corrupt the walk it is being linked into.
+    let in_use = [
+        Some(root_phys),
+        is_present(e4).then(|| entry_addr(e4)),
+        is_present(e3).then(|| entry_addr(e3)),
+        (is_present(e2) && e2 & flags::HUGE == 0).then(|| entry_addr(e2)),
+    ];
+    for i in 0..needed {
         let f = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
         if f & !ADDR_MASK != 0 {
             return Err(PagingError::Misaligned(f));
         }
-        *frame = f;
+        if prealloc[..i].contains(&f) || in_use.iter().flatten().any(|&u| u == f) {
+            return Err(PagingError::DuplicateFrame(f));
+        }
+        prealloc[i] = f;
     }
     let mut next = 0usize;
     let mut take = || {
@@ -846,5 +905,86 @@ mod hostile_tests {
             false,
             false
         ));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    struct DupStore {
+        frames: [[u64; 512]; 24],
+        next: usize,
+        dup_at: usize,
+    }
+    impl TableStore for DupStore {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.next >= 24 {
+                return None;
+            }
+            // At dup_at, hand back frame 0 again (already in use).
+            let p = if self.next == self.dup_at {
+                0
+            } else {
+                self.next as u64 * PAGE_SIZE
+            };
+            self.next += 1;
+            Some(p)
+        }
+        fn table_mut(&mut self, phys: u64) -> &mut [u64; 512] {
+            &mut self.frames[(phys / PAGE_SIZE) as usize]
+        }
+        fn table(&self, phys: u64) -> &[u64; 512] {
+            &self.frames[(phys / PAGE_SIZE) as usize]
+        }
+    }
+    #[test]
+    fn duplicate_table_frames_rejected_before_linking() {
+        // Identity build: PDPT frame duplicates the root frame.
+        let mut s = DupStore {
+            frames: [[0; 512]; 24],
+            next: 0,
+            dup_at: 1,
+        };
+        assert!(build_identity(&mut s, 4).is_err());
+        assert!(s.frames.iter().all(|f| f.iter().all(|&e| e == 0)));
+        // map_page_4k: fresh PT duplicates the root frame.
+        let mut s = DupStore {
+            frames: [[0; 512]; 24],
+            next: 0,
+            dup_at: usize::MAX,
+        };
+        let stats = build_identity(&mut s, 4).unwrap();
+        s.dup_at = s.next;
+        let before = s.frames[0][256];
+        assert!(map_page_4k(
+            &mut s,
+            stats.root_phys,
+            kernel_stack_base_va(),
+            0x30_0000,
+            flags::PRESENT | flags::WRITABLE | flags::NO_EXECUTE
+        )
+        .is_err());
+        assert_eq!(s.frames[0][256], before);
+    }
+    #[test]
+    fn reserved_bits_in_existing_path_rejected_before_mutation() {
+        let mut s = DupStore {
+            frames: [[0; 512]; 24],
+            next: 0,
+            dup_at: usize::MAX,
+        };
+        let stats = build_identity(&mut s, 4).unwrap();
+        // Forge a reserved bit into the PDPT entry for GiB 0.
+        s.frames[1][0] |= 1 << 52;
+        let before = s.frames[1][0];
+        assert!(map_page_4k(
+            &mut s,
+            stats.root_phys,
+            0x40_0000,
+            0x30_0000,
+            flags::PRESENT | flags::USER
+        )
+        .is_err());
+        assert_eq!(s.frames[1][0], before);
     }
 }

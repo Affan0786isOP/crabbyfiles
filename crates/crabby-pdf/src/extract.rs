@@ -218,7 +218,7 @@ impl Default for State {
 }
 
 #[derive(Clone)]
-enum Tok {
+pub(crate) enum Tok {
     Str(Vec<u8>),
     Num(f32),
     Name(String),
@@ -230,70 +230,123 @@ enum Tok {
     Dict(String),
 }
 
-fn tokenize(content: &[u8]) -> Vec<Tok> {
-    let mut toks: Vec<Tok> = Vec::new();
-    let mut i = 0;
-    while i < content.len() {
-        let b = content[i];
-        match b {
-            b'(' => {
-                let (bytes, used) = read_literal(content, i + 1);
-                toks.push(Tok::Str(bytes));
-                i += 1 + used;
-            }
-            b'<' if content.get(i + 1) == Some(&b'<') => {
-                let (text, used) = read_balanced_dict(content, i);
-                toks.push(Tok::Dict(text));
-                i += used;
-            }
-            b'<' if content.get(i + 1) != Some(&b'<') => {
-                let end = content[i..]
-                    .iter()
-                    .position(|&c| c == b'>')
-                    .map(|e| i + e)
-                    .unwrap_or(content.len());
-                toks.push(Tok::Str(decode_hex_bytes(&content[i + 1..end])));
-                i = end + 1;
-            }
-            b'[' => {
-                toks.push(Tok::Open);
-                i += 1;
-            }
-            b']' => {
-                toks.push(Tok::Close);
-                i += 1;
-            }
-            b'%' => {
-                while i < content.len() && content[i] != b'\n' {
-                    i += 1;
+/// Streaming content-stream tokenizer: tokens are produced
+/// one at a time, never materialised as a whole vector. A
+/// 64 MiB stream of `1 1 1 ...` is tens of millions of tokens;
+/// collecting them first amplifies the input many times over
+/// before a single operator runs. Shared with the scan
+/// layer's flat-text extraction so both tokenize identically.
+pub(crate) struct Tokenizer<'a> {
+    content: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Tokenizer<'a> {
+    pub(crate) fn new(content: &'a [u8]) -> Self {
+        Tokenizer { content, i: 0 }
+    }
+}
+
+impl Iterator for Tokenizer<'_> {
+    type Item = Tok;
+    fn next(&mut self) -> Option<Tok> {
+        let content = self.content;
+        while self.i < content.len() {
+            let i = self.i;
+            match content[i] {
+                b'(' => {
+                    let (bytes, used) = read_literal(content, i + 1);
+                    self.i = i + 1 + used;
+                    return Some(Tok::Str(bytes));
                 }
-            }
-            b if b.is_ascii_whitespace() => i += 1,
-            _ => {
-                let start = i;
-                while i < content.len()
-                    && !content[i].is_ascii_whitespace()
-                    && !matches!(content[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%')
-                {
-                    i += 1;
+                b'<' if content.get(i + 1) == Some(&b'<') => {
+                    let (text, used) = read_balanced_dict(content, i);
+                    self.i = i + used;
+                    return Some(Tok::Dict(text));
                 }
-                if start == i {
-                    i += 1; // stray delimiter; never spin
-                    continue;
+                b'<' => {
+                    let end = content[i..]
+                        .iter()
+                        .position(|&c| c == b'>')
+                        .map(|e| i + e)
+                        .unwrap_or(content.len());
+                    let bytes = decode_hex_bytes(&content[i + 1..end]);
+                    self.i = (end + 1).min(content.len());
+                    return Some(Tok::Str(bytes));
                 }
-                let word = String::from_utf8_lossy(&content[start..i]).into_owned();
-                if let Some(name) = word.strip_prefix('/') {
-                    toks.push(Tok::Name(unescape_name(name)));
-                } else if let Ok(n) = word.parse::<f32>() {
-                    toks.push(Tok::Num(n));
-                } else if !word.is_empty() {
-                    toks.push(Tok::Word(word));
+                b'[' => {
+                    self.i = i + 1;
+                    return Some(Tok::Open);
+                }
+                b']' => {
+                    self.i = i + 1;
+                    return Some(Tok::Close);
+                }
+                b'%' => {
+                    while self.i < content.len() && content[self.i] != b'\n' {
+                        self.i += 1;
+                    }
+                }
+                b if b.is_ascii_whitespace() => self.i = i + 1,
+                _ => {
+                    let start = i;
+                    let mut end = i;
+                    while end < content.len()
+                        && !content[end].is_ascii_whitespace()
+                        && !matches!(content[end], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%')
+                    {
+                        end += 1;
+                    }
+                    if start == end {
+                        self.i = i + 1; // stray delimiter; never spin
+                        continue;
+                    }
+                    self.i = end;
+                    let word = String::from_utf8_lossy(&content[start..end]).into_owned();
+                    if let Some(name) = word.strip_prefix('/') {
+                        return Some(Tok::Name(unescape_name(name)));
+                    } else if let Ok(n) = word.parse::<f32>() {
+                        return Some(Tok::Num(n));
+                    } else if !word.is_empty() {
+                        return Some(Tok::Word(word));
+                    }
                 }
             }
         }
+        None
     }
-    toks
 }
+
+/// Operand-stack caps shared by both extraction paths. No
+/// operator takes more than a handful of operands, so an
+/// unbounded stack is pure hostile amplification (`/A /A /A
+/// ...` with no operator retains every name). Names keep the
+/// first two (marked-content `/OC /Name`) and the last
+/// (`Tf`/`Do` read the last); numbers keep the last 64
+/// (`cm`/`Tm` read the last six).
+pub(crate) fn push_name_capped(names: &mut Vec<String>, name: String) {
+    if names.len() < 8 {
+        names.push(name);
+    } else if let Some(last) = names.last_mut() {
+        *last = name;
+    }
+}
+
+pub(crate) fn push_num_capped(nums: &mut Vec<f32>, num: f32) {
+    if nums.len() >= 64 {
+        nums.drain(..32);
+    }
+    nums.push(num);
+}
+
+/// Cap on items retained from one `[...]` array operand (a
+/// `TJ` array of millions of fragments is a flood, not text).
+pub(crate) const MAX_ARRAY_ITEMS: usize = 262_144;
+/// Cap on positioned runs retained per extraction: the scan
+/// layer's aggregate text budget would drop them anyway, and
+/// materialising millions of runs first is the allocation
+/// the budget exists to prevent.
+const MAX_RUNS: usize = 1_000_000;
 
 /// Balanced `<< … >>` at `start` as latin-1 text plus bytes
 /// consumed; literal/hex strings inside are skipped as units
@@ -433,7 +486,7 @@ fn extract_into(
         // from a 12pt Tf).
         let x_scale = (state.ctm[0] * state.ctm[0] + state.ctm[1] * state.ctm[1]).sqrt();
         let y_scale = (state.ctm[2] * state.ctm[2] + state.ctm[3] * state.ctm[3]).sqrt();
-        if visible {
+        if visible && runs.len() < MAX_RUNS {
             runs.push(TextRun {
                 text,
                 x: px,
@@ -459,21 +512,29 @@ fn extract_into(
     // never enters the form.
     let mut marked: Vec<bool> = Vec::new();
 
-    for tok in tokenize(content) {
+    for tok in Tokenizer::new(content) {
         match tok {
             Tok::Open => {
                 in_array = true;
                 array.clear();
             }
             Tok::Close => in_array = false,
-            Tok::Str(s) if in_array => array.push(Tok::Str(s)),
-            Tok::Num(n) if in_array => array.push(Tok::Num(n)),
+            Tok::Str(s) if in_array => {
+                if array.len() < MAX_ARRAY_ITEMS {
+                    array.push(Tok::Str(s));
+                }
+            }
+            Tok::Num(n) if in_array => {
+                if array.len() < MAX_ARRAY_ITEMS {
+                    array.push(Tok::Num(n));
+                }
+            }
             Tok::Str(s) => last_str = Some(s),
-            Tok::Name(n) if !in_array => names.push(n),
+            Tok::Name(n) if !in_array => push_name_capped(&mut names, n),
             Tok::Name(_) => {}
             Tok::Dict(d) if !in_array => last_dict = Some(d),
             Tok::Dict(_) => {}
-            Tok::Num(n) => nums.push(n),
+            Tok::Num(n) => push_num_capped(&mut nums, n),
             Tok::Word(w) => {
                 match w.as_str() {
                     "q" => {

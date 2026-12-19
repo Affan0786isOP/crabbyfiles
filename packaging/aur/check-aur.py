@@ -119,7 +119,10 @@ def main():
         pathlib.Path(__file__).resolve().parent.parent.parent))
     if sum(a == "--root" or a.startswith("--root=") for a in sys.argv[1:]) > 1:
         ap.error("--root given more than once")
-    root = pathlib.Path(ap.parse_args().root)
+    _root_arg = ap.parse_args().root
+    if _root_arg == "":
+        ap.error("--root must not be empty")
+    root = pathlib.Path(_root_arg)
     errors = []
 
     def err(msg):
@@ -142,6 +145,22 @@ def main():
         if len(re.findall(rf"^{name}=", pkgbuild, re.M)) > 1:
             err(f"{name} assigned more than once in PKGBUILD "
                 "(bash last-wins; checker reads the first)")
+        # Append / indented / export / declare forms mutate the
+        # same bash variable without a second ^name= line:
+        # depends+=('vulkan...') built a package this checker
+        # never saw while .SRCINFO stayed in sync.
+        if re.search(
+                rf"^[ \t]*(?:export[ \t]+|declare[ \t]+(?:-\w+[ \t]+)?|"
+                rf"local[ \t]+|readonly[ \t]+)?{name}\+?=",
+                pkgbuild, re.M) and \
+                len(re.findall(rf"^{name}=", pkgbuild, re.M)) != \
+                len(re.findall(
+                    rf"^[ \t]*(?:export[ \t]+|declare[ \t]+"
+                    rf"(?:-\w+[ \t]+)?|local[ \t]+|readonly[ \t]+)?"
+                    rf"{name}\+?=", pkgbuild, re.M)):
+            err(f"{name} mutated by an append/indented/export "
+                "assignment in PKGBUILD (checker reads only the "
+                "plain top-level assignment)")
 
     for name in SCALARS + ARRAYS:
         if pkg.get(name) != src.get(name):

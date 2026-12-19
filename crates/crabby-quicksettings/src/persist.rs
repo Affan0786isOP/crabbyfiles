@@ -38,13 +38,16 @@ const MAX_TRAY_ID_CHARS: usize = 256;
 fn esc_tray_id(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        match c {
-            '%' => out.push_str("%25"),
-            ' ' => out.push_str("%20"),
-            '\t' => out.push_str("%09"),
-            '\n' => out.push_str("%0A"),
-            '\r' => out.push_str("%0D"),
-            c => out.push(c),
+        // Escape every whitespace (incl. NBSP/U+2003/U+2028,
+        // which split_whitespace would split on) and controls,
+        // percent-encoding UTF-8 bytes so pins round-trip.
+        if c == '%' || c.is_whitespace() || c.is_control() {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
         }
     }
     out
@@ -70,8 +73,14 @@ fn unesc_tray_id(s: &str) -> Option<String> {
 fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
     let ok = |v: &str| {
         !v.is_empty()
-            && v.chars().count() <= MAX_TRAY_ID_CHARS
-            && !v.chars().any(|c| c.is_control())
+            && v.chars().take(MAX_TRAY_ID_CHARS + 1).count() <= MAX_TRAY_ID_CHARS
+            && !v.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+            })
     };
     (ok(service) && ok(path) && path.starts_with('/'))
         .then(|| (service.to_string(), path.to_string()))
@@ -124,7 +133,7 @@ pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -
         ));
     }
     let mut written: Vec<(String, String)> = Vec::new();
-    for (service, path) in pins {
+    for (service, path) in pins.iter().take(4096) {
         if written.len() >= MAX_TRAY_PINS {
             break;
         }
@@ -408,6 +417,11 @@ pub fn deserialize_with_tray_pins(
         return Err("not a crabby-quicksettings store (missing header)".into());
     }
     repairs.extend(state.repair_invariants());
+    if repairs.len() > 64 {
+        let dropped = repairs.len() - 63;
+        repairs.truncate(63);
+        repairs.push(format!("...and {dropped} more repair notes"));
+    }
     Ok((state, repairs, tray_pins))
 }
 
@@ -914,6 +928,24 @@ future-thing xyz
     }
 
     #[cfg(unix)]
+    #[test]
+    fn depth_tray_pin_unicode_whitespace_roundtrips_and_repairs_bounded() {
+        let state = QuickState::default();
+        let pins = vec![(
+            "svc\u{a0}name".to_string(),
+            "/Status\u{2003}Item".to_string(),
+        )];
+        let text = serialize_with_tray_pins(&state, &pins);
+        let (_back, _repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
+        assert_eq!(back_pins, pins);
+        let mut hostile = String::from("crabby-quicksettings 1\n");
+        for i in 0..500 {
+            hostile.push_str(&format!("bogus{i} x\n"));
+        }
+        let (_s, repairs, _p) = deserialize_with_tray_pins(&hostile).unwrap();
+        assert!(repairs.len() <= 64, "{}", repairs.len());
+    }
+
     #[test]
     fn guarded_load_and_save_symlink_fifo_oversize_and_mode() {
         use std::os::unix::fs::PermissionsExt;

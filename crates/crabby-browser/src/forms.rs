@@ -1796,50 +1796,52 @@ pub fn submit_form(
             "method=dialog forms do not submit".into(),
         )),
     }
-    #[test]
-    fn image_button_submits_click_coordinates() {
-        let doc = crate::engine::parse_html(
-            "<form action='/go'><input name='q' value='x'>\
-             <input type='image' name='pin' alt='Go'>\
-             <input type='image' alt='Unnamed'></form>",
-            "https://example.com/",
-        );
-        let mut form = doc.forms().remove(0);
-        assert!(
-            form.notes.is_empty(),
-            "image buttons no longer labeled unsupported: {:?}",
-            form.notes
-        );
-        let pin = form.controls.iter().position(|c| c.name == "pin").unwrap();
-        assert_eq!(form.controls[pin].kind, ControlKind::Image);
-        assert!(form.controls[pin].is_submitter_candidate());
-        form.controls[pin].image_click = Some((12, 34));
-        let submission = form.build_submission(Some(pin), None).unwrap();
-        assert_eq!(
-            submission.url,
-            "https://example.com/go?q=x&pin.x=12&pin.y=34"
-        );
-        // Unnamed image submitter contributes bare x/y.
-        let unnamed = form
-            .controls
-            .iter()
-            .rposition(|c| c.kind == ControlKind::Image)
-            .unwrap();
-        form.controls[unnamed].image_click = Some((3, 4));
-        let submission = form.build_submission(Some(unnamed), None).unwrap();
-        assert_eq!(submission.url, "https://example.com/go?q=x&x=3&y=4");
-        // Not the submitter: no coordinate entries at all.
-        let entries = form.entries(None);
-        assert!(entries
-            .iter()
-            .all(|e| !e.name.contains(".x") && e.name != "x"));
-        // Keyboard activation (no click) submits 0,0.
-        form.controls[pin].image_click = None;
-        let submission = form.build_submission(Some(pin), None).unwrap();
-        assert!(
-            submission.url.contains("pin.x=0&pin.y=0"),
-            "{}",
-            submission.url
-        );
-    }
+}
+
+#[cfg(test)]
+#[test]
+fn image_button_submits_click_coordinates() {
+    let doc = crate::engine::parse_html(
+        "<form action='/go'><input name='q' value='x'>\
+         <input type='image' name='pin' alt='Go'>\
+         <input type='image' alt='Unnamed'></form>",
+        "https://example.com/",
+    );
+    let mut form = doc.forms().remove(0);
+    assert!(
+        form.notes.is_empty(),
+        "image buttons no longer labeled unsupported: {:?}",
+        form.notes
+    );
+    let pin = form.controls.iter().position(|c| c.name == "pin").unwrap();
+    assert_eq!(form.controls[pin].kind, ControlKind::Image);
+    assert!(form.controls[pin].is_submitter_candidate());
+    form.controls[pin].image_click = Some((12, 34));
+    let submission = form.build_submission(Some(pin), None).unwrap();
+    assert_eq!(
+        submission.url,
+        "https://example.com/go?q=x&pin.x=12&pin.y=34"
+    );
+    // Unnamed image submitter contributes bare x/y.
+    let unnamed = form
+        .controls
+        .iter()
+        .rposition(|c| c.kind == ControlKind::Image)
+        .unwrap();
+    form.controls[unnamed].image_click = Some((3, 4));
+    let submission = form.build_submission(Some(unnamed), None).unwrap();
+    assert_eq!(submission.url, "https://example.com/go?q=x&x=3&y=4");
+    // Not the submitter: no coordinate entries at all.
+    let entries = form.entries(None);
+    assert!(entries
+        .iter()
+        .all(|e| !e.name.contains(".x") && e.name != "x"));
+    // Keyboard activation (no click) submits 0,0.
+    form.controls[pin].image_click = None;
+    let submission = form.build_submission(Some(pin), None).unwrap();
+    assert!(
+        submission.url.contains("pin.x=0&pin.y=0"),
+        "{}",
+        submission.url
+    );
 }

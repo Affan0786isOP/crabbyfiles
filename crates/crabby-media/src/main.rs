@@ -3556,15 +3556,39 @@ fn probe(
                     // when --resample is given, decoded otherwise.
                     let mut buf: Vec<f32> = Vec::new();
                     let mut converted: Vec<f32> = Vec::new();
-                    let mut dump: Vec<u8> = Vec::new();
+                    // Stream the PCM dump to disk: buffering a
+                    // whole (possibly streaming-WAV, uncapped)
+                    // decode in RAM is a memory DoS. On decode
+                    // error the partial dump is removed below.
+                    let mut dump_writer = match dump_pcm {
+                        Some(out) => match std::fs::File::create(out) {
+                            Ok(f) => Some(std::io::BufWriter::new(f)),
+                            Err(e) => {
+                                eprintln!("cannot write {}: {e}", out.display());
+                                return 1;
+                            }
+                        },
+                        None => None,
+                    };
+                    let mut dump_bytes = 0u64;
+                    let mut dump_error: Option<std::io::Error> = None;
                     let (mut frames, mut peak, mut sum_sq) = (0u64, 0.0f32, 0.0f64);
-                    let mut account = |samples: &[f32]| {
+                    let mut account = |samples: &[f32],
+                                       dump_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+                                       dump_bytes: &mut u64,
+                                       dump_error: &mut Option<std::io::Error>| {
+                        use std::io::Write;
                         frames += (samples.len() / channels) as u64;
                         for &s in samples {
                             peak = peak.max(s.abs());
                             sum_sq += (s as f64) * (s as f64);
-                            if dump_pcm.is_some() {
-                                dump.extend_from_slice(&s.to_le_bytes());
+                            if let Some(w) = dump_writer.as_mut() {
+                                if dump_error.is_none() {
+                                    match w.write_all(&s.to_le_bytes()) {
+                                        Ok(()) => *dump_bytes += 4,
+                                        Err(e) => *dump_error = Some(e),
+                                    }
+                                }
                             }
                         }
                     };
@@ -3576,7 +3600,7 @@ fn probe(
                                     converted.clear();
                                     r.finish(&mut converted);
                                     let tail = std::mem::take(&mut converted);
-                                    account(&tail);
+                                    account(&tail, &mut dump_writer, &mut dump_bytes, &mut dump_error);
                                 }
                                 break;
                             }
@@ -3585,14 +3609,18 @@ fn probe(
                                     converted.clear();
                                     r.process(&buf, &mut converted);
                                     let chunk = std::mem::take(&mut converted);
-                                    account(&chunk);
+                                    account(&chunk, &mut dump_writer, &mut dump_bytes, &mut dump_error);
                                 } else {
                                     let chunk = std::mem::take(&mut buf);
-                                    account(&chunk);
+                                    account(&chunk, &mut dump_writer, &mut dump_bytes, &mut dump_error);
                                 }
                             }
                             Err(e) => {
                                 eprintln!("decode error after {frames} frames: {e}");
+                                drop(dump_writer);
+                                if let Some(out) = dump_pcm {
+                                    let _ = std::fs::remove_file(out);
+                                }
                                 return 1;
                             }
                         }
@@ -3604,14 +3632,20 @@ fn probe(
                     };
                     println!("decoded {frames} frames, peak {peak:.4}, rms {rms:.4}");
                     if let Some(out) = dump_pcm {
-                        match std::fs::write(out, &dump) {
-                            Ok(()) => println!(
+                        use std::io::Write;
+                        let flushed = dump_writer
+                            .take()
+                            .map(|mut w| w.flush())
+                            .unwrap_or(Ok(()));
+                        match dump_error.or_else(|| flushed.err()) {
+                            None => println!(
                                 "wrote {} f32le PCM bytes to {}",
-                                dump.len(),
+                                dump_bytes,
                                 out.display()
                             ),
-                            Err(e) => {
+                            Some(e) => {
                                 eprintln!("cannot write {}: {e}", out.display());
+                                let _ = std::fs::remove_file(out);
                                 return 1;
                             }
                         }
@@ -3898,7 +3932,13 @@ fn playlist_cli(args: &[String]) -> i32 {
         return 2;
     };
     let path = std::path::Path::new(file);
-    let text = match std::fs::read_to_string(path) {
+    // Bounded regular-file read: a FIFO would block and a
+    // giant playlist would exhaust memory before the
+    // parser's own byte cap ever applied.
+    let text = match crabby_media::bounded::read_text_capped(
+        path,
+        crabby_media::playlist_io::MAX_PLAYLIST_BYTES as u64,
+    ) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("crabby-media: reading {file}: {e}");
@@ -3916,6 +3956,10 @@ fn playlist_cli(args: &[String]) -> i32 {
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         if arg == "--export" {
+            if export_out.is_some() {
+                eprintln!("crabby-media: --export given twice");
+                return 2;
+            }
             match rest.next() {
                 Some(out) => export_out = Some(PathBuf::from(out)),
                 None => {
@@ -3923,6 +3967,9 @@ fn playlist_cli(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+        } else if arg.starts_with('-') {
+            eprintln!("crabby-media: unknown option {arg:?} (try --help)");
+            return 2;
         } else {
             folder_args.push(PathBuf::from(arg));
         }
@@ -3967,10 +4014,6 @@ fn playlist_cli(args: &[String]) -> i32 {
             eprintln!("crabby-media: --export output must end .m3u8, .pls or .xspf");
             return 2;
         };
-        if out.exists() {
-            eprintln!("crabby-media: {} already exists; not overwriting", out.display());
-            return 1;
-        }
         let playlist = playlist_from_import(file, &parsed, &report);
         let out_base = out.parent().filter(|p| !p.as_os_str().is_empty());
         let exported = match out_format {
@@ -3978,8 +4021,22 @@ fn playlist_cli(args: &[String]) -> i32 {
             PlaylistFormat::Pls => export_pls(&playlist, &library, out_base),
             PlaylistFormat::Xspf => export_xspf(&playlist, &library, out_base),
         };
-        match std::fs::write(&out, &exported.text) {
+        // create_new: refuse to overwrite (including via a
+        // symlink planted after any existence check).
+        let write_result = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(exported.text.as_bytes())
+            });
+        match write_result {
             Ok(()) => println!("exported {} tracks to {}", exported.written, out.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                eprintln!("crabby-media: {} already exists; not overwriting", out.display());
+                return 1;
+            }
             Err(e) => {
                 eprintln!("crabby-media: writing {}: {e}", out.display());
                 return 1;
@@ -3987,6 +4044,65 @@ fn playlist_cli(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+struct ProbeArgs {
+    file: String,
+    dump_pcm: Option<PathBuf>,
+    resample: Option<u32>,
+    dump_frame: Option<PathBuf>,
+}
+
+/// Strict `--probe` parsing: unknown options, missing
+/// values, duplicates, and out-of-range resample rates are
+/// usage errors, never silently ignored.
+fn parse_probe_args(args: &[String]) -> Result<ProbeArgs, String> {
+    let file = args
+        .get(1)
+        .filter(|f| !f.starts_with('-'))
+        .ok_or_else(|| {
+            "usage: crabby-media --probe <file> [--resample <hz>] [--dump-pcm <file>] [--dump-frame <file.ppm>]"
+                .to_string()
+        })?
+        .clone();
+    let mut parsed = ProbeArgs {
+        file,
+        dump_pcm: None,
+        resample: None,
+        dump_frame: None,
+    };
+    let mut it = args[2..].iter();
+    while let Some(arg) = it.next() {
+        let slot_taken = match arg.as_str() {
+            "--dump-pcm" => parsed.dump_pcm.is_some(),
+            "--dump-frame" => parsed.dump_frame.is_some(),
+            "--resample" => parsed.resample.is_some(),
+            other => return Err(format!("unknown option {other:?} (try --help)")),
+        };
+        if slot_taken {
+            return Err(format!("{arg} given twice"));
+        }
+        let value = it
+            .next()
+            .ok_or_else(|| format!("{arg} needs a value (try --help)"))?;
+        match arg.as_str() {
+            "--dump-pcm" => parsed.dump_pcm = Some(PathBuf::from(value)),
+            "--dump-frame" => parsed.dump_frame = Some(PathBuf::from(value)),
+            "--resample" => {
+                let rate: u32 = value
+                    .parse()
+                    .map_err(|_| format!("--resample needs a rate in Hz, got {value:?}"))?;
+                if !(4_000..=768_000).contains(&rate) {
+                    return Err(format!(
+                        "--resample rate {rate} Hz outside 4000..=768000"
+                    ));
+                }
+                parsed.resample = Some(rate);
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(parsed)
 }
 
 fn main() {
@@ -3999,34 +4115,15 @@ fn main() {
         std::process::exit(playlist_cli(&args));
     }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
-        match args.get(1) {
-            Some(file) => {
-                let dump = args
-                    .iter()
-                    .position(|a| a == "--dump-pcm")
-                    .and_then(|i| args.get(i + 1))
-                    .map(std::path::Path::new);
-                let resample = args
-                    .iter()
-                    .position(|a| a == "--resample")
-                    .and_then(|i| args.get(i + 1))
-                    .and_then(|v| v.parse::<u32>().ok());
-                let dump_frame = args
-                    .iter()
-                    .position(|a| a == "--dump-frame")
-                    .and_then(|i| args.get(i + 1))
-                    .map(std::path::Path::new);
-                std::process::exit(probe(
-                    std::path::Path::new(file),
-                    dump,
-                    resample,
-                    dump_frame,
-                ))
-            }
-            None => {
-                eprintln!(
-                    "usage: crabby-media --probe <file> [--resample <hz>] [--dump-pcm <file>] [--dump-frame <file.ppm>]"
-                );
+        match parse_probe_args(&args) {
+            Ok(parsed) => std::process::exit(probe(
+                std::path::Path::new(&parsed.file),
+                parsed.dump_pcm.as_deref(),
+                parsed.resample,
+                parsed.dump_frame.as_deref(),
+            )),
+            Err(msg) => {
+                eprintln!("crabby-media: {msg}");
                 std::process::exit(2);
             }
         }
@@ -4054,21 +4151,28 @@ fn main() {
         match arg.as_str() {
             "--no-state" => state_path = None,
             "--locale" => match it.next() {
-                Some(v) => std::env::set_var("CRABBY_MEDIA_LOCALE", v),
-                None => {
+                Some(v) if matches!(v.as_str(), "en" | "fr" | "de" | "es") => {
+                    std::env::set_var("CRABBY_MEDIA_LOCALE", v)
+                }
+                _ => {
                     eprintln!("crabby-media: --locale needs en|fr|de|es");
                     std::process::exit(2);
                 }
             },
             "--state" => match it.next() {
-                Some(path) => state_path = Some(PathBuf::from(path)),
-                None => {
+                Some(path) if !path.is_empty() => state_path = Some(PathBuf::from(path)),
+                _ => {
                     eprintln!("crabby-media: --state needs a path (try --help)");
                     std::process::exit(2);
                 }
             },
             other if other.starts_with("--state=") => {
-                state_path = Some(PathBuf::from(&other["--state=".len()..]));
+                let path = &other["--state=".len()..];
+                if path.is_empty() {
+                    eprintln!("crabby-media: --state needs a path (try --help)");
+                    std::process::exit(2);
+                }
+                state_path = Some(PathBuf::from(path));
             }
             other if other.starts_with('-') => {
                 eprintln!("crabby-media: unknown option {other:?} (try --help)");
@@ -4305,6 +4409,29 @@ mod tests {
         handle_key(&mut app, Key::Char('+'), false);
         assert!(app.player.volume > volume);
     }
+    #[test]
+    fn probe_args_are_strict() {
+        let ok = |v: &[&str]| {
+            parse_probe_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert!(ok(&["--probe", "a.wav"]).is_ok());
+        assert!(ok(&["--probe", "a.wav", "--resample", "48000"]).is_ok());
+        for bad in [
+            vec!["--probe"],
+            vec!["--probe", "--resample", "48000"],
+            vec!["--probe", "a.wav", "--bogus"],
+            vec!["--probe", "a.wav", "extra.wav"],
+            vec!["--probe", "a.wav", "--resample"],
+            vec!["--probe", "a.wav", "--resample", "fast"],
+            vec!["--probe", "a.wav", "--resample", "0"],
+            vec!["--probe", "a.wav", "--resample", "4000000000"],
+            vec!["--probe", "a.wav", "--dump-pcm"],
+            vec!["--probe", "a.wav", "--dump-pcm", "x", "--dump-pcm", "y"],
+        ] {
+            assert!(ok(&bad).is_err(), "{bad:?}");
+        }
+    }
+
     #[test]
     fn truncation_status_states_first_wins_policy() {
         let status = App::truncation_status(42);

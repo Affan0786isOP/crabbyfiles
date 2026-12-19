@@ -101,10 +101,19 @@ def read_bounded_text(path, cap=MAX_TEXT_BYTES):
 
 
 def sha256_of(path):
+    """Hash exactly the bytes present at open; a file growing
+    while hashing refuses instead of hashing a moving target."""
     digest = hashlib.sha256()
     with open_regular(path) as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        remaining = os.fstat(handle.fileno()).st_size
+        while remaining:
+            chunk = handle.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise ValueError(f"{path} shrank while hashing")
             digest.update(chunk)
+            remaining -= len(chunk)
+        if handle.read(1):
+            raise ValueError(f"{path} grew while hashing")
     return digest.hexdigest()
 
 
@@ -134,15 +143,23 @@ VERSION_RE = re.compile(
 # A real Inno Setup installer is megabytes; anything tiny with MZ
 # magic is a renamed stub, not a publishable setup.exe.
 MIN_INSTALLER_BYTES = 4096
-_PE_MACHINES = {0x014C, 0x8664, 0xAA64, 0x01C0, 0x01C4}
+# The rendered manifest declares Architecture: x64, so only an
+# x64 PE may pass: an ARM64/x86 installer (or a DLL renamed
+# .exe) would publish a manifest winget installs on the wrong
+# machines / cannot run at all.
+_PE_MACHINE_X64 = 0x8664
+_PE_EXECUTABLE_IMAGE = 0x0002
+_PE_DLL = 0x2000
 
 
 def check_pe_installer(path):
     """Problem string unless path is a plausible PE image.
 
     MZ magic alone accepted a 2-byte file. Require a minimum
-    size, an in-bounds e_lfanew, the PE signature, a known
-    machine, a sane section count, and an optional-header magic.
+    size, an in-bounds e_lfanew, the PE signature, the x64
+    machine the manifest declares, an executable (non-DLL)
+    image, a sane section count whose section table fits the
+    file, and the PE32+ optional-header magic.
     """
     try:
         with open_regular(path) as handle:
@@ -166,15 +183,27 @@ def check_pe_installer(path):
         return f"{path} is not a PE executable (no PE signature)"
     machine, sections = struct.unpack_from("<HH", pe, 4)
     (opt_size,) = struct.unpack_from("<H", pe, 20)
+    (characteristics,) = struct.unpack_from("<H", pe, 22)
     (opt_magic,) = struct.unpack_from("<H", pe, 24)
-    if machine not in _PE_MACHINES:
-        return f"{path} has unknown PE machine {machine:#06x}; refusing"
+    if machine != _PE_MACHINE_X64:
+        return (f"{path} has PE machine {machine:#06x}, not x64 "
+                f"({_PE_MACHINE_X64:#06x}); the manifest declares "
+                "Architecture: x64")
+    if not characteristics & _PE_EXECUTABLE_IMAGE or \
+            characteristics & _PE_DLL:
+        return (f"{path} is not an executable PE image "
+                f"(characteristics {characteristics:#06x}); a DLL "
+                "renamed .exe is not an installer")
     if not 1 <= sections <= 96:
         return f"{path} has implausible PE section count {sections}"
     if opt_size < 2 or pe_offset + 24 + opt_size > size:
         return f"{path} has an out-of-bounds PE optional header"
-    if opt_magic not in (0x10B, 0x20B):
-        return f"{path} has bad PE optional-header magic {opt_magic:#06x}"
+    if pe_offset + 24 + opt_size + sections * 40 > size:
+        return (f"{path} has a truncated PE section table "
+                f"({sections} sections do not fit {size} bytes)")
+    if opt_magic != 0x20B:
+        return (f"{path} has PE optional-header magic "
+                f"{opt_magic:#06x}, not PE32+ (0x20b) for x64")
     return None
 
 
@@ -216,7 +245,9 @@ def check_repo_version(repo_root, version):
     iss = Path(repo_root) / "packaging" / "windows" / "crabbyfiles.iss"
     for path, pattern in (
         (cargo, r'(?m)^version\s*=\s*"([^"]+)"'),
-        (iss, r'#define AppVersion "([^"]+)"'),
+        # Anchored: a commented-out // #define above the real
+        # one must not satisfy the version cross-check.
+        (iss, r'(?m)^#define AppVersion "([^"]+)"'),
     ):
         if not path.is_file():
             return f"{path} not found (pass --repo-root or drop it)"
@@ -249,6 +280,7 @@ def check_sha256sums(sums_path, filename, digest):
     except (OSError, ValueError) as exc:
         return f"cannot read SHA256SUMS file: {exc}"
     seen = {}
+    folded = set()
     for lineno, line in enumerate(text.splitlines(), 1):
         if not line or line.startswith("#"):
             continue
@@ -261,9 +293,13 @@ def check_sha256sums(sums_path, filename, digest):
                 or name in (".", ".."):
             return (f"{sums_path}:{lineno}: bad asset name "
                     f"{name!r} in SHA256SUMS")
-        if name in seen:
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+            return (f"{sums_path}:{lineno}: control characters in "
+                    f"SHA256SUMS asset name")
+        if name.casefold() in folded:
             return (f"{sums_path}:{lineno}: duplicate SHA256SUMS "
                     f"entry for {name}")
+        folded.add(name.casefold())
         seen[name] = entry_hash.lower()
     if filename not in seen:
         return f"{sums_path} has no entry for {filename}"
@@ -443,6 +479,17 @@ def main(argv=None):
     parser.add_argument("--repo-root", action=_Once, help="if given, version must match Cargo.toml + .iss")
     parser.add_argument("--out", action=_Once, required=True, help="output root directory")
     args = parser.parse_args(argv)
+    # Explicit empty values refuse: --sha256sums "" / --repo-root
+    # "" used to silently skip the cross-checks they name, and
+    # --out "" wrote manifests under the current directory.
+    for flag, value in (("--version", args.version),
+                        ("--installer-file", args.installer_file),
+                        ("--installer-url", args.installer_url),
+                        ("--sha256sums", args.sha256sums),
+                        ("--repo-root", args.repo_root),
+                        ("--out", args.out)):
+        if value == "":
+            return fail(f"{flag} must not be empty")
 
     version = args.version
     if not VERSION_RE.fullmatch(version):

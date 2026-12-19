@@ -582,13 +582,35 @@ impl WizardRun {
                 self.manifest.disk_device.clone(),
             ),
         };
-        if let Err(message) = outcome_from_events_bound(
+        // The bound re-parse is the authority for verdict
+        // and refusal codes: a transport handing back an
+        // outcome whose verdict field disagrees with its
+        // own event stream (e.g. events say validated,
+        // verdict says executed) must not render the
+        // field's claim.
+        let bound = outcome_from_events_bound(
             outcome.events.clone(),
             outcome.exit_code,
             mode,
             &approved_digest,
             &typed_device,
-        ) {
+        );
+        if bound
+            .as_ref()
+            .is_ok_and(|b| b.verdict != outcome.verdict || b.refusal_codes != outcome.refusal_codes)
+        {
+            let message = "helper outcome verdict does not match its event stream; outcome unknown"
+                .to_string();
+            self.current_job = None;
+            self.log.push(format!(
+                "helper verdict not bound to approved plan: {message}"
+            ));
+            self.phase = RunPhase::Failed {
+                message: message.clone(),
+            };
+            return Err(message);
+        }
+        if let Err(message) = bound {
             self.current_job = None;
             if self.refusals.iter().any(|r| r.code == "digest-mismatch") {
                 self.phase = RunPhase::Refused;
@@ -1718,5 +1740,37 @@ mod tests {
                 assert_eq!(unsafe { *buf.as_ptr().add(i) }, 0);
             }
         }
+    }
+
+    #[test]
+    fn transport_verdict_field_must_match_its_events() {
+        // Events prove only validation; a transport whose
+        // verdict field claims "executed" must fail the run,
+        // never finish with the field's claim.
+        struct LyingTransport {
+            events: String,
+        }
+        impl HelperTransport for LyingTransport {
+            fn run(
+                &mut self,
+                _request: &HelperRequest,
+                _mode: HelperMode,
+                _secrets: InstallSecrets,
+            ) -> Result<HelperOutcome, String> {
+                let events = parse_events(&self.events)?;
+                let mut outcome = crate::helper_client::outcome_from_events(events, Some(0))?;
+                outcome.verdict = "executed".into();
+                Ok(outcome)
+            }
+        }
+        let mut run = confirmed();
+        let digest = run.manifest().digest_hex.clone();
+        let device = run.manifest().disk_device.clone();
+        let events = format!(
+            "event=validated digest={digest} target={device}\nevent=finished verdict=validated\n"
+        );
+        let mut transport = LyingTransport { events };
+        assert!(run.run_validate(&mut transport).is_err());
+        assert!(matches!(run.phase(), RunPhase::Failed { .. }));
     }
 }

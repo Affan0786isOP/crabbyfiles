@@ -70,7 +70,13 @@ pub enum BackendOutcome {
 
 impl BackendOutcome {
     pub fn hardware_changed(&self) -> bool {
-        matches!(self, BackendOutcome::Applied { .. })
+        matches!(
+            self,
+            BackendOutcome::Applied {
+                verified: Some(true) | None,
+                ..
+            }
+        )
     }
     pub fn label(&self) -> String {
         match self {
@@ -129,55 +135,131 @@ pub struct RunnerError {
 
 pub struct SystemRunner;
 
+/// Cap captured tool output and stderr in error labels: a hung
+/// or spewing backend tool must not block/OOM the panel or
+/// inject terminal controls into status/audit text.
+const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn clean_reason(raw: &str) -> String {
+    raw.chars()
+        .take(4096)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect()
+}
+
+fn read_capped(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() < MAX_TOOL_OUTPUT_BYTES {
+                        let take = n.min(MAX_TOOL_OUTPUT_BYTES - out.len());
+                        out.extend_from_slice(&buf[..take]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn run_bounded(argv: &[String]) -> Result<(bool, Option<i32>, String, String), RunnerError> {
+    let (program, args) = argv.split_first().ok_or(RunnerError {
+        message: "empty argv".into(),
+        not_found: false,
+    })?;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Loader/path injection env must not redirect an allowlisted tool.
+    for var in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+    ] {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd.spawn().map_err(|e| RunnerError {
+        not_found: e.kind() == std::io::ErrorKind::NotFound,
+        message: clean_reason(&e.to_string()),
+    })?;
+    let out_thread = child.stdout.take().map(read_capped);
+    let err_thread = child.stderr.take().map(read_capped);
+    let deadline = std::time::Instant::now() + TOOL_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(RunnerError {
+                    message: format!("timed out after {}s", TOOL_TIMEOUT.as_secs()),
+                    not_found: false,
+                });
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(e) => {
+                return Err(RunnerError {
+                    message: clean_reason(&e.to_string()),
+                    not_found: false,
+                })
+            }
+        }
+    };
+    let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
+    Ok((
+        status.success(),
+        status.code(),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
 impl CommandRunner for SystemRunner {
     fn run(&mut self, argv: &[String]) -> Result<(), RunnerError> {
-        let (program, args) = argv.split_first().ok_or(RunnerError {
-            message: "empty argv".into(),
-            not_found: false,
-        })?;
-        match Command::new(program).args(args).output() {
-            Ok(out) if out.status.success() => Ok(()),
-            Ok(out) => Err(RunnerError {
+        let (ok, code, _stdout, stderr) = run_bounded(argv)?;
+        if ok {
+            Ok(())
+        } else {
+            Err(RunnerError {
                 message: format!(
                     "exit {}: {}",
-                    out.status
-                        .code()
-                        .map(|c| c.to_string())
+                    code.map(|c| c.to_string())
                         .unwrap_or_else(|| "signal".into()),
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    clean_reason(&stderr)
                 ),
                 not_found: false,
-            }),
-            Err(e) => Err(RunnerError {
-                not_found: e.kind() == std::io::ErrorKind::NotFound,
-                message: e.to_string(),
-            }),
+            })
         }
     }
     fn run_capture(&mut self, argv: &[String]) -> Result<String, RunnerError> {
-        let (program, args) = argv.split_first().ok_or(RunnerError {
-            message: "empty argv".into(),
-            not_found: false,
-        })?;
-        match Command::new(program).args(args).output() {
-            Ok(out) if out.status.success() => {
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-            }
-            Ok(out) => Err(RunnerError {
+        let (ok, code, stdout, stderr) = run_bounded(argv)?;
+        if ok {
+            Ok(stdout)
+        } else {
+            Err(RunnerError {
                 message: format!(
                     "exit {}: {}",
-                    out.status
-                        .code()
-                        .map(|c| c.to_string())
+                    code.map(|c| c.to_string())
                         .unwrap_or_else(|| "signal".into()),
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    clean_reason(&stderr)
                 ),
                 not_found: false,
-            }),
-            Err(e) => Err(RunnerError {
-                not_found: e.kind() == std::io::ErrorKind::NotFound,
-                message: e.to_string(),
-            }),
+            })
         }
     }
 }
@@ -214,7 +296,7 @@ pub fn argv_for_change(change: &Change) -> Option<Vec<String>> {
         Change::Slider(Slider::Brightness, v) => Some(vec![
             "brightnessctl".into(),
             "set".into(),
-            format!("{}%", v.min(&100)),
+            format!("{}%", v.clamp(&5, &100)),
         ]),
         Change::Muted(m) => Some(argv(&[
             "wpctl",
@@ -319,13 +401,42 @@ pub fn readback_argv(change: &Change, program: &str) -> Option<Vec<String>> {
 /// plainly disagrees, `None` when the output does not carry
 /// the fact (never guessed).
 pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bool> {
+    if stdout.len() > 64 * 1024 {
+        return None;
+    }
     let text = stdout.trim();
-    // rfkill: "Soft blocked: yes/no" lines.
-    let rfkill_soft = |t: &str| -> Vec<bool> {
-        t.lines()
-            .filter_map(|l| l.trim().strip_prefix("Soft blocked:"))
-            .map(|v| v.trim().eq_ignore_ascii_case("yes"))
-            .collect()
+    fn yes_no(v: &str) -> Option<bool> {
+        match v.trim() {
+            v if v.eq_ignore_ascii_case("yes") => Some(true),
+            v if v.eq_ignore_ascii_case("no") => Some(false),
+            _ => None,
+        }
+    }
+    // rfkill entries as (soft_blocked, hard_blocked); any
+    // malformed blocked line makes the whole probe unverifiable.
+    let rfkill = |t: &str| -> Option<Vec<(bool, bool)>> {
+        let mut soft: Vec<bool> = Vec::new();
+        let mut hard: Vec<bool> = Vec::new();
+        for line in t.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("Soft blocked:") {
+                soft.push(yes_no(v)?);
+            } else if let Some(v) = line.strip_prefix("Hard blocked:") {
+                hard.push(yes_no(v)?);
+            }
+        }
+        if soft.is_empty() {
+            return None;
+        }
+        // Missing hard lines are treated as unknown=false only
+        // when no hard lines appear at all (older rfkill); a
+        // partial set is malformed.
+        if hard.is_empty() {
+            hard = vec![false; soft.len()];
+        } else if hard.len() != soft.len() {
+            return None;
+        }
+        Some(soft.into_iter().zip(hard).collect())
     };
     match (change, program) {
         (Change::Toggle(Toggle::Wifi, on), "nmcli") => match text {
@@ -335,64 +446,82 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
         },
         (Change::Toggle(Toggle::Wifi, on), "rfkill")
         | (Change::Toggle(Toggle::Bluetooth, on), "rfkill") => {
-            let blocked = rfkill_soft(text);
-            if blocked.is_empty() {
-                None
-            } else if *on {
-                Some(blocked.iter().any(|b| !b))
+            let radios = rfkill(text)?;
+            if *on {
+                // Unblocked is not powered on: rfkill alone can
+                // only disprove "on" (blocked), never verify it.
+                if radios.iter().all(|(soft, hard)| *soft || *hard) {
+                    Some(false)
+                } else {
+                    None
+                }
             } else {
-                Some(blocked.iter().all(|b| *b))
+                Some(radios.iter().all(|(soft, hard)| *soft || *hard))
             }
         }
         (Change::Toggle(Toggle::Bluetooth, on), "bluetoothctl") => text
             .lines()
             .find_map(|l| l.trim().strip_prefix("Powered:"))
-            .map(|v| v.trim().eq_ignore_ascii_case("yes") == *on),
+            .and_then(yes_no)
+            .map(|powered| powered == *on),
         (Change::Toggle(Toggle::Airplane, on), "rfkill") => {
-            let blocked = rfkill_soft(text);
-            if blocked.is_empty() {
-                None
-            } else if *on {
-                Some(blocked.iter().all(|b| *b))
+            let radios = rfkill(text)?;
+            if *on {
+                Some(radios.iter().all(|(soft, _)| *soft))
             } else {
-                Some(blocked.iter().all(|b| !b))
+                Some(radios.iter().all(|(soft, hard)| !*soft && !*hard))
             }
         }
         (Change::Toggle(Toggle::Airplane, on), "nmcli") => {
-            // `nmcli -t radio all`: "enabled:enabled:enabled:enabled"
-            // (wifi, wwan, wimax, all). Airplane on = wifi disabled.
+            // `nmcli -t radio all`: wifi:wwan:wimax:all. Only
+            // wifi is visible here; bluetooth is untouched by
+            // nmcli, so airplane-on can be disproved but never
+            // fully verified by this probe.
             let first = text.split(':').next()?.trim();
             match first {
-                "enabled" => Some(!*on),
-                "disabled" => Some(*on),
+                "enabled" => Some(false),
+                "disabled" if *on => None,
+                "disabled" => Some(true),
                 _ => None,
             }
         }
         (Change::Slider(Slider::Volume, v), "wpctl") => {
-            // "Volume: 0.45" optionally followed by "[MUTED]".
             let raw = text.strip_prefix("Volume:")?.split_whitespace().next()?;
             let frac: f64 = raw.parse().ok()?;
-            let pct = (frac * 100.0).round() as i32;
-            Some((pct - *v.min(&100) as i32).abs() <= 2)
+            if !frac.is_finite() || !(0.0..=1.5).contains(&frac) {
+                return None;
+            }
+            let pct = (frac * 100.0).round() as i64;
+            Some(pct.abs_diff(i64::from(*v.min(&100))) <= 2)
         }
         (Change::Slider(Slider::Volume, v), "pactl") => {
-            // "Volume: front-left: 29491 /  45% / -20.83 dB, ..."
-            let pct = text
+            let pcts: Vec<i64> = text
                 .split('/')
                 .filter_map(|part| part.trim().strip_suffix('%'))
-                .find_map(|n| n.trim().parse::<i32>().ok())?;
-            Some((pct - *v.min(&100) as i32).abs() <= 2)
+                .map(|n| n.trim().parse::<i64>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            if pcts.is_empty() || pcts.iter().any(|pct| !(0..=150).contains(pct)) {
+                return None;
+            }
+            Some(
+                pcts.iter()
+                    .all(|pct| pct.abs_diff(i64::from(*v.min(&100))) <= 2),
+            )
         }
         (Change::Muted(m), "wpctl") => {
-            if text.starts_with("Volume:") {
-                Some(text.contains("[MUTED]") == *m)
-            } else {
-                None
+            // Require a parseable volume first: "Volume: garbage"
+            // must not read as unmuted.
+            let raw = text.strip_prefix("Volume:")?.split_whitespace().next()?;
+            let frac: f64 = raw.parse().ok()?;
+            if !frac.is_finite() || !(0.0..=1.5).contains(&frac) {
+                return None;
             }
+            Some(text.contains("[MUTED]") == *m)
         }
         (Change::Muted(m), "pactl") => text
             .strip_prefix("Mute:")
-            .map(|v| v.trim().eq_ignore_ascii_case("yes") == *m),
+            .and_then(yes_no)
+            .map(|muted| muted == *m),
         (Change::PowerProfile(p), "powerprofilesctl") => {
             if text.is_empty() {
                 None
@@ -406,13 +535,10 @@ pub fn parse_readback(change: &Change, program: &str, stdout: &str) -> Option<bo
 
 fn validate_argv(argv: &[String]) -> Result<(), String> {
     let program = argv.first().ok_or("empty argv")?;
-    let base = Path::new(program)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !ALLOWED_PROGRAMS.contains(&base.as_str()) {
+    // Exact match only: "/tmp/evil/nmcli" is not nmcli.
+    if !ALLOWED_PROGRAMS.contains(&program.as_str()) {
         return Err(format!(
-            "{base:?} is not an allowlisted unprivileged backend; refusing to run it"
+            "{program:?} is not an allowlisted unprivileged backend; refusing to run it"
         ));
     }
     if argv
@@ -440,6 +566,7 @@ pub fn brightness_value(percent: u8, max: u32) -> u32 {
 pub fn find_backlight(sysfs_root: &Path) -> Option<PathBuf> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(sysfs_root)
         .ok()?
+        .take(256)
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.join("max_brightness").exists() && p.join("brightness").exists())
         .collect();
@@ -447,15 +574,70 @@ pub fn find_backlight(sysfs_root: &Path) -> Option<PathBuf> {
     entries.into_iter().next()
 }
 
+fn read_sysfs_u32(path: &Path) -> Result<u32, String> {
+    use std::io::Read;
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut text = String::new();
+    file.take(4097)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if text.len() > 4096 {
+        return Err(format!("{} is oversized", path.display()));
+    }
+    text.trim()
+        .parse()
+        .map_err(|_| format!("{} is not a number", path.display()))
+}
+
 /// Write brightness percent to a backlight device dir.
 pub fn write_brightness(device: &Path, percent: u8) -> Result<u32, String> {
-    let max: u32 = std::fs::read_to_string(device.join("max_brightness"))
-        .map_err(|e| format!("read max_brightness: {e}"))?
-        .trim()
-        .parse()
-        .map_err(|_| "max_brightness is not a number".to_string())?;
+    let max = read_sysfs_u32(&device.join("max_brightness"))?;
+    if max == 0 {
+        return Err("max_brightness is 0; no usable backlight".into());
+    }
+    let brightness_path = device.join("brightness");
+    let meta = std::fs::symlink_metadata(&brightness_path)
+        .map_err(|e| format!("write brightness: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("brightness is not a regular file; refusing to write through it".into());
+    }
+    // The panel floor: never write a black panel via this API.
+    let percent = percent.clamp(5, 100);
     let value = brightness_value(percent, max);
-    std::fs::write(device.join("brightness"), value.to_string())
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    use std::io::Write;
+    let mut file = options
+        .open(&brightness_path)
+        .map_err(|e| format!("write brightness: {e}"))?;
+    file.write_all(value.to_string().as_bytes())
         .map_err(|e| format!("write brightness: {e}"))?;
     Ok(value)
 }
@@ -472,6 +654,8 @@ pub fn execute_plan(
     sysfs_root: &Path,
     dry_run: bool,
 ) -> BackendOutcome {
+    let mut prior_attempts: Vec<Vec<String>> = Vec::new();
+    let mut prior_reasons: Vec<String> = Vec::new();
     if let Change::Slider(Slider::Brightness, v) = plan.change {
         if let Some(device) = find_backlight(sysfs_root) {
             if dry_run {
@@ -483,28 +667,37 @@ pub fn execute_plan(
                     )],
                 };
             }
-            return match write_brightness(&device, v) {
+            match write_brightness(&device, v) {
                 Ok(written) => {
-                    let verified = std::fs::read_to_string(device.join("brightness"))
+                    // Verify against actual_brightness when the
+                    // driver exposes it (requested can be clamped).
+                    let verified = read_sysfs_u32(&device.join("actual_brightness"))
+                        .or_else(|_| read_sysfs_u32(&device.join("brightness")))
                         .ok()
-                        .and_then(|t| t.trim().parse::<u32>().ok())
                         .map(|actual| actual == written);
-                    BackendOutcome::Applied {
+                    return BackendOutcome::Applied {
                         argv: vec![format!("sysfs:{}", device.display())],
                         verified,
                         attempts: vec![vec![format!("sysfs:{}", device.display())]],
-                    }
+                    };
                 }
-                Err(reason) => BackendOutcome::Failed {
-                    argv: vec![format!("sysfs:{}", device.display())],
-                    reason,
-                },
-            };
+                Err(reason) => {
+                    // Unwritable sysfs (common: root-owned 0644)
+                    // falls back to brightnessctl as documented.
+                    prior_attempts.push(vec![format!("sysfs:{}", device.display())]);
+                    prior_reasons.push(format!("sysfs brightness: {reason}"));
+                }
+            }
         }
         // No backlight device: fall through to brightnessctl.
     }
     let chain = argv_chain_for_change(&plan.change);
     if chain.is_empty() {
+        if dry_run {
+            return BackendOutcome::DryRun {
+                argv: vec!["local preference (no hardware command)".into()],
+            };
+        }
         return BackendOutcome::LocalOnly;
     }
     for argv in &chain {
@@ -520,19 +713,54 @@ pub fn execute_plan(
             argv: chain[0].clone(),
         };
     }
-    let mut attempts: Vec<Vec<String>> = Vec::new();
-    let mut reasons: Vec<String> = Vec::new();
-    let mut all_not_found = true;
+    let mut attempts: Vec<Vec<String>> = prior_attempts;
+    let mut reasons: Vec<String> = prior_reasons;
+    let mut all_not_found = reasons.is_empty();
     for argv in &chain {
         attempts.push(argv.clone());
         match runner.run(argv) {
             Ok(()) => {
                 let program = argv.first().map(String::as_str).unwrap_or("");
+                // Setting volume >0 unmutes in the model, so the
+                // backend must actually unmute too; a failed
+                // unmute is a failed attempt, not silent success.
+                if let Change::Slider(Slider::Volume, v) = plan.change {
+                    if v > 0 {
+                        let unmute: Vec<String> = match program {
+                            "pactl" => vec![
+                                "pactl".into(),
+                                "set-sink-mute".into(),
+                                "@DEFAULT_SINK@".into(),
+                                "0".into(),
+                            ],
+                            _ => vec![
+                                "wpctl".into(),
+                                "set-mute".into(),
+                                "@DEFAULT_AUDIO_SINK@".into(),
+                                "0".into(),
+                            ],
+                        };
+                        attempts.push(unmute.clone());
+                        if let Err(e) = runner.run(&unmute) {
+                            if !e.not_found {
+                                all_not_found = false;
+                            }
+                            reasons.push(format!("{}: {}", unmute.join(" "), e.message));
+                            continue;
+                        }
+                    }
+                }
                 let verified = readback_argv(&plan.change, program).and_then(|probe| {
-                    runner
-                        .run_capture(&probe)
-                        .ok()
-                        .and_then(|out| parse_readback(&plan.change, program, &out))
+                    runner.run_capture(&probe).ok().and_then(|out| {
+                        let verdict = parse_readback(&plan.change, program, &out);
+                        if matches!(plan.change, Change::Slider(Slider::Volume, v) if v > 0)
+                            && out.contains("[MUTED]")
+                        {
+                            Some(false)
+                        } else {
+                            verdict
+                        }
+                    })
                 });
                 return BackendOutcome::Applied {
                     argv: argv.clone(),
@@ -899,7 +1127,125 @@ mod tests {
             ),
             Some(false)
         );
+
+        // Garbage yes/no read-backs are unverifiable, never agreement.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Wifi, true),
+                "rfkill",
+                "Soft blocked: garbage"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Bluetooth, false),
+                "bluetoothctl",
+                "Powered: garbage"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(&Change::Muted(false), "pactl", "Mute: garbage"),
+            None
+        );
+        assert_eq!(
+            parse_readback(&Change::Slider(Slider::Volume, 0), "wpctl", "Volume: NaN"),
+            None
+        );
+        assert_eq!(
+            parse_readback(&Change::Slider(Slider::Volume, 0), "wpctl", "Volume: -inf"),
+            None
+        );
+        assert_eq!(
+            parse_readback(&Change::Slider(Slider::Volume, 0), "wpctl", "Volume: 99"),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Slider(Slider::Volume, 0),
+                "pactl",
+                "Volume: x / -2147483648% / y"
+            ),
+            None
+        );
         // No probe exists for brightnessctl: unverifiable, not guessed.
         assert!(readback_argv(&Change::Slider(Slider::Brightness, 50), "brightnessctl").is_none());
+    }
+
+    #[test]
+    fn depth_dry_run_local_and_rfkill_unblock_not_verified_on() {
+        let mut state = QuickState::default();
+        let p = plan(&state, Change::Toggle(Toggle::DoNotDisturb, true));
+        let mut runner = FakeRunner::default();
+        let (outcome, inverse) =
+            execute_and_apply(&mut state, &p, &mut runner, Path::new("/nonexistent"), true);
+        assert!(
+            matches!(outcome, BackendOutcome::DryRun { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            inverse.is_none() && !state.dnd,
+            "dry run must not fold local change"
+        );
+        // rfkill unblock only proves not-blocked, not radio powered on.
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Wifi, true),
+                "rfkill",
+                "Soft blocked: no\nHard blocked: no"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Wifi, true),
+                "rfkill",
+                "Soft blocked: no\nHard blocked: yes"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            parse_readback(
+                &Change::Toggle(Toggle::Airplane, false),
+                "rfkill",
+                "Soft blocked: no\nHard blocked: yes"
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn depth_allowlist_brightness_and_verified_false_are_fail_closed() {
+        assert!(validate_argv(&["/tmp/evil/nmcli".into(), "radio".into()]).is_err());
+        assert!(validate_argv(&["./nmcli".into()]).is_err());
+        assert!(validate_argv(&["nmcli".into(), "radio".into()]).is_ok());
+        let outcome = BackendOutcome::Applied {
+            argv: vec!["nmcli".into()],
+            verified: Some(false),
+            attempts: vec![],
+        };
+        assert!(!outcome.hardware_changed());
+        let dir = std::env::temp_dir().join(format!("crabby-qs-depth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("max_brightness"), "0").unwrap();
+        std::fs::write(dir.join("brightness"), "7").unwrap();
+        assert!(write_brightness(&dir, 50).is_err(), "max=0 is not applied");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("brightness")).unwrap(),
+            "7"
+        );
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("max_brightness"), "100").unwrap();
+            std::fs::remove_file(dir.join("brightness")).unwrap();
+            let victim = dir.join("victim");
+            std::fs::write(&victim, "keep").unwrap();
+            std::os::unix::fs::symlink(&victim, dir.join("brightness")).unwrap();
+            assert!(write_brightness(&dir, 50).is_err());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

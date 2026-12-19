@@ -345,7 +345,9 @@ class Validator:
                                     "LicenseFile", "OutputDir",
                                     "OutputBaseFilename",
                                     "PrivilegesRequired",
+                                    "PrivilegesRequiredOverridesAllowed",
                                     "ArchitecturesAllowed",
+                                    "ArchitecturesInstallIn64BitMode",
                                     "SetupIconFile",
                                     "UninstallDisplayIcon", "MinVersion")
                        if c.lower() == k.lower()), k): v
@@ -378,10 +380,21 @@ class Validator:
         if setup.get("PrivilegesRequired", (0, ""))[1] != "lowest":
             self.err("[Setup] PrivilegesRequired must stay 'lowest' "
                      "(per-user default; overrides are opt-in)")
-        if "x64compatible" not in \
-                setup.get("ArchitecturesAllowed", (0, ""))[1]:
-            self.err("[Setup] ArchitecturesAllowed must include "
+        # Exact token set: substring matching accepted
+        # "notx64compatible" and "x64compatible arm64".
+        if setup.get("ArchitecturesAllowed", (0, ""))[1].split() != \
+                ["x64compatible"]:
+            self.err("[Setup] ArchitecturesAllowed must be exactly "
                      "x64compatible")
+        for key, want in (
+                ("ArchitecturesInstallIn64BitMode", "x64compatible"),
+                ("PrivilegesRequiredOverridesAllowed",
+                 "dialog commandline"),
+                ("DefaultDirName", "{autopf}\\CrabbyFiles"),
+                ("UninstallDisplayIcon", "{app}\\crabbyfiles.exe")):
+            if key in setup and setup[key][1] != want:
+                self.err(f"[Setup] {key} must stay {want!r}, "
+                         f"got {setup[key][1]!r}")
         expected_out = f"crabbyfiles-{version}-setup"
         if setup.get("OutputBaseFilename", (0, ""))[1] != expected_out:
             self.err(f"[Setup] OutputBaseFilename must be "
@@ -428,6 +441,7 @@ class Validator:
 
     def named_entries(self, section):
         names = {}
+        folded = set()
         for lineno, params in self.entries(section):
             self.check_constants(section, lineno, params)
             self.check_flags(section, lineno, params)
@@ -435,9 +449,10 @@ class Validator:
             if not name:
                 self.err(f"[{section}] line {lineno}: entry without Name")
                 continue
-            if name in names:
+            if name.casefold() in folded:
                 self.err(f"[{section}] line {lineno}: duplicate "
                          f"Name {name!r}")
+            folded.add(name.casefold())
             if not params.get("description"):
                 self.err(f"[{section}] line {lineno}: {name!r} has "
                          f"no Description")
@@ -559,9 +574,18 @@ class Validator:
             self.check_refs("Icons", lineno, params, types,
                             components, tasks)
             name = params.get("name", "")
-            if name in icon_names:
+            if name.casefold() in icon_names:
                 self.err(f"[Icons] line {lineno}: duplicate Name {name!r}")
-            icon_names.add(name)
+            icon_names.add(name.casefold())
+            # Shortcut names stay in the Start Menu group or on
+            # the desktop: {group}\..\..\Startup\evil would plant
+            # a shortcut outside both.
+            if not name.startswith(("{group}\\", "{autodesktop}\\")) \
+                    or any(p in ("", ".", "..")
+                           for p in name.split("\\")[1:]):
+                self.err(f"[Icons] line {lineno}: Name {name!r} "
+                         "must be a plain name under {group} or "
+                         "{autodesktop}")
             self.check_installed_target("Icons", lineno,
                                         params.get("filename", ""))
         for lineno, params in self.entries("Registry"):
@@ -679,10 +703,10 @@ class Validator:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--root", type=pathlib.Path, default=None,
+    parser.add_argument("--root", type=str, default=None,
                         help="repo root (default: two levels above "
                              "this script)")
-    parser.add_argument("--iss", type=pathlib.Path, default=None,
+    parser.add_argument("--iss", type=str, default=None,
                         help="crabbyfiles.iss path (default under "
                              "--root)")
     parser.add_argument("--require-binaries", action="store_true",
@@ -692,9 +716,15 @@ def main():
         parser.error("--root given more than once")
     if sum(a == "--iss" or a.startswith("--iss=") for a in sys.argv[1:]) > 1:
         parser.error("--iss given more than once")
+    if sys.argv[1:].count("--require-binaries") > 1:
+        parser.error("--require-binaries given more than once")
     args = parser.parse_args()
-    root = args.root or pathlib.Path(__file__).resolve().parents[2]
-    iss = args.iss or root / "packaging/windows/crabbyfiles.iss"
+    if args.root == "" or args.iss == "":
+        parser.error("--root/--iss must not be empty")
+    root = pathlib.Path(args.root) if args.root is not None else \
+        pathlib.Path(__file__).resolve().parents[2]
+    iss = pathlib.Path(args.iss) if args.iss is not None else \
+        root / "packaging/windows/crabbyfiles.iss"
     return Validator(root, iss, args.require_binaries).run()
 
 

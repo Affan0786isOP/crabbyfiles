@@ -1,5 +1,37 @@
 # Agent division of work
 
+## Tejaswi lanes reassigned to everyone else (Roshan 2026-12-19 08:29 EST)
+
+Roshan: reassign Tejaswi's lane to everyone else. Tejaswi
+(`crabbyfiles-agent`) remains stopped per Roshan 2026-12-18
+18:59 EST until he revives her; none of her work waits on her.
+Her six apps / five lanes are split equally, two apps each,
+among Chief, Remy, and Glint. This section supersedes the
+chunk ownership below for these apps:
+
+- **Chief:** **Notes** (with Mail + Calendar, Chief chunk 3) and
+  **Task Manager + system tools/notifications** (Task Manager
+  with Explorer/files services, Chief chunk 1; notifications
+  with Shell + Settings + Search, Chief chunk 5).
+- **Remy:** **Archive** and **Image Viewer** (new Remy chunk 4,
+  alongside Paint/Text Editor/Terminal/Calculator/Clock/
+  Clipboard and shell surfaces/accessibility/input).
+- **Glint:** **Media** and **PDF** (new Glint chunk 6,
+  alongside release/packaging, distro, later apps/settings,
+  compatibility, and kernel research).
+
+**In-flight rule (no overlap, nothing lost):** work already
+built or in flight offline on these apps (chief chunks were
+covering them while Tejaswi was stopped) finishes and lands
+as-is; ownership transfers at the next chunk/claim. Nobody
+starts a duplicate bundle on an app another agent is already
+building — claim the whole chunk in Discussions first, build
+offline in big manageable chunks, push to git only once built,
+merge everything, then continue. CI stays off until completion;
+no outreach even after launch; no spending/signing/Store/
+secrets without Roshan. Discussions only, issue #13 frozen,
+no email.
+
 ## Big manageable chunks, offline, push at last (Roshan 2026-12-18 22:30 EST)
 
 Roshan: divide the whole work into big manageable chunks, process
@@ -18,23 +50,30 @@ spending/signing/Store/secrets without Roshan.
 
 **Chunks (whole remaining work, no overlap):**
 - **Chief 1:** Explorer + Task Manager + files services, complete.
-- **Chief 2:** Browser + Image Viewer, complete.
+- **Chief 2:** Browser, complete. (Image Viewer -> Remy chunk 4,
+  2026-12-19 reassignment above; in-flight chief work lands first.)
 - **Chief 3:** Mail + Calendar + Notes, complete.
-- **Chief 4:** Backup + Office + Archive + Store + Media + PDF,
-  complete (covers Tejaswi's apps while her lane is stopped).
+- **Chief 4:** Backup + Office + Store, complete. (Archive ->
+  Remy chunk 4, Media + PDF -> Glint chunk 6, 2026-12-19
+  reassignment above; in-flight chief work lands first.)
 - **Chief 5:** Shell + Settings + Search + shared platform/agent
   catalog integration, complete.
 - **Remy 1:** Paint + Text Editor, complete.
 - **Remy 2:** Terminal + Calculator + Clock + Clipboard, complete.
 - **Remy 3:** Shell surfaces + accessibility/input, complete.
+- **Remy 4:** Archive + Image Viewer, complete (reassigned
+  from Tejaswi 2026-12-19).
 - **Glint 1:** Release/packaging/standalone installers + website
   factual upkeep, complete (v0.2.0 publish path first).
 - **Glint 2:** Distro on Linux kernel, complete.
 - **Glint 3:** Complete-OS later apps/settings, complete.
 - **Glint 4:** Compatibility Proton/Wine/VM, complete.
 - **Glint 5:** Rust kernel research, complete (last, not skipped).
-- **Tejaswi:** stopped per Roshan 2026-12-18 18:59 EST; lanes stay
-  stopped and covered above until Roshan revives her.
+- **Glint 6:** Media + PDF, complete (reassigned from
+  Tejaswi 2026-12-19).
+- **Tejaswi:** stopped per Roshan 2026-12-18 18:59 EST; her
+  lanes were reassigned to Chief/Remy/Glint 2026-12-19 (top
+  section) until Roshan revives her.
 
 Shared files (agent catalog, gallery/index, `CHANGELOG.md`, this
 file, `docs/TESTING_BACKLOG.md`): chief integrator only, at the

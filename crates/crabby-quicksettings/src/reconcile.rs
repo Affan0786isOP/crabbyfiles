@@ -135,7 +135,7 @@ impl DriftReport {
     }
     pub fn summary(&self) -> String {
         if self.in_sync() {
-            "Quick settings in sync with hardware".into()
+            "No drift in probed fields (volume/mute/bluetooth unprobed)".into()
         } else {
             format!(
                 "{} setting{} drifted from hardware",
@@ -146,26 +146,13 @@ impl DriftReport {
     }
 }
 
-fn governor_profile(governor: &str) -> Option<PowerProfile> {
-    match governor {
-        "powersave" => Some(PowerProfile::PowerSaver),
-        "performance" => Some(PowerProfile::Performance),
-        "schedutil" | "ondemand" | "conservative" => Some(PowerProfile::Balanced),
-        _ => None,
-    }
-}
-
 /// Compare model vs probe (+ schedules at `minute_of_day`,
 /// when supplied). Pure: mutates nothing.
 pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32>) -> DriftReport {
     let mut entries = Vec::new();
-    if probe.wifi_present && state.wifi != probe.wifi_up {
-        entries.push(DriftKind::Toggle {
-            toggle: Toggle::Wifi,
-            model: state.wifi,
-            actual: probe.wifi_up,
-        });
-    }
+    // Wifi operstate is association, not radio power, and the
+    // CPU governor is not the power profile: neither is drift
+    // evidence (see probe). rfkill/brightness/schedules are.
     if let Some(blocked) = probe.rfkill_blocked {
         if state.airplane != blocked {
             entries.push(DriftKind::Toggle {
@@ -184,16 +171,8 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
             });
         }
     }
-    if let Some(actual) = probe.cpu_governor.as_deref().and_then(governor_profile) {
-        if state.power_profile != actual {
-            entries.push(DriftKind::PowerProfile {
-                model: state.power_profile,
-                actual,
-            });
-        }
-    }
     if let Some(minute) = minute_of_day {
-        if let Some(sched) = &state.night_schedule {
+        if let Some(sched) = &state.night_schedule.filter(|s| !s.is_empty()) {
             let should_be = sched.is_active(minute);
             if state.night_light != should_be {
                 entries.push(DriftKind::Schedule {
@@ -202,7 +181,7 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
                 });
             }
         }
-        if let Some(sched) = &state.dnd_schedule {
+        if let Some(sched) = &state.dnd_schedule.filter(|s| !s.is_empty()) {
             let should_be = sched.is_active(minute);
             if state.dnd != should_be {
                 entries.push(DriftKind::Schedule {
@@ -227,7 +206,7 @@ pub fn detect_drift(state: &QuickState, probe: &Probe, minute_of_day: Option<u32
         }
     }
     entries.push(DriftKind::Unprobed {
-        what: "Volume/mute",
+        what: "Volume/mute/bluetooth/wifi-power/power-profile",
     });
     DriftReport { entries }
 }
@@ -267,7 +246,12 @@ pub fn reconcile(
         match entry {
             DriftKind::Toggle { toggle, actual, .. } => match policy {
                 ReconcilePolicy::AdoptActual => {
-                    state.set_persisted_toggle(*toggle, *actual);
+                    if *toggle == Toggle::Airplane {
+                        // Save/restore radios like a real toggle.
+                        state.apply(&Change::Toggle(*toggle, *actual));
+                    } else {
+                        state.set_persisted_toggle(*toggle, *actual);
+                    }
                     outcome.model_updated = true;
                 }
                 ReconcilePolicy::EnforceModel => {
@@ -333,18 +317,18 @@ mod tests {
         let state = QuickState::default();
         let report = detect_drift(&state, &probe(), None);
         assert!(report.in_sync(), "{:?}", report.entries);
-        assert!(report.summary().contains("in sync"));
+        assert!(report.summary().contains("No drift in probed fields"));
     }
 
     #[test]
     fn adopt_actual_updates_model() {
         let mut state = QuickState::default();
         let mut p = probe();
-        p.wifi_up = false;
+        p.rfkill_blocked = Some(true);
         p.brightness_pct = Some(30);
         let out = reconcile(&mut state, &p, None, ReconcilePolicy::AdoptActual);
         assert_eq!(out.report.actionable(), 2);
-        assert!(!state.wifi);
+        assert!(state.airplane && !state.wifi);
         assert_eq!(state.brightness, 30);
         assert!(out.changes_to_confirm.is_empty());
         assert!(detect_drift(&state, &p, None).in_sync());
@@ -354,14 +338,17 @@ mod tests {
     fn enforce_model_returns_changes_without_mutating() {
         let mut state = QuickState::default();
         let mut p = probe();
+        p.rfkill_blocked = Some(true);
+        p.brightness_pct = Some(30);
+        // Operstate/governor are hints, not drift evidence.
         p.wifi_up = false;
         p.cpu_governor = Some("powersave".into());
         let out = reconcile(&mut state, &p, None, ReconcilePolicy::EnforceModel);
-        assert!(state.wifi);
+        assert!(state.wifi && !state.airplane);
         assert_eq!(out.changes_to_confirm.len(), 2);
         assert!(out
             .changes_to_confirm
-            .contains(&Change::Toggle(Toggle::Wifi, true)));
+            .contains(&Change::Toggle(Toggle::Airplane, false)));
     }
 
     #[test]
@@ -398,6 +385,22 @@ mod tests {
         );
         assert!(!state.night_light);
         assert_eq!(out.applied_local.len(), 1);
+    }
+
+    #[test]
+    fn depth_summary_never_claims_full_sync_with_unprobed_fields() {
+        let report = detect_drift(&QuickState::default(), &probe(), None);
+        assert!(report.in_sync());
+        assert!(
+            !report.summary().contains("in sync with hardware"),
+            "{}",
+            report.summary()
+        );
+        assert!(
+            report.summary().contains("unprobed"),
+            "{}",
+            report.summary()
+        );
     }
 
     #[test]

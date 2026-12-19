@@ -75,9 +75,9 @@ use crabby_compat::spice_client::{
 };
 use crabby_compat::swtpm::{detect_swtpm, plan_swtpm, SwtpmSpec, SwtpmSupervisor};
 use crabby_compat::vfio::{
-    execute_vfio_steps, load_prepared_state, plan_passthrough, probe_iommu_groups,
-    probe_iommu_groups_checked, restore_steps_for_checked, save_prepared_state, PassthroughRequest,
-    PciAddress,
+    execute_vfio_steps, load_prepared_state_with_identity, plan_passthrough, probe_iommu_groups,
+    probe_iommu_groups_checked, remove_prepared_state_if_unchanged, restore_steps_for_checked,
+    save_prepared_state, PassthroughRequest, PciAddress,
 };
 use crabby_compat::virtio_serial::{plan_virtio_serial, VirtioSerialRequest};
 use crabby_compat::vm::{
@@ -1185,7 +1185,9 @@ fn run_guest_serve(
     } = options.clone();
     #[cfg(unix)]
     {
-        use crabby_compat::guest_transport::{bind_guest_socket, remove_guest_socket};
+        use crabby_compat::guest_transport::{
+            bind_guest_socket, guest_socket_identity, remove_guest_socket_if_unchanged,
+        };
         let path = path.to_path_buf();
         // Counts-only status seam (opt-in): published on
         // listen, each session start/end, and at the end.
@@ -1230,8 +1232,12 @@ fn run_guest_serve(
                 return ExitCode::from(1);
             }
         };
+        // Pin the bound socket's identity: removal at the
+        // end of a long serve must not delete a foreign
+        // socket swapped onto the path in between.
+        let socket_identity = guest_socket_identity(&path);
         if !publish(&status.borrow(), Some(&path)) {
-            remove_guest_socket(&path);
+            remove_guest_socket_if_unchanged(&path, socket_identity);
             eprintln!("refused: --status-file seam is not writable; not serving without it");
             return ExitCode::from(1);
         }
@@ -1459,7 +1465,7 @@ fn run_guest_serve(
                 }
             }
         };
-        remove_guest_socket(&path);
+        remove_guest_socket_if_unchanged(&path, socket_identity);
         code
     }
     #[cfg(not(unix))]
@@ -4319,8 +4325,8 @@ fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
         "restore" => {
             let state = state_file.expect("restore --state validated above");
             println!("vm: {} ({})", spec.name, spec.guest.label());
-            match load_prepared_state(&state) {
-                Ok(recorded) => {
+            match load_prepared_state_with_identity(&state) {
+                Ok((recorded, state_identity)) => {
                     // Managed restore only ever rebinds this
                     // VM's recorded devices; a state record
                     // naming anything else is foreign and
@@ -4359,10 +4365,17 @@ fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
                             for done in &report.completed {
                                 println!("done: {done}");
                             }
-                            match std::fs::remove_file(&state) {
-                                Ok(()) => {
+                            // Only the inode read at load: a foreign file
+                            // swapped onto the state path during the
+                            // restore is left exactly as found.
+                            match remove_prepared_state_if_unchanged(&state, state_identity) {
+                                Ok(true) => {
                                     println!("restored; state {} removed", state.display())
                                 }
+                                Ok(false) => println!(
+                                    "restored; state {} changed during restore and was left in place",
+                                    state.display()
+                                ),
                                 Err(e) => println!(
                                     "restored; could not remove state {}: {e}",
                                     state.display()
@@ -7522,14 +7535,12 @@ fn main() -> ExitCode {
             let path = PathBuf::from(file);
             // Sniff at most 64KiB; never read a whole (possibly
             // multi-GB) installer just to classify it.
-            let head = {
-                use std::io::Read;
-                let mut buf = Vec::new();
-                if let Ok(f) = std::fs::File::open(&path) {
-                    let _ = f.take(65536).read_to_end(&mut buf);
-                }
-                buf
-            };
+            // Non-blocking regular-file head read: a fifo or
+            // device at the installer path must refuse, not
+            // block the open forever (read_head_bytes is the
+            // guarded helper; symlinks to a regular installer
+            // still follow, as before).
+            let head = read_head_bytes(&path, 65536);
             let head = &head[..];
             match decide_open(&path, head, &AssociationTable::new(), None) {
                 OpenDecision::Launch {
@@ -10740,8 +10751,8 @@ fn main() -> ExitCode {
                         eprintln!("vfio restore requires --state FILE");
                         return usage();
                     };
-                    match load_prepared_state(&state) {
-                        Ok(recorded) => {
+                    match load_prepared_state_with_identity(&state) {
+                        Ok((recorded, state_identity)) => {
                             let steps = match restore_steps_for_checked(&recorded) {
                                 Ok(steps) => steps,
                                 Err(e) => {
@@ -10761,10 +10772,17 @@ fn main() -> ExitCode {
                                     for done in &report.completed {
                                         println!("done: {done}");
                                     }
-                                    match std::fs::remove_file(&state) {
-                                        Ok(()) => {
+                                    // Only the inode read at load: a foreign file
+                                    // swapped onto the state path during the
+                                    // restore is left exactly as found.
+                                    match remove_prepared_state_if_unchanged(&state, state_identity) {
+                                        Ok(true) => {
                                             println!("restored; state {} removed", state.display())
                                         }
+                                        Ok(false) => println!(
+                                            "restored; state {} changed during restore and was left in place",
+                                            state.display()
+                                        ),
                                         Err(e) => println!(
                                             "restored; could not remove state {}: {e}",
                                             state.display()

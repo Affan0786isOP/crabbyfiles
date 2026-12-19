@@ -15,8 +15,12 @@
 //! words — never invented restore points.
 
 use crate::{
-    format_unix_utc, now_unix, sane_point_time, unix_from_ymd_hms, RestorePoint, SnapshotKind,
+    format_unix_utc, now_unix, sane_point_time, sanitize_text, unix_from_ymd_hms, RestorePoint,
+    SnapshotKind,
 };
+
+/// Cap parsed points: tool output is hostile-sized input.
+const MAX_PARSED_POINTS: usize = 4096;
 #[cfg(any(windows, target_os = "macos"))]
 use crate::{Provider, ProviderKind, ProviderStatus};
 
@@ -68,19 +72,19 @@ pub fn parse_vss_creation_time(s: &str) -> Option<i64> {
     if dparts.len() != 3 || tparts.len() != 3 || dparts[2].len() != 4 {
         return None;
     }
-    let num = |f: &str| -> Option<i64> {
-        if !f.is_empty() && f.len() <= 4 && f.bytes().all(|c| c.is_ascii_digit()) {
+    let num = |f: &str, min: usize, max: usize| -> Option<i64> {
+        if f.len() >= min && f.len() <= max && f.bytes().all(|c| c.is_ascii_digit()) {
             f.parse().ok()
         } else {
             None
         }
     };
-    let mo = num(dparts[0])? as u32;
-    let d = num(dparts[1])? as u32;
-    let y = num(dparts[2])?;
-    let mut h = num(tparts[0])? as u32;
-    let mi = num(tparts[1])? as u32;
-    let sec = num(tparts[2])? as u32;
+    let mo = num(dparts[0], 1, 2)? as u32;
+    let d = num(dparts[1], 1, 2)? as u32;
+    let y = num(dparts[2], 4, 4)?;
+    let mut h = num(tparts[0], 1, 2)? as u32;
+    let mi = num(tparts[1], 2, 2)? as u32;
+    let sec = num(tparts[2], 2, 2)? as u32;
     if ampm.is_empty() {
         if h > 23 {
             return None;
@@ -128,7 +132,7 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
     let mut creation: Option<String> = None;
     let mut shadow_id: Option<String> = None;
     let mut original_volume: Option<String> = None;
-    let mut kind = SnapshotKind::System;
+    let mut kind = SnapshotKind::Unknown;
     let flush = |points: &mut Vec<RestorePoint>,
                  creation: &Option<String>,
                  shadow_id: &Option<String>,
@@ -137,12 +141,28 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
         // Garbage lines are not points: only a GUID-shaped
         // Shadow Copy ID counts, and verified additionally
         // needs a parseable, sane creation time.
+        if points.len() >= MAX_PARSED_POINTS {
+            return;
+        }
         if let Some(id) = shadow_id.as_ref().filter(|id| is_guid(id)) {
-            let created_label = creation.clone().unwrap_or_else(|| "unknown time".into());
+            if points
+                .iter()
+                .any(|p: &RestorePoint| p.id == format!("windows-restore:{id}"))
+            {
+                return;
+            }
+            let created_label: String =
+                sanitize_text(creation.as_deref().unwrap_or("unknown time"))
+                    .chars()
+                    .take(64)
+                    .collect();
             let created_unix = creation.as_deref().and_then(parse_vss_creation_time);
-            let verified = created_unix
-                .map(|t| sane_point_time(t, now_unix()))
-                .unwrap_or(false);
+            // Only ClientAccessible shadows are System Restore
+            // points; other shadow types verify nothing here.
+            let verified = kind == SnapshotKind::System
+                && created_unix
+                    .map(|t| sane_point_time(t, now_unix()))
+                    .unwrap_or(false);
             points.push(RestorePoint {
                 id: format!("windows-restore:{id}"),
                 provider_id: "windows-restore".into(),
@@ -169,24 +189,33 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 flush(&mut points, &creation, &shadow_id, &original_volume, kind);
                 shadow_id = None;
                 original_volume = None;
+                kind = SnapshotKind::Unknown;
             }
             creation = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("Shadow Copy ID:") {
             // A new shadow copy in the same set: flush the previous.
             flush(&mut points, &creation, &shadow_id, &original_volume, kind);
-            shadow_id = Some(rest.trim().trim_matches(['{', '}']).to_string());
+            let raw = rest.trim();
+            shadow_id = raw
+                .strip_prefix('{')
+                .and_then(|r| r.strip_suffix('}'))
+                .map(str::to_string);
             original_volume = None;
-            kind = SnapshotKind::System;
+            kind = SnapshotKind::Unknown;
         } else if let Some(rest) = line.strip_prefix("Original Volume:") {
             // "(C:)\\?\Volume{...}\" -> "C:"
             let rest = rest.trim();
-            original_volume = Some(
-                rest.trim_start_matches('(')
-                    .split(')')
-                    .next()
-                    .unwrap_or(rest)
-                    .to_string(),
-            );
+            let vol = rest
+                .trim_start_matches('(')
+                .split(')')
+                .next()
+                .unwrap_or(rest);
+            let b = vol.as_bytes();
+            original_volume = if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                Some(vol.to_string())
+            } else {
+                None
+            };
         } else if let Some(rest) = line.strip_prefix("Type:") {
             kind = if rest.trim().eq_ignore_ascii_case("ClientAccessible") {
                 SnapshotKind::System
@@ -213,22 +242,36 @@ pub struct ReagentcInfo {
 /// ```
 pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
     let mut info = ReagentcInfo::default();
-    for line in text.lines() {
+    let mut seen_status = false;
+    let mut seen_location = false;
+    for line in text.lines().take(4096) {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Windows RE status:") {
             let v = rest.trim().to_ascii_lowercase();
-            info.winre_enabled = if v.starts_with("enabled") {
-                Some(true)
-            } else if v.starts_with("disabled") {
-                Some(false)
+            let parsed = match v.as_str() {
+                "enabled" => Some(true),
+                "disabled" => Some(false),
+                _ => None,
+            };
+            if seen_status && info.winre_enabled != parsed {
+                info.winre_enabled = None;
+            } else if !seen_status {
+                info.winre_enabled = parsed;
+            }
+            seen_status = true;
+        } else if let Some(rest) = line.strip_prefix("Windows RE location:") {
+            let v = rest.trim();
+            let parsed = if !v.is_empty() && v.len() <= 512 && !v.chars().any(|c| c.is_control()) {
+                Some(v.to_string())
             } else {
                 None
             };
-        } else if let Some(rest) = line.strip_prefix("Windows RE location:") {
-            let v = rest.trim();
-            if !v.is_empty() {
-                info.winre_location = Some(v.to_string());
+            if seen_location && info.winre_location != parsed {
+                info.winre_location = None;
+            } else if !seen_location {
+                info.winre_location = parsed;
             }
+            seen_location = true;
         }
     }
     info
@@ -255,30 +298,46 @@ pub struct TmDestination {
 /// or "No destinations configured".
 pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
     let mut dest = TmDestination::default();
-    if text
-        .to_ascii_lowercase()
-        .contains("no destinations configured")
-    {
-        return dest;
-    }
-    for line in text.lines() {
+    let mut ambiguous = false;
+    for line in text.lines().take(4096) {
+        if line
+            .trim()
+            .eq_ignore_ascii_case("No destinations configured.")
+            || line
+                .trim()
+                .eq_ignore_ascii_case("No destinations configured")
+        {
+            return TmDestination::default();
+        }
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
         let value = value.trim();
-        if value.is_empty() {
+        if value.is_empty() || value.len() > 512 || value.chars().any(|c| c.is_control()) {
             continue;
         }
-        match key.trim() {
-            "Name" if dest.name.is_none() => dest.name = Some(value.to_string()),
-            "Mount Point" if dest.mount_point.is_none() => {
-                dest.mount_point = Some(value.to_string())
-            }
-            "ID" if dest.id.is_none() => dest.id = Some(value.to_string()),
-            _ => {}
+        let slot = match key.trim() {
+            "Name" => &mut dest.name,
+            "Mount Point" => &mut dest.mount_point,
+            "ID" => &mut dest.id,
+            _ => continue,
+        };
+        if slot.is_some() && slot.as_deref() != Some(value) {
+            ambiguous = true;
+        } else {
+            *slot = Some(value.to_string());
         }
     }
-    dest.configured = dest.name.is_some() || dest.mount_point.is_some();
+    // Configured needs the whole identity: name, mount point and
+    // a GUID-shaped ID, with no conflicting duplicate block.
+    dest.configured = !ambiguous
+        && dest.name.is_some()
+        && dest
+            .mount_point
+            .as_deref()
+            .map(|m| m.starts_with('/'))
+            .unwrap_or(false)
+        && dest.id.as_deref().map(is_guid).unwrap_or(false);
     dest
 }
 
@@ -288,34 +347,60 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
 pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
     let mut points = Vec::new();
     for line in text.lines() {
+        if points.len() >= MAX_PARSED_POINTS {
+            break;
+        }
         let path = line.trim();
-        if path.is_empty() {
+        if path.is_empty() || path.len() > 1024 {
             continue;
         }
-        // Garbage lines are not backups: only absolute paths
-        // whose leaf is a real timestamp count.
-        if !path.starts_with('/') {
+        // Garbage lines are not backups: an absolute Time Machine
+        // path (Backups.backupdb tree or .backup leaf) whose leaf
+        // is a real timestamp, with no traversal/control chars.
+        if !path.starts_with('/')
+            || path.chars().any(|c| c.is_control())
+            || path.split('/').any(|part| part == ".." || part == ".")
+        {
             continue;
         }
         let leaf = path.rsplit('/').next().unwrap_or(path);
+        let is_backup_leaf = leaf.ends_with(".backup");
+        if !is_backup_leaf && !path.split('/').any(|part| part == "Backups.backupdb") {
+            continue;
+        }
+        if points
+            .iter()
+            .any(|p: &RestorePoint| p.id == format!("time-machine:{path}"))
+        {
+            continue;
+        }
         let stamp = leaf.strip_suffix(".backup").unwrap_or(leaf);
-        // YYYY-MM-DD-HHMMSS
+        // YYYY-MM-DD-HHMMSS, exact widths, ASCII digits only
+        // (byte-length slicing of multibyte input would panic).
         let created_unix = (|| {
-            let mut parts = stamp.split('-');
-            let y: i64 = parts.next()?.parse().ok()?;
-            let mo: u32 = parts.next()?.parse().ok()?;
-            let d: u32 = parts.next()?.parse().ok()?;
-            let hms = parts.next()?;
-            if hms.len() != 6 {
+            let parts: Vec<&str> = stamp.split('-').collect();
+            if parts.len() != 4 {
                 return None;
             }
-            let h: u32 = hms[0..2].parse().ok()?;
-            let mi: u32 = hms[2..4].parse().ok()?;
-            let sec: u32 = hms[4..6].parse().ok()?;
-            if parts.next().is_some() {
+            let num = |f: &str, w: usize| -> Option<i64> {
+                if f.len() == w && f.bytes().all(|b| b.is_ascii_digit()) {
+                    f.parse().ok()
+                } else {
+                    None
+                }
+            };
+            let hms = parts[3];
+            if hms.len() != 6 || !hms.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            unix_from_ymd_hms(y, mo, d, h, mi, sec)
+            unix_from_ymd_hms(
+                num(parts[0], 4)?,
+                num(parts[1], 2)? as u32,
+                num(parts[2], 2)? as u32,
+                num(&hms[0..2], 2)? as u32,
+                num(&hms[2..4], 2)? as u32,
+                num(&hms[4..6], 2)? as u32,
+            )
         })();
         let Some(created) = created_unix else {
             continue;
@@ -354,26 +439,41 @@ pub struct TmStatus {
 /// ```
 pub fn parse_tmutil_status(text: &str) -> TmStatus {
     let mut status = TmStatus::default();
-    for line in text.lines() {
+    let mut seen_running = false;
+    let mut seen_percent = false;
+    for line in text.lines().take(4096) {
         let line = line.trim().trim_end_matches(';');
         if let Some((key, value)) = line.split_once('=') {
-            let value = value.trim().trim_matches('"');
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(value);
             match key.trim() {
                 "Running" => {
-                    status.running = match value {
+                    let parsed = match value {
                         "1" => Some(true),
                         "0" => Some(false),
                         _ => None,
+                    };
+                    if seen_running && status.running != parsed {
+                        status.running = None;
+                    } else if !seen_running {
+                        status.running = parsed;
                     }
+                    seen_running = true;
                 }
-                // NaN/inf are not percents; finite values clamp
-                // into 0..=1 instead of rendering 4200%.
+                // Strict decimal fraction in 0..=1: NaN/inf,
+                // exponents, signs and out-of-range values are
+                // not percents (never clamped into plausibility).
                 "Percent" => {
-                    status.percent = value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|p| p.is_finite())
-                        .map(|p| p.clamp(0.0, 1.0))
+                    let parsed = parse_percent_fraction(value);
+                    if seen_percent && status.percent != parsed {
+                        status.percent = None;
+                    } else if !seen_percent {
+                        status.percent = parsed;
+                    }
+                    seen_percent = true;
                 }
                 _ => {}
             }
@@ -382,29 +482,113 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
     status
 }
 
+fn parse_percent_fraction(value: &str) -> Option<f64> {
+    let (int, frac) = match value.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (value, None),
+    };
+    if int.is_empty()
+        || int.len() > 2
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || frac
+            .map(|f| f.is_empty() || f.len() > 6 || !f.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    let p: f64 = value.parse().ok()?;
+    if (0.0..=1.0).contains(&p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 // ---------- execution ----------
 
-#[cfg(any(windows, target_os = "macos"))]
+/// Run a system tool with bounded output and a deadline.
+/// Callers pass absolute system paths: a bare name would resolve
+/// through PATH/cwd search order, where a planted
+/// `vssadmin.exe`/`tmutil` could execute instead. Output past
+/// the cap is drained and discarded (the parsers cap points
+/// anyway); a tool that hangs is killed at the deadline.
+#[allow(dead_code)]
 fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new(prog)
+    use std::io::Read;
+    const CAP: usize = 4 * 1024 * 1024;
+    const DEADLINE_SECS: u64 = 30;
+    let mut child = std::process::Command::new(prog)
         .args(args)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not run {prog}: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    if out.status.success() {
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < CAP {
+                                let keep = (CAP - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..keep]);
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        })
+    };
+    let out_thread = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err_thread = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DEADLINE_SECS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{prog} {}: timed out after {DEADLINE_SECS}s",
+                        args.join(" ")
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("could not wait for {prog}: {e}")),
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).to_string();
+    if status.success() {
         Ok(stdout)
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let msg = if stderr.is_empty() {
-            stdout.trim().to_string()
+        let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).to_string();
+        let msg = if stderr.trim().is_empty() {
+            stdout
         } else {
             stderr
         };
-        Err(format!(
-            "{prog} {}: {}",
-            args.join(" "),
-            msg.lines().next().unwrap_or("").trim()
-        ))
+        let first: String = sanitize_text(msg.lines().next().unwrap_or("").trim())
+            .chars()
+            .take(256)
+            .collect();
+        Err(format!("{prog} {}: {first}", args.join(" ")))
     }
 }
 
@@ -421,7 +605,7 @@ fn looks_like_permission_denied(msg: &str) -> bool {
 
 #[cfg(windows)]
 pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider {
-    let winre = run_capture("reagentc", &["/info"])
+    let winre = run_capture(r"C:\Windows\System32\reagentc.exe", &["/info"])
         .map(|t| parse_reagentc_info(&t))
         .unwrap_or_default();
     let winre_note = match winre.winre_enabled {
@@ -429,7 +613,7 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
         Some(false) => " WinRE is DISABLED (reagentc /info) — recovery boot may not work.",
         None => "",
     };
-    match run_capture("vssadmin", &["list", "shadows"]) {
+    match run_capture(r"C:\Windows\System32\vssadmin.exe", &["list", "shadows"]) {
         Ok(text) => {
             let mut found = parse_vssadmin_shadows(&text);
             let count = found.len();
@@ -463,7 +647,7 @@ pub(crate) fn detect_windows_restore(points: &mut Vec<RestorePoint>) -> Provider
 
 #[cfg(target_os = "macos")]
 pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
-    let dest = run_capture("tmutil", &["destinationinfo"])
+    let dest = run_capture("/usr/bin/tmutil", &["destinationinfo"])
         .map(|t| parse_tmutil_destinationinfo(&t))
         .unwrap_or_default();
     if !dest.configured {
@@ -475,7 +659,7 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
             store_path: None,
         };
     }
-    let status = run_capture("tmutil", &["status"])
+    let status = run_capture("/usr/bin/tmutil", &["status"])
         .map(|t| parse_tmutil_status(&t))
         .unwrap_or_default();
     let running_note = match (status.running, status.percent) {
@@ -483,7 +667,7 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
         (Some(true), None) => " A backup is currently running.".into(),
         _ => String::new(),
     };
-    match run_capture("tmutil", &["listbackups"]) {
+    match run_capture("/usr/bin/tmutil", &["listbackups"]) {
         Ok(text) => {
             let mut found = parse_tmutil_listbackups(&text);
             let count = found.len();
@@ -493,7 +677,7 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
                 status: ProviderStatus::Available,
                 detail: format!(
                     "Destination {} via tmutil; {count} backup(s) listed (unverified on hardware).{running_note}",
-                    dest.name.as_deref().unwrap_or("(unnamed)")
+                    dest.name.as_deref().map(sanitize_text).as_deref().unwrap_or("(unnamed)")
                 ),
                 executable: Some("tmutil".into()),
                 store_path: dest.mount_point,
@@ -504,11 +688,11 @@ pub(crate) fn detect_time_machine(points: &mut Vec<RestorePoint>) -> Provider {
             status: if looks_like_permission_denied(&e) {
                 ProviderStatus::PermissionDenied
             } else {
-                ProviderStatus::Available
+                ProviderStatus::NotConfigured
             },
             detail: format!(
                 "Time Machine destination {} is configured but backups could not be listed ({e}). Listing usually needs Full Disk Access; no backups are claimed.{running_note}",
-                dest.name.as_deref().unwrap_or("(unnamed)")
+                dest.name.as_deref().map(sanitize_text).as_deref().unwrap_or("(unnamed)")
             ),
             executable: Some("tmutil".into()),
             store_path: dest.mount_point,
@@ -621,8 +805,41 @@ Information:
         assert!(parse_tmutil_listbackups("garbage\nnot a path\n/Volumes/B/nope\n").is_empty());
         assert_eq!(parse_tmutil_status("Percent = \"NaN\";").percent, None);
         assert_eq!(parse_tmutil_status("Percent = \"inf\";").percent, None);
-        assert_eq!(parse_tmutil_status("Percent = \"42\";").percent, Some(1.0));
-        assert_eq!(parse_tmutil_status("Percent = \"-1\";").percent, Some(0.0));
+        assert_eq!(parse_tmutil_status("Percent = \"42\";").percent, None);
+        assert_eq!(parse_tmutil_status("Percent = \"-1\";").percent, None);
         assert!(!parse_tmutil_destinationinfo("Name          :\nMount Point   :\n").configured);
+    }
+}
+
+#[cfg(test)]
+mod hostile_audit_tests {
+    use super::*;
+
+    #[test]
+    fn tm_multibyte_stamp_does_not_panic() {
+        assert!(parse_tmutil_listbackups(
+            "/Volumes/B/Backups.backupdb/Mac/2026-12-15-\u{20ac}\u{20ac}\n"
+        )
+        .is_empty());
+        assert!(parse_tmutil_listbackups("/tmp/2026-12-15-101500\n").is_empty());
+        assert!(
+            parse_tmutil_listbackups("/Volumes/B/Backups.backupdb/../2026-12-15-101500\n")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn vss_and_reagentc_strict() {
+        let bad = "Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {{{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}}}\nType: ClientAccessible\n";
+        assert!(parse_vssadmin_shadows(bad).is_empty());
+        let other_type = "Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nType: DataVolumeRollback\n";
+        let pts = parse_vssadmin_shadows(other_type);
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified);
+        assert_eq!(
+            parse_reagentc_info("Windows RE status: EnabledXYZ\n").winre_enabled,
+            None
+        );
+        assert!(!parse_tmutil_destinationinfo("Name : Backup\n").configured);
     }
 }
