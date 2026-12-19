@@ -8,7 +8,10 @@ prefix inspect <dir> | prefix status <registry.txt> <id> |
 prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
-prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
+prefix delete <dir> [--confirm <dir-name>] |
+prefix run <registry.txt> <id> <program> [--execute]
+[--timeout-secs N] [--profile-store FILE] [-- args...] |
+assoc decide <file> |
 assoc status|install|uninstall --config-dir DIR [--execute] |
 image inspect <disk> | media inspect <install.iso> |
 profile templates | profile list|resolve|add-template|remove <store.txt> |
@@ -284,6 +287,47 @@ refuse to launch, and `assoc decide` stays decision-only.
   so the rewrite cannot silently drop its corrupt lines, and a
   refused delete leaves the registry untouched. Evidence is
   fixture prefixes only; no real user prefix has been deleted.
+- **Managed-prefix launch** (`prefix run <registry.txt> <id>
+  <program> [--execute|--dry-run] [--timeout-secs N]
+  [--profile-store FILE] [-- args...]`, bridge in
+  `prefix_run.rs`): launches a Windows program inside a
+  registered prefix, dry-run by default; only `--execute`
+  spawns, through the same guarded plan/execute harness as raw
+  `run`. Arguments are strict (rc2, validated before the
+  registry or program is read: missing positionals,
+  unknown/repeated flags, `--execute` with `--dry-run`,
+  flag-swallowing values; `--` passes program args verbatim).
+  `--timeout-secs` mirrors raw `run` parsing exactly (plain
+  u64, so `0` parses), and the command plan then refuses
+  timeouts outside (0, 24h]. A missing registry refuses (rc1)
+  and is never created; corrupt registry lines are warned about
+  and skipped, matching `prefix registry list`. The entry is
+  resolved by exact id and its path re-checked live: unknown
+  id, a symlinked registered path (never followed, target
+  untouched), a missing path, or a non-directory all refuse
+  before anything is planned. A header (id, path, kind, arch,
+  recorded runtime or kind default, program) prints first;
+  fresh inspection then gates the launch — non-initialized
+  health (partial/empty/foreign/missing markers) or kind drift
+  refuses even with `--execute` and spawns nothing, while arch
+  drift (inferred, heuristic) and inspection warnings (e.g.
+  world-writable prefix, `z:` mapping to `/`) print as
+  warnings. The command is prefix-scoped and serves only the
+  Wine/Proton route: a program routing native, QEMU user-mode,
+  or seamless VM is refused with a pointer to raw
+  `crabby-compat run`, so a registered prefix never silently
+  launches code that ignores it; unavailable/rejected routes
+  refuse as in raw `run`. The registered kind/runtime is
+  honoured in the launch request (recorded runtime id wins,
+  otherwise Wine-only for a Wine prefix and Proton-only for
+  compatdata); `--profile-store` applies per-app settings
+  fail-closed (an unreadable store refuses the launch), but a
+  profile runtime choice cannot override the registered
+  kind/runtime — it is ignored with a warning. Evidence is
+  fixture prefixes with a fake `wine` on a fixture PATH
+  (dry-run plan rendering, refusal matrix, marker proof that
+  refusals/dry runs spawn nothing); a live Wine/Proton launch
+  inside a real registered prefix is still owed.
 - **Per-app profiles** (`profile.rs`): runtime choice, managed
   prefix, DXVK/VKD3D/esync/fsync, DLL overrides
   (`WINEDLLOVERRIDES`), extra env, args, Windows version, and a
