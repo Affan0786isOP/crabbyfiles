@@ -17,7 +17,11 @@ version (currently 0.2.0, pre-release; packaging prep on
   ARCHITECTURE current-status counts, the draft-notes
   re-measure line, and every stacked line-start gallery
   header against source (inline historical gallery counts
-  stay exempt snapshots). Mutation fixtures in the checker
+  stay exempt snapshots). Merging newer main then surfaced
+  real drift the pins caught: 6 explorer file-tools shots
+  landed unindexed (2127 to 2133 exact, TOC explorer-depth
+  30 to 36, all count restatements synced). Mutation
+  fixtures in the checker
   self-test and `test-packaging.py`. Offline only; nothing
   signed, submitted, or published.
 ### Journal-wired sandbox execution (2026-12-18)
