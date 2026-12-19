@@ -23,8 +23,10 @@
 //!   differencing, libtiff file-order convention);
 //! - photometrics: WhiteIsZero (0), BlackIsZero (1), RGB (2),
 //!   palette (3, ColorMap tag), CMYK (5, per spec 0 = maximum ink),
-//!   YCbCr (6, 4:4:4 with YCbCrCoefficients/ReferenceBlackWhite
-//!   honoured), CIELAB (8, D50 Lab converted to sRGB);
+//!   YCbCr (6, chunky 4:4:4 and subsampled 2x1/2x2/4x1/...
+//!   block packing with YCbCrCoefficients/ReferenceBlackWhite
+//!   honoured), CIELAB (8) and ICCLAB (9, ICC PCS Lab
+//!   encoding), both D50 Lab converted to sRGB;
 //! - 1/2/4/8/12/16/32-bit unsigned and signed integer samples
 //!   (any width 1..=64 unpacks), 16/32/64-bit float samples,
 //!   FillOrder 1 and 2, extra samples treated as alpha
@@ -35,8 +37,9 @@
 //!
 //! Honest limits, all reported as named errors rather than a generic
 //! "unknown format": CCITT/JBIG/old-style-JPEG (6) compression,
-//! subsampled (non-4:4:4) raw YCbCr, ICCLAB/LogLuv photometrics,
-//! and images over [`MAX_PIXELS`] pixels.
+//! planar or predictor-coded subsampled YCbCr, LogLuv and
+//! Color Filter Array photometrics, and images over
+//! [`MAX_PIXELS`] pixels.
 //! EXIF orientation is *not* applied here; the caller applies it
 //! exactly as for JPEG/PNG (see `exif::parse_orientation`), and the
 //! file itself is never rewritten.
@@ -1127,8 +1130,18 @@ fn ycbcr_to_rgb(h: &Header, px: &[u16]) -> (u16, u16, u16) {
 /// two's-complement bytes (the libtiff/Pillow form).
 /// Conversion is D50 Lab -> XYZ -> Bradford D65 -> sRGB.
 fn lab_to_rgb(h: &Header, px: &[u16]) -> (u16, u16, u16) {
+    lab_to_rgb_icc(h, px, false)
+}
+
+/// ICCLAB (photometric 9) shares the CIELAB conversion; only
+/// the a*/b* encoding differs (ICC PCS: unsigned, zero at the
+/// midpoint, -128..127 across the full sample range).
+fn lab_to_rgb_icc(h: &Header, px: &[u16], icc: bool) -> (u16, u16, u16) {
     let l_star = px[0] as f64 / 65535.0 * 100.0;
     let ab = |channel: usize| -> f64 {
+        if icc {
+            return px[channel] as f64 / 65535.0 * 255.0 - 128.0;
+        }
         let bits = h.bits[channel].clamp(8, 32);
         if h.sample_format[channel] == 2 {
             // Normalised [min, max] -> [0, 65535].
@@ -1328,6 +1341,70 @@ fn jpeg_segment_stream(raw: &[u8], tables: &[u8]) -> Result<Vec<u8>, String> {
     Ok(stream)
 }
 
+/// Encode a classic little-endian TIFF: uncompressed RGBA8,
+/// one strip, ExtraSamples=2 (unassociated alpha). The exact
+/// inverse of the common decode path, so exports round-trip
+/// through `decode_tiff` pixel-for-pixel including alpha.
+/// Empty for malformed dims or a strip past the classic
+/// 4 GiB offset limit (BigTIFF writing is not claimed).
+pub fn encode_tiff(img: &Image) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    if w == 0 || h == 0 || img.pixels.len() as u64 != w as u64 * h as u64 {
+        return Vec::new();
+    }
+    let strip_len = img.pixels.len() as u64 * 4;
+    // Header 8 + IFD (2 + 11*12 + 4) + BitsPerSample array 8.
+    let strip_at = 8u64 + 2 + 11 * 12 + 4 + 8;
+    if strip_at + strip_len > u32::MAX as u64 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((strip_at + strip_len) as usize);
+    out.extend_from_slice(b"II");
+    out.extend(42u16.to_le_bytes());
+    out.extend(8u32.to_le_bytes());
+    // (tag, type, count, value-or-offset); SHORT=3, LONG=4.
+    let bits_at = (8 + 2 + 11 * 12 + 4) as u32;
+    let entries: [(u16, u16, u32, u32); 11] = [
+        (256, 4, 1, w),                // ImageWidth
+        (257, 4, 1, h),                // ImageLength
+        (258, 3, 4, bits_at),          // BitsPerSample 8,8,8,8
+        (259, 3, 1, 1),                // Compression none
+        (262, 3, 1, 2),                // Photometric RGB
+        (273, 4, 1, strip_at as u32),  // StripOffsets
+        (277, 3, 1, 4),                // SamplesPerPixel
+        (278, 4, 1, h),                // RowsPerStrip
+        (279, 4, 1, strip_len as u32), // StripByteCounts
+        (284, 3, 1, 1),                // PlanarConfiguration chunky
+        (338, 3, 1, 2),                // ExtraSamples unassociated alpha
+    ];
+    out.extend((entries.len() as u16).to_le_bytes());
+    for (tag, ty, count, value) in entries {
+        out.extend(tag.to_le_bytes());
+        out.extend(ty.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        if ty == 3 && count == 1 {
+            out.extend((value as u16).to_le_bytes());
+            out.extend([0, 0]);
+        } else {
+            out.extend(value.to_le_bytes());
+        }
+    }
+    out.extend(0u32.to_le_bytes()); // next IFD
+    for _ in 0..4 {
+        out.extend(8u16.to_le_bytes());
+    }
+    debug_assert_eq!(out.len() as u64, strip_at);
+    for px in &img.pixels {
+        out.extend_from_slice(&[
+            ((px >> 16) & 0xff) as u8,
+            ((px >> 8) & 0xff) as u8,
+            (px & 0xff) as u8,
+            ((px >> 24) & 0xff) as u8,
+        ]);
+    }
+    out
+}
+
 /// Decode the first page of a TIFF to ARGB8888.
 pub fn decode_tiff(data: &[u8]) -> Result<Image, String> {
     decode_tiff_page(data, 0)
@@ -1355,22 +1432,31 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         5 if h.spp >= 4 => {}
         5 => return Err("TIFF CMYK image has fewer than 4 samples".into()),
         6 if h.spp >= 3 => {
-            // Raw (non-JPEG) YCbCr is only decoded at 4:4:4;
-            // subsampled packing interleaves chroma at a
-            // different rate and is named, not guessed. JPEG
-            // segments carry their own subsampling inside the
-            // JPEG stream, so the tag does not gate them.
+            // Raw subsampled YCbCr packs blocks of
+            // hsub*vsub Y samples + one Cb + one Cr (chunky
+            // only, exactly 3 samples, no predictor — the
+            // differencing order over packed blocks is not
+            // defined by writers in practice). JPEG segments
+            // carry their own subsampling inside the stream.
             if h.compression != 7 && h.ycbcr_subsampling != (1, 1) {
-                return Err(format!(
-                    "TIFF YCbCr subsampling {}x{} is not supported yet \
-                     (supported: 1x1 raw, or JPEG-compressed)",
-                    h.ycbcr_subsampling.0, h.ycbcr_subsampling.1
-                ));
+                if h.planar != 1 || h.spp != 3 || h.predictor != 1 {
+                    return Err(format!(
+                        "TIFF YCbCr subsampling {}x{} with planar={} spp={} predictor={} \
+                         is not supported (supported: chunky, 3 samples, no predictor)",
+                        h.ycbcr_subsampling.0, h.ycbcr_subsampling.1, h.planar, h.spp, h.predictor
+                    ));
+                }
+                if h.bits.iter().any(|&b| b != h.bits[0]) {
+                    return Err(
+                        "TIFF subsampled YCbCr with unequal BitsPerSample is not supported".into(),
+                    );
+                }
             }
         }
         6 => return Err("TIFF YCbCr image has fewer than 3 samples".into()),
-        8 if h.spp >= 3 => {}
+        8 | 9 if h.spp >= 3 => {}
         8 => return Err("TIFF CIELAB image has fewer than 3 samples".into()),
+        9 => return Err("TIFF ICCLAB image has fewer than 3 samples".into()),
         other => {
             return Err(format!(
                 "TIFF {} photometric ({other}) is not supported yet \
@@ -1445,14 +1531,29 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         } else {
             (0..spp).collect()
         };
-        let row_bits: u64 = if h.planar == 2 {
+        // Subsampled YCbCr: a stored "row" is one block row
+        // (vsub image rows): blocks_across blocks of
+        // hsub*vsub Y + Cb + Cr samples each.
+        let subsampled = h.photometric == 6 && h.ycbcr_subsampling != (1, 1);
+        let (hsub, vsub) = (
+            h.ycbcr_subsampling.0 as usize,
+            h.ycbcr_subsampling.1 as usize,
+        );
+        let eff_rows = if subsampled {
+            stored_rows.div_ceil(vsub)
+        } else {
+            stored_rows
+        };
+        let row_bits: u64 = if subsampled {
+            (seg_w.div_ceil(hsub) * (hsub * vsub + 2)) as u64 * h.bits[0] as u64
+        } else if h.planar == 2 {
             seg_w as u64 * h.bits[plane] as u64
         } else {
             seg_w as u64 * h.bits.iter().map(|&b| b as u64).sum::<u64>()
         };
         let row_bytes = row_bits.div_ceil(8);
         let expected = row_bytes
-            .checked_mul(stored_rows as u64)
+            .checked_mul(eff_rows as u64)
             .filter(|&n| n <= MAX_SEGMENT_BYTES)
             .ok_or("TIFF segment is too large to decode")? as usize;
         let offset = h.offsets[seg] as usize;
@@ -1499,7 +1600,34 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             }
         }
         let values_per_row = seg_w * channels.len();
-        for r in 0..stored_rows {
+        for r in 0..eff_rows {
+            if subsampled {
+                let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                let blocks = seg_w.div_ceil(hsub);
+                let count = blocks * (hsub * vsub + 2);
+                let values = unpack_row(row, count, &h.bits, &[0, 1, 2], t.le, h.fill_order);
+                let mut at = 0usize;
+                for bx in 0..blocks {
+                    let ys = &values[at..at + hsub * vsub];
+                    let cb = normalize(values[at + hsub * vsub], h.bits[1], h.sample_format[1]);
+                    let cr = normalize(values[at + hsub * vsub + 1], h.bits[2], h.sample_format[2]);
+                    at += hsub * vsub + 2;
+                    for dy in 0..vsub {
+                        for dx in 0..hsub {
+                            let (x, y) = (x0 + bx * hsub + dx, y0 + r * vsub + dy);
+                            if x >= w || y >= ht {
+                                continue;
+                            }
+                            let base = (y * w + x) * spp;
+                            samples[base] =
+                                normalize(ys[dy * hsub + dx], h.bits[0], h.sample_format[0]);
+                            samples[base + 1] = cb;
+                            samples[base + 2] = cr;
+                        }
+                    }
+                }
+                continue;
+            }
             let y = y0 + r;
             if y >= ht {
                 break;
@@ -1538,7 +1666,7 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
     // Compose ARGB. First extra sample (if any) is alpha.
     let color_channels = match h.photometric {
         0 | 1 | 3 => 1,
-        2 | 6 | 8 => 3,
+        2 | 6 | 8 | 9 => 3,
         5 => 4,
         _ => unreachable!(),
     };
@@ -1597,6 +1725,7 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             }
             6 => ycbcr_to_rgb(&h, px),
             8 => lab_to_rgb(&h, px),
+            9 => lab_to_rgb_icc(&h, px, true),
             _ => unreachable!(),
         };
         pixels.push((to_u8(alpha) << 24) | (to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b));
@@ -2214,13 +2343,14 @@ mod tests {
         shorts.push((259, vec![7]));
         let data = build(true, shorts, longs, &[&[0, 0, 0]], false);
         assert!(decode_tiff(&data).unwrap_err().contains("JPEG"));
-        // Subsampled raw YCbCr is named (4:4:4 decodes).
+        // Subsampled raw YCbCr decodes chunky; a truncated
+        // block is a named truncation, not a partial image.
         let (mut shorts, longs) = rgb_tags(1, 1);
         shorts.retain(|(t, _)| *t != 262);
         shorts.push((262, vec![6]));
         shorts.push((530, vec![2, 2]));
         let data = build(true, shorts, longs, &[&[0, 0, 0]], false);
-        assert!(decode_tiff(&data).unwrap_err().contains("YCbCr"));
+        assert!(decode_tiff(&data).unwrap_err().contains("truncated"));
         // Every truncation of a valid file: error or image, never panic.
         let (shorts, longs) = rgb_tags(4, 4);
         let strip = vec![128u8; 4 * 4 * 3];
@@ -2503,6 +2633,69 @@ mod tests {
             }
         }
         assert_eq!(tiff_info(&data).unwrap().photometric, "CIELAB");
+    }
+    #[test]
+    fn ycbcr_subsampled_and_icclab() {
+        // 4x2, 2x2 subsampling: two blocks, neutral chroma,
+        // so each pixel is gray at its Y. Block packing is
+        // Y00 Y10 Y01 Y11 Cb Cr per block.
+        let strip: &[u8] = &[
+            10, 20, 30, 40, 128, 128, // block x=0
+            50, 60, 70, 80, 128, 128, // block x=2
+        ];
+        let (mut shorts, longs) = rgb_tags(4, 2);
+        shorts.retain(|(t, _)| *t != 262);
+        shorts.push((262, vec![6]));
+        shorts.push((530, vec![2, 2]));
+        let data = build(true, shorts.clone(), longs.clone(), &[strip], false);
+        let img = decode_tiff(&data).unwrap();
+        let grays: Vec<u32> = img.pixels.iter().map(|p| p & 0xff).collect();
+        assert_eq!(
+            grays,
+            vec![10, 20, 50, 60, 30, 40, 70, 80],
+            "{:08x?}",
+            img.pixels
+        );
+        // 2x1: Y0 Y1 Cb Cr per pair, one row.
+        let strip: &[u8] = &[90, 100, 128, 128, 110, 120, 128, 128];
+        let (mut shorts, longs) = rgb_tags(4, 1);
+        shorts.retain(|(t, _)| *t != 262);
+        shorts.push((262, vec![6]));
+        shorts.push((530, vec![2, 1]));
+        let data = build(true, shorts, longs, &[strip], false);
+        let img = decode_tiff(&data).unwrap();
+        let grays: Vec<u32> = img.pixels.iter().map(|p| p & 0xff).collect();
+        assert_eq!(grays, vec![90, 100, 110, 120]);
+        // Odd width 3x1 at 2x1: second block's second Y is
+        // padding, consumed but not shown.
+        let strip: &[u8] = &[90, 100, 128, 128, 110, 0, 128, 128];
+        let (mut shorts, longs) = rgb_tags(3, 1);
+        shorts.retain(|(t, _)| *t != 262);
+        shorts.push((262, vec![6]));
+        shorts.push((530, vec![2, 1]));
+        let data = build(true, shorts, longs, &[strip], false);
+        let img = decode_tiff(&data).unwrap();
+        let grays: Vec<u32> = img.pixels.iter().map(|p| p & 0xff).collect();
+        assert_eq!(grays, vec![90, 100, 110]);
+        // Planar subsampled is a named error, not a guess.
+        let (mut shorts, longs) = rgb_tags(4, 2);
+        shorts.retain(|(t, _)| *t != 262 && *t != 284);
+        shorts.push((262, vec![6]));
+        shorts.push((284, vec![2]));
+        shorts.push((530, vec![2, 2]));
+        let data = build(true, shorts, longs, &[strip], false);
+        assert!(decode_tiff(&data).unwrap_err().contains("subsampling"));
+
+        // ICCLAB: L=255,a=b=128 is white; L=0 is black.
+        let strip: &[u8] = &[255, 128, 128, 0, 128, 128];
+        let (mut shorts, longs) = rgb_tags(2, 1);
+        shorts.retain(|(t, _)| *t != 262);
+        shorts.push((262, vec![9]));
+        let data = build(true, shorts, longs, &[strip], false);
+        let img = decode_tiff(&data).unwrap();
+        assert_eq!(img.pixels[0], 0xffff_ffff, "{:08x}", img.pixels[0]);
+        assert_eq!(img.pixels[1], 0xff00_0000, "{:08x}", img.pixels[1]);
+        assert_eq!(tiff_info(&data).unwrap().photometric, "ICCLAB");
     }
 }
 

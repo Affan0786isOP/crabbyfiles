@@ -1,6 +1,6 @@
-//! Additional still formats: QOI and TGA (plus a QOI encoder for
-//! export), ICO/CUR icons, Netpbm PAM, PFM float maps,
-//! farbfeld and PCX (ZSoft Paintbrush: 1/2/4/8 bpp, 1/3/4
+//! Additional still formats: QOI and TGA (plus QOI/TGA/GIF/
+//! farbfeld/PAM encoders for export), ICO/CUR icons, Netpbm
+//! PAM, PFM float maps, farbfeld and PCX (ZSoft Paintbrush: 1/2/4/8 bpp, 1/3/4
 //! planes, RLE scanlines, 16-colour header palette and the
 //! 256-colour trailer palette; plus a 24-bit PCX encoder). All are bounded and hostile-input safe:
 //! dimensions are capped before allocation, every read is checked,
@@ -843,6 +843,54 @@ pub fn decode_farbfeld(data: &[u8]) -> Result<Image, String> {
         out.push(argb(c[6], c[0], c[2], c[4]));
     }
     Ok(Image::new(w, h, out))
+}
+
+/// Encode farbfeld: magic + BE dims + RGBA u16 BE samples
+/// (8-bit channels replicated into both bytes, so the
+/// decoder's high-byte read round-trips exactly; alpha kept).
+pub fn encode_farbfeld(img: &Image) -> Vec<u8> {
+    if img.width == 0
+        || img.height == 0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(16 + img.pixels.len() * 8);
+    out.extend_from_slice(b"farbfeld");
+    out.extend_from_slice(&img.width.to_be_bytes());
+    out.extend_from_slice(&img.height.to_be_bytes());
+    for px in &img.pixels {
+        for shift in [16, 8, 0, 24] {
+            let c = ((px >> shift) & 0xff) as u8;
+            out.extend_from_slice(&[c, c]);
+        }
+    }
+    out
+}
+
+/// Encode Netpbm PAM (P7, RGB_ALPHA, MAXVAL 255). Alpha kept.
+pub fn encode_pam(img: &Image) -> Vec<u8> {
+    if img.width == 0
+        || img.height == 0
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
+        return Vec::new();
+    }
+    let mut out = format!(
+        "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+        img.width, img.height
+    )
+    .into_bytes();
+    out.reserve(img.pixels.len() * 4);
+    for px in &img.pixels {
+        out.extend_from_slice(&[
+            ((px >> 16) & 0xff) as u8,
+            ((px >> 8) & 0xff) as u8,
+            (px & 0xff) as u8,
+            ((px >> 24) & 0xff) as u8,
+        ]);
+    }
+    out
 }
 
 // ---------------------------------------------------------- TGA encode
