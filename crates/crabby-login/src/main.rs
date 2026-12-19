@@ -36,19 +36,26 @@ use crabby_login::model::{
 };
 use crabby_login::persist::{default_path, GreeterPrefs};
 
-/// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set.
-/// A load failure is a printed warning and no gate — never a
-/// crash, and the preview still does not log anyone in.
-fn family_gate_from_env() -> Option<FamilyGate> {
-    let path = std::env::var("CRABBY_FAMILY_GATE_FILE").ok()?;
+/// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
+/// `(gate, load_error)`. An explicitly configured file that
+/// fails to load is a printed warning plus a recorded error
+/// the controller fails closed on (corrupt-state block) —
+/// never silently "no gate", and never a crash.
+fn family_gate_from_env() -> (Option<FamilyGate>, Option<String>) {
+    let Ok(path) = std::env::var("CRABBY_FAMILY_GATE_FILE") else {
+        return (None, None);
+    };
     if path.is_empty() {
-        return None;
+        return (None, None);
     }
     match load_family_gate(std::path::Path::new(&path)) {
-        Ok(gate) => Some(gate),
+        Ok(gate) => (Some(gate), None),
         Err(e) => {
-            eprintln!("crabby-login: warning: ignoring family gate file {path}: {e}");
-            None
+            eprintln!(
+                "crabby-login: warning: family gate file {path} failed to load: {e}; \
+                 failing closed"
+            );
+            (None, Some(e.to_string()))
         }
     }
 }
@@ -207,8 +214,13 @@ impl App {
             prefs_dirty: false,
         };
         app.apply_prefs();
-        app.controller
-            .set_family_gate(family_gate_from_env(), offset_min);
+        let (family_gate, family_gate_error) = family_gate_from_env();
+        match family_gate_error {
+            Some(error) => app
+                .controller
+                .set_family_gate_load_error(Some(error), offset_min),
+            None => app.controller.set_family_gate(family_gate, offset_min),
+        }
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement = format!("{reason} Preview only: does not log you in.");
