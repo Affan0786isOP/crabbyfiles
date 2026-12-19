@@ -23,6 +23,9 @@ use crabby_installer::helper::{
 use crabby_installer::helper_exec::{
     execute_sandbox, execute_sandbox_journaled, execute_sandbox_resume,
 };
+use crabby_installer::journal_placement::{
+    canonical_journal_path, prepare_journal_parent, JournalSource,
+};
 use crabby_installer::manifest::Refusal;
 use crabby_installer::probe::probe_live_system;
 use std::io::Read;
@@ -31,15 +34,21 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute | \
                      --execute-sandbox <image> --target-root <dir> \
-                     [--journal <path> [--resume]]) \
+                     [--journal <path> | --journal-state-dir <dir>] [--resume]) \
                      [--request <file> | --socket <path>] [--audit-log <path>] \
                      [--allow-uid <uid>] [--secret-fd <fd>]\n\
                      One sealed-manifest request per invocation. --validate proves the\n\
                      plan against the helper's own probe; --execute additionally\n\
                      enumerates the execution gates that still refuse (no disk written).\n\
-                     --resume is only valid with --execute-sandbox and --journal <path>,\n\
-                     and resumes an interrupted journaled sandbox run instead of\n\
-                     starting a fresh one.\n\
+                     --journal-state-dir <dir> is only valid with --execute-sandbox,\n\
+                     conflicts with --journal, and places the journal at the canonical\n\
+                     <dir>/install-journal.txt (canonical state dir:\n\
+                     /var/lib/crabby-installer). The journal parent is prepared\n\
+                     (created 0700, a symlinked parent refused) before a journaled\n\
+                     run executes anything.\n\
+                     --resume is only valid with --execute-sandbox and --journal <path>\n\
+                     or --journal-state-dir <dir>, and resumes an interrupted\n\
+                     journaled sandbox run instead of starting a fresh one.\n\
                      Socket peers are checked against --allow-uid (or PKEXEC_UID under\n\
                      polkit) before the request is read. A LUKS passphrase, when the\n\
                      plan needs one, arrives only on --secret-fd (inherited, read to\n\
@@ -63,6 +72,10 @@ struct Args {
     sandbox_image: Option<PathBuf>,
     target_root: Option<PathBuf>,
     journal: Option<PathBuf>,
+    /// Raw `--journal-state-dir` value when the journal path
+    /// above was resolved canonically from it; `None` for an
+    /// explicit `--journal` (or no journal).
+    journal_state_dir: Option<PathBuf>,
     resume: bool,
 }
 
@@ -76,6 +89,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut sandbox_image: Option<PathBuf> = None;
     let mut target_root: Option<PathBuf> = None;
     let mut journal: Option<PathBuf> = None;
+    let mut journal_state_dir: Option<PathBuf> = None;
     let mut resume = false;
     let mut i = 0;
     while i < args.len() {
@@ -86,6 +100,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             i += 1;
             let value = args.get(i).ok_or_else(|| format!("{name} needs a value"))?;
+            if value.is_empty() {
+                return Err(format!("{name} value is empty"));
+            }
             if value.starts_with("--") {
                 return Err(format!("{name} value {value:?} looks like a flag"));
             }
@@ -108,6 +125,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--target-root" => take_value(&mut target_root, "--target-root")?,
             "--journal" => take_value(&mut journal, "--journal")?,
+            "--journal-state-dir" => take_value(&mut journal_state_dir, "--journal-state-dir")?,
             "--resume" => {
                 if resume {
                     return Err("--resume given twice".into());
@@ -157,15 +175,36 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if mode != Mode::ExecuteSandbox && target_root.is_some() {
         return Err("--target-root is only valid with --execute-sandbox".into());
     }
+    if journal.is_some() && journal_state_dir.is_some() {
+        return Err("--journal and --journal-state-dir are mutually exclusive".into());
+    }
     if mode != Mode::ExecuteSandbox && journal.is_some() {
         return Err("--journal is only valid with --execute-sandbox".into());
+    }
+    if mode != Mode::ExecuteSandbox && journal_state_dir.is_some() {
+        return Err("--journal-state-dir is only valid with --execute-sandbox".into());
     }
     if resume && mode != Mode::ExecuteSandbox {
         return Err("--resume is only valid with --execute-sandbox".into());
     }
-    if resume && journal.is_none() {
-        return Err("--resume requires --journal <path>".into());
+    if resume && journal.is_none() && journal_state_dir.is_none() {
+        return Err("--resume requires --journal <path> or --journal-state-dir <dir>".into());
     }
+    // Resolve the canonical journal path now so a relative
+    // or empty state dir is a usage error (rc2) before any
+    // request is read, exactly like the other parser refusals.
+    let journal = match &journal_state_dir {
+        Some(dir) => {
+            let dir = dir
+                .to_str()
+                .ok_or("--journal-state-dir is not valid UTF-8")?;
+            Some(
+                canonical_journal_path(Some(dir))
+                    .map_err(|e| format!("--journal-state-dir {dir:?}: {e}"))?,
+            )
+        }
+        None => journal,
+    };
     Ok(Args {
         mode,
         request,
@@ -176,6 +215,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         sandbox_image,
         target_root,
         journal,
+        journal_state_dir,
         resume,
     })
 }
@@ -554,19 +594,34 @@ fn run(args: Args) -> (String, u8) {
                     let image = args.sandbox_image.as_ref().expect("sandbox image parsed");
                     let root = args.target_root.as_ref().expect("target root parsed");
                     let outcome = match &args.journal {
-                        Some(journal) if args.resume => {
-                            events.push_str(&event_line(
-                                "journal",
-                                &[("path", &journal.display().to_string()), ("resume", "true")],
-                            ));
-                            execute_sandbox_resume(m, image, root, &machine_id, journal)
-                        }
                         Some(journal) => {
-                            events.push_str(&event_line(
-                                "journal",
-                                &[("path", &journal.display().to_string())],
-                            ));
-                            execute_sandbox_journaled(m, image, root, &machine_id, journal)
+                            let path = journal.display().to_string();
+                            let mut fields: Vec<(&str, &str)> = vec![("path", &path)];
+                            if args.journal_state_dir.is_some() {
+                                fields.push(("source", JournalSource::Canonical.as_str()));
+                            }
+                            if args.resume {
+                                fields.push(("resume", "true"));
+                            }
+                            events.push_str(&event_line("journal", &fields));
+                            // Prepare the journal parent
+                            // (guarded 0700 creation, symlinked
+                            // parent refused) before executing
+                            // anything: a journal that cannot
+                            // be placed safely must not leave a
+                            // half-recorded run behind.
+                            match prepare_journal_parent(journal) {
+                                Err(e) => Err(vec![Refusal {
+                                    code: "journal-parent",
+                                    message: e,
+                                }]),
+                                Ok(()) if args.resume => {
+                                    execute_sandbox_resume(m, image, root, &machine_id, journal)
+                                }
+                                Ok(()) => {
+                                    execute_sandbox_journaled(m, image, root, &machine_id, journal)
+                                }
+                            }
                         }
                         None => execute_sandbox(m, image, root, &machine_id),
                     };
@@ -759,6 +814,141 @@ mod tests {
         ]))
         .is_ok());
         assert!(!journaled.resume);
+        assert!(journaled.journal_state_dir.is_none());
+        // --journal-state-dir resolves the canonical journal
+        // path inside the named state dir.
+        let canonical = parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal-state-dir",
+            "/var/lib/crabby-installer",
+        ]))
+        .unwrap();
+        assert_eq!(
+            canonical.journal.as_deref(),
+            Some(std::path::Path::new(
+                "/var/lib/crabby-installer/install-journal.txt"
+            ))
+        );
+        assert_eq!(
+            canonical.journal_state_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/crabby-installer"))
+        );
+        assert!(!canonical.resume);
+        // --resume is allowed with --journal-state-dir, in
+        // either order.
+        let canonical_resumed = parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--resume",
+            "--journal-state-dir",
+            "/var/lib/crabby-installer",
+        ]))
+        .unwrap();
+        assert!(canonical_resumed.resume);
+        assert_eq!(
+            canonical_resumed.journal.as_deref(),
+            Some(std::path::Path::new(
+                "/var/lib/crabby-installer/install-journal.txt"
+            ))
+        );
+        // --journal-state-dir is sandbox-only and conflicts
+        // with --journal, whichever order they arrive in.
+        assert!(parse_args(&args(&[
+            "--validate",
+            "--journal-state-dir",
+            "/var/lib/crabby-installer",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute",
+            "--journal-state-dir",
+            "/var/lib/crabby-installer",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal",
+            "install.journal",
+            "--journal-state-dir",
+            "/var/lib/crabby-installer",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal-state-dir",
+            "/var/lib/crabby-installer",
+            "--journal",
+            "install.journal",
+        ]))
+        .is_err());
+        // Missing, repeated, empty, flag-shaped and relative
+        // state-dir values are usage errors, like --journal.
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal-state-dir",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal-state-dir",
+            "/var/lib/crabby-installer",
+            "--journal-state-dir",
+            "/var/lib/other",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal-state-dir",
+            "",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal",
+            "",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal-state-dir",
+            "--resume",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal-state-dir",
+            "relative/state",
+        ]))
+        .is_err());
         // --resume without --journal is a usage error.
         assert!(parse_args(&args(&[
             "--execute-sandbox",
