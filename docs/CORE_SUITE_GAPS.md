@@ -8,6 +8,36 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-30, chief/bos-next15)
+
+- Office: repeated table headers in model pagination
+  (header height reserved on continuation pages, header
+  never stranded alone; `repeat_header` persisted in
+  CRABDOC, imported headers repeat by default), live TOC /
+  page-number / page-count fields (cached rendering,
+  fixed-point refresh in place, one undo step), and a
+  print/PDF model: Letter/A4/Legal page setup, preview
+  honesty surface (GUI modal, CLI `--print-preview`),
+  and a pure-Rust model PDF writer (core Helvetica, no
+  embedded fonts, WinAnsi replacements counted, repeated
+  headers drawn; CLI `--export-pdf`). Still open: real
+  font/print fidelity, printer/spooler output, embedded
+  fonts, headers/footers in the editing canvas.
+- Backup: orchestration GUI depth — modal wave plan over
+  all loaded jobs (parallel stepper, failure-policy
+  toggle, what-if simulation for the selected job,
+  two-step fingerprint-bound tick for real jobs only,
+  demo honestly refused) plus `backup.orchestration_simulate`
+  bus verb. Still open: real multi-job tick proof on
+  Windows/macOS, screen-reader/native-speaker proof.
+- Store: updates depth — aggregated updates report
+  (security/revoked first, held named with reasons,
+  download/delta totals) in a GUI Update plan modal, CLI
+  `--updates-report` over a verified manifest file, and
+  `store.updates_report` bus verb (catalog 750 -> 755
+  with the five Leap-30 verbs). Batch surfaces untouched.
+  Still open: production server/signing, real-host proof.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-29, chief/bos-next14)
 
 - Backup: pure-Rust LZ77 chunk-store compression under the

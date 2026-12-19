@@ -510,6 +510,18 @@ dialogs and batch bus registration (deliberately untouched
 in Leap-29), plus real signed-manifest/Downloads and
 Windows/macOS proof for the picker.
 
+Leap-30 adds updates depth: an aggregated updates report
+(`update_plan::build_updates_report`) over evaluated offers
+— security/revoked first, ordinary offers, held offers
+named with their policy reason, download totals over
+installable rows only with delta savings — surfaced in a
+GUI **Update plan** modal on the Updates view (honest
+no-verified-manifest state), CLI `--updates-report
+--manifest-file <signed> --pubkey <hex> [--installed ...]`,
+and the sensitive read bus verb `store.updates_report`.
+Plan only everywhere: nothing downloads or installs, and
+batch surfaces were deliberately untouched.
+
 ## Tests
 
 ```sh

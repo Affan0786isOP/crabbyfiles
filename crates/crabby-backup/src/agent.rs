@@ -752,6 +752,60 @@ impl AgentApi {
         Ok(tick)
     }
 
+    /// What-if failure simulation over the orchestration
+    /// plan (Leap-30): if `fail_job_id` fails, which planned
+    /// jobs still succeed, which dependents skip (root
+    /// cause named) and the exact rerun set. Read-only;
+    /// runs nothing. Honest refusal when the job is not in
+    /// the due-now plan.
+    pub fn orchestration_simulate(
+        &mut self,
+        fail_job_id: &str,
+        orch: &OrchestrationPolicy,
+        now: i64,
+    ) -> Result<crate::orchestration::OutcomeSimulation, String> {
+        self.read_gate("orchestration_simulate", now)?;
+        let (plan, _, _) = plan_due_orchestration(
+            &self.jobs,
+            now.max(0) as u64,
+            CatchUpPolicy::RunOnceNow,
+            orch,
+        );
+        if !plan
+            .waves
+            .iter()
+            .any(|w| w.jobs.iter().any(|j| j.job_id == fail_job_id))
+        {
+            return Err(format!(
+                "{fail_job_id} is not in the due-now orchestration plan; nothing simulated"
+            ));
+        }
+        let nodes: Vec<crate::orchestration::JobNode> = self
+            .jobs
+            .iter()
+            .map(|j| j.orchestration.node(&j.id, j.enabled, None))
+            .collect();
+        let mut outcomes = std::collections::BTreeMap::new();
+        outcomes.insert(
+            fail_job_id.to_string(),
+            crate::orchestration::SimulatedOutcome::Failed,
+        );
+        let sim = crate::orchestration::simulate_outcomes(&plan, &nodes, &outcomes, orch);
+        self.log(
+            now,
+            "orchestration_simulate",
+            format!(
+                "if {fail_job_id} fails: {} succeed, {} skipped, rerun {}",
+                sim.succeeded.len(),
+                sim.skipped.len(),
+                sim.rerun.len()
+            ),
+            true,
+            "simulation only; nothing ran",
+        );
+        Ok(sim)
+    }
+
     /// OS service install plan (Leap-19): generated unit /
     /// plist / task text plus install/uninstall steps.
     /// Read-only and audited; writes and installs nothing —
@@ -2492,6 +2546,13 @@ impl AgentApi {
             mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "orchestration_simulate",
+                "What-if: if one planned job fails, who succeeds, who skips, exact rerun set; runs nothing",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

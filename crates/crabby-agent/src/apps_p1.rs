@@ -415,13 +415,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-29: shared-store plans carry job ids,
                 // store/job paths and chunk hashes.
                 | "timeline_report" | "daemon_status"
-                | "orchestration_plan" | "plan_repair"
+                | "orchestration_plan" | "orchestration_simulate" | "plan_repair"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
             // Leap-28: remote URLs/source label, import
             // preview app ids, uninstall plan app ids.
-            "remote_status" | "import_preview" | "uninstall_plan"
+            "remote_status" | "import_preview" | "uninstall_plan" | "updates_report"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10275,6 +10275,15 @@ impl SemanticApp for BackupApp {
                         ("window_secs", "integer", false),
                     ],
                 ),
+                verb(
+                    "orchestration_simulate",
+                    false,
+                    &[
+                        ("fail_job_id", "string", true),
+                        ("max_parallel", "integer", false),
+                        ("run_dependents", "boolean", false),
+                    ],
+                ),
                 stateful(
                     "plan_repair",
                     &[("job_id", "string", true), ("snapshot_id", "string", true)],
@@ -11865,6 +11874,46 @@ impl SemanticApp for BackupApp {
                     ("note", Json::s("plan only; nothing ran")),
                 ]))
             }
+            "orchestration_simulate" => {
+                let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
+                policy.now_unix = now.max(0) as u64;
+                if let Some(n) = opt_u64(args, "max_parallel") {
+                    policy.max_parallel = (n as usize).clamp(1, 64);
+                }
+                if args
+                    .get("run_dependents")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+                {
+                    policy.failure_policy =
+                        crabby_backup::orchestration::FailurePolicy::RunDependents;
+                }
+                let fail_job_id = arg_str(args, "fail_job_id")?;
+                let sim = self
+                    .api
+                    .orchestration_simulate(fail_job_id, &policy, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("fail_job_id", Json::s(fail_job_id)),
+                    ("succeeded", strs_json(&sim.succeeded)),
+                    (
+                        "skipped",
+                        Json::Arr(
+                            sim.skipped
+                                .iter()
+                                .map(|s| {
+                                    Json::obj(vec![
+                                        ("job_id", Json::s(&s.job_id)),
+                                        ("reason", Json::s(&s.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("rerun", strs_json(&sim.rerun)),
+                    ("note", Json::s("simulation only; nothing ran")),
+                ]))
+            }
             "plan_repair" => {
                 let view = self
                     .api
@@ -12817,6 +12866,18 @@ impl SemanticApp for StoreApp {
                         ("pinned", "object", false),
                         ("skipped", "object", false),
                         ("relations", "array", false),
+                    ],
+                ),
+                verb(
+                    "updates_report",
+                    false,
+                    &[
+                        ("channel", "string", false),
+                        ("rollout_percent", "integer", false),
+                        ("hold_until_unix", "integer", false),
+                        ("device_id", "string", false),
+                        ("pinned", "object", false),
+                        ("skipped", "object", false),
                     ],
                 ),
                 verb(
@@ -13885,6 +13946,59 @@ impl SemanticApp for StoreApp {
                         Json::Num(plan.total_download_bytes as f64),
                     ),
                     ("total_peak_bytes", Json::Num(plan.total_peak_bytes as f64)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing downloaded or installed"),
+                    ),
+                ]))
+            }
+            "updates_report" => {
+                let mut policy = crabby_store::UpdatePolicy::default();
+                if let Some(channel) = opt_str(args, "channel") {
+                    policy.channel = crabby_store::Channel::parse(channel);
+                }
+                if let Some(pct) = opt_u64(args, "rollout_percent") {
+                    policy.rollout_percent = u8::try_from(pct.min(100)).unwrap_or(100);
+                }
+                policy.hold_until_unix = opt_i64(args, "hold_until_unix");
+                if let Some(device_id) = opt_str(args, "device_id") {
+                    policy.device_id = device_id.to_string();
+                }
+                policy.pinned = version_map_arg(args, "pinned")?;
+                policy.skipped = version_map_arg(args, "skipped")?;
+                let report = self.api.updates_report(&policy, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(report.summary())),
+                    ("security_count", Json::Num(report.security_count as f64)),
+                    ("offer_count", Json::Num(report.offer_count as f64)),
+                    ("held_count", Json::Num(report.held_count as f64)),
+                    (
+                        "total_download_bytes",
+                        Json::Num(report.total_download_bytes as f64),
+                    ),
+                    (
+                        "total_delta_saving_bytes",
+                        Json::Num(report.total_delta_saving_bytes as f64),
+                    ),
+                    (
+                        "rows",
+                        Json::Arr(
+                            report
+                                .rows
+                                .iter()
+                                .take(200)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("app_id", Json::s(&r.app_id)),
+                                        ("installed", Json::s(r.installed.to_string())),
+                                        ("available", Json::s(r.available.to_string())),
+                                        ("decision", Json::s(r.decision.label())),
+                                        ("download_bytes", Json::Num(r.download_bytes as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
                     (
                         "note",
                         Json::s("plan only; nothing downloaded or installed"),

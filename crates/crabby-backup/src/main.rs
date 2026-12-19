@@ -17,7 +17,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress|bundle|rotate|timeline|shared picks the rendered state,
+//!     backup-progress|bundle|rotate|timeline|shared|orchestration picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -533,6 +533,17 @@ struct App {
     shared_note: String,
     shared_retire: bool,
     shared_pending: Option<SharedPending>,
+    /// Orchestration dialog (Leap-30 GUI wiring of the
+    /// Leap-19/22 planner): wave plan over all loaded jobs,
+    /// parallel stepper, failure-policy toggle, what-if
+    /// simulation for the selected job, and a two-step
+    /// confirmed tick for real jobs only.
+    orch_dialog: bool,
+    orch_parallel: usize,
+    orch_run_dependents: bool,
+    orch_simulate: bool,
+    orch_pending_run: Option<String>,
+    orch_note: String,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -626,6 +637,12 @@ impl App {
             shared_note: String::new(),
             shared_retire: false,
             shared_pending: None,
+            orch_dialog: false,
+            orch_parallel: 2,
+            orch_run_dependents: false,
+            orch_simulate: false,
+            orch_pending_run: None,
+            orch_note: String::new(),
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -1339,6 +1356,75 @@ impl App {
             );
             return;
         }
+        if self.orch_dialog {
+            let d = orch_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "orch-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.orch_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 250.0),
+                "orch-summary",
+                HitMeta::button(self.orch_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = orch_button_rects(d);
+            let run_key = if self.orch_pending_run.is_some() {
+                "orch.run_confirm"
+            } else {
+                "orch.run"
+            };
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "orch-parallel",
+                    tr(
+                        &self.locale,
+                        "orch.parallel",
+                        &[("count", &self.orch_parallel.to_string())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "orch-failure",
+                    tr(
+                        &self.locale,
+                        if self.orch_run_dependents {
+                            "orch.failure_run"
+                        } else {
+                            "orch.failure_skip"
+                        },
+                        &[],
+                    ),
+                ),
+                (
+                    rects[2],
+                    "orch-simulate",
+                    tr(&self.locale, "orch.simulate", &[]),
+                ),
+                (rects[3], "orch-run", tr(&self.locale, run_key, &[])),
+                (
+                    rects[4],
+                    "orch-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "orch-close" {
+                    meta.shortcut("Esc")
+                } else if id == "orch-simulate" {
+                    meta.role(ui::Role::CheckBox).checked(self.orch_simulate)
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.shared_dialog {
             let d = shared_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -1651,6 +1737,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.shared_store", &[])).access_key('s'),
         );
         self.hits.push_semantic(
+            l.orch_btn,
+            "orch-open",
+            HitMeta::button(tr(&self.locale, "action.orchestration", &[])).access_key('o'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1846,6 +1937,24 @@ impl App {
                     }
                 }
             }
+            "orch-open" => self.open_orch(),
+            "orch-close" => {
+                self.orch_dialog = false;
+                self.orch_pending_run = None;
+                self.pending_focus = Some("orch-open".into());
+            }
+            "orch-parallel" => {
+                self.orch_parallel = self.orch_parallel % 8 + 1;
+                self.orch_pending_run = None;
+            }
+            "orch-failure" => {
+                self.orch_run_dependents = !self.orch_run_dependents;
+                self.orch_pending_run = None;
+            }
+            "orch-simulate" => {
+                self.orch_simulate = !self.orch_simulate;
+            }
+            "orch-run" => self.orch_run_action(),
             "shared-open" => self.open_shared(),
             "shared-close" => {
                 self.shared_dialog = false;
@@ -2056,6 +2165,23 @@ impl App {
                     // Safe default in the seed field: plan
                     // (writes nothing), never confirm.
                     self.rotate_plan_action();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.orch_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("orch-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
                     return true;
                 }
                 _ => {}
@@ -2944,6 +3070,103 @@ impl App {
         }
         Ok(())
     }
+    fn orch_policy_gui(&self) -> OrchestrationPolicy {
+        OrchestrationPolicy {
+            now_unix: now_unix(),
+            max_parallel: self.orch_parallel.clamp(1, 8),
+            cpu_budget: 4,
+            io_budget: 2,
+            byte_budget: None,
+            window_secs: None,
+            aging_secs_per_point: 3600,
+            failure_policy: if self.orch_run_dependents {
+                FailurePolicy::RunDependents
+            } else {
+                FailurePolicy::SkipDependents
+            },
+        }
+    }
+    fn orch_nodes(&self) -> Vec<JobNode> {
+        self.jobs
+            .iter()
+            .map(|v| v.job.orchestration.node(&v.job.id, v.job.enabled, None))
+            .collect()
+    }
+    fn orch_plan(&self) -> OrchestrationPlan {
+        plan_orchestration(&self.orch_nodes(), &self.orch_policy_gui())
+    }
+    fn orch_lines(&self) -> Vec<String> {
+        let plan = self.orch_plan();
+        let mut lines = plan.report_lines(9);
+        if self.orch_simulate {
+            let selected = self.selected_job();
+            let mut outcomes = std::collections::BTreeMap::new();
+            outcomes.insert(selected.id.clone(), SimulatedOutcome::Failed);
+            let sim = simulate_outcomes(
+                &plan,
+                &self.orch_nodes(),
+                &outcomes,
+                &self.orch_policy_gui(),
+            );
+            lines.extend(sim.report_lines(&selected.id));
+        }
+        if !self.orch_note.is_empty() {
+            lines.push(self.orch_note.clone());
+        }
+        lines
+    }
+    fn open_orch(&mut self) {
+        self.orch_dialog = true;
+        self.orch_pending_run = None;
+        self.orch_note = String::new();
+        self.status = tr(&self.locale, "status.orch_open", &[]);
+        self.pending_focus = Some("orch-parallel".into());
+    }
+    fn orch_run_action(&mut self) {
+        if !self.real {
+            self.orch_note =
+                "demo jobs are labelled demo data: a tick runs only for real jobs from a jobs file"
+                    .into();
+            self.status = self.orch_note.clone();
+            return;
+        }
+        let plan = self.orch_plan();
+        if !plan.blockers.is_empty() {
+            self.orch_note = format!("orchestration blocked: {}", plan.blockers.join("; "));
+            self.status = self.orch_note.clone();
+            return;
+        }
+        let fingerprint = plan.fingerprint();
+        match self.orch_pending_run.take() {
+            Some(pending) if pending == fingerprint => {
+                let jobs: Vec<BackupJob> = self.jobs.iter().map(|v| v.job.clone()).collect();
+                let tick = run_due_jobs_orchestrated(
+                    &jobs,
+                    now_unix(),
+                    CatchUpPolicy::RunOnceNow,
+                    &self.orch_policy_gui(),
+                );
+                self.orch_note = format!(
+                    "orchestrated tick: {} ran, {} failed, {} deferred (fingerprint {})",
+                    tick.ran(),
+                    tick.failed(),
+                    tick.deferred(),
+                    tick.plan.fingerprint()
+                );
+                self.status = self.orch_note.clone();
+                self.refresh_real();
+            }
+            _ => {
+                self.orch_pending_run = Some(fingerprint.clone());
+                self.orch_note = format!(
+                    "review the wave plan, then confirm: {} job(s) in {} wave(s), fingerprint {fingerprint}",
+                    plan.planned_count(),
+                    plan.waves.len()
+                );
+                self.status = self.orch_note.clone();
+            }
+        }
+    }
     fn shared_jobs_line(&self) -> String {
         let jobs = self.shared_jobs();
         tr(
@@ -3540,6 +3763,7 @@ struct Layout {
     rotate_btn: Rect,
     timeline_btn: Rect,
     shared_btn: Rect,
+    orch_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -3572,15 +3796,16 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        // Second button row, seven actions (Leap-29 added
-        // Shared store): widths fit 340..1156 at 1180 wide.
-        new_job_btn: Rect::new(340.0, 448.0, 110.0, 36.0),
-        edit_job_btn: Rect::new(458.0, 448.0, 104.0, 36.0),
-        toggle_job_btn: Rect::new(570.0, 448.0, 112.0, 36.0),
-        repair_btn: Rect::new(690.0, 448.0, 120.0, 36.0),
-        timeline_btn: Rect::new(818.0, 448.0, 100.0, 36.0),
-        shared_btn: Rect::new(926.0, 448.0, 118.0, 36.0),
-        rotate_btn: Rect::new(1052.0, 448.0, 104.0, 36.0),
+        // Second button row, eight actions (Leap-30 added
+        // Orchestration): widths fit 340..1156 at 1180 wide.
+        new_job_btn: Rect::new(340.0, 448.0, 88.0, 36.0),
+        edit_job_btn: Rect::new(436.0, 448.0, 84.0, 36.0),
+        toggle_job_btn: Rect::new(528.0, 448.0, 92.0, 36.0),
+        repair_btn: Rect::new(628.0, 448.0, 96.0, 36.0),
+        timeline_btn: Rect::new(732.0, 448.0, 84.0, 36.0),
+        shared_btn: Rect::new(824.0, 448.0, 96.0, 36.0),
+        rotate_btn: Rect::new(928.0, 448.0, 84.0, 36.0),
+        orch_btn: Rect::new(1020.0, 448.0, 136.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -3682,6 +3907,21 @@ fn shared_button_rects(d: Rect) -> [Rect; 3] {
         Rect::new(d.x() + 24.0, y, 190.0, 36.0),
         Rect::new(d.x() + 226.0, y, 150.0, 36.0),
         Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn orch_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(760.0);
+    Rect::new((w - dw) / 2.0, (h - 500.0) / 2.0, dw, 500.0)
+}
+/// Parallel stepper / failure policy / simulate / run / close.
+fn orch_button_rects(d: Rect) -> [Rect; 5] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 120.0, 36.0),
+        Rect::new(d.x() + 152.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 350.0, y, 150.0, 36.0),
+        Rect::new(d.right() - 216.0, y, 104.0, 36.0),
+        Rect::new(d.right() - 104.0, y, 80.0, 36.0),
     ]
 }
 fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
@@ -3985,6 +4225,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.orch_btn,
+        &tr(&app.locale, "action.orchestration", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.new_job_btn,
         &tr(&app.locale, "action.new_job", &[]),
         false,
@@ -4118,6 +4366,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.shared_dialog {
         draw_shared_dialog(app, text, &mut p, w, h);
+    }
+    if app.orch_dialog {
+        draw_orch_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -4727,6 +4978,97 @@ fn draw_wrapped_note(
             break;
         }
         rest = rest[shown.len()..].trim_start();
+    }
+}
+
+fn draw_orch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = orch_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.orch_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "orch.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    for (i, line) in app.orch_lines().iter().take(12).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, d.width() - 48.0),
+            d.x() + 24.0,
+            d.y() + 150.0 + i as f32 * 24.0,
+            13.0,
+            pal.text,
+        );
+    }
+    let rects = orch_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "orch.parallel",
+            &[("count", &app.orch_parallel.to_string())],
+        ),
+        tr(
+            &app.locale,
+            if app.orch_run_dependents {
+                "orch.failure_run"
+            } else {
+                "orch.failure_skip"
+            },
+            &[],
+        ),
+        tr(&app.locale, "orch.simulate", &[]),
+        tr(
+            &app.locale,
+            if app.orch_pending_run.is_some() {
+                "orch.run_confirm"
+            } else {
+                "orch.run"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 3 && app.orch_pending_run.is_some(),
+        );
     }
 }
 
@@ -5639,6 +5981,7 @@ enum RenderState {
     Rotate,
     Timeline,
     Shared,
+    Orchestration,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -5659,6 +6002,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "rotate" => Some(RenderState::Rotate),
         "timeline" => Some(RenderState::Timeline),
         "shared" => Some(RenderState::Shared),
+        "orchestration" => Some(RenderState::Orchestration),
         _ => None,
     }
 }
@@ -5828,6 +6172,13 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             // Plan only (writes nothing) so the shot shows the
             // reviewed plan and the armed confirm.
             app.shared_plan_action();
+        }
+        RenderState::Orchestration => {
+            // Demo jobs carry a labelled orchestration shape
+            // (exclusive drive + dependency); simulation on
+            // so the shot shows waves + what-if lines.
+            app.open_orch();
+            app.orch_simulate = true;
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs

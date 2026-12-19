@@ -2340,6 +2340,43 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-30 headers/fields/print/orchestration/updates (2026-12-19, chief/bos-next15)
+- [x] Offline evidence (2026-12-19, cargo --offline -j1,
+      debuginfo=0): crabby-backup 269 lib + 19 bin passed;
+      crabby-store 196 lib + 28 bin passed; crabby-office
+      227 lib + 3 bin passed (incl. repeated-header,
+      live-TOC/page-field and print/PDF model tests);
+      crabby-agent full_suite_catalog test passed with
+      catalog pin 755 measured (750 base + 5 Leap-30
+      verbs). CLI smoke: crabby-office --print-preview
+      (A4) and --export-pdf produced a %PDF-1.4 file.
+      Light/Dark/Glass renders visually read:
+      backup-orchestration, office-print, store-updates-plan
+      trios (button-overlap/truncation fixes recaptured);
+      gallery recount exact: header == refs == disk ==
+      TOC sum == 2190 (Backup 66, Office 75, Store 51)
+- [ ] Office print/PDF: open model PDFs in real viewers
+      (Acrobat/Preview/browser) and compare against
+      LibreOffice/Word pagination; embedded-font and
+      non-WinAnsi fidelity, real printer/spooler output,
+      headers/footers in the editing canvas, DOCX/ODT
+      field/repeat-header round-trip with Word/LibreOffice;
+      real pointer/screen reader/high-DPI, native-speaker
+      review of es/de/fr strings
+- [ ] Backup orchestration GUI: real multi-job tick from a
+      jobs file on Windows/macOS/Linux filesystems,
+      fingerprint-change refusal under concurrent edits,
+      failure-policy behaviour with real failing jobs;
+      live-host bus grant for backup.orchestration_simulate;
+      real pointer/screen reader/high-DPI, native-speaker
+      review
+- [ ] Store updates report: production signed manifest and
+      server, real installed set with delta artifacts,
+      CLI --updates-report against a production manifest;
+      live-host bus grant for store.updates_report; GUI
+      batch install/uninstall dialogs and batch bus
+      registration remain owed (untouched in Leap-30)
+
 ## Backup + Office + Store Leap-29 compression/shared/pagination/host/artifact (2026-12-19, chief/bos-next14)
 - [x] Offline evidence (2026-12-19, cargo --offline):
       crabby-backup 268 lib + 19 bin passed; crabby-office
@@ -2375,7 +2412,8 @@ app, the testing still owed before the app can be called done.
       real font metrics and LibreOffice/Word print/PDF
       output across styles, tables, lists, quotes and long
       documents; repeated table headers and live TOC field
-      refresh remain unimplemented; real pointer/screen
+      refresh were unimplemented at Leap-29 and landed in
+      Leap-30 (see above); real pointer/screen
       reader/high-DPI and native-speaker proof
 - [ ] Store host legs: real Linux NetworkManager metered/
       guessed-metered and logind idle/active sessions,

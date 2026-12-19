@@ -1603,6 +1603,7 @@ fn docx_table(tbl: &Xml, styles: &DocxStyles, w: &mut Warnings) -> Result<Table>
     Ok(Table {
         cells: rows,
         header_row,
+        repeat_header: header_row,
         col_weights: weights,
     })
 }
@@ -3959,6 +3960,7 @@ fn odf_table(tbl: &Xml, styles: &OdfStyles, w: &mut Warnings) -> Result<Table> {
     Ok(Table {
         cells: rows,
         header_row,
+        repeat_header: header_row,
         col_weights,
     })
 }

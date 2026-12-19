@@ -64,6 +64,13 @@ struct Args {
     lint: Option<String>,
     lint_policy: Option<String>,
     lint_limit: Option<usize>,
+    /// `--print-preview <file.crabdoc|.md|.txt> [--paper letter|a4|legal]`:
+    /// model print preview + honesty lines, writes nothing.
+    print_preview: Option<String>,
+    /// `--export-pdf <in> <out.pdf>`: model PDF (core
+    /// Helvetica, repeated table headers, cached fields).
+    export_pdf: Option<(String, String)>,
+    paper: Option<String>,
     help: bool,
     version: bool,
 }
@@ -85,6 +92,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         lint: None,
         lint_policy: None,
         lint_limit: None,
+        print_preview: None,
+        export_pdf: None,
+        paper: None,
         help: false,
         version: false,
     };
@@ -126,6 +136,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
                         .map_err(|_| format!("--lint-limit needs a row count, got {v:?}"))?,
                 );
             }
+            "--print-preview" => a.print_preview = Some(value("--print-preview", inline, &mut it)?),
+            "--export-pdf" => {
+                let input = value("--export-pdf", inline, &mut it)?;
+                let output = it.next().ok_or("--export-pdf needs <input> <output.pdf>")?;
+                a.export_pdf = Some((input, output));
+            }
+            "--paper" => a.paper = Some(value("--paper", inline, &mut it)?),
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
             }
@@ -146,6 +163,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     }
     // Lint companions without --lint would be silently
     // ignored on the way into the window; refuse instead.
+    if a.print_preview.is_none() && a.export_pdf.is_none() && a.paper.is_some() {
+        return Err("--paper needs --print-preview or --export-pdf".into());
+    }
     if a.lint.is_none() && (a.lint_policy.is_some() || a.lint_limit.is_some()) {
         return Err("--lint-policy/--lint-limit need --lint <file>".into());
     }
@@ -189,6 +209,18 @@ Usage: crabby-office [--app writer|sheets|slides]
                   Lint policy text file (with --lint)
   --lint-limit <n>
                   Bound printed findings (default 100)
+  --print-preview <file>
+                  Model print preview for a .crabdoc/.md/.txt
+                  Writer document: setup, model pages,
+                  repeated table headers, live-field and
+                  honesty lines. Writes nothing, contacts no
+                  printer. --paper letter|a4|legal selects
+                  the setup (default letter)
+  --export-pdf <in> <out.pdf>
+                  Write the model PDF (core Helvetica, no
+                  embedded fonts, WinAnsi replacements
+                  counted in the preview). Not print-fidelity
+                  layout; see GAPS.md
   --help          This text
   --version       Print version and exit
 
@@ -350,6 +382,78 @@ fn run_lint(args: &Args) -> i32 {
     }
 }
 
+fn load_writer_for_print(path: &str) -> Result<Document, String> {
+    let text = read_lint_text(path, 16 * 1024 * 1024)?;
+    if text.starts_with("CRABDOC 1") {
+        Document::from_own_format(&text)
+    } else if path.ends_with(".md") {
+        Ok(Document::from_markdown(path, &text))
+    } else if path.ends_with(".txt") {
+        Ok(Document::from_plain_text(path, &text))
+    } else {
+        Err(format!(
+            "{path}: print model takes .crabdoc/.md/.txt (import other formats in the window first)"
+        ))
+    }
+}
+
+fn run_print_model(args: &Args) -> i32 {
+    let paper = match args.paper.as_deref() {
+        None => crabby_office::print::PaperSize::Letter,
+        Some(code) => match crabby_office::print::PaperSize::from_code(code) {
+            Some(p) => p,
+            None => {
+                eprintln!("crabby-office: unknown paper {code:?} (letter|a4|legal)");
+                return 2;
+            }
+        },
+    };
+    let setup = crabby_office::print::PageSetup {
+        paper,
+        ..Default::default()
+    };
+    if let Some(path) = &args.print_preview {
+        return match load_writer_for_print(path) {
+            Ok(doc) => {
+                print!(
+                    "{}",
+                    crabby_office::print::print_preview(&doc, &setup).report_text()
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-office: {e}");
+                2
+            }
+        };
+    }
+    let (input, output) = args.export_pdf.as_ref().unwrap();
+    match load_writer_for_print(input) {
+        Ok(doc) => {
+            let (pdf, preview) = crabby_office::print::export_pdf_model(&doc, &setup);
+            match std::fs::write(output, &pdf) {
+                Ok(()) => {
+                    print!("{}", preview.report_text());
+                    println!(
+                        "wrote {output} ({} bytes, {} page(s), model PDF)",
+                        pdf.len(),
+                        preview.page_count()
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("crabby-office: cannot write {output}: {e}");
+                    2
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("crabby-office: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -369,6 +473,9 @@ fn main() {
     }
     if args.lint.is_some() {
         std::process::exit(run_lint(&args));
+    }
+    if args.print_preview.is_some() || args.export_pdf.is_some() {
+        std::process::exit(run_print_model(&args));
     }
     let mode = args
         .app
@@ -560,6 +667,32 @@ fn main() {
         }
         app.writer_block = 1;
         app.insert_contents();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("print") {
+        // Screenshot QA (Leap-30): live TOC field + a table
+        // long enough to split, print/PDF model modal up so
+        // repeated headers and honesty lines are visible.
+        app.mode = AppMode::Writer;
+        app.ribbon_tab = 4;
+        let mut table = crabby_office::writer::Table::new(70, 3);
+        for (c, v) in ["Milestone", "Owner", "State"].iter().enumerate() {
+            table.set(0, c, *v);
+        }
+        for r in 1..70 {
+            table.set(r, 0, format!("Milestone {r}"));
+            table.set(r, 1, "Office team");
+            table.set(r, 2, "Done");
+        }
+        app.doc.blocks.push(crabby_office::Block::Para(
+            crabby_office::Paragraph::styled(
+                "Delivery table",
+                crabby_office::writer::ParaStyle::Heading1,
+            ),
+        ));
+        app.doc.blocks.push(crabby_office::Block::Table(table));
+        app.writer_block = 1;
+        app.insert_live_contents();
+        app.show_print_preview();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

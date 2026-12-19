@@ -209,6 +209,10 @@ struct App {
     artifact_note: String,
     /// (app id, path) verified and awaiting Confirm install.
     artifact_pending: Option<(String, String)>,
+    /// Update-plan dialog (Leap-30): aggregated updates
+    /// report over the verified manifest (security first,
+    /// held named, download/delta totals). Read-only.
+    updates_dialog: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -490,6 +494,7 @@ impl App {
             host_dialog: false,
             host_probe: None,
             artifact_dialog: false,
+            updates_dialog: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -886,6 +891,38 @@ impl App {
             );
             return;
         }
+        if self.updates_dialog {
+            let d = updates_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "updates-dialog",
+                HitMeta::button(self.t("updates_plan_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 130.0).max(24.0),
+                ),
+                "updates-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("updates_plan_title"),
+                    self.updates_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                updates_close_rect(d),
+                "updates-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.host_dialog {
             let d = host_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1207,6 +1244,13 @@ impl App {
                         HitMeta::button(self.t("host_title")).access_key('h'),
                     );
                 }
+                if let Some(btn) = lay.updates_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "updates-open",
+                        HitMeta::button(self.t("updates_plan_open")).access_key('p'),
+                    );
+                }
                 if let Some(btn) = lay.check_updates {
                     self.hits.push_semantic(
                         btn,
@@ -1390,6 +1434,11 @@ impl App {
                 self.pending_focus = Some("detail-action".into());
             }
             "check-updates" => self.start_check(),
+            "updates-open" => self.open_updates_dialog(),
+            "updates-close" => {
+                self.updates_dialog = false;
+                self.pending_focus = Some("updates-open".into());
+            }
             "host-open" => self.open_host_dialog(),
             "host-refresh" => {
                 self.host_probe = Some(probe_real_host_conditions());
@@ -1505,6 +1554,8 @@ impl App {
             Key::Escape => {
                 if self.artifact_dialog {
                     self.activate("artifact-close");
+                } else if self.updates_dialog {
+                    self.activate("updates-close");
                 } else if self.host_dialog {
                     self.activate("host-close");
                 } else if self.channel_dialog {
@@ -1552,6 +1603,7 @@ impl App {
                     && c.eq_ignore_ascii_case(&'f')
                     && !self.channel_dialog
                     && !self.host_dialog
+                    && !self.updates_dialog
                     && !self.artifact_dialog =>
             {
                 if self.a11y.focus("search") {
@@ -1568,6 +1620,7 @@ impl App {
             Key::PageUp | Key::PageDown
                 if !self.channel_dialog
                     && !self.host_dialog
+                    && !self.updates_dialog
                     && !self.artifact_dialog
                     && self.view != View::Detail =>
             {
@@ -2195,6 +2248,35 @@ impl App {
         lines
     }
 
+    fn updates_lines(&self) -> Vec<String> {
+        let Some(manifest) = &self.remote_manifest else {
+            return vec![self.t("updates_plan_none").to_string()];
+        };
+        let installed: Vec<(String, Version)> = self
+            .store
+            .installed()
+            .into_iter()
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        let offers = check_updates(&installed, manifest);
+        let mut policy = self.state.update_policy_for_manifest(manifest);
+        policy.channel = self.channel.clone();
+        let evaluated = evaluate_offers(
+            &offers,
+            &Channel::parse(&manifest.channel),
+            &policy,
+            now_unix(),
+        );
+        let report = build_updates_report(&evaluated);
+        let mut lines = vec![self.t("updates_plan_note").to_string()];
+        lines.extend(report.report_lines(10));
+        lines
+    }
+    fn open_updates_dialog(&mut self) {
+        self.updates_dialog = true;
+        self.status = self.t("updates_plan_status").to_string();
+        self.pending_focus = Some("updates-close".into());
+    }
     fn open_host_dialog(&mut self) {
         self.host_probe = Some(probe_real_host_conditions());
         self.host_dialog = true;
@@ -3796,6 +3878,7 @@ struct Layout {
     detail_uninstall: Option<Rect>,
     detail_artifact: Option<Rect>,
     check_updates: Option<Rect>,
+    updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
     host_btn: Option<Rect>,
     verify_btn: Option<Rect>,
@@ -3841,6 +3924,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_uninstall = None;
     let mut detail_artifact = None;
     let mut check_updates = None;
+    let mut updates_btn = None;
     let mut channel_btn = None;
     let mut host_btn = None;
     let mut verify_btn = None;
@@ -3885,9 +3969,10 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     } else {
         // Updates / Library: full-width rows.
         if app.view == View::Updates {
-            check_updates = Some(Rect::new(cx + cw - 168.0, top_h() + 12.0, 168.0, 34.0));
-            channel_btn = Some(Rect::new(cx + cw - 348.0, top_h() + 12.0, 168.0, 34.0));
-            host_btn = Some(Rect::new(cx + cw - 528.0, top_h() + 12.0, 168.0, 34.0));
+            check_updates = Some(Rect::new(cx + cw - 150.0, top_h() + 12.0, 150.0, 34.0));
+            channel_btn = Some(Rect::new(cx + cw - 332.0, top_h() + 12.0, 170.0, 34.0));
+            host_btn = Some(Rect::new(cx + cw - 474.0, top_h() + 12.0, 130.0, 34.0));
+            updates_btn = Some(Rect::new(cx + cw - 606.0, top_h() + 12.0, 120.0, 34.0));
         }
         if app.view == View::Library {
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
@@ -3926,6 +4011,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_uninstall,
         detail_artifact,
         check_updates,
+        updates_btn,
         channel_btn,
         host_btn,
         verify_btn,
@@ -4190,6 +4276,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.host_dialog {
         draw_host_dialog(app, text, &mut p, w, h);
     }
+    if app.updates_dialog {
+        draw_updates_dialog(app, text, &mut p, w, h);
+    }
     if app.artifact_dialog {
         draw_artifact_dialog(app, text, &mut p, w, h);
     }
@@ -4364,6 +4453,75 @@ fn draw_artifact_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32)
         app.artifact_pending.is_some(),
     );
     draw_button(p, text, app, rects[2], app.t("host_close"), false);
+}
+
+fn updates_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let wrapped: usize = app
+        .updates_lines()
+        .iter()
+        .take(14)
+        .map(|l| l.chars().count().div_ceil(92).clamp(1, 2))
+        .sum();
+    let dw = (w - 160.0).min(760.0);
+    let dh = (190.0 + wrapped as f32 * 25.0).min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn updates_close_rect(d: Rect) -> Rect {
+    Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
+}
+fn draw_updates_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = updates_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("updates_plan_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.updates_lines().iter().take(14) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 21.0;
+        }
+        ly += 4.0;
+    }
+    draw_button(
+        p,
+        text,
+        app,
+        updates_close_rect(d),
+        app.t("host_close"),
+        false,
+    );
 }
 
 fn host_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -4849,9 +5007,12 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             text,
             app,
             btn,
-            &format!("{}: {}...", app.t("update_channel"), app.channel.name()),
+            &format!("{}: {}", app.t("update_channel"), app.channel.name()),
             false,
         );
+    }
+    if let Some(btn) = lay.updates_btn {
+        draw_button(p, text, app, btn, app.t("updates_plan_open"), false);
     }
     if let Some(btn) = lay.host_btn {
         draw_button(p, text, app, btn, app.t("host_title"), false);
@@ -5365,7 +5526,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -5398,6 +5559,11 @@ Usage:
                plan only, downloads and installs nothing;
                --probe-host seeds conditions from real sysfs
                battery/AC/link facts, explicit flags override)
+  crabby-store --updates-report --manifest-file <signed manifest>
+               --pubkey <64 hex> [--installed <app-id>=<version> ...]
+               (Leap-30 aggregated update plan: security/revoked
+               first, held offers named with reasons,
+               download/delta totals; plan only)
   crabby-store --host-conditions
                (Leap-7: print probed host device conditions
                with observed sources and named unknowns)
@@ -6530,6 +6696,30 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--updates-report") {
+            // Leap-30 aggregated updates report over a
+            // signature-verified manifest file: security
+            // first, held named, download/delta totals.
+            // Plan only; downloads and installs nothing.
+            let manifest_path = arg_value(args, "--manifest-file").ok_or(
+                "--updates-report needs --manifest-file <signed manifest> --pubkey <64 hex>",
+            )?;
+            let manifest =
+                load_signed_manifest_file(std::path::Path::new(manifest_path), &cli_pubkey(args)?)
+                    .map_err(|e| e.to_string())?;
+            cli_manifest_freshness(&manifest)?;
+            let installed = installed_set(args)?;
+            let offers = check_updates(&installed, &manifest);
+            let home = store_home();
+            let state = load_state(&home)?.unwrap_or_default();
+            let now = now_unix();
+            let policy = state.update_policy_for_manifest(&manifest);
+            let evaluated =
+                evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, now);
+            print!("{}", build_updates_report(&evaluated).report_text());
+            print_revoked_warnings(&installed, &manifest);
+            return Ok(());
+        }
         if has("--host-conditions") {
             for line in probe_real_host_conditions().lines() {
                 println!("{line}");
@@ -7235,6 +7425,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--max-manifest-age-days",
         "--target-free-bytes",
         "--host-conditions",
+        "--updates-report",
     ]
     .iter()
     .any(|f| has(f));
@@ -7298,6 +7489,7 @@ fn main() {
                     Some("security") => View::Updates,
                     Some("host") => View::Updates,
                     Some("artifact") => View::Detail,
+                    Some("updates-plan") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -7437,6 +7629,13 @@ fn main() {
         // Labeled demo fixture only; policy buttons refuse and
         // nothing persists (see `seed_security_demo`).
         app.seed_security_demo();
+    }
+    if args.iter().any(|a| a == "updates-plan") {
+        // Labeled demo fixture (security-floor scenario) with
+        // the update-plan dialog up; nothing persists.
+        app.seed_security_demo();
+        app.channel_dialog = false;
+        app.open_updates_dialog();
     }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and

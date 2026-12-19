@@ -261,6 +261,17 @@ pub const KEYS: &[&str] = &[
     "a11y.shared_dialog",
     "shared.jobs_line",
     "status.shared_open",
+    "action.orchestration",
+    "dialog.orch_title",
+    "orch.note",
+    "orch.parallel",
+    "orch.failure_skip",
+    "orch.failure_run",
+    "orch.simulate",
+    "orch.run",
+    "orch.run_confirm",
+    "a11y.orch_dialog",
+    "status.orch_open",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -609,7 +620,17 @@ const EN: &[(&str, &str)] = &[
     ("shared.retire", "Retire per-job copies after migration"),
     ("a11y.shared_dialog", "Shared chunk store dialog"),
     ("shared.jobs_line", "{count} job(s) loaded: {jobs}"),
-    ("status.shared_open", "Shared store open. Plan first; nothing is copied or deleted until you confirm."),
+    ("status.shared_open", "Shared store open. Plan first; nothing is copied or deleted until you confirm."),    ("action.orchestration", "Orchestration..."),
+    ("dialog.orch_title", "Backup orchestration"),
+    ("orch.note", "Waves run concurrently within budgets; dependencies land in earlier waves. Planning and simulation write nothing. Running a tick is confirmed separately and only for real jobs."),
+    ("orch.parallel", "Parallel jobs: {count}"),
+    ("orch.failure_skip", "On failure: skip dependents"),
+    ("orch.failure_run", "On failure: run dependents"),
+    ("orch.simulate", "Simulate failure"),
+    ("orch.run", "Run tick..."),
+    ("orch.run_confirm", "Confirm run tick"),
+    ("a11y.orch_dialog", "Backup orchestration dialog"),
+    ("status.orch_open", "Orchestration open. Plan and simulation write nothing; Esc closes."),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -873,7 +894,17 @@ const ES: &[(&str, &str)] = &[
     ("shared.retire", "Retirar copias por trabajo tras migrar"),
     ("a11y.shared_dialog", "Diálogo del almacén compartido"),
     ("shared.jobs_line", "{count} trabajo(s) cargado(s): {jobs}"),
-    ("status.shared_open", "Almacén compartido abierto. Planifica primero; nada se copia ni se borra hasta confirmar."),
+    ("status.shared_open", "Almacén compartido abierto. Planifica primero; nada se copia ni se borra hasta confirmar."),    ("action.orchestration", "Orquestación..."),
+    ("dialog.orch_title", "Orquestación de copias"),
+    ("orch.note", "Las oleadas se ejecutan en paralelo dentro de los presupuestos; las dependencias van en oleadas anteriores. Planificar y simular no escribe nada. Ejecutar se confirma aparte y solo con trabajos reales."),
+    ("orch.parallel", "Trabajos en paralelo: {count}"),
+    ("orch.failure_skip", "Al fallar: omitir dependientes"),
+    ("orch.failure_run", "Al fallar: ejecutar dependientes"),
+    ("orch.simulate", "Simular fallo del seleccionado"),
+    ("orch.run", "Ejecutar ciclo..."),
+    ("orch.run_confirm", "Confirmar ejecución"),
+    ("a11y.orch_dialog", "Diálogo de orquestación"),
+    ("status.orch_open", "Orquestación abierta. Plan y simulación no escriben nada; Esc cierra."),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1137,7 +1168,17 @@ const DE: &[(&str, &str)] = &[
     ("shared.retire", "Kopien je Auftrag nach Migration entfernen"),
     ("a11y.shared_dialog", "Dialog gemeinsamer Chunk-Speicher"),
     ("shared.jobs_line", "{count} Auftrag/Aufträge geladen: {jobs}"),
-    ("status.shared_open", "Gemeinsamer Speicher offen. Zuerst planen; nichts wird kopiert oder gelöscht bis zur Bestätigung."),
+    ("status.shared_open", "Gemeinsamer Speicher offen. Zuerst planen; nichts wird kopiert oder gelöscht bis zur Bestätigung."),    ("action.orchestration", "Orchestrierung..."),
+    ("dialog.orch_title", "Backup-Orchestrierung"),
+    ("orch.note", "Wellen laufen parallel innerhalb der Budgets; Abhängigkeiten liegen in früheren Wellen. Planen und Simulieren schreiben nichts. Ein Lauf wird getrennt bestätigt und nur für echte Jobs."),
+    ("orch.parallel", "Parallele Jobs: {count}"),
+    ("orch.failure_skip", "Bei Fehler: Abhängige überspringen"),
+    ("orch.failure_run", "Bei Fehler: Abhängige ausführen"),
+    ("orch.simulate", "Ausgewählten Ausfall simulieren"),
+    ("orch.run", "Lauf starten..."),
+    ("orch.run_confirm", "Lauf bestätigen"),
+    ("a11y.orch_dialog", "Orchestrierungsdialog"),
+    ("status.orch_open", "Orchestrierung offen. Plan und Simulation schreiben nichts; Esc schließt."),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1401,7 +1442,17 @@ const FR: &[(&str, &str)] = &[
     ("shared.retire", "Retirer les copies par tâche après migration"),
     ("a11y.shared_dialog", "Boîte du magasin partagé"),
     ("shared.jobs_line", "{count} tâche(s) chargée(s) : {jobs}"),
-    ("status.shared_open", "Magasin partagé ouvert. Planifiez d'abord ; rien n'est copié ni supprimé avant confirmation."),
+    ("status.shared_open", "Magasin partagé ouvert. Planifiez d'abord ; rien n'est copié ni supprimé avant confirmation."),    ("action.orchestration", "Orchestration..."),
+    ("dialog.orch_title", "Orchestration des sauvegardes"),
+    ("orch.note", "Les vagues tournent en parallèle dans les budgets ; les dépendances sont dans des vagues antérieures. Planifier et simuler n'écrivent rien. L'exécution est confirmée séparément, tâches réelles uniquement."),
+    ("orch.parallel", "Tâches en parallèle : {count}"),
+    ("orch.failure_skip", "En cas d'échec : ignorer les dépendantes"),
+    ("orch.failure_run", "En cas d'échec : exécuter les dépendantes"),
+    ("orch.simulate", "Simuler l'échec de la sélection"),
+    ("orch.run", "Exécuter le cycle..."),
+    ("orch.run_confirm", "Confirmer l'exécution"),
+    ("a11y.orch_dialog", "Dialogue d'orchestration"),
+    ("status.orch_open", "Orchestration ouverte. Plan et simulation n'écrivent rien ; Échap ferme."),
 ];
 
 #[cfg(test)]

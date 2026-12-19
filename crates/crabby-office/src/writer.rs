@@ -144,6 +144,57 @@ pub enum ListKind {
     Numbered,
 }
 
+/// Live field carried by a paragraph (Leap-30). The
+/// paragraph's runs hold the cached rendering, so plain-text,
+/// Markdown and .docx/.odt export show exactly what the last
+/// refresh computed; [`Document::refresh_fields`] recomputes
+/// the cache from the current headings / pagination. A field
+/// paragraph is never itself a TOC entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// The "Contents" heading of a live TOC (excluded from
+    /// TOC entries so refresh never lists itself).
+    TocTitle,
+    /// Cached TOC lines (one per heading up to `max_level`),
+    /// dot leaders + model page numbers, newline-joined.
+    Toc { max_level: u8 },
+    /// Cached 1-based model page this paragraph sits on.
+    PageNumber,
+    /// Cached total model page count.
+    NumPages,
+}
+
+impl FieldKind {
+    pub fn code(self) -> String {
+        match self {
+            Self::TocTitle => "toc-title".into(),
+            Self::Toc { max_level } => format!("toc:{max_level}"),
+            Self::PageNumber => "page".into(),
+            Self::NumPages => "numpages".into(),
+        }
+    }
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s {
+            "toc-title" => Some(Self::TocTitle),
+            "page" => Some(Self::PageNumber),
+            "numpages" => Some(Self::NumPages),
+            _ => s
+                .strip_prefix("toc:")
+                .and_then(|v| v.parse::<u8>().ok())
+                .filter(|v| (1..=3).contains(v))
+                .map(|max_level| Self::Toc { max_level }),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TocTitle => "Contents heading (live field)",
+            Self::Toc { .. } => "Table of contents (live field)",
+            Self::PageNumber => "Page number (live field)",
+            Self::NumPages => "Page count (live field)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paragraph {
     pub runs: Vec<Run>,
@@ -153,6 +204,9 @@ pub struct Paragraph {
     /// List/indent level 0..=4.
     pub level: u8,
     pub space_after_pt: f32,
+    /// Live field whose cached rendering is this paragraph's
+    /// text (Leap-30); `None` for ordinary paragraphs.
+    pub field: Option<FieldKind>,
 }
 
 impl Paragraph {
@@ -164,6 +218,7 @@ impl Paragraph {
             list: ListKind::None,
             level: 0,
             space_after_pt: 6.0,
+            field: None,
         }
     }
     pub fn styled(text: impl Into<String>, style: ParaStyle) -> Self {
@@ -179,6 +234,7 @@ impl Paragraph {
             list: ListKind::None,
             level: 0,
             space_after_pt: 6.0,
+            field: None,
         }
     }
     pub fn text(&self) -> String {
@@ -295,6 +351,13 @@ pub struct Table {
     /// Row-major cell text. All rows are kept the same width.
     pub cells: Vec<Vec<String>>,
     pub header_row: bool,
+    /// Repeat the header row at the top of every continuation
+    /// page when the table splits (Leap-30 model pagination
+    /// and print/PDF model). Only meaningful with
+    /// `header_row`; the repeated row is drawn, never stored
+    /// as a data row, and its height is reserved on each
+    /// continuation page.
+    pub repeat_header: bool,
     /// Relative column weights (same length as a row).
     pub col_weights: Vec<f32>,
 }
@@ -304,6 +367,7 @@ impl Table {
         Self {
             cells: vec![vec![String::new(); cols.max(1)]; rows.max(1)],
             header_row: true,
+            repeat_header: true,
             col_weights: vec![1.0; cols.max(1)],
         }
     }
@@ -406,6 +470,11 @@ pub struct PageSpan {
     /// Offset from the top of the text area, points.
     pub top_pt: f32,
     pub height_pt: f32,
+    /// Table continuation page: a repeated header row is
+    /// drawn above `first_line` and its height is included
+    /// in `height_pt` (Leap-30). `line_count` counts data
+    /// rows only, never the repeated header.
+    pub repeated_header: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -494,6 +563,12 @@ fn model_wrap(text: &str, size_pt: f32, bold: bool, max_w: f32) -> Vec<String> {
     }
     lines.push(line);
     lines
+}
+
+/// Public model wrap (print/PDF model reuses the paginator's
+/// exact line breaking).
+pub fn model_wrap_public(text: &str, size_pt: f32, bold: bool, max_w: f32) -> Vec<String> {
+    model_wrap(text, size_pt, bold, max_w)
 }
 
 /// One TOC line: indent, heading text, dot leaders to a
@@ -860,6 +935,9 @@ impl Document {
             .enumerate()
             .filter_map(|(i, b)| match b {
                 Block::Para(p) => {
+                    if p.field.is_some() {
+                        return None;
+                    }
                     let level = match p.style {
                         ParaStyle::Heading1 => 1,
                         ParaStyle::Heading2 => 2,
@@ -892,6 +970,9 @@ impl Document {
             space_before: f32,
             space_after: f32,
             keep_with_next: bool,
+            /// Repeated-header height for a splitting table
+            /// (0 when the table does not repeat its header).
+            repeat_header_h: f32,
         }
         let layouts: Vec<BlockLayout> = self
             .blocks
@@ -923,10 +1004,18 @@ impl Document {
                         })
                         .fold(base_pt, f32::max);
                     let bold = style_bold || para.runs.iter().any(|r| r.style.bold);
-                    let lines =
-                        model_wrap(&para.text(), size_pt, bold, geometry.text_width_pt - indent);
+                    let line_count = if matches!(para.field, Some(FieldKind::Toc { .. })) {
+                        // Cached TOC lines are pre-wrapped dot
+                        // leaders: one model line each, however
+                        // long the heading text is.
+                        para.text().lines().count().max(1)
+                    } else {
+                        model_wrap(&para.text(), size_pt, bold, geometry.text_width_pt - indent)
+                            .len()
+                    };
                     BlockLayout {
-                        line_heights: vec![size_pt * 1.24; lines.len()],
+                        line_heights: vec![size_pt * 1.24; line_count],
+                        repeat_header_h: 0.0,
                         space_before: if bi == 0 {
                             0.0
                         } else {
@@ -954,7 +1043,7 @@ impl Document {
                         .map(|c| table.col_weights.get(c).copied().unwrap_or(1.0).max(0.05))
                         .collect();
                     let total_weight: f32 = weights.iter().sum();
-                    let row_heights = table
+                    let row_heights: Vec<f32> = table
                         .cells
                         .iter()
                         .map(|row| {
@@ -971,11 +1060,17 @@ impl Document {
                             lines as f32 * 11.0 * 1.24 + 8.0
                         })
                         .collect();
+                    let repeat_header_h = if table.header_row && table.repeat_header {
+                        row_heights.first().copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
                     BlockLayout {
                         line_heights: row_heights,
                         space_before: if bi == 0 { 0.0 } else { 6.0 },
                         space_after: 6.0,
                         keep_with_next: false,
+                        repeat_header_h,
                     }
                 }
             })
@@ -1010,7 +1105,15 @@ impl Document {
                         continue;
                     }
                 }
-                let avail = page_h - y - space_before;
+                // Continuation of a repeating-header table:
+                // reserve the header height above the data
+                // rows on this page.
+                let repeated_h = if first > 0 {
+                    layout.repeat_header_h
+                } else {
+                    0.0
+                };
+                let avail = page_h - y - space_before - repeated_h;
                 // How many lines fit in the remaining space?
                 let mut fit = 0usize;
                 let mut used = 0.0f32;
@@ -1033,7 +1136,25 @@ impl Document {
                     }
                 }
                 let remaining_after = total_lines - (first + fit);
-                if remaining_after > 0 {
+                if layout.repeat_header_h > 0.0
+                    && first == 0
+                    && fit == 1
+                    && remaining_after > 0
+                    && y > 0.0
+                {
+                    // Never strand the header row alone at a
+                    // page bottom: the whole table start moves
+                    // so header + first data row stay together
+                    // (when they fit on one page at all).
+                    let need =
+                        layout.line_heights[0] + layout.line_heights.get(1).copied().unwrap_or(0.0);
+                    if need <= page_h {
+                        pages.push(Vec::new());
+                        y = 0.0;
+                        continue;
+                    }
+                }
+                if remaining_after > 0 && layout.repeat_header_h == 0.0 {
                     // Widow/orphan: keep >= 2 lines on each
                     // side of a split when possible.
                     if remaining_after == 1 && fit >= 3 {
@@ -1068,9 +1189,10 @@ impl Document {
                     first_line: first,
                     line_count: fit,
                     top_pt: y + space_before,
-                    height_pt: used,
+                    height_pt: used + repeated_h,
+                    repeated_header: repeated_h > 0.0,
                 });
-                y += space_before + used;
+                y += space_before + repeated_h + used;
                 first += fit;
                 if first < total_lines {
                     pages.push(Vec::new());
@@ -1181,6 +1303,124 @@ impl Document {
             self.blocks.insert(at + offset, block);
         }
     }
+    /// Insert a live TOC field (Leap-30): a "Contents"
+    /// heading plus one field paragraph whose cached lines
+    /// carry dot leaders and model page numbers. Unlike
+    /// [`Self::insert_table_of_contents`] (ordinary text),
+    /// the field refreshes in place via
+    /// [`Self::refresh_fields`] after headings move, rename
+    /// or repaginate. Returns entries at insert time; 0 and
+    /// no change when there are no headings at/below
+    /// `max_level` (clamped 1..=3).
+    pub fn insert_live_table_of_contents(&mut self, at: usize, max_level: u8) -> usize {
+        let max_level = max_level.clamp(1, 3);
+        let entries: Vec<_> = self
+            .table_of_contents()
+            .into_iter()
+            .filter(|(_, level, _)| *level <= max_level)
+            .collect();
+        if entries.is_empty() {
+            return 0;
+        }
+        let at = at.min(self.blocks.len());
+        self.checkpoint();
+        let mut title = Paragraph::styled("Contents", ParaStyle::Heading1);
+        title.field = Some(FieldKind::TocTitle);
+        let mut toc = Paragraph::new("");
+        toc.field = Some(FieldKind::Toc { max_level });
+        self.blocks.insert(at, Block::Para(title));
+        self.blocks.insert(at + 1, Block::Para(toc));
+        // Fill the cache (fixed point: the TOC's own height
+        // shifts later headings) without another undo step.
+        self.refresh_fields_inner();
+        entries.len()
+    }
+
+    /// Insert a live page-number / page-count field paragraph
+    /// at `at` (one undo step); cache filled immediately.
+    pub fn insert_page_field(&mut self, at: usize, kind: FieldKind) -> bool {
+        if !matches!(kind, FieldKind::PageNumber | FieldKind::NumPages) {
+            return false;
+        }
+        let at = at.min(self.blocks.len());
+        self.checkpoint();
+        let mut para = Paragraph::new("");
+        para.field = Some(kind);
+        self.blocks.insert(at, Block::Para(para));
+        self.refresh_fields_inner();
+        true
+    }
+
+    /// True when any paragraph carries a live field.
+    pub fn has_fields(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, Block::Para(p) if p.field.is_some()))
+    }
+
+    /// Recompute every live field's cached rendering from
+    /// the current headings and model pagination, as one
+    /// undo step when anything changed. TOC page numbers
+    /// iterate to a fixed point (the TOC height shifts the
+    /// headings it lists). Returns fields whose cache
+    /// changed; 0 (and no undo step) when already fresh or
+    /// the document has no fields. Editing a field
+    /// paragraph's text by hand is overwritten here: the
+    /// field, not the cache, is the source of truth.
+    pub fn refresh_fields(&mut self) -> usize {
+        if !self.has_fields() {
+            return 0;
+        }
+        let before = self.blocks.clone();
+        let changed = self.refresh_fields_inner();
+        if changed == 0 {
+            return 0;
+        }
+        self.undo.push(before);
+        if self.undo.len() > UNDO_CAP {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+        changed
+    }
+
+    fn refresh_fields_inner(&mut self) -> usize {
+        let mut changed = 0usize;
+        for _ in 0..8 {
+            let pagination = self.paginate(PageGeometry::default());
+            let entries = self.table_of_contents();
+            let mut round_changed = 0usize;
+            for (bi, block) in self.blocks.iter_mut().enumerate() {
+                let Block::Para(para) = block else { continue };
+                let Some(kind) = para.field else { continue };
+                let next = match kind {
+                    FieldKind::TocTitle => "Contents".to_string(),
+                    FieldKind::Toc { max_level } => entries
+                        .iter()
+                        .filter(|(_, level, _)| *level <= max_level)
+                        .map(|(block, level, text)| {
+                            toc_line(*level, text, pagination.page_of_block(*block))
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    FieldKind::PageNumber => pagination.page_of_block(bi).to_string(),
+                    FieldKind::NumPages => pagination.page_count().to_string(),
+                };
+                if para.text() != next {
+                    let style = para.runs.first().map(|r| r.style).unwrap_or_default();
+                    para.runs = vec![Run::styled(next, style)];
+                    round_changed += 1;
+                }
+            }
+            if round_changed == 0 {
+                break;
+            }
+            changed = changed.max(round_changed);
+        }
+        changed
+    }
+
     /// Document statistics for a status bar / properties panel.
     /// Sentences split on `.`/`!`/`?` runs followed by space or
     /// end (so "3.5" is not a boundary); reading time is
@@ -1334,6 +1574,7 @@ impl Document {
                 blocks.push(Block::Table(Table {
                     cells: rows,
                     header_row: true,
+                    repeat_header: true,
                     col_weights: vec![1.0; cols],
                 }));
                 continue;
@@ -1421,7 +1662,7 @@ impl Document {
             match block {
                 Block::Para(p) => {
                     out.push_str(&format!(
-                        "para|{}|{}|{}|{}|{:.1}\n",
+                        "para|{}|{}|{}|{}|{:.1}|{}\n",
                         p.style.name(),
                         p.align.name(),
                         match p.list {
@@ -1430,7 +1671,8 @@ impl Document {
                             ListKind::Numbered => "numbered",
                         },
                         p.level,
-                        p.space_after_pt
+                        p.space_after_pt,
+                        p.field.map(FieldKind::code).unwrap_or_default()
                     ));
                     for run in &p.runs {
                         out.push_str(&format!(
@@ -1451,10 +1693,11 @@ impl Document {
                 }
                 Block::Table(t) => {
                     out.push_str(&format!(
-                        "table|{}|{}|{}\n",
+                        "table|{}|{}|{}|{}\n",
                         t.rows(),
                         t.cols(),
-                        t.header_row as u8
+                        t.header_row as u8,
+                        t.repeat_header as u8
                     ));
                     for row in &t.cells {
                         out.push_str("row");
@@ -1500,6 +1743,7 @@ impl Document {
                     };
                     p.level = f.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
                     p.space_after_pt = f.get(5).and_then(|s| s.parse().ok()).unwrap_or(6.0);
+                    p.field = f.get(6).and_then(|s| FieldKind::from_code(s));
                     doc.blocks.push(Block::Para(p));
                 }
                 Some("run") => {
@@ -1518,9 +1762,13 @@ impl Document {
                 }
                 Some("table") => {
                     let cols: usize = f.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    let header_row = f.get(3).map(|s| s == "1").unwrap_or(true);
                     doc.blocks.push(Block::Table(Table {
                         cells: Vec::new(),
-                        header_row: f.get(3).map(|s| s == "1").unwrap_or(true),
+                        header_row,
+                        // Older files have no repeat column:
+                        // a header row repeats by default.
+                        repeat_header: f.get(4).map(|s| s == "1").unwrap_or(header_row),
                         col_weights: vec![1.0; cols.max(1)],
                     }));
                 }
@@ -1990,5 +2238,92 @@ mod tests {
             pagination2.page_of_block(2),
             "{pagination2:?}"
         );
+    }
+    #[test]
+    fn repeated_header_reserves_height_on_continuation_pages() {
+        let mut doc = Document::new("T");
+        let mut table = Table::new(90, 2);
+        table.set(0, 0, "Name");
+        table.set(0, 1, "State");
+        for r in 1..90 {
+            table.set(r, 0, format!("Item {r}"));
+            table.set(r, 1, "Done");
+        }
+        doc.blocks = vec![Block::Table(table)];
+        let pagination = doc.paginate(PageGeometry::default());
+        assert!(pagination.page_count() >= 2);
+        let first = &pagination.pages[0][0];
+        assert!(!first.repeated_header);
+        assert_eq!(first.first_line, 0);
+        let second = &pagination.pages[1][0];
+        assert!(second.repeated_header, "continuation repeats header");
+        // Data rows are contiguous and never double-counted.
+        let total: usize = pagination
+            .pages
+            .iter()
+            .flat_map(|p| p.iter())
+            .map(|span| span.line_count)
+            .sum();
+        assert_eq!(total, 90);
+        // Turning repeat off removes the reservation.
+        if let Block::Table(t) = &mut doc.blocks[0] {
+            t.repeat_header = false;
+        }
+        let plain = doc.paginate(PageGeometry::default());
+        assert!(plain
+            .pages
+            .iter()
+            .flat_map(|p| p.iter())
+            .all(|span| !span.repeated_header));
+        assert!(plain.page_count() <= pagination.page_count());
+    }
+
+    #[test]
+    fn live_toc_refreshes_after_rename_and_growth() {
+        let mut doc = Document::new("Guide");
+        doc.blocks = vec![
+            Block::Para(Paragraph::styled("Guide", ParaStyle::Title)),
+            Block::Para(Paragraph::styled("Start", ParaStyle::Heading1)),
+            Block::Para(Paragraph::new("Hello.")),
+        ];
+        assert_eq!(doc.insert_live_table_of_contents(1, 3), 1);
+        assert!(doc.has_fields());
+        let toc_text = doc.para(2).unwrap().text();
+        assert!(toc_text.contains("Start"), "{toc_text}");
+        assert!(!toc_text.contains("Contents"), "never lists itself");
+        // Rename + add a heading: cache is stale until refresh.
+        if let Some(p) = doc.para_mut(3) {
+            p.runs = vec![Run::new("Begin")];
+        }
+        doc.blocks
+            .push(Block::Para(Paragraph::styled("Later", ParaStyle::Heading2)));
+        assert!(doc.refresh_fields() >= 1);
+        let toc_text = doc.para(2).unwrap().text();
+        assert!(toc_text.contains("Begin"), "{toc_text}");
+        assert!(toc_text.contains("Later"), "{toc_text}");
+        assert_eq!(doc.refresh_fields(), 0, "fresh cache is a no-op");
+        // Round-trip keeps the field kind.
+        let back = Document::from_own_format(&doc.to_own_format()).unwrap();
+        assert_eq!(
+            back.para(2).unwrap().field,
+            Some(FieldKind::Toc { max_level: 3 })
+        );
+        assert_eq!(back.para(1).unwrap().field, Some(FieldKind::TocTitle));
+    }
+
+    #[test]
+    fn page_fields_cache_model_pages() {
+        let mut doc = Document::new("Long");
+        doc.blocks = (0..80)
+            .map(|i| {
+                Block::Para(Paragraph::new(format!(
+                    "Paragraph {i} with enough words to take a model line or two of text."
+                )))
+            })
+            .collect();
+        assert!(doc.insert_page_field(0, FieldKind::NumPages));
+        let pages: usize = doc.para(0).unwrap().text().parse().unwrap();
+        assert!(pages >= 2, "{pages}");
+        assert!(!doc.insert_page_field(0, FieldKind::TocTitle));
     }
 }

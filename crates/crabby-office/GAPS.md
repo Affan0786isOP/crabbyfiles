@@ -437,10 +437,28 @@ external dependencies, no telemetry):
   entries and navigation headings carry model page numbers;
   inserted TOC lines use dot leaders and iterate to a fixed
   point because the TOC itself shifts later headings. This
-  is explicitly not print/PDF pagination: real font metrics,
-  printer output and repeated table headers are not modelled,
-  and the inserted TOC remains ordinary text refreshed by
-  re-running Contents.
+  is explicitly not print/PDF pagination: real font metrics
+  and printer output are not modelled, and the inserted
+  TOC remains ordinary text refreshed by re-running
+  Contents. Leap-30 adds repeated table headers (a
+  splitting table reserves its header height on every
+  continuation page and never strands the header alone;
+  `repeat_header` persists in CRABDOC and imported header
+  rows repeat by default), live fields (Contents heading +
+  TOC field paragraph, page-number and page-count fields;
+  cached rendering in the runs, fixed-point refresh in
+  place via Insert > Live contents / Review > Refresh
+  fields, persisted field kind in CRABDOC), and a
+  print/PDF model (`src/print.rs`): Letter/A4/Legal page
+  setup with orientation/margins/header-footer templates,
+  a preview honesty surface (Review > Print/PDF modal,
+  paper cycling, Export PDF; CLI `--print-preview` /
+  `--export-pdf` for .crabdoc/.md/.txt) and a pure-Rust
+  PDF 1.4 writer (core Helvetica, no embedded fonts,
+  WinAnsi replacements counted before writing, repeated
+  headers drawn, fields print their cache). It is still
+  not print fidelity: no printer/spooler, no embedded
+  fonts, model line breaks.
   ROW()/COLUMN() with no argument and bracket-relative R1C1
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
@@ -679,9 +697,10 @@ What does **not** exist — no compatibility is claimed:
   to the current paragraph (click a heading/style to target
   it); there is no mouse text selection, no drag, no spell
   check, no images, no headers/footers beyond the drawn hints,
-  no print-fidelity pagination or print/PDF export (Leap-29
-  page count, current page, thumbnails, navigation and TOC
-  page numbers come from the model pagination engine above,
+  no print-fidelity pagination (Leap-29 page count,
+  current page, thumbnails, navigation and TOC page
+  numbers come from the model pagination engine above,
+  Leap-30 adds the model print/PDF path described there,
   while the editing canvas remains a scrolling block flow),
   no track changes or comments.
   Find and Replace are wired (Ctrl+F / Ctrl+H, two-field

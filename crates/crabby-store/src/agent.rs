@@ -1010,6 +1010,59 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Aggregated updates report (Leap-30): every offer
+    /// from the verified manifest evaluated under policy,
+    /// security/revoked first, held named with reasons,
+    /// download/delta totals. Read-only; honest empty
+    /// report when no manifest is verified.
+    pub fn updates_report(
+        &mut self,
+        policy: &UpdatePolicy,
+        now: i64,
+    ) -> Result<crate::update_plan::UpdatesReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "updates_report",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let report = match &self.verified_manifest {
+            None => crate::update_plan::UpdatesReport::default(),
+            Some(manifest) => {
+                let installed: Vec<(String, crate::Version)> = self
+                    .store
+                    .installed()
+                    .into_iter()
+                    .map(|(id, v)| (id.clone(), v.clone()))
+                    .collect();
+                let offers = crate::check_updates(&installed, manifest);
+                let mut policy = policy.clone();
+                if policy.device_id.is_empty() {
+                    policy.device_id = self.device_id.clone();
+                }
+                let evaluated = crate::channels::evaluate_offers(
+                    &offers,
+                    &crate::channels::Channel::parse(&manifest.channel),
+                    &policy,
+                    now,
+                );
+                crate::update_plan::build_updates_report(&evaluated)
+            }
+        };
+        self.log(
+            now,
+            "updates_report",
+            report.summary(),
+            true,
+            "plan only; nothing downloaded or installed",
+        );
+        Ok(report)
+    }
+
     /// Channel-switch impact report (Leap-10): what moving
     /// this device from its expected channel to `to_channel`
     /// means per installed app. Target latest versions come
@@ -1698,6 +1751,13 @@ impl AgentApi {
             mk(
                 "update_plan",
                 "Unified update plan: channel/rollout policy, downgrade guard, depends/conflicts gate, confirmation fingerprint (plan only)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "updates_report",
+                "Aggregated updates report: security/revoked first, held named, download/delta totals (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

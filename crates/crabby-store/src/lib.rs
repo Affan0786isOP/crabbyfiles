@@ -170,12 +170,13 @@ pub use txn::{
     InstallTxn, RecoveryOutcome, RecoveryReport, TXN_FILE,
 };
 pub use update_plan::{
-    assess_migration, build_update_plan, channel_switch_report, compare_versions, downgrade_guard,
-    plan_rollback_detailed, retention_plan, rollout_wave, verify_rollback_confirmation,
-    verify_update_confirmation, ChannelSwitchReport, ChannelSwitchRow, DetailedRollbackPlan,
-    DetailedRollbackRefusal, DowngradeGuard, GuardedEntry, MigrationAssessment, MigrationFlags,
-    MigrationLevel, RetentionDecision, RetentionPlan, RetentionPolicy, RollbackRequest,
-    RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep, VersionRelation, VersionStep,
+    assess_migration, build_update_plan, build_updates_report, channel_switch_report,
+    compare_versions, downgrade_guard, plan_rollback_detailed, retention_plan, rollout_wave,
+    verify_rollback_confirmation, verify_update_confirmation, ChannelSwitchReport,
+    ChannelSwitchRow, DetailedRollbackPlan, DetailedRollbackRefusal, DowngradeGuard, GuardedEntry,
+    MigrationAssessment, MigrationFlags, MigrationLevel, RetentionDecision, RetentionPlan,
+    RetentionPolicy, RollbackRequest, RolloutWave, UpdatePlan, UpdatePlanRow, UpdatePlanStep,
+    VersionRelation, VersionStep,
 };
 pub use version_range::{
     offered_from_manifest, plan_from_manifest, plan_optional, ranged_relations_from_manifest,

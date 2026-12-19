@@ -155,6 +155,11 @@ pub struct OfficeApp {
     /// timing plan): (title, lines) while up; Esc closes.
     /// Running it never edits or dirties the document.
     pub info_panel: Option<(String, Vec<String>)>,
+    /// Print / PDF model preview (Leap-30): modal honesty
+    /// surface over the model pagination. Paper cycles,
+    /// Export PDF writes the model PDF beside Save/Export
+    /// output; no printer is ever contacted.
+    pub print_panel: Option<crate::print::PrintPreview>,
 }
 
 impl OfficeApp {
@@ -212,6 +217,7 @@ impl OfficeApp {
             lint_report: None,
             dv_picker: None,
             info_panel: None,
+            print_panel: None,
         }
     }
 
@@ -601,6 +607,8 @@ impl OfficeApp {
             self.status = self.locale.t("cancelled.edits").into();
         } else if self.dv_picker.take().is_some() {
             self.status = self.locale.t("dv.picker.closed").into();
+        } else if self.print_panel.take().is_some() {
+            self.status = "Print / PDF model closed. Document unchanged.".into();
         } else if self.info_panel.take().is_some() {
             self.status = "Panel closed. Document unchanged.".into();
         } else if self.lint_report.take().is_some() {
@@ -1158,6 +1166,100 @@ impl OfficeApp {
                 .tf("writer.contents_inserted", &[&n.to_string()]);
         }
         n
+    }
+
+    /// Writer Insert > Live contents (Leap-30): live TOC
+    /// field after the current paragraph.
+    pub fn insert_live_contents(&mut self) -> usize {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("writer.contents_writer_only").into();
+            return 0;
+        }
+        let at = (self.writer_block + 1).min(self.doc.blocks.len());
+        let n = self.doc.insert_live_table_of_contents(at, 3);
+        if n == 0 {
+            self.status = self.locale.t("writer.contents_no_headings").into();
+        } else {
+            self.writer_block = at;
+            self.status = self
+                .locale
+                .tf("writer.live_contents_inserted", &[&n.to_string()]);
+        }
+        n
+    }
+
+    /// Writer Review > Refresh fields (Leap-30).
+    pub fn refresh_fields(&mut self) -> usize {
+        if !self.doc.has_fields() {
+            self.status = self.locale.t("writer.fields_none").into();
+            return 0;
+        }
+        let changed = self.doc.refresh_fields();
+        if changed > 0 {
+            self.dirty = true;
+        }
+        self.status = self
+            .locale
+            .tf("writer.fields_refreshed", &[&changed.to_string()]);
+        changed
+    }
+
+    /// Writer File/Review > Print/PDF (Leap-30): open the
+    /// model preview modal. Read-only until Export PDF.
+    pub fn show_print_preview(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = "Print / PDF model is a Writer action.".into();
+            return;
+        }
+        let preview = crate::print::print_preview(&self.doc, &crate::print::PageSetup::default());
+        self.status = format!(
+            "Print / PDF model: {} page(s), model pagination (Esc closes).",
+            preview.page_count()
+        );
+        self.print_panel = Some(preview);
+    }
+
+    /// Cycle Letter -> A4 -> Legal inside the print modal.
+    pub fn cycle_print_paper(&mut self) {
+        let Some(panel) = &self.print_panel else {
+            return;
+        };
+        let next = match panel.setup.paper {
+            crate::print::PaperSize::Letter => crate::print::PaperSize::A4,
+            crate::print::PaperSize::A4 => crate::print::PaperSize::Legal,
+            crate::print::PaperSize::Legal => crate::print::PaperSize::Letter,
+        };
+        let setup = crate::print::PageSetup {
+            paper: next,
+            ..panel.setup.clone()
+        };
+        self.print_panel = Some(crate::print::print_preview(&self.doc, &setup));
+    }
+
+    /// Export the model PDF to the working directory (same
+    /// place Save/Export write). Honest status either way.
+    pub fn export_print_pdf(&mut self) {
+        let Some(panel) = self.print_panel.clone() else {
+            return;
+        };
+        let stem = self
+            .source_name
+            .as_deref()
+            .and_then(|n| n.rsplit('.').nth(1))
+            .unwrap_or("crabby-office-document");
+        let path = format!("{stem}-model.pdf");
+        let pdf = crate::print::preview_to_pdf(&panel);
+        match std::fs::write(&path, &pdf) {
+            Ok(()) => {
+                self.status = self.locale.tf(
+                    "writer.print_exported",
+                    &[&path, &panel.page_count().to_string()],
+                );
+            }
+            Err(e) => {
+                self.status = format!("Model PDF export failed for {path}: {e}");
+            }
+        }
     }
 
     /// Writer Review > Stats: document statistics panel
@@ -1814,6 +1916,14 @@ impl OfficeApp {
         if self.info_panel.is_some() && !matches!(id, "act:info-close") {
             return;
         }
+        if self.print_panel.is_some()
+            && !matches!(
+                id,
+                "act:print-close" | "act:print-paper" | "act:print-export"
+            )
+        {
+            return;
+        }
         if let Some(n) = id.strip_prefix("dv-choice:") {
             if let Ok(i) = n.parse::<usize>() {
                 self.confirm_dv_picker(Some(i));
@@ -2309,6 +2419,18 @@ impl OfficeApp {
                 }
             }
             (AppMode::Writer, "stats") => self.show_writer_stats(),
+            (AppMode::Writer, "live-contents") => {
+                if self.insert_live_contents() == 0 {
+                    self.dirty = was_dirty;
+                }
+            }
+            (AppMode::Writer, "refresh-fields") => {
+                self.refresh_fields();
+            }
+            (AppMode::Writer, "print-pdf") => self.show_print_preview(),
+            (_, "print-close") => self.escape(),
+            (_, "print-paper") => self.cycle_print_paper(),
+            (_, "print-export") => self.export_print_pdf(),
             (AppMode::Slides, "timing") => self.show_deck_timing(),
             (_, "info-close") => self.escape(),
             (_, "cf-confirm") => self.confirm_conditional(),
@@ -2992,6 +3114,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
                     b("act:contents", "Contents", "contents"),
+                    b("act:live-contents", "Live contents", "contents"),
                 ],
             },
             RibbonGroup {
@@ -3024,6 +3147,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:stats", "Stats", "stats"),
+                    b("act:refresh-fields", "Refresh", "contents"),
+                    b("act:print-pdf", "Print/PDF", "export"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -7002,6 +7127,98 @@ fn draw_info_overlay(
     draw_overlay_buttons(app, text, p, card, pal, &[("act:info-close", "Close")]);
 }
 
+fn draw_print_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(preview) = app.print_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let mut lines = preview.honesty_lines();
+    for page in preview.pages.iter().take(6) {
+        let first = page
+            .lines
+            .first()
+            .map(|l| l.text.clone())
+            .unwrap_or_default();
+        lines.push(format!(
+            "Page {}: {} line(s) - {}",
+            page.number,
+            page.lines.len(),
+            first
+        ));
+    }
+    if preview.page_count() > 6 {
+        lines.push(format!("... and {} more page(s)", preview.page_count() - 6));
+    }
+    let card_w = 680.0f32.min(w - 48.0);
+    let card_h = (150.0 + lines.len() as f32 * 23.0).min(h - 120.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        app.locale.t("writer.print_title"),
+        x,
+        card.y() + 34.0,
+        pal,
+    );
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, inner_w),
+            x,
+            card.y() + 66.0 + i as f32 * 23.0,
+            13.0,
+            pal.ink,
+        );
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "print-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("writer.print_title"),
+            lines.join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let paper_label = format!(
+        "{}: {}",
+        app.locale.chrome("Paper"),
+        preview.setup.paper.label()
+    );
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:print-paper", paper_label.as_str()),
+            ("act:print-export", app.locale.chrome("Export PDF")),
+            ("act:print-close", "Close"),
+        ],
+    );
+}
+
 fn draw_overlay_buttons(
     app: &mut OfficeApp,
     text: &Text,
@@ -7105,6 +7322,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_lint_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_dv_picker_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_info_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
     app.hits.push_semantic(

@@ -44,6 +44,7 @@ pub mod i18n;
 pub mod import;
 pub mod lint;
 pub mod pivot;
+pub mod print;
 pub mod regress;
 pub mod sheet;
 pub mod slides;
@@ -84,8 +85,8 @@ pub use sheet::{
 pub use slides::{Deck, Shape, ShapeKind, Slide, SlideTiming};
 pub use spill::{is_spill_function, ArrayGrid, MAX_SPILL_CELLS};
 pub use writer::{
-    model_text_width_pt, Block, Document, DocumentStats, PageGeometry, PageSpan, Pagination,
-    Paragraph, Run,
+    model_text_width_pt, Block, Document, DocumentStats, FieldKind, PageGeometry, PageSpan,
+    Pagination, Paragraph, Run, Table,
 };
 
 /// Escape a field for the line-oriented own formats

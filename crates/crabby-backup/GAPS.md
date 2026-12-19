@@ -124,7 +124,16 @@ counts as satisfied, plan blockers (cycle, oversized job)
 run nothing, and deferred jobs record no backoff. Agent
 facade `orchestration_plan` (read-only) /
 `run_orchestrated_tick` (control + confirmation); bus
-registration and GUI wiring are still owed. The plain tick
+registration landed Leap-28. Leap-30 wires the GUI: an
+Orchestration modal over all loaded jobs with wave lines,
+critical path, deferred/blocker reasons, a parallel
+stepper (1-8), failure-policy toggle, what-if simulation
+for the selected job, and a two-step fingerprint-bound
+Run tick that executes only for real jobs (demo jobs are
+honestly refused); plus facade/bus
+`orchestration_simulate` (sensitive read). Demo jobs carry
+a labelled orchestration shape (exclusive backup-drive
+group, Projects after Documents). The plain tick
 still runs due jobs sequentially in jobs-file order.
 
 Honest limits / not yet:

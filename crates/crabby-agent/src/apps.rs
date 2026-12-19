@@ -4522,6 +4522,28 @@ impl SemanticApp for OfficeApp {
             ),
             desc(
                 "office",
+                "writer_insert_live_contents",
+                "Insert a live table-of-contents field at a block index (clamped, max_level 1..=3; refreshes in place after edits; honest refusal with no headings; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[("at", "integer", false), ("max_level", "integer", false)]),
+            ),
+            desc(
+                "office",
+                "writer_refresh_fields",
+                "Refresh every live field cache (contents, page number, page count) from current headings and model pagination; honest 0 when fresh (in-process state, not undoable)",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_print_preview",
+                "Print/PDF model preview: page setup (paper letter|a4|legal), model page count, repeated table headers, live-field and WinAnsi replacement counts with honesty lines; writes no file, contacts no printer (sensitive: document content, explicit grant)",
+                schema(&[("paper", "string", false)]),
+            ),
+            desc(
+                "office",
                 "slides_set_notes",
                 "Set speaker notes of one slide (in-process state, not undoable)",
                 true,
@@ -4613,6 +4635,14 @@ impl SemanticApp for OfficeApp {
             "slides_replace_all" => A::SlidesReplaceAll {
                 needle: arg_str(args, "needle")?.to_string(),
                 replacement: arg_str(args, "replacement")?.to_string(),
+            },
+            "writer_insert_live_contents" => A::WriterInsertLiveContents {
+                at: opt_u64(args, "at").unwrap_or(0) as usize,
+                max_level: opt_u64(args, "max_level").unwrap_or(3).clamp(1, 3) as u8,
+            },
+            "writer_refresh_fields" => A::WriterRefreshFields,
+            "writer_print_preview" => A::WriterPrintPreview {
+                paper: opt_str(args, "paper").unwrap_or("").to_string(),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -5480,11 +5510,20 @@ mod catalog_pin_tests {
             "backup.execute_shared_store",
             "backup.plan_shared_gc",
             "backup.execute_shared_gc",
+            // Leap-30 BOS (750 measured on chief/bos-next14
+            // + 5 = 755): office live contents/refresh/print
+            // preview, backup orchestration simulate, store
+            // updates report. Batch surfaces untouched.
+            "office.writer_insert_live_contents",
+            "office.writer_refresh_fields",
+            "office.writer_print_preview",
+            "backup.orchestration_simulate",
+            "store.updates_report",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 750; // Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 755; // Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

@@ -5355,6 +5355,19 @@ pub fn demo_jobs() -> Vec<DemoJob> {
     );
     projects.schedule = Schedule::Hourly;
     projects.excludes = vec!["*.tmp".into(), "target".into()];
+    // Demo orchestration shape (Leap-30 GUI): Documents and
+    // Photos share the backup drive (exclusive group), and
+    // Projects runs after Documents. Estimates are labelled
+    // demo data like everything else here.
+    documents.orchestration.priority = 10;
+    documents.orchestration.est_secs = 240;
+    documents.orchestration.exclusive_group = Some("backup-drive".into());
+    photos.orchestration.est_secs = 900;
+    photos.orchestration.io_units = 2;
+    photos.orchestration.exclusive_group = Some("backup-drive".into());
+    projects.orchestration.priority = 5;
+    projects.orchestration.est_secs = 180;
+    projects.orchestration.depends_on = vec![documents.id.clone()];
     vec![
         DemoJob {
             job: documents,

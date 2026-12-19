@@ -151,6 +151,25 @@ pub enum OfficeAction {
         needle: String,
         replacement: String,
     },
+    /// Leap-30 live contents (write): insert a live TOC field
+    /// (Contents heading + field paragraph) at block `at`;
+    /// refreshes in place after edits. Honest refusal with
+    /// no headings at/below `max_level` (clamped 1..=3).
+    WriterInsertLiveContents {
+        at: usize,
+        max_level: u8,
+    },
+    /// Leap-30 field refresh (write): recompute every live
+    /// field cache (TOC / page number / page count); one
+    /// undo step when anything changed, honest 0 when fresh.
+    WriterRefreshFields,
+    /// Leap-30 print/PDF model preview (read): page setup,
+    /// model page count, repeated-header / field /
+    /// replaced-character counts and honesty lines. Writes
+    /// no file and contacts no printer.
+    WriterPrintPreview {
+        paper: String,
+    },
 }
 
 impl OfficeAction {
@@ -165,6 +184,8 @@ impl OfficeAction {
                 | Self::SheetDvApplyChoice { .. }
                 | Self::WriterInsertContents { .. }
                 | Self::SlidesReplaceAll { .. }
+                | Self::WriterInsertLiveContents { .. }
+                | Self::WriterRefreshFields
         )
     }
 
@@ -193,6 +214,9 @@ impl OfficeAction {
             Self::WriterStats => "writer.stats",
             Self::SlidesTiming { .. } => "slides.timing",
             Self::SlidesReplaceAll { .. } => "slides.replace_all",
+            Self::WriterInsertLiveContents { .. } => "writer.insert_live_contents",
+            Self::WriterRefreshFields => "writer.refresh_fields",
+            Self::WriterPrintPreview { .. } => "writer.print_preview",
         }
     }
 }
@@ -613,6 +637,43 @@ impl OfficeAgent {
                     "inserted contents with {inserted} entr(ies) at block {}",
                     (*at).min(models.doc.blocks.len())
                 ))
+            }
+            OfficeAction::WriterInsertLiveContents { at, max_level } => {
+                let inserted = models.doc.insert_live_table_of_contents(*at, *max_level);
+                if inserted == 0 {
+                    return Err(
+                        "no headings at that level: live contents would be empty; document unchanged"
+                            .into(),
+                    );
+                }
+                Ok(format!(
+                    "inserted live contents field with {inserted} entr(ies); refresh_fields updates it in place"
+                ))
+            }
+            OfficeAction::WriterRefreshFields => {
+                let changed = models.doc.refresh_fields();
+                Ok(format!(
+                    "refreshed live fields: {changed} cache(s) changed{}",
+                    if models.doc.has_fields() {
+                        ""
+                    } else {
+                        " (document has no live fields)"
+                    }
+                ))
+            }
+            OfficeAction::WriterPrintPreview { paper } => {
+                let paper = if paper.is_empty() {
+                    crate::print::PaperSize::Letter
+                } else {
+                    crate::print::PaperSize::from_code(paper)
+                        .ok_or_else(|| format!("unknown paper {paper:?} (letter|a4|legal)"))?
+                };
+                let setup = crate::print::PageSetup {
+                    paper,
+                    ..Default::default()
+                };
+                let preview = crate::print::print_preview(models.doc, &setup);
+                Ok(preview.report_text().trim_end().to_string())
             }
             OfficeAction::WriterStats => {
                 let st = models.doc.stats();
