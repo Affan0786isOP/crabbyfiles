@@ -14,6 +14,7 @@ With no argument, checks the design's shipped template line.
 mixed/multi-entry confs. Exit 1 with one line per problem.
 """
 import os
+import re
 import stat
 import sys
 
@@ -28,17 +29,26 @@ def check(text, full_union=False):
     # twin (is_control covers DEL/C1; len() there is bytes).
     if len(text.encode()) > 4096:
         return ["conf is oversized (>4096 bytes)"]
-    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in "\n\t\r" for c in text):
-        return ["conf contains control characters"]
+    # ASCII whitespace only: live-boot splits on space/tab, so a
+    # NBSP/Unicode-space "separator" the checker accepted would
+    # be one malformed field to the consumer (false-ready).
+    # Bidi/zero-width/line-separator spoofing chars refuse too.
+    if any((ord(c) < 32 or 127 <= ord(c) <= 159) and c not in "\n\t\r"
+           or ord(c) in (0x2028, 0x2029, 0xfeff)
+           or 0x200b <= ord(c) <= 0x200f
+           or 0x202a <= ord(c) <= 0x202e
+           or 0x2066 <= ord(c) <= 0x2069
+           or (c.isspace() and c not in " \t\r\n") for c in text):
+        return ["conf contains control or non-ASCII whitespace characters"]
     entries = []
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    for lineno, raw in enumerate(text.split("\n"), 1):
         if len(raw.encode()) > 256:
             problems.append(f"line {lineno}: oversized line")
             continue
-        line = raw.strip()
+        line = raw.strip(" \t\r")
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
+        parts = re.split(r"[ \t]+", line)
         if len(parts) != 2:
             problems.append(
                 f"line {lineno}: expected '<path> <option>', got {raw!r}")

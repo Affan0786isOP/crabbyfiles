@@ -40,8 +40,8 @@ case "${1:---status}" in
       echo "updates are user-initiated; nothing was downloaded or applied"
       exit 3
     fi
-    SOURCES_BYTES=$(wc -c < "$SOURCES" 2>/dev/null | tr -d ' \t') || SOURCES_BYTES=0
-    case "$SOURCES_BYTES" in ''|*[!0-9]*) SOURCES_BYTES=0 ;; esac
+    SOURCES_BYTES=$(wc -c < "$SOURCES" 2>/dev/null | tr -d ' \t') || SOURCES_BYTES=999999
+    case "$SOURCES_BYTES" in ''|*[!0-9]*) SOURCES_BYTES=999999 ;; esac
     if [ "$SOURCES_BYTES" -gt 262144 ]; then
       echo "debian base channel: NOT configured ($SOURCES oversized: $SOURCES_BYTES bytes, cap 262144)"
       echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
@@ -72,10 +72,22 @@ case "${1:---status}" in
           if (v ~ /^(yes|true|1)$/) trusted=1
           else if (v !~ /^(no|false|0)$/) malformed=1
         }
+        # Allow-Insecure / Allow-Downgrade-To-Insecure are the
+        # same signature bypass as Trusted under other names;
+        # Check-Valid-Until: no disables expiry checking.
+        if (insecure_raw != "") {
+          v = tolower(insecure_raw)
+          if (v !~ /^(no|false|0)( (no|false|0))*$/) malformed=1
+        }
+        if (checkvalid_raw != "") {
+          v = tolower(checkvalid_raw)
+          if (v !~ /^(yes|true|1)$/) malformed=1
+        }
         if (types ~ /(^| )deb( |$)/)
           print suites "|" signed "|" uris "|" components "|" enabled "|" trusted "|" malformed "|" signedby
         types=""; suites=""; signed=0; signedby=""; uris=""; components=""
-        enabled_raw=""; trusted_raw=""; malformed=0; seen=""; last=""
+        enabled_raw=""; trusted_raw=""; insecure_raw=""; checkvalid_raw=""
+        malformed=0; seen=""; last=""
       }
       function setfield(name, value) {
         if (index(seen, " " name " ") > 0) malformed=1
@@ -88,6 +100,8 @@ case "${1:---status}" in
         else if (name == "signed-by") { signed = (value ~ /[^ \t]/) ? 1 : 0; signedby = value }
         else if (name == "enabled") enabled_raw = value
         else if (name == "trusted") trusted_raw = value
+        else if (name == "allow-insecure" || name == "allow-downgrade-to-insecure") insecure_raw = (insecure_raw == "" ? value : insecure_raw " " value)
+        else if (name == "check-valid-until") checkvalid_raw = value
       }
       BEGIN { flush() }
       /^#/ { next }
@@ -103,6 +117,8 @@ case "${1:---status}" in
         else if (last == "signed-by") { if (line ~ /[^ \t]/) signed = 1; signedby = signedby " " line }
         else if (last == "enabled") enabled_raw = (enabled_raw == "" ? line : enabled_raw " " line)
         else if (last == "trusted") trusted_raw = (trusted_raw == "" ? line : trusted_raw " " line)
+        else if (last == "allow-insecure" || last == "allow-downgrade-to-insecure") insecure_raw = (insecure_raw == "" ? line : insecure_raw " " line)
+        else if (last == "check-valid-until") checkvalid_raw = (checkvalid_raw == "" ? line : checkvalid_raw " " line)
         next
       }
       {
@@ -145,26 +161,48 @@ case "${1:---status}" in
       # Signed-By must name existing non-empty regular keyring
       # file(s): a dangling/empty/directory path verifies nothing.
       if [ "$SIGNED" = 1 ]; then
+        # Word-split on space/tab even though the stanza loop
+        # runs with IFS=newline: a second Signed-By path must
+        # be checked, not glued onto the first.
+        _oldifs=$IFS; IFS=' 	'; set -f
         for keyring in $SIGNEDBY; do
           case "$keyring" in
             /*)
-              if [ ! -f "$keyring" ] || [ ! -s "$keyring" ]; then
+              if [ ! -f "$keyring" ] || [ -L "$keyring" ] || [ ! -s "$keyring" ]; then
                 BADKEYRING="$BADKEYRING $keyring"
+              else
+                # Must look like an OpenPGP keyring (armored
+                # header or binary packet tag), not any file.
+                _head=$(head -c 36 "$keyring" 2>/dev/null)
+                case "$_head" in
+                  '-----BEGIN PGP PUBLIC KEY BLOCK-----') ;;
+                  *)
+                    _byte=$(head -c 1 "$keyring" 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \t')
+                    case "$_byte" in ''|*[!0-9]*) BADKEYRING="$BADKEYRING $keyring" ;;
+                      *) [ "$_byte" -ge 128 ] || BADKEYRING="$BADKEYRING $keyring" ;;
+                    esac
+                    ;;
+                esac
               fi
               ;;
             *) BADKEYRING="$BADKEYRING $keyring" ;;
           esac
         done
+        IFS=$_oldifs; set +f
       fi
       [ "$TRUST" = 1 ] && TRUSTED=1
       [ "$MAL" = 1 ] && MALFORMED=1
       case " $COMPONENTS " in *" main "*) ;; *) NOMAIN=1 ;; esac
+      # Same IFS trap as Signed-By: every URI must be checked,
+      # a foreign second URI must not hide behind a Debian first.
+      _oldifs=$IFS; IFS=' 	'; set -f
       for uri in $URIS; do
         case "$uri" in
           http://deb.debian.org/*|https://deb.debian.org/*|http://security.debian.org/*|https://security.debian.org/*) ;;
           *) FOREIGN="$FOREIGN $uri" ;;
         esac
       done
+      IFS=$_oldifs; set +f
       [ -n "$URIS" ] || FOREIGN="$FOREIGN (none)"
     done
     IFS=$OLDIFS
@@ -179,11 +217,11 @@ case "${1:---status}" in
       [ "$ANY" = 0 ] && echo "  no enabled deb stanza found"
       [ -n "$MISSING" ] && echo "  missing suites:$MISSING"
       [ "$UNSIGNED" = 1 ] && echo "  a deb stanza has no Signed-By value (unsigned source refused by policy)"
-      [ -n "$BADKEYRING" ] && echo "  Signed-By keyring missing, empty, or not a regular file:$(printf '%s' "$BADKEYRING" | tr -d '\000-\010\013\014\016-\037\177')"
+      [ -n "$BADKEYRING" ] && echo "  Signed-By keyring missing, empty, or not a regular file:$(printf '%s' "$BADKEYRING" | tr -d '\000-\010\013-\037\177')"
       [ "$TRUSTED" = 1 ] && echo "  a deb stanza sets Trusted (signature bypass refused by policy)"
       [ "$NOMAIN" = 1 ] && echo "  a deb stanza lacks the main component"
       [ "$MALFORMED" = 1 ] && echo "  a deb stanza is malformed (duplicate or unparseable field)"
-      [ -n "$FOREIGN" ] && echo "  non-Debian URIs present:$(printf '%s' "$FOREIGN" | tr -d '\000-\010\013\014\016-\037\177')"
+      [ -n "$FOREIGN" ] && echo "  non-Debian URIs present:$(printf '%s' "$FOREIGN" | tr -d '\000-\010\013-\037\177')"
     fi
     echo "crabby suite channel: none (no signing key/hosting yet; Roshan-gated)"
     echo "updates are user-initiated; nothing was downloaded or applied"

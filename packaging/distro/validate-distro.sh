@@ -567,6 +567,16 @@ PY
 else
   err "dry-run staging via stage-suite.sh failed"
 fi
+# Symlinked ancestor of the includes dir must refuse before
+# staging anything through it.
+mkdir -p "$STAGE_TMP/linkparent-real/includes.chroot"
+ln -s "$STAGE_TMP/linkparent-real" "$STAGE_TMP/linkparent"
+if sh "$DISTRO/stage-suite.sh" "$STAGE_TMP/release" \
+    "$STAGE_TMP/linkparent/includes.chroot" >/dev/null 2>&1; then
+  err "stage-suite.sh staged through a symlinked ancestor"
+fi
+[ ! -e "$STAGE_TMP/linkparent-real/includes.chroot/usr" ] \
+  || err "stage-suite.sh wrote through symlinked ancestor"
 # Boot-smoke payload fixture: plain mode over the staged root
 # (fixture-verify path) passes whole, then a removed manifest
 # entry fails closed with the entry named.
@@ -919,6 +929,13 @@ HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TM
 [ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran wizard despite symlinked state dir"
 [ ! -e "$STAGE_TMP/fbvictim2/first-boot-done" ] || err "first-boot wrote marker through symlinked state dir"
 rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs" "$STAGE_TMP/fbvictim2"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/home/first-boot-runs"
+mkdir -p "$STAGE_TMP/fbvictim3"
+ln -s "$STAGE_TMP/fbvictim3" "$STAGE_TMP/home/.config"
+HOME="$STAGE_TMP/home" XDG_CONFIG_HOME="$STAGE_TMP/home/.config" PATH="$STAGE_TMP/stubbin:$PATH" CRABBY_CMDLINE_FILE=/dev/null sh "$FB"
+[ ! -e "$STAGE_TMP/home/first-boot-runs" ] || err "first-boot ran wizard despite symlinked .config"
+[ ! -e "$STAGE_TMP/fbvictim3/crabby/first-boot-done" ] || err "first-boot wrote marker through symlinked .config"
+rm -rf "$STAGE_TMP/home/.config" "$STAGE_TMP/fbvictim3"
 echo "first-boot: once per home, installer preferred, fallback + opt-out + recovery skip + failure retry + stale-lock recovery honored"
 # Shipped live scripts refuse extra/unknown args (rc2), never ignore them.
 PS="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
@@ -940,6 +957,22 @@ rc=0; HOME="$STAGE_TMP/home" CRABBY_FIRST_BOOT=maybe sh "$FB" >/dev/null 2>&1 ||
 rc=0; env -u HOME -u XDG_CONFIG_HOME sh "$FB" >/dev/null 2>&1 || rc=$?
 [ "$rc" = "0" ] || err "crabby-first-boot without HOME/XDG rc=$rc, want 0 (quiet skip)"
 echo "live scripts: strict args rc2 (persistence-setup, recovery-status, first-boot)"
+rc=0; sh "$PS" --check "" >/dev/null 2>&1 || rc=$?
+[ "$rc" = "2" ] || err "crabby-persistence-setup --check empty rc=$rc, want 2"
+PS_TMP=$(mktemp -d)
+printf '#!/bin/sh\nexit 7\n' > "$PS_TMP/crabby-installer"
+chmod +x "$PS_TMP/crabby-installer"
+rc=0; PATH="$PS_TMP:$PATH" sh "$PS" --plan >/dev/null 2>&1 || rc=$?
+[ "$rc" = "7" ] || err "crabby-persistence-setup --plan masked installer rc=$rc, want 7"
+printf 'root=abc\rSPOOF crabby.recovery=0\n' > "$PS_TMP/cmdline-cr"
+if CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$PS_TMP/cmdline-cr" sh "$RS" --status 2>/dev/null | grep -q "$(printf '\r')"; then
+  err "crabby-recovery-status emitted raw CR"
+fi
+printf 'root=\377\376 crabby.recovery=0\n' > "$PS_TMP/cmdline-utf8"
+CRABBY_RECOVERY_BIN= CRABBY_CMDLINE_FILE="$PS_TMP/cmdline-utf8" sh "$RS" --json > "$PS_TMP/rec.json" 2>/dev/null || true
+python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$PS_TMP/rec.json" \
+  || err "crabby-recovery-status --json emitted invalid UTF-8/JSON"
+rm -rf "$PS_TMP"
 # Branding hook: hostname/banners alongside os-release + autologin.
 for needle in '/etc/hostname' '/etc/issue.net' '/etc/motd'; do
   grep -q "$needle" "$CFG/hooks/normal/0900-crabby-branding.hook.chroot" \
@@ -1110,6 +1143,17 @@ ln -s "$GRUB_TMP/cfg-victim" "$GRUB_TMP/isolinux/live.cfg"
   || err "boot-menu hook edited/appended through a symlinked config"
 [ -L "$GRUB_TMP/boot/grub/grub.cfg" ] \
   || err "boot-menu hook replaced a symlinked grub.cfg"
+# A comment mentioning the derived entries must not suppress them.
+rm "$GRUB_TMP/boot/grub/grub.cfg" "$GRUB_TMP/isolinux/live.cfg"
+cp "$DISTRO/fixtures/boot-menu/grub.cfg" "$GRUB_TMP/boot/grub/grub.cfg"
+cp "$DISTRO/fixtures/boot-menu/isolinux-live.cfg" "$GRUB_TMP/isolinux/live.cfg"
+printf '# Crabby Linux (persistent mentioned in a comment\n# Crabby Linux (recovery mentioned\n' >> "$GRUB_TMP/boot/grub/grub.cfg"
+printf '# label crabby-persistent mentioned\n# label crabby-recovery mentioned\n' >> "$GRUB_TMP/isolinux/live.cfg"
+(cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
+grep -qx 'menuentry "Crabby Linux (persistent, home-only, LUKS)" {' "$GRUB_TMP/boot/grub/grub.cfg" \
+  || err "boot-menu comment suppressed persistent GRUB entry"
+grep -qx 'label crabby-recovery' "$GRUB_TMP/isolinux/live.cfg" \
+  || err "boot-menu comment suppressed recovery isolinux label"
 rm -rf "$GRUB_TMP"
 echo "grub hook: wires theme once, rebrands, opt-in persistent + recovery entries once, no-op without theme/live entry"
 
@@ -1305,6 +1349,12 @@ for bad_file in bad.conf big.conf missing.conf fifo.conf link.conf; do
   [ "$rc" -eq 1 ] || err "persistence checker rc != 1 for $bad_file"
   case "$out" in *Traceback*) err "persistence checker tracebacked on $bad_file";; esac
 done
+# Non-ASCII whitespace must not act as the field separator the
+# live-boot consumer would not split on (false-ready conf).
+printf '/home/crabby\302\240union\n' > "$PERSIST_TMP/nbsp.conf"
+if python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/nbsp.conf" >/dev/null 2>&1; then
+  err "persistence checker accepted NBSP-separated conf"
+fi
 rm -rf "$PERSIST_TMP"
 echo "persistence: fixture conf ok, 8 bad fixtures rejected, full-union scope gated, setup refused (dry-run)"
 
@@ -1554,11 +1604,13 @@ printf ' fixture pass \n' | python3 "$DISTRO/qemu-serial-driver.py" \
 # class as the qemu-boot-test.sh serial-log guard).
 printf 'victim\n' > "$HARNESS_TMP/driver-victim.txt"
 ln -s driver-victim.txt "$HARNESS_TMP/driver-link.log"
+ln "$HARNESS_TMP/driver-victim.txt" "$HARNESS_TMP/driver-hardlink.log"
 mkdir "$HARNESS_TMP/driver-realdir"
 ln -s driver-realdir "$HARNESS_TMP/driver-linkdir"
 mkfifo "$HARNESS_TMP/driver-fifo.log"
 set +e
 for badlog in "$HARNESS_TMP/driver-link.log" \
+              "$HARNESS_TMP/driver-hardlink.log" \
               "$HARNESS_TMP/driver-linkdir/x.log" \
               "$HARNESS_TMP/driver-fifo.log" \
               "/etc/crabby-driver.log" \
@@ -1605,6 +1657,16 @@ sed 's/^root_fs=.*/root_fs=xfs/' "$DISTRO/fixtures/install/plan.conf" \
 if python3 "$DISTRO/check-install-plan.py" "$PLAN_TMP/xfs-root.conf" >/dev/null 2>&1; then
   err "install plan checker accepted root_fs=xfs"
 fi
+# Layout must leave home the rest of the disk; reserved username.
+sed 's/home:rest/home:1024/' "$DISTRO/fixtures/install/plan.conf" \
+  > "$PLAN_TMP/no-home-rest.conf"
+sed 's/^username=.*/username=root/' "$DISTRO/fixtures/install/plan.conf" \
+  > "$PLAN_TMP/root-user.conf"
+for bad_plan in no-home-rest root-user; do
+  if python3 "$DISTRO/check-install-plan.py" "$PLAN_TMP/$bad_plan.conf" >/dev/null 2>&1; then
+    err "install plan checker accepted $bad_plan plan"
+  fi
+done
 ln -s "$DISTRO/fixtures/install/plan.conf" "$PLAN_TMP/link.conf"
 mkfifo "$PLAN_TMP/fifo.conf"
 for bad_plan in "$PLAN_TMP/link.conf" "$PLAN_TMP/fifo.conf"; do
@@ -1958,6 +2020,8 @@ case "$(cat "$2")" in
   *manual*) echo 'verdict: manual intervention required: x' ;;
   *not-started*) echo 'verdict: not started: x' ;;
   *completed*) echo 'verdict: completed: x' ;;
+  *exit99*) exit 99 ;;
+  *exit0*) exit 0 ;;
   *) echo 'cannot read journal' >&2; exit 1 ;;
 esac
 STUB
@@ -2020,6 +2084,30 @@ esac
 case "$(iprobe "$IBASE persistence")" in
   CRABBY_INSTALL_FAIL:*persistence-param*) ;;
   *) err "install probe accepted the persistence param" ;;
+esac
+printf '/dev/vda2 / ext4 rw 0 0\noverlay / overlay rw 0 0\n' > "$IP_TMP/mounts-stacked"
+case "$(iprobe "$IBASE" "$IP_TMP/mounts-stacked")" in
+  CRABBY_INSTALL_FAIL:*root-fs:overlay*) ;;
+  *) err "install probe read first root mount, not effective overmount" ;;
+esac
+case "$(iprobe "boot=live \"persistence\" crabby.smoke=1 crabby.installprobe=install crabby.installtoken=tok-9")" in
+  CRABBY_INSTALL_FAIL:*persistence-param*) ;;
+  *) err "install probe ignored quoted persistence token" ;;
+esac
+FILLER=$(printf ' filler%.0s' $(seq 1 600))
+case "$(iprobe "boot=live crabby.smoke=1 crabby.installprobe=install crabby.installtoken=tok-9$FILLER persistence")" in
+  CRABBY_INSTALL_FAIL:*cmdline-ambiguous*) ;;
+  *) err "install probe dropped late persistence past token cap" ;;
+esac
+printf 'exit99 journal\n' > "$IP_TMP/root/var/lib/crabby-installer/install-journal.txt"
+case "$(iprobe "boot=live crabby.smoke=1 crabby.installprobe=recovery crabby.installtoken=tok-9 crabby.powerlossscenario=corrupt")" in
+  CRABBY_RECOVERY_FAIL:*corrupt-journal-rc:99*) ;;
+  *) err "recovery probe accepted installer exit 99 as corrupt" ;;
+esac
+printf 'exit0 journal\n' > "$IP_TMP/root/var/lib/crabby-installer/install-journal.txt"
+case "$(iprobe "boot=live crabby.smoke=1 crabby.installprobe=recovery crabby.installtoken=tok-9 crabby.powerlossscenario=corrupt")" in
+  CRABBY_RECOVERY_FAIL:*corrupt-journal-rc:0*) ;;
+  *) err "recovery probe accepted silent installer exit 0 as corrupt" ;;
 esac
 printf 'overlay / overlay rw 0 0\n' > "$IP_TMP/mounts-overlay"
 case "$(iprobe "$IBASE" "$IP_TMP/mounts-overlay")" in
@@ -2113,7 +2201,7 @@ grep -q -- '--security true' "$DISTRO/build-iso.sh" \
   || err "build-iso.sh does not enable the Debian security suite"
 UPDATE_CHECK="$CFG/includes.chroot/usr/local/bin/crabby-update-check"
 UC_TMP=$(mktemp -d)
-printf 'fixture-keyring\n' > "$UC_TMP/keyring.gpg"
+printf -- '-----BEGIN PGP PUBLIC KEY BLOCK-----\nfixture\n' > "$UC_TMP/keyring.gpg"
 sed "s|Signed-By: .*|Signed-By: $UC_TMP/keyring.gpg|" "$APT_SOURCES" > "$UC_TMP/shipped.sources"
 CRABBY_APT_SOURCES="$UC_TMP/shipped.sources" sh "$UPDATE_CHECK" --status \
   | grep -q 'debian base channel: configured' \
@@ -2210,6 +2298,22 @@ timeout 10 env CRABBY_APT_SOURCES="$UC_TMP/oversized.sources" sh "$UPDATE_CHECK"
 rc=$?
 set -e
 [ "$rc" = "3" ] || err "crabby-update-check oversized sources rc=$rc, want 3"
+# A foreign second URI must not hide behind a Debian first URI
+# (IFS=newline stanza loop word-split trap), Allow-Insecure is a
+# Trusted-equivalent bypass, and Signed-By must name a keyring.
+printf 'Types: deb\nURIs: http://deb.debian.org/debian http://evil.example/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/multi-uri.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/multi-uri.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check accepted foreign second URI"
+fi
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\nAllow-Insecure: yes\n' "$UC_TMP/keyring.gpg" > "$UC_TMP/allow-insecure.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/allow-insecure.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check accepted Allow-Insecure: yes"
+fi
+printf 'notakey\n' > "$UC_TMP/notakey.gpg"
+printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates trixie-security\nComponents: main\nSigned-By: %s\n' "$UC_TMP/notakey.gpg" > "$UC_TMP/bogus-keyring.sources"
+if CRABBY_APT_SOURCES="$UC_TMP/bogus-keyring.sources" sh "$UPDATE_CHECK" --status >/dev/null 2>&1; then
+  err "crabby-update-check accepted non-keyring Signed-By file"
+fi
 echo "update channel: Debian trixie+updates+security wired, Crabby channel honestly absent, apply refused"
 
 # --- update apply flow (crabby-update: plan/download/apply gated) ---
@@ -2326,6 +2430,30 @@ set -e
 [ "$rc" = "3" ] || err "crabby-update symlinked journal rc=$rc, want 3"
 grep -qx 'victim' "$UP_TMP/victim.txt" \
   || err "crabby-update journal symlink overwrote the victim"
+printf 'Inst --allow-unauthenticated [1] (2 Debian:13/stable [amd64])\n' > "$UP_TMP/sim.txt"
+set +e
+up_env CRABBY_SNAPSHOT_STATE=snapper sh "$UPDATE_TOOL" --plan >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update accepted option-shaped package name rc=$rc, want 3"
+printf 'Inst openssl [3.5.0-1] (3.5.1-1 Debian:13/stable [amd64])\n' > "$UP_TMP/sim.txt"
+mkdir -p "$UP_TMP/state-pins"
+printf 'victim\n' > "$UP_TMP/pins-victim.txt"
+ln -s "$UP_TMP/pins-victim.txt" "$UP_TMP/state-pins/downloaded-pins.txt"
+set +e
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=none CRABBY_UPDATE_STATE_DIR="$UP_TMP/state-pins" sh "$UPDATE_TOOL" --apply --i-understand-no-snapshot >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "3" ] || err "crabby-update symlinked pins rc=$rc, want 3"
+grep -qx 'victim' "$UP_TMP/pins-victim.txt" || err "crabby-update pins symlink overwrote victim"
+printf '#!/bin/sh\nexit 9\n' > "$UP_TMP/apt-fail"
+chmod +x "$UP_TMP/apt-fail"
+set +e
+up_env CRABBY_UID=0 CRABBY_SNAPSHOT_STATE=snapper CRABBY_UPDATE_STATE_DIR="$UP_TMP/state-dl" CRABBY_APT_GET="$UP_TMP/apt-fail" sh "$UPDATE_TOOL" --download >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" = "9" ] || err "crabby-update failing download rc=$rc, want 9"
+[ ! -e "$UP_TMP/state-dl/downloaded-pins.txt" ] || err "crabby-update recorded pins after failed download"
 rm -rf "$UP_TMP" "$UC_TMP"
 echo "update apply: plan/download/apply gated (downgrade/removal/unauthenticated/live/no-snapshot/no-kernel-fallback refused); status/rollback-plan/journal guarded"
 
