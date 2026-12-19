@@ -1243,6 +1243,80 @@ fn segment_grid(h: &Header) -> SegmentGrid {
     }
 }
 
+/// Aggregate decompressed-segment budget: tile padding is
+/// decompressed even where it falls outside the image, and
+/// offsets may repeat one small segment, so per-segment caps
+/// alone allow gigabytes of churn from a small file. Bound
+/// total expected segment bytes by a multiple of the image's
+/// own sample bytes — but floor the cap by one full segment
+/// (all planes of one tile/strip position): a small image in
+/// one large tile is a valid file whose single segment is
+/// mostly padding, and it must not be rejected for geometry
+/// the writer chose. Repetition past that one segment is
+/// what the budget exists to stop.
+fn aggregate_segment_cap(image_sample_bytes: u64, one_full_segment_bytes: u64) -> u64 {
+    image_sample_bytes
+        .saturating_mul(4)
+        .max(16 * 1024 * 1024)
+        .max(one_full_segment_bytes)
+}
+
+/// Expected decompressed size of one segment: (row_bytes,
+/// total_bytes, effective_rows). `None` when the segment is
+/// past [`MAX_SEGMENT_BYTES`]. Subsampled YCbCr stores block
+/// rows (vsub image rows per stored row); planar segments
+/// carry one plane's samples.
+fn segment_expected_bytes(
+    h: &Header,
+    seg_w: usize,
+    stored_rows: usize,
+    plane: usize,
+) -> Option<(u64, u64, usize)> {
+    let subsampled = h.photometric == 6 && h.ycbcr_subsampling != (1, 1);
+    let (hsub, vsub) = (
+        h.ycbcr_subsampling.0 as usize,
+        h.ycbcr_subsampling.1 as usize,
+    );
+    let eff_rows = if subsampled {
+        stored_rows.div_ceil(vsub)
+    } else {
+        stored_rows
+    };
+    let row_bits: u64 = if subsampled {
+        (seg_w.div_ceil(hsub) * (hsub * vsub + 2)) as u64 * h.bits[0] as u64
+    } else if h.planar == 2 {
+        seg_w as u64 * h.bits[plane] as u64
+    } else {
+        seg_w as u64 * h.bits.iter().map(|&b| b as u64).sum::<u64>()
+    };
+    let row_bytes = row_bits.div_ceil(8);
+    let expected = row_bytes
+        .checked_mul(eff_rows as u64)
+        .filter(|&n| n <= MAX_SEGMENT_BYTES)?;
+    Some((row_bytes, expected, eff_rows))
+}
+
+/// Decompressed bytes of one full segment position: a full
+/// tile (padding included) or a full first strip, summed
+/// over planes for planar layout. Zero when a segment is
+/// already past the per-segment cap (the decode loop names
+/// that error; the budget floor must not mask it).
+fn one_full_segment_bytes(h: &Header, grid: &SegmentGrid) -> u64 {
+    let stored_rows = if h.tile.is_some() {
+        grid.seg_h
+    } else {
+        grid.seg_h.min(h.height as usize)
+    };
+    let planes = if h.planar == 2 { h.spp } else { 1 };
+    (0..planes)
+        .map(|plane| {
+            segment_expected_bytes(h, grid.seg_w, stored_rows, plane)
+                .map(|(_, expected, _)| expected)
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
 /// YCbCr (photometric 6, 4:4:4) to RGB. Coefficients and
 /// reference black/white come from tags 529/532 (BT.601 and
 /// full-range defaults); the conversion is the TIFF-spec
@@ -1420,6 +1494,40 @@ fn decode_jpeg_segments(data: &[u8], h: &Header) -> Result<Image, String> {
     };
     if h.spp > color_channels {
         return Err("TIFF JPEG compression with extra (alpha) samples is not supported".into());
+    }
+    // Same aggregate budget as the sample pipeline: JPEG
+    // tiles are decoded at full tile geometry, padding
+    // included, and offsets may repeat one segment, so a
+    // small image with many tall tiles is the same
+    // decompression bomb in compression 7. Checked up
+    // front, before any segment is decoded. (8-bit samples
+    // only here, so sample bytes = w*ht*spp; one full
+    // segment floors the cap for the valid large-tile case.
+    // Strips partition the image rows, so they never trip it.)
+    let one_segment = (grid.seg_w as u64)
+        .saturating_mul(if h.tile.is_some() {
+            grid.seg_h
+        } else {
+            grid.seg_h.min(ht)
+        } as u64)
+        .saturating_mul(color_channels as u64);
+    let aggregate_cap = aggregate_segment_cap(w as u64 * ht as u64 * h.spp as u64, one_segment);
+    let mut aggregate_expected: u64 = 0;
+    for seg in 0..grid.total {
+        let y0 = (seg / grid.across) * grid.seg_h;
+        let stored_rows = if h.tile.is_some() {
+            grid.seg_h
+        } else {
+            grid.seg_h.min(ht - y0)
+        };
+        aggregate_expected = aggregate_expected.saturating_add(
+            (grid.seg_w as u64)
+                .saturating_mul(stored_rows as u64)
+                .saturating_mul(color_channels as u64),
+        );
+        if aggregate_expected > aggregate_cap {
+            return Err("TIFF aggregate segment size exceeds the decode budget".into());
+        }
     }
     let mut pixels = vec![0xff00_0000u32; w * ht];
     for seg in 0..grid.total {
@@ -1695,11 +1803,21 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         5 => 4,
         _ => unreachable!(),
     };
-    if !h.extra_samples.is_empty() && h.extra_samples.len() != h.spp - color_channels {
+    // checked_sub: the photometric guards above already
+    // require spp >= color_channels for every supported
+    // photometric, but the subtraction must stay panic-free
+    // even if a future photometric slips past them.
+    let extra_count = h.spp.checked_sub(color_channels).ok_or_else(|| {
+        format!(
+            "TIFF {} image has {} samples, fewer than its {color_channels} colour channels",
+            photometric_name(h.photometric),
+            h.spp
+        )
+    })?;
+    if !h.extra_samples.is_empty() && h.extra_samples.len() != extra_count {
         return Err(format!(
-            "TIFF ExtraSamples has {} values for {} extra sample(s)",
-            h.extra_samples.len(),
-            h.spp - color_channels
+            "TIFF ExtraSamples has {} values for {extra_count} extra sample(s)",
+            h.extra_samples.len()
         ));
     }
     if h.photometric == 3 && h.sample_format[0] != 1 {
@@ -1754,16 +1872,15 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         ));
     }
 
-    // Aggregate decompressed-segment budget: tile padding
-    // is decompressed even where it falls outside the
-    // image, and offsets may repeat one small segment, so
-    // per-segment caps alone allow gigabytes of churn from
-    // a small file. Bound total expected segment bytes by
-    // a multiple of the image's own sample bytes.
+    // Aggregate decompressed-segment budget (see
+    // aggregate_segment_cap): bounded by a multiple of the
+    // image's own sample bytes, floored by one full segment
+    // so a valid small image in one large tile decodes.
     let max_bps = h.bits.iter().max().copied().unwrap_or(8).div_ceil(8) as u64;
-    let aggregate_cap = (w as u64 * ht as u64 * spp as u64 * max_bps)
-        .saturating_mul(4)
-        .max(16 * 1024 * 1024);
+    let aggregate_cap = aggregate_segment_cap(
+        w as u64 * ht as u64 * spp as u64 * max_bps,
+        one_full_segment_bytes(&h, &grid),
+    );
     let mut aggregate_expected: u64 = 0;
     for seg in 0..total_segments {
         let plane = seg / per_plane;
@@ -1791,22 +1908,7 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             h.ycbcr_subsampling.0 as usize,
             h.ycbcr_subsampling.1 as usize,
         );
-        let eff_rows = if subsampled {
-            stored_rows.div_ceil(vsub)
-        } else {
-            stored_rows
-        };
-        let row_bits: u64 = if subsampled {
-            (seg_w.div_ceil(hsub) * (hsub * vsub + 2)) as u64 * h.bits[0] as u64
-        } else if h.planar == 2 {
-            seg_w as u64 * h.bits[plane] as u64
-        } else {
-            seg_w as u64 * h.bits.iter().map(|&b| b as u64).sum::<u64>()
-        };
-        let row_bytes = row_bits.div_ceil(8);
-        let expected = row_bytes
-            .checked_mul(eff_rows as u64)
-            .filter(|&n| n <= MAX_SEGMENT_BYTES)
+        let (row_bytes, expected, eff_rows) = segment_expected_bytes(&h, seg_w, stored_rows, plane)
             .ok_or("TIFF segment is too large to decode")?;
         aggregate_expected = aggregate_expected.saturating_add(expected);
         if aggregate_expected > aggregate_cap {
@@ -3577,5 +3679,114 @@ mod proof_tests3 {
             err.contains("aggregate") || err.contains("segment"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn aggregate_cap_floored_by_one_full_segment() {
+        // 100x100 RGB8 in one 4096x4096 tile: expected
+        // segment bytes 48 MiB, image sample bytes 30_000.
+        // The 16 MiB floor alone rejected this valid file.
+        let one_segment = 4096u64 * 4096 * 3;
+        assert_eq!(one_segment, 48 * 1024 * 1024);
+        assert_eq!(
+            aggregate_segment_cap(100 * 100 * 3, one_segment),
+            one_segment
+        );
+        // Repetition is still bounded: the bomb geometry's
+        // cap stays at the 16 MiB floor, not 1000 segments.
+        assert_eq!(
+            aggregate_segment_cap(16000 * 64, 16 * 65536),
+            16 * 1024 * 1024
+        );
+        // Large images keep the 4x-image bound.
+        assert_eq!(aggregate_segment_cap(10_000_000, 1), 40_000_000);
+    }
+
+    #[test]
+    fn large_tile_small_image_decodes() {
+        // The valid case above end to end: PackBits keeps
+        // the fixture small while the one tile decompresses
+        // to 48 MiB of padding around a 100x100 image.
+        let expected = 4096usize * 4096 * 3;
+        let mut segment = Vec::new();
+        for _ in 0..expected / 128 {
+            segment.extend([0x81, 0x2a]); // PackBits run of 128
+        }
+        let data = build(
+            true,
+            vec![
+                (258, vec![8, 8, 8]),
+                (259, vec![32773]),
+                (262, vec![2]),
+                (277, vec![3]),
+                (284, vec![1]),
+            ],
+            vec![
+                (256, vec![100]),
+                (257, vec![100]),
+                (322, vec![4096]),
+                (323, vec![4096]),
+            ],
+            &[&segment],
+            true,
+        );
+        let img = decode_tiff(&data).unwrap();
+        assert_eq!((img.width, img.height), (100, 100));
+        assert!(img.pixels.iter().all(|&p| p == 0xff2a_2a2a));
+    }
+
+    #[test]
+    fn jpeg_segment_tile_padding_work_capped() {
+        // Same bomb geometry as aggregate_tile_padding_work_
+        // capped (16000x64 gray, 1000 tiles of 16x65536,
+        // ~1 Gpx of padding) under compression 7: the
+        // budget must reject it before any segment decodes,
+        // so the dummy segment bytes never reach the JPEG
+        // decoder and the error names the budget.
+        let dummy: &[u8] = &[0xff, 0xd8, 0xff, 0xd9];
+        let segments: Vec<&[u8]> = vec![dummy; 1000];
+        let data = build(
+            true,
+            vec![
+                (258, vec![8]),
+                (259, vec![7]),
+                (262, vec![1]),
+                (277, vec![1]),
+                (284, vec![1]),
+            ],
+            vec![
+                (256, vec![16000]),
+                (257, vec![64]),
+                (322, vec![16]),
+                (323, vec![65536]),
+            ],
+            &segments,
+            true,
+        );
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(err.contains("aggregate"), "{err}");
+    }
+
+    #[test]
+    fn extra_samples_with_too_few_colour_samples_named_not_panic() {
+        // Photometric RGB (2) with spp=1 and ExtraSamples=[0]:
+        // spp - color_channels would underflow if it were
+        // reached; the named error must come first.
+        let data = build(
+            true,
+            vec![
+                (258, vec![8]),
+                (259, vec![1]),
+                (262, vec![2]),
+                (277, vec![1]),
+                (284, vec![1]),
+                (338, vec![0]),
+            ],
+            vec![(256, vec![1]), (257, vec![1]), (278, vec![1])],
+            &[&[9]],
+            false,
+        );
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(err.contains("fewer than 3"), "{err}");
     }
 }

@@ -1056,6 +1056,20 @@ struct TiffAudit<'a> {
     big: bool,
 }
 
+/// End offset of an IFD's entry array, checked throughout:
+/// the count is capped at 512 before this is called today,
+/// but the multiplication must not rely on that cap (or on
+/// usize width) to stay panic-/wrap-free.
+fn ifd_entries_end(
+    at: usize,
+    header_size: usize,
+    count: usize,
+    entry_size: usize,
+) -> Option<usize> {
+    at.checked_add(header_size)?
+        .checked_add(count.checked_mul(entry_size)?)
+}
+
 impl TiffAudit<'_> {
     fn u16(&self, at: usize) -> Option<u16> {
         let b = self.data.get(at..at.checked_add(2)?)?;
@@ -1147,10 +1161,7 @@ impl TiffAudit<'_> {
                 }
             }
         };
-        let Some(entries_end) = at
-            .checked_add(header_size)
-            .and_then(|v| v.checked_add(count * entry_size))
-        else {
+        let Some(entries_end) = ifd_entries_end(at, header_size, count, entry_size) else {
             report.error("tiff-ifd-truncated", format!("IFD at {at} is truncated"));
             return (0, sub_ifds);
         };
@@ -3065,6 +3076,30 @@ mod proof_tests {
         data.extend(0u64.to_le_bytes()); // zero entries
         data.extend((u64::MAX - 3).to_le_bytes()); // next IFD
         let report = audit_image(&data);
+        assert!(report.error_count() > 0, "{report:?}");
+    }
+
+    #[test]
+    fn ifd_entries_end_checked_mul() {
+        // Normal classic and BigTIFF geometries.
+        assert_eq!(ifd_entries_end(8, 2, 10, 12), Some(130));
+        assert_eq!(ifd_entries_end(16, 8, 10, 20), Some(224));
+        assert_eq!(ifd_entries_end(8, 2, 0, 12), Some(10));
+        // count * entry_size overflow is None, never a wrap
+        // to a small in-file end (the count cap at the call
+        // site makes this unreachable today; the arithmetic
+        // must not depend on that).
+        assert_eq!(ifd_entries_end(8, 2, usize::MAX, 12), None);
+        assert_eq!(ifd_entries_end(usize::MAX - 4, 8, 1, 20), None);
+        // And a forged huge entry count is an audit error,
+        // not a panic, end to end.
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(42u16.to_le_bytes());
+        data.extend(8u32.to_le_bytes());
+        data.extend(0xFFFFu16.to_le_bytes()); // entry count
+        data.extend([0u8; 64]);
+        let report = audit_tiff(&data);
         assert!(report.error_count() > 0, "{report:?}");
     }
 }
