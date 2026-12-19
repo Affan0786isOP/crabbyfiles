@@ -1040,31 +1040,44 @@ fn device_link_shape(parts: &[&str]) -> bool {
 }
 
 /// Write one validated sysfs target: re-check the component
-/// chain (swap window since preflight), then open with
-/// O_NOFOLLOW where available and confirm a regular file
-/// before writing.
+/// chain (swap window since preflight), then open guarded
+/// (see [`open_sysfs_target`]) and write.
 fn write_sysfs_target(root: &Path, rel: &str, target: &Path, payload: &str) -> Result<(), String> {
     use std::io::Write;
     check_sysfs_target(root, rel)?;
+    let mut file = open_sysfs_target(target)?;
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("write {} failed: {e}", target.display()))
+}
+
+/// Open a checked sysfs target for writing. The component
+/// check and this open are separate steps, so the final
+/// component can be swapped in between: the open itself is
+/// O_NOFOLLOW|O_NONBLOCK on Unix, so a swapped-in symlink
+/// refuses (ELOOP) and a swapped-in fifo refuses (ENXIO)
+/// instead of blocking the executor forever before the
+/// regular-file re-check could run — the same shape as
+/// `textfmt::open_store_file`. O_NONBLOCK is a no-op for
+/// regular files and sysfs attributes.
+fn open_sysfs_target(target: &Path) -> Result<std::fs::File, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(target_os = "linux")]
-        const O_NOFOLLOW: i32 = 0o400000;
+        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
         #[cfg(not(target_os = "linux"))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        opts.custom_flags(O_NOFOLLOW);
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        opts.custom_flags(FLAGS);
     }
-    let mut file = opts
+    let file = opts
         .open(target)
         .map_err(|e| format!("write {} failed: {e}", target.display()))?;
     if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(format!("sysfs target {} is not a file", target.display()));
     }
-    file.write_all(payload.as_bytes())
-        .map_err(|e| format!("write {} failed: {e}", target.display()))
+    Ok(file)
 }
 
 /// Re-validate one planned step against the executor allowlist.
@@ -1831,6 +1844,33 @@ mod tests {
         ] {
             assert!(parse_prepared_state(bad).is_err(), "{bad:?}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The component check and the open are separate steps, so
+    /// the final component can be swapped in between: a fifo
+    /// must refuse at open, never block the (privileged)
+    /// executor, and a symlink must refuse, victim intact.
+    #[cfg(unix)]
+    #[test]
+    fn sysfs_open_refuses_fifo_and_symlink_swap() {
+        let root = fixture_dir("vfio-open-swap");
+        let fifo = root.join("driver_override");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(open_sysfs_target(&fifo).is_err());
+        std::fs::remove_file(&fifo).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = root.join("bind");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(open_sysfs_target(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        // A plain regular file still opens.
+        assert!(open_sysfs_target(&victim).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
