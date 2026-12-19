@@ -37,12 +37,21 @@
 //!   every sink error is returned to the caller. After a failed
 //!   append the handle is poisoned: further appends error until
 //!   the log is reopened and re-verified.
+//! - **Streaming verification.** Opening and verifying scan the
+//!   segment line by line in bounded memory (one capped stored
+//!   line plus O(1) chain state), never reading the whole log or
+//!   anchor into memory. Non-regular log/anchor paths (FIFO,
+//!   device, directory) are refused without blocking, an
+//!   oversized stored line or anchor is refused whole, and
+//!   [`verify_file_with_limit`] additionally caps total bytes
+//!   for callers with a size policy. Nothing is ever accepted
+//!   from a partial scan.
 //! - **Rotation.** Past `max_bytes` the log is archived by rename
 //!   and a new segment starts whose first entry (`audit.rotate`)
 //!   links back to the prior head hash; `seq` continues.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::crypto::Sha256;
@@ -78,6 +87,17 @@ pub const MAX_ANCHOR_RECOVERY_LAG: u64 = 1;
 /// most 6 (`\u00XX`), so no genuine torn line approaches this.
 /// A longer unparseable tail is foreign bytes, not a crash.
 const MAX_TORN_TAIL_BYTES: u64 = 32 * 1024;
+/// Largest single stored line (including its newline) the
+/// streaming scan will hold. Stored fields are capped above
+/// (2,624 bytes total) and JSON escaping expands a byte to at
+/// most 6, so a genuine line stays under ~17 KiB; a longer
+/// line is foreign bytes, refused whole from a bounded buffer
+/// rather than read entire. Matches the audit-export line cap.
+pub const MAX_STORED_LINE_BYTES: usize = 64 * 1024;
+/// Largest anchor file accepted. The anchor is one tiny JSON
+/// object (~110 bytes); anything larger is planted or corrupt
+/// and is refused by bound, never read whole.
+pub const MAX_ANCHOR_BYTES: u64 = 4096;
 
 /// Tunables for [`PersistentAuditLog::open`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,52 +606,153 @@ fn parse_anchor(text: &str) -> Option<Anchor> {
     })
 }
 
-/// Outcome of scanning raw log bytes.
+/// Outcome of streaming a log segment. O(1) in the segment
+/// size: only the first entry's genesis facts, the head, and
+/// (when the caller named an anchor seq before scanning) the
+/// hash of the entry the anchor names are retained. The
+/// entries themselves are chain-verified as they pass and
+/// then dropped, so verifying a segment never holds it, or
+/// its parsed entries, in memory.
 struct Scan {
-    entries: Vec<StoredEntry>,
+    /// Complete, chain-verified entries seen.
+    entries: u64,
+    first_seq: u64,
+    first_is_rotate: bool,
+    first_prev_hash: [u8; 32],
+    head_seq: u64,
+    head: [u8; 32],
+    /// Hash of the entry at the anchor seq the caller asked
+    /// about, if that entry is in this segment.
+    anchor_entry_hash: Option<[u8; 32]>,
     /// Bytes covered by complete, newline-terminated lines.
     complete_bytes: u64,
+    /// Total bytes read, torn tail included.
+    total_bytes: u64,
     /// A trailing partial/unparseable chunk follows the complete
     /// lines (torn write or tampering; the anchor decides which).
     torn_tail: bool,
-    /// Bytes in that trailing chunk (`bytes.len() - complete_bytes`
-    /// when `torn_tail`, else 0).
+    /// Bytes in that trailing chunk when `torn_tail`, else 0.
     torn_bytes: u64,
 }
 
-/// Parse and chain-verify raw log bytes. A trailing chunk that is
-/// not a complete newline-terminated parseable line is reported as
-/// a torn tail rather than corruption; every complete line must
-/// parse and chain correctly.
-fn scan_log(bytes: &[u8]) -> AuditResult<Scan> {
-    let mut entries: Vec<StoredEntry> = Vec::new();
-    let mut offset = 0usize;
-    let mut torn_tail = false;
-    while offset < bytes.len() {
-        let Some(nl) = bytes[offset..].iter().position(|&b| b == b'\n') else {
-            torn_tail = true;
+impl Scan {
+    fn is_empty(&self) -> bool {
+        self.entries == 0
+    }
+}
+
+/// Stream-parse and chain-verify a log segment from `reader`
+/// in bounded memory: one stored line (capped at
+/// [`MAX_STORED_LINE_BYTES`], cap+1 proof) plus O(1) chain
+/// state, however large the segment. A trailing chunk that is
+/// not a complete newline-terminated parseable line is
+/// reported as a torn tail rather than corruption; every
+/// complete line must parse and chain correctly. An oversized
+/// stored line is corruption outright: no genuine torn append
+/// (a prefix of one capped line) or complete entry approaches
+/// the cap, so refusing it whole cannot discard a crash tail
+/// open could have recovered. `max_total_bytes`, when set, is
+/// proven from bytes actually read, so a file that grows past
+/// the limit mid-scan is refused, never partially accepted.
+fn scan_reader(
+    reader: impl Read,
+    anchor_seq: Option<u64>,
+    max_total_bytes: Option<u64>,
+) -> AuditResult<Scan> {
+    let mut reader = BufReader::with_capacity(8 * 1024, reader);
+    let mut scan = Scan {
+        entries: 0,
+        first_seq: 0,
+        first_is_rotate: false,
+        first_prev_hash: [0u8; 32],
+        head_seq: 0,
+        head: [0u8; 32],
+        anchor_entry_hash: None,
+        complete_bytes: 0,
+        total_bytes: 0,
+        torn_tail: false,
+        torn_bytes: 0,
+    };
+    let mut prev: Option<(u64, [u8; 32])> = None;
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        // cap+1: read at most one byte past the stored-line
+        // limit so an oversized line is proven from bytes
+        // actually read without ever holding it whole.
+        let read = (&mut reader)
+            .take((MAX_STORED_LINE_BYTES as u64).saturating_add(1))
+            .read_until(b'\n', &mut line)
+            .map_err(io_err("read audit log"))?;
+        if read == 0 {
             break;
-        };
-        let line = &bytes[offset..offset + nl];
-        let is_last_chunk = offset + nl + 1 == bytes.len();
-        let parsed = std::str::from_utf8(line).ok().and_then(parse_entry_line);
+        }
+        scan.total_bytes += read as u64;
+        if let Some(limit) = max_total_bytes {
+            if scan.total_bytes > limit {
+                return Err(AuditError::Corrupt {
+                    seq: (scan.entries > 0).then_some(scan.head_seq + 1),
+                    reason: format!(
+                        "audit log exceeds the {limit}-byte verification limit; \
+                         refusing it whole rather than accepting a partial trail"
+                    ),
+                });
+            }
+        }
+        if line.len() > MAX_STORED_LINE_BYTES {
+            return Err(AuditError::Corrupt {
+                seq: (scan.entries > 0).then_some(scan.head_seq + 1),
+                reason: format!(
+                    "stored line exceeds the {MAX_STORED_LINE_BYTES}-byte \
+                     stored-line limit; refusing it whole rather than \
+                     reading it entire or accepting a partial trail"
+                ),
+            });
+        }
+        if !line.ends_with(b"\n") {
+            // No newline within the cap means EOF: a trailing
+            // partial chunk, torn even if it happens to parse.
+            scan.torn_tail = true;
+            scan.torn_bytes = read as u64;
+            break;
+        }
+        let parsed = std::str::from_utf8(&line[..line.len() - 1])
+            .ok()
+            .and_then(parse_entry_line);
         match parsed {
             Some(entry) => {
-                verify_chain_link(&entries, &entry)?;
-                entries.push(entry);
-                offset += nl + 1;
-            }
-            None if is_last_chunk => {
-                // Complete-looking line that does not parse, at the
-                // very tail: could be a torn write that happened to
-                // include the newline, or tampering. The anchor
-                // check in the caller distinguishes them.
-                torn_tail = true;
-                break;
+                verify_chain_link(prev, &entry)?;
+                if scan.entries == 0 {
+                    scan.first_seq = entry.seq;
+                    scan.first_is_rotate = entry.action == ROTATE_ACTION;
+                    scan.first_prev_hash = entry.prev_hash;
+                }
+                if anchor_seq == Some(entry.seq) {
+                    scan.anchor_entry_hash = Some(entry.hash);
+                }
+                prev = Some((entry.seq, entry.hash));
+                scan.entries += 1;
+                scan.head_seq = entry.seq;
+                scan.head = entry.hash;
+                scan.complete_bytes = scan.total_bytes;
             }
             None => {
+                // Complete-looking line that does not parse.
+                // At the very tail it could be a torn write that
+                // happened to include the newline, or tampering;
+                // the anchor check in the caller distinguishes
+                // them. Anywhere else it is corruption.
+                let at_eof = reader
+                    .fill_buf()
+                    .map_err(io_err("read audit log"))?
+                    .is_empty();
+                if at_eof {
+                    scan.torn_tail = true;
+                    scan.torn_bytes = read as u64;
+                    break;
+                }
                 return Err(AuditError::Corrupt {
-                    seq: entries.last().map(|e| e.seq + 1),
+                    seq: (scan.entries > 0).then_some(scan.head_seq + 1),
                     reason: "unparseable entry (edited, or a legacy pre-chain audit line; \
                              move the old file aside to start a chained log)"
                         .to_string(),
@@ -639,26 +760,17 @@ fn scan_log(bytes: &[u8]) -> AuditResult<Scan> {
             }
         }
     }
-    Ok(Scan {
-        entries,
-        complete_bytes: offset as u64,
-        torn_tail,
-        torn_bytes: if torn_tail {
-            (bytes.len() - offset) as u64
-        } else {
-            0
-        },
-    })
+    Ok(scan)
 }
 
 /// Check one entry against its predecessor (or the segment genesis
 /// rules for the first entry).
-fn verify_chain_link(prev: &[StoredEntry], entry: &StoredEntry) -> AuditResult<()> {
+fn verify_chain_link(prev: Option<(u64, [u8; 32])>, entry: &StoredEntry) -> AuditResult<()> {
     let corrupt = |reason: &str| AuditError::Corrupt {
         seq: Some(entry.seq),
         reason: reason.to_string(),
     };
-    match prev.last() {
+    match prev {
         None => {
             if entry.action == ROTATE_ACTION {
                 // Rotated segment: prev_hash links to the prior
@@ -673,15 +785,15 @@ fn verify_chain_link(prev: &[StoredEntry], entry: &StoredEntry) -> AuditResult<(
                 ));
             }
         }
-        Some(p) => {
-            if entry.seq != p.seq + 1 {
+        Some((prev_seq, prev_hash)) => {
+            if entry.seq != prev_seq + 1 {
                 return Err(corrupt(&format!(
                     "sequence discontinuity: expected {}, found {} (entry deleted or reordered)",
-                    p.seq + 1,
+                    prev_seq + 1,
                     entry.seq
                 )));
             }
-            if entry.prev_hash != p.hash {
+            if entry.prev_hash != prev_hash {
                 return Err(corrupt(
                     "prev_hash does not match predecessor (entry edited, deleted, or reordered)",
                 ));
@@ -704,22 +816,13 @@ fn verify_chain_link(prev: &[StoredEntry], entry: &StoredEntry) -> AuditResult<(
     Ok(())
 }
 
-fn report_of(entries: &[StoredEntry]) -> VerifyReport {
-    match (entries.first(), entries.last()) {
-        (Some(first), Some(last)) => VerifyReport {
-            entries: entries.len() as u64,
-            first_seq: first.seq,
-            head_seq: last.seq,
-            head: last.hash,
-            rotated_segment: first.action == ROTATE_ACTION,
-        },
-        _ => VerifyReport {
-            entries: 0,
-            first_seq: 0,
-            head_seq: 0,
-            head: [0u8; 32],
-            rotated_segment: false,
-        },
+fn report_of(scan: &Scan) -> VerifyReport {
+    VerifyReport {
+        entries: scan.entries,
+        first_seq: scan.first_seq,
+        head_seq: scan.head_seq,
+        head: scan.head,
+        rotated_segment: scan.first_is_rotate,
     }
 }
 
@@ -728,13 +831,11 @@ fn report_of(entries: &[StoredEntry]) -> VerifyReport {
 /// recovery and is bounded by [`MAX_ANCHOR_RECOVERY_LAG`]:
 /// strict verification requires exact agreement, and recovery
 /// may re-anchor at most the one entry a crash between log
-/// fsync and anchor rename can leave unanchored.
-fn check_anchor(
-    entries: &[StoredEntry],
-    anchor: &Anchor,
-    allow_anchor_behind: bool,
-) -> AuditResult<()> {
-    let head_seq = entries.last().map(|e| e.seq).unwrap_or(0);
+/// fsync and anchor rename can leave unanchored. The scan
+/// must have been told the anchor seq so it retained that
+/// entry's hash (see [`scan_reader`]).
+fn check_anchor(scan: &Scan, anchor: &Anchor, allow_anchor_behind: bool) -> AuditResult<()> {
+    let head_seq = scan.head_seq;
     if anchor.seq > head_seq {
         return Err(AuditError::Truncated {
             anchor_seq: anchor.seq,
@@ -774,26 +875,25 @@ fn check_anchor(
     // Rotation crash window: the new segment is in place but the
     // anchor still names the prior segment's head, which the
     // rotation genesis commits to via prev_hash.
-    if let Some(first) = entries.first() {
-        if first.action == ROTATE_ACTION
-            && first.seq == anchor.seq + 1
-            && first.prev_hash == anchor.head
-        {
-            if allow_anchor_behind {
-                return Ok(());
-            }
-            return Err(AuditError::AnchorMismatch {
-                reason: format!(
-                    "anchor is behind the log (anchor seq {}, log seq {}):                      crash during rotation anchoring",
-                    anchor.seq, head_seq
-                ),
-            });
+    if scan.first_is_rotate
+        && scan.first_seq == anchor.seq + 1
+        && scan.first_prev_hash == anchor.head
+    {
+        if allow_anchor_behind {
+            return Ok(());
         }
+        return Err(AuditError::AnchorMismatch {
+            reason: format!(
+                "anchor is behind the log (anchor seq {}, log seq {}): \
+                 crash during rotation anchoring",
+                anchor.seq, head_seq
+            ),
+        });
     }
     // Otherwise the entry the anchor names must be present in this
     // segment with that hash.
-    match entries.iter().find(|e| e.seq == anchor.seq) {
-        Some(e) if e.hash == anchor.head => {}
+    match scan.anchor_entry_hash {
+        Some(hash) if hash == anchor.head => {}
         Some(_) => {
             return Err(AuditError::AnchorMismatch {
                 reason: format!("anchor head does not match log entry at seq {}", anchor.seq),
@@ -803,9 +903,7 @@ fn check_anchor(
             return Err(AuditError::AnchorMismatch {
                 reason: format!(
                     "anchor names seq {} which is not in this segment ({}..={})",
-                    anchor.seq,
-                    entries.first().map(|e| e.seq).unwrap_or(0),
-                    head_seq
+                    anchor.seq, scan.first_seq, head_seq
                 ),
             });
         }
@@ -844,11 +942,22 @@ fn lock_path_for(log_path: &Path) -> PathBuf {
 fn acquire_lock_file(log_path: &Path) -> AuditResult<File> {
     let lock_path = lock_path_for(log_path);
     refuse_symlink(&lock_path)?;
+    refuse_non_regular(&lock_path, "audit lock")?;
     let mut opts = secure_options();
     opts.read(true).write(true).create(true);
     let file = opts
         .open(&lock_path)
         .map_err(io_err(format!("open audit lock {}", lock_path.display())))?;
+    // Re-check on the opened handle: a FIFO swapped in after
+    // the pre-check opened without blocking (O_NONBLOCK) and
+    // must be refused here, not locked or read.
+    if !file
+        .metadata()
+        .map_err(io_err(format!("stat {}", lock_path.display())))?
+        .is_file()
+    {
+        return Err(not_regular(&lock_path, "audit lock"));
+    }
     lock_exclusive(&file, log_path)?;
     Ok(file)
 }
@@ -871,6 +980,61 @@ fn refuse_symlink(path: &Path) -> AuditResult<()> {
     }
 }
 
+fn not_regular(path: &Path, what: &str) -> AuditError {
+    AuditError::Io {
+        context: format!("{what} {} is not a regular file, refusing", path.display()),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+    }
+}
+
+/// Refuse if `path` exists and is not a regular file (FIFO,
+/// device, directory, socket). Missing is fine; symlinks are
+/// [`refuse_symlink`]'s job and also fail this check, so call
+/// that first where the distinction matters. Opening a FIFO
+/// for read would otherwise block until a writer appears.
+fn refuse_non_regular(path: &Path, what: &str) -> AuditResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Err(not_regular(path, what)),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(format!("stat {}", path.display()))(e)),
+    }
+}
+
+/// Open `path` read-only as a regular file, refusing symlinks
+/// and non-regular files without ever blocking on one:
+/// metadata pre-check, then `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// (via [`secure_options`]) closes the check-then-open race
+/// for the final component, then an fstat re-check on the
+/// opened handle. On Windows there is no std equivalent for
+/// the flags, so the pre-check plus fstat is the documented
+/// best effort, as elsewhere in this module.
+fn open_regular_readonly(path: &Path, what: &str) -> AuditResult<File> {
+    refuse_symlink(path)?;
+    refuse_non_regular(path, what)?;
+    let mut opts = secure_options();
+    opts.read(true);
+    let file = opts.open(path).map_err(|e| {
+        // A symlink swapped in after the pre-check fails the
+        // O_NOFOLLOW open; report it as the refusal it is.
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            AuditError::SymlinkRefused {
+                path: path.to_path_buf(),
+            }
+        } else {
+            io_err(format!("read {}", path.display()))(e)
+        }
+    })?;
+    if !file
+        .metadata()
+        .map_err(io_err(format!("stat {}", path.display())))?
+        .is_file()
+    {
+        return Err(not_regular(path, what));
+    }
+    Ok(file)
+}
+
 /// Take the advisory exclusive lock, mapping contention to
 /// [`AuditError::Locked`].
 fn lock_exclusive(file: &File, path: &Path) -> AuditResult<()> {
@@ -889,10 +1053,15 @@ fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-/// OpenOptions with `0600` creation mode and `O_NOFOLLOW` on Unix.
-/// The no-follow flag closes the check-then-open race for the final
-/// component; on Windows there is no std equivalent, so the
-/// `refuse_symlink` pre-check is the (documented) best effort.
+/// OpenOptions with `0600` creation mode and
+/// `O_NOFOLLOW | O_NONBLOCK` on Unix. The no-follow flag
+/// closes the check-then-open race for the final component;
+/// the non-block flag means a FIFO swapped in after a
+/// pre-check opens (or fails) immediately instead of hanging
+/// the caller, and the fstat re-check then refuses it. Both
+/// are inert on regular files. On Windows there is no std
+/// equivalent, so the `refuse_symlink` / `refuse_non_regular`
+/// pre-checks are the (documented) best effort.
 fn secure_options() -> OpenOptions {
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
@@ -900,7 +1069,7 @@ fn secure_options() -> OpenOptions {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        opts.custom_flags(0o400000); // O_NOFOLLOW
+        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -909,7 +1078,7 @@ fn secure_options() -> OpenOptions {
             target_os = "openbsd",
             target_os = "dragonfly"
         ))]
-        opts.custom_flags(0x0100); // O_NOFOLLOW
+        opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
     }
     opts
 }
@@ -960,6 +1129,9 @@ fn parent_dir(path: &Path) -> AuditResult<PathBuf> {
 /// the clearer signal that something planted it).
 fn write_anchor(anchor_path: &Path, anchor: &Anchor, fsync: bool) -> AuditResult<()> {
     refuse_symlink(anchor_path)?;
+    // Rename would silently replace a planted FIFO/device;
+    // refuse it as the signal it is, like a symlinked anchor.
+    refuse_non_regular(anchor_path, "audit anchor")?;
     let dir = parent_dir(anchor_path)?;
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = dir.join(format!(
@@ -997,17 +1169,68 @@ fn write_anchor(anchor_path: &Path, anchor: &Anchor, fsync: bool) -> AuditResult
     Ok(())
 }
 
+/// Read and parse the anchor, bounded: regular file only
+/// (never a symlink, FIFO, device, or directory, and never
+/// blocking on one) and at most [`MAX_ANCHOR_BYTES`], checked
+/// from metadata and again from bytes actually read, so a
+/// planted huge or swapped-in anchor is refused rather than
+/// read whole. Missing is `None`; the caller decides whether
+/// the segment may legitimately have no anchor.
 fn read_anchor(anchor_path: &Path) -> AuditResult<Option<Anchor>> {
     refuse_symlink(anchor_path)?;
-    match fs::read_to_string(anchor_path) {
-        Ok(text) => match parse_anchor(&text) {
-            Some(a) => Ok(Some(a)),
-            None => Err(AuditError::AnchorMismatch {
-                reason: format!("anchor file is malformed: {}", anchor_path.display()),
-            }),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_err(format!("read anchor {}", anchor_path.display()))(e)),
+    match fs::symlink_metadata(anchor_path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(AuditError::AnchorMismatch {
+                reason: format!(
+                    "anchor {} is not a regular file, refusing",
+                    anchor_path.display()
+                ),
+            });
+        }
+        Ok(meta) if meta.len() > MAX_ANCHOR_BYTES => {
+            return Err(AuditError::AnchorMismatch {
+                reason: format!(
+                    "anchor {} is {} bytes, exceeds the {MAX_ANCHOR_BYTES}-byte \
+                     limit for an anchor, refusing",
+                    anchor_path.display(),
+                    meta.len()
+                ),
+            });
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(format!("stat {}", anchor_path.display()))(e)),
+    }
+    let file = match open_regular_readonly(anchor_path, "audit anchor") {
+        Ok(f) => f,
+        // Deleted between the metadata check and the open:
+        // same as missing, the caller decides.
+        Err(AuditError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut raw = Vec::new();
+    file.take(MAX_ANCHOR_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(io_err(format!("read anchor {}", anchor_path.display())))?;
+    if raw.len() as u64 > MAX_ANCHOR_BYTES {
+        return Err(AuditError::AnchorMismatch {
+            reason: format!(
+                "anchor {} exceeds the {MAX_ANCHOR_BYTES}-byte limit for an \
+                 anchor, refusing",
+                anchor_path.display()
+            ),
+        });
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| AuditError::AnchorMismatch {
+        reason: format!("anchor file is malformed: {}", anchor_path.display()),
+    })?;
+    match parse_anchor(text) {
+        Some(a) => Ok(Some(a)),
+        None => Err(AuditError::AnchorMismatch {
+            reason: format!("anchor file is malformed: {}", anchor_path.display()),
+        }),
     }
 }
 
@@ -1068,6 +1291,7 @@ impl PersistentAuditLog {
         }
         refuse_symlink(&path)?;
         refuse_symlink(&anchor_path)?;
+        refuse_non_regular(&path, "audit log")?;
         // One live writer per log, claimed before any recovery or
         // mutation. Cooperating handles serialize by refusal;
         // append() also checks file size so a non-cooperating
@@ -1092,22 +1316,35 @@ impl PersistentAuditLog {
             }
             Err(e) => return Err(io_err(format!("create audit log {}", path.display()))(e)),
         };
+        // Fstat re-check on the opened handle: a non-regular
+        // file swapped in after the pre-check opened without
+        // blocking (O_NONBLOCK) and is refused here, never read.
+        if !file
+            .metadata()
+            .map_err(io_err(format!("stat {}", path.display())))?
+            .is_file()
+        {
+            return Err(not_regular(&path, "audit log"));
+        }
         tighten_perms(&file, &path)?;
         if created && config.fsync {
             sync_dir(&dir)?;
         }
 
-        let mut raw = Vec::new();
+        // Anchor first (bounded read) so the streaming scan
+        // knows which entry's hash to retain for the anchor
+        // cross-check; the scan itself is O(1) memory however
+        // large the segment, with no total cap: a segment
+        // written under a larger rotation cap, or with rotation
+        // disabled, must still reopen and verify.
+        let anchor = read_anchor(&anchor_path)?;
         file.seek(SeekFrom::Start(0))
             .map_err(io_err("seek audit log"))?;
-        file.read_to_end(&mut raw)
-            .map_err(io_err("read audit log"))?;
-        let scan = scan_log(&raw)?;
-        let anchor = read_anchor(&anchor_path)?;
+        let scan = scan_reader(&mut file, anchor.as_ref().map(|a| a.seq), None)?;
 
         let mut recovered_torn_tail = false;
-        let mut bytes = raw.len() as u64;
-        match (&anchor, scan.entries.is_empty()) {
+        let mut bytes = scan.total_bytes;
+        match (&anchor, scan.is_empty()) {
             (None, true) => {
                 // Fresh log: anchor the genesis so later truncation
                 // to empty is detectable from the start.
@@ -1139,7 +1376,7 @@ impl PersistentAuditLog {
                     // truncating it would silently discard them.
                     if scan.torn_bytes > MAX_TORN_TAIL_BYTES {
                         return Err(AuditError::Corrupt {
-                            seq: Some(scan.entries.last().map(|e| e.seq + 1).unwrap_or(1)),
+                            seq: Some(scan.head_seq + 1),
                             reason: format!(
                                 "unparseable tail is {} bytes, larger than one \
                                  torn audit entry can be ({MAX_TORN_TAIL_BYTES}); \
@@ -1148,7 +1385,7 @@ impl PersistentAuditLog {
                             ),
                         });
                     }
-                    let complete_seq = scan.entries.last().map(|e| e.seq).unwrap_or(0);
+                    let complete_seq = scan.head_seq;
                     if anchor.seq < complete_seq {
                         // Torn tail *and* an unanchored complete
                         // entry cannot both come from this writer:
@@ -1174,7 +1411,7 @@ impl PersistentAuditLog {
                             reason: "anchored entry is torn/unparseable".to_string(),
                         });
                     }
-                    check_anchor(&scan.entries, anchor, true)?;
+                    check_anchor(&scan, anchor, true)?;
                     file.set_len(scan.complete_bytes)
                         .map_err(io_err("truncate torn audit tail"))?;
                     if config.fsync {
@@ -1187,16 +1424,14 @@ impl PersistentAuditLog {
                     // anchor window: chain-valid, recover by
                     // re-anchoring below. Anchor-ahead is
                     // truncation and errors inside check_anchor.
-                    check_anchor(&scan.entries, anchor, true)?;
+                    check_anchor(&scan, anchor, true)?;
                 }
-                let head_seq = scan.entries.last().map(|e| e.seq).unwrap_or(0);
-                if anchor.seq < head_seq {
-                    let last = scan.entries.last().expect("head_seq > 0");
+                if anchor.seq < scan.head_seq {
                     write_anchor(
                         &anchor_path,
                         &Anchor {
-                            seq: last.seq,
-                            head: last.hash,
+                            seq: scan.head_seq,
+                            head: scan.head,
                         },
                         config.fsync,
                     )?;
@@ -1204,10 +1439,7 @@ impl PersistentAuditLog {
             }
         }
 
-        let (seq, head) = match scan.entries.last() {
-            Some(last) => (last.seq, last.hash),
-            None => (0, [0u8; 32]),
-        };
+        let (seq, head) = (scan.head_seq, scan.head);
         Ok(PersistentAuditLog {
             path,
             anchor_path,
@@ -1237,6 +1469,7 @@ impl PersistentAuditLog {
             return Ok(());
         }
         refuse_symlink(&staging)?;
+        refuse_non_regular(&staging, "audit rotation staging")?;
         if exists(path) {
             fs::remove_file(&staging).map_err(io_err(format!(
                 "discard stale rotation staging {}",
@@ -1435,8 +1668,7 @@ impl PersistentAuditLog {
         // stays held throughout, so no other writer can slip in.
         // Placeholder handle on the anchor, dropped below when the
         // new segment is opened (before write_anchor).
-        let placeholder = File::open(&self.anchor_path)
-            .map_err(io_err("open anchor placeholder for rotation"))?;
+        let placeholder = open_regular_readonly(&self.anchor_path, "audit anchor")?;
         drop(std::mem::replace(&mut self.file, placeholder));
         fs::rename(&self.path, &archive).map_err(io_err(format!(
             "archive audit segment to {}",
@@ -1501,20 +1733,77 @@ impl PersistentAuditLog {
 /// mode for archived segments, whose head is committed by the next
 /// segment's rotation genesis). A torn tail is corruption here:
 /// strict verification never discards bytes.
+///
+/// Streaming: the segment is scanned line by line in bounded
+/// memory (one capped stored line plus O(1) chain state),
+/// however large it is, and the anchor read is bounded at
+/// [`MAX_ANCHOR_BYTES`]. Symlinked or non-regular log/anchor
+/// paths (FIFO, device, directory) are refused without
+/// blocking. There is no total-size cap: verification work is
+/// proportional to the segment, as hashing must be, and a
+/// segment written under a large rotation cap (or none) still
+/// verifies. Callers with a size policy of their own should
+/// use [`verify_file_with_limit`] so the cap is enforced
+/// inside the scan, not just by a pre-check the file could
+/// outgrow before this reads it.
 pub fn verify_file(log_path: &Path, anchor_path: Option<&Path>) -> AuditResult<VerifyReport> {
-    refuse_symlink(log_path)?;
-    let raw = fs::read(log_path).map_err(io_err(format!("read {}", log_path.display())))?;
-    let scan = scan_log(&raw)?;
+    verify_file_inner(log_path, anchor_path, None)
+}
+
+/// [`verify_file`] with a total-size cap: a segment larger
+/// than `max_bytes` is refused whole, never partially
+/// accepted. The cap is checked from metadata before reading
+/// and again from bytes actually read, so a file that grows
+/// past it mid-scan (or is swapped for a larger one after a
+/// caller's own pre-check) is still refused.
+pub fn verify_file_with_limit(
+    log_path: &Path,
+    anchor_path: Option<&Path>,
+    max_bytes: u64,
+) -> AuditResult<VerifyReport> {
+    verify_file_inner(log_path, anchor_path, Some(max_bytes))
+}
+
+fn verify_file_inner(
+    log_path: &Path,
+    anchor_path: Option<&Path>,
+    max_bytes: Option<u64>,
+) -> AuditResult<VerifyReport> {
+    // Anchor first (bounded read) so the streaming scan knows
+    // which entry's hash to retain for the cross-check.
+    let anchor = match anchor_path {
+        Some(anchor_path) => read_anchor(anchor_path)?,
+        None => None,
+    };
+    let file = open_regular_readonly(log_path, "audit log")?;
+    if let Some(limit) = max_bytes {
+        let len = file
+            .metadata()
+            .map_err(io_err(format!("stat {}", log_path.display())))?
+            .len();
+        if len > limit {
+            return Err(AuditError::Corrupt {
+                seq: None,
+                reason: format!(
+                    "audit log {} is {len} bytes, exceeds the {limit}-byte \
+                     verification limit; refusing it whole rather than \
+                     accepting a partial trail",
+                    log_path.display()
+                ),
+            });
+        }
+    }
+    let scan = scan_reader(file, anchor.as_ref().map(|a| a.seq), max_bytes)?;
     if scan.torn_tail {
         return Err(AuditError::Corrupt {
-            seq: scan.entries.last().map(|e| e.seq + 1),
+            seq: Some(scan.head_seq + 1),
             reason: "torn or unparseable tail".to_string(),
         });
     }
     if let Some(anchor_path) = anchor_path {
-        match read_anchor(anchor_path)? {
-            Some(anchor) => check_anchor(&scan.entries, &anchor, false)?,
-            None if scan.entries.is_empty() => {}
+        match &anchor {
+            Some(anchor) => check_anchor(&scan, anchor, false)?,
+            None if scan.is_empty() => {}
             None => {
                 return Err(AuditError::AnchorMismatch {
                     reason: format!("anchor file missing: {}", anchor_path.display()),
@@ -1522,7 +1811,7 @@ pub fn verify_file(log_path: &Path, anchor_path: Option<&Path>) -> AuditResult<V
             }
         }
     }
-    Ok(report_of(&scan.entries))
+    Ok(report_of(&scan))
 }
 
 #[cfg(test)]
@@ -2074,5 +2363,263 @@ mod tests {
         assert_eq!(log.head().seq, 2);
         assert_eq!(log.append(record("b", "two")).unwrap().seq, 3);
         log.verify().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_and_open_refuse_fifo_without_blocking() {
+        // Regression: verify_file used fs::read and open used
+        // read_to_end on whatever the path named. A FIFO at the
+        // log (or anchor) path blocked forever waiting for a
+        // writer; a symlink was refused but other non-regular
+        // files were followed into a hang / unbounded read.
+        let dir = TempDir::new("fifo");
+        let fifo = dir.0.join("fifo.jsonl");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available on unix test hosts");
+        assert!(status.success());
+        let err = verify_file(&fifo, None).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        let err = match PersistentAuditLog::open(&fifo, AuditConfig::default()) {
+            Ok(_) => panic!("FIFO log must not open"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // FIFO anchor beside a genuine log: same refusal.
+        let path = dir.log();
+        {
+            let mut log = open(&path);
+            log.append(record("a", "one")).unwrap();
+        }
+        let anchor = anchor_path_for(&path);
+        fs::remove_file(&anchor).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&anchor)
+            .status()
+            .expect("mkfifo available on unix test hosts");
+        assert!(status.success());
+        assert!(verify_file(&path, Some(&anchor)).is_err());
+    }
+
+    #[test]
+    fn verify_refuses_directory_and_oversized_anchor() {
+        let dir = TempDir::new("nonregular");
+        let err = verify_file(&dir.0, None).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+
+        // The anchor is one tiny JSON object. Padding it far past
+        // any genuine size must be refused by bound, not read
+        // whole and trimmed into acceptance.
+        let path = dir.log();
+        {
+            let mut log = open(&path);
+            log.append(record("a", "one")).unwrap();
+        }
+        let anchor = anchor_path_for(&path);
+        let mut text = fs::read_to_string(&anchor).unwrap();
+        text.push_str(&" ".repeat(64 * 1024));
+        fs::write(&anchor, text).unwrap();
+        assert!(matches!(
+            verify_file(&path, Some(&anchor)),
+            Err(AuditError::AnchorMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn verify_refuses_oversized_stored_line() {
+        // A genuine stored line is bounded by the field caps
+        // (well under 64 KiB even fully escaped). A longer line
+        // is foreign bytes: refused whole from a bounded buffer,
+        // never held entire or accepted as a partial trail.
+        let dir = TempDir::new("bigline");
+        let path = dir.log();
+        let mut data = vec![b'x'; 1024 * 1024];
+        data.push(b'\n');
+        fs::write(&path, &data).unwrap();
+        match verify_file(&path, None) {
+            Err(AuditError::Corrupt { reason, .. }) => {
+                assert!(reason.contains("stored-line limit"), "{reason}");
+            }
+            Err(e) => panic!("expected Corrupt, got {e}"),
+            Ok(_) => panic!("oversized line must not verify"),
+        }
+    }
+
+    #[test]
+    fn verify_with_limit_refuses_oversize_whole() {
+        let dir = TempDir::new("limit");
+        let path = dir.log();
+        {
+            let mut log = open(&path);
+            log.append(record("a", "one")).unwrap();
+            log.append(record("b", "two")).unwrap();
+        }
+        let anchor = anchor_path_for(&path);
+        let len = fs::metadata(&path).unwrap().len();
+        // At the limit: verifies. One byte under: refused whole.
+        assert_eq!(
+            verify_file_with_limit(&path, Some(&anchor), len)
+                .unwrap()
+                .entries,
+            2
+        );
+        match verify_file_with_limit(&path, Some(&anchor), len - 1) {
+            Err(AuditError::Corrupt { reason, .. }) => {
+                assert!(reason.contains("verification limit"), "{reason}");
+                assert!(reason.contains("partial"), "{reason}");
+            }
+            Err(e) => panic!("expected Corrupt, got {e}"),
+            Ok(_) => panic!("oversize segment must not verify under a limit"),
+        }
+        // Sparse planted file far past the limit: refused from
+        // metadata, not read. Unbounded verify of the same
+        // zeros refuses on the stored-line cap instead of
+        // holding them.
+        let sparse = dir.0.join("sparse.jsonl");
+        let f = File::create(&sparse).unwrap();
+        f.set_len(64 * 1024 * 1024).unwrap();
+        drop(f);
+        assert!(verify_file_with_limit(&sparse, None, 32 * 1024 * 1024).is_err());
+        match verify_file(&sparse, None) {
+            Err(AuditError::Corrupt { reason, .. }) => {
+                assert!(reason.contains("stored-line limit"), "{reason}");
+            }
+            Err(e) => panic!("expected Corrupt, got {e}"),
+            Ok(_) => panic!("sparse zeros must not verify"),
+        }
+        // The total cap is also proven from bytes actually
+        // read, for a file that grows past it mid-scan.
+        let data = fs::read(&path).unwrap();
+        assert!(scan_reader(&data[..], None, Some(len - 1)).is_err());
+        // The anchored entry's hash is retained for the
+        // cross-check even though entries are dropped as
+        // they pass: asking for seq 1 retains its hash, and
+        // asking for an absent seq retains nothing.
+        let first_line_end = data.iter().position(|&b| b == b'\n').unwrap();
+        let first =
+            parse_entry_line(std::str::from_utf8(&data[..first_line_end]).unwrap()).unwrap();
+        assert_eq!(
+            scan_reader(&data[..], Some(1), Some(len))
+                .unwrap()
+                .anchor_entry_hash,
+            Some(first.hash)
+        );
+        assert_eq!(
+            scan_reader(&data[..], Some(99), None)
+                .unwrap()
+                .anchor_entry_hash,
+            None
+        );
+    }
+
+    #[test]
+    fn streaming_scan_many_entries_and_anchor_capture() {
+        // Enough entries that retaining them (or the raw log)
+        // would be the old behavior; the scan must still
+        // report the exact count/head and retain the anchored
+        // entry's hash for the cross-check.
+        let dir = TempDir::new("streaming");
+        let path = dir.log();
+        let config = AuditConfig {
+            fsync: false,
+            max_bytes: 0,
+        };
+        let mut hashes = Vec::new();
+        {
+            let mut log = PersistentAuditLog::open(&path, config).unwrap();
+            for i in 0..2000 {
+                let e = log
+                    .append(record("files.list", &format!("entry {i}")))
+                    .unwrap();
+                hashes.push(e.hash);
+            }
+        }
+        let anchor = anchor_path_for(&path);
+        let report = verify_file(&path, Some(&anchor)).unwrap();
+        assert_eq!(report.entries, 2000);
+        assert_eq!(report.first_seq, 1);
+        assert_eq!(report.head_seq, 2000);
+        assert_eq!(report.head, hashes[1999]);
+
+        // Anchor one behind with the correct hash: strict
+        // verify flags the lag (hash captured mid-stream).
+        write_anchor(
+            &anchor,
+            &Anchor {
+                seq: 1999,
+                head: hashes[1998],
+            },
+            false,
+        )
+        .unwrap();
+        match verify_file(&path, Some(&anchor)) {
+            Err(AuditError::AnchorMismatch { reason }) => {
+                assert!(reason.contains("behind"), "{reason}");
+            }
+            Err(e) => panic!("expected AnchorMismatch, got {e}"),
+            Ok(_) => panic!("behind anchor must not strictly verify"),
+        }
+        // Anchor one behind with a wrong hash: mismatch, not lag.
+        write_anchor(
+            &anchor,
+            &Anchor {
+                seq: 1999,
+                head: [7u8; 32],
+            },
+            false,
+        )
+        .unwrap();
+        match verify_file(&path, Some(&anchor)) {
+            Err(AuditError::AnchorMismatch { reason }) => {
+                assert!(reason.contains("does not match"), "{reason}");
+            }
+            Err(e) => panic!("expected AnchorMismatch, got {e}"),
+            Ok(_) => panic!("wrong anchor hash must not verify"),
+        }
+        // Reopen streams the same segment and continues seq.
+        write_anchor(
+            &anchor,
+            &Anchor {
+                seq: 2000,
+                head: hashes[1999],
+            },
+            false,
+        )
+        .unwrap();
+        let mut log = PersistentAuditLog::open(&path, config).unwrap();
+        assert_eq!(log.append(record("after", "stream")).unwrap().seq, 2001);
+        log.verify().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_refuses_symlinked_log_and_anchor() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new("verify-symlink");
+        let path = dir.log();
+        {
+            let mut log = open(&path);
+            log.append(record("a", "one")).unwrap();
+        }
+        let link = dir.0.join("link.jsonl");
+        symlink(&path, &link).unwrap();
+        assert!(matches!(
+            verify_file(&link, None),
+            Err(AuditError::SymlinkRefused { .. })
+        ));
+        let anchor = anchor_path_for(&path);
+        let saved = fs::read(&anchor).unwrap();
+        fs::remove_file(&anchor).unwrap();
+        symlink(&path, &anchor).unwrap();
+        assert!(matches!(
+            verify_file(&path, Some(&anchor)),
+            Err(AuditError::SymlinkRefused { .. })
+        ));
+        fs::remove_file(&anchor).unwrap();
+        fs::write(&anchor, saved).unwrap();
+        verify_file(&path, Some(&anchor)).unwrap();
     }
 }
