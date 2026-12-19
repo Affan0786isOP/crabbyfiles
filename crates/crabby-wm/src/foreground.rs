@@ -36,12 +36,16 @@
 //! client can set any class — so this identity is only as
 //! trustworthy as the X session/account boundary around it,
 //! same as the seam file. This module is the X11/EWMH half;
-//! on a Wayland session the producer instead reads the
-//! activated toplevel's `app_id` via
-//! `zwlr_foreign_toplevel_manager_v1`
+//! on a Wayland session the producer instead reads a
+//! toplevel's `app_id` via
+//! `zwlr_foreign_toplevel_manager_v1` (activated toplevel),
+//! falling back to `ext_foreign_toplevel_list_v1` where
+//! only that is offered (sole mapped toplevel only — it
+//! carries no activation state)
 //! ([`crate::foreground_wayland`], same seam, same
-//! fail-closed `none` where the manager global is not
-//! offered), unless `--display` pins the X11 readout.
+//! fail-closed `none` where neither global is offered or
+//! the readout is ambiguous), unless `--display` pins the
+//! X11 readout.
 //! Auto-start is the packaged opt-in systemd user unit
 //! `packaging/linux/systemd/crabby-foreground-app.service`
 //! (packaging enables nothing; an operator enables it

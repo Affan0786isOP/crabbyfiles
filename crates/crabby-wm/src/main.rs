@@ -1745,12 +1745,15 @@ Usage: crabby-wm [--theme light|dark|glass]
                    WM_CLASS class. Wayland session (no
                    --display): the activated toplevel's
                    app_id via zwlr_foreign_toplevel_manager_v1
-                   (wlroots compositors; GNOME/KDE do not
-                   offer it). Never a window title. Explicit
+                   (wlroots compositors), falling back to
+                   ext_foreign_toplevel_list_v1 where only
+                   that is offered (sole mapped toplevel
+                   only; it has no activation state).
+                   Never a window title. Explicit
                    'none' when no identity is established
-                   (no EWMH WM / no manager global, no or
-                   minimized active window, invalid class/
-                   app_id). The parent directory must exist;
+                   (no EWMH WM / neither global offered,
+                   no, several or minimized active/sole
+                   toplevels, invalid class/app_id). The parent directory must exist;
                    symlinks are refused. On a readout error,
                    'none' is still published (fail closed)
                    and the exit code is 1.

@@ -30,8 +30,9 @@ cargo run --manifest-path crates/crabby-wm/Cargo.toml -- --view overview --rende
 - **Model:** the windows. No compositor control channel is
   wired yet, so nothing here moves real windows. The sidebar
   probe and `docs/WINDOW_MANAGEMENT.md` document the control
-  paths (X11/EWMH, Wayland `wlr-foreign-toplevel` +
-  `ext-workspace`, Win32, macOS Accessibility) and why Wayland
+  paths (X11/EWMH, Wayland `wlr-foreign-toplevel` /
+  `ext-foreign-toplevel-list` + `ext-workspace`, Win32,
+  macOS Accessibility) and why Wayland
   has no generic window list.
 - **Safety:** closing a window always requires confirmation —
   in the UI dialog and in the agent API (deny-by-default

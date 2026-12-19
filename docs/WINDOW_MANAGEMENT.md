@@ -111,11 +111,19 @@ Foreground-app producer (`foreground` module,
 [--display :0]`): on X11 publishes the EWMH active window's
 `WM_CLASS` class; on Wayland (`WAYLAND_DISPLAY` set or
 `XDG_SESSION_TYPE=wayland`, unless `--display` pins X11)
-publishes the activated toplevel's `app_id` via
-`zwlr_foreign_toplevel_manager_v1` (`foreground_wayland`
-module, pure-std; compositors without that protocol, e.g.
-GNOME/KDE, publish `none` and exit 1 one-shot). Never the
-window title, which arbitrary content
+publishes a toplevel's `app_id` via
+`zwlr_foreign_toplevel_manager_v1` (the activated
+toplevel), falling back to `ext_foreign_toplevel_list_v1`
+where only that is offered (`foreground_wayland` module,
+pure-std; compositors offering neither, e.g. GNOME/Mutter
+today, publish `none` and exit 1 one-shot). The ext list
+carries no activated/minimized state, so there an identity
+is established only by a sole mapped toplevel: zero
+toplevels or two or more (ambiguous — which one holds
+focus is unknowable from the protocol) publish `none`, and
+zwlr is always preferred when both are offered. Never the
+window title (or the ext handle's stable identifier),
+which arbitrary content
 can spoof — to the shell's foreground-app seam
 (`crabby-foreground-app 1` format; see
 `crates/crabby-shell/src/foreground_app.rs`, whose identity
@@ -218,7 +226,12 @@ first:
      combined with foreign-toplevel it covers the shell's
      chips + Alt-Tab, still without tiling geometry.
    - `ext-foreign-toplevel-list-v1` is the standardized
-     read-only successor for listing (title/app_id only).
+     read-only successor for listing (title/app_id/
+     identifier only, no state and no requests). The
+     foreground-app producer above already binds it as a
+     fallback where zwlr is absent, under the
+     sole-mapped-toplevel rule; it cannot drive control or
+     an Alt-Tab list with focus state.
    - GNOME/Mutter exposes none of these to arbitrary
      clients (needs a shell extension running inside
      gnome-shell, D-Bus to the extension); KWin offers
