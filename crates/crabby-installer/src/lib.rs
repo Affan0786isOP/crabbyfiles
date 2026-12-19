@@ -23,6 +23,10 @@
 //!   decides not-started / resume / completed / manual /
 //!   identity-mismatch without ever guessing past an
 //!   interrupted destructive or unknown job.
+//! * [`journal_placement`] — canonical install-journal
+//!   placement: explicit/env/canonical discovery with no
+//!   silent fallback, symlinked-parent refusal, 0700 parent
+//!   preparation, and the live-tmpfs persistence warning.
 //!
 //! Safety contract: the distro installer is a dry-run
 //! prototype — nothing in this crate opens, partitions,
@@ -48,6 +52,7 @@ pub mod helper_client;
 pub mod helper_exec;
 pub mod install_journal;
 pub mod installprobe;
+pub mod journal_placement;
 pub mod manifest;
 pub mod model;
 pub mod persistence;
