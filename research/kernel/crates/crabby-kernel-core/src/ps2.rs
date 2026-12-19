@@ -29,6 +29,9 @@ pub struct ScancodeDecoder {
     caps_held: bool,
     /// Bytes left to swallow of a Pause (0xE1) sequence.
     pause_remaining: u8,
+    /// PrintScreen sends E0 2A E0 37 / E0 B7 E0 AA: the fake
+    /// shift codes must not toggle shift state.
+    print_screen: bool,
 }
 
 impl ScancodeDecoder {
@@ -40,6 +43,7 @@ impl ScancodeDecoder {
             caps_lock: false,
             caps_held: false,
             pause_remaining: 0,
+            print_screen: false,
         }
     }
 
@@ -68,6 +72,23 @@ impl ScancodeDecoder {
         self.extended_pending = false;
         let pressed = byte & 0x80 == 0;
         let code = byte & 0x7F;
+        if extended && code == 0x2A {
+            // Fake shift prefix of PrintScreen make: swallow.
+            self.print_screen = true;
+            return None;
+        }
+        if extended && code == 0x37 && self.print_screen {
+            self.print_screen = false;
+            return Some(KeyEvent {
+                code,
+                extended,
+                pressed,
+                ascii: None,
+            });
+        }
+        if extended && code == 0x37 {
+            self.print_screen = true; // break sequence starts
+        }
         if !extended {
             match code {
                 0x2A => self.shift_left = pressed,
@@ -338,5 +359,22 @@ mod hostile_tests {
         r.push(1);
         assert_eq!(r.dropped, 1);
         assert_eq!(r.pop(), None);
+    }
+    #[test]
+    fn print_screen_fake_shifts_do_not_shift() {
+        let mut d = ScancodeDecoder::new();
+        // Make: E0 2A E0 37; break: E0 B7 E0 AA.
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x2A), None);
+        assert_eq!(d.feed(0xE0), None);
+        let ev = d.feed(0x37).unwrap();
+        assert!(ev.extended && ev.pressed && ev.code == 0x37);
+        assert_eq!(d.feed(0xE0), None);
+        let ev = d.feed(0xB7).unwrap();
+        assert!(ev.extended && !ev.pressed);
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0xAA), None);
+        // No phantom shift left behind.
+        assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
     }
 }

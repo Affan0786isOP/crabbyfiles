@@ -103,7 +103,11 @@ pub fn decode_bar(raw: u32) -> Option<Bar> {
 
 impl Bar {
     pub fn combine64(&self, high_dword: u32) -> u64 {
-        debug_assert_eq!(self.kind, BarKind::Memory64);
+        // Only a Memory64 BAR has a high dword; combining any
+        // other kind would invent address bits.
+        if self.kind != BarKind::Memory64 {
+            return self.base;
+        }
         self.base | ((high_dword as u64) << 32)
     }
 }
@@ -119,7 +123,14 @@ pub fn bar_size_from_probe_mask(kind: BarKind, readback: u32) -> u64 {
     if addr_mask == 0 {
         return 0;
     }
-    (!addr_mask as u64) + 1
+    // A real BAR mask is contiguous high ones: size is a power
+    // of two. A hostile/broken readback with holes would
+    // otherwise invent a non-power-of-two size callers align to.
+    let size = (!addr_mask as u64) + 1;
+    if !size.is_power_of_two() {
+        return 0;
+    }
+    size
 }
 
 /// Driver match rule: exact vendor/device, or class-based.
@@ -157,6 +168,18 @@ impl MatchRule {
     /// Exact ID > class+subclass+prog_if > class+subclass > class.
     /// `None` = no match.
     pub fn score(&self, id: &PciId) -> Option<u32> {
+        if id.vendor == 0xFFFF || id.vendor == 0 {
+            return None; // absent device matches nothing
+        }
+        // An all-wildcard rule matches nothing, not everything.
+        if self.vendor == 0xFFFF
+            && self.device == 0xFFFF
+            && self.class == 0xFF
+            && self.subclass == 0xFF
+            && self.prog_if == 0xFF
+        {
+            return None;
+        }
         // Every specific (non-wildcard) field must match, even
         // when a coarser field is wildcard: nesting the checks
         // would let e.g. {vendor:*, device:X} match any device.
@@ -230,6 +253,10 @@ impl PciAddress {
             device,
             function,
         }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.device < 32 && self.function < 8
     }
 
     /// Value for the legacy CONFIG_ADDRESS port (0xCF8): enable bit,
@@ -336,10 +363,29 @@ impl PciDevice {
     /// First memory BAR with a non-zero base, as (index, info).
     /// NVMe/virtio-modern register blocks live behind one of these.
     pub fn first_memory_bar(&self) -> Option<(usize, BarInfo)> {
-        self.bars.iter().enumerate().find_map(|(i, b)| match b {
-            Some(info) if info.kind != BarKind::Io && info.base != 0 => Some((i, *info)),
-            _ => None,
-        })
+        // Only bar_count slots are live for this header type, and
+        // a hand-built BarInfo must look like decode_bar/probe
+        // output: aligned base, power-of-two size, no wrap.
+        let live = (self.bar_count as usize).min(self.bars.len());
+        self.bars[..live]
+            .iter()
+            .enumerate()
+            .find_map(|(i, b)| match b {
+                Some(info)
+                    if info.kind != BarKind::Io
+                        && info.base != 0
+                        && info.base % 16 == 0
+                        && !(info.kind == BarKind::Memory64 && i + 1 >= live)
+                        && (info.size == 0
+                            || (info.size >= 16
+                                && info.size.is_power_of_two()
+                                && info.base % info.size == 0
+                                && info.base.checked_add(info.size).is_some())) =>
+                {
+                    Some((i, *info))
+                }
+                _ => None,
+            })
     }
 }
 
@@ -370,8 +416,9 @@ fn probe_bars<C: ConfigSpace>(
     let decode_was_on = command & (command::IO_SPACE | command::MEMORY_SPACE) != 0;
     if size_bars && decode_was_on {
         let cleared = (command & !(command::IO_SPACE | command::MEMORY_SPACE)) as u32;
-        let status = cfg.read32(addr, 0x04) & 0xFFFF_0000;
-        cfg.write32(addr, 0x04, status | cleared);
+        // Status half is write-1-to-clear: writing the read-back
+        // status would clear pending error bits. Write zeros.
+        cfg.write32(addr, 0x04, cleared);
     }
     let mut i = 0usize;
     while i < bar_count as usize {
@@ -403,10 +450,11 @@ fn probe_bars<C: ConfigSpace>(
                         lo_size
                     } else {
                         let mask = ((mask_hi as u64) << 32) | ((mask_lo & 0xFFFF_FFF0) as u64);
-                        if mask == 0 {
+                        let size = (!mask).wrapping_add(1);
+                        if mask == 0 || !size.is_power_of_two() {
                             0
                         } else {
-                            (!mask).wrapping_add(1)
+                            size
                         }
                     };
                 }
@@ -435,8 +483,7 @@ fn probe_bars<C: ConfigSpace>(
         i += 1;
     }
     if size_bars && decode_was_on {
-        let status = cfg.read32(addr, 0x04) & 0xFFFF_0000;
-        cfg.write32(addr, 0x04, status | command as u32);
+        cfg.write32(addr, 0x04, command as u32);
     }
     (bars, bar_count)
 }
@@ -578,9 +625,12 @@ pub fn walk_capabilities<C: ConfigSpace>(
     cap_ptr: u8,
     out: &mut [Capability],
 ) -> usize {
+    if !addr.is_valid() || cap_ptr % 4 != 0 {
+        return 0; // aliased address / unaligned pointer: no walk
+    }
     let mut count = 0usize;
     let mut seen = [0u64; 4]; // offsets are 4-aligned: 64 slots
-    let mut offset = cap_ptr & 0xFC;
+    let mut offset = cap_ptr;
     while offset >= 0x40 {
         let slot = (offset / 4) as usize;
         if seen[slot / 64] & (1u64 << (slot % 64)) != 0 {
@@ -598,7 +648,11 @@ pub fn walk_capabilities<C: ConfigSpace>(
         } else {
             break;
         }
-        offset = ((header >> 8) & 0xFC) as u8;
+        let next = ((header >> 8) & 0xFF) as u8;
+        if next % 4 != 0 {
+            break; // unaligned next pointer: broken list
+        }
+        offset = next;
     }
     count
 }
@@ -718,7 +772,12 @@ pub fn decode_virtio_cap(dwords: &[u32]) -> Option<VirtioCap> {
     }
     let cfg_type = (d0 >> 24) as u8;
     let bar = (dwords[1] & 0xFF) as u8;
-    if bar > 5 || dwords[3] == 0 {
+    if bar > 5
+        || dwords[3] == 0
+        || cap_len % 4 != 0
+        || !(virtio_cfg::COMMON..=virtio_cfg::PCI).contains(&cfg_type)
+        || dwords[1] >> 8 != 0
+    {
         return None;
     }
     // offset+length must not wrap the BAR window.
@@ -1237,5 +1296,43 @@ mod hostile_tests {
             walk_capabilities(&mut cfg, PciAddress::new(0, 0, 0, 0), 0x40, &mut caps),
             0
         );
+        // Aliased address (device 32 masks to 0) walks nothing.
+        assert_eq!(
+            walk_capabilities(&mut cfg, PciAddress::new(0, 0, 32, 0), 0x40, &mut caps),
+            0
+        );
+    }
+    #[test]
+    fn wildcard_rule_and_forged_bars_match_nothing() {
+        let id = PciId::from_config_dwords(0x100E_8086, 0x0200_0000).unwrap();
+        assert_eq!(MatchRule::class(0xFF, 0xFF, 0xFF).score(&id), None);
+        let absent = PciId {
+            vendor: 0xFFFF,
+            ..id
+        };
+        assert_eq!(MatchRule::exact(0xFFFF, 0x100E).score(&absent), None);
+        // Non-contiguous BAR mask invents no size.
+        assert_eq!(bar_size_from_probe_mask(BarKind::Memory32, 0xFFF0_F00C), 0);
+        // combine64 on a 32-bit BAR invents no high bits.
+        let bar = decode_bar(0xFEB0_0000).unwrap();
+        assert_eq!(bar.combine64(0xFFFF_FFFF), 0xFEB0_0000);
+        // Forged device: BAR past bar_count / misaligned base.
+        let mut dev = PciDevice::EMPTY;
+        dev.bar_count = 1;
+        dev.bars[1] = Some(BarInfo {
+            kind: BarKind::Memory64,
+            base: 0xFEB0_0000,
+            size: 0x4000,
+            prefetchable: false,
+        });
+        assert_eq!(dev.first_memory_bar(), None);
+        dev.bar_count = 6;
+        dev.bars[0] = Some(BarInfo {
+            kind: BarKind::Memory32,
+            base: 0xFEB0_0001,
+            size: 0x4000,
+            prefetchable: false,
+        });
+        assert_eq!(dev.first_memory_bar().unwrap().0, 1);
     }
 }

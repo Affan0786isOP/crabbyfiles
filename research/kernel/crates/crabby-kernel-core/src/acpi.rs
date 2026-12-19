@@ -117,9 +117,22 @@ pub fn xsdt_entry_count(header: &SdtHeader) -> usize {
 
 /// Read the `i`-th XSDT entry address from the full table bytes.
 pub fn xsdt_entry(bytes: &[u8], i: usize) -> Option<u64> {
+    // The entry must lie inside the table's own declared length,
+    // not merely inside whatever slice the caller handed us
+    // (bytes past the table are some other table's data).
+    if bytes.len() < 36 || &bytes[0..4] != b"XSDT" {
+        return None;
+    }
+    let table_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if table_len < 36 || table_len > bytes.len() {
+        return None;
+    }
     // Checked: a hostile/huge index must yield None, not overflow.
     let off = i.checked_mul(8)?.checked_add(36)?;
     let end = off.checked_add(8)?;
+    if end > table_len {
+        return None;
+    }
     bytes
         .get(off..end)
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
@@ -178,7 +191,18 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
             start_bus: bytes[off + 10],
             end_bus: bytes[off + 11],
         };
-        if entry.end_bus < entry.start_bus || entry.base == 0 || !entry.base.is_multiple_of(1 << 20)
+        if entry.end_bus < entry.start_bus
+            || entry.base == 0
+            || !entry.base.is_multiple_of(1 << 20)
+            // Window must not wrap the address space.
+            || entry.base.checked_add(entry.window_bytes()).is_none()
+            // A second window claiming buses an earlier stored
+            // window already claims is ambiguous: first wins.
+            || out[..stored].iter().any(|prev| {
+                prev.segment == entry.segment
+                    && entry.start_bus <= prev.end_bus
+                    && prev.start_bus <= entry.end_bus
+            })
         {
             continue; // bogus entry: skip, do not trust the window
         }
@@ -321,6 +345,20 @@ mod hostile_tests {
     fn xsdt_entry_huge_index_does_not_overflow() {
         assert_eq!(xsdt_entry(&[0u8; 64], usize::MAX), None);
         assert_eq!(xsdt_entry(&[0u8; 64], usize::MAX / 8), None);
+    }
+    #[test]
+    fn xsdt_entry_beyond_declared_length_is_none() {
+        // Slice is longer than the table: entry 1 lives in the
+        // next table's bytes and must not be returned.
+        let mut b = [0u8; 64];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&44u32.to_le_bytes());
+        b[36..44].copy_from_slice(&0x1111_0000u64.to_le_bytes());
+        b[44..52].copy_from_slice(&0x2222_0000u64.to_le_bytes());
+        assert_eq!(xsdt_entry(&b, 0), Some(0x1111_0000));
+        assert_eq!(xsdt_entry(&b, 1), None);
+        b[0] = b'F'; // not an XSDT at all
+        assert_eq!(xsdt_entry(&b, 0), None);
     }
     #[test]
     fn mcfg_window_bytes_inverted_range_is_zero() {

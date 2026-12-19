@@ -34,7 +34,9 @@
 //! CR3). Future syscalls (open, IPC, spawn) arrive with a
 //! capability grant design, not as ambient additions.
 
-use crate::elf::{pf, ElfImage, PAGE_SIZE, USER_VA_MAX, USER_VA_MIN};
+use crate::elf::{
+    pf, segment_is_valid, ElfImage, MAX_LOAD_SEGMENTS, PAGE_SIZE, USER_VA_MAX, USER_VA_MIN,
+};
 use crate::x86::{SEL_USER_CODE, SEL_USER_DATA};
 
 pub const MAX_VMAS: usize = 20;
@@ -87,37 +89,58 @@ pub struct AddressSpace {
 
 impl AddressSpace {
     pub fn from_image(image: &ElfImage) -> Self {
+        // Derive everything from live, valid segments: pub image
+        // fields (map_end, segment_count, segment flags) are not
+        // trusted, or a hand-built image could vouch for kernel
+        // ranges, W+X pages, or a brk heap over the stack.
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
         let mut space = AddressSpace {
             vmas: [None; MAX_VMAS],
             vma_count: 0,
-            brk_start: image.map_end,
-            brk_current: image.map_end,
-            // Clamp: brk must never grow into the user stack or
-            // past the user-space ceiling (an image ending near
-            // either would otherwise overlap them), and must
-            // not overflow for a hand-built image.
-            brk_max: image
-                .map_end
-                .saturating_add(BRK_MAX_GROWTH)
-                .min(USER_VA_MAX)
-                .min(
-                    if image.map_end <= USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE {
-                        USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE
-                    } else {
-                        image.map_end
-                    },
-                ),
+            brk_start: USER_VA_MIN,
+            brk_current: USER_VA_MIN,
+            brk_max: USER_VA_MIN,
         };
-        for seg in image.segments.iter().flatten() {
-            space.push(Vma {
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        for seg in image.segments[..live]
+            .iter()
+            .flatten()
+            .filter(|s| segment_is_valid(s))
+        {
+            let vma = Vma {
                 start: seg.page_start(),
                 end: seg.page_end(),
                 flags: seg.flags,
                 kind: VmaKind::Image,
-            });
+            };
+            // Skip a segment overlapping the stack reservation or
+            // unioning with an earlier VMA into W+X at page level.
+            let bad_overlap = vma.start < USER_STACK_TOP && stack_start < vma.end
+                || space.vmas[..space.vma_count].iter().flatten().any(|v| {
+                    vma.start < v.end
+                        && v.start < vma.end
+                        && (v.flags | vma.flags) & pf::W != 0
+                        && (v.flags | vma.flags) & pf::X != 0
+                });
+            if bad_overlap {
+                continue;
+            }
+            space.brk_start = space.brk_start.max(vma.end);
+            space.push(vma);
         }
+        space.brk_current = space.brk_start;
+        // Clamp: brk must never grow into the user stack or past
+        // the user-space ceiling.
+        space.brk_max = if space.brk_start <= stack_start {
+            space
+                .brk_start
+                .saturating_add(BRK_MAX_GROWTH)
+                .min(stack_start)
+        } else {
+            space.brk_start
+        };
         space.push(Vma {
-            start: USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE,
+            start: stack_start,
             end: USER_STACK_TOP,
             flags: pf::R | pf::W,
             kind: VmaKind::Stack,
@@ -132,10 +155,17 @@ impl AddressSpace {
         }
     }
 
+    fn live_vmas(&self) -> &[Option<Vma>] {
+        &self.vmas[..self.vma_count.min(MAX_VMAS)]
+    }
+
     /// Is `[addr, addr+len)` fully inside one VMA with `need`
     /// permissions? Zero-length is allowed anywhere in user space
     /// (write of 0 bytes), matching POSIX-ish expectations.
     pub fn validate_range(&self, addr: u64, len: u64, need: u32) -> bool {
+        if need == 0 || need & !(pf::R | pf::W | pf::X) != 0 {
+            return false;
+        }
         if len == 0 {
             return (USER_VA_MIN..USER_VA_MAX).contains(&addr) || addr == 0;
         }
@@ -148,14 +178,24 @@ impl AddressSpace {
             Some(end) if end <= USER_VA_MAX => {}
             _ => return false,
         }
-        self.vmas
-            .iter()
-            .flatten()
-            .any(|v| v.flags & need == need && v.contains_range(addr, len))
+        self.live_vmas().iter().flatten().any(|v| {
+            // A forged VMA (unaligned, inverted, unknown/W+X
+            // flags, outside user space) vouches for nothing.
+            v.start < v.end
+                && v.start.is_multiple_of(PAGE_SIZE)
+                && v.end.is_multiple_of(PAGE_SIZE)
+                && v.start >= USER_VA_MIN
+                && v.end <= USER_VA_MAX
+                && v.flags & !(pf::R | pf::W | pf::X) == 0
+                && v.flags & pf::R != 0
+                && !(v.flags & pf::W != 0 && v.flags & pf::X != 0)
+                && v.flags & need == need
+                && v.contains_range(addr, len)
+        })
     }
 
-    /// brk decision: returns the new break, or `None` to keep the
-    /// current one (query, shrink below start, or grow past the
+    /// brk decision: returns the new break, or the current one
+    /// to keep it (query, shrink below start, or grow past the
     /// ceiling — Linux brk semantics: failure returns old break).
     /// The shell maps/unmaps pages to match `brk_current` after a
     /// successful change; page granularity is the shell's concern.
@@ -163,19 +203,44 @@ impl AddressSpace {
         if requested == 0 {
             return self.brk_current;
         }
-        if requested < self.brk_start || requested > self.brk_max {
+        // Forged brk fields must not let the shell map pages
+        // over the stack or in kernel space.
+        let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let invariants_ok = self.brk_start.is_multiple_of(PAGE_SIZE)
+            && self.brk_start >= USER_VA_MIN
+            && self.brk_start <= self.brk_current
+            && self.brk_current <= self.brk_max
+            && self.brk_max - self.brk_start <= BRK_MAX_GROWTH
+            && (self.brk_max <= stack_start || self.brk_max == self.brk_start);
+        if !invariants_ok || requested < self.brk_start || requested > self.brk_max {
             return self.brk_current;
         }
-        self.brk_current = requested;
-        // Keep the Brk VMA in sync so pointer validation follows.
         let page_end = requested
             .div_ceil(PAGE_SIZE)
             .saturating_mul(PAGE_SIZE)
             .min(USER_VA_MAX);
+        let brk_vmas = self
+            .live_vmas()
+            .iter()
+            .flatten()
+            .filter(|v| v.kind == VmaKind::Brk)
+            .count();
+        if brk_vmas > 1 {
+            return self.brk_current;
+        }
+        // No slot for the Brk VMA: advancing brk_current anyway
+        // would map pages pointer validation does not vouch for.
+        if brk_vmas == 0 && page_end > self.brk_start && self.vma_count >= MAX_VMAS {
+            return self.brk_current;
+        }
+        self.brk_current = requested;
+        let live = self.vma_count.min(MAX_VMAS);
         let mut found = false;
-        for v in self.vmas.iter_mut().flatten() {
+        for v in self.vmas[..live].iter_mut().flatten() {
             if v.kind == VmaKind::Brk {
+                v.start = self.brk_start;
                 v.end = page_end;
+                v.flags = pf::R | pf::W;
                 found = true;
             }
         }
@@ -199,11 +264,15 @@ impl AddressSpace {
 /// preserved as the process left it.
 pub const RFLAGS_IF: u64 = 1 << 9;
 pub const RFLAGS_RESERVED: u64 = 1 << 1;
-const RFLAGS_IOPL: u64 = 0b11 << 12;
-const RFLAGS_VM_RF: u64 = (1 << 17) | (1 << 16);
+/// Bits user code may keep: arithmetic flags (CF/PF/AF/ZF/SF/OF)
+/// and DF. Everything else — IOPL, NT, TF (single-step trap
+/// loop), VM/RF, AC, ID, VIP/VIF, reserved bits — is cleared
+/// rather than preserved from a possibly forged frame.
+const RFLAGS_USER_ALLOWED: u64 =
+    (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11);
 
 pub fn sanitize_user_rflags(rflags: u64) -> u64 {
-    (rflags & !RFLAGS_IOPL & !RFLAGS_VM_RF) | RFLAGS_IF | RFLAGS_RESERVED
+    (rflags & RFLAGS_USER_ALLOWED) | RFLAGS_IF | RFLAGS_RESERVED
 }
 
 /// Full ring-3 register state, saved on every trap into the kernel
@@ -354,8 +423,10 @@ pub fn dispatch(number: u64, a0: u64, a1: u64, a2: u64, ctx: &mut SyscallContext
             SyscallAction::Write { ptr, len }
         }
         sys::YIELD => SyscallAction::Yield,
-        sys::GETPID => SyscallAction::Return(ctx.pid as i64),
-        sys::UPTIME => SyscallAction::Return(ctx.ticks as i64),
+        // Saturate: a forged pid/tick count above i64::MAX must
+        // not wrap into a negative errno-looking result.
+        sys::GETPID => SyscallAction::Return(ctx.pid.min(i64::MAX as u64) as i64),
+        sys::UPTIME => SyscallAction::Return(ctx.ticks.min(i64::MAX as u64) as i64),
         sys::BRK => SyscallAction::Brk(ctx.space.brk(a0)),
         _ => SyscallAction::Return(errno::ENOSYS),
     }
@@ -493,7 +564,7 @@ mod tests {
         assert!(!bad.validate());
         // sanitize forces IF on, IOPL off.
         let f = sanitize_user_rflags(0b11 << 12);
-        assert!(f & RFLAGS_IF != 0 && f & RFLAGS_IOPL == 0);
+        assert!(f & RFLAGS_IF != 0 && f & (0b11 << 12) == 0);
     }
 }
 
@@ -542,5 +613,32 @@ mod hostile_tests {
         let mut ctx = UserContext::for_entry(0x400078, USER_STACK_TOP - 64);
         ctx.rflags &= !(1 << 1); // reserved bit clear
         assert!(!ctx.validate());
+        // TF/NT/AC are cleared by sanitize, not preserved.
+        let f = sanitize_user_rflags((1 << 8) | (1 << 14) | (1 << 18) | u64::MAX << 32);
+        assert_eq!(f, RFLAGS_IF | RFLAGS_RESERVED);
+    }
+    #[test]
+    fn forged_vmas_and_brk_fields_vouch_for_nothing() {
+        let mut space = AddressSpace::from_image(&image_at(0x402000));
+        // Stale VMA past vma_count granting a kernel-adjacent page.
+        let stale = space.vma_count;
+        space.vmas[stale] = Some(Vma {
+            start: 0x500000,
+            end: 0x501000,
+            flags: pf::R | pf::W,
+            kind: VmaKind::Image,
+        });
+        assert!(!space.validate_range(0x500000, 16, pf::R));
+        assert!(!space.validate_range(0x401000, 16, 0));
+        assert!(!space.validate_range(0x401000, 16, 1 << 20));
+        // Forged brk ceiling into the stack: no growth.
+        space.brk_max = USER_STACK_TOP;
+        let cur = space.brk_current;
+        assert_eq!(space.brk(cur + 0x1000), cur);
+        // Full VMA table with no Brk VMA: brk does not advance.
+        let mut space = AddressSpace::from_image(&image_at(0x402000));
+        space.vma_count = MAX_VMAS;
+        let cur = space.brk_current;
+        assert_eq!(space.brk(cur + 0x1000), cur);
     }
 }

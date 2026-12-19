@@ -191,6 +191,39 @@ impl<'a> BuddyFrameAllocator<'a> {
         if storage.is_empty() {
             return Err(BuddyError::StorageTooSmall { needed_words: 1 });
         }
+        // Enforce the sanitized precondition cheaply: sorted by
+        // start, no wrapping region, and no included region
+        // overlapping an excluded one. Without this a span carved
+        // from a usable region could cover MMIO/reserved memory
+        // an overlapping excluded region was warning about.
+        {
+            let mut included_end = 0u64;
+            let mut excluded_end = 0u64;
+            let mut prev_start = 0u64;
+            for (i, r) in regions.iter().enumerate() {
+                if i > 0 && r.start < prev_start {
+                    return Err(BuddyError::NoSuitableRegion);
+                }
+                prev_start = r.start;
+                if r.len == 0 {
+                    continue;
+                }
+                if r.start.checked_add(r.len).is_none() {
+                    return Err(BuddyError::NoSuitableRegion);
+                }
+                if policy.includes(r.kind) {
+                    if excluded_end > r.start {
+                        return Err(BuddyError::NoSuitableRegion);
+                    }
+                    included_end = included_end.max(r.end());
+                } else {
+                    if included_end > r.start {
+                        return Err(BuddyError::NoSuitableRegion);
+                    }
+                    excluded_end = excluded_end.max(r.end());
+                }
+            }
+        }
         let max_order = (0..=max_order)
             .rev()
             .find(|&o| storage_words(o) <= storage.len())
@@ -781,6 +814,9 @@ mod tests {
 #[cfg(test)]
 mod hostile_tests {
     use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
     #[test]
     fn allocate_frames_huge_does_not_panic() {
         let mut buf = [0u64; 4];
@@ -801,6 +837,22 @@ mod hostile_tests {
             len: 0x10_0000,
             kind: MemoryKind::Usable,
         }];
+        let mut buf = [0u64; 64];
+        assert!(BuddyFrameAllocator::from_regions(
+            &mut buf,
+            &regions,
+            MAX_ORDER,
+            ReclaimPolicy::default()
+        )
+        .is_err());
+    }
+    #[test]
+    fn from_regions_usable_overlapping_mmio_rejected() {
+        // Unsanitized: the usable span would cover the MMIO hole.
+        let regions = [
+            region(0x10_0000, 0x100_0000, MemoryKind::Usable),
+            region(0x20_0000, 0x10_0000, MemoryKind::Mmio),
+        ];
         let mut buf = [0u64; 64];
         assert!(BuddyFrameAllocator::from_regions(
             &mut buf,
