@@ -1008,13 +1008,10 @@ fn rrule_is_valid(rule: &Rrule) -> bool {
             .enumerate()
             .any(|(i, item)| items[..i].contains(item))
     }
-    if has_duplicates(&rule.by_day)
-        || has_duplicates(&rule.by_month_day)
-        || has_duplicates(&rule.by_month)
-        || has_duplicates(&rule.by_set_pos)
-    {
-        return false;
-    }
+    // Length caps first: the duplicate scan below is O(n^2),
+    // so a hostile hand-built rule with a huge distinct list
+    // must be refused by size before it is scanned. With the
+    // caps ahead, the scan only ever sees <=64 entries.
     if !(1..=366).contains(&rule.interval)
         || rule
             .count
@@ -1026,6 +1023,13 @@ fn rrule_is_valid(rule: &Rrule) -> bool {
         || rule.by_month_day.len() > 64
         || rule.by_month.len() > 12
         || rule.by_set_pos.len() > 64
+    {
+        return false;
+    }
+    if has_duplicates(&rule.by_day)
+        || has_duplicates(&rule.by_month_day)
+        || has_duplicates(&rule.by_month)
+        || has_duplicates(&rule.by_set_pos)
     {
         return false;
     }
@@ -3343,6 +3347,40 @@ mod proof_tests {
             },
         ];
         assert!(rrule_is_valid(&rule));
+    }
+
+    #[test]
+    fn proof_rrule_oversized_distinct_lists_refused_by_cap() {
+        // Regression (Glint re-review): the O(n^2) duplicate
+        // scan ran before the length caps, so a hostile
+        // hand-built rule with a huge *distinct* list forced
+        // quadratic work before being refused. Caps now run
+        // first; oversized distinct lists in every BYxxx
+        // field are refused (and expand to None) by size.
+        let base = parse_rrule("FREQ=MONTHLY;BYDAY=2TU;BYMONTHDAY=15;COUNT=3").unwrap();
+        let start = unix(2026, 1, 13, 12);
+        let mut big_by_set_pos = base.clone();
+        big_by_set_pos.by_set_pos = (1..=10_000).collect();
+        let mut big_by_month_day = base.clone();
+        big_by_month_day.by_month_day = (1..=100_000i32).map(|i| i as i8).collect();
+        let mut big_by_month = base.clone();
+        big_by_month.by_month = (1..=100_000).collect();
+        let mut big_by_day = base.clone();
+        big_by_day.by_day = (0..100_000)
+            .map(|i| ByDay {
+                weekday: (i % 7) as u32,
+                ordinal: Some((i / 7) as i8),
+            })
+            .collect();
+        for rule in [big_by_set_pos, big_by_month_day, big_by_month, big_by_day] {
+            assert!(!rrule_is_valid(&rule));
+            assert_eq!(expand_rrule(&rule, start, 0, &[]), None);
+        }
+        // At-cap distinct lists still validate: the cap is a
+        // size refusal, not a stricter validity rule.
+        let mut at_cap = base.clone();
+        at_cap.by_set_pos = (1..=64).collect();
+        assert!(rrule_is_valid(&at_cap));
     }
 
     #[test]
