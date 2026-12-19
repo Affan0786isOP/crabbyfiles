@@ -31,21 +31,39 @@
 //!   header, block, Huffman table, stored block, or trailer —
 //!   refuses instead of yielding a partial image.
 //!
-//! Honest limits: this validates that IDAT decodes to exactly
-//! the declared raster shape; it does not unfilter rows,
-//! check palette indices or sample ranges, or validate
-//! ancillary chunk contents. A consumer that renders the PNG
-//! must still decode defensively. CPU work is bounded by the
+//! For indexed-colour images the rows are also unfiltered
+//! (all five PNG filter types, per Adam7 pass) and every
+//! reconstructed sample — packed sub-byte samples included,
+//! padding bits past the last pixel ignored — must name an
+//! entry of the PLTE palette; an index past the palette is
+//! refused here, not left for a renderer to trip over.
+//! Ancillary chunk contents are validated by the caller
+//! (`guest_agent`). A consumer that renders the PNG must
+//! still decode defensively. CPU work is bounded by the
 //! declared decoded size (itself capped by the caller): a
 //! small IDAT declaring a near-cap raster of zeros will be
 //! inflated byte by byte up to that cap before it can be
 //! accepted or refused on size.
 
+/// Palette bound for an indexed-colour image: reconstructed
+/// samples of `bit_depth` must all be `< entries`.
+#[derive(Clone, Copy)]
+pub(crate) struct PaletteCheck {
+    pub entries: u64,
+    pub bit_depth: u8,
+}
+
 /// Validate the concatenated IDAT payload `idat` as one zlib
 /// stream decoding to exactly the rows in `segments`, each
-/// `(row_len_including_filter_byte, row_count)`.
-pub(crate) fn validate_png_idat(idat: &[u8], segments: &[(u64, u64)]) -> Result<(), String> {
-    let expected: u64 = segments.iter().map(|(row_len, rows)| row_len * rows).sum();
+/// `(row_len_including_filter_byte, row_count, pixels_per_row)`.
+/// When `palette` is set, rows are unfiltered and every
+/// reconstructed sample must name a palette entry.
+pub(crate) fn validate_png_idat(
+    idat: &[u8],
+    segments: &[(u64, u64, u64)],
+    palette: Option<PaletteCheck>,
+) -> Result<(), String> {
+    let expected: u64 = segments.iter().map(|(row_len, rows, _)| row_len * rows).sum();
     if idat.len() < 2 {
         return Err("clipboard PNG IDAT is truncated before the zlib header".into());
     }
@@ -64,7 +82,7 @@ pub(crate) fn validate_png_idat(idat: &[u8], segments: &[(u64, u64)]) -> Result<
         return Err("clipboard PNG IDAT zlib stream names a preset dictionary".into());
     }
     let mut reader = BitReader::new(&idat[2..]);
-    let mut sink = Sink::new(segments, expected);
+    let mut sink = Sink::new(segments, expected, palette);
     loop {
         let final_block = reader.bits(1)?;
         match reader.bits(2)? {
@@ -123,20 +141,33 @@ pub(crate) fn validate_png_idat(idat: &[u8], segments: &[(u64, u64)]) -> Result<
 /// back-references, incremental Adler-32, exact-size cap, and
 /// per-row filter-byte checking. Never holds the raster.
 struct Sink<'a> {
-    segments: &'a [(u64, u64)],
+    segments: &'a [(u64, u64, u64)],
     expected: u64,
     produced: u64,
     window: Box<[u8; 32 * 1024]>,
     segment: usize,
     row: u64,
     col: u64,
+    palette: Option<PaletteCheck>,
+    /// Unfilter state, only allocated for indexed images
+    /// (bpp is 1 there: one channel, depth <= 8). Sized to
+    /// the widest segment row; the caller caps width, so
+    /// this is bounded by the declared raster geometry.
+    filter: u8,
+    cur_row: Vec<u8>,
+    prev_row: Vec<u8>,
     adler_a: u64,
     adler_b: u64,
     adler_since_mod: u32,
 }
 
 impl<'a> Sink<'a> {
-    fn new(segments: &'a [(u64, u64)], expected: u64) -> Self {
+    fn new(segments: &'a [(u64, u64, u64)], expected: u64, palette: Option<PaletteCheck>) -> Self {
+        let row_bytes = if palette.is_some() {
+            segments.iter().map(|(len, _, _)| len.saturating_sub(1)).max().unwrap_or(0) as usize
+        } else {
+            0
+        };
         Self {
             segments,
             expected,
@@ -145,6 +176,10 @@ impl<'a> Sink<'a> {
             segment: 0,
             row: 0,
             col: 0,
+            palette,
+            filter: 0,
+            cur_row: vec![0u8; row_bytes],
+            prev_row: vec![0u8; row_bytes],
             adler_a: 1,
             adler_b: 0,
             adler_since_mod: 0,
@@ -160,10 +195,43 @@ impl<'a> Sink<'a> {
                 self.expected
             ));
         }
-        if self.col == 0 && byte > 4 {
-            return Err(format!(
-                "clipboard PNG scanline filter type {byte} is not a PNG filter type"
-            ));
+        if self.col == 0 {
+            if byte > 4 {
+                return Err(format!(
+                    "clipboard PNG scanline filter type {byte} is not a PNG filter type"
+                ));
+            }
+            self.filter = byte;
+        } else if self.palette.is_some() {
+            // Unfilter (PNG filter types, bpp = 1): predictors
+            // read the reconstructed left/up/up-left bytes;
+            // the previous row is zero at a pass start.
+            let i = (self.col - 1) as usize;
+            let left = if i == 0 { 0 } else { self.cur_row[i - 1] };
+            let up = self.prev_row[i];
+            let up_left = if i == 0 { 0 } else { self.prev_row[i - 1] };
+            let predictor = match self.filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                _ => {
+                    let p = i32::from(left) + i32::from(up) - i32::from(up_left);
+                    let (pa, pb, pc) = (
+                        (p - i32::from(left)).abs(),
+                        (p - i32::from(up)).abs(),
+                        (p - i32::from(up_left)).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    }
+                }
+            };
+            self.cur_row[i] = byte.wrapping_add(predictor);
         }
         self.window[(self.produced & 0x7fff) as usize] = byte;
         self.produced += 1;
@@ -181,12 +249,62 @@ impl<'a> Sink<'a> {
         // current segment exists.
         self.col += 1;
         if self.col == self.segments[self.segment].0 {
+            if let Some(palette) = self.palette {
+                self.check_palette_row(palette)?;
+                // This row becomes the predictor row; at a
+                // segment (Adam7 pass) boundary the next pass
+                // starts from a zero row again.
+                let row_bytes = (self.segments[self.segment].0 - 1) as usize;
+                self.prev_row[..row_bytes].copy_from_slice(&self.cur_row[..row_bytes]);
+                if self.row + 1 == self.segments[self.segment].1 {
+                    self.prev_row.iter_mut().for_each(|b| *b = 0);
+                }
+            }
             self.col = 0;
             self.row += 1;
             if self.row == self.segments[self.segment].1 {
                 self.row = 0;
                 self.segment += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// Every reconstructed sample in the just-finished row
+    /// must name a palette entry. Sub-byte samples are packed
+    /// most-significant-bit first; bits past the last pixel
+    /// of the row are padding and ignored.
+    fn check_palette_row(&self, palette: PaletteCheck) -> Result<(), String> {
+        let pixels = self.segments[self.segment].2;
+        let row_bytes = (self.segments[self.segment].0 - 1) as usize;
+        let row = &self.cur_row[..row_bytes];
+        let bad = |index: u64| {
+            Err(format!(
+                "clipboard PNG palette index {index} has no PLTE entry                  (palette holds {})",
+                palette.entries
+            ))
+        };
+        match palette.bit_depth {
+            8 => {
+                for &index in row.iter().take(pixels as usize) {
+                    if u64::from(index) >= palette.entries {
+                        return bad(u64::from(index));
+                    }
+                }
+            }
+            depth @ (1 | 2 | 4) => {
+                let per_byte = 8 / u64::from(depth);
+                let mask = (1u16 << depth) - 1;
+                for pixel in 0..pixels {
+                    let byte = row[(pixel / per_byte) as usize];
+                    let shift = 8 - u64::from(depth) * (pixel % per_byte + 1);
+                    let index = u64::from((u16::from(byte) >> shift) & mask);
+                    if index >= palette.entries {
+                        return bad(index);
+                    }
+                }
+            }
+            _ => return Err("clipboard PNG indexed bit depth is not legal".into()),
         }
         Ok(())
     }
@@ -508,31 +626,31 @@ mod tests {
 
     #[test]
     fn exact_size_filter_and_adler_enforced() {
-        let segments = [(9, 3)]; // 27 bytes, filters at 0/9/18
-        assert!(validate_png_idat(&stored_zlib(&[0u8; 27]), &segments).is_ok());
-        let over = validate_png_idat(&stored_zlib(&[0u8; 28]), &segments).unwrap_err();
+        let segments = [(9, 3, 2)]; // 27 bytes, filters at 0/9/18
+        assert!(validate_png_idat(&stored_zlib(&[0u8; 27]), &segments, None).is_ok());
+        let over = validate_png_idat(&stored_zlib(&[0u8; 28]), &segments, None).unwrap_err();
         assert!(over.contains("expands past"), "{over}");
-        let under = validate_png_idat(&stored_zlib(&[0u8; 26]), &segments).unwrap_err();
+        let under = validate_png_idat(&stored_zlib(&[0u8; 26]), &segments, None).unwrap_err();
         assert!(under.contains("not the 27 bytes"), "{under}");
         let mut bad_filter = [0u8; 27];
         bad_filter[9] = 5;
-        let err = validate_png_idat(&stored_zlib(&bad_filter), &segments).unwrap_err();
+        let err = validate_png_idat(&stored_zlib(&bad_filter), &segments, None).unwrap_err();
         assert!(err.contains("filter type 5"), "{err}");
         let mut bad_adler = stored_zlib(&[0u8; 27]);
         let last = bad_adler.len() - 1;
         bad_adler[last] ^= 1;
-        let err = validate_png_idat(&bad_adler, &segments).unwrap_err();
+        let err = validate_png_idat(&bad_adler, &segments, None).unwrap_err();
         assert!(err.contains("Adler-32"), "{err}");
         // Multi-segment (Adam7-shaped) filter positions: rows
         // of 3, 3, then 5 — filters at offsets 0, 3, 6.
-        let segments = [(3, 2), (5, 1)];
-        assert!(validate_png_idat(&stored_zlib(&[0u8; 11]), &segments).is_ok());
+        let segments = [(3, 2, 2), (5, 1, 4)];
+        assert!(validate_png_idat(&stored_zlib(&[0u8; 11]), &segments, None).is_ok());
         let mut raw = [0u8; 11];
         raw[6] = 9;
-        assert!(validate_png_idat(&stored_zlib(&raw), &segments).is_err());
+        assert!(validate_png_idat(&stored_zlib(&raw), &segments, None).is_err());
         raw[6] = 0;
         raw[5] = 9; // data byte, not a filter
-        assert!(validate_png_idat(&stored_zlib(&raw), &segments).is_ok());
+        assert!(validate_png_idat(&stored_zlib(&raw), &segments, None).is_ok());
     }
 
     #[test]
@@ -541,8 +659,8 @@ mod tests {
         // After 32768 bytes a distance-32768 match must read
         // the window's oldest byte (the filter byte), and the
         // following bytes must track the wrap exactly.
-        let segments = [(40000, 1)];
-        let mut sink = Sink::new(&segments, 40000);
+        let segments = [(40000, 1, 39999)];
+        let mut sink = Sink::new(&segments, 40000, None);
         sink.push(0).unwrap();
         for i in 1..32768u32 {
             sink.push((i % 251) as u8).unwrap();
@@ -554,7 +672,7 @@ mod tests {
         assert_eq!(&sink.window[0..4], &[0, 1, 2, 3]);
         assert_eq!(sink.produced, 32772);
         // Distance past the output start refuses.
-        let mut sink = Sink::new(&segments, 40000);
+        let mut sink = Sink::new(&segments, 40000, None);
         sink.push(0).unwrap();
         assert!(sink.push_match(3, 2).is_err());
         assert!(sink.push_match(3, 0).is_err());
@@ -592,11 +710,11 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&"78016360c00900001b0001"[i..i + 2], 16).unwrap())
             .collect();
-        let segments = [(9, 3)];
-        assert!(validate_png_idat(&stream, &segments).is_ok());
+        let segments = [(9, 3, 2)];
+        assert!(validate_png_idat(&stream, &segments, None).is_ok());
         for cut in 0..stream.len() {
             assert!(
-                validate_png_idat(&stream[..cut], &segments).is_err(),
+                validate_png_idat(&stream[..cut], &segments, None).is_err(),
                 "prefix {cut} must refuse"
             );
         }
@@ -607,7 +725,7 @@ mod tests {
             for mask in [0x01u8, 0x80, 0xff] {
                 let mut mutated = stream.clone();
                 mutated[i] ^= mask;
-                let _ = validate_png_idat(&mutated, &segments);
+                let _ = validate_png_idat(&mutated, &segments, None);
             }
         }
         // Same over a stored stream, where every mutation of
@@ -616,12 +734,12 @@ mod tests {
         // (which a bare xor never produces).
         let stored = stored_zlib(&[0u8; 27]);
         for cut in 0..stored.len() {
-            assert!(validate_png_idat(&stored[..cut], &segments).is_err());
+            assert!(validate_png_idat(&stored[..cut], &segments, None).is_err());
         }
         for i in 0..stored.len() {
             let mut mutated = stored.clone();
             mutated[i] ^= 0xff;
-            let _ = validate_png_idat(&mutated, &segments);
+            let _ = validate_png_idat(&mutated, &segments, None);
         }
     }
 }

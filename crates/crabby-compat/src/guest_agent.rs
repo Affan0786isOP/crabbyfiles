@@ -537,8 +537,9 @@ fn png_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Row segments `(row_len_including_filter_byte, row_count)`
-/// the IDAT stream must decode to for this IHDR: one segment
+/// Row segments `(row_len_including_filter_byte, row_count,
+/// pixels_per_row)` the IDAT stream must decode to for this
+/// IHDR: one segment
 /// for a non-interlaced image, one per non-empty Adam7 pass
 /// for an interlaced one (pass rows are narrower and carry
 /// their own filter bytes, so the interlaced decoded size is
@@ -549,11 +550,11 @@ fn png_row_segments(
     channels: u64,
     bit_depth: u8,
     interlace: u8,
-) -> Vec<(u64, u64)> {
+) -> Vec<(u64, u64, u64)> {
     let row_len =
         |pixels: u32| (u64::from(pixels) * channels * u64::from(bit_depth)).div_ceil(8) + 1;
     if interlace == 0 {
-        return vec![(row_len(width), u64::from(height))];
+        return vec![(row_len(width), u64::from(height), u64::from(width))];
     }
     // Adam7 passes: (x_start, y_start, x_step, y_step).
     const PASSES: [(u32, u32, u32, u32); 7] = [
@@ -578,10 +579,232 @@ fn png_row_segments(
             0
         };
         if pass_width > 0 && pass_height > 0 {
-            segments.push((row_len(pass_width), u64::from(pass_height)));
+            segments.push((row_len(pass_width), u64::from(pass_height), u64::from(pass_width)));
         }
     }
     segments
+}
+
+
+/// PNG keyword (tEXt/zTXt/iTXt/iCCP/sPLT name): 1..=79
+/// printable Latin-1 bytes, no leading/trailing space, no
+/// consecutive spaces.
+fn png_keyword_ok(keyword: &[u8]) -> bool {
+    !keyword.is_empty()
+        && keyword.len() <= 79
+        && keyword.first() != Some(&b' ')
+        && keyword.last() != Some(&b' ')
+        && keyword
+            .iter()
+            .all(|&b| (32..=126).contains(&b) || b >= 161)
+        && !keyword.windows(2).any(|w| w == b"  ")
+}
+
+/// Split a `keyword\0rest` chunk body, validating the keyword.
+fn png_keyword_split<'a>(kind: &[u8], body: &'a [u8]) -> Result<&'a [u8], String> {
+    let nul = body.iter().position(|&b| b == 0).ok_or_else(|| {
+        format!(
+            "clipboard PNG {} chunk has no keyword separator",
+            String::from_utf8_lossy(kind)
+        )
+    })?;
+    if !png_keyword_ok(&body[..nul]) {
+        return Err(format!(
+            "clipboard PNG {} chunk keyword is not a legal PNG keyword",
+            String::from_utf8_lossy(kind)
+        ));
+    }
+    Ok(&body[nul + 1..])
+}
+
+/// Validate one known ancillary chunk's body, length, and
+/// value rules. Ordering/singleton rules live in the chunk
+/// walk; unknown ancillary chunks are ignored by the caller
+/// (PNG requires that), unknown critical chunks refuse.
+#[allow(clippy::too_many_arguments)]
+fn check_png_ancillary(
+    kind: &[u8],
+    body: &[u8],
+    colour_type: u8,
+    bit_depth: u8,
+    palette_entries: Option<usize>,
+) -> Result<(), String> {
+    let name = String::from_utf8_lossy(kind);
+    let bad = |what: &str| Err(format!("clipboard PNG {name} chunk {what}"));
+    let max_sample: u32 = if bit_depth >= 16 {
+        0xffff
+    } else {
+        (1u32 << bit_depth) - 1
+    };
+    let u16_at = |i: usize| u32::from(u16::from_be_bytes([body[i], body[i + 1]]));
+    match kind {
+        b"gAMA" => {
+            if body.len() != 4 {
+                return bad("length is not 4");
+            }
+        }
+        b"cHRM" => {
+            if body.len() != 32 {
+                return bad("length is not 32");
+            }
+        }
+        b"cICP" => {
+            // PNG 3rd edition: primaries, transfer, matrix
+            // (must be 0 for RGB), video-full-range flag.
+            if body.len() != 4 || body[2] != 0 || body[3] > 1 {
+                return bad("is not a legal cICP chunk");
+            }
+        }
+        b"cLLI" => {
+            if body.len() != 8 {
+                return bad("length is not 8");
+            }
+        }
+        b"mDCv" => {
+            if body.len() != 24 {
+                return bad("length is not 24");
+            }
+        }
+        b"sRGB" => {
+            if body.len() != 1 || body[0] > 3 {
+                return bad("rendering intent is not 0..=3");
+            }
+        }
+        b"sBIT" => {
+            let want = match colour_type {
+                0 => 1,
+                2 | 3 => 3,
+                4 => 2,
+                _ => 4,
+            };
+            // Indexed sBIT describes the palette samples (8-bit).
+            let cap = if colour_type == 3 { 8 } else { bit_depth };
+            if body.len() != want || body.iter().any(|&v| v == 0 || v > cap) {
+                return bad("significant bits are out of range");
+            }
+        }
+        b"iCCP" => {
+            let rest = png_keyword_split(kind, body)?;
+            if rest.len() < 2 || rest[0] != 0 {
+                return bad("compression method is not 0 or profile is empty");
+            }
+        }
+        b"bKGD" => match colour_type {
+            3 => {
+                if body.len() != 1
+                    || palette_entries.is_none_or(|entries| usize::from(body[0]) >= entries)
+                {
+                    return bad("background index has no PLTE entry");
+                }
+            }
+            0 | 4 => {
+                if body.len() != 2 || u16_at(0) > max_sample {
+                    return bad("background gray is out of range");
+                }
+            }
+            _ => {
+                if body.len() != 6 || (0..3).any(|i| u16_at(i * 2) > max_sample) {
+                    return bad("background colour is out of range");
+                }
+            }
+        },
+        b"hIST" => {
+            if palette_entries.is_none_or(|entries| body.len() != entries * 2) {
+                return bad("length is not twice the palette size");
+            }
+        }
+        b"tRNS" => match colour_type {
+            3 => {
+                if palette_entries.is_none_or(|entries| body.len() > entries) {
+                    return bad("alpha list is longer than the palette");
+                }
+            }
+            0 => {
+                if body.len() != 2 || u16_at(0) > max_sample {
+                    return bad("transparent gray is out of range");
+                }
+            }
+            2 => {
+                if body.len() != 6 || (0..3).any(|i| u16_at(i * 2) > max_sample) {
+                    return bad("transparent colour is out of range");
+                }
+            }
+            _ => return bad("is forbidden with an alpha channel"),
+        },
+        b"pHYs" => {
+            if body.len() != 9 || body[8] > 1 {
+                return bad("length or unit specifier is illegal");
+            }
+        }
+        b"sPLT" => {
+            let rest = png_keyword_split(kind, body)?;
+            if rest.is_empty() || !matches!(rest[0], 8 | 16) {
+                return bad("sample depth is not 8 or 16");
+            }
+            let entry = if rest[0] == 8 { 6 } else { 10 };
+            if (rest.len() - 1) % entry != 0 {
+                return bad("palette entries are truncated");
+            }
+        }
+        b"tIME" => {
+            if body.len() != 7
+                || !(1..=12).contains(&body[2])
+                || !(1..=31).contains(&body[3])
+                || body[4] > 23
+                || body[5] > 59
+                || body[6] > 60
+            {
+                return bad("timestamp fields are out of range");
+            }
+        }
+        b"tEXt" => {
+            let text = png_keyword_split(kind, body)?;
+            if text
+                .iter()
+                .any(|&b| !(32..=126).contains(&b) && b < 161 && b != b'\n')
+            {
+                return bad("text is not printable Latin-1");
+            }
+        }
+        b"zTXt" => {
+            let rest = png_keyword_split(kind, body)?;
+            if rest.len() < 2 || rest[0] != 0 {
+                return bad("compression method is not 0 or text is empty");
+            }
+        }
+        b"iTXt" => {
+            let rest = png_keyword_split(kind, body)?;
+            if rest.len() < 2 || rest[0] > 1 || rest[1] != 0 {
+                return bad("compression flag/method is illegal");
+            }
+            // Language tag and translated keyword are each
+            // NUL-terminated; the text itself is UTF-8.
+            let mut parts = rest[2..].splitn(3, |&b| b == 0);
+            let (Some(language), Some(translated), Some(text)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return bad("is missing its language/translated-keyword fields");
+            };
+            if !language.iter().all(|&b| (32..=126).contains(&b))
+                || std::str::from_utf8(translated).is_err()
+                || std::str::from_utf8(text).is_err()
+            {
+                return bad("language, translated keyword, or text is not valid");
+            }
+        }
+        b"sTER" => {
+            if body.len() != 1 || body[0] > 1 {
+                return bad("mode is not 0 or 1");
+            }
+        }
+        b"oFFs" => {
+            if body.len() != 9 || body[8] > 2 {
+                return bad("length or unit specifier is illegal");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// PNG validation: signature, a well-formed IHDR (legal
@@ -597,9 +820,13 @@ fn png_row_segments(
 /// header-only, truncated, corrupt-IDAT, or
 /// oversize-expanding PNG is refused here rather than
 /// announced as a validated clipboard image that no decoder
-/// can open. Unfiltering, palette-index, and ancillary-chunk
-/// validation remain the rendering decoder's job; it must
-/// still decode defensively.
+/// can open. Indexed rows are unfiltered and every sample
+/// must name a PLTE entry; ancillary chunks are validated
+/// for the PNG chunk rules (unknown critical chunks refuse,
+/// singleton/order/length/value rules for the known
+/// ancillary set, keyword structure for text/profile
+/// chunks). A rendering decoder must still decode
+/// defensively.
 fn check_png_payload(data: &[u8]) -> Result<(), String> {
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     if !data.starts_with(PNG_SIGNATURE) {
@@ -642,7 +869,7 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
         ));
     }
     let segments = png_row_segments(width, height, channels, bit_depth, interlace);
-    let decoded: u64 = segments.iter().map(|(row_len, rows)| row_len * rows).sum();
+    let decoded: u64 = segments.iter().map(|(row_len, rows, _)| row_len * rows).sum();
     if decoded > MAX_PNG_DECODED_BYTES {
         return Err(format!(
             "clipboard PNG {width}x{height} decodes past the \
@@ -658,15 +885,30 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
     let mut idat_ended = false;
     let mut idat: Vec<u8> = Vec::new();
     let mut seen_plte = false;
+    let mut palette_entries: Option<usize> = None;
+    // Singleton ancillary chunks already seen, and whether a
+    // chunk that must follow PLTE (bKGD/hIST/tRNS) has been
+    // seen — PLTE after one of those is out of order even
+    // when the PLTE is only a suggested palette.
+    let mut seen_singletons: Vec<[u8; 4]> = Vec::new();
+    let mut seen_after_plte_chunk = false;
     let mut first = true;
     loop {
         if data.len() - pos < 12 {
             return Err("clipboard PNG payload is truncated mid-chunk".into());
         }
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        if len > 0x7fff_ffff {
+            return Err("clipboard PNG chunk length exceeds the PNG maximum".into());
+        }
         let kind = &data[pos + 4..pos + 8];
         if !kind.iter().all(u8::is_ascii_alphabetic) {
             return Err("clipboard PNG chunk type is not ASCII letters".into());
+        }
+        // The third letter is the reserved bit: it must be
+        // uppercase in every conforming PNG.
+        if kind[2].is_ascii_lowercase() {
+            return Err("clipboard PNG chunk type sets the reserved bit".into());
         }
         let end = pos
             .checked_add(12)
@@ -685,16 +927,23 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
         }
         let was_first = first;
         first = false;
+        let body = &data[pos + 8..end - 4];
         match kind {
             b"IHDR" if !was_first => {
                 return Err("clipboard PNG has a second IHDR chunk".into());
             }
+            b"IHDR" => {}
             b"PLTE" => {
                 if seen_plte {
                     return Err("clipboard PNG has a second PLTE chunk".into());
                 }
                 if seen_idat {
                     return Err("clipboard PNG PLTE chunk follows IDAT".into());
+                }
+                if seen_after_plte_chunk {
+                    return Err(
+                        "clipboard PNG PLTE chunk follows a chunk that must follow PLTE".into(),
+                    );
                 }
                 if matches!(colour_type, 0 | 4) {
                     return Err("clipboard PNG grayscale image must not carry a PLTE chunk".into());
@@ -713,6 +962,7 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
                     );
                 }
                 seen_plte = true;
+                palette_entries = Some(len / 3);
             }
             b"IDAT" => {
                 if idat_ended {
@@ -722,7 +972,7 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
                     return Err("clipboard PNG indexed-colour image has no PLTE chunk".into());
                 }
                 seen_idat = true;
-                idat.extend_from_slice(&data[pos + 8..end - 4]);
+                idat.extend_from_slice(body);
             }
             b"IEND" => {
                 if len != 0 {
@@ -734,11 +984,82 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
                 if !seen_idat {
                     return Err("clipboard PNG has no IDAT chunk".into());
                 }
-                return crate::png_inflate::validate_png_idat(&idat, &segments);
+                let palette = (colour_type == 3).then(|| crate::png_inflate::PaletteCheck {
+                    entries: palette_entries.unwrap_or(0) as u64,
+                    bit_depth,
+                });
+                return crate::png_inflate::validate_png_idat(&idat, &segments, palette);
             }
             _ => {
+                // Unknown critical chunk: PNG requires a
+                // decoder to refuse, never to ignore it.
+                if kind[0].is_ascii_uppercase() {
+                    return Err(format!(
+                        "clipboard PNG carries unknown critical chunk {}",
+                        String::from_utf8_lossy(kind)
+                    ));
+                }
                 if seen_idat {
                     idat_ended = true;
+                }
+                // Known ancillary chunks: singleton, ordering,
+                // and body rules. Unknown ancillary chunks are
+                // ignored, as PNG requires.
+                const SINGLETONS: [&[u8; 4]; 16] = [
+                    b"bKGD", b"cHRM", b"cICP", b"cLLI", b"eXIf", b"gAMA", b"hIST", b"iCCP",
+                    b"mDCv", b"oFFs", b"pHYs", b"sBIT", b"sRGB", b"sTER", b"tIME", b"tRNS",
+                ];
+                // Colour-space chunks precede PLTE and IDAT.
+                const BEFORE_PLTE: [&[u8; 4]; 8] = [
+                    b"cHRM", b"cICP", b"cLLI", b"gAMA", b"iCCP", b"mDCv", b"sBIT", b"sRGB",
+                ];
+                // These follow PLTE (when present; hIST and
+                // indexed bKGD/tRNS require it) and precede IDAT.
+                const AFTER_PLTE: [&[u8; 4]; 3] = [b"bKGD", b"hIST", b"tRNS"];
+                // These precede IDAT but may sit either side
+                // of PLTE.
+                const BEFORE_IDAT: [&[u8; 4]; 3] = [b"oFFs", b"pHYs", b"sTER"];
+                let known = SINGLETONS.iter().any(|k| kind == *k)
+                    || matches!(kind, b"sPLT" | b"tEXt" | b"zTXt" | b"iTXt");
+                if known {
+                    let kind4: [u8; 4] = kind.try_into().unwrap();
+                    if SINGLETONS.iter().any(|k| kind == *k) {
+                        if seen_singletons.contains(&kind4) {
+                            return Err(format!(
+                                "clipboard PNG has a second {} chunk",
+                                String::from_utf8_lossy(kind)
+                            ));
+                        }
+                        seen_singletons.push(kind4);
+                    }
+                    if BEFORE_PLTE.iter().any(|k| kind == *k) && (seen_plte || seen_idat) {
+                        return Err(format!(
+                            "clipboard PNG {} chunk follows PLTE or IDAT",
+                            String::from_utf8_lossy(kind)
+                        ));
+                    }
+                    if AFTER_PLTE.iter().any(|k| kind == *k) {
+                        if seen_idat {
+                            return Err(format!(
+                                "clipboard PNG {} chunk follows IDAT",
+                                String::from_utf8_lossy(kind)
+                            ));
+                        }
+                        if (kind == b"hIST" || colour_type == 3) && !seen_plte {
+                            return Err(format!(
+                                "clipboard PNG {} chunk precedes PLTE",
+                                String::from_utf8_lossy(kind)
+                            ));
+                        }
+                        seen_after_plte_chunk = true;
+                    }
+                    if (BEFORE_IDAT.iter().any(|k| kind == *k) || kind == b"sPLT") && seen_idat {
+                        return Err(format!(
+                            "clipboard PNG {} chunk follows IDAT",
+                            String::from_utf8_lossy(kind)
+                        ));
+                    }
+                    check_png_ancillary(kind, body, colour_type, bit_depth, palette_entries)?;
                 }
             }
         }
@@ -2902,6 +3223,131 @@ mod tests {
             ],
         );
         assert!(!png_ok(&plte_too_big), "palette over bit depth");
+    }
+
+
+    #[test]
+    fn png_palette_index_after_unfilter_refused() {
+        // Indexed 4x1 depth 8, 2-entry palette: index 2 names
+        // no palette entry, however it is filtered.
+        let plte = (b"PLTE", vec![0, 0, 0, 255, 255, 255]);
+        let mk = |raw: &[u8]| {
+            png_from_chunks(4, 1, 8, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+        };
+        assert!(png_ok(&mk(&[0, 0, 1, 1, 0])), "filter 0 in range");
+        assert!(!png_ok(&mk(&[0, 0, 1, 2, 0])), "filter 0 index 2");
+        // Sub (bpp 1): filtered 0,1,0,0 reconstructs 0,1,1,1;
+        // 0,1,1,0 reconstructs 0,1,2,2 — every filtered byte
+        // is itself a legal index, only unfiltering exposes it.
+        assert!(png_ok(&mk(&[1, 0, 1, 0, 0])), "Sub in range");
+        assert!(!png_ok(&mk(&[1, 0, 1, 1, 0])), "Sub index 2");
+        // Average: recon[i] = filt + floor((left+up)/2), up=0:
+        // 0, 1+0, 1+0 ... choose filt 0,1,1,0 -> 0,1,1,0 valid;
+        // filt 1,1,1,0 -> 1,1,1,0 valid; filt 0,1,2,0 -> 0,1,2.
+        assert!(png_ok(&mk(&[3, 0, 1, 1, 0])), "Average in range");
+        assert!(!png_ok(&mk(&[3, 0, 1, 2, 0])), "Average index 2");
+        // Paeth with up=0 predicts left: same shape as Sub.
+        assert!(png_ok(&mk(&[4, 0, 1, 0, 0])), "Paeth in range");
+        assert!(!png_ok(&mk(&[4, 0, 1, 1, 0])), "Paeth index 2");
+        // Up: second row adds the first row byte-wise.
+        let mk2 = |raw: &[u8]| {
+            png_from_chunks(2, 2, 8, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+        };
+        assert!(png_ok(&mk2(&[0, 1, 1, 2, 0, 0])), "Up in range");
+        assert!(!png_ok(&mk2(&[0, 1, 1, 2, 1, 0])), "Up index 2");
+        // Sub-byte depth 2, 2-entry palette: samples 0,1,2,0
+        // packed 0b00_01_10_00 refuse; 0,1,1,0 accept. Padding
+        // bits past the last pixel (width 3) are ignored.
+        let mkd2 = |w: u32, raw: &[u8]| {
+            png_from_chunks(w, 1, 2, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+        };
+        assert!(png_ok(&mkd2(4, &[0, 0b0001_0100])));
+        assert!(!png_ok(&mkd2(4, &[0, 0b0001_1000])));
+        assert!(png_ok(&mkd2(3, &[0, 0b0001_0011])), "padding ignored");
+        // Depth 1 / 4 packing likewise.
+        let mkd = |d: u8, raw: &[u8]| {
+            png_from_chunks(2, 1, d, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+        };
+        assert!(png_ok(&mkd(1, &[0, 0b0100_0000])));
+        assert!(png_ok(&mkd(4, &[0, 0x01])));
+        assert!(!png_ok(&mkd(4, &[0, 0x02])));
+        // Adam7: 8x8 indexed, 1-entry palette, 79 raw bytes;
+        // a 1 in the final pass row refuses, all-zero accepts.
+        let one = (b"PLTE", vec![9, 9, 9]);
+        let raw = vec![0u8; 79];
+        let ok = png_from_chunks(8, 8, 8, 3, 1, &[one.clone(), (b"IDAT", stored_zlib(&raw)), (b"IEND", Vec::new())]);
+        assert!(png_ok(&ok), "Adam7 in range");
+        let mut raw = raw;
+        let last = raw.len() - 1;
+        raw[last] = 1;
+        let bad = png_from_chunks(8, 8, 8, 3, 1, &[one, (b"IDAT", stored_zlib(&raw)), (b"IEND", Vec::new())]);
+        assert!(!png_ok(&bad), "Adam7 index past palette");
+    }
+
+    #[test]
+    fn png_chunk_rules_refused() {
+        let idat = || (b"IDAT", stored_zlib(&[0, 0, 0, 0, 0]));
+        let iend = || (b"IEND", Vec::new());
+        // 1x1 gray8 raw is filter+1 byte; use RGBA helpers via
+        // 1x1 colour 6 (filter + 4 bytes) for generic chunks.
+        let mk = |chunks: &[(&[u8; 4], Vec<u8>)]| png_from_chunks(1, 1, 8, 6, 0, chunks);
+        assert!(png_ok(&mk(&[idat(), iend()])));
+        // Unknown critical chunk: a decoder must not ignore it.
+        assert!(!png_ok(&mk(&[(b"ABCD", vec![1]), idat(), iend()])), "unknown critical");
+        // Unknown ancillary is ignored; reserved-bit violation
+        // (third letter lowercase) is not a legal chunk type.
+        assert!(png_ok(&mk(&[(b"abCD", vec![1]), idat(), iend()])), "unknown ancillary");
+        assert!(!png_ok(&mk(&[(b"abcD", vec![1]), idat(), iend()])), "reserved bit");
+        // Singleton ancillary chunks may not repeat, must carry
+        // their spec length/values, and colour chunks precede
+        // PLTE/IDAT.
+        let gama = (b"gAMA", 45455u32.to_be_bytes().to_vec());
+        assert!(png_ok(&mk(&[gama.clone(), idat(), iend()])));
+        assert!(!png_ok(&mk(&[gama.clone(), gama.clone(), idat(), iend()])), "dup gAMA");
+        assert!(!png_ok(&mk(&[(b"gAMA", vec![0, 1]), idat(), iend()])), "gAMA length");
+        assert!(!png_ok(&mk(&[(b"sRGB", vec![4]), idat(), iend()])), "sRGB value");
+        assert!(png_ok(&mk(&[(b"sRGB", vec![0]), gama.clone(), idat(), iend()])));
+        assert!(!png_ok(&mk(&[(b"cHRM", vec![0; 31]), idat(), iend()])), "cHRM length");
+        assert!(!png_ok(&mk(&[(b"sBIT", vec![8, 8, 8]), idat(), iend()])), "sBIT RGBA needs 4");
+        assert!(!png_ok(&mk(&[(b"sBIT", vec![9, 8, 8, 8]), idat(), iend()])), "sBIT over depth");
+        assert!(png_ok(&mk(&[(b"sBIT", vec![8, 8, 8, 8]), idat(), iend()])));
+        // tRNS is forbidden with an alpha channel; pHYs must
+        // precede IDAT and carry a legal unit; tIME fields are
+        // calendar-checked.
+        assert!(!png_ok(&mk(&[(b"tRNS", vec![0; 6]), idat(), iend()])), "tRNS on RGBA");
+        let phys = vec![0, 0, 0x0e, 0xc2, 0, 0, 0x0e, 0xc2, 1];
+        assert!(png_ok(&mk(&[(b"pHYs", phys.clone()), idat(), iend()])));
+        assert!(!png_ok(&mk(&[idat(), (b"pHYs", phys.clone()), iend()])), "pHYs after IDAT");
+        let mut bad_unit = phys.clone();
+        bad_unit[8] = 2;
+        assert!(!png_ok(&mk(&[(b"pHYs", bad_unit), idat(), iend()])), "pHYs unit");
+        let time = |m: u8| vec![0x07, 0xe8, m, 19, 12, 0, 0];
+        assert!(png_ok(&mk(&[(b"tIME", time(12)), idat(), iend()])));
+        assert!(!png_ok(&mk(&[(b"tIME", time(13)), idat(), iend()])), "tIME month");
+        // Text/profile chunk structure.
+        assert!(png_ok(&mk(&[(b"tEXt", b"Comment\0hello".to_vec()), idat(), iend()])));
+        assert!(!png_ok(&mk(&[(b"tEXt", b"no separator".to_vec()), idat(), iend()])), "tEXt null");
+        assert!(!png_ok(&mk(&[(b"tEXt", b" lead\0x".to_vec()), idat(), iend()])), "tEXt keyword");
+        assert!(!png_ok(&mk(&[(b"zTXt", b"Comment\0\x01abc".to_vec()), idat(), iend()])), "zTXt method");
+        assert!(!png_ok(&mk(&[(b"iCCP", b"profile\0\x01abc".to_vec()), idat(), iend()])), "iCCP method");
+        assert!(png_ok(&mk(&[(b"iCCP", b"profile\0\0abc".to_vec()), idat(), iend()])));
+        // Indexed-image ancillary rules: bKGD/hIST/tRNS are
+        // bounded by the palette and follow PLTE.
+        let plte = (b"PLTE", vec![0, 0, 0, 255, 255, 255]);
+        let iidat = || (b"IDAT", stored_zlib(&[0, 0]));
+        let imk = |chunks: &[(&[u8; 4], Vec<u8>)]| png_from_chunks(1, 1, 8, 3, 0, chunks);
+        assert!(png_ok(&imk(&[plte.clone(), (b"bKGD", vec![1]), iidat(), iend()])));
+        assert!(!png_ok(&imk(&[plte.clone(), (b"bKGD", vec![2]), iidat(), iend()])), "bKGD index");
+        assert!(!png_ok(&imk(&[(b"bKGD", vec![0]), plte.clone(), iidat(), iend()])), "bKGD before PLTE");
+        assert!(png_ok(&imk(&[plte.clone(), (b"hIST", vec![0, 1, 0, 2]), iidat(), iend()])));
+        assert!(!png_ok(&imk(&[plte.clone(), (b"hIST", vec![0, 1]), iidat(), iend()])), "hIST length");
+        assert!(png_ok(&imk(&[plte.clone(), (b"tRNS", vec![0, 128]), iidat(), iend()])));
+        assert!(!png_ok(&imk(&[plte.clone(), (b"tRNS", vec![0, 1, 2]), iidat(), iend()])), "tRNS over palette");
+        // Colour chunk after PLTE (suggested palette on RGB).
+        let rmk = |chunks: &[(&[u8; 4], Vec<u8>)]| png_from_chunks(1, 1, 8, 2, 0, chunks);
+        let ridat = || (b"IDAT", stored_zlib(&[0, 0, 0, 0]));
+        assert!(!png_ok(&rmk(&[plte.clone(), gama.clone(), ridat(), iend()])), "gAMA after PLTE");
+        assert!(png_ok(&rmk(&[gama, plte, ridat(), iend()])));
     }
 
     #[test]
