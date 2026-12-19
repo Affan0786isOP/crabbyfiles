@@ -56,7 +56,7 @@ use crabby_image_viewer::edit::{
 use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
 use crabby_image_viewer::i18n::{strings, Locale};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
-use crabby_image_viewer::metadata::xmp_metadata;
+use crabby_image_viewer::metadata::{iptc_metadata, xmp_metadata};
 use crabby_image_viewer::prefs::{default_prefs_path, ViewerPrefs};
 use crabby_image_viewer::recents::{default_recents_path, Recents};
 use crabby_image_viewer::safeio;
@@ -751,6 +751,12 @@ impl App {
         // XMP (title/keywords/rating) after EXIF; labels that
         // EXIF already provided win.
         for (label, value) in xmp_metadata(&data).fields() {
+            if !head.iter().any(|(l, _)| *l == label) {
+                head.push((label, value));
+            }
+        }
+        // IPTC (headline/caption/byline) after XMP, same dedupe.
+        for (label, value) in iptc_metadata(&data).fields() {
             if !head.iter().any(|(l, _)| *l == label) {
                 head.push((label, value));
             }
@@ -6595,6 +6601,9 @@ fn main() {
                 }
                 let xmp = xmp_metadata(&data);
                 for (label, value) in xmp.fields() {
+                    println!("{label}: {value}");
+                }
+                for (label, value) in iptc_metadata(&data).fields() {
                     println!("{label}: {value}");
                 }
                 if let Ok(img) = decode_still(&data) {

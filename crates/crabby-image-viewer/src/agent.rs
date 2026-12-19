@@ -45,7 +45,9 @@ use crate::color::{color_info, ColorInfo};
 use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
-use crate::metadata::{xmp_metadata, XmpMetadata};
+use crate::metadata::{
+    iptc_metadata, strip_metadata, xmp_metadata, IptcMetadata, StripReport, XmpMetadata,
+};
 use crate::safeio;
 use crate::tools::{
     ensure_export_dir, export_batch_paths, load_for_export, scan_paths, write_contact_sheet,
@@ -184,6 +186,15 @@ pub struct MetadataReport {
     pub name: String,
     pub format: &'static str,
     pub metadata: XmpMetadata,
+    pub iptc: IptcMetadata,
+}
+
+/// Result of `strip_metadata_copy`: the new file written and
+/// what was removed from it (original untouched).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StripOutcome {
+    pub path: std::path::PathBuf,
+    pub report: StripReport,
 }
 
 /// Aggregate analysis report: palette/sharpness/hashes, never
@@ -399,6 +410,7 @@ impl AgentApi {
             }
         };
         let metadata = xmp_metadata(&prefix);
+        let iptc = iptc_metadata(&prefix);
         self.log(
             now,
             "read_metadata",
@@ -414,6 +426,7 @@ impl AgentApi {
             name,
             format: format_name(&prefix),
             metadata,
+            iptc,
         })
     }
 
@@ -805,6 +818,83 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Write a metadata-stripped copy (EXIF/XMP/IPTC/comments
+    /// removed, image data untouched) of one gallery photo
+    /// into `crabby-export/`, for privacy-safe sharing.
+    /// Always-confirm; new file only (never overwrites, the
+    /// original is untouched); JPEG/PNG/WebP only.
+    pub fn strip_metadata_copy(
+        &mut self,
+        index: Option<usize>,
+        strip_icc: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<StripOutcome, String> {
+        self.always_confirm_gate("strip_metadata_copy", confirmed, now)?;
+        let index = index.unwrap_or(self.gallery.index);
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            self.log(
+                now,
+                "strip_metadata_copy",
+                format!("no image {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no image with index {index}"));
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data = safeio::read_bounded(&path, safeio::MAX_IMAGE_BYTES, "image file")
+            .map_err(|e| format!("cannot read {name}: {e}"))?;
+        let (clean, report) = match strip_metadata(&data, strip_icc) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.log(
+                    now,
+                    "strip_metadata_copy",
+                    format!("refused {name:?}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        let dir = self.export_dir()?;
+        let stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        let ext = path
+            .extension()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "img".into());
+        let desired = dir.join(format!("{stem}-clean.{ext}"));
+        let written = crate::edit::write_export_new(&desired, &clean)
+            .map_err(|e| format!("write stripped copy: {e}"))?;
+        self.log(
+            now,
+            "strip_metadata_copy",
+            format!(
+                "stripped copy of {name:?} written (removed: {}; {} -> {} bytes)",
+                if report.removed.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    report.removed.join(", ")
+                },
+                report.bytes_before,
+                report.bytes_after
+            ),
+            true,
+            "delete the stripped copy to undo; original untouched",
+        );
+        Ok(StripOutcome {
+            path: written,
+            report,
+        })
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -973,6 +1063,17 @@ impl AgentApi {
             info(
                 "contact_sheet",
                 "Write a labelled contact-sheet image of the gallery to a crabby-export subfolder; new file only",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            info(
+                "strip_metadata_copy",
+                "Write a metadata-stripped copy (EXIF/XMP/IPTC removed) of one photo to crabby-export; new file only, original untouched",
                 p.can_control,
                 true,
                 if p.can_control {
