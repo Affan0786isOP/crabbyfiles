@@ -14014,9 +14014,7 @@ mod session_services_cli_tests {
 
     #[test]
     fn session_services_status_line_format() {
-        use crabby_shell::session_services_status::{
-            SessionServicesState, SessionServicesStatus,
-        };
+        use crabby_shell::session_services_status::{SessionServicesState, SessionServicesStatus};
         let status = SessionServicesStatus {
             state: SessionServicesState::Running,
             started_epoch_secs: 1_700_000_000,
