@@ -1586,7 +1586,7 @@ pub fn host_module_for_config_key(key: &str) -> Option<&'static str> {
     })
 }
 
-fn host_step_id(module: &str) -> &'static str {
+pub(crate) fn host_step_id(module: &str) -> &'static str {
     match module {
         "input" => "host.input",
         "accessibility" => "host.accessibility",
@@ -1596,6 +1596,15 @@ fn host_step_id(module: &str) -> &'static str {
         "search" => "host.search",
         "storage" => "host.storage",
         "apps" => "host.apps",
+        "accounts" => "host.accounts",
+        "devices" => "host.devices",
+        "display" => "host.display",
+        "gaming" => "host.gaming",
+        "notifications" => "host.notifications",
+        "personalization" => "host.personalization",
+        "power" => "host.power",
+        "sound" => "host.sound",
+        "system_update" => "host.system_update",
         _ => "host.unknown",
     }
 }
@@ -2667,6 +2676,13 @@ mod tests {
             Some("privacy_security")
         );
         assert_eq!(host_module_for_config_key("personalization.theme"), None);
+        // Round-2 non-applet pages are batch host surfaces too,
+        // each with its own step id (never host.unknown).
+        for module in crate::settings_applet_backends::NON_APPLET_HOST_EXECUTOR_MODULES {
+            let key = format!("ext.{module}.some.row");
+            assert_eq!(host_module_for_config_key(&key), Some(*module), "{key}");
+            assert_eq!(host_step_id(module), format!("host.{module}"), "{module}");
+        }
         let cfg = foundation::Config::new();
         // Dry run: host steps planned + gated, nothing executes.
         let runner = MockRunner::new();

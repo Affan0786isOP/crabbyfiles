@@ -6470,8 +6470,8 @@ impl Sheet {
                 arity(1, 1)?;
                 spill::mode_mult(&self.array_arg(args, 0, visiting)?)
             }
-            "TREND" => {
-                arity(1, 3)?;
+            "TREND" | "GROWTH" => {
+                arity(1, 4)?;
                 let y = self.array_arg(args, 0, visiting)?;
                 let x = match args.get(1) {
                     Some(_) => Some(self.array_arg(args, 1, visiting)?),
@@ -6481,7 +6481,41 @@ impl Sheet {
                     Some(_) => Some(self.array_arg(args, 2, visiting)?),
                     None => None,
                 };
-                spill::trend(&y, x.as_ref(), new_x.as_ref())
+                let const_ = self.scalar_bool_arg(args, 3, true, visiting)?;
+                if name == "TREND" {
+                    crate::regress::trend(&y, x.as_ref(), new_x.as_ref(), const_)
+                } else {
+                    crate::regress::growth(&y, x.as_ref(), new_x.as_ref(), const_)
+                }
+            }
+            "LINEST" | "LOGEST" => {
+                arity(1, 4)?;
+                let y = self.array_arg(args, 0, visiting)?;
+                let x = match args.get(1) {
+                    Some(_) => Some(self.array_arg(args, 1, visiting)?),
+                    None => None,
+                };
+                let const_ = self.scalar_bool_arg(args, 2, true, visiting)?;
+                let stats = self.scalar_bool_arg(args, 3, false, visiting)?;
+                if name == "LINEST" {
+                    crate::regress::linest(&y, x.as_ref(), const_, stats)
+                } else {
+                    crate::regress::logest(&y, x.as_ref(), const_, stats)
+                }
+            }
+            "MMULT" => {
+                arity(2, 2)?;
+                let a = self.array_arg(args, 0, visiting)?;
+                let b = self.array_arg(args, 1, visiting)?;
+                crate::regress::mmult(&a, &b)
+            }
+            "MINVERSE" => {
+                arity(1, 1)?;
+                crate::regress::minverse(&self.array_arg(args, 0, visiting)?)
+            }
+            "MDETERM" => {
+                arity(1, 1)?;
+                crate::regress::mdeterm(&self.array_arg(args, 0, visiting)?)
             }
             "INDEX" => {
                 arity(2, 4)?;
@@ -13806,6 +13840,81 @@ mod tests {
             "=HSTACK(UNIQUE(B1:B4),SEQUENCE(2))",
         );
         assert_eq!(s.display(CellAddr::parse("E16").unwrap()), "2");
+    }
+
+    #[test]
+    fn swoop_d_linest_logest_growth_matrix_spills() {
+        let mut s = Sheet::new("Reg");
+        // y = 2*x1 + 3*x2 + 1 in A:C; exponential in E:F.
+        for (addr, v) in [
+            ("A1", "3"),
+            ("A2", "4"),
+            ("A3", "6"),
+            ("A4", "8"),
+            ("A5", "9"),
+            ("B1", "1"),
+            ("B2", "0"),
+            ("B3", "1"),
+            ("B4", "2"),
+            ("B5", "1"),
+            ("C1", "0"),
+            ("C2", "1"),
+            ("C3", "1"),
+            ("C4", "1"),
+            ("C5", "2"),
+            ("E1", "2"),
+            ("E2", "6"),
+            ("E3", "18"),
+            ("E4", "54"),
+            ("F1", "0"),
+            ("F2", "1"),
+            ("F3", "2"),
+            ("F4", "3"),
+        ] {
+            s.set(CellAddr::parse(addr).unwrap(), v);
+        }
+        // LINEST stats block spills 5x3: m2, m1, b / se / r2...
+        s.set(
+            CellAddr::parse("H1").unwrap(),
+            "=LINEST(A1:A5,B1:C5,TRUE,TRUE)",
+        );
+        assert_eq!(s.display(CellAddr::parse("H1").unwrap()), "3");
+        assert_eq!(s.display(CellAddr::parse("I1").unwrap()), "2");
+        assert_eq!(s.display(CellAddr::parse("J1").unwrap()), "1");
+        assert_eq!(s.display(CellAddr::parse("H3").unwrap()), "1");
+        assert_eq!(s.display(CellAddr::parse("J3").unwrap()), "#N/A");
+        assert!(s.is_spill_ghost(CellAddr::parse("H2").unwrap()));
+        // INDEX over LINEST picks one coefficient.
+        s.set(
+            CellAddr::parse("H7").unwrap(),
+            "=INDEX(LINEST(A1:A5,B1:C5),1,2)",
+        );
+        assert_eq!(s.display(CellAddr::parse("H7").unwrap()), "2");
+        // Multi-variable TREND + LOGEST/GROWTH.
+        s.set(CellAddr::parse("H8").unwrap(), "=TREND(A1:A5,B1:C5,B3:C3)");
+        assert_eq!(s.display(CellAddr::parse("H8").unwrap()), "6");
+        s.set(CellAddr::parse("H9").unwrap(), "=LOGEST(E1:E4,F1:F4)");
+        assert_eq!(s.display(CellAddr::parse("H9").unwrap()), "3");
+        assert_eq!(s.display(CellAddr::parse("I9").unwrap()), "2");
+        s.set(CellAddr::parse("H10").unwrap(), "=GROWTH(E1:E4,F1:F4,4)");
+        assert_eq!(s.display(CellAddr::parse("H10").unwrap()), "162");
+        // Matrix family.
+        s.set(
+            CellAddr::parse("H12").unwrap(),
+            "=MMULT(SEQUENCE(2,2),SEQUENCE(2,2))",
+        );
+        assert_eq!(s.display(CellAddr::parse("H12").unwrap()), "7");
+        assert_eq!(s.display(CellAddr::parse("I13").unwrap()), "22");
+        s.set(CellAddr::parse("H14").unwrap(), "=MDETERM(SEQUENCE(2,2))");
+        assert_eq!(s.display(CellAddr::parse("H14").unwrap()), "-2");
+        s.set(CellAddr::parse("H15").unwrap(), "=MINVERSE(SEQUENCE(2,2))");
+        assert_eq!(s.display(CellAddr::parse("H15").unwrap()), "-2");
+        assert_eq!(s.display(CellAddr::parse("H16").unwrap()), "1.5");
+        // Errors stay honest in-cell.
+        s.set(CellAddr::parse("H18").unwrap(), "=LINEST(A1:A5,B1:B4)");
+        assert_eq!(s.display(CellAddr::parse("H18").unwrap()), "#REF!");
+        s.set(CellAddr::parse("H19").unwrap(), "=LOGEST(A1:A5,B1:B5)");
+        assert_ne!(s.display(CellAddr::parse("H19").unwrap()), "#NUM!");
     }
 
     #[test]
