@@ -1,0 +1,1422 @@
+//! OpenSSH client-config parsing, resolution and connection
+//! planning (Leap-9).
+//!
+//! A terminal that offers "connect to host…" favourites ends
+//! up re-implementing `~/.ssh/config` badly: `Host` blocks
+//! with glob patterns and negation, `Match` criteria,
+//! first-obtained-value-wins (the opposite of most config
+//! formats), cumulative options (`IdentityFile`, forwards),
+//! `%h`/`%r` token expansion, and `ProxyJump` chains. This
+//! module is the pure model of that file so the UI can list
+//! hosts, preview what a connection *would* do, and warn
+//! about the dangerous lines before anything dials out.
+//!
+//! Safety posture, in line with the rest of the crate:
+//!
+//! - Nothing here connects, spawns, or reads the filesystem.
+//!   `Include` directives are recorded, never followed;
+//!   `Match exec` criteria are never executed (the block is
+//!   treated as non-matching and flagged — fail closed);
+//!   `ProxyCommand` / `LocalCommand` values are surfaced as
+//!   risks and are *never* placed in a planned argv.
+//! - Bounded everything: input bytes, lines, blocks,
+//!   options, patterns, identity files, forwards and jump
+//!   hops. A hostile or accidental megabyte config is a
+//!   parse report, not a hang.
+//! - The audit names the classic footguns a pasted config
+//!   snippet smuggles in: `StrictHostKeyChecking no`,
+//!   `UserKnownHostsFile /dev/null`, `ForwardAgent yes` on a
+//!   wildcard host, world-bound local forwards, and command
+//!   execution hooks.
+//!
+//! Honest limits: `Match canonical`/`final` two-pass
+//! canonicalisation is modelled as "matches, with a note"
+//! rather than actually canonicalising; certificate options
+//! are carried as data, not validated; token expansion
+//! covers the documented `ssh_config(5)` set that does not
+//! need host state we do not have (`%i` uid, `%C` hash and
+//! `%k` host-key alias are flagged, left literal).
+
+use std::collections::BTreeMap;
+
+/// Largest config text accepted.
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+/// Most lines examined.
+pub const MAX_LINES: usize = 8192;
+/// Most `Host`/`Match`/global blocks.
+pub const MAX_BLOCKS: usize = 512;
+/// Most options retained per block.
+pub const MAX_OPTIONS_PER_BLOCK: usize = 256;
+/// Most patterns on one `Host` line.
+pub const MAX_PATTERNS: usize = 64;
+/// Most cumulative identity files kept for one host.
+pub const MAX_IDENTITY_FILES: usize = 16;
+/// Most forwards (all kinds) kept for one host.
+pub const MAX_FORWARDS: usize = 64;
+/// Longest `ProxyJump` chain resolved.
+pub const MAX_JUMP_HOPS: usize = 8;
+/// Longest single option value retained.
+pub const MAX_VALUE_CHARS: usize = 2048;
+
+/// One `keyword value` line. Keyword is lower-cased; the
+/// value is unquoted if it was double-quoted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshOption {
+    pub keyword: String,
+    pub value: String,
+    pub line: usize,
+}
+
+/// What opens a block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    /// Options before the first `Host`/`Match` (apply always,
+    /// and — first-value-wins — therefore override later
+    /// blocks, which surprises everyone exactly once).
+    Global,
+    /// `Host` with its pattern list (globs, `!` negation).
+    Host(Vec<String>),
+    /// `Match` with raw criterion tokens (`user bob`,
+    /// `host *.example.com`, `all`, …).
+    Match(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub options: Vec<SshOption>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshConfig {
+    pub blocks: Vec<Block>,
+    /// `Include` arguments, recorded but never followed.
+    pub includes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseIssue {
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParseReport {
+    pub config: SshConfig,
+    pub errors: Vec<ParseIssue>,
+    pub warnings: Vec<ParseIssue>,
+}
+
+/// Keywords this module understands well enough to model or
+/// at least carry. Anything else is kept in `extras` on
+/// resolution but warned about at parse time, because a
+/// typo'd keyword in ssh_config is silently ignored by ssh
+/// for `Host` blocks yet fatal in some positions — the user
+/// deserves to see it either way.
+const KNOWN_KEYWORDS: &[&str] = &[
+    "hostname",
+    "user",
+    "port",
+    "identityfile",
+    "certificatefile",
+    "proxyjump",
+    "proxycommand",
+    "localforward",
+    "remoteforward",
+    "dynamicforward",
+    "stricthostkeychecking",
+    "userknownhostsfile",
+    "globalknownhostsfile",
+    "forwardagent",
+    "forwardx11",
+    "forwardx11trusted",
+    "serveraliveinterval",
+    "serveralivecountmax",
+    "connecttimeout",
+    "connectionattempts",
+    "compression",
+    "requesttty",
+    "remotecommand",
+    "localcommand",
+    "permitlocalcommand",
+    "identitiesonly",
+    "batchmode",
+    "checkhostip",
+    "hashknownhosts",
+    "visualhostkey",
+    "updatehostkeys",
+    "addkeystoagent",
+    "controlmaster",
+    "controlpath",
+    "controlpersist",
+    "sendenv",
+    "setenv",
+    "preferredauthentications",
+    "pubkeyauthentication",
+    "passwordauthentication",
+    "kbdinteractiveauthentication",
+    "challengeresponseauthentication",
+    "gssapiauthentication",
+    "hostbasedauthentication",
+    "ciphers",
+    "macs",
+    "kexalgorithms",
+    "hostkeyalgorithms",
+    "pubkeyacceptedalgorithms",
+    "casignaturealgorithms",
+    "canonicalizehostname",
+    "canonicaldomains",
+    "canonicalizefallbacklocal",
+    "canonicalizemaxcnames",
+    "canonicalizepermittedcnames",
+    "hostkeyalias",
+    "knownhostscommand",
+    "pkcs11provider",
+    "securitykeyprovider",
+    "fingerprinthash",
+    "loglevel",
+    "syslogfacility",
+    "escapechar",
+    "exitonforwardfailure",
+    "gatewayports",
+    "permitremoteopen",
+    "clearallforwardings",
+    "tunnel",
+    "tunneldevice",
+    "verifyhostkeydns",
+    "ipqos",
+    "addressfamily",
+    "bindaddress",
+    "bindinterface",
+    "protocol",
+    "useprivilegedport",
+    "fallbackuptorlogin",
+    "rhostsrsaauthentication",
+    "rsaauthentication",
+    "identityagent",
+    "forwardx11timeout",
+    "sessiontype",
+    "stdinnull",
+    "forkafterauthentication",
+    "connectionsharing",
+    "numberofpasswordprompts",
+    "obscurekeystroketiming",
+    "channelttimeout",
+    "enableescapecommandline",
+    "requiredrsasize",
+    "tag",
+    "ignoredunknown",
+];
+
+/// Cumulative keywords: every matching occurrence appends
+/// instead of first-value-wins.
+const CUMULATIVE: &[&str] = &[
+    "identityfile",
+    "certificatefile",
+    "localforward",
+    "remoteforward",
+    "dynamicforward",
+    "sendenv",
+    "setenv",
+];
+
+fn is_known(keyword: &str) -> bool {
+    KNOWN_KEYWORDS.contains(&keyword)
+}
+
+fn is_cumulative(keyword: &str) -> bool {
+    CUMULATIVE.contains(&keyword)
+}
+
+/// Split `keyword value`, `keyword=value` and
+/// `keyword = value` forms. Returns lower-cased keyword and
+/// the value with one pair of surrounding double quotes
+/// removed.
+fn split_option(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let kw_end = line
+        .find(|c: char| c.is_whitespace() || c == '=')
+        .unwrap_or(line.len());
+    let keyword = line[..kw_end].to_ascii_lowercase();
+    let rest = line[kw_end..].trim_start();
+    let rest = rest.strip_prefix('=').map(str::trim_start).unwrap_or(rest);
+    let mut value = rest.trim().to_string();
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value = value[1..value.len() - 1].to_string();
+    }
+    Some((keyword, value))
+}
+
+/// Parse config text into blocks. Never fails wholesale:
+/// problems land in `errors`/`warnings` with line numbers
+/// and parsing continues, because a preview tool that
+/// refuses the whole file over one bad line helps nobody.
+pub fn parse(text: &str) -> ParseReport {
+    let mut report = ParseReport::default();
+    if text.len() > MAX_CONFIG_BYTES {
+        report.errors.push(ParseIssue {
+            line: 0,
+            message: format!(
+                "config is {} bytes; cap is {MAX_CONFIG_BYTES}, nothing parsed",
+                text.len()
+            ),
+        });
+        return report;
+    }
+    let mut current: Option<Block> = None;
+    let flush = |report: &mut ParseReport, current: &mut Option<Block>| {
+        if let Some(block) = current.take() {
+            if report.config.blocks.len() < MAX_BLOCKS {
+                report.config.blocks.push(block);
+            } else {
+                report.warnings.push(ParseIssue {
+                    line: block.line,
+                    message: format!("block cap ({MAX_BLOCKS}) reached; block dropped"),
+                });
+            }
+        }
+    };
+    for (idx, raw) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        if lineno > MAX_LINES {
+            report.warnings.push(ParseIssue {
+                line: lineno,
+                message: format!("line cap ({MAX_LINES}) reached; rest ignored"),
+            });
+            break;
+        }
+        let Some((keyword, value)) = split_option(raw) else {
+            continue;
+        };
+        if value.chars().count() > MAX_VALUE_CHARS {
+            report.errors.push(ParseIssue {
+                line: lineno,
+                message: format!(
+                    "value for '{keyword}' exceeds {MAX_VALUE_CHARS} chars; line skipped"
+                ),
+            });
+            continue;
+        }
+        match keyword.as_str() {
+            "host" => {
+                flush(&mut report, &mut current);
+                let patterns: Vec<String> = value
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|p| !p.is_empty())
+                    .take(MAX_PATTERNS)
+                    .map(str::to_string)
+                    .collect();
+                if patterns.is_empty() {
+                    report.errors.push(ParseIssue {
+                        line: lineno,
+                        message: "Host line with no patterns".into(),
+                    });
+                }
+                current = Some(Block {
+                    kind: BlockKind::Host(patterns),
+                    options: Vec::new(),
+                    line: lineno,
+                });
+            }
+            "match" => {
+                flush(&mut report, &mut current);
+                let criteria: Vec<String> = value
+                    .split_whitespace()
+                    .take(MAX_PATTERNS)
+                    .map(str::to_string)
+                    .collect();
+                if criteria.is_empty() {
+                    report.errors.push(ParseIssue {
+                        line: lineno,
+                        message: "Match line with no criteria".into(),
+                    });
+                }
+                current = Some(Block {
+                    kind: BlockKind::Match(criteria),
+                    options: Vec::new(),
+                    line: lineno,
+                });
+            }
+            "include" => {
+                // Recorded, never followed: this layer does no
+                // filesystem access, and an Include can pull
+                // in files the preview never showed.
+                report.config.includes.push(value);
+                report.warnings.push(ParseIssue {
+                    line: lineno,
+                    message: "Include recorded but not followed by the planner".into(),
+                });
+            }
+            _ => {
+                if !is_known(&keyword) {
+                    report.warnings.push(ParseIssue {
+                        line: lineno,
+                        message: format!(
+                            "unknown keyword '{keyword}' (ssh may ignore or reject it)"
+                        ),
+                    });
+                }
+                if value.is_empty() {
+                    report.errors.push(ParseIssue {
+                        line: lineno,
+                        message: format!("keyword '{keyword}' with no value"),
+                    });
+                    continue;
+                }
+                let block = current.get_or_insert_with(|| Block {
+                    kind: BlockKind::Global,
+                    options: Vec::new(),
+                    line: lineno,
+                });
+                if block.options.len() >= MAX_OPTIONS_PER_BLOCK {
+                    report.warnings.push(ParseIssue {
+                        line: lineno,
+                        message: format!(
+                            "option cap ({MAX_OPTIONS_PER_BLOCK}) for block at line {}; option dropped",
+                            block.line
+                        ),
+                    });
+                    continue;
+                }
+                block.options.push(SshOption {
+                    keyword,
+                    value,
+                    line: lineno,
+                });
+            }
+        }
+    }
+    flush(&mut report, &mut current);
+    report
+}
+
+/// ssh glob match: `*` any run, `?` one char. Iterative
+/// two-pointer matcher, linear-ish and allocation-free, so
+/// a hostile pattern cannot backtrack the UI to death.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Does a `Host` pattern list match `alias`? A negated
+/// match vetoes the block even if a positive pattern also
+/// matches (ssh_config(5) semantics).
+pub fn host_patterns_match(patterns: &[String], alias: &str) -> bool {
+    let mut positive = false;
+    for pattern in patterns {
+        if let Some(negated) = pattern.strip_prefix('!') {
+            if glob_match(negated, alias) {
+                return false;
+            }
+        } else if glob_match(pattern, alias) {
+            positive = true;
+        }
+    }
+    positive
+}
+
+/// Literal (non-glob, non-negated) host aliases, in file
+/// order, de-duplicated — the completion/favourites list.
+pub fn literal_hosts(config: &SshConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for block in &config.blocks {
+        if let BlockKind::Host(patterns) = &block.kind {
+            for pattern in patterns {
+                if !pattern.starts_with('!')
+                    && !pattern.contains(['*', '?'])
+                    && !out.contains(pattern)
+                {
+                    out.push(pattern.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Context a resolution runs against. All caller-supplied;
+/// nothing is probed from the host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolveContext {
+    pub local_user: String,
+    pub local_host: String,
+    pub home_dir: String,
+}
+
+/// One parsed port forward.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forward {
+    pub kind: ForwardKind,
+    /// Bind address; empty means ssh's default (localhost,
+    /// or wildcard with `GatewayPorts`).
+    pub bind: String,
+    pub listen_port: u16,
+    /// Destination host (empty for dynamic/SOCKS).
+    pub dest_host: String,
+    pub dest_port: u16,
+    /// Unix-socket path form, when used instead of host:port.
+    pub socket_path: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardKind {
+    Local,
+    Remote,
+    Dynamic,
+}
+
+fn parse_port(text: &str) -> Option<u16> {
+    // Port 0 is meaningful in forwards (kernel picks), so it
+    // parses; callers that need a real port check separately.
+    text.parse::<u32>()
+        .ok()
+        .filter(|p| *p <= 65535)
+        .map(|p| p as u16)
+}
+
+/// Split `[bind:]port` honouring bracketed IPv6.
+fn split_bind_port(text: &str) -> Option<(String, u16)> {
+    if let Some(rest) = text.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let addr = &rest[..close];
+        let port = rest[close + 1..].strip_prefix(':')?;
+        return Some((addr.to_string(), parse_port(port)?));
+    }
+    match text.rsplit_once(':') {
+        Some((bind, port)) if !bind.is_empty() && !bind.contains(':') => {
+            Some((bind.to_string(), parse_port(port)?))
+        }
+        _ => Some((String::new(), parse_port(text)?)),
+    }
+}
+
+/// Parse one forward value. `None` on malformed input; the
+/// resolver records a warning rather than guessing.
+pub fn parse_forward(kind: ForwardKind, value: &str) -> Option<Forward> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    match kind {
+        ForwardKind::Dynamic => {
+            if parts.len() != 1 {
+                return None;
+            }
+            let (bind, listen_port) = split_bind_port(parts[0])?;
+            Some(Forward {
+                kind,
+                bind,
+                listen_port,
+                dest_host: String::new(),
+                dest_port: 0,
+                socket_path: String::new(),
+            })
+        }
+        ForwardKind::Local | ForwardKind::Remote => {
+            if parts.len() != 2 {
+                return None;
+            }
+            // Unix-socket forms contain a path separator.
+            if parts[0].contains('/') || parts[1].contains('/') {
+                return Some(Forward {
+                    kind,
+                    bind: String::new(),
+                    listen_port: 0,
+                    dest_host: String::new(),
+                    dest_port: 0,
+                    socket_path: format!("{} -> {}", parts[0], parts[1]),
+                });
+            }
+            let (bind, listen_port) = split_bind_port(parts[0])?;
+            let (dest_host, dest_port) = split_bind_port(parts[1])?;
+            if dest_host.is_empty() || dest_port == 0 {
+                return None;
+            }
+            Some(Forward {
+                kind,
+                bind,
+                listen_port,
+                dest_host,
+                dest_port,
+                socket_path: String::new(),
+            })
+        }
+    }
+}
+
+/// The effective options for one alias after first-value-wins
+/// resolution. Modelled fields are typed; everything else
+/// known lands in `extras` (lower-cased keyword → value).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EffectiveHost {
+    pub alias: String,
+    pub hostname: String,
+    pub user: String,
+    pub port: u16,
+    pub identity_files: Vec<String>,
+    pub certificate_files: Vec<String>,
+    pub forwards: Vec<Forward>,
+    pub proxy_jump: Option<String>,
+    /// Present but never planned into an argv.
+    pub proxy_command: Option<String>,
+    pub local_command: Option<String>,
+    pub remote_command: Option<String>,
+    pub strict_host_key_checking: Option<String>,
+    pub forward_agent: Option<String>,
+    pub extras: BTreeMap<String, String>,
+    /// Blocks that contributed, by opening line.
+    pub matched_block_lines: Vec<usize>,
+    pub warnings: Vec<String>,
+}
+
+fn truthy(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "yes" | "true" | "on" | "1"
+    )
+}
+
+/// Evaluate `Match` criteria. Fail-closed: an unknown
+/// criterion, or `exec` (which we will not run), makes the
+/// block not match and records why.
+fn match_criteria(
+    criteria: &[String],
+    alias: &str,
+    effective_user: &str,
+    ctx: &ResolveContext,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mut i = 0;
+    let mut any = false;
+    while i < criteria.len() {
+        let token = criteria[i].to_ascii_lowercase();
+        let (negated, name) = match token.strip_prefix('!') {
+            Some(rest) => (true, rest.to_string()),
+            None => (false, token),
+        };
+        let verdict = match name.as_str() {
+            "all" => Some(true),
+            // Two-pass canonicalisation is not modelled; the
+            // block is treated as matching so its options are
+            // visible in the preview, with a note.
+            "canonical" | "final" => {
+                warnings.push(format!(
+                    "Match {name}: canonicalisation pass not modelled; block shown as matching"
+                ));
+                Some(true)
+            }
+            "host" | "originalhost" | "user" | "localuser" | "tagged" | "command" => {
+                let Some(patterns) = criteria.get(i + 1) else {
+                    warnings.push(format!("Match {name} with no pattern list"));
+                    return false;
+                };
+                i += 1;
+                let subject = match name.as_str() {
+                    "host" | "originalhost" => alias,
+                    "user" => effective_user,
+                    "localuser" => ctx.local_user.as_str(),
+                    _ => "",
+                };
+                let list: Vec<String> = patterns.split(',').map(str::to_string).collect();
+                Some(host_patterns_match(&list, subject))
+            }
+            "exec" => {
+                warnings.push(
+                    "Match exec criterion refused (never executed by the planner); block treated as non-matching"
+                        .into(),
+                );
+                // Consume the command tokens conservatively:
+                // everything left belongs to exec.
+                return false;
+            }
+            other => {
+                warnings.push(format!(
+                    "unknown Match criterion '{other}'; block treated as non-matching"
+                ));
+                return false;
+            }
+        };
+        let verdict = verdict.unwrap_or(false);
+        if verdict == negated {
+            return false;
+        }
+        any = true;
+        i += 1;
+    }
+    any
+}
+
+/// Expand `ssh_config(5)` percent tokens we can honour
+/// purely. Unknown/host-state tokens are left literal and
+/// reported, never silently dropped.
+pub fn expand_tokens(
+    value: &str,
+    alias: &str,
+    hostname: &str,
+    user: &str,
+    port: u16,
+    ctx: &ResolveContext,
+) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(value.len());
+    let mut notes = Vec::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('h') => out.push_str(hostname),
+            Some('n') => out.push_str(alias),
+            Some('p') => out.push_str(&port.to_string()),
+            Some('r') => out.push_str(user),
+            Some('u') => out.push_str(&ctx.local_user),
+            Some('d') => out.push_str(&ctx.home_dir),
+            Some('l') => out.push_str(&ctx.local_host),
+            Some(other) => {
+                notes.push(format!(
+                    "token %{other} needs host state the planner does not have; left literal"
+                ));
+                out.push('%');
+                out.push(other);
+            }
+            None => {
+                notes.push("trailing lone % left literal".into());
+                out.push('%');
+            }
+        }
+    }
+    (out, notes)
+}
+
+/// Resolve one alias against the config: walk blocks in
+/// file order, first obtained scalar wins, cumulative
+/// options append (bounded).
+pub fn resolve(config: &SshConfig, alias: &str, ctx: &ResolveContext) -> EffectiveHost {
+    let mut eff = EffectiveHost {
+        alias: alias.to_string(),
+        hostname: alias.to_string(),
+        user: ctx.local_user.clone(),
+        port: 22,
+        ..Default::default()
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for block in &config.blocks {
+        let applies = match &block.kind {
+            BlockKind::Global => true,
+            BlockKind::Host(patterns) => host_patterns_match(patterns, alias),
+            BlockKind::Match(criteria) => {
+                match_criteria(criteria, alias, &eff.user.clone(), ctx, &mut eff.warnings)
+            }
+        };
+        if !applies {
+            continue;
+        }
+        eff.matched_block_lines.push(block.line);
+        for option in &block.options {
+            let key = option.keyword.as_str();
+            if !is_cumulative(key) {
+                if seen.iter().any(|s| s == key) {
+                    continue; // first obtained value wins
+                }
+                seen.push(key.to_string());
+            }
+            match key {
+                "hostname" => eff.hostname = option.value.clone(),
+                "user" => eff.user = option.value.clone(),
+                "port" => match parse_port(&option.value).filter(|p| *p != 0) {
+                    Some(p) => eff.port = p,
+                    None => eff.warnings.push(format!(
+                        "line {}: invalid Port '{}'; keeping {}",
+                        option.line, option.value, eff.port
+                    )),
+                },
+                "identityfile" => {
+                    if eff.identity_files.len() < MAX_IDENTITY_FILES {
+                        eff.identity_files.push(option.value.clone());
+                    }
+                }
+                "certificatefile" => {
+                    if eff.certificate_files.len() < MAX_IDENTITY_FILES {
+                        eff.certificate_files.push(option.value.clone());
+                    }
+                }
+                "localforward" | "remoteforward" | "dynamicforward" => {
+                    let kind = match key {
+                        "localforward" => ForwardKind::Local,
+                        "remoteforward" => ForwardKind::Remote,
+                        _ => ForwardKind::Dynamic,
+                    };
+                    match parse_forward(kind, &option.value) {
+                        Some(f) if eff.forwards.len() < MAX_FORWARDS => eff.forwards.push(f),
+                        Some(_) => eff
+                            .warnings
+                            .push(format!("forward cap ({MAX_FORWARDS}) reached")),
+                        None => eff.warnings.push(format!(
+                            "line {}: malformed {key} '{}'",
+                            option.line, option.value
+                        )),
+                    }
+                }
+                "proxyjump" => {
+                    eff.proxy_jump = if option.value.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(option.value.clone())
+                    }
+                }
+                "proxycommand" => {
+                    eff.proxy_command = if option.value.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(option.value.clone())
+                    }
+                }
+                "localcommand" => eff.local_command = Some(option.value.clone()),
+                "remotecommand" => eff.remote_command = Some(option.value.clone()),
+                "stricthostkeychecking" => {
+                    eff.strict_host_key_checking = Some(option.value.to_ascii_lowercase())
+                }
+                "forwardagent" => eff.forward_agent = Some(option.value.to_ascii_lowercase()),
+                _ => {
+                    eff.extras
+                        .entry(key.to_string())
+                        .or_insert_with(|| option.value.clone());
+                }
+            }
+        }
+    }
+    // Token expansion on the fields ssh expands it in.
+    let (hostname, notes) = expand_tokens(
+        &eff.hostname.clone(),
+        alias,
+        &eff.hostname.clone(),
+        &eff.user,
+        eff.port,
+        ctx,
+    );
+    eff.hostname = hostname;
+    eff.warnings.extend(notes);
+    let identities = std::mem::take(&mut eff.identity_files);
+    for identity in identities {
+        let (expanded, notes) =
+            expand_tokens(&identity, alias, &eff.hostname, &eff.user, eff.port, ctx);
+        eff.identity_files.push(expanded);
+        eff.warnings.extend(notes);
+    }
+    eff
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+    High,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Risk {
+    pub severity: Severity,
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// Audit one resolved host for the classic dangerous
+/// settings. Pure: judges values, never probes the host.
+pub fn audit(eff: &EffectiveHost) -> Vec<Risk> {
+    let mut risks = Vec::new();
+    let mut push = |severity, code, message: String| {
+        risks.push(Risk {
+            severity,
+            code,
+            message,
+        })
+    };
+    match eff.strict_host_key_checking.as_deref() {
+        Some("no") | Some("off") | Some("false") => push(
+            Severity::High,
+            "hostkey-checking-off",
+            "StrictHostKeyChecking is off: any machine can impersonate this host".into(),
+        ),
+        Some("accept-new") => push(
+            Severity::Info,
+            "hostkey-accept-new",
+            "StrictHostKeyChecking accept-new: first connection trusts blindly".into(),
+        ),
+        _ => {}
+    }
+    for key in ["userknownhostsfile", "globalknownhostsfile"] {
+        if let Some(value) = eff.extras.get(key) {
+            if value
+                .split_whitespace()
+                .any(|p| p == "/dev/null" || p.eq_ignore_ascii_case("nul"))
+            {
+                push(
+                    Severity::High,
+                    "known-hosts-discarded",
+                    format!("{key} points at the null device: host keys are never remembered"),
+                );
+            }
+        }
+    }
+    if let Some(agent) = &eff.forward_agent {
+        if truthy(agent) {
+            push(
+                Severity::Warning,
+                "agent-forwarding",
+                "ForwardAgent yes: anyone with root on the remote can use your agent keys".into(),
+            );
+        }
+    }
+    if let Some(x11) = eff.extras.get("forwardx11trusted") {
+        if truthy(x11) {
+            push(
+                Severity::Warning,
+                "x11-trusted",
+                "ForwardX11Trusted yes: remote programs get full X11 access".into(),
+            );
+        }
+    } else if let Some(x11) = eff.extras.get("forwardx11") {
+        if truthy(x11) {
+            push(
+                Severity::Info,
+                "x11-forwarding",
+                "ForwardX11 yes: remote programs can draw on your display".into(),
+            );
+        }
+    }
+    if eff.proxy_command.is_some() {
+        push(
+            Severity::High,
+            "proxy-command",
+            "ProxyCommand set: connecting runs a local command (planner never includes it)".into(),
+        );
+    }
+    if let Some(cmd) = &eff.local_command {
+        let permitted = eff
+            .extras
+            .get("permitlocalcommand")
+            .map(|v| truthy(v))
+            .unwrap_or(false);
+        push(
+            if permitted {
+                Severity::High
+            } else {
+                Severity::Info
+            },
+            "local-command",
+            format!(
+                "LocalCommand set{}: connecting would run a local command",
+                if permitted {
+                    " and permitted"
+                } else {
+                    " (inert without PermitLocalCommand)"
+                }
+            ),
+        );
+        let _ = cmd;
+    }
+    if let Some(cmd) = eff.extras.get("knownhostscommand") {
+        let _ = cmd;
+        push(
+            Severity::Warning,
+            "known-hosts-command",
+            "KnownHostsCommand set: host-key lookup runs a local command".into(),
+        );
+    }
+    if eff.user == "root" {
+        push(
+            Severity::Info,
+            "root-login",
+            "User is root: consider a named account plus sudo".into(),
+        );
+    }
+    for forward in &eff.forwards {
+        let world = matches!(forward.bind.as_str(), "0.0.0.0" | "*" | "::" | "[::]");
+        if world && forward.kind != ForwardKind::Remote {
+            push(
+                Severity::Warning,
+                "forward-world-bound",
+                format!(
+                    "{:?} forward on port {} binds all interfaces, not just localhost",
+                    forward.kind, forward.listen_port
+                ),
+            );
+        }
+        if forward.kind == ForwardKind::Dynamic && world {
+            push(
+                Severity::High,
+                "open-socks-proxy",
+                format!(
+                    "DynamicForward on port {} is an open SOCKS proxy for the network",
+                    forward.listen_port
+                ),
+            );
+        }
+    }
+    if eff
+        .extras
+        .get("gatewayports")
+        .map(|v| truthy(v) || v.eq_ignore_ascii_case("clientspecified"))
+        .unwrap_or(false)
+    {
+        push(
+            Severity::Warning,
+            "gateway-ports",
+            "GatewayPorts allows remote forwards to bind beyond localhost".into(),
+        );
+    }
+    if eff
+        .extras
+        .get("checkhostip")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "off"))
+        .unwrap_or(false)
+    {
+        push(
+            Severity::Info,
+            "checkhostip-off",
+            "CheckHostIP no: DNS spoofing of the host address goes unnoticed".into(),
+        );
+    }
+    risks.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.code.cmp(b.code)));
+    risks
+}
+
+/// One hop in a `ProxyJump` chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JumpHop {
+    pub alias: String,
+    pub user: String,
+    pub hostname: String,
+    pub port: u16,
+}
+
+/// A connection plan: data only. `argv` never contains a
+/// `ProxyCommand`/`LocalCommand`; when one is configured the
+/// plan says so in `blocked` and the caller must decide
+/// explicitly rather than the planner smuggling it in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionPlan {
+    pub target: EffectiveHost,
+    pub hops: Vec<JumpHop>,
+    pub argv: Vec<String>,
+    pub risks: Vec<Risk>,
+    pub blocked: Option<String>,
+}
+
+/// Parse one `ProxyJump` element: `[user@]host[:port]`.
+fn parse_jump_element(element: &str) -> Option<(Option<String>, String, Option<u16>)> {
+    let element = element.trim();
+    if element.is_empty() {
+        return None;
+    }
+    let (user, rest) = match element.rsplit_once('@') {
+        Some((u, r)) if !u.is_empty() && !r.is_empty() => (Some(u.to_string()), r),
+        _ => (None, element),
+    };
+    // Bare host (no port): split_bind_port would try to
+    // read it as a port number, so handle it directly.
+    if !rest.starts_with('[') && !rest.contains(':') {
+        return Some((user, rest.to_string(), None));
+    }
+    let (host, port) = split_bind_port(rest)?;
+    if host.is_empty() {
+        return None;
+    }
+    Some((user, host, Some(port)))
+}
+
+/// Resolve `alias` and its whole `ProxyJump` chain
+/// (each hop itself resolved against the config, bounded,
+/// cycle-checked) into a connection plan.
+pub fn plan_connection(
+    config: &SshConfig,
+    alias: &str,
+    ctx: &ResolveContext,
+) -> Result<ConnectionPlan, String> {
+    if alias.is_empty() || alias.chars().count() > 255 {
+        return Err("host alias is empty or over 255 chars".into());
+    }
+    if alias.starts_with('-') {
+        // An alias starting with '-' would be read as an ssh
+        // flag by anything that later builds a command line.
+        return Err("host alias must not start with '-'".into());
+    }
+    let target = resolve(config, alias, ctx);
+    let mut hops: Vec<JumpHop> = Vec::new();
+    let mut chain: Vec<String> = vec![alias.to_string()];
+    let mut blocked = None;
+    if target.proxy_command.is_some() {
+        blocked = Some(
+            "ProxyCommand is configured; the planner will not put a local command in the argv"
+                .to_string(),
+        );
+    }
+    // Walk the jump chain breadth-first from the target's
+    // ProxyJump list; each hop may itself declare jumps,
+    // which precede it (ssh connects outermost-first).
+    let mut pending: Vec<String> = match &target.proxy_jump {
+        Some(list) => list.split(',').map(str::to_string).collect(),
+        None => Vec::new(),
+    };
+    let mut guard = 0usize;
+    while let Some(element) = pending.first().cloned() {
+        pending.remove(0);
+        guard += 1;
+        if guard > MAX_JUMP_HOPS || hops.len() >= MAX_JUMP_HOPS {
+            return Err(format!("ProxyJump chain exceeds {MAX_JUMP_HOPS} hops"));
+        }
+        let Some((user, host, port)) = parse_jump_element(&element) else {
+            return Err(format!("malformed ProxyJump element '{element}'"));
+        };
+        if chain.iter().any(|seen| seen == &host) {
+            return Err(format!("ProxyJump cycle through '{host}'"));
+        }
+        chain.push(host.clone());
+        let hop_eff = resolve(config, &host, ctx);
+        if hop_eff.proxy_command.is_some() && blocked.is_none() {
+            blocked = Some(format!(
+                "jump host '{host}' uses ProxyCommand; not planned into argv"
+            ));
+        }
+        if let Some(nested) = &hop_eff.proxy_jump {
+            let mut nested: Vec<String> = nested.split(',').map(str::to_string).collect();
+            nested.extend(pending);
+            pending = nested;
+        }
+        hops.push(JumpHop {
+            alias: host,
+            user: user.unwrap_or(hop_eff.user),
+            hostname: hop_eff.hostname,
+            port: port.unwrap_or(hop_eff.port),
+        });
+    }
+    let risks = audit(&target);
+    let mut argv: Vec<String> = vec!["ssh".into()];
+    if !hops.is_empty() {
+        let jump = hops
+            .iter()
+            .map(|h| {
+                if h.port == 22 {
+                    format!("{}@{}", h.user, h.hostname)
+                } else {
+                    format!("{}@{}:{}", h.user, h.hostname, h.port)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        argv.push("-J".into());
+        argv.push(jump);
+    }
+    if target.port != 22 {
+        argv.push("-p".into());
+        argv.push(target.port.to_string());
+    }
+    if !target.user.is_empty() && target.user != ctx.local_user {
+        argv.push("-l".into());
+        argv.push(target.user.clone());
+    }
+    for identity in &target.identity_files {
+        argv.push("-i".into());
+        argv.push(identity.clone());
+    }
+    // `--` so a hostile hostname can never become a flag.
+    argv.push("--".into());
+    argv.push(target.hostname.clone());
+    Ok(ConnectionPlan {
+        target,
+        hops,
+        argv,
+        risks,
+        blocked,
+    })
+}
+
+/// Content-light summary for agent/UI lists: counts and
+/// risk codes, no paths, no command text.
+pub fn summary(plan: &ConnectionPlan) -> String {
+    let codes: Vec<&str> = plan.risks.iter().map(|r| r.code).collect();
+    format!(
+        "{} -> {}@{}:{} via {} hop(s), {} identit(y/ies), {} forward(s), risks [{}]{}",
+        plan.target.alias,
+        plan.target.user,
+        plan.target.hostname,
+        plan.target.port,
+        plan.hops.len(),
+        plan.target.identity_files.len(),
+        plan.target.forwards.len(),
+        codes.join(", "),
+        if plan.blocked.is_some() {
+            "; BLOCKED: local command hook configured"
+        } else {
+            ""
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> ResolveContext {
+        ResolveContext {
+            local_user: "remy".into(),
+            local_host: "laptop".into(),
+            home_dir: "/home/remy".into(),
+        }
+    }
+
+    const SAMPLE: &str = "\
+# comment
+Host bastion
+    HostName bastion.example.com
+    User ops
+    Port 2222
+    IdentityFile ~/.ssh/id_bastion
+
+Host *.internal !db.internal
+    User admin
+    ProxyJump bastion
+    ForwardAgent no
+
+Host db.internal
+    HostName 10.0.0.5
+    LocalForward 5432 localhost:5432
+
+Host *
+    ServerAliveInterval 60
+    IdentityFile ~/.ssh/id_default
+    StrictHostKeyChecking accept-new
+";
+
+    #[test]
+    fn parses_blocks_and_literals() {
+        let report = parse(SAMPLE);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.config.blocks.len(), 4);
+        assert_eq!(
+            literal_hosts(&report.config),
+            vec!["bastion", "db.internal"]
+        );
+    }
+
+    #[test]
+    fn first_value_wins_and_cumulative_appends() {
+        let report = parse(SAMPLE);
+        let eff = resolve(&report.config, "bastion", &ctx());
+        assert_eq!(eff.hostname, "bastion.example.com");
+        assert_eq!(eff.user, "ops");
+        assert_eq!(eff.port, 2222);
+        // IdentityFile from the bastion block AND Host *.
+        assert_eq!(eff.identity_files.len(), 2);
+        assert_eq!(
+            eff.extras.get("serveraliveinterval").map(String::as_str),
+            Some("60")
+        );
+    }
+
+    #[test]
+    fn negation_vetoes_and_glob_matches() {
+        let report = parse(SAMPLE);
+        let web = resolve(&report.config, "web.internal", &ctx());
+        assert_eq!(web.user, "admin");
+        assert_eq!(web.proxy_jump.as_deref(), Some("bastion"));
+        let db = resolve(&report.config, "db.internal", &ctx());
+        assert_eq!(db.user, "remy"); // negated out of *.internal
+        assert_eq!(db.forwards.len(), 1);
+        assert_eq!(db.forwards[0].listen_port, 5432);
+    }
+
+    #[test]
+    fn global_block_overrides_later_blocks() {
+        // The famous footgun: global options come first, so
+        // first-value-wins makes them beat Host blocks.
+        let report = parse("User global\n\nHost x\n    User specific\n");
+        let eff = resolve(&report.config, "x", &ctx());
+        assert_eq!(eff.user, "global");
+    }
+
+    #[test]
+    fn equals_form_and_quotes() {
+        let report = parse("Host x\n  HostName = \"x.example.com\"\n  Port=2200\n");
+        let eff = resolve(&report.config, "x", &ctx());
+        assert_eq!(eff.hostname, "x.example.com");
+        assert_eq!(eff.port, 2200);
+    }
+
+    #[test]
+    fn match_criteria_and_exec_refusal() {
+        let text = "\
+Match user admin
+    Port 2201
+Match exec \"true\"
+    Port 2202
+Host y
+    User admin
+";
+        let report = parse(text);
+        let eff = resolve(&report.config, "y", &ctx());
+        // Match user sees the *local* user before Host applies
+        // in file order; remy != admin so neither Match fires.
+        assert_eq!(eff.port, 22);
+        assert!(eff.warnings.iter().any(|w| w.contains("exec")));
+        let admin_ctx = ResolveContext {
+            local_user: "admin".into(),
+            ..ctx()
+        };
+        let eff = resolve(&report.config, "y", &admin_ctx);
+        assert_eq!(eff.port, 2201);
+    }
+
+    #[test]
+    fn jump_chain_plan_and_argv() {
+        let report = parse(SAMPLE);
+        let plan = plan_connection(&report.config, "web.internal", &ctx()).unwrap();
+        assert_eq!(plan.hops.len(), 1);
+        assert_eq!(plan.hops[0].hostname, "bastion.example.com");
+        assert_eq!(plan.hops[0].port, 2222);
+        assert!(plan
+            .argv
+            .windows(2)
+            .any(|w| w[0] == "-J" && w[1].contains("ops@bastion.example.com:2222")));
+        assert_eq!(plan.argv.last().map(String::as_str), Some("web.internal"));
+        assert!(plan.blocked.is_none());
+    }
+
+    #[test]
+    fn jump_cycle_and_flag_alias_refused() {
+        let report = parse("Host a\n ProxyJump b\nHost b\n ProxyJump a\n");
+        assert!(plan_connection(&report.config, "a", &ctx()).is_err());
+        assert!(plan_connection(&report.config, "-oProxyCommand=evil", &ctx()).is_err());
+    }
+
+    #[test]
+    fn proxy_command_blocks_and_never_enters_argv() {
+        let report = parse("Host x\n ProxyCommand nc -x proxy %h %p\n");
+        let plan = plan_connection(&report.config, "x", &ctx()).unwrap();
+        assert!(plan.blocked.is_some());
+        assert!(!plan.argv.iter().any(|a| a.contains("nc")));
+        assert!(plan.risks.iter().any(|r| r.code == "proxy-command"));
+    }
+
+    #[test]
+    fn audit_flags_classic_footguns() {
+        let text = "\
+Host *
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    ForwardAgent yes
+    DynamicForward 0.0.0.0:1080
+    LocalForward 0.0.0.0:8080 localhost:80
+";
+        let report = parse(text);
+        let eff = resolve(&report.config, "anything", &ctx());
+        let risks = audit(&eff);
+        let codes: Vec<&str> = risks.iter().map(|r| r.code).collect();
+        assert!(codes.contains(&"hostkey-checking-off"));
+        assert!(codes.contains(&"known-hosts-discarded"));
+        assert!(codes.contains(&"agent-forwarding"));
+        assert!(codes.contains(&"open-socks-proxy"));
+        assert!(codes.contains(&"forward-world-bound"));
+        assert_eq!(risks[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn forwards_parse_ipv6_and_socket_forms() {
+        let f = parse_forward(ForwardKind::Local, "[::1]:8080 [2001:db8::1]:80").unwrap();
+        assert_eq!(f.bind, "::1");
+        assert_eq!(f.dest_host, "2001:db8::1");
+        let s = parse_forward(ForwardKind::Remote, "/tmp/remote.sock /tmp/local.sock").unwrap();
+        assert!(s.socket_path.contains("remote.sock"));
+        assert!(parse_forward(ForwardKind::Local, "99999 host:80").is_none());
+        assert!(parse_forward(ForwardKind::Dynamic, "1080 extra").is_none());
+    }
+
+    #[test]
+    fn token_expansion_and_unknown_tokens() {
+        let (out, notes) = expand_tokens(
+            "%d/.ssh/id_%r@%h:%p %% %C",
+            "alias",
+            "host.example.com",
+            "ops",
+            2222,
+            &ctx(),
+        );
+        assert_eq!(out, "/home/remy/.ssh/id_ops@host.example.com:2222 % %C");
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn glob_matcher_edges() {
+        assert!(glob_match("*.example.com", "a.b.example.com"));
+        assert!(glob_match("web?", "web1"));
+        assert!(!glob_match("web?", "web12"));
+        assert!(glob_match("*", ""));
+        assert!(!glob_match("a*c", "ab"));
+        // Pathological pattern stays fast (no backtracking).
+        assert!(!glob_match("*a*a*a*a*a*a*b", &"a".repeat(200)));
+    }
+
+    #[test]
+    fn parse_bounds_and_issues() {
+        let big = "x".repeat(MAX_CONFIG_BYTES + 1);
+        let report = parse(&big);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.config.blocks.is_empty());
+        let report = parse("Host\nMatch\nBogusKeyword value\nHost x\n Port notaport\n");
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.message.contains("no patterns")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("unknown keyword")));
+        let eff = resolve(&report.config, "x", &ctx());
+        assert_eq!(eff.port, 22);
+        assert!(eff.warnings.iter().any(|w| w.contains("invalid Port")));
+    }
+
+    #[test]
+    fn include_recorded_not_followed() {
+        let report = parse("Include ~/.ssh/config.d/*\nHost x\n User ops\n");
+        assert_eq!(report.config.includes.len(), 1);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("not followed")));
+    }
+
+    #[test]
+    fn summary_is_content_light() {
+        let report = parse(SAMPLE);
+        let plan = plan_connection(&report.config, "bastion", &ctx()).unwrap();
+        let s = summary(&plan);
+        assert!(s.contains("ops@bastion.example.com:2222"));
+        assert!(!s.contains("id_bastion"));
+    }
+}

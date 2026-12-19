@@ -19,14 +19,29 @@
 
 .PARAMETER SkipBuild
   Package the existing target\release binaries without building.
+
+.PARAMETER AllowStubBinaries
+  Dry-run/tests ONLY: permit packaging stub binaries. Without
+  it (or CRABBY_ALLOW_STUB_BINARIES=1, the env twin the release
+  dry-run sets for every packager), a .crabby-stub-binaries
+  marker in target\release, or an exe/DLL that is not a PE32+
+  x86-64 image, refuses -- same gate as package-zip.sh.
 #>
 [CmdletBinding()]
 param(
     [string]$Version,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$AllowStubBinaries
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($env:CRABBY_ALLOW_STUB_BINARIES -and
+    $env:CRABBY_ALLOW_STUB_BINARIES -notin @('0', '1')) {
+    throw 'CRABBY_ALLOW_STUB_BINARIES must be unset, 0, or 1'
+}
+$AllowStub = $AllowStubBinaries -or
+    ($env:CRABBY_ALLOW_STUB_BINARIES -eq '1')
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $ReleaseDir = Join-Path $RepoRoot 'target\release'
@@ -71,6 +86,19 @@ $StageDir = Join-Path $DistDir $StageName
 Assert-PlainDirectory $DistDir 'dist directory'
 Assert-PlainDirectory $StageDir 'stage directory'
 
+# A .crabby-stub-binaries marker (build-installer.ps1 stub mode)
+# means target\release holds where.exe copies: zipping those as
+# a release would ship stubs under a publishable name. Refuse
+# unless stub packaging was explicitly opted into (dry-run /
+# tests). Checked before anything is built or removed.
+$StubMarker = Join-Path $ReleaseDir '.crabby-stub-binaries'
+if (-not $AllowStub -and (Test-Path -LiteralPath $StubMarker)) {
+    throw "$StubMarker exists (stub binaries, not a release; rebuild real binaries and delete the marker, or pass -AllowStubBinaries for a dry-run)"
+}
+if ($AllowStub) {
+    Write-Warning 'Stub packaging allowed: stub/format checks skipped; this zip is NOT a release'
+}
+
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
@@ -86,12 +114,53 @@ if (-not $SkipBuild) {
 $Exe = Join-Path $ReleaseDir 'crabbyfiles.exe'
 $Dll = Join-Path $ReleaseDir 'crabby_shell.dll'
 foreach ($file in @($Exe, $Dll)) {
-    if (-not (Test-Path $file)) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         throw "Missing $file - build first (cargo build --release -p crabbyfiles -p crabby-shell-dll)"
     }
 }
 
+# PE32+ x86-64 gate (package-zip.sh twin): MZ magic, PE
+# signature at e_lfanew, COFF machine 0x8664. Bounded header
+# reads only, never a whole-file read.
+function Assert-PeX64([string]$Path) {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $head = New-Object byte[] 64
+        if ($stream.Read($head, 0, 64) -lt 64 -or
+            $head[0] -ne 0x4D -or $head[1] -ne 0x5A) {
+            throw "Refusing to package: $Path is not a PE32+ x86-64 image (stub or wrong-arch binary?)"
+        }
+        $eLfanew = [System.BitConverter]::ToUInt32($head, 60)
+        if ($eLfanew -lt 64 -or $eLfanew -gt 1048576 -or
+            ($eLfanew + 6) -gt $stream.Length) {
+            throw "Refusing to package: $Path is not a PE32+ x86-64 image (stub or wrong-arch binary?)"
+        }
+        $stream.Position = $eLfanew
+        $pe = New-Object byte[] 6
+        if ($stream.Read($pe, 0, 6) -lt 6 -or
+            $pe[0] -ne 0x50 -or $pe[1] -ne 0x45 -or
+            $pe[2] -ne 0 -or $pe[3] -ne 0 -or
+            [System.BitConverter]::ToUInt16($pe, 4) -ne 0x8664) {
+            throw "Refusing to package: $Path is not a PE32+ x86-64 image (stub or wrong-arch binary?)"
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+if (-not $AllowStub) {
+    Assert-PeX64 $Exe
+    Assert-PeX64 $Dll
+}
+
+# Stage cleanup on failure: once this run has removed/recreated
+# the stage dir, any later failure must not leave it in dist\
+# (verify-release.sh reads it as an unlisted asset). The
+# finally below is armed only from our own Remove-Item on, so
+# preflight refusals leave a pre-existing stage dir untouched.
+$StageCreated = $false
+try {
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
+$StageCreated = $true
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir 'docs') | Out-Null
 
 Copy-Item $Exe $StageDir
@@ -108,6 +177,12 @@ Compress-Archive -Path $StageDir -DestinationPath $ZipPath
 # the release directory verify-release.sh checks, and a
 # leftover stage dir reads as an unlisted asset there.
 Remove-Item $StageDir -Recurse -Force
+$StageCreated = $false
+} finally {
+    if ($StageCreated -and (Test-Path $StageDir)) {
+        Remove-Item $StageDir -Recurse -Force
+    }
+}
 
 Write-Host "Wrote $ZipPath"
 Write-Host "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), LICENSE, README.md, docs\"

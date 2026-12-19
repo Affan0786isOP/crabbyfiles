@@ -81,7 +81,10 @@
 //!   [`LoopSummary::status_errors`] and the loop continues;
 //!   the seam is a snapshot for readers, not liveness
 //!   proof, and a crashed run leaves a stale `running`
-//!   file behind.
+//!   file behind. Each snapshot stamps this process's pid
+//!   as the writer pid, so readers can judge freshness
+//!   (live writer, writer gone, finished, or a legacy
+//!   pid-less file) instead of trusting `running` alone.
 //! - A family block is counted and reported, and each tick's
 //!   family decision is published to the family-gate seam
 //!   (`applets/family-gate.txt`) by the tick itself, unless
@@ -678,6 +681,7 @@ fn publish_loop_status(
         next_wake_delay_secs,
         dry_run: options.status_dry_run,
         family_child_configured: options.status_family_child_configured,
+        writer_pid: Some(std::process::id()),
     };
     if publish_status(status_file, &status).is_err() {
         summary.status_errors = summary.status_errors.saturating_add(1);
@@ -1704,8 +1708,10 @@ mod tests {
     #[test]
     fn loop_counts_family_gate_publishes_with_dedup() {
         // Jo with no cap: every tick renders the same
-        // allowed/none snapshot within the hour, so three
-        // ticks publish once and dedup twice.
+        // allowed/none snapshot within the hour. Ticks at
+        // +0/+60/+120s: publish, dedup, then stamp refresh
+        // at GATE_REFRESH_SECS so readers never see the
+        // verdict age out under a live loop.
         let temp = TempDir::new("gate-publishes");
         let roots = temp.roots();
         let mut svc = family_services(roots.clone(), None);
@@ -1723,14 +1729,18 @@ mod tests {
             &mut |report| published_flags.push(report.family_gate_published),
         );
         assert_eq!(summary.ticks, 3);
-        assert_eq!(published_flags, vec![true, false, false]);
-        assert_eq!(summary.family_gate_publishes, 1);
+        assert_eq!(published_flags, vec![true, false, true]);
+        assert_eq!(summary.family_gate_publishes, 2);
         assert_eq!(summary.family_gate_errors, 0);
         let gate = crate::family_gate::family_gate_file(&roots);
         let text = std::fs::read_to_string(&gate).unwrap();
         assert!(text.contains("child\tJo\n"), "{text:?}");
         assert!(text.contains("decision\tallowed\n"), "{text:?}");
         assert!(text.contains("remaining-mins\tnone\n"), "{text:?}");
+        assert!(
+            text.contains("updated-epoch-secs\t1797595320\n"),
+            "{text:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -1954,6 +1964,9 @@ mod tests {
             next_wake_delay_secs,
             dry_run: true,
             family_child_configured: true,
+            // The loop stamps its own pid on every publish,
+            // so the seam roundtrips with this process's pid.
+            writer_pid: Some(std::process::id()),
         }
     }
 
@@ -2048,6 +2061,7 @@ mod tests {
         assert_eq!(finished.updated_epoch_secs, 500);
         assert_eq!(finished.ticks, 0);
         assert_eq!(finished.next_wake_delay_secs, None);
+        assert_eq!(finished.writer_pid, Some(std::process::id()));
     }
 
     #[test]
@@ -2152,5 +2166,73 @@ mod tests {
         assert_eq!(finished.status_errors, 1);
         assert_eq!(finished.started_epoch_secs, 42);
         assert_eq!(finished.updated_epoch_secs, 42);
+    }
+    #[test]
+    fn loop_threads_family_app_identity_to_gate_seam() {
+        // Jo with a Paint-only allowlist; the loop is
+        // configured with Browser as the launching app, so
+        // the tick report and the published gate seam must
+        // carry the exact refusal, not a session-level pass.
+        let temp = TempDir::new("family-app");
+        let roots = temp.roots();
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.allowed_apps = vec!["Paint".into()];
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new_with_app("Jo", None, Some("Browser")));
+        config.roots = Some(roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut executor = DryRunExecutor::default();
+        // 2026-12-18 12:00 UTC, one tick.
+        let clock = FakeClock::new(1_797_595_200);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut launches = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(1), 60),
+            &mut |report| {
+                launches.push((
+                    report.family_app.clone(),
+                    report.family_launch_decision.clone(),
+                ))
+            },
+        );
+        assert_eq!(summary.ticks, 1);
+        assert_eq!(summary.family_gate_publishes, 1);
+        assert_eq!(summary.family_gate_errors, 0);
+        assert_eq!(
+            launches,
+            vec![(
+                Some("Browser".to_string()),
+                Some(
+                    crate::settings_applet_consumers::FamilyLaunchDecision::AppNotAllowed(
+                        "Browser".into()
+                    )
+                )
+            )]
+        );
+        let text = std::fs::read_to_string(crate::family_gate::family_gate_file(&roots)).unwrap();
+        assert!(text.contains("decision\tapp-not-allowed\n"), "{text:?}");
+        assert!(text.contains("app\tBrowser\n"), "{text:?}");
     }
 }

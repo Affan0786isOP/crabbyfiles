@@ -1,0 +1,716 @@
+//! Hyperlink / OSC 8 open-policy planning (Leap-11).
+//!
+//! `links.rs` detects links in output and parses OSC 8, and its
+//! `is_openable_uri` answers one question: is the scheme on a
+//! short allowlist? That is necessary and nowhere near
+//! sufficient. The click that opens a terminal hyperlink is a
+//! classic spoofing surface:
+//!
+//! - **Visible text lies**: OSC 8 lets a program print
+//!   `https://bank.example` while linking to
+//!   `https://evil.example`. The mismatch is detectable and
+//!   must be surfaced before opening.
+//! - **Credentials in the authority**: `https://bank.example@
+//!   evil.example/` reads as the bank to a skimming user.
+//! - **Homograph / mixed-script hosts** and punycode (`xn--`)
+//!   that decodes to something other than what it looks like.
+//! - **IP-literal hosts**, non-default ports, URL shorteners
+//!   are not evil per se but change the confirmation calculus.
+//! - **Dangerous schemes** (`javascript:`, `data:`, `vbscript:`,
+//!   custom app schemes, `file:` to executables / UNC paths)
+//!   must never reach the OS opener from program output.
+//! - **Control/bidi/whitespace smuggling** in the URI itself
+//!   (`https://exa mple`, embedded tabs/newlines that browsers
+//!   strip, bidi overrides that reorder the displayed host).
+//!
+//! [`plan_link_open`] is the pure decision layer between a
+//! click (or an agent asking "would this open?") and the OS
+//! opener: it parses the URI into components with bounded,
+//! hostile-input-safe parsing (no URL crate, no allocation
+//! proportional to an uncapped input), collects [`Risk`] flags,
+//! compares visible text against the real host when the text
+//! looks like a URL, and returns a verdict — open, confirm
+//! first (with the exact reasons to show), or refuse. It never
+//! opens anything and never fetches anything; summaries carry
+//! verdict + risk codes only, never the URI (URLs carry tokens).
+
+/// Max URI characters considered; longer is refused outright.
+pub const MAX_URI_CHARS: usize = 4_096;
+/// Max visible-text characters compared.
+pub const MAX_VISIBLE_CHARS: usize = 1_024;
+
+/// Schemes a terminal click may ever open.
+pub const OPENABLE_SCHEMES: [&str; 4] = ["https", "http", "mailto", "file"];
+
+/// Schemes refused by name (for a precise refusal reason);
+/// anything else not on the allowlist is refused generically.
+pub const DANGEROUS_SCHEMES: [&str; 10] = [
+    "javascript",
+    "data",
+    "vbscript",
+    "blob",
+    "about",
+    "chrome",
+    "ms-msdt",
+    "search-ms",
+    "shell",
+    "jar",
+];
+
+/// One risk signal about a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    /// Scheme not on the allowlist.
+    SchemeNotAllowed,
+    /// Named dangerous scheme.
+    DangerousScheme,
+    /// Plain http (not https).
+    CleartextHttp,
+    /// `user:pass@` / `user@` in the authority.
+    EmbeddedCredentials,
+    /// Visible text looks like a URL for a different host.
+    VisibleTextHostMismatch,
+    /// Host is an IP literal (v4 or v6).
+    IpLiteralHost,
+    /// Host contains a punycode label.
+    PunycodeHost,
+    /// Host mixes scripts (e.g. Latin + Cyrillic) — homograph
+    /// territory.
+    MixedScriptHost,
+    /// Host contains non-ASCII that is not punycode-encoded.
+    RawUnicodeHost,
+    /// Non-default port for the scheme.
+    NonDefaultPort,
+    /// Whitespace/control/bidi characters inside the URI.
+    SmuggledCharacters,
+    /// `file:` URI pointing at an executable-ish extension or
+    /// a UNC/network path.
+    FileExecutableOrNetwork,
+    /// mailto with headers (subject/body) prefilled.
+    MailtoWithHeaders,
+    /// Fragment/query carries what looks like a token
+    /// parameter (display/confirm should not echo it).
+    TokenLikeParameter,
+    /// Host has no dot and is not localhost (intranet-ish).
+    DotlessHost,
+    /// URI too long / unparseable.
+    Malformed,
+}
+
+impl Risk {
+    pub fn code(self) -> &'static str {
+        match self {
+            Risk::SchemeNotAllowed => "scheme-not-allowed",
+            Risk::DangerousScheme => "dangerous-scheme",
+            Risk::CleartextHttp => "cleartext-http",
+            Risk::EmbeddedCredentials => "embedded-credentials",
+            Risk::VisibleTextHostMismatch => "visible-text-host-mismatch",
+            Risk::IpLiteralHost => "ip-literal-host",
+            Risk::PunycodeHost => "punycode-host",
+            Risk::MixedScriptHost => "mixed-script-host",
+            Risk::RawUnicodeHost => "raw-unicode-host",
+            Risk::NonDefaultPort => "non-default-port",
+            Risk::SmuggledCharacters => "smuggled-characters",
+            Risk::FileExecutableOrNetwork => "file-executable-or-network",
+            Risk::MailtoWithHeaders => "mailto-with-headers",
+            Risk::TokenLikeParameter => "token-like-parameter",
+            Risk::DotlessHost => "dotless-host",
+            Risk::Malformed => "malformed",
+        }
+    }
+
+    /// Human sentence for a confirmation dialog.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Risk::SchemeNotAllowed => "the link uses a scheme the terminal does not open",
+            Risk::DangerousScheme => {
+                "the link uses a scheme that can run code or invoke local handlers"
+            }
+            Risk::CleartextHttp => "the link is plain http, not https",
+            Risk::EmbeddedCredentials => "the link embeds credentials before the real host",
+            Risk::VisibleTextHostMismatch => {
+                "the visible text names a different host than the link target"
+            }
+            Risk::IpLiteralHost => "the host is a raw IP address",
+            Risk::PunycodeHost => "the host is punycode-encoded and may not read as it appears",
+            Risk::MixedScriptHost => "the host mixes alphabets, a homograph-spoofing signal",
+            Risk::RawUnicodeHost => "the host contains raw non-ASCII characters",
+            Risk::NonDefaultPort => "the link uses a non-default port",
+            Risk::SmuggledCharacters => {
+                "the link contains whitespace, control or direction-override characters"
+            }
+            Risk::FileExecutableOrNetwork => {
+                "the link points at an executable file or a network path"
+            }
+            Risk::MailtoWithHeaders => "the mail link pre-fills message headers",
+            Risk::TokenLikeParameter => "the link carries a token-like parameter",
+            Risk::DotlessHost => "the host has no domain suffix",
+            Risk::Malformed => "the link could not be parsed safely",
+        }
+    }
+
+    /// Risks that refuse outright, no confirmation offered.
+    pub fn is_refusing(self) -> bool {
+        matches!(
+            self,
+            Risk::SchemeNotAllowed
+                | Risk::DangerousScheme
+                | Risk::SmuggledCharacters
+                | Risk::Malformed
+        )
+    }
+}
+
+/// Parsed URI components (bounded, lowercased scheme/host).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedUri {
+    pub scheme: String,
+    /// Authority host without port/credentials; empty for
+    /// mailto. IPv6 literals keep their brackets stripped.
+    pub host: String,
+    pub port: Option<u16>,
+    pub has_credentials: bool,
+    pub path: String,
+    pub has_query: bool,
+    pub has_fragment: bool,
+}
+
+/// The decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Open,
+    ConfirmFirst,
+    Refuse,
+}
+
+impl Verdict {
+    pub fn name(self) -> &'static str {
+        match self {
+            Verdict::Open => "open",
+            Verdict::ConfirmFirst => "confirm-first",
+            Verdict::Refuse => "refuse",
+        }
+    }
+}
+
+/// A link-open plan: verdict, risks, and the display host the
+/// confirmation UI should show (the *real* host, sanitised).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkPlan {
+    pub verdict: Verdict,
+    pub risks: Vec<Risk>,
+    pub parsed: Option<ParsedUri>,
+    /// Real host for display; empty when none/refused-parse.
+    pub display_host: String,
+}
+
+impl LinkPlan {
+    /// Confirmation-dialog lines (one per risk), empty for Open.
+    pub fn confirm_reasons(&self) -> Vec<&'static str> {
+        self.risks.iter().map(|r| r.describe()).collect()
+    }
+}
+
+fn has_smuggled(uri: &str) -> bool {
+    uri.chars().any(|c| {
+        c.is_control()
+            || c == ' '
+            || matches!(c,
+                '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}')
+    })
+}
+
+/// Parse `scheme:` — ASCII alphanumerics, `+`, `-`, `.`,
+/// starting with a letter. Returns (scheme, rest).
+fn split_scheme(uri: &str) -> Option<(String, &str)> {
+    let colon = uri.find(':')?;
+    if colon == 0 || colon > 32 {
+        return None;
+    }
+    let scheme = &uri[..colon];
+    let mut chars = scheme.chars();
+    if !chars
+        .next()
+        .map(|c| c.is_ascii_alphabetic())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if !scheme
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), &uri[colon + 1..]))
+}
+
+/// Parse a URI into components. None = malformed for our
+/// purposes (the planner turns that into a refusal).
+pub fn parse_uri(uri: &str) -> Option<ParsedUri> {
+    if uri.chars().count() > MAX_URI_CHARS {
+        return None;
+    }
+    let (scheme, rest) = split_scheme(uri)?;
+    let (before_frag, has_fragment) = match rest.split_once('#') {
+        Some((a, _)) => (a, true),
+        None => (rest, false),
+    };
+    let (before_query, query) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (before_frag, None),
+    };
+    let has_query = query.map(|q| !q.is_empty()).unwrap_or(false);
+
+    if let Some(authority_and_path) = before_query.strip_prefix("//") {
+        let (authority, path) = match authority_and_path.find('/') {
+            Some(i) => (
+                &authority_and_path[..i],
+                authority_and_path[i..].to_string(),
+            ),
+            None => (authority_and_path, String::new()),
+        };
+        if authority.is_empty() && scheme != "file" {
+            return None;
+        }
+        let (has_credentials, host_port) = match authority.rsplit_once('@') {
+            Some((_, hp)) => (true, hp),
+            None => (false, authority),
+        };
+        let (host, port) = parse_host_port(host_port)?;
+        Some(ParsedUri {
+            scheme,
+            host: host.to_lowercase(),
+            port,
+            has_credentials,
+            path,
+            has_query,
+            has_fragment,
+        })
+    } else {
+        // Opaque form: mailto:addr, javascript:..., file:path.
+        Some(ParsedUri {
+            scheme,
+            host: String::new(),
+            port: None,
+            has_credentials: false,
+            path: before_query.to_string(),
+            has_query,
+            has_fragment,
+        })
+    }
+}
+
+fn parse_host_port(host_port: &str) -> Option<(String, Option<u16>)> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 literal [..] with optional :port.
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some((host.to_string(), None));
+        }
+        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        return Some((host.to_string(), Some(port)));
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port_str))
+            if !port_str.is_empty() && port_str.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            let port = port_str.parse::<u16>().ok()?;
+            Some((host.to_string(), Some(port)))
+        }
+        _ => Some((host_port.to_string(), None)),
+    }
+}
+
+fn is_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.chars().all(|c| c.is_ascii_digit())
+                && p.parse::<u16>().map(|n| n <= 255).unwrap_or(false)
+        })
+}
+
+fn is_ip_literal(host: &str) -> bool {
+    is_ipv4(host) || host.contains(':') // v6 (brackets stripped)
+}
+
+/// Coarse script bucket for homograph detection. Deliberately
+/// small: the point is "more than one alphabet in one host",
+/// not full Unicode script data.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Script {
+    Latin,
+    Cyrillic,
+    Greek,
+    Han,
+    Hiragana,
+    Katakana,
+    Hangul,
+    Arabic,
+    Hebrew,
+    Other,
+}
+
+fn script_of(c: char) -> Option<Script> {
+    let cp = c as u32;
+    Some(match cp {
+        0x0041..=0x024F | 0x1E00..=0x1EFF => Script::Latin,
+        0x0400..=0x04FF => Script::Cyrillic,
+        0x0370..=0x03FF => Script::Greek,
+        0x4E00..=0x9FFF => Script::Han,
+        0x3040..=0x309F => Script::Hiragana,
+        0x30A0..=0x30FF => Script::Katakana,
+        0xAC00..=0xD7AF => Script::Hangul,
+        0x0600..=0x06FF => Script::Arabic,
+        0x0590..=0x05FF => Script::Hebrew,
+        _ if c.is_alphabetic() => Script::Other,
+        _ => return None,
+    })
+}
+
+fn mixed_script(host: &str) -> bool {
+    let mut seen: Vec<Script> = Vec::new();
+    for label in host.split('.') {
+        // Per-label: a Japanese host mixing Han+kana is normal;
+        // Latin+Cyrillic in one label is the spoof signal. We
+        // flag Latin mixed with Cyrillic/Greek specifically,
+        // plus any 3+ scripts in one label.
+        let mut scripts: Vec<Script> = Vec::new();
+        for c in label.chars() {
+            if let Some(s) = script_of(c) {
+                if !scripts.contains(&s) {
+                    scripts.push(s);
+                }
+            }
+        }
+        let latin = scripts.contains(&Script::Latin);
+        if latin && (scripts.contains(&Script::Cyrillic) || scripts.contains(&Script::Greek)) {
+            return true;
+        }
+        if scripts.len() >= 3 {
+            return true;
+        }
+        for s in scripts {
+            if !seen.contains(&s) {
+                seen.push(s);
+            }
+        }
+    }
+    false
+}
+
+fn default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    }
+}
+
+const EXECUTABLE_EXTS: [&str; 12] = [
+    "exe", "msi", "bat", "cmd", "ps1", "sh", "com", "scr", "jar", "app", "dmg", "deb",
+];
+
+fn token_like(query_or_frag: &str) -> bool {
+    let lower = query_or_frag.to_ascii_lowercase();
+    [
+        "token=",
+        "access_token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "auth=",
+        "session=",
+        "sig=",
+        "signature=",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
+/// Host named by visible text, when the text itself looks like
+/// a URL or bare host (`https://x.dev/...`, `www.x.dev`,
+/// `x.dev/path`). None when the text is prose.
+pub fn visible_text_host(text: &str) -> Option<String> {
+    let t: String = text.trim().chars().take(MAX_VISIBLE_CHARS).collect();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return None;
+    }
+    if let Some(parsed) = parse_uri(&t) {
+        if !parsed.host.is_empty() {
+            return Some(parsed.host);
+        }
+    }
+    // Bare host form: labels of [a-z0-9-] with at least one dot,
+    // optionally followed by /path.
+    let host_part = t.split('/').next().unwrap_or("");
+    let host_part = host_part.split('?').next().unwrap_or("");
+    let host = host_part
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(host_part);
+    let host = host.split(':').next().unwrap_or("");
+    if host.contains('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+    {
+        return Some(host.to_ascii_lowercase());
+    }
+    None
+}
+
+/// Plan opening `uri` whose visible text is `visible` (pass ""
+/// when unknown / same as the URI).
+pub fn plan_link_open(uri: &str, visible: &str) -> LinkPlan {
+    let mut risks: Vec<Risk> = Vec::new();
+    let push = |r: Risk, risks: &mut Vec<Risk>| {
+        if !risks.contains(&r) {
+            risks.push(r);
+        }
+    };
+    if uri.chars().count() > MAX_URI_CHARS {
+        push(Risk::Malformed, &mut risks);
+        return LinkPlan {
+            verdict: Verdict::Refuse,
+            risks,
+            parsed: None,
+            display_host: String::new(),
+        };
+    }
+    if has_smuggled(uri) {
+        push(Risk::SmuggledCharacters, &mut risks);
+    }
+    let parsed = parse_uri(uri);
+    let Some(parsed) = parsed else {
+        push(Risk::Malformed, &mut risks);
+        return LinkPlan {
+            verdict: Verdict::Refuse,
+            risks,
+            parsed: None,
+            display_host: String::new(),
+        };
+    };
+    let scheme = parsed.scheme.as_str();
+    if DANGEROUS_SCHEMES.contains(&scheme) {
+        push(Risk::DangerousScheme, &mut risks);
+    } else if !OPENABLE_SCHEMES.contains(&scheme) {
+        push(Risk::SchemeNotAllowed, &mut risks);
+    }
+    if scheme == "http" {
+        push(Risk::CleartextHttp, &mut risks);
+    }
+    if parsed.has_credentials {
+        push(Risk::EmbeddedCredentials, &mut risks);
+    }
+    let host = parsed.host.clone();
+    if !host.is_empty() {
+        if is_ip_literal(&host) {
+            push(Risk::IpLiteralHost, &mut risks);
+        } else {
+            if host.split('.').any(|l| l.starts_with("xn--")) {
+                push(Risk::PunycodeHost, &mut risks);
+            }
+            if host.chars().any(|c| !c.is_ascii()) {
+                push(Risk::RawUnicodeHost, &mut risks);
+                if mixed_script(&host) {
+                    push(Risk::MixedScriptHost, &mut risks);
+                }
+            }
+            if !host.contains('.') && host != "localhost" {
+                push(Risk::DotlessHost, &mut risks);
+            }
+        }
+    }
+    if let (Some(port), Some(default)) = (parsed.port, default_port(scheme)) {
+        if port != default {
+            push(Risk::NonDefaultPort, &mut risks);
+        }
+    }
+    if scheme == "file" {
+        let path_lower = parsed.path.to_ascii_lowercase();
+        let ext = path_lower.rsplit('.').next().unwrap_or("");
+        let unc = uri.to_ascii_lowercase().starts_with("file://")
+            && !host.is_empty()
+            && host != "localhost";
+        if EXECUTABLE_EXTS.contains(&ext) || unc {
+            push(Risk::FileExecutableOrNetwork, &mut risks);
+        }
+    }
+    if scheme == "mailto" && parsed.has_query {
+        push(Risk::MailtoWithHeaders, &mut risks);
+    }
+    // Token-like parameters anywhere after the first ? or #.
+    if let Some(idx) = uri.find(['?', '#']) {
+        if token_like(&uri[idx..]) {
+            push(Risk::TokenLikeParameter, &mut risks);
+        }
+    }
+    // Visible-text mismatch: the OSC 8 lie.
+    if !visible.trim().is_empty() {
+        if let Some(vhost) = visible_text_host(visible) {
+            if !host.is_empty() && vhost != host {
+                // www. equivalence is not a lie.
+                let strip = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_string();
+                if strip(&vhost) != strip(&host) {
+                    push(Risk::VisibleTextHostMismatch, &mut risks);
+                }
+            }
+        }
+    }
+    risks.sort();
+    risks.dedup();
+    let verdict = if risks.iter().any(|r| r.is_refusing()) {
+        Verdict::Refuse
+    } else if risks.is_empty() {
+        Verdict::Open
+    } else {
+        Verdict::ConfirmFirst
+    };
+    LinkPlan {
+        verdict,
+        risks,
+        display_host: host,
+        parsed: Some(parsed),
+    }
+}
+
+/// Content-free summary: verdict + risk codes, never the URI.
+pub fn summary(plan: &LinkPlan) -> String {
+    let codes: Vec<&str> = plan.risks.iter().map(|r| r.code()).collect();
+    format!(
+        "link policy: verdict={}, {} risk(s) [{}]",
+        plan.verdict.name(),
+        codes.len(),
+        codes.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_https_opens() {
+        let plan = plan_link_open("https://example.com/docs", "example.com");
+        assert_eq!(plan.verdict, Verdict::Open);
+        assert!(plan.risks.is_empty());
+        assert_eq!(plan.display_host, "example.com");
+        // www equivalence is fine.
+        let plan = plan_link_open("https://www.example.com/", "example.com");
+        assert_eq!(plan.verdict, Verdict::Open);
+    }
+
+    #[test]
+    fn visible_text_lie_confirms() {
+        let plan = plan_link_open("https://evil.example/login", "https://bank.example/login");
+        assert_eq!(plan.verdict, Verdict::ConfirmFirst);
+        assert!(plan.risks.contains(&Risk::VisibleTextHostMismatch));
+        assert_eq!(plan.display_host, "evil.example");
+        assert!(!plan.confirm_reasons().is_empty());
+    }
+
+    #[test]
+    fn dangerous_and_unknown_schemes_refuse() {
+        for uri in [
+            "javascript:alert(1)",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "vbscript:msgbox",
+            "ms-msdt:/id PCWDiagnostic",
+            "customapp://open",
+            "ssh://host.example/",
+        ] {
+            let plan = plan_link_open(uri, "");
+            assert_eq!(plan.verdict, Verdict::Refuse, "{uri}");
+        }
+        let plan = plan_link_open("javascript:alert(1)", "");
+        assert!(plan.risks.contains(&Risk::DangerousScheme));
+    }
+
+    #[test]
+    fn credentials_and_smuggling() {
+        let plan = plan_link_open("https://bank.example@evil.example/", "");
+        assert_eq!(plan.verdict, Verdict::ConfirmFirst);
+        assert!(plan.risks.contains(&Risk::EmbeddedCredentials));
+        assert_eq!(plan.display_host, "evil.example");
+        // Tab/newline smuggling browsers strip: refuse.
+        let plan = plan_link_open("https://exa\tmple.com/", "");
+        assert_eq!(plan.verdict, Verdict::Refuse);
+        assert!(plan.risks.contains(&Risk::SmuggledCharacters));
+        let plan = plan_link_open("https://example.com/\u{202e}moc", "");
+        assert_eq!(plan.verdict, Verdict::Refuse);
+    }
+
+    #[test]
+    fn host_signals() {
+        let plan = plan_link_open("http://192.168.1.1:8080/admin", "");
+        assert!(plan.risks.contains(&Risk::CleartextHttp));
+        assert!(plan.risks.contains(&Risk::IpLiteralHost));
+        assert!(plan.risks.contains(&Risk::NonDefaultPort));
+        let plan = plan_link_open("https://[2001:db8::1]/x", "");
+        assert!(plan.risks.contains(&Risk::IpLiteralHost));
+        let plan = plan_link_open("https://xn--nxasmq6b.example/", "");
+        assert!(plan.risks.contains(&Risk::PunycodeHost));
+        // Latin + Cyrillic а in one label.
+        let plan = plan_link_open("https://ex\u{0430}mple.com/", "");
+        assert!(plan.risks.contains(&Risk::MixedScriptHost));
+        assert!(plan.risks.contains(&Risk::RawUnicodeHost));
+        let plan = plan_link_open("https://intranet/wiki", "");
+        assert!(plan.risks.contains(&Risk::DotlessHost));
+        let plan = plan_link_open("https://localhost:3000/", "");
+        assert!(plan.risks.contains(&Risk::NonDefaultPort));
+        assert!(!plan.risks.contains(&Risk::DotlessHost));
+    }
+
+    #[test]
+    fn file_and_mailto() {
+        let plan = plan_link_open("file:///home/user/notes.txt", "");
+        assert_eq!(plan.verdict, Verdict::Open);
+        let plan = plan_link_open("file:///tmp/setup.exe", "");
+        assert_eq!(plan.verdict, Verdict::ConfirmFirst);
+        assert!(plan.risks.contains(&Risk::FileExecutableOrNetwork));
+        let plan = plan_link_open("file://server/share/doc.txt", "");
+        assert!(plan.risks.contains(&Risk::FileExecutableOrNetwork));
+        let plan = plan_link_open("mailto:a@example.com", "");
+        assert_eq!(plan.verdict, Verdict::Open);
+        let plan = plan_link_open("mailto:a@example.com?subject=hi&body=x", "");
+        assert!(plan.risks.contains(&Risk::MailtoWithHeaders));
+    }
+
+    #[test]
+    fn token_parameters_flagged_not_echoed() {
+        let plan = plan_link_open("https://example.com/reset?token=supersecretvalue", "");
+        assert!(plan.risks.contains(&Risk::TokenLikeParameter));
+        assert!(!summary(&plan).contains("supersecretvalue"));
+        assert!(!summary(&plan).contains("example.com"));
+    }
+
+    #[test]
+    fn malformed_and_hostile() {
+        for uri in ["", "://nope", "https://", "1https://x.dev", "no-colon"] {
+            assert_eq!(plan_link_open(uri, "").verdict, Verdict::Refuse, "{uri:?}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(MAX_URI_CHARS));
+        assert_eq!(plan_link_open(&long, "").verdict, Verdict::Refuse);
+        // Prose visible text is not a host claim.
+        let plan = plan_link_open("https://example.com/", "click here now");
+        assert_eq!(plan.verdict, Verdict::Open);
+        assert_eq!(
+            visible_text_host("www.example.com/path").as_deref(),
+            Some("www.example.com")
+        );
+        assert_eq!(visible_text_host("hello world"), None);
+    }
+}

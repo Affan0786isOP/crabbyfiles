@@ -357,7 +357,7 @@ pub use leap14::{
     poly_root_multiplicity, poly_squarefree_factorization, poly_squarefree_part, portfolio_var_es,
     pratt_certificate, return_moments, sturm_sequence, tanh_sinh, value_and_gradient, BigFloat,
     FloatRounding, PrattCertificate, QuadratureResult, Tape, Var, YieldCurve, MAX_CURVE_POINTS,
-    MAX_ECM_CURVES, MAX_FACTOR_BOUND, MAX_FLOAT_DECIMAL_EXPONENT, MAX_FLOAT_EXPONENT,
+    MAX_ECM_CURVES, MAX_ECM_WORK, MAX_FACTOR_BOUND, MAX_FLOAT_DECIMAL_EXPONENT, MAX_FLOAT_EXPONENT,
     MAX_FLOAT_FRACTION_DIGITS, MAX_FLOAT_PARSE_DIGITS, MAX_FLOAT_POW_EXPONENT, MAX_FLOAT_PRECISION,
     MAX_ISOLATION_STEPS, MAX_KRONROD_PANELS, MAX_PORTFOLIO_DIM, MAX_STURM_DEGREE,
     MAX_TANH_SINH_LEVELS, MAX_TAPE_INPUTS, MAX_TAPE_NODES, MAX_TAPE_OUTPUTS, MAX_VAR_SAMPLES,

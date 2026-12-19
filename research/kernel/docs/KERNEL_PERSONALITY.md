@@ -137,7 +137,8 @@ create refuses to destroy a file that has since been written.
 
 ## Adversarial tests
 
-`cargo test -p crabby-kernel-core personality` (14 tests)
+`cargo test -p crabby-kernel-core personality` (18 tests at
+last count, 2026-12-19; the count drifts, trust the command)
 covers, among the happy paths: no-token and unregistered-
 process denial with audit; forged check values; tampered
 rights and retargeted objects; revoked tokens staying dead
