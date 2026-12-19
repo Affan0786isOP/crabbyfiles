@@ -906,6 +906,8 @@ pub enum ExportFormat {
     Ppm,
     Bmp,
     Qoi,
+    Gif,
+    Tga,
 }
 
 impl ExportFormat {
@@ -916,7 +918,9 @@ impl ExportFormat {
             ExportFormat::Jpeg => ExportFormat::Ppm,
             ExportFormat::Ppm => ExportFormat::Bmp,
             ExportFormat::Bmp => ExportFormat::Qoi,
-            ExportFormat::Qoi => ExportFormat::Png,
+            ExportFormat::Qoi => ExportFormat::Gif,
+            ExportFormat::Gif => ExportFormat::Tga,
+            ExportFormat::Tga => ExportFormat::Png,
         }
     }
 }
@@ -929,6 +933,8 @@ impl ExportFormat {
             ExportFormat::Ppm => "ppm",
             ExportFormat::Bmp => "bmp",
             ExportFormat::Qoi => "qoi",
+            ExportFormat::Gif => "gif",
+            ExportFormat::Tga => "tga",
         }
     }
 
@@ -955,6 +961,10 @@ impl ExportFormat {
             ExportFormat::Ppm => encode_ppm(img),
             ExportFormat::Bmp => encode_bmp(img),
             ExportFormat::Qoi => crate::formats::encode_qoi(img),
+            // GIF quantizes to <=256 colours (alpha <128 is
+            // transparent); TGA RLE is lossless with alpha.
+            ExportFormat::Gif => crate::formats::encode_gif(img),
+            ExportFormat::Tga => crate::formats::encode_tga(img),
         }
     }
 }
@@ -1319,9 +1329,16 @@ mod tests {
         assert_eq!(ExportFormat::Png.next(), ExportFormat::Jpeg);
         assert_eq!(ExportFormat::Jpeg.next(), ExportFormat::Ppm);
         assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Qoi);
-        assert_eq!(ExportFormat::Qoi.next(), ExportFormat::Png);
+        assert_eq!(ExportFormat::Qoi.next(), ExportFormat::Gif);
+        assert_eq!(ExportFormat::Gif.next(), ExportFormat::Tga);
+        assert_eq!(ExportFormat::Tga.next(), ExportFormat::Png);
         let qoi = ExportFormat::Qoi.encode(&src);
         assert_eq!(crate::formats::decode_qoi(&qoi).unwrap().pixels, src.pixels);
+        let gif = ExportFormat::Gif.encode(&src);
+        assert!(gif.starts_with(b"GIF89a"));
+        assert_eq!(render::decode_image(&gif).unwrap().pixels.len(), 21);
+        let tga = ExportFormat::Tga.encode(&src);
+        assert_eq!(crate::formats::decode_tga(&tga).unwrap().pixels, src.pixels);
     }
     #[test]
     fn export_write_never_overwrites_existing_copy() {

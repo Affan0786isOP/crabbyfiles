@@ -3413,6 +3413,92 @@ pub fn is_known_property(name: &str) -> bool {
     KNOWN_PROPERTIES.contains(&name)
 }
 
+/// CSSOM `CSS.escape()`: serialize an identifier per CSSOM
+/// "serialize an identifier" (NUL becomes U+FFFD, control
+/// chars and a leading digit become code-point escapes, a
+/// lone `-` is escaped, other punctuation is backslash-escaped).
+pub fn css_escape(ident: &str) -> String {
+    let chars: Vec<char> = ident.chars().collect();
+    let mut out = String::new();
+    for (index, &c) in chars.iter().enumerate() {
+        let cp = c as u32;
+        if cp == 0 {
+            out.push('\u{FFFD}');
+        } else if (0x01..=0x1f).contains(&cp)
+            || cp == 0x7f
+            || (index == 0 && c.is_ascii_digit())
+            || (index == 1 && c.is_ascii_digit() && chars[0] == '-')
+        {
+            out.push_str(&format!("\\{cp:x} "));
+        } else if index == 0 && c == '-' && chars.len() == 1 {
+            out.push_str("\\-");
+        } else if cp >= 0x80 || c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// CSSOM `CSS.supports()` against what this engine actually
+/// applies: the two-argument `(property, value)` form and the
+/// one-argument condition form (`(display: flex)`,
+/// `selector(...)`, `not`/`and`/`or` combinations) share the
+/// `@supports` evaluator, so script and stylesheet agree.
+/// A known property with an empty/unbalanced value is false;
+/// custom properties accept any balanced value.
+pub fn css_supports(property_or_condition: &str, value: Option<&str>) -> bool {
+    match value {
+        Some(value) => {
+            let property = property_or_condition.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if value.is_empty() || !balanced_css_value(value) {
+                return false;
+            }
+            if is_custom_property_name(&property) {
+                return true;
+            }
+            is_known_property(&property)
+        }
+        None => {
+            let condition = property_or_condition.trim();
+            !condition.is_empty() && supports_condition(condition)
+        }
+    }
+}
+
+fn balanced_css_value(value: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                ';' => return false,
+                _ => {}
+            },
+        }
+    }
+    depth == 0 && quote.is_none()
+}
+
 fn supports_condition(cond: &str) -> bool {
     let cond = cond.trim();
     if let Some(inner) = cond.strip_prefix("not ") {
@@ -4763,6 +4849,10 @@ pub struct ComputedStyle {
     /// computed-style reads report the authored value instead
     /// of claiming `visible`.
     pub visibility_hidden: bool,
+    /// Authored `display` before `visibility: hidden` forced
+    /// the layout display to none, so computed-style reads
+    /// report the authored display (browsers keep the box).
+    pub display_before_visibility: Option<Display>,
 }
 
 impl ComputedStyle {
@@ -4890,6 +4980,7 @@ impl Default for ComputedStyle {
             animations: Vec::new(),
             transitions: Vec::new(),
             visibility_hidden: false,
+            display_before_visibility: None,
         }
     }
 }
@@ -6101,7 +6192,7 @@ fn apply_declarations(
     // (higher tier) restores the box instead of leaving the
     // element gone. An authored `display` declaration after
     // the visibility one clears this (it wins outright).
-    let mut visibility_forced_display: Option<Display> = None;
+    let mut visibility_forced_display: Option<Display> = style.display_before_visibility;
     for (name, value) in decls {
         if is_custom_property_name(name) {
             continue;
@@ -6786,6 +6877,7 @@ fn apply_declarations(
             _ => {}
         }
     }
+    style.display_before_visibility = visibility_forced_display;
 }
 
 /// One `contain-intrinsic-*` component: `none`, a
@@ -7284,7 +7376,11 @@ pub fn serialize_computed_style(
     let mut push = |name: &str, value: String| out.push((name.to_string(), value));
     push(
         "display",
-        match style.display {
+        match style
+            .display_before_visibility
+            .filter(|_| style.visibility_hidden)
+            .unwrap_or(style.display)
+        {
             Display::Block => "block",
             Display::Inline => "inline",
             Display::InlineBlock => "inline-block",
@@ -17493,8 +17589,21 @@ mod tests {
             decl_value(&computed_of(&doc, "c"), "background-color"),
             "rgb(7, 7, 7)"
         );
-        // Author-important custom property wins over inline
-        // normal, and var() sees the winning value.
+        // Same element: author-important custom property wins
+        // over inline normal, and var() sees the winning value.
+        let doc = parse_html(
+            "<html><head><style>\
+             p { --brand: rgb(1, 2, 3) !important; color: var(--brand); }\
+             </style></head><body>\
+             <p id=\"a\" style=\"--brand: rgb(9, 9, 9)\">a</p>\
+             </body></html>",
+            "https://example.com/",
+        );
+        let decls = computed_of(&doc, "a");
+        assert_eq!(decl_value(&decls, "color"), "rgb(1, 2, 3)");
+        assert_eq!(decl_value(&decls, "--brand"), "rgb(1, 2, 3)");
+        // Inherited !important loses to the element's own
+        // normal declaration (cascade before inheritance).
         let doc = parse_html(
             "<html><head><style>\
              :root { --brand: rgb(1, 2, 3) !important; }\
@@ -17505,8 +17614,7 @@ mod tests {
             "https://example.com/",
         );
         let decls = computed_of(&doc, "a");
-        assert_eq!(decl_value(&decls, "color"), "rgb(1, 2, 3)");
-        assert_eq!(decl_value(&decls, "--brand"), "rgb(1, 2, 3)");
+        assert_eq!(decl_value(&decls, "color"), "rgb(9, 9, 9)");
     }
 
     #[test]

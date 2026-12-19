@@ -15365,6 +15365,43 @@ impl<'d> Interp<'d> {
             }),
         );
         set("crypto", crypto_object());
+        // CSS namespace: escape/supports share the engine's
+        // cascade knowledge, so script agrees with @supports.
+        set(
+            "CSS",
+            Value::obj(vec![
+                (
+                    "escape".into(),
+                    Value::native("escape", |_i, _t, args| {
+                        let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        Ok(Value::Str(crate::engine::css_escape(&text)))
+                    }),
+                ),
+                (
+                    "supports".into(),
+                    Value::native("supports", |_i, _t, args| {
+                        let first = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        let value = args.get(1).map(|v| v.to_js_string());
+                        Ok(Value::Bool(crate::engine::css_supports(
+                            &first,
+                            value.as_deref(),
+                        )))
+                    }),
+                ),
+            ]),
+        );
+        set(
+            "reportError",
+            Value::native("reportError", |interp, _t, args| {
+                // Surfaced on the console channel the shell
+                // shows; no window error-event dispatch yet.
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                interp
+                    .console
+                    .push(format!("error: {}", value.to_js_string()));
+                Ok(Value::Undefined)
+            }),
+        );
         set(
             "ArrayBuffer",
             ctor_object(
@@ -15483,6 +15520,8 @@ impl<'d> Interp<'d> {
             "TextDecoder",
             "AbortController",
             "DOMException",
+            "URLPattern",
+            "FileReader",
         ] {
             set(ctor_name, ctor_object(ctor_name, Vec::new()));
         }
@@ -16615,6 +16654,221 @@ fn to_length_arg(value: Option<&Value>) -> f64 {
     }
 }
 
+// ------------------------------------------------------------ URLPattern / FileReader
+
+/// Build a compiled pattern from constructor/test arguments:
+/// a pattern string (+ optional base) or an init dictionary.
+fn urlpattern_from_args(args: &[Value]) -> JsResult<crate::urlpattern::UrlPattern> {
+    use crate::urlpattern::{UrlPattern, UrlPatternInit};
+    let first = args.first().cloned().unwrap_or(Value::Undefined);
+    let base = match args.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.to_js_string()),
+    };
+    let result = match &first {
+        Value::Str(text) => UrlPattern::from_string(text, base.as_deref()),
+        Value::Undefined => UrlPattern::from_init(&UrlPatternInit::default()),
+        other => {
+            let get = |name: &str| {
+                object_get_own(other, name)
+                    .filter(|v| !matches!(v, Value::Undefined))
+                    .map(|v| v.to_js_string())
+            };
+            let init = UrlPatternInit {
+                protocol: get("protocol"),
+                username: get("username"),
+                password: get("password"),
+                hostname: get("hostname"),
+                port: get("port"),
+                pathname: get("pathname"),
+                search: get("search"),
+                hash: get("hash"),
+                base_url: get("baseURL").or(base),
+            };
+            UrlPattern::from_init(&init)
+        }
+    };
+    result.map_err(type_error)
+}
+
+fn make_urlpattern(pattern: &crate::urlpattern::UrlPattern) -> Value {
+    let components: Vec<Value> = crate::urlpattern::COMPONENTS
+        .iter()
+        .map(|name| Value::Str(pattern.component_pattern(name).to_string()))
+        .collect();
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("URLPattern".into())),
+        ("__crabby_pattern_components".into(), Value::arr(components)),
+        (
+            "__crabby_has_regexp".into(),
+            Value::Bool(pattern.has_regexp_groups),
+        ),
+    ])
+}
+
+fn urlpattern_of(value: &Value) -> Option<crate::urlpattern::UrlPattern> {
+    use crate::urlpattern::{UrlPattern, UrlPatternInit};
+    let Some(Value::Array(items)) = object_get_own(value, "__crabby_pattern_components") else {
+        return None;
+    };
+    let items = items.borrow();
+    let get = |index: usize| items.get(index).map(|v| v.to_js_string());
+    UrlPattern::from_init(&UrlPatternInit {
+        protocol: get(0),
+        username: get(1),
+        password: get(2),
+        hostname: get(3),
+        port: get(4),
+        pathname: get(5),
+        search: get(6),
+        hash: get(7),
+        base_url: None,
+    })
+    .ok()
+}
+
+/// Resolve test/exec input (URL string or init dictionary)
+/// to component strings + the inputs echo for the result.
+fn urlpattern_input(args: &[Value]) -> Option<(Vec<String>, Vec<String>)> {
+    let first = args.first().cloned().unwrap_or(Value::Undefined);
+    let base = match args.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.to_js_string()),
+    };
+    match &first {
+        Value::Str(text) => {
+            let parts = crate::urlpattern::split_url(text, base.as_deref())?;
+            Some((parts, vec![text.clone()]))
+        }
+        other => {
+            // Init dictionary: fill from baseURL/base, missing
+            // components are empty strings.
+            let get = |name: &str| {
+                object_get_own(other, name)
+                    .filter(|v| !matches!(v, Value::Undefined))
+                    .map(|v| v.to_js_string())
+            };
+            let base_url = get("baseURL").or(base);
+            let base_parts = base_url
+                .as_deref()
+                .and_then(|b| crate::urlpattern::split_url(b, None));
+            let mut parts = Vec::new();
+            for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
+                let value = get(name).unwrap_or_else(|| {
+                    base_parts
+                        .as_ref()
+                        .map(|p| p[index].clone())
+                        .unwrap_or_default()
+                });
+                parts.push(value);
+            }
+            if parts[5].is_empty() {
+                parts[5] = "/".to_string();
+            }
+            Some((parts, vec![String::new()]))
+        }
+    }
+}
+
+fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
+        let component = &m.components[index];
+        let groups: Vec<(String, Value)> = component
+            .groups
+            .iter()
+            .map(|(group, value)| {
+                (
+                    group.clone(),
+                    value.clone().map(Value::Str).unwrap_or(Value::Undefined),
+                )
+            })
+            .collect();
+        pairs.push((
+            name.to_string(),
+            Value::obj(vec![
+                ("input".into(), Value::Str(component.input.clone())),
+                ("groups".into(), Value::obj(groups)),
+            ]),
+        ));
+    }
+    pairs.push((
+        "inputs".into(),
+        Value::arr(m.inputs.iter().cloned().map(Value::Str).collect()),
+    ));
+    Value::obj(pairs)
+}
+
+fn make_file_reader() -> Value {
+    let state = Value::obj(vec![
+        ("readyState".into(), Value::Num(0.0)),
+        ("result".into(), Value::Null),
+        ("error".into(), Value::Null),
+        ("listeners".into(), Value::arr(Vec::new())),
+        ("onloadstart".into(), Value::Null),
+        ("onprogress".into(), Value::Null),
+        ("onload".into(), Value::Null),
+        ("onabort".into(), Value::Null),
+        ("onerror".into(), Value::Null),
+        ("onloadend".into(), Value::Null),
+        ("aborted".into(), Value::Bool(false)),
+    ]);
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("FileReader".into())),
+        ("__crabby_reader_state".into(), state),
+    ])
+}
+
+fn reader_state(reader: &Value) -> Option<Value> {
+    if webapi_type(reader).as_deref() != Some("FileReader") {
+        return None;
+    }
+    object_get_own(reader, "__crabby_reader_state")
+}
+
+fn fire_reader_event(interp: &mut Interp, reader: &Value, kind: &str) {
+    let Some(state) = reader_state(reader) else {
+        return;
+    };
+    let event = Value::obj(vec![
+        ("type".into(), Value::Str(kind.into())),
+        ("target".into(), reader.clone()),
+        ("currentTarget".into(), reader.clone()),
+        ("bubbles".into(), Value::Bool(false)),
+        ("cancelable".into(), Value::Bool(false)),
+        ("defaultPrevented".into(), Value::Bool(false)),
+        (
+            "preventDefault".into(),
+            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopPropagation".into(),
+            Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+    ]);
+    let mut handlers: Vec<Value> = Vec::new();
+    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+        for entry in listeners.borrow().iter() {
+            if let Value::Array(pair) = entry {
+                let pair = pair.borrow();
+                if pair.first().map(|v| v.to_js_string()).as_deref() == Some(kind) {
+                    if let Some(handler) = pair.get(1) {
+                        handlers.push(handler.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(handler) = object_get_own(&state, &format!("on{kind}")) {
+        if is_callable(&handler) {
+            handlers.push(handler);
+        }
+    }
+    for handler in handlers {
+        let _ = interp.call_value(&handler, reader.clone(), &[event.clone()]);
+    }
+}
+
 fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value> {
     let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
     if !is_new {
@@ -16735,6 +16989,8 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                 ("__crabby_signal".into(), signal),
             ])
         }
+        "URLPattern" => make_urlpattern(&urlpattern_from_args(args)?),
+        "FileReader" => make_file_reader(),
         "AbortSignal" => {
             return Err(type_error("Illegal constructor".into()));
         }
@@ -16866,6 +17122,8 @@ fn is_webapi_ctor(name: &str) -> bool {
             | "AbortController"
             | "AbortSignal"
             | "DOMException"
+            | "URLPattern"
+            | "FileReader"
     ) || TypedKind::from_name(name).is_some()
 }
 
@@ -17252,6 +17510,186 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
                 format!("{exc_name}: {message}")
             }))
         }),
+        (
+            "URLPattern",
+            "protocol" | "username" | "password" | "hostname" | "port" | "pathname" | "search"
+            | "hash",
+        ) => match urlpattern_of(object) {
+            Some(pattern) => Value::Str(pattern.component_pattern(name).to_string()),
+            None => return Some(Err(type_error("URLPattern: illegal invocation".into()))),
+        },
+        ("URLPattern", "hasRegExpGroups") => {
+            object_get_own(object, "__crabby_has_regexp").unwrap_or(Value::Bool(false))
+        }
+        ("URLPattern", "test") => Value::native("test", move |_i, _t, args| {
+            let pattern = urlpattern_of(&this)
+                .ok_or_else(|| type_error("URLPattern.test: illegal invocation".into()))?;
+            Ok(Value::Bool(match urlpattern_input(args) {
+                Some((parts, inputs)) => pattern.exec_parts(parts, inputs).is_some(),
+                None => false,
+            }))
+        }),
+        ("URLPattern", "exec") => Value::native("exec", move |_i, _t, args| {
+            let pattern = urlpattern_of(&this)
+                .ok_or_else(|| type_error("URLPattern.exec: illegal invocation".into()))?;
+            Ok(match urlpattern_input(args) {
+                Some((parts, inputs)) => match pattern.exec_parts(parts, inputs) {
+                    Some(m) => urlpattern_result_value(&m),
+                    None => Value::Null,
+                },
+                None => Value::Null,
+            })
+        }),
+        ("FileReader", "EMPTY") => Value::Num(0.0),
+        ("FileReader", "LOADING") => Value::Num(1.0),
+        ("FileReader", "DONE") => Value::Num(2.0),
+        ("FileReader", "readyState" | "result" | "error") => reader_state(object)
+            .and_then(|state| object_get_own(&state, name))
+            .unwrap_or(Value::Null),
+        (
+            "FileReader",
+            "onloadstart" | "onprogress" | "onload" | "onabort" | "onerror" | "onloadend",
+        ) => reader_state(object)
+            .and_then(|state| object_get_own(&state, name))
+            .unwrap_or(Value::Null),
+        ("FileReader", "addEventListener" | "removeEventListener") => {
+            let adding = name == "addEventListener";
+            Value::native(name, move |_i, _t, args| {
+                let event = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                if let (Some(state), Some(handler)) = (reader_state(&this), args.get(1)) {
+                    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+                        if adding {
+                            if is_callable(handler) {
+                                listeners
+                                    .borrow_mut()
+                                    .push(Value::arr(vec![Value::Str(event), handler.clone()]));
+                            }
+                        } else {
+                            listeners.borrow_mut().retain(|entry| match entry {
+                                Value::Array(pair) => {
+                                    let pair = pair.borrow();
+                                    !(pair.first().map(|v| v.to_js_string()).as_deref()
+                                        == Some(event.as_str())
+                                        && pair
+                                            .get(1)
+                                            .map(|h| same_handler(h, handler))
+                                            .unwrap_or(false))
+                                }
+                                _ => true,
+                            });
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            })
+        }
+        ("FileReader", "abort") => Value::native("abort", move |interp, _t, _a| {
+            if let Some(state) = reader_state(&this) {
+                let loading = object_get_own(&state, "readyState")
+                    .map(|v| v.to_number() == 1.0)
+                    .unwrap_or(false);
+                if loading {
+                    object_set_own(&state, "aborted", Value::Bool(true));
+                    object_set_own(&state, "readyState", Value::Num(2.0));
+                    object_set_own(&state, "result", Value::Null);
+                    object_set_own(
+                        &state,
+                        "error",
+                        dom_exception("AbortError", "the read was aborted"),
+                    );
+                    fire_reader_event(interp, &this, "abort");
+                    fire_reader_event(interp, &this, "loadend");
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+        (
+            "FileReader",
+            "readAsText" | "readAsDataURL" | "readAsArrayBuffer" | "readAsBinaryString",
+        ) => {
+            let mode = name.to_string();
+            Value::native(name, move |interp, _t, args| {
+                let blob = args.first().cloned().unwrap_or(Value::Undefined);
+                let Some(bytes) = view_bytes(&blob) else {
+                    return Err(type_error(format!(
+                        "FileReader.{mode}: argument is not a Blob"
+                    )));
+                };
+                let Some(state) = reader_state(&this) else {
+                    return Err(type_error("FileReader: illegal invocation".into()));
+                };
+                if object_get_own(&state, "readyState")
+                    .map(|v| v.to_number() == 1.0)
+                    .unwrap_or(false)
+                {
+                    return Err(throw_dom(
+                        "InvalidStateError",
+                        "the reader is already loading",
+                    ));
+                }
+                let encoding_label = args
+                    .get(1)
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| "utf-8".into());
+                let blob_type = object_get_own(&blob, "__crabby_blob_type")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_default();
+                object_set_own(&state, "readyState", Value::Num(1.0));
+                object_set_own(&state, "result", Value::Null);
+                object_set_own(&state, "error", Value::Null);
+                object_set_own(&state, "aborted", Value::Bool(false));
+                let reader = this.clone();
+                let mode = mode.clone();
+                // Reads complete as a task (timer drain), like
+                // browsers: handlers assigned after the call
+                // still see loadstart/load/loadend.
+                interp
+                    .timers
+                    .push(Value::native("fileReaderRead", move |interp, _t, _a| {
+                        let Some(state) = reader_state(&reader) else {
+                            return Ok(Value::Undefined);
+                        };
+                        if object_get_own(&state, "aborted")
+                            .map(|v| v.truthy())
+                            .unwrap_or(false)
+                        {
+                            return Ok(Value::Undefined);
+                        }
+                        fire_reader_event(interp, &reader, "loadstart");
+                        let result = match mode.as_str() {
+                            "readAsArrayBuffer" => make_array_buffer(bytes.clone()),
+                            "readAsDataURL" => Value::Str(format!(
+                                "data:{};base64,{}",
+                                if blob_type.is_empty() {
+                                    "application/octet-stream"
+                                } else {
+                                    &blob_type
+                                },
+                                crate::webapi::base64_encode(&bytes)
+                            )),
+                            "readAsBinaryString" => {
+                                Value::Str(bytes.iter().map(|b| *b as char).collect())
+                            }
+                            _ => {
+                                let encoding =
+                                    Encoding::from_label(&encoding_label).unwrap_or(Encoding::Utf8);
+                                Value::Str(
+                                    crate::webapi::decode_bytes(encoding, &bytes, false, false)
+                                        .unwrap_or_else(|_| {
+                                            String::from_utf8_lossy(&bytes).into_owned()
+                                        }),
+                                )
+                            }
+                        };
+                        object_set_own(&state, "result", result);
+                        object_set_own(&state, "readyState", Value::Num(2.0));
+                        fire_reader_event(interp, &reader, "load");
+                        fire_reader_event(interp, &reader, "loadend");
+                        Ok(Value::Undefined)
+                    }));
+                Ok(Value::Undefined)
+            })
+        }
         _ => return None,
     }))
 }
@@ -17280,6 +17718,23 @@ fn webapi_set(object: &Value, name: &str, value: Value) -> bool {
         return false;
     }
     match (kind_name.as_str(), name) {
+        (
+            "FileReader",
+            "onloadstart" | "onprogress" | "onload" | "onabort" | "onerror" | "onloadend",
+        ) => {
+            if let Some(state) = reader_state(object) {
+                object_set_own(
+                    &state,
+                    name,
+                    if is_callable(&value) {
+                        value
+                    } else {
+                        Value::Null
+                    },
+                );
+            }
+            true
+        }
         ("AbortSignal", "onabort") => {
             if let Some(state) = abort_state(object) {
                 object_set_own(
@@ -17301,7 +17756,13 @@ fn webapi_set(object: &Value, name: &str, value: Value) -> bool {
         | ("TextDecoder", "encoding" | "fatal" | "ignoreBOM")
         | ("AbortController", "signal")
         | ("AbortSignal", "aborted" | "reason")
-        | ("DOMException", "name" | "message" | "code") => true,
+        | ("DOMException", "name" | "message" | "code")
+        | (
+            "URLPattern",
+            "protocol" | "username" | "password" | "hostname" | "port" | "pathname" | "search"
+            | "hash" | "hasRegExpGroups",
+        )
+        | ("FileReader", "readyState" | "result" | "error" | "EMPTY" | "LOADING" | "DONE") => true,
         _ => false,
     }
 }
@@ -21816,7 +22277,7 @@ mod tests {
         let text = doc.plain_text();
         assert!(
             text.contains(
-                "rgb(10, 20, 30) | 22px | 1px | 2px | rgb(1, 2, 3) | block |  | undefined |                  \"x\" | rgb(4, 5, 6) | rgb(7, 8, 9) | rgb(3, 3, 3) | important |                  rgb(5, 5, 5) | rgb(5, 5, 5) | rgb(5, 5, 5) |  |  | 1px | 4px |                  1px 2px 3px 4px | 9px 2px 3px 4px | 9px |  |                  color: red; --x: 1px !important; | 2 | color | --x | --x | important |                  \"\" | undefined | rgb(6, 6, 6) | rgb(6, 6, 6) | block"
+                "rgb(10, 20, 30) | 22px | 1px | 2px | rgb(1, 2, 3) | block | | undefined | \"x\" | rgb(4, 5, 6) | rgb(7, 8, 9) | rgb(3, 3, 3) | important | rgb(5, 5, 5) | rgb(5, 5, 5) | rgb(5, 5, 5) | | | 1px | 4px | 1px 2px 3px 4px | 9px 2px 3px 4px | 9px | | color: red; --x: 1px !important; | 2 | color | --x | --x | important | \"\" | undefined | rgb(6, 6, 6) | rgb(6, 6, 6) | block"
             ),
             "{text}"
         );
@@ -22071,6 +22532,59 @@ mod tests {
             doc.plain_text().contains("finished"),
             "{}",
             doc.plain_text()
+        );
+    }
+    #[test]
+    fn urlpattern_css_and_filereader() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const pattern = new URLPattern("https://*.example.com/users/:id(\\d+)");
+            out.push(pattern instanceof URLPattern, pattern.protocol,
+                     pattern.hostname, pattern.hasRegExpGroups);
+            out.push(pattern.test("https://api.example.com/users/42"));
+            out.push(pattern.test("https://api.example.com/users/abc"));
+            const m = pattern.exec("https://api.example.com/users/42");
+            out.push(m.hostname.groups["0"], m.pathname.groups.id,
+                     m.pathname.input, String(pattern.exec("https://x.test/")));
+            const init = new URLPattern({pathname: "/docs/:page",
+                                         baseURL: "https://example.com/"});
+            out.push(init.hostname, init.test("/docs/intro", "https://example.com/"));
+            try { new URLPattern("not a url"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            out.push(CSS.escape("a.b:c"), CSS.escape("1st"), CSS.escape("-"),
+                     CSS.escape("--x"));
+            out.push(CSS.supports("display", "flex"),
+                     CSS.supports("display", ""),
+                     CSS.supports("made-up-prop", "x"),
+                     CSS.supports("(display: flex) and (color: red)"),
+                     CSS.supports("selector(div > .x)"),
+                     CSS.supports("--brand", "red"));
+            const reader = new FileReader();
+            const events = [];
+            reader.addEventListener("loadstart", () => events.push("start"));
+            reader.onload = () => {
+              events.push("load:" + reader.result + ":" + reader.readyState);
+            };
+            reader.onloadend = () => events.push("end");
+            reader.readAsText(new Blob(["hello reader"], {type: "text/plain"}));
+            out.push(reader.readyState, reader instanceof FileReader);
+            const dataReader = new FileReader();
+            dataReader.onload = () => events.push("data:" + dataReader.result);
+            dataReader.onloadend = () => {
+              document.getElementById("h").textContent =
+                out.join(" | ") + " || " + events.join(",");
+            };
+            dataReader.readAsDataURL(new Blob(["hi"], {type: "text/plain"}));
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "true | https | *.example.com | true | true | false | api | 42 | /users/42 | null | example.com | true | TypeError | a\\.b\\:c | \\31 st | \\- | --x | true | false | false | true | true | true | 1 | true || start,load:hello reader:2,end,data:data:text/plain;base64,aGk="
+            ),
+            "{text}"
         );
     }
 }

@@ -819,6 +819,318 @@ pub fn decode_farbfeld(data: &[u8]) -> Result<Image, String> {
     Ok(Image::new(w, h, out))
 }
 
+// ---------------------------------------------------------- TGA encode
+
+/// Encode truecolor RLE TGA (type 10, 32 bpp BGRA, top-left
+/// origin). Alpha is preserved; run-length packets never cross
+/// a scanline, as the spec requires. Returns empty for a
+/// malformed image (zero/mismatched dims, >u16 extents).
+pub fn encode_tga(img: &Image) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || img.pixels.len() as u64 != w as u64 * h as u64
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(18 + img.pixels.len() * 2);
+    out.extend_from_slice(&[
+        0,  // id length
+        0,  // no colormap
+        10, // RLE truecolor
+        0, 0, // colormap origin
+        0, 0, // colormap length
+        0, // colormap depth
+        0, 0, // x origin
+        0, 0, // y origin
+    ]);
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.push(32); // bits per pixel
+    out.push(0x28); // 8 alpha bits + top-left origin
+    let bgra = |px: u32| {
+        [
+            (px & 0xff) as u8,
+            ((px >> 8) & 0xff) as u8,
+            ((px >> 16) & 0xff) as u8,
+            ((px >> 24) & 0xff) as u8,
+        ]
+    };
+    for y in 0..h as usize {
+        let row = &img.pixels[y * w as usize..(y + 1) * w as usize];
+        let mut x = 0;
+        while x < row.len() {
+            // Run of identical pixels?
+            let mut run = 1;
+            while x + run < row.len() && row[x + run] == row[x] && run < 128 {
+                run += 1;
+            }
+            if run >= 2 {
+                out.push(0x80 | (run as u8 - 1));
+                out.extend_from_slice(&bgra(row[x]));
+                x += run;
+            } else {
+                // Raw packet until a run of 2+ starts.
+                let start = x;
+                x += 1;
+                while x < row.len() && x - start < 128 {
+                    if x + 1 < row.len() && row[x + 1] == row[x] {
+                        break;
+                    }
+                    x += 1;
+                }
+                out.push((x - start) as u8 - 1);
+                for px in &row[start..x] {
+                    out.extend_from_slice(&bgra(*px));
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------- GIF encode
+
+/// Encode a still GIF89a: median-cut palette of at most 255
+/// colours plus one transparent index when any pixel is not
+/// fully opaque (alpha < 128 maps to transparent, the rest to
+/// opaque — GIF has no partial alpha), LZW-compressed image
+/// data in 255-byte sub-blocks. Exact when the image uses
+/// <=255 opaque colours. Returns empty for malformed dims.
+pub fn encode_gif(img: &Image) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || img.pixels.len() as u64 != w as u64 * h as u64
+    {
+        return Vec::new();
+    }
+    let has_transparent = img.pixels.iter().any(|px| (px >> 24) < 128);
+    let max_colors = if has_transparent { 255 } else { 256 };
+    let palette = median_cut_palette(img, max_colors);
+    // Map each pixel to its nearest palette entry (exact hash
+    // hit first; the palette is small so a linear scan with a
+    // per-colour cache stays fast on photos).
+    let mut cache: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    let transparent_index = palette.len() as u8;
+    let mut indices = Vec::with_capacity(img.pixels.len());
+    for &px in &img.pixels {
+        if has_transparent && (px >> 24) < 128 {
+            indices.push(transparent_index);
+            continue;
+        }
+        let rgb = px & 0x00ff_ffff;
+        let index = *cache.entry(rgb).or_insert_with(|| {
+            let (r, g, b) = (
+                ((rgb >> 16) & 0xff) as i32,
+                ((rgb >> 8) & 0xff) as i32,
+                (rgb & 0xff) as i32,
+            );
+            let mut best = 0usize;
+            let mut best_dist = i32::MAX;
+            for (i, &(pr, pg, pb)) in palette.iter().enumerate() {
+                let d = (r - pr as i32).pow(2) + (g - pg as i32).pow(2) + (b - pb as i32).pow(2);
+                if d < best_dist {
+                    best_dist = d;
+                    best = i;
+                    if d == 0 {
+                        break;
+                    }
+                }
+            }
+            best as u8
+        });
+        indices.push(index);
+    }
+    // Global colour table size: next power of two >= entries.
+    let entries = palette.len() + usize::from(has_transparent);
+    let mut table_bits = 1u8;
+    while (1usize << table_bits) < entries.max(2) {
+        table_bits += 1;
+    }
+    let table_size = 1usize << table_bits;
+    let min_code_size = table_bits.max(2);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    // GCT present, 8-bit colour resolution, table size.
+    out.push(0x80 | 0x70 | (table_bits - 1));
+    out.push(0); // background index
+    out.push(0); // aspect
+    for i in 0..table_size {
+        let (r, g, b) = palette.get(i).copied().unwrap_or((0, 0, 0));
+        out.extend_from_slice(&[r, g, b]);
+    }
+    if has_transparent {
+        // Graphic Control Extension: transparent index set.
+        out.extend_from_slice(&[0x21, 0xF9, 4, 0x01, 0, 0, transparent_index, 0]);
+    }
+    out.push(0x2C); // image descriptor
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.push(0); // no local table, not interlaced
+    out.push(min_code_size);
+    let compressed = gif_lzw(&indices, min_code_size);
+    for chunk in compressed.chunks(255) {
+        out.push(chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+    out.push(0); // block terminator
+    out.push(0x3B); // trailer
+    out
+}
+
+/// Median-cut quantization over opaque pixels. Exact palette
+/// when distinct colours fit; otherwise repeatedly split the
+/// box with the widest channel range at its median.
+fn median_cut_palette(img: &Image, max_colors: usize) -> Vec<(u8, u8, u8)> {
+    let mut distinct: Vec<(u8, u8, u8)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &px in &img.pixels {
+        if (px >> 24) < 128 {
+            continue;
+        }
+        let rgb = px & 0x00ff_ffff;
+        if seen.insert(rgb) {
+            distinct.push((
+                ((rgb >> 16) & 0xff) as u8,
+                ((rgb >> 8) & 0xff) as u8,
+                (rgb & 0xff) as u8,
+            ));
+            if distinct.len() > max_colors {
+                break;
+            }
+        }
+    }
+    if distinct.len() <= max_colors {
+        if distinct.is_empty() {
+            distinct.push((0, 0, 0));
+        }
+        return distinct;
+    }
+    // Sample opaque pixels (bounded) for the cut.
+    let step = (img.pixels.len() / 65_536).max(1);
+    let sample: Vec<(u8, u8, u8)> = img
+        .pixels
+        .iter()
+        .step_by(step)
+        .filter(|px| (*px >> 24) >= 128)
+        .map(|px| {
+            (
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            )
+        })
+        .collect();
+    let mut boxes: Vec<Vec<(u8, u8, u8)>> = vec![sample];
+    while boxes.len() < max_colors {
+        // Pick the splittable box with the largest range*count.
+        let mut best: Option<(usize, usize, u8)> = None; // (box, channel, range)
+        for (i, b) in boxes.iter().enumerate() {
+            if b.len() < 2 {
+                continue;
+            }
+            for channel in 0..3 {
+                let get = |p: &(u8, u8, u8)| [p.0, p.1, p.2][channel];
+                let lo = b.iter().map(get).min().unwrap_or(0);
+                let hi = b.iter().map(get).max().unwrap_or(0);
+                let range = hi - lo;
+                if range > 0 && best.map(|(_, _, r)| range > r).unwrap_or(true) {
+                    best = Some((i, channel, range));
+                }
+            }
+        }
+        let Some((box_index, channel, _)) = best else {
+            break;
+        };
+        let mut b = boxes.remove(box_index);
+        b.sort_by_key(|p| [p.0, p.1, p.2][channel]);
+        let mid = b.len() / 2;
+        let right = b.split_off(mid);
+        boxes.push(b);
+        boxes.push(right);
+    }
+    boxes
+        .iter()
+        .filter(|b| !b.is_empty())
+        .map(|b| {
+            let n = b.len() as u32;
+            let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
+            for p in b {
+                r += p.0 as u32;
+                g += p.1 as u32;
+                bl += p.2 as u32;
+            }
+            ((r / n) as u8, (g / n) as u8, (bl / n) as u8)
+        })
+        .collect()
+}
+
+/// GIF-variant LZW: clear code first, code width grows as the
+/// dictionary fills, dictionary resets at 4096 entries.
+fn gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+    let clear = 1u16 << min_code_size;
+    let eoi = clear + 1;
+    let mut out = Vec::new();
+    let mut bit_buffer = 0u32;
+    let mut bit_count = 0u32;
+    let mut emit = |code: u16, width: u32, out: &mut Vec<u8>| {
+        bit_buffer |= (code as u32) << bit_count;
+        bit_count += width;
+        while bit_count >= 8 {
+            out.push((bit_buffer & 0xff) as u8);
+            bit_buffer >>= 8;
+            bit_count -= 8;
+        }
+    };
+    let mut width = min_code_size as u32 + 1;
+    let mut next_code = eoi + 1;
+    let mut dict: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::new();
+    emit(clear, width, &mut out);
+    let mut prefix: Option<u16> = None;
+    for &index in indices {
+        match prefix {
+            None => prefix = Some(index as u16),
+            Some(p) => {
+                if let Some(&code) = dict.get(&(p, index)) {
+                    prefix = Some(code);
+                } else {
+                    emit(p, width, &mut out);
+                    if next_code < 4096 {
+                        dict.insert((p, index), next_code);
+                        next_code += 1;
+                        if next_code - 1 == (1u16 << width) && width < 12 {
+                            width += 1;
+                        }
+                    } else {
+                        emit(clear, width, &mut out);
+                        dict.clear();
+                        width = min_code_size as u32 + 1;
+                        next_code = eoi + 1;
+                    }
+                    prefix = Some(index as u16);
+                }
+            }
+        }
+    }
+    if let Some(p) = prefix {
+        emit(p, width, &mut out);
+    }
+    emit(eoi, width, &mut out);
+    if bit_count > 0 {
+        out.push((bit_buffer & 0xff) as u8);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,5 +1356,64 @@ mod tests {
         ff.extend(1u32.to_be_bytes());
         ff.extend([0xff; 9]);
         assert!(decode_farbfeld(&ff).is_err());
+    }
+    #[test]
+    fn tga_rle_roundtrip_through_own_decoder() {
+        let mut pixels = vec![argb(255, 200, 10, 10); 40];
+        pixels.extend((0..40u32).map(|i| argb(128, i as u8, 255 - i as u8, 7)));
+        let img = Image::new(16, 5, pixels.clone());
+        let encoded = encode_tga(&img);
+        assert_eq!(encoded[2], 10);
+        let decoded = decode_tga(&encoded).expect("decode own tga");
+        assert_eq!(decoded.pixels, pixels);
+        assert!(encode_tga(&Image::new(0, 5, vec![])).is_empty());
+    }
+
+    #[test]
+    fn gif_encode_exact_palette_and_transparency() {
+        // 4 colours + transparent, decoded by the render crate.
+        let colors = [
+            argb(255, 255, 0, 0),
+            argb(255, 0, 255, 0),
+            argb(255, 0, 0, 255),
+            argb(0, 9, 9, 9),
+        ];
+        let pixels: Vec<u32> = (0..256).map(|i| colors[i % 4]).collect();
+        let img = Image::new(16, 16, pixels);
+        let encoded = encode_gif(&img);
+        assert!(encoded.starts_with(b"GIF89a"));
+        let decoded = render::gif::decode_gif(&encoded).expect("decode own gif");
+        for (i, px) in decoded.pixels.iter().enumerate() {
+            if i % 4 == 3 {
+                assert_eq!(px >> 24, 0, "transparent index");
+            } else {
+                assert_eq!(*px, colors[i % 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn gif_encode_quantizes_many_colours() {
+        // Gradient with >256 colours: palette caps at 256 and
+        // the result still decodes at full size, close colours.
+        let mut pixels = Vec::new();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                pixels.push(argb(255, (x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8));
+            }
+        }
+        let img = Image::new(64, 64, pixels.clone());
+        let encoded = encode_gif(&img);
+        let decoded = render::gif::decode_gif(&encoded).expect("decode quantized gif");
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        let mut total_err = 0u64;
+        for (a, b) in pixels.iter().zip(decoded.pixels.iter()) {
+            for shift in [16, 8, 0] {
+                total_err += (((a >> shift) & 0xff) as i32 - ((b >> shift) & 0xff) as i32)
+                    .unsigned_abs() as u64;
+            }
+        }
+        // Mean per-channel error under 12/255.
+        assert!(total_err < 64 * 64 * 3 * 12, "err {total_err}");
     }
 }

@@ -129,6 +129,7 @@ pub mod storage;
 pub mod strip;
 pub mod tools;
 pub mod url;
+pub mod urlpattern;
 pub mod web_anim;
 pub mod webapi;
 pub mod webfonts;
@@ -174,24 +175,24 @@ pub use downloads::{
 pub use editor::{parse_tags, ChromeEditor, EditorField, EditorTarget};
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, computed_style_at,
-    computed_style_detached, cookie_count, decode_entities, document_cookie, effective_overflow,
-    element_at_path, fetch, fetch_api, fetch_binary, fetch_binary_from, fetch_download, fetch_from,
-    fetch_request, fetch_subresource, fetch_subresource_from, fetch_worker_script,
-    host_address_space, image_url_for, is_blocked_link, layout_document, layout_document_animated,
-    layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
-    open_net_state, parse_css, parse_declarations, parse_declarations_full, parse_html,
-    parse_media_query_list, parse_tracks, pick_srcset, propagate_root_overflow,
-    pseudo_computed_style_at, redirect_refusal, resolve_url, scrollbar_offset_for_thumb,
-    scrollbar_thumb, serialize_computed_style, set_block_third_party_cookies, set_document_cookie,
-    status_text_for, validate_download_url, AddressSpace, AlignItems, AttrOp, AttrSelector,
-    BorderRadius, Clear, ClipRect, Combinator, ComputedStyle, Containment, ControlHit, ControlKind,
-    CornerRadii, CssColor, Declaration, Display, Document, Element, FetchError, Fetched,
-    FlexDirection, FloatSide, FormInfo, FormState, HttpRequest, InterceptedResponse, Justify,
-    Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Node, Offset, Overflow, Paint, Position,
-    PseudoClass, RadiusValue, RedirectMode, RootOverflow, RoundedClip, ScrollBox, ScrollState,
-    ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize,
-    ViewportOverflowSource, MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS,
-    SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
+    computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
+    document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
+    fetch_binary_from, fetch_download, fetch_from, fetch_request, fetch_subresource,
+    fetch_subresource_from, fetch_worker_script, host_address_space, image_url_for,
+    is_blocked_link, layout_document, layout_document_animated, layout_document_viewport,
+    layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
+    parse_declarations, parse_declarations_full, parse_html, parse_media_query_list, parse_tracks,
+    pick_srcset, propagate_root_overflow, pseudo_computed_style_at, redirect_refusal, resolve_url,
+    scrollbar_offset_for_thumb, scrollbar_thumb, serialize_computed_style,
+    set_block_third_party_cookies, set_document_cookie, status_text_for, validate_download_url,
+    AddressSpace, AlignItems, AttrOp, AttrSelector, BorderRadius, Clear, ClipRect, Combinator,
+    ComputedStyle, Containment, ControlHit, ControlKind, CornerRadii, CssColor, Declaration,
+    Display, Document, Element, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState,
+    HttpRequest, InterceptedResponse, Justify, Layout, LinkHit, MediaEnv, MediaQuery,
+    MediaQueryList, Node, Offset, Overflow, Paint, Position, PseudoClass, RadiusValue,
+    RedirectMode, RootOverflow, RoundedClip, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit,
+    Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize, ViewportOverflowSource,
+    MAX_DOWNLOAD_BYTES, MAX_IMAGE_BYTES, MAX_ROUNDED_CLIPS, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
@@ -314,4 +315,8 @@ pub use webapi::{
     decode_bytes, decode_windows_1252, dom_exception_code, encode_into, format_uuid_v4,
     normalize_blob_type, random_bytes, slice_range, DataViewKind, Encoding, TypedKind,
     MAX_RANDOM_VALUES_BYTES, MAX_WEBAPI_BYTES,
+};
+
+pub use urlpattern::{
+    ComponentMatch as UrlPatternComponentMatch, UrlPattern, UrlPatternInit, UrlPatternMatch,
 };
