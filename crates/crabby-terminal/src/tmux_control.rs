@@ -1,0 +1,905 @@
+//! tmux control-mode (`tmux -CC`) protocol model (Leap-12).
+//!
+//! `mux_layout.rs` models tmux *layouts* and `remote_session.rs`
+//! plans ssh-into-tmux sessions, but the protocol a terminal
+//! actually speaks to embed tmux — control mode — was missing.
+//! In control mode tmux emits line-oriented notifications
+//! (`%output %3 …`, `%window-add @1`, `%layout-change …`,
+//! `%begin/%end/%error` command blocks) and accepts commands on
+//! stdin. iTerm2, WezTerm and Kitty all implement a client for
+//! it; getting it wrong means lost pane output, desynchronised
+//! window lists, or — the dangerous one — treating pane output
+//! as protocol because `%output` payloads are octal-escaped
+//! precisely so they cannot forge a notification line.
+//!
+//! This module is the pure, hostile-input-safe model:
+//!
+//! - [`parse_line`]: one notification line → [`Notification`],
+//!   with pane/window/session ids validated (`%N`, `@N`, `$N`),
+//!   `%output` payloads octal-unescaped under a cap, and
+//!   unknown `%…` lines preserved as [`Notification::Unknown`]
+//!   (tmux adds notifications between releases; a client that
+//!   errors on them breaks on upgrade).
+//! - [`ControlState`]: the client-side tracker — command blocks
+//!   matched by number (`%begin`/`%end`/`%error` with the flags
+//!   field decoded), window/session sets, paused panes
+//!   (`%pause`/`%continue` flow control), exit state. Protocol
+//!   violations (an `%end` with no `%begin`, output for an
+//!   unknown pane after it closed) are counted, not panicked on.
+//! - Command *planning*: [`plan_command`] builds the exact line
+//!   to write for the safe subset a terminal needs (list,
+//!   capture-pane, resize, select, send-keys literal) with
+//!   argument quoting, and refuses control characters / newline
+//!   injection — a pane title or session name must never be able
+//!   to inject a second command. Nothing here spawns tmux.
+//!
+//! Caps everywhere: line length, output payload, tracked
+//! windows/panes, command-block output lines, argument count.
+
+use std::collections::BTreeSet;
+
+/// Longest control-mode line accepted.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Largest unescaped `%output` payload retained.
+pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+/// Most windows / panes tracked at once.
+pub const MAX_TRACKED: usize = 1024;
+/// Most lines retained from one command block.
+pub const MAX_BLOCK_LINES: usize = 4096;
+/// Longest name (session/window) retained.
+pub const MAX_NAME_CHARS: usize = 256;
+/// Most arguments in a planned command.
+pub const MAX_ARGS: usize = 64;
+
+/// A tmux object id: `%N` pane, `@N` window, `$N` session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Id {
+    Pane(u32),
+    Window(u32),
+    Session(u32),
+}
+
+impl Id {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (kind, digits) = text.split_at(1.min(text.len()));
+        if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u32 = digits.parse().ok()?;
+        match kind {
+            "%" => Some(Id::Pane(n)),
+            "@" => Some(Id::Window(n)),
+            "$" => Some(Id::Session(n)),
+            _ => None,
+        }
+    }
+    pub fn render(self) -> String {
+        match self {
+            Id::Pane(n) => format!("%{n}"),
+            Id::Window(n) => format!("@{n}"),
+            Id::Session(n) => format!("${n}"),
+        }
+    }
+}
+
+/// One parsed control-mode line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notification {
+    /// `%begin <time> <number> <flags>` — flags bit 0: the
+    /// command came from this client.
+    Begin {
+        time: i64,
+        number: u64,
+        from_client: bool,
+    },
+    End {
+        time: i64,
+        number: u64,
+        from_client: bool,
+    },
+    Error {
+        time: i64,
+        number: u64,
+        from_client: bool,
+    },
+    /// `%output %pane <octal-escaped bytes>`.
+    Output {
+        pane: Id,
+        data: Vec<u8>,
+        truncated: bool,
+    },
+    /// `%extended-output %pane <age> : <data>` (tmux ≥3.2 flow
+    /// control); data unescaped like `%output`.
+    ExtendedOutput {
+        pane: Id,
+        age_ms: u64,
+        data: Vec<u8>,
+        truncated: bool,
+    },
+    WindowAdd {
+        window: Id,
+    },
+    WindowClose {
+        window: Id,
+    },
+    WindowRenamed {
+        window: Id,
+        name: String,
+    },
+    UnlinkedWindowAdd {
+        window: Id,
+    },
+    UnlinkedWindowClose {
+        window: Id,
+    },
+    UnlinkedWindowRenamed {
+        window: Id,
+        name: String,
+    },
+    LayoutChange {
+        window: Id,
+        layout: String,
+    },
+    SessionChanged {
+        session: Id,
+        name: String,
+    },
+    SessionRenamed {
+        name: String,
+    },
+    SessionsChanged,
+    ClientSessionChanged {
+        client: String,
+        session: Id,
+        name: String,
+    },
+    ClientDetached {
+        client: String,
+    },
+    PaneModeChanged {
+        pane: Id,
+    },
+    Pause {
+        pane: Id,
+    },
+    Continue {
+        pane: Id,
+    },
+    SubscriptionChanged {
+        name: String,
+    },
+    Message {
+        text: String,
+    },
+    Exit {
+        reason: Option<String>,
+    },
+    /// A `%…` line this version does not know. Name only is
+    /// retained for summaries; the raw line is capped.
+    Unknown {
+        name: String,
+    },
+    /// A line inside a command block (not a notification).
+    BlockLine(String),
+}
+
+impl Notification {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Notification::Begin { .. } => "begin",
+            Notification::End { .. } => "end",
+            Notification::Error { .. } => "error",
+            Notification::Output { .. } => "output",
+            Notification::ExtendedOutput { .. } => "extended-output",
+            Notification::WindowAdd { .. } => "window-add",
+            Notification::WindowClose { .. } => "window-close",
+            Notification::WindowRenamed { .. } => "window-renamed",
+            Notification::UnlinkedWindowAdd { .. } => "unlinked-window-add",
+            Notification::UnlinkedWindowClose { .. } => "unlinked-window-close",
+            Notification::UnlinkedWindowRenamed { .. } => "unlinked-window-renamed",
+            Notification::LayoutChange { .. } => "layout-change",
+            Notification::SessionChanged { .. } => "session-changed",
+            Notification::SessionRenamed { .. } => "session-renamed",
+            Notification::SessionsChanged => "sessions-changed",
+            Notification::ClientSessionChanged { .. } => "client-session-changed",
+            Notification::ClientDetached { .. } => "client-detached",
+            Notification::PaneModeChanged { .. } => "pane-mode-changed",
+            Notification::Pause { .. } => "pause",
+            Notification::Continue { .. } => "continue",
+            Notification::SubscriptionChanged { .. } => "subscription-changed",
+            Notification::Message { .. } => "message",
+            Notification::Exit { .. } => "exit",
+            Notification::Unknown { .. } => "unknown",
+            Notification::BlockLine(_) => "block-line",
+        }
+    }
+}
+
+fn clean_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect()
+}
+
+/// Unescape a `%output` payload: `\ooo` octal for bytes tmux
+/// cannot send raw (notably `\033` ESC and `\\`). A backslash
+/// not followed by three octal digits is literal. Output is
+/// capped; excess is reported via the returned flag and dropped.
+pub fn unescape_output(payload: &str) -> (Vec<u8>, bool) {
+    let bytes = payload.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(MAX_OUTPUT_BYTES));
+    let mut truncated = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
+            // tmux doubles a literal backslash.
+            i += 2;
+            b'\\'
+        } else if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let value = (u32::from(bytes[i + 1] - b'0') << 6)
+                | (u32::from(bytes[i + 2] - b'0') << 3)
+                | u32::from(bytes[i + 3] - b'0');
+            i += 4;
+            (value & 0xFF) as u8
+        } else {
+            let b = bytes[i];
+            i += 1;
+            b
+        };
+        if out.len() < MAX_OUTPUT_BYTES {
+            out.push(byte);
+        } else {
+            truncated = true;
+        }
+    }
+    (out, truncated)
+}
+
+/// Escape bytes for a `send-keys -H` / literal plan: hex pairs,
+/// the injection-proof encoding tmux offers.
+pub fn escape_hex(data: &[u8]) -> String {
+    data.iter()
+        .take(MAX_OUTPUT_BYTES)
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_block_header(parts: &[&str]) -> Option<(i64, u64, bool)> {
+    if parts.len() < 4 {
+        return None;
+    }
+    let time: i64 = parts[1].parse().ok()?;
+    let number: u64 = parts[2].parse().ok()?;
+    let flags: u64 = parts[3].parse().ok()?;
+    Some((time, number, flags & 1 == 1))
+}
+
+/// Parse one line (without its trailing newline). Returns
+/// `Err` only for lines that claim a known shape but are
+/// malformed; unknown notifications and block lines parse fine.
+pub fn parse_line(line: &str) -> Result<Notification, String> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(format!("control line exceeds {MAX_LINE_BYTES} bytes"));
+    }
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if !line.starts_with('%') {
+        return Ok(Notification::BlockLine(
+            line.chars().take(MAX_NAME_CHARS * 4).collect(),
+        ));
+    }
+    let (head, rest) = match line.split_once(' ') {
+        Some((head, rest)) => (head, rest),
+        None => (line, ""),
+    };
+    let parts: Vec<&str> = rest.split(' ').filter(|p| !p.is_empty()).collect();
+    let need_id = |index: usize| -> Result<Id, String> {
+        parts
+            .get(index)
+            .and_then(|p| Id::parse(p))
+            .ok_or_else(|| format!("{head}: missing/invalid id"))
+    };
+    // Payload after the first `n` space-separated fields.
+    let after_fields = |n: usize| -> &str {
+        let mut remaining = rest;
+        for _ in 0..n {
+            match remaining.split_once(' ') {
+                Some((_, tail)) => remaining = tail,
+                None => return "",
+            }
+        }
+        remaining
+    };
+    Ok(match head {
+        "%begin" | "%end" | "%error" => {
+            let all: Vec<&str> = std::iter::once(head).chain(parts.iter().copied()).collect();
+            let (time, number, from_client) =
+                parse_block_header(&all).ok_or_else(|| format!("{head}: bad header"))?;
+            match head {
+                "%begin" => Notification::Begin {
+                    time,
+                    number,
+                    from_client,
+                },
+                "%end" => Notification::End {
+                    time,
+                    number,
+                    from_client,
+                },
+                _ => Notification::Error {
+                    time,
+                    number,
+                    from_client,
+                },
+            }
+        }
+        "%output" => {
+            let pane = need_id(0)?;
+            let (data, truncated) = unescape_output(after_fields(1));
+            Notification::Output {
+                pane,
+                data,
+                truncated,
+            }
+        }
+        "%extended-output" => {
+            let pane = need_id(0)?;
+            let age_ms: u64 = parts
+                .get(1)
+                .and_then(|p| p.parse().ok())
+                .ok_or("%extended-output: bad age")?;
+            // Format: %extended-output %pane age : data
+            let payload = after_fields(2).strip_prefix(": ").unwrap_or("");
+            let (data, truncated) = unescape_output(payload);
+            Notification::ExtendedOutput {
+                pane,
+                age_ms,
+                data,
+                truncated,
+            }
+        }
+        "%window-add" => Notification::WindowAdd {
+            window: need_id(0)?,
+        },
+        "%window-close" => Notification::WindowClose {
+            window: need_id(0)?,
+        },
+        "%window-renamed" => Notification::WindowRenamed {
+            window: need_id(0)?,
+            name: clean_name(after_fields(1)),
+        },
+        "%unlinked-window-add" => Notification::UnlinkedWindowAdd {
+            window: need_id(0)?,
+        },
+        "%unlinked-window-close" => Notification::UnlinkedWindowClose {
+            window: need_id(0)?,
+        },
+        "%unlinked-window-renamed" => Notification::UnlinkedWindowRenamed {
+            window: need_id(0)?,
+            name: clean_name(after_fields(1)),
+        },
+        "%layout-change" => Notification::LayoutChange {
+            window: need_id(0)?,
+            // Layout string is the next field; flags/panes follow.
+            layout: parts.get(1).unwrap_or(&"").chars().take(4096).collect(),
+        },
+        "%session-changed" => Notification::SessionChanged {
+            session: need_id(0)?,
+            name: clean_name(after_fields(1)),
+        },
+        "%session-renamed" => Notification::SessionRenamed {
+            name: clean_name(rest),
+        },
+        "%sessions-changed" => Notification::SessionsChanged,
+        "%client-session-changed" => Notification::ClientSessionChanged {
+            client: clean_name(parts.first().copied().unwrap_or("")),
+            session: need_id(1)?,
+            name: clean_name(after_fields(2)),
+        },
+        "%client-detached" => Notification::ClientDetached {
+            client: clean_name(parts.first().copied().unwrap_or("")),
+        },
+        "%pane-mode-changed" => Notification::PaneModeChanged { pane: need_id(0)? },
+        "%pause" => Notification::Pause { pane: need_id(0)? },
+        "%continue" => Notification::Continue { pane: need_id(0)? },
+        "%subscription-changed" => Notification::SubscriptionChanged {
+            name: clean_name(parts.first().copied().unwrap_or("")),
+        },
+        "%message" => Notification::Message {
+            text: clean_name(rest),
+        },
+        "%exit" => Notification::Exit {
+            reason: (!rest.is_empty()).then(|| clean_name(rest)),
+        },
+        other => Notification::Unknown {
+            name: other.trim_start_matches('%').chars().take(64).collect(),
+        },
+    })
+}
+
+/// A completed command block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandBlock {
+    pub number: u64,
+    pub from_client: bool,
+    pub ok: bool,
+    pub lines: Vec<String>,
+    /// Lines past [`MAX_BLOCK_LINES`] that were dropped.
+    pub dropped_lines: usize,
+}
+
+/// Client-side control-mode state tracker.
+#[derive(Clone, Debug, Default)]
+pub struct ControlState {
+    pub windows: BTreeSet<Id>,
+    pub paused_panes: BTreeSet<Id>,
+    pub session: Option<(Id, String)>,
+    pub exited: bool,
+    pub exit_reason: Option<String>,
+    open_block: Option<(u64, bool, Vec<String>, usize)>,
+    pub completed_blocks: u64,
+    pub failed_blocks: u64,
+    pub output_bytes: u64,
+    pub output_events: u64,
+    pub unknown_notifications: u64,
+    /// Protocol violations observed (unmatched %end, nested
+    /// %begin, output after %exit, …). Counted, never fatal.
+    pub violations: u64,
+}
+
+impl ControlState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn in_block(&self) -> bool {
+        self.open_block.is_some()
+    }
+
+    /// Feed one line. Returns a completed [`CommandBlock`] when
+    /// an `%end`/`%error` closes one.
+    pub fn feed_line(&mut self, line: &str) -> Result<Option<CommandBlock>, String> {
+        let notification = parse_line(line)?;
+        Ok(self.apply(notification))
+    }
+
+    pub fn apply(&mut self, notification: Notification) -> Option<CommandBlock> {
+        if self.exited && !matches!(notification, Notification::Exit { .. }) {
+            self.violations = self.violations.saturating_add(1);
+        }
+        match notification {
+            Notification::Begin {
+                number,
+                from_client,
+                ..
+            } => {
+                if self.open_block.is_some() {
+                    // tmux does not nest blocks; a second %begin
+                    // means we lost sync. Count and replace.
+                    self.violations = self.violations.saturating_add(1);
+                }
+                self.open_block = Some((number, from_client, Vec::new(), 0));
+                None
+            }
+            Notification::End { number, .. } | Notification::Error { number, .. } => {
+                let ok = matches!(notification, Notification::End { .. });
+                match self.open_block.take() {
+                    Some((open_number, from_client, lines, dropped)) => {
+                        if open_number != number {
+                            self.violations = self.violations.saturating_add(1);
+                        }
+                        self.completed_blocks = self.completed_blocks.saturating_add(1);
+                        if !ok {
+                            self.failed_blocks = self.failed_blocks.saturating_add(1);
+                        }
+                        Some(CommandBlock {
+                            number,
+                            from_client,
+                            ok,
+                            lines,
+                            dropped_lines: dropped,
+                        })
+                    }
+                    None => {
+                        self.violations = self.violations.saturating_add(1);
+                        None
+                    }
+                }
+            }
+            Notification::BlockLine(text) => {
+                match self.open_block.as_mut() {
+                    Some((_, _, lines, dropped)) => {
+                        if lines.len() < MAX_BLOCK_LINES {
+                            lines.push(text);
+                        } else {
+                            *dropped = dropped.saturating_add(1);
+                        }
+                    }
+                    None => {
+                        // Output outside a block and not a
+                        // notification: desync, count it.
+                        self.violations = self.violations.saturating_add(1);
+                    }
+                }
+                None
+            }
+            Notification::Output { data, .. } | Notification::ExtendedOutput { data, .. } => {
+                self.output_events = self.output_events.saturating_add(1);
+                self.output_bytes = self.output_bytes.saturating_add(data.len() as u64);
+                None
+            }
+            Notification::WindowAdd { window } | Notification::UnlinkedWindowAdd { window } => {
+                if self.windows.len() < MAX_TRACKED {
+                    self.windows.insert(window);
+                }
+                None
+            }
+            Notification::WindowClose { window } | Notification::UnlinkedWindowClose { window } => {
+                self.windows.remove(&window);
+                None
+            }
+            Notification::SessionChanged { session, name } => {
+                self.session = Some((session, name));
+                None
+            }
+            Notification::Pause { pane } => {
+                if self.paused_panes.len() < MAX_TRACKED {
+                    self.paused_panes.insert(pane);
+                }
+                None
+            }
+            Notification::Continue { pane } => {
+                self.paused_panes.remove(&pane);
+                None
+            }
+            Notification::Exit { reason } => {
+                self.exited = true;
+                self.exit_reason = reason;
+                None
+            }
+            Notification::Unknown { .. } => {
+                self.unknown_notifications = self.unknown_notifications.saturating_add(1);
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Commands a terminal client may plan. Deliberately a closed
+/// set: arbitrary tmux commands (which include `run-shell`) are
+/// not plannable through this surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedCommand {
+    ListWindows,
+    ListPanes,
+    CapturePane,
+    SelectWindow,
+    SelectPane,
+    ResizePane,
+    SendKeysLiteral,
+    RefreshClient,
+    DetachClient,
+}
+
+impl PlannedCommand {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "list-windows" => Some(PlannedCommand::ListWindows),
+            "list-panes" => Some(PlannedCommand::ListPanes),
+            "capture-pane" => Some(PlannedCommand::CapturePane),
+            "select-window" => Some(PlannedCommand::SelectWindow),
+            "select-pane" => Some(PlannedCommand::SelectPane),
+            "resize-pane" => Some(PlannedCommand::ResizePane),
+            "send-keys" => Some(PlannedCommand::SendKeysLiteral),
+            "refresh-client" => Some(PlannedCommand::RefreshClient),
+            "detach-client" => Some(PlannedCommand::DetachClient),
+            _ => None,
+        }
+    }
+    fn verb(self) -> &'static str {
+        match self {
+            PlannedCommand::ListWindows => "list-windows",
+            PlannedCommand::ListPanes => "list-panes",
+            PlannedCommand::CapturePane => "capture-pane -p -e -J",
+            PlannedCommand::SelectWindow => "select-window",
+            PlannedCommand::SelectPane => "select-pane",
+            PlannedCommand::ResizePane => "resize-pane",
+            PlannedCommand::SendKeysLiteral => "send-keys -H",
+            PlannedCommand::RefreshClient => "refresh-client",
+            PlannedCommand::DetachClient => "detach-client",
+        }
+    }
+}
+
+/// Quote one argument for a tmux command line. tmux command
+/// parsing follows shell-like quoting; single quotes with the
+/// `'\''` escape are the safe form. Control characters
+/// (including newline, the command-injection vector) refuse.
+/// Flag-shaped arguments (leading `-`) are always quoted, so
+/// they cannot be mistaken for options at the quoting layer;
+/// note quoting alone does not stop tmux's own option parser,
+/// which is why [`plan_command`] refuses flag-shaped free
+/// arguments outright rather than relying on this.
+pub fn quote_arg(arg: &str) -> Result<String, String> {
+    if arg.chars().count() > 4096 {
+        return Err("argument too long".into());
+    }
+    if arg.chars().any(|c| c.is_control()) {
+        return Err("argument contains control characters".into());
+    }
+    if !arg.is_empty()
+        && !arg.starts_with('-')
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '/' | ':' | '%' | '@' | '$' | '+' | '=')
+        })
+    {
+        return Ok(arg.to_string());
+    }
+    Ok(format!("'{}'", arg.replace('\'', "'\\''")))
+}
+
+/// Build the exact line to write to tmux's stdin for a planned
+/// command. Target ids are validated as ids, sizes are bounded
+/// numbers, literal keys are hex-encoded — no caller string
+/// reaches the line unquoted.
+pub fn plan_command(
+    command: PlannedCommand,
+    target: Option<Id>,
+    args: &[&str],
+) -> Result<String, String> {
+    if args.len() > MAX_ARGS {
+        return Err(format!("too many arguments (max {MAX_ARGS})"));
+    }
+    let mut line = command.verb().to_string();
+    match command {
+        PlannedCommand::CapturePane
+        | PlannedCommand::SelectWindow
+        | PlannedCommand::SelectPane
+        | PlannedCommand::ResizePane
+        | PlannedCommand::SendKeysLiteral => {
+            let target = target.ok_or("command needs a target id")?;
+            line.push_str(" -t ");
+            line.push_str(&target.render());
+        }
+        _ => {}
+    }
+    match command {
+        PlannedCommand::ResizePane => {
+            // args: [width, height] as bounded numbers.
+            if args.len() != 2 {
+                return Err("resize-pane needs width and height".into());
+            }
+            for (flag, value) in [("-x", args[0]), ("-y", args[1])] {
+                let n: u32 = value.parse().map_err(|_| "size is not a number")?;
+                if n == 0 || n > 4096 {
+                    return Err("size out of range 1..=4096".into());
+                }
+                line.push_str(&format!(" {flag} {n}"));
+            }
+        }
+        PlannedCommand::SendKeysLiteral => {
+            // args[0] is the literal text; hex-encode its bytes
+            // so no key name or separator can be smuggled.
+            let text = args.first().ok_or("send-keys needs literal text")?;
+            if text.len() > 8192 {
+                return Err("literal text too long".into());
+            }
+            line.push(' ');
+            line.push_str(&escape_hex(text.as_bytes()));
+        }
+        PlannedCommand::RefreshClient => {
+            // args: [width, height] → -C width,height
+            if args.len() == 2 {
+                let w: u32 = args[0].parse().map_err(|_| "width is not a number")?;
+                let h: u32 = args[1].parse().map_err(|_| "height is not a number")?;
+                if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                    return Err("size out of range 1..=4096".into());
+                }
+                line.push_str(&format!(" -C {w},{h}"));
+            } else if !args.is_empty() {
+                return Err("refresh-client takes width and height or nothing".into());
+            }
+        }
+        _ => {
+            for arg in args {
+                // Quoting does not stop tmux's option parser:
+                // a free argument like `-t` would override the
+                // target. Refuse flag-shaped args outright.
+                if arg.starts_with('-') {
+                    return Err(format!("flag-shaped argument refused: {arg}"));
+                }
+                line.push(' ');
+                line.push_str(&quote_arg(arg)?);
+            }
+        }
+    }
+    Ok(line)
+}
+
+/// Counts-only summary, safe for agent/audit surfaces: no pane
+/// output, no names.
+pub fn summary(state: &ControlState) -> String {
+    format!(
+        "tmux control: {} window(s) tracked, {} paused pane(s), \
+         {} output event(s) / {} byte(s), {} block(s) completed \
+         ({} failed), {} unknown notification(s), {} violation(s){}",
+        state.windows.len(),
+        state.paused_panes.len(),
+        state.output_events,
+        state.output_bytes,
+        state.completed_blocks,
+        state.failed_blocks,
+        state.unknown_notifications,
+        state.violations,
+        if state.exited { ", exited" } else { "" },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_octal_unescape() {
+        // ESC [ 3 1 m + backslash + newline, as tmux sends them.
+        let n = parse_line(r"%output %3 \033[31mred\\line\012").unwrap();
+        match n {
+            Notification::Output {
+                pane,
+                data,
+                truncated,
+            } => {
+                assert_eq!(pane, Id::Pane(3));
+                assert_eq!(data, b"\x1b[31mred\\line\n");
+                assert!(!truncated);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Pane output cannot forge a notification: the escape
+        // for a leading % is data, not a new line.
+        let (data, _) = unescape_output(r"\045output forged");
+        assert_eq!(data, b"%output forged");
+    }
+
+    #[test]
+    fn command_block_lifecycle() {
+        let mut state = ControlState::new();
+        assert!(state.feed_line("%begin 1700000000 42 1").unwrap().is_none());
+        assert!(state.feed_line("@1: bash* (1 panes)").unwrap().is_none());
+        let block = state
+            .feed_line("%end 1700000000 42 1")
+            .unwrap()
+            .expect("block completes");
+        assert!(block.ok && block.from_client);
+        assert_eq!(block.lines.len(), 1);
+        // Unmatched end is a counted violation, not a panic.
+        assert!(state.feed_line("%end 1700000000 99 0").unwrap().is_none());
+        assert_eq!(state.violations, 1);
+        // Error block.
+        state.feed_line("%begin 1700000000 43 1").unwrap();
+        state.feed_line("no such window").unwrap();
+        let block = state.feed_line("%error 1700000000 43 1").unwrap().unwrap();
+        assert!(!block.ok);
+        assert_eq!(state.failed_blocks, 1);
+    }
+
+    #[test]
+    fn window_and_pause_tracking() {
+        let mut state = ControlState::new();
+        for line in [
+            "%session-changed $0 main",
+            "%window-add @1",
+            "%window-add @2",
+            "%window-renamed @2 editor",
+            "%pause %5",
+            "%window-close @1",
+            "%continue %5",
+            "%future-notification @9 whatever",
+            "%exit",
+        ] {
+            state.feed_line(line).unwrap();
+        }
+        assert_eq!(state.windows.len(), 1);
+        assert!(state.paused_panes.is_empty());
+        assert_eq!(state.unknown_notifications, 1);
+        assert!(state.exited);
+        assert!(summary(&state).contains("exited"));
+    }
+
+    #[test]
+    fn extended_output_and_layout() {
+        let n = parse_line(r"%extended-output %2 15 : hello\012").unwrap();
+        match n {
+            Notification::ExtendedOutput {
+                pane, age_ms, data, ..
+            } => {
+                assert_eq!(pane, Id::Pane(2));
+                assert_eq!(age_ms, 15);
+                assert_eq!(data, b"hello\n");
+            }
+            other => panic!("{other:?}"),
+        }
+        let n = parse_line("%layout-change @1 b25d,80x24,0,0,1 80x24,0,0,1 *").unwrap();
+        match n {
+            Notification::LayoutChange { window, layout } => {
+                assert_eq!(window, Id::Window(1));
+                assert_eq!(layout, "b25d,80x24,0,0,1");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_known_shapes_error_unknown_pass() {
+        assert!(parse_line("%output notanid data").is_err());
+        assert!(parse_line("%begin x y z").is_err());
+        assert!(matches!(
+            parse_line("%brand-new-thing a b").unwrap(),
+            Notification::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn planned_commands_are_injection_proof() {
+        assert_eq!(
+            plan_command(PlannedCommand::CapturePane, Some(Id::Pane(3)), &[]).unwrap(),
+            "capture-pane -p -e -J -t %3"
+        );
+        assert_eq!(
+            plan_command(
+                PlannedCommand::ResizePane,
+                Some(Id::Pane(1)),
+                &["120", "40"]
+            )
+            .unwrap(),
+            "resize-pane -t %1 -x 120 -y 40"
+        );
+        assert!(plan_command(PlannedCommand::ResizePane, Some(Id::Pane(1)), &["0", "40"]).is_err());
+        // Literal keys are hex: a newline in the text is data.
+        let line = plan_command(
+            PlannedCommand::SendKeysLiteral,
+            Some(Id::Pane(1)),
+            &["rm -rf /\n"],
+        )
+        .unwrap();
+        assert!(!line.contains('\n'));
+        assert!(line.starts_with("send-keys -H -t %1 72 6d"));
+        // Quoting refuses control characters outright.
+        assert!(quote_arg("a\nkill-server").is_err());
+        assert_eq!(quote_arg("it's").unwrap(), "'it'\\''s'");
+        assert_eq!(quote_arg("plain-name_1").unwrap(), "plain-name_1");
+        // Flag-shaped args are quoted, and refused as free
+        // arguments to a planned command (target override).
+        assert_eq!(quote_arg("-t").unwrap(), "'-t'");
+        assert_eq!(quote_arg("--help").unwrap(), "'--help'");
+        assert!(plan_command(PlannedCommand::ListWindows, None, &["-t", "%9"]).is_err());
+        assert!(plan_command(PlannedCommand::ListPanes, None, &["-a"]).is_err());
+        // run-shell is not plannable.
+        assert!(PlannedCommand::parse("run-shell").is_none());
+    }
+
+    #[test]
+    fn hostile_lines_bounded() {
+        let huge = format!("%output %1 {}", "A".repeat(MAX_OUTPUT_BYTES + 100));
+        match parse_line(&huge).unwrap() {
+            Notification::Output {
+                data, truncated, ..
+            } => {
+                assert_eq!(data.len(), MAX_OUTPUT_BYTES);
+                assert!(truncated);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_line(&"x".repeat(MAX_LINE_BYTES + 1)).is_err());
+        assert_eq!(Id::parse("%9999999999"), None);
+        assert_eq!(Id::parse("x1"), None);
+    }
+}

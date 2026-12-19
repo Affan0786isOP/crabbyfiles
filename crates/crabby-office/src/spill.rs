@@ -567,76 +567,17 @@ pub fn mode_mult(array: &ArrayGrid) -> Result<ArrayGrid, String> {
     )
 }
 
-/// `TREND(known_y, [known_x], [new_x])`: least-squares line
-/// over the numeric pairs, predicted at each `new_x` (or at
-/// `known_x` when omitted), spilled in `known_y`'s shape
-/// direction (column in, column out).
+/// `TREND(known_y, [known_x], [new_x])`: least-squares
+/// prediction, delegated to [`crate::regress`] (Swoop-D
+/// multi-variable model; Leap-25 was single-variable and
+/// silently dropped non-numeric pairs — Excel is strict, and
+/// so is this now: text/blank data is `#VALUE!`).
 pub fn trend(
     known_y: &ArrayGrid,
     known_x: Option<&ArrayGrid>,
     new_x: Option<&ArrayGrid>,
 ) -> Result<ArrayGrid, String> {
-    let ys: Vec<f64> = known_y
-        .flatten()
-        .iter()
-        .filter_map(|v| match v {
-            CellValue::Number(n) => Some(*n),
-            _ => None,
-        })
-        .collect();
-    let xs: Vec<f64> = match known_x {
-        Some(g) => g
-            .flatten()
-            .iter()
-            .filter_map(|v| match v {
-                CellValue::Number(n) => Some(*n),
-                _ => None,
-            })
-            .collect(),
-        None => (1..=ys.len()).map(|i| i as f64).collect(),
-    };
-    if ys.len() != xs.len() || ys.is_empty() {
-        return Err("#REF!".into());
-    }
-    let n = ys.len() as f64;
-    let (mx, my) = (xs.iter().sum::<f64>() / n, ys.iter().sum::<f64>() / n);
-    let sxx: f64 = xs.iter().map(|x| (x - mx).powi(2)).sum();
-    if sxx == 0.0 {
-        return Err("#DIV/0!".into());
-    }
-    let slope: f64 = xs
-        .iter()
-        .zip(&ys)
-        .map(|(x, y)| (x - mx) * (y - my))
-        .sum::<f64>()
-        / sxx;
-    let intercept = my - slope * mx;
-    let at: Vec<f64> = match new_x {
-        Some(g) => {
-            let mut out = Vec::new();
-            for v in g.flatten() {
-                match v {
-                    CellValue::Number(x) => out.push(x),
-                    CellValue::Error(e) => return Err(e),
-                    _ => return Err("#VALUE!".into()),
-                }
-            }
-            out
-        }
-        None => xs,
-    };
-    if at.is_empty() {
-        return Err("#CALC!".into());
-    }
-    let predicted: Vec<CellValue> = at
-        .iter()
-        .map(|x| CellValue::Number(slope * x + intercept))
-        .collect();
-    if known_y.width() == 1 || (new_x.is_some() && new_x.unwrap().width() == 1) {
-        ArrayGrid::new(predicted.into_iter().map(|v| vec![v]).collect())
-    } else {
-        ArrayGrid::new(vec![predicted])
-    }
+    crate::regress::trend(known_y, known_x, new_x, true)
 }
 
 /// Split `text` on any of `delims` (longest match wins at
@@ -755,6 +696,12 @@ pub fn is_spill_function(name: &str) -> bool {
             | "TRANSPOSE"
             | "MODE.MULT"
             | "TREND"
+            | "LINEST"
+            | "LOGEST"
+            | "GROWTH"
+            | "MMULT"
+            | "MINVERSE"
+            | "MDETERM"
     )
 }
 

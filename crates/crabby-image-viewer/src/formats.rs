@@ -1,6 +1,8 @@
 //! Additional still formats: QOI and TGA (plus a QOI encoder for
-//! export), ICO/CUR icons, Netpbm PAM, PFM float maps and
-//! farbfeld. All are bounded and hostile-input safe:
+//! export), ICO/CUR icons, Netpbm PAM, PFM float maps,
+//! farbfeld and PCX (ZSoft Paintbrush: 1/2/4/8 bpp, 1/3/4
+//! planes, RLE scanlines, 16-colour header palette and the
+//! 256-colour trailer palette; plus a 24-bit PCX encoder). All are bounded and hostile-input safe:
 //! dimensions are capped before allocation, every read is checked,
 //! and unsupported variants are named errors, never panics.
 //!
@@ -819,6 +821,519 @@ pub fn decode_farbfeld(data: &[u8]) -> Result<Image, String> {
     Ok(Image::new(w, h, out))
 }
 
+// ---------------------------------------------------------- TGA encode
+
+/// Encode truecolor RLE TGA (type 10, 32 bpp BGRA, top-left
+/// origin). Alpha is preserved; run-length packets never cross
+/// a scanline, as the spec requires. Returns empty for a
+/// malformed image (zero/mismatched dims, >u16 extents).
+pub fn encode_tga(img: &Image) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || img.pixels.len() as u64 != w as u64 * h as u64
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(18 + img.pixels.len() * 2);
+    out.extend_from_slice(&[
+        0,  // id length
+        0,  // no colormap
+        10, // RLE truecolor
+        0, 0, // colormap origin
+        0, 0, // colormap length
+        0, // colormap depth
+        0, 0, // x origin
+        0, 0, // y origin
+    ]);
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.push(32); // bits per pixel
+    out.push(0x28); // 8 alpha bits + top-left origin
+    let bgra = |px: u32| {
+        [
+            (px & 0xff) as u8,
+            ((px >> 8) & 0xff) as u8,
+            ((px >> 16) & 0xff) as u8,
+            ((px >> 24) & 0xff) as u8,
+        ]
+    };
+    for y in 0..h as usize {
+        let row = &img.pixels[y * w as usize..(y + 1) * w as usize];
+        let mut x = 0;
+        while x < row.len() {
+            // Run of identical pixels?
+            let mut run = 1;
+            while x + run < row.len() && row[x + run] == row[x] && run < 128 {
+                run += 1;
+            }
+            if run >= 2 {
+                out.push(0x80 | (run as u8 - 1));
+                out.extend_from_slice(&bgra(row[x]));
+                x += run;
+            } else {
+                // Raw packet until a run of 2+ starts.
+                let start = x;
+                x += 1;
+                while x < row.len() && x - start < 128 {
+                    if x + 1 < row.len() && row[x + 1] == row[x] {
+                        break;
+                    }
+                    x += 1;
+                }
+                out.push((x - start) as u8 - 1);
+                for px in &row[start..x] {
+                    out.extend_from_slice(&bgra(*px));
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------- GIF encode
+
+/// Encode a still GIF89a: median-cut palette of at most 255
+/// colours plus one transparent index when any pixel is not
+/// fully opaque (alpha < 128 maps to transparent, the rest to
+/// opaque — GIF has no partial alpha), LZW-compressed image
+/// data in 255-byte sub-blocks. Exact when the image uses
+/// <=255 opaque colours. Returns empty for malformed dims.
+pub fn encode_gif(img: &Image) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || img.pixels.len() as u64 != w as u64 * h as u64
+    {
+        return Vec::new();
+    }
+    let has_transparent = img.pixels.iter().any(|px| (px >> 24) < 128);
+    let max_colors = if has_transparent { 255 } else { 256 };
+    let palette = median_cut_palette(img, max_colors);
+    // Map each pixel to its nearest palette entry (exact hash
+    // hit first; the palette is small so a linear scan with a
+    // per-colour cache stays fast on photos).
+    let mut cache: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    let transparent_index = palette.len() as u8;
+    let mut indices = Vec::with_capacity(img.pixels.len());
+    for &px in &img.pixels {
+        if has_transparent && (px >> 24) < 128 {
+            indices.push(transparent_index);
+            continue;
+        }
+        let rgb = px & 0x00ff_ffff;
+        let index = *cache.entry(rgb).or_insert_with(|| {
+            let (r, g, b) = (
+                ((rgb >> 16) & 0xff) as i32,
+                ((rgb >> 8) & 0xff) as i32,
+                (rgb & 0xff) as i32,
+            );
+            let mut best = 0usize;
+            let mut best_dist = i32::MAX;
+            for (i, &(pr, pg, pb)) in palette.iter().enumerate() {
+                let d = (r - pr as i32).pow(2) + (g - pg as i32).pow(2) + (b - pb as i32).pow(2);
+                if d < best_dist {
+                    best_dist = d;
+                    best = i;
+                    if d == 0 {
+                        break;
+                    }
+                }
+            }
+            best as u8
+        });
+        indices.push(index);
+    }
+    // Global colour table size: next power of two >= entries.
+    let entries = palette.len() + usize::from(has_transparent);
+    let mut table_bits = 1u8;
+    while (1usize << table_bits) < entries.max(2) {
+        table_bits += 1;
+    }
+    let table_size = 1usize << table_bits;
+    let min_code_size = table_bits.max(2);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    // GCT present, 8-bit colour resolution, table size.
+    out.push(0x80 | 0x70 | (table_bits - 1));
+    out.push(0); // background index
+    out.push(0); // aspect
+    for i in 0..table_size {
+        let (r, g, b) = palette.get(i).copied().unwrap_or((0, 0, 0));
+        out.extend_from_slice(&[r, g, b]);
+    }
+    if has_transparent {
+        // Graphic Control Extension: transparent index set.
+        out.extend_from_slice(&[0x21, 0xF9, 4, 0x01, 0, 0, transparent_index, 0]);
+    }
+    out.push(0x2C); // image descriptor
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.push(0); // no local table, not interlaced
+    out.push(min_code_size);
+    let compressed = gif_lzw(&indices, min_code_size);
+    for chunk in compressed.chunks(255) {
+        out.push(chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+    out.push(0); // block terminator
+    out.push(0x3B); // trailer
+    out
+}
+
+/// Median-cut quantization over opaque pixels. Exact palette
+/// when distinct colours fit; otherwise repeatedly split the
+/// box with the widest channel range at its median.
+fn median_cut_palette(img: &Image, max_colors: usize) -> Vec<(u8, u8, u8)> {
+    let mut distinct: Vec<(u8, u8, u8)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &px in &img.pixels {
+        if (px >> 24) < 128 {
+            continue;
+        }
+        let rgb = px & 0x00ff_ffff;
+        if seen.insert(rgb) {
+            distinct.push((
+                ((rgb >> 16) & 0xff) as u8,
+                ((rgb >> 8) & 0xff) as u8,
+                (rgb & 0xff) as u8,
+            ));
+            if distinct.len() > max_colors {
+                break;
+            }
+        }
+    }
+    if distinct.len() <= max_colors {
+        if distinct.is_empty() {
+            distinct.push((0, 0, 0));
+        }
+        return distinct;
+    }
+    // Sample opaque pixels (bounded) for the cut.
+    let step = (img.pixels.len() / 65_536).max(1);
+    let sample: Vec<(u8, u8, u8)> = img
+        .pixels
+        .iter()
+        .step_by(step)
+        .filter(|px| (*px >> 24) >= 128)
+        .map(|px| {
+            (
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            )
+        })
+        .collect();
+    let mut boxes: Vec<Vec<(u8, u8, u8)>> = vec![sample];
+    while boxes.len() < max_colors {
+        // Pick the splittable box with the largest range*count.
+        let mut best: Option<(usize, usize, u8)> = None; // (box, channel, range)
+        for (i, b) in boxes.iter().enumerate() {
+            if b.len() < 2 {
+                continue;
+            }
+            for channel in 0..3 {
+                let get = |p: &(u8, u8, u8)| [p.0, p.1, p.2][channel];
+                let lo = b.iter().map(get).min().unwrap_or(0);
+                let hi = b.iter().map(get).max().unwrap_or(0);
+                let range = hi - lo;
+                if range > 0 && best.map(|(_, _, r)| range > r).unwrap_or(true) {
+                    best = Some((i, channel, range));
+                }
+            }
+        }
+        let Some((box_index, channel, _)) = best else {
+            break;
+        };
+        let mut b = boxes.remove(box_index);
+        b.sort_by_key(|p| [p.0, p.1, p.2][channel]);
+        let mid = b.len() / 2;
+        let right = b.split_off(mid);
+        boxes.push(b);
+        boxes.push(right);
+    }
+    boxes
+        .iter()
+        .filter(|b| !b.is_empty())
+        .map(|b| {
+            let n = b.len() as u32;
+            let (mut r, mut g, mut bl) = (0u32, 0u32, 0u32);
+            for p in b {
+                r += p.0 as u32;
+                g += p.1 as u32;
+                bl += p.2 as u32;
+            }
+            ((r / n) as u8, (g / n) as u8, (bl / n) as u8)
+        })
+        .collect()
+}
+
+/// GIF-variant LZW: clear code first, code width grows as the
+/// dictionary fills, dictionary resets at 4096 entries.
+fn gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
+    let clear = 1u16 << min_code_size;
+    let eoi = clear + 1;
+    let mut out = Vec::new();
+    let mut bit_buffer = 0u32;
+    let mut bit_count = 0u32;
+    let mut emit = |code: u16, width: u32, out: &mut Vec<u8>| {
+        bit_buffer |= (code as u32) << bit_count;
+        bit_count += width;
+        while bit_count >= 8 {
+            out.push((bit_buffer & 0xff) as u8);
+            bit_buffer >>= 8;
+            bit_count -= 8;
+        }
+    };
+    let mut width = min_code_size as u32 + 1;
+    let mut next_code = eoi + 1;
+    let mut dict: std::collections::HashMap<(u16, u8), u16> = std::collections::HashMap::new();
+    emit(clear, width, &mut out);
+    let mut prefix: Option<u16> = None;
+    for &index in indices {
+        match prefix {
+            None => prefix = Some(index as u16),
+            Some(p) => {
+                if let Some(&code) = dict.get(&(p, index)) {
+                    prefix = Some(code);
+                } else {
+                    emit(p, width, &mut out);
+                    if next_code < 4096 {
+                        dict.insert((p, index), next_code);
+                        next_code += 1;
+                        if next_code - 1 == (1u16 << width) && width < 12 {
+                            width += 1;
+                        }
+                    } else {
+                        emit(clear, width, &mut out);
+                        dict.clear();
+                        width = min_code_size as u32 + 1;
+                        next_code = eoi + 1;
+                    }
+                    prefix = Some(index as u16);
+                }
+            }
+        }
+    }
+    if let Some(p) = prefix {
+        emit(p, width, &mut out);
+    }
+    emit(eoi, width, &mut out);
+    if bit_count > 0 {
+        out.push((bit_buffer & 0xff) as u8);
+    }
+    out
+}
+
+// ---------------------------------------------------------- PCX
+
+/// Structural PCX sniff: the 0x0A manufacturer byte is weak
+/// magic, so every header field must also be consistent
+/// (version, RLE encoding, bits/plane, planes, even
+/// bytes-per-line covering the width) before we claim it.
+pub fn is_pcx(data: &[u8]) -> bool {
+    if data.len() < 128 || data[0] != 0x0A || data[1] > 5 || data[2] != 1 {
+        return false;
+    }
+    let bpp = data[3];
+    let planes = data[65];
+    if !matches!(bpp, 1 | 2 | 4 | 8) || !matches!(planes, 1 | 3 | 4) {
+        return false;
+    }
+    let xmin = u16::from_le_bytes([data[4], data[5]]) as u32;
+    let ymin = u16::from_le_bytes([data[6], data[7]]) as u32;
+    let xmax = u16::from_le_bytes([data[8], data[9]]) as u32;
+    let ymax = u16::from_le_bytes([data[10], data[11]]) as u32;
+    if xmax < xmin || ymax < ymin {
+        return false;
+    }
+    let w = xmax - xmin + 1;
+    let bpl = u16::from_le_bytes([data[66], data[67]]) as u32;
+    let need = (w * bpp as u32).div_ceil(8);
+    bpl >= need && bpl % 2 == 0 && bpl <= need.saturating_mul(4).max(need + 64)
+}
+
+/// Decode PCX: monochrome / CGA / EGA planar, 256-colour
+/// indexed (trailer palette), and 24-bit planar RGB (a 4th
+/// plane, when present, is intensity and ignored). PCX has no
+/// alpha; every pixel is opaque.
+pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
+    if !is_pcx(data) {
+        return Err("PCX: not a PCX file (bad header)".into());
+    }
+    let bpp = data[3] as usize;
+    let planes = data[65] as usize;
+    let xmin = u16::from_le_bytes([data[4], data[5]]) as u32;
+    let ymin = u16::from_le_bytes([data[6], data[7]]) as u32;
+    let xmax = u16::from_le_bytes([data[8], data[9]]) as u32;
+    let ymax = u16::from_le_bytes([data[10], data[11]]) as u32;
+    let (w, h) = (xmax - xmin + 1, ymax - ymin + 1);
+    let n = check_dims(w, h, "PCX")?;
+    let bpl = u16::from_le_bytes([data[66], data[67]]) as usize;
+    // 256-colour palette: 0x0C marker + 768 bytes at EOF.
+    let trailer_palette: Option<&[u8]> = if bpp == 8 && planes == 1 {
+        if data.len() >= 128 + 769 && data[data.len() - 769] == 0x0C {
+            Some(&data[data.len() - 768..])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let header_palette = &data[16..64]; // 16 RGB triples
+    let palette_color = |index: usize| -> (u8, u8, u8) {
+        if let Some(pal) = trailer_palette {
+            let i = index.min(255) * 3;
+            (pal[i], pal[i + 1], pal[i + 2])
+        } else if index < 16 {
+            let i = index * 3;
+            (
+                header_palette[i],
+                header_palette[i + 1],
+                header_palette[i + 2],
+            )
+        } else {
+            let v = index as u8;
+            (v, v, v)
+        }
+    };
+    // RLE-decode scanline by scanline: each row is
+    // planes * bytes_per_line bytes of plane data.
+    let row_bytes = bpl * planes;
+    let mut pixels = vec![0u32; n];
+    let mut pos = 128usize;
+    let mut row = vec![0u8; row_bytes];
+    for y in 0..h as usize {
+        let mut filled = 0usize;
+        while filled < row_bytes {
+            let byte = *data.get(pos).ok_or("PCX: truncated RLE scanline data")?;
+            pos += 1;
+            if byte >= 0xC0 {
+                let count = (byte & 0x3F) as usize;
+                let value = *data.get(pos).ok_or("PCX: truncated RLE run")?;
+                pos += 1;
+                if count == 0 || filled + count > row_bytes {
+                    return Err("PCX: RLE run overruns scanline".into());
+                }
+                row[filled..filled + count].fill(value);
+                filled += count;
+            } else {
+                row[filled] = byte;
+                filled += 1;
+            }
+        }
+        for x in 0..w as usize {
+            let px = if bpp == 8 && planes >= 3 {
+                // Planar RGB: one scanline per channel.
+                argb(255, row[x], row[bpl + x], row[2 * bpl + x])
+            } else if bpp == 8 {
+                let (r, g, b) = palette_color(row[x] as usize);
+                argb(255, r, g, b)
+            } else if planes >= 3 {
+                // EGA-style bit planes: index bit p comes from
+                // plane p at this x (bpp is 1 in practice).
+                let mut index = 0usize;
+                for plane in 0..planes.min(4) {
+                    let byte = row[plane * bpl + x / 8];
+                    let bit = (byte >> (7 - (x % 8))) & 1;
+                    index |= (bit as usize) << plane;
+                }
+                let (r, g, b) = palette_color(index);
+                argb(255, r, g, b)
+            } else {
+                // Packed indices, most-significant first.
+                let per_byte = 8 / bpp;
+                let byte = row[x / per_byte];
+                let shift = 8 - bpp * ((x % per_byte) + 1);
+                let index = ((byte >> shift) & ((1u8 << bpp) - 1)) as usize;
+                if bpp == 1 && header_palette.iter().all(|&v| v == 0) {
+                    let v = if index == 1 { 255 } else { 0 };
+                    argb(255, v, v, v)
+                } else {
+                    let (r, g, b) = palette_color(index);
+                    argb(255, r, g, b)
+                }
+            };
+            pixels[y * w as usize + x] = px;
+        }
+    }
+    Ok(Image::new(w, h, pixels))
+}
+
+/// Encode 24-bit planar PCX (version 5, RLE). PCX has no alpha
+/// channel, so translucency flattens onto white, like JPEG
+/// export. Returns empty for malformed/oversized images.
+pub fn encode_pcx(img: &Image) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || img.pixels.len() as u64 != w as u64 * h as u64
+    {
+        return Vec::new();
+    }
+    let bpl = (w + 1) & !1; // bytes per line, even
+    let mut out = vec![0u8; 128];
+    out[0] = 0x0A; // manufacturer
+    out[1] = 5; // version (256-colour capable)
+    out[2] = 1; // RLE
+    out[3] = 8; // bits per plane
+    out[8..10].copy_from_slice(&((w - 1) as u16).to_le_bytes());
+    out[10..12].copy_from_slice(&((h - 1) as u16).to_le_bytes());
+    out[12..14].copy_from_slice(&72u16.to_le_bytes());
+    out[14..16].copy_from_slice(&72u16.to_le_bytes());
+    out[65] = 3; // planes
+    out[66..68].copy_from_slice(&(bpl as u16).to_le_bytes());
+    out[68..70].copy_from_slice(&1u16.to_le_bytes()); // colour palette info
+    let flatten = |px: u32, shift: u32| -> u8 {
+        let a = ((px >> 24) & 0xff) as u32;
+        let c = (px >> shift) & 0xff;
+        ((c * a + 255 * (255 - a)) / 255) as u8
+    };
+    for y in 0..h as usize {
+        for shift in [16u32, 8, 0] {
+            // One RLE scanline per channel plane.
+            let mut x = 0usize;
+            while x < bpl as usize {
+                let value = if x < w as usize {
+                    flatten(img.pixels[y * w as usize + x], shift)
+                } else {
+                    0
+                };
+                let mut run = 1usize;
+                while x + run < bpl as usize && run < 63 {
+                    let next = if x + run < w as usize {
+                        flatten(img.pixels[y * w as usize + x + run], shift)
+                    } else {
+                        0
+                    };
+                    if next != value {
+                        break;
+                    }
+                    run += 1;
+                }
+                if run > 1 || value >= 0xC0 {
+                    out.push(0xC0 | run as u8);
+                    out.push(value);
+                } else {
+                    out.push(value);
+                }
+                x += run;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,5 +1559,152 @@ mod tests {
         ff.extend(1u32.to_be_bytes());
         ff.extend([0xff; 9]);
         assert!(decode_farbfeld(&ff).is_err());
+    }
+    #[test]
+    fn tga_rle_roundtrip_through_own_decoder() {
+        let mut pixels = vec![argb(255, 200, 10, 10); 40];
+        pixels.extend((0..40u32).map(|i| argb(128, i as u8, 255 - i as u8, 7)));
+        let img = Image::new(16, 5, pixels.clone());
+        let encoded = encode_tga(&img);
+        assert_eq!(encoded[2], 10);
+        let decoded = decode_tga(&encoded).expect("decode own tga");
+        assert_eq!(decoded.pixels, pixels);
+        assert!(encode_tga(&Image::new(0, 5, vec![])).is_empty());
+    }
+
+    #[test]
+    fn gif_encode_exact_palette_and_transparency() {
+        // 4 colours + transparent, decoded by the render crate.
+        let colors = [
+            argb(255, 255, 0, 0),
+            argb(255, 0, 255, 0),
+            argb(255, 0, 0, 255),
+            argb(0, 9, 9, 9),
+        ];
+        let pixels: Vec<u32> = (0..256).map(|i| colors[i % 4]).collect();
+        let img = Image::new(16, 16, pixels);
+        let encoded = encode_gif(&img);
+        assert!(encoded.starts_with(b"GIF89a"));
+        let decoded = render::gif::decode_gif(&encoded).expect("decode own gif");
+        for (i, px) in decoded.pixels.iter().enumerate() {
+            if i % 4 == 3 {
+                assert_eq!(px >> 24, 0, "transparent index");
+            } else {
+                assert_eq!(*px, colors[i % 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn gif_encode_quantizes_many_colours() {
+        // Gradient with >256 colours: palette caps at 256 and
+        // the result still decodes at full size, close colours.
+        let mut pixels = Vec::new();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                pixels.push(argb(255, (x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8));
+            }
+        }
+        let img = Image::new(64, 64, pixels.clone());
+        let encoded = encode_gif(&img);
+        let decoded = render::gif::decode_gif(&encoded).expect("decode quantized gif");
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        let mut total_err = 0u64;
+        for (a, b) in pixels.iter().zip(decoded.pixels.iter()) {
+            for shift in [16, 8, 0] {
+                total_err += (((a >> shift) & 0xff) as i32 - ((b >> shift) & 0xff) as i32)
+                    .unsigned_abs() as u64;
+            }
+        }
+        // Mean per-channel error under 12/255.
+        assert!(total_err < 64 * 64 * 3 * 12, "err {total_err}");
+    }
+    #[test]
+    fn pcx_24bit_roundtrip_and_alpha_flatten() {
+        let img = Image::new(
+            5,
+            3,
+            (0..15u32)
+                .map(|i| argb(255, (i * 16) as u8, 0xC8, (255 - i * 8) as u8))
+                .collect(),
+        );
+        let encoded = encode_pcx(&img);
+        assert!(is_pcx(&encoded));
+        let decoded = decode_pcx(&encoded).expect("decode pcx");
+        assert_eq!(decoded.pixels, img.pixels);
+        // Translucent red flattens toward white.
+        let ghost = Image::new(1, 1, vec![argb(128, 255, 0, 0)]);
+        let decoded = decode_pcx(&encode_pcx(&ghost)).unwrap();
+        assert_eq!(decoded.pixels[0], argb(255, 255, 127, 127));
+    }
+
+    #[test]
+    fn pcx_indexed_ega_and_mono() {
+        // 256-colour: 2x1 indices 1,2 with trailer palette.
+        let mut data = vec![0u8; 128];
+        data[0] = 0x0A;
+        data[1] = 5;
+        data[2] = 1;
+        data[3] = 8;
+        data[8] = 1; // xmax
+        data[65] = 1;
+        data[66] = 2; // bytes per line
+        data.extend_from_slice(&[1, 2]);
+        data.push(0x0C);
+        let mut pal = vec![0u8; 768];
+        pal[3..6].copy_from_slice(&[255, 0, 0]);
+        pal[6..9].copy_from_slice(&[0, 0, 255]);
+        data.extend_from_slice(&pal);
+        let img = decode_pcx(&data).unwrap();
+        assert_eq!(img.pixels, vec![argb(255, 255, 0, 0), argb(255, 0, 0, 255)]);
+
+        // EGA 1bpp 4 planes: pixel0 index 0b0101=5, pixel1 0.
+        let mut ega = vec![0u8; 128];
+        ega[0] = 0x0A;
+        ega[1] = 5;
+        ega[2] = 1;
+        ega[3] = 1;
+        ega[8] = 1;
+        ega[65] = 4;
+        ega[66] = 2;
+        ega[16 + 15..16 + 18].copy_from_slice(&[10, 20, 30]); // palette[5]
+                                                              // planes: p0 byte 0x80, p1 0x00, p2 0x80, p3 0x00 (bpl=2)
+        ega.extend_from_slice(&[0x80, 0, 0, 0, 0x80, 0, 0, 0]);
+        let img = decode_pcx(&ega).unwrap();
+        assert_eq!(img.pixels[0], argb(255, 10, 20, 30));
+        assert_eq!(img.pixels[1], argb(255, 0, 0, 0));
+
+        // Mono packed, zero header palette means black/white.
+        let mut mono = vec![0u8; 128];
+        mono[0] = 0x0A;
+        mono[1] = 5;
+        mono[2] = 1;
+        mono[3] = 1;
+        mono[8] = 7;
+        mono[65] = 1;
+        mono[66] = 2;
+        mono.extend_from_slice(&[0b1010_0000, 0]);
+        let img = decode_pcx(&mono).unwrap();
+        assert_eq!(img.pixels[0], argb(255, 255, 255, 255));
+        assert_eq!(img.pixels[1], argb(255, 0, 0, 0));
+    }
+
+    #[test]
+    fn pcx_hostile_inputs_are_named_errors() {
+        assert!(!is_pcx(b"\x0a not a pcx at all"));
+        let img = Image::new(4, 4, vec![argb(255, 1, 2, 3); 16]);
+        let encoded = encode_pcx(&img);
+        for cut in 0..encoded.len() {
+            // Truncation never panics; header-only cuts refuse.
+            let _ = decode_pcx(&encoded[..cut]);
+        }
+        assert!(decode_pcx(&encoded[..140]).is_err());
+        let mut mutated = encoded.clone();
+        for i in 0..mutated.len() {
+            let orig = mutated[i];
+            mutated[i] ^= 0xFF;
+            let _ = decode_pcx(&mutated);
+            mutated[i] = orig;
+        }
     }
 }

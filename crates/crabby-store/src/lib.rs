@@ -85,9 +85,14 @@ pub mod agent;
 pub mod i18n;
 pub use i18n::{availability_label, category_label, tr, Locale};
 pub mod plan;
+pub mod portability;
 pub mod preflight;
 pub use plan::{
     build_install_plan, build_install_plan_with_space, InstallPlan, PlanStep, PlanStepStatus,
+};
+pub use portability::{
+    apply_import, export_state, parse_bundle, preview_import, ImportPolicy, ImportPreview,
+    ImportedBundle, BUNDLE_HEADER, MAX_BUNDLE_BYTES,
 };
 pub use preflight::{
     assess_batch, assess_space, available_space_bytes, batch_requirement, check_space_for,

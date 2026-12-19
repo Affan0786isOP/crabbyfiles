@@ -40,7 +40,10 @@ pub use launch::{
     LaunchOutcome, LaunchPlan,
 };
 pub use lnk::{parse_lnk, LnkShortcut, MAX_LNK_BYTES};
-pub use persist::{load_prefs, save_prefs, LauncherPrefs, StartStyle};
+pub use persist::{
+    clean_app_id, default_store_path, default_store_path_from, load_prefs, save_prefs,
+    LauncherPrefs, StartStyle, MAX_ID_CHARS, MAX_PINS, MAX_STORE_BYTES, MAX_USAGE_ROWS,
+};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use ranking::{
     acronym, frecency_boost, frecency_score, fuzzy_subsequence_score, within_one_edit,
