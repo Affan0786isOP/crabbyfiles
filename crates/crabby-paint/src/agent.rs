@@ -21,6 +21,7 @@ use crate::cmyk::{self, InkCoverage};
 use crate::color_mgmt::{self, GamutReport};
 use crate::contour::{self, ContourReport};
 use crate::frequency::{self, SpectrumReport};
+use crate::hough::{self, LineReport, SymmetryReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
@@ -29,6 +30,7 @@ use crate::pro_tools::{
 use crate::procedural::{self, FieldStats, PatternKind, PatternSpec};
 use crate::quantize::{self, KMeansResult};
 use crate::register::{self, Corner};
+use crate::restore;
 use crate::segment::{self, ComponentMap, Connectivity};
 use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
 use crate::superpixels;
@@ -698,6 +700,56 @@ impl AgentApi {
         ))
     }
 
+    /// Noise and sharpness summary (read-only; Leap-13):
+    /// `(Immerkaer noise sigma, mean gradient sharpness)`,
+    /// both in `0..=1`-ish luma units.
+    pub fn noise_report(&self) -> Result<(f32, f32), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        let sigma = restore::estimate_noise_sigma(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        let sharp = restore::sharpness(&self.canvas)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        Ok((sigma, sharp))
+    }
+
+    /// Hough line summary (read-only; Leap-13): detected
+    /// line count, strongest votes, dominant direction and
+    /// vanishing point at the given edge threshold / vote
+    /// floor.
+    pub fn hough_line_report(
+        &self,
+        edge_threshold: f32,
+        min_votes: u32,
+    ) -> Result<LineReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for hough line report".into());
+        }
+        hough::line_report(&self.canvas, edge_threshold, min_votes)
+            .ok_or_else(|| String::from("invalid edge threshold or canvas"))
+    }
+
+    /// Best mirror-symmetry axis (read-only; Leap-13):
+    /// orientation, axis position and normalised mirrored
+    /// difference (0 = perfect symmetry).
+    pub fn symmetry_report(&self) -> Result<SymmetryReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for symmetry report".into());
+        }
+        hough::symmetry_axis(&self.canvas)
+            .ok_or_else(|| String::from("canvas too small for symmetry report"))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -909,6 +961,27 @@ impl AgentApi {
             ActionInfo {
                 name: "triangulation_report",
                 description: "Delaunay triangulation of Harris corners (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "noise_report",
+                description: "Noise sigma and sharpness estimate (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "hough_line_report",
+                description: "Hough line count, dominant direction, vanishing point (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "symmetry_report",
+                description: "Best mirror-symmetry axis and score (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2534,5 +2607,46 @@ mod tests {
         assert!(denied.white_balance_gains().is_err());
         assert!(denied.contour_report(0.5).is_err());
         assert!(denied.triangulation_report(8).is_err());
+    }
+
+    #[test]
+    fn leap13_read_verbs_gated_and_listed() {
+        // Symmetric canvas with strong straight edges: a
+        // white frame on black, mirrored about the centre.
+        let mut canvas = Canvas::new(64, 64, 0xff00_0000);
+        for i in 8..56 {
+            for t in 0..2 {
+                canvas.pixels[(8 + t) * 64 + i] = 0xffff_ffff;
+                canvas.pixels[(54 + t) * 64 + i] = 0xffff_ffff;
+                canvas.pixels[i * 64 + 8 + t] = 0xffff_ffff;
+                canvas.pixels[i * 64 + 54 + t] = 0xffff_ffff;
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let (sigma, sharp) = api.noise_report().unwrap();
+        assert!(sigma >= 0.0 && sharp > 0.0, "sigma {sigma} sharp {sharp}");
+        let lines = api.hough_line_report(0.5, 30).unwrap();
+        assert!(lines.lines >= 2, "{lines:?}");
+        assert!(lines.strongest_votes >= 30);
+        let symmetry = api.symmetry_report().unwrap();
+        assert!(symmetry.score < 0.02, "{symmetry:?}");
+        assert!((symmetry.axis - 32.0).abs() <= 1.0, "{symmetry:?}");
+        for name in ["noise_report", "hough_line_report", "symmetry_report"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.noise_report().is_err());
+        assert!(denied.hough_line_report(0.5, 10).is_err());
+        assert!(denied.symmetry_report().is_err());
     }
 }
