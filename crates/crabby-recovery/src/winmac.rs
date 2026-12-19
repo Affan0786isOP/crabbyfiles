@@ -136,7 +136,11 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
     let mut seen_volume = false;
     let mut kind = SnapshotKind::Unknown;
     let mut seen_type = false;
+    // GUID dedup set: scanning `points` per flush made a
+    // hostile 65k-line listing quadratic in the point cap.
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let flush = |points: &mut Vec<RestorePoint>,
+                 seen_ids: &mut std::collections::HashSet<String>,
                  creation: &Option<String>,
                  shadow_id: &Option<String>,
                  original_volume: &Option<String>,
@@ -148,10 +152,7 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             return;
         }
         if let Some(id) = shadow_id.as_ref().filter(|id| is_guid(id)) {
-            if points.iter().any(|p: &RestorePoint| {
-                p.id.strip_prefix("windows-restore:")
-                    .is_some_and(|seen| seen.eq_ignore_ascii_case(id))
-            }) {
+            if !seen_ids.insert(id.to_ascii_lowercase()) {
                 return;
             }
             let created_label: String =
@@ -194,7 +195,14 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
         // set's time and verifies with the wrong date.
         if line.starts_with("Contents of shadow copy set ID:") {
             if shadow_id.is_some() {
-                flush(&mut points, &creation, &shadow_id, &original_volume, kind);
+                flush(
+                    &mut points,
+                    &mut seen_ids,
+                    &creation,
+                    &shadow_id,
+                    &original_volume,
+                    kind,
+                );
                 shadow_id = None;
                 original_volume = None;
                 seen_volume = false;
@@ -221,7 +229,14 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             // A new set's creation time arrives before its Shadow
             // Copy ID; flush the previous copy with ITS time first.
             if shadow_id.is_some() {
-                flush(&mut points, &creation, &shadow_id, &original_volume, kind);
+                flush(
+                    &mut points,
+                    &mut seen_ids,
+                    &creation,
+                    &shadow_id,
+                    &original_volume,
+                    kind,
+                );
                 shadow_id = None;
                 original_volume = None;
                 seen_volume = false;
@@ -243,7 +258,14 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             }
         } else if let Some(rest) = line.strip_prefix("Shadow Copy ID:") {
             // A new shadow copy in the same set: flush the previous.
-            flush(&mut points, &creation, &shadow_id, &original_volume, kind);
+            flush(
+                &mut points,
+                &mut seen_ids,
+                &creation,
+                &shadow_id,
+                &original_volume,
+                kind,
+            );
             let raw = rest.trim();
             shadow_id = raw
                 .strip_prefix('{')
@@ -291,7 +313,14 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             seen_type = true;
         }
     }
-    flush(&mut points, &creation, &shadow_id, &original_volume, kind);
+    flush(
+        &mut points,
+        &mut seen_ids,
+        &creation,
+        &shadow_id,
+        &original_volume,
+        kind,
+    );
     points
 }
 
@@ -443,7 +472,12 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
 /// newer APFS form `.../2026-12-15-101500.backup`.
 pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
     let mut points = Vec::new();
-    for line in text.lines() {
+    // Bounded scan like every sibling parser: unbounded junk
+    // lines must not be scanned (with per-line dedup work)
+    // hunting for points. Points past the cap are dropped —
+    // fewer claimed backups, never invented ones.
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for line in text.lines().take(65_536) {
         if points.len() >= MAX_PARSED_POINTS {
             break;
         }
@@ -471,10 +505,7 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         if !is_backup_leaf && !path.split('/').any(|part| part == "Backups.backupdb") {
             continue;
         }
-        if points
-            .iter()
-            .any(|p: &RestorePoint| p.id == format!("time-machine:{path}"))
-        {
+        if seen_paths.contains(path) {
             continue;
         }
         let stamp = leaf.strip_suffix(".backup").unwrap_or(leaf);
@@ -509,6 +540,7 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
             continue;
         };
         let verified = sane_point_time(created, now_unix());
+        seen_paths.insert(path.to_string());
         points.push(RestorePoint {
             id: format!("time-machine:{path}"),
             provider_id: "time-machine".into(),
@@ -1022,5 +1054,17 @@ mod hostile_audit_tests {
             None
         );
         assert!(!parse_tmutil_destinationinfo("Name : Backup\n").configured);
+    }
+
+    #[test]
+    fn tmutil_listbackups_scan_is_bounded() {
+        // Every sibling parser caps lines scanned; this one
+        // scanned unbounded hostile text (with a quadratic
+        // dedup) hunting for points past any amount of junk.
+        // Dropping points past the cap is the safe direction:
+        // fewer claimed backups, never invented ones.
+        let mut text = "junk\n".repeat(70_000);
+        text.push_str("/Volumes/Backup/2026-12-15-101500.backup\n");
+        assert!(parse_tmutil_listbackups(&text).is_empty());
     }
 }

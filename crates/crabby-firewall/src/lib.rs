@@ -540,9 +540,20 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
     snap.status.detail = "ufw output was not understood".into();
     let mut seen_numbers: std::collections::BTreeMap<u32, usize> =
         std::collections::BTreeMap::new();
+    // First Status/Default wins: ufw emits each once, so a
+    // duplicate is spoofing and must not flip OFF to on or
+    // widen the default policy after the real line.
+    let mut seen_status = false;
+    let mut seen_default = false;
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("Status:") {
+            if seen_status {
+                snap.warnings
+                    .push("duplicate ufw Status line ignored; first status wins".into());
+                continue;
+            }
+            seen_status = true;
             snap.status.available = true;
             snap.status.detail = "Read from ufw".into();
             snap.status.enabled = match rest.trim().to_ascii_lowercase().as_str() {
@@ -557,6 +568,12 @@ pub fn parse_ufw_status(text: &str) -> Snapshot {
             continue;
         }
         if let Some(rest) = line.strip_prefix("Default:") {
+            if seen_default {
+                snap.warnings
+                    .push("duplicate ufw Default line ignored; first default wins".into());
+                continue;
+            }
+            seen_default = true;
             for part in rest.split(',') {
                 let part = part.trim();
                 if part.contains("(incoming)") {
@@ -3898,6 +3915,19 @@ mod hostile_audit_tests {
             "Status: active\n[ 1] 22/tcp ALLOW IN Anywhere\n[ 1] 80/tcp ALLOW IN Anywhere\n",
         );
         assert_ne!(snap.rules[0].id, snap.rules[1].id);
+        assert!(
+            snap.warnings.iter().any(|w| w.contains("duplicate")),
+            "{:?}",
+            snap.warnings
+        );
+        // Duplicate Status/Default lines: first wins, a later
+        // spoofed line must not flip OFF to on or widen defaults.
+        let snap = parse_ufw_status(
+            "Status: inactive\nDefault: deny (incoming), deny (outgoing)\nStatus: active\nDefault: allow (incoming), allow (outgoing)\n",
+        );
+        assert_eq!(snap.status.enabled, Some(false));
+        assert_eq!(snap.status.default_inbound, Some(Action::Block));
+        assert_eq!(snap.status.default_outbound, Some(Action::Block));
         assert!(
             snap.warnings.iter().any(|w| w.contains("duplicate")),
             "{:?}",
