@@ -46,6 +46,8 @@ gaming import <settings.txt> [--program <exe>] |
   serve --state-dir DIR [--swtpm PATH] [--timeout-secs N]
   [--execute] |
   vm vfio <registry.txt> <name> plan|status|prepare|restore |
+  vm shared <registry.txt> <name> plan|status|
+  serve [--virtiofsd PATH] [--timeout-secs N] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -1218,6 +1220,43 @@ refuse to launch, and `assoc decide` stays decision-only.
   driver has been unbound through this bridge and no live
   passthrough VM is verified — that proof is still owed on
   real IOMMU hardware.
+- Shared folders have the same managed bridge:
+  `vm shared <registry.txt> <name> plan|status|serve
+  [--virtiofsd PATH] [--timeout-secs N] [--execute]`
+  resolves the registered spec's `--share` (9p) /
+  `--share-virtiofs` folders (a spec registered without
+  either is refused with the re-register remedy).
+  `plan` prints each folder's tag, backend, host path,
+  and read-only flag plus the virtiofsd daemon argvs and
+  the managed serve command; `status` probes host paths
+  and virtiofs sockets by metadata only — it never
+  connects, so a running daemon is undisturbed and a
+  stale socket is reported as its state, not as proof of
+  a live daemon — and exits 0 only when every folder is
+  ready (host dir present and, for virtiofs, its socket
+  present); a missing host dir, a non-directory or
+  symlinked host path, or an absent/refused socket exits
+  1. `serve` supervises the virtiofsd daemons through
+  the same guarded `DaemonSupervisor` as `vm-run`
+  (argv shape re-validated at spawn, binary pinned to an
+  absolute executable named `virtiofsd` — `--virtiofsd
+  PATH` or detected on PATH/libexec, absent is an honest
+  unavailable refusal — existing socket refused,
+  socket-ready wait, kill + socket cleanup on stop) and
+  holds them for `--timeout-secs` (1..=3600, default 30,
+  as `tpm serve`), dry-run by default printing the exact
+  daemon argvs and spawning nothing. 9p folders need no
+  daemon because QEMU serves them built-in, so a 9p-only
+  spec's serve dry-run prints the plan and that note,
+  while `--execute` refuses rather than pretend to hold
+  something. Arguments are validated strictly (exit 2:
+  serve-only flags, repeats, unknown flags, canonical
+  timeout) before the registry is read, as in `vm guest`.
+  Evidence is fixture dirs and a fake-`virtiofsd` script
+  in the CLI tests (socket appears under serve, removed
+  on stop); no real virtiofsd has been spawned and no
+  live guest mount verified — that needs a Linux host
+  with virtiofsd + QEMU and is still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is

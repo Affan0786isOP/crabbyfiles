@@ -73,6 +73,9 @@ use crabby_compat::vm::{
     SharedFolderBackend, VmState,
 };
 use crabby_compat::vm_vfio::{all_ready, render_status, request_from_spec, status_for_spec};
+use crabby_compat::vm_shared::{
+    all_ready, daemon_argvs, folder_statuses, render_plan, render_status,
+};
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
     parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
@@ -2888,6 +2891,69 @@ fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
             return usage();
         "restore" if !romfiles.is_empty() => return usage(),
         _ => {}
+/// Print a core-rendered block, guaranteeing exactly the
+/// trailing newline the following `println!` notes need.
+fn print_block(block: &str) {
+    print!("{block}");
+    if !block.ends_with('\n') {
+        println!();
+
+/// `vm shared <registry.txt> <name> plan|status|serve
+/// [--virtiofsd PATH] [--timeout-secs N] [--execute]` —
+/// managed shared folders for a registered VM, the
+/// counterpart of `vm control` / `vm guest` for the saved
+/// spec's `--share` / `--share-virtiofs` folders: resolve
+/// them from the registry instead of making the operator
+/// retype tags and host paths. `plan` prints the resolved
+/// folders and daemon argvs, `status` probes host paths
+/// and virtiofs sockets by metadata only (never connects;
+/// exit 0 only when every folder is ready), `serve`
+/// supervises the virtiofsd daemons through the guarded
+/// [`DaemonSupervisor`] and holds them for `--timeout-secs`
+/// (default 30, as `tpm serve`), dry-run unless
+/// `--execute`. 9p folders need no daemon — QEMU serves
+/// them built-in — so a 9p-only spec's serve dry-run just
+/// prints the plan and that note, while `--execute`
+/// refuses honestly rather than hold nothing. A spec
+/// without shared folders is refused with the re-register
+/// remedy. Arguments are validated strictly (exit 2)
+/// before the registry is read, as in `vm guest`.
+fn vm_shared_cli(args: &[String]) -> ExitCode {
+    // Validate the action and serve flags before reading
+    // it (same rule as vm guest / vm control). The serve
+    // flags are serve-only: plan/status take no rest args.
+    let mut virtiofsd: Option<PathBuf> = None;
+        "serve" => {
+                match rest[i].as_str() {
+                    "--execute" => {
+                        if execute {
+                            eprintln!("repeated --execute");
+                        execute = true;
+                    "--virtiofsd" => {
+                        if virtiofsd.is_some() {
+                        match rest.get(i + 1) {
+                            Some(v) if !v.is_empty() && !v.starts_with("--") => {
+                                virtiofsd = Some(PathBuf::from(v));
+                                i += 1;
+                            _ => return usage(),
+                    "--timeout-secs" => {
+                        if timeout_secs.is_some() {
+                        // Canonical decimal only (`+5`, `05`,
+                        // `0x10` refuse), 1..=3600 as in
+                        // vm control / tpm serve.
+                        let parsed = rest.get(i + 1).and_then(|v| {
+                            let canonical = !v.is_empty()
+                                && v.bytes().all(|b| b.is_ascii_digit())
+                                && !(v.len() > 1 && v.starts_with('0'));
+                            canonical.then(|| v.parse::<u64>().ok()).flatten()
+                        });
+                        match parsed {
+                            Some(n) if (1..=3600).contains(&n) => {
+                                timeout_secs = Some(n);
+                                eprintln!("--timeout-secs must be 1..=3600");
+                                return usage();
+                    flag if flag.starts_with("--") => {
+                        eprintln!("unknown flag {flag}");
     }
     let file = PathBuf::from(registry_file);
     let (registry, skipped, _) = match load_vm_registry_file(&file) {
@@ -3400,6 +3466,72 @@ fn vm_vfio_cli(args: &[String], path_dirs: &[PathBuf]) -> ExitCode {
                                 "restore failed after {} completed step(s): {}",
                             eprintln!("state kept at {} for retry", state.display());
                     eprintln!("refused: {e}");
+    if spec.shared_folders.is_empty() {
+            "refused: VM {name:?} was registered without --share/--share-virtiofs, so it \
+             has no shared folders to plan, probe, or serve; re-register it with \
+             --share tag=/abs/path[:ro] and/or --share-virtiofs tag=/abs/path[:ro] and \
+             restart it with vm-run --registry"
+            print_block(&render_plan(spec));
+                "managed serve: crabby-compat vm shared {} {} serve [--execute] \
+                 (supervises the virtiofsd daemons only; 9p shares are served by \
+                 QEMU itself, and virtiofsd must be listening before QEMU starts)",
+            // Metadata only: core never connects to a
+            // virtiofs socket, so a running daemon is not
+            // disturbed and a stale socket cannot pass as
+            // live beyond what its state label claims.
+            let statuses = folder_statuses(spec);
+            print_block(&render_status(&statuses));
+            if all_ready(&statuses) {
+            } else {
+        "serve" => {
+            let argvs = daemon_argvs(spec);
+            if argvs.is_empty() {
+                // 9p-only: QEMU serves the shares built-in,
+                // there is no daemon to supervise. Dry-run
+                // still shows the plan; execute refuses
+                // rather than pretend to hold something.
+                if !execute {
+                    print_block(&render_plan(spec));
+                        "note: every shared folder uses 9p, which QEMU serves \
+                         built-in; no virtiofsd daemon to supervise"
+                    println!("dry run: nothing spawned (pass --execute to serve)");
+                    return ExitCode::SUCCESS;
+                    "refused: VM {name:?} has only 9p shared folders, which QEMU \
+                     serves built-in; there is no virtiofsd daemon to supervise, \
+                     so serve --execute would hold nothing (start the VM with \
+                     vm-run --registry instead)"
+                return ExitCode::from(1);
+            let binary = match virtiofsd {
+                Some(path) => Some(path),
+                None => detect_virtiofsd(&ProbeRoots::from_env().path_dirs),
+                for argv in &argvs {
+                    println!("would spawn: {}", argv.join(" "));
+                match &binary {
+                    Some(path) => println!("virtiofsd binary: {}", path.display()),
+                    None => {
+                        println!("virtiofsd binary: not found on PATH or in libexec (unavailable)")
+                    "would hold {} virtiofsd daemon(s) for {}s, then stop them \
+                     and remove their sockets",
+                    argvs.len(),
+                    timeout_secs.unwrap_or(30)
+                println!("dry run: nothing spawned (pass --execute to serve)");
+            let Some(binary) = binary else {
+                    "unavailable: virtiofsd not found on PATH or in libexec; \
+                     nothing spawned (pass --virtiofsd PATH to pin one)"
+            // spawn_all re-validates the pinned binary
+            // (absolute, executable, named virtiofsd) and
+            // every argv shape before spawning anything.
+            let mut supervisor =
+                match DaemonSupervisor::spawn_all(&argvs, &binary, Duration::from_secs(10)) {
+                    Ok(supervisor) => supervisor,
+                    Err(e) => {
+            let hold = Duration::from_secs(timeout_secs.unwrap_or(30));
+                "virtiofsd serving {} daemon(s) for VM {name:?}; holding for {:?}",
+                supervisor.len(),
+                hold
+            std::thread::sleep(hold);
+            supervisor.stop();
+            println!("virtiofsd stopped; sockets removed");
 }
 
 fn vm_registry_cli(args: &[String]) -> ExitCode {
@@ -4054,6 +4186,7 @@ fn main() -> ExitCode {
         Some("vm") if args.get(1).map(String::as_str) == Some("tpm") => vm_tpm_cli(&args, &roots),
         Some("vm") if args.get(1).map(String::as_str) == Some("vfio") => {
             vm_vfio_cli(&args, &roots.path_dirs)
+        Some("vm") if args.get(1).map(String::as_str) == Some("shared") => vm_shared_cli(&args),
         Some("vm-plan") => {
             let Some((
                 guest,
