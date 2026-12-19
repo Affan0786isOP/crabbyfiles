@@ -30,7 +30,8 @@
 //!   reassemble and decode with CRC verification, and encrypted
 //!   split entries reassemble, decrypt and unpack with a
 //!   password.
-//! - Writing: ZIP, TAR, TAR.GZ, TAR.XZ (own LZMA2/xz writer in
+//! - Writing: ZIP, TAR, TAR.GZ, TAR.XZ, TAR.BZ2 (own bzip2
+//!   encoder in [`bzip2_write`]: RLE1/BWT/MTF/Huffman), TAR.XZ (own LZMA2/xz writer in
 //!   core; Store emits uncompressed LZMA2 chunks inside a valid
 //!   xz stream), and 7z (one solid folder, LZMA
 //!   coder when compressing — core's own greedy LZMA1 encoder,
@@ -111,6 +112,7 @@ use crabby_core::archive::{
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
 pub mod agent;
+pub mod bzip2_write;
 pub mod analysis;
 pub mod edit;
 #[cfg(test)]
@@ -2196,6 +2198,7 @@ pub enum CreateFormat {
     Tar,
     TarGz,
     TarXz,
+    TarBz2,
     SevenZip,
 }
 
@@ -2206,6 +2209,7 @@ impl CreateFormat {
             CreateFormat::Tar => "TAR",
             CreateFormat::TarGz => "TAR.GZ",
             CreateFormat::TarXz => "TAR.XZ",
+            CreateFormat::TarBz2 => "TAR.BZ2",
             CreateFormat::SevenZip => "7Z",
         }
     }
@@ -2215,6 +2219,8 @@ impl CreateFormat {
             CreateFormat::Tar => "tar",
             CreateFormat::TarGz => "tar.gz",
             CreateFormat::TarXz => "tar.xz",
+        CreateFormat::TarBz2 => "tar.bz2",
+            CreateFormat::TarBz2 => "tar.bz2",
             CreateFormat::SevenZip => "7z",
         }
     }
@@ -2223,20 +2229,23 @@ impl CreateFormat {
             CreateFormat::Zip => CreateFormat::Tar,
             CreateFormat::Tar => CreateFormat::TarGz,
             CreateFormat::TarGz => CreateFormat::TarXz,
-            CreateFormat::TarXz => CreateFormat::SevenZip,
+            CreateFormat::TarXz => CreateFormat::TarBz2,
+            CreateFormat::TarBz2 => CreateFormat::SevenZip,
             CreateFormat::SevenZip => CreateFormat::Zip,
         }
     }
-    /// ZIP/TAR/TAR.GZ/TAR.XZ/7z are writable in core today; RAR
+    /// ZIP/TAR/TAR.GZ/TAR.XZ/TAR.BZ2/7z are writable today
+    /// (TAR.BZ2 via this crate's own bzip2 encoder); RAR
     /// is read-only (proprietary, unpublished compression) and
     /// ar/cpio/ISO are read-only containers, deliberately not
     /// offered for creation.
-    pub fn all() -> [CreateFormat; 5] {
+    pub fn all() -> [CreateFormat; 6] {
         [
             CreateFormat::Zip,
             CreateFormat::Tar,
             CreateFormat::TarGz,
             CreateFormat::TarXz,
+            CreateFormat::TarBz2,
             CreateFormat::SevenZip,
         ]
     }
@@ -2409,7 +2418,7 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                 spec.level.effort(),
             ))
         }
-        CreateFormat::Tar | CreateFormat::TarGz | CreateFormat::TarXz => {
+        CreateFormat::Tar | CreateFormat::TarGz | CreateFormat::TarXz | CreateFormat::TarBz2 => {
             let mut w = TarWriter::new();
             for item in items {
                 // TAR mtime is a plain i64 field (pax beyond the
@@ -2423,7 +2432,19 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                 }
             }
             let tar = w.finish();
-            if spec.format == CreateFormat::TarXz {
+            if spec.format == CreateFormat::TarBz2 {
+                // Own bzip2 encoder (bzip2_write): level tier is
+                // the block-size digit. Store still emits a valid
+                // bzip2 stream at the smallest block size (never
+                // plain tar under a .tar.bz2 name); bzip2 has no
+                // stored-block mode to offer instead.
+                let digit = match spec.level {
+                    CompressionLevel::Store | CompressionLevel::Fast => 1,
+                    CompressionLevel::Normal => 6,
+                    CompressionLevel::Maximum => 9,
+                };
+                Ok(bzip2_write::encode_bzip2(&tar, digit))
+            } else if spec.format == CreateFormat::TarXz {
                 // Dictionary window grows with the level tier;
                 // Store still emits a valid xz stream, with
                 // uncompressed LZMA2 chunks (never plain tar
@@ -2938,6 +2959,7 @@ pub fn parse_archive_prefs(text: &str) -> ArchivePrefs {
                     "tar" => CreateFormat::Tar,
                     "tar.gz" => CreateFormat::TarGz,
                     "tar.xz" => CreateFormat::TarXz,
+                    "tar.bz2" => CreateFormat::TarBz2,
                     "7z" => CreateFormat::SevenZip,
                     _ => return failed(),
                 };
@@ -4895,7 +4917,37 @@ mod tests {
         let err = ArchiveDoc::open_bytes("x.bin".into(), b"not an archive".to_vec()).unwrap_err();
         assert!(matches!(err, ArchiveError::Unsupported(_)));
     }
-    #[test]
+        #[test]
+    fn tar_bz2_create_round_trip_all_levels() {
+        let items = vec![CreateItem {
+            archive_name: "docs/readme.txt".into(),
+            data: b"hello bz2 ".repeat(500),
+            is_dir: false,
+            modified_unix: Some(1_709_251_199),
+        }];
+        for level in [
+            CompressionLevel::Store,
+            CompressionLevel::Fast,
+            CompressionLevel::Normal,
+            CompressionLevel::Maximum,
+        ] {
+            let bytes = create_archive(
+                CreateSpec { format: CreateFormat::TarBz2, level },
+                &items,
+            )
+            .unwrap();
+            assert_eq!(&bytes[..3], b"BZh", "{level:?}");
+            let doc = ArchiveDoc::open_bytes("t.tar.bz2".into(), bytes.clone()).unwrap();
+            assert_eq!(doc.format, ArchiveFormat::Bzip2);
+            assert_eq!(doc.read_entry(0).unwrap(), b"hello bz2 ".repeat(500));
+            assert!(doc.test_integrity().is_clean());
+            assert!(bytes.len() < 2000, "compressed: {}", bytes.len());
+        }
+        assert_eq!(CreateFormat::TarBz2.extension(), "tar.bz2");
+        assert_eq!(CreateFormat::TarXz.next(), CreateFormat::TarBz2);
+    }
+
+#[test]
     fn tar_xz_create_round_trip_all_levels() {
         let items = vec![
             CreateItem {
@@ -4943,9 +4995,9 @@ mod tests {
                 assert!(bytes.len() > 4500, "stored: {}", bytes.len());
             }
         }
-        assert_eq!(CreateFormat::all().len(), 5);
+        assert_eq!(CreateFormat::all().len(), 6);
         let mut f = CreateFormat::Zip;
-        for _ in 0..5 {
+        for _ in 0..6 {
             f = f.next();
         }
         assert_eq!(f, CreateFormat::Zip);
