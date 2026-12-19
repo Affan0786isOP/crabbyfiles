@@ -42,7 +42,9 @@ use crate::bundle::{
 use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
 use crate::cards::{card_summary_for_entry, CardKind};
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
+use crate::compress::{history_compression_report, HistoryCompressionReport};
 use crate::convert::{convert_entry_value, ValueKind};
+use crate::dataquery::{query_entry_data, DataQueryOutcome};
 use crate::dlp::{preset_policy, simulate_policy, Channel, Destination, DlpSimulation};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::fingerprint::{dedupe_clusters, ClusterReport, DEFAULT_CLUSTER_THRESHOLD};
@@ -80,6 +82,7 @@ use crate::share::{
 use crate::storage::{
     plan_quota, plan_storage, ChunkConfig, EvictionPolicy, QuotaPlan, StoragePlan, TierPolicy,
 };
+use crate::transcribe::{transcribe_entry, TranscribeMode, Transcription};
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 use crate::vault::{redaction_plan_for_entry, RedactionPlan};
 
@@ -683,6 +686,27 @@ impl AgentApi {
             ActionInfo {
                 name: "schedule_report",
                 description: "Leap-12 retention schedule report for a preset (grace, quiet hours, projection, pin review); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "compress_history",
+                description: "Leap-13 compression-potential report over history (LZ77/Huffman); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "transcribe_entry",
+                description: "Leap-13 transcribe one entry (braille/braille2/unbraille/morse/unmorse/nato/unnato/spoken); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "data_query",
+                description: "Leap-13 JSONPath-lite query over one entry's JSON/YAML/TOML content; sensitive entries refused, sensitive-looking hits dropped",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2361,6 +2385,65 @@ impl AgentApi {
         })
     }
 
+    /// Leap-13 compression potential over the history;
+    /// sensitive entries excluded, never counted.
+    pub fn compress_history(&mut self, now: i64) -> Result<HistoryCompressionReport, String> {
+        self.read_gate("compress_history", now)?;
+        Ok(history_compression_report(&self.history))
+    }
+
+    /// Leap-13 transcription of one entry; sensitive
+    /// entries refused in every mode.
+    pub fn transcribe_entry(
+        &mut self,
+        id: u64,
+        token: &str,
+        now: i64,
+    ) -> Result<Transcription, String> {
+        let entry = self.leap12_entry("transcribe_entry", id, now)?;
+        let mode = TranscribeMode::from_token(token).ok_or_else(|| {
+            self.log(
+                now,
+                "transcribe_entry",
+                "bad mode".into(),
+                false,
+                "no state changed",
+            );
+            "unknown transcription mode".to_string()
+        })?;
+        transcribe_entry(&entry, mode).map_err(|e| {
+            self.log(
+                now,
+                "transcribe_entry",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-13 JSONPath-lite query over one entry;
+    /// sensitive entries refused.
+    pub fn data_query(
+        &mut self,
+        id: u64,
+        path: &str,
+        now: i64,
+    ) -> Result<DataQueryOutcome, String> {
+        let entry = self.leap12_entry("data_query", id, now)?;
+        query_entry_data(&entry, None, path).map_err(|e| {
+            self.log(
+                now,
+                "data_query",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -3500,5 +3583,53 @@ mod tests {
         assert!(denied.fuzzy_search("invoice", 5, 302).is_err());
         assert!(denied.handoff_plan(&[], "qr", 60, 303).is_err());
         assert!(denied.schedule_report("default", 7, 304).is_err());
+    }
+
+    #[test]
+    fn leap13_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let note_id = add(&mut history, &"repeat this note ".repeat(50), 100);
+        let data_id = add(
+            &mut history,
+            "{\"items\": [{\"name\": \"one\"}, {\"name\": \"two\"}]}",
+            101,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", 102);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let report = api.compress_history(200).unwrap();
+        assert_eq!(report.scanned, 2);
+        assert!(report.saved_bytes > 0);
+        let braille = api.transcribe_entry(note_id, "braille", 201).unwrap();
+        assert_eq!(braille.unsupported, 0);
+        assert!(api.transcribe_entry(note_id, "smoke", 202).is_err());
+        assert!(api.transcribe_entry(secret_id, "morse", 203).is_err());
+        let hits = api.data_query(data_id, "$.items[*].name", 204).unwrap();
+        assert_eq!(hits.hits.len(), 2);
+        assert!(api.data_query(secret_id, "$.x", 205).is_err());
+        for name in ["compress_history", "transcribe_entry", "data_query"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.compress_history(300).is_err());
+        assert!(denied.transcribe_entry(note_id, "braille", 301).is_err());
+        assert!(denied.data_query(data_id, "$.items", 302).is_err());
     }
 }
