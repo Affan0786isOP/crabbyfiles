@@ -3357,6 +3357,21 @@ impl TextResources {
                 }
                 if let Some(cmap) = font_tounicode(&font_dict_text, objects) {
                     self.fonts.insert(name, cmap);
+                } else if matches!(
+                    dict_name(&font_dict_text, "Subtype").as_deref(),
+                    Some("Type1" | "MMType1" | "TrueType" | "Type3") | None
+                ) {
+                    // Simple font without ToUnicode: its
+                    // /Encoding (base + /Differences) is the
+                    // exact code->glyph mapping; byte fallback
+                    // would extract subset-remapped codes as
+                    // gibberish. Type0/CID fonts are excluded:
+                    // their codes are not single bytes.
+                    if let Some(cmap) =
+                        font_encoding_map(&font_dict_text, objects)
+                    {
+                        self.fonts.insert(name, cmap);
+                    }
                 }
             }
         }
@@ -3632,6 +3647,353 @@ fn font_entries(font_dict: &str, objects: &HashMap<u32, Object>) -> Vec<(String,
 /// A font dict's `/ToUnicode` CMap, if it has a usable one.
 /// Type0 fonts carry it on the parent dict; a few producers put
 /// it on the descendant CIDFont, so that is checked too.
+/// WinAnsiEncoding (CP1252) code -> Unicode, the base a
+/// `/Differences` array remaps. Undefined CP1252 slots map to
+/// the C1 control of the same value (what byte-fallback
+/// extraction produced before), never to invented text.
+fn winansi_char(code: u8) -> char {
+    match code {
+        0x80 => '\u{20ac}',
+        0x82 => '\u{201a}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201e}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02c6}',
+        0x89 => '\u{2030}',
+        0x8a => '\u{0160}',
+        0x8b => '\u{2039}',
+        0x8c => '\u{0152}',
+        0x8e => '\u{017d}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201c}',
+        0x94 => '\u{201d}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02dc}',
+        0x99 => '\u{2122}',
+        0x9a => '\u{0161}',
+        0x9b => '\u{203a}',
+        0x9c => '\u{0153}',
+        0x9e => '\u{017e}',
+        0x9f => '\u{0178}',
+        _ => code as char,
+    }
+}
+
+/// Adobe Glyph List name -> Unicode text, for the names a
+/// `/Differences` array realistically carries: ASCII,
+/// Latin-1, common punctuation/symbols, Greek, ligatures,
+/// plus the algorithmic `uniXXXX`/`uXXXXX` forms and
+/// `.suffix` variants (`A.swash` -> `A`). Unknown names
+/// return `None` and the code keeps its base mapping rather
+/// than inventing a character.
+fn glyph_name_unicode(name: &str) -> Option<String> {
+    let name = name.split('.').next().unwrap_or(name);
+    if name.len() == 1 {
+        return Some(name.to_string());
+    }
+    if let Some(hex) = name.strip_prefix("uni") {
+        if !hex.is_empty()
+            && hex.len() % 4 == 0
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let mut out = String::new();
+            for chunk in hex.as_bytes().chunks(4) {
+                let v = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+                out.push(char::from_u32(v)?);
+            }
+            return Some(out);
+        }
+        return None;
+    }
+    if let Some(hex) = name.strip_prefix('u') {
+        if (4..=6).contains(&hex.len())
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            return char::from_u32(v).map(|c| c.to_string());
+        }
+    }
+    // Latin-1 supplement names in codepoint order 0xC0..=0xFF.
+    const LATIN1_NAMES: &[&str] = &[
+        "Agrave", "Aacute", "Acircumflex", "Atilde", "Adieresis", "Aring",
+        "AE", "Ccedilla", "Egrave", "Eacute", "Ecircumflex", "Edieresis",
+        "Igrave", "Iacute", "Icircumflex", "Idieresis", "Eth", "Ntilde",
+        "Ograve", "Oacute", "Ocircumflex", "Otilde", "Odieresis",
+        "multiply", "Oslash", "Ugrave", "Uacute", "Ucircumflex",
+        "Udieresis", "Yacute", "Thorn", "germandbls", "agrave", "aacute",
+        "acircumflex", "atilde", "adieresis", "aring", "ae", "ccedilla",
+        "egrave", "eacute", "ecircumflex", "edieresis", "igrave",
+        "iacute", "icircumflex", "idieresis", "eth", "ntilde", "ograve",
+        "oacute", "ocircumflex", "otilde", "odieresis", "divide",
+        "oslash", "ugrave", "uacute", "ucircumflex", "udieresis",
+        "yacute", "thorn", "ydieresis",
+    ];
+    if let Some(i) = LATIN1_NAMES.iter().position(|&n| n == name) {
+        return char::from_u32(0xC0 + i as u32).map(|c| c.to_string());
+    }
+    let cp: u32 = match name {
+        "space" => 0x20,
+        "exclam" => 0x21,
+        "quotedbl" => 0x22,
+        "numbersign" => 0x23,
+        "dollar" => 0x24,
+        "percent" => 0x25,
+        "ampersand" => 0x26,
+        "quotesingle" => 0x27,
+        "parenleft" => 0x28,
+        "parenright" => 0x29,
+        "asterisk" => 0x2A,
+        "plus" => 0x2B,
+        "comma" => 0x2C,
+        "hyphen" | "minus" => 0x2D,
+        "period" => 0x2E,
+        "slash" => 0x2F,
+        "zero" => 0x30,
+        "one" => 0x31,
+        "two" => 0x32,
+        "three" => 0x33,
+        "four" => 0x34,
+        "five" => 0x35,
+        "six" => 0x36,
+        "seven" => 0x37,
+        "eight" => 0x38,
+        "nine" => 0x39,
+        "colon" => 0x3A,
+        "semicolon" => 0x3B,
+        "less" => 0x3C,
+        "equal" => 0x3D,
+        "greater" => 0x3E,
+        "question" => 0x3F,
+        "at" => 0x40,
+        "bracketleft" => 0x5B,
+        "backslash" => 0x5C,
+        "bracketright" => 0x5D,
+        "asciicircum" => 0x5E,
+        "underscore" => 0x5F,
+        "grave" => 0x60,
+        "braceleft" => 0x7B,
+        "bar" => 0x7C,
+        "braceright" => 0x7D,
+        "asciitilde" => 0x7E,
+        "exclamdown" => 0xA1,
+        "cent" => 0xA2,
+        "sterling" => 0xA3,
+        "currency" => 0xA4,
+        "yen" => 0xA5,
+        "brokenbar" => 0xA6,
+        "section" => 0xA7,
+        "dieresis" => 0xA8,
+        "copyright" => 0xA9,
+        "ordfeminine" => 0xAA,
+        "guillemotleft" => 0xAB,
+        "logicalnot" => 0xAC,
+        "registered" => 0xAE,
+        "macron" => 0xAF,
+        "degree" => 0xB0,
+        "plusminus" => 0xB1,
+        "twosuperior" => 0xB2,
+        "threesuperior" => 0xB3,
+        "acute" => 0xB4,
+        "mu" => 0xB5,
+        "paragraph" => 0xB6,
+        "periodcentered" => 0xB7,
+        "cedilla" => 0xB8,
+        "onesuperior" => 0xB9,
+        "ordmasculine" => 0xBA,
+        "guillemotright" => 0xBB,
+        "onequarter" => 0xBC,
+        "onehalf" => 0xBD,
+        "threequarters" => 0xBE,
+        "questiondown" => 0xBF,
+        "Euro" => 0x20AC,
+        "bullet" => 0x2022,
+        "ellipsis" => 0x2026,
+        "endash" => 0x2013,
+        "emdash" => 0x2014,
+        "quoteleft" => 0x2018,
+        "quoteright" => 0x2019,
+        "quotedblleft" => 0x201C,
+        "quotedblright" => 0x201D,
+        "dagger" => 0x2020,
+        "daggerdbl" => 0x2021,
+        "perthousand" => 0x2030,
+        "guilsinglleft" => 0x2039,
+        "guilsinglright" => 0x203A,
+        "trademark" => 0x2122,
+        "fi" => 0xFB01,
+        "fl" => 0xFB02,
+        "ff" => 0xFB00,
+        "ffi" => 0xFB03,
+        "ffl" => 0xFB04,
+        "OE" => 0x0152,
+        "oe" => 0x0153,
+        "Scaron" => 0x0160,
+        "scaron" => 0x0161,
+        "Ydieresis" => 0x0178,
+        "Zcaron" => 0x017D,
+        "zcaron" => 0x017E,
+        "florin" => 0x0192,
+        "circumflex" => 0x02C6,
+        "tilde" => 0x02DC,
+        "Alpha" => 0x0391,
+        "Beta" => 0x0392,
+        "Gamma" => 0x0393,
+        "Delta" => 0x0394,
+        "Epsilon" => 0x0395,
+        "Zeta" => 0x0396,
+        "Eta" => 0x0397,
+        "Theta" => 0x0398,
+        "Iota" => 0x0399,
+        "Kappa" => 0x039A,
+        "Lambda" => 0x039B,
+        "Mu" => 0x039C,
+        "Nu" => 0x039D,
+        "Xi" => 0x039E,
+        "Omicron" => 0x039F,
+        "Pi" => 0x03A0,
+        "Rho" => 0x03A1,
+        "Sigma" => 0x03A3,
+        "Tau" => 0x03A4,
+        "Upsilon" => 0x03A5,
+        "Phi" => 0x03A6,
+        "Chi" => 0x03A7,
+        "Psi" => 0x03A8,
+        "Omega" => 0x03A9,
+        "alpha" => 0x03B1,
+        "beta" => 0x03B2,
+        "gamma" => 0x03B3,
+        "delta" => 0x03B4,
+        "epsilon" => 0x03B5,
+        "zeta" => 0x03B6,
+        "eta" => 0x03B7,
+        "theta" => 0x03B8,
+        "iota" => 0x03B9,
+        "kappa" => 0x03BA,
+        "lambda" => 0x03BB,
+        "nu" => 0x03BD,
+        "xi" => 0x03BE,
+        "omicron" => 0x03BF,
+        "pi" => 0x03C0,
+        "rho" => 0x03C1,
+        "sigma1" => 0x03C2,
+        "sigma" => 0x03C3,
+        "tau" => 0x03C4,
+        "upsilon" => 0x03C5,
+        "phi" => 0x03C6,
+        "chi" => 0x03C7,
+        "psi" => 0x03C8,
+        "omega" => 0x03C9,
+        _ => return None,
+    };
+    char::from_u32(cp).map(|c| c.to_string())
+}
+
+/// Single-byte encoding map for a simple font without a
+/// `/ToUnicode` CMap, from its `/Encoding`: a named base
+/// (WinAnsiEncoding fully; MacRoman/Standard/PDFDoc bases are
+/// approximated by WinAnsi only when a `/Differences` array
+/// is present, since the differences are then the exact
+/// part) plus `/Differences` glyph-name remappings
+/// (ISO 32000 §9.6.5.1). `None` when there is no usable
+/// `/Encoding`, keeping the byte fallback. Type0/CID fonts
+/// are excluded by the caller: their codes are not bytes.
+fn font_encoding_map(
+    font_dict: &str,
+    objects: &HashMap<u32, Object>,
+) -> Option<crate::cmap::ToUnicode> {
+    let rest = key_value_rest(font_dict, "Encoding")?.trim_start();
+    let (base_name, differences): (Option<String>, Option<String>) =
+        if let Some(name) = rest.strip_prefix('/') {
+            let token: String = name
+                .chars()
+                .take_while(|c| {
+                    !c.is_whitespace()
+                        && !matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+                })
+                .collect();
+            (Some(unescape_name(&token)), None)
+        } else {
+            // Inline dict or referenced encoding dict.
+            let dict_text;
+            let dict: &str = if rest.starts_with("<<") {
+                dict_text = extract_balanced_dict(rest)?.0.to_string();
+                &dict_text
+            } else if let Some(r) = parse_ref(rest) {
+                dict_text = objects.get(&r)?.dict.clone();
+                &dict_text
+            } else {
+                return None;
+            };
+            let base = dict_name(dict, "BaseEncoding");
+            let diffs = match key_value_rest(dict, "Differences") {
+                Some(d) => {
+                    let d = d.trim_start();
+                    if let Some(arr) = d.strip_prefix('[') {
+                        // Balanced bracket scan (names/numbers
+                        // only, no strings to skip in practice,
+                        // but cap the scan anyway).
+                        let end = arr.find(']').unwrap_or(arr.len());
+                        Some(arr[..end.min(64 * 1024)].to_string())
+                    } else if let Some(r) = parse_ref(d) {
+                        objects.get(&r).map(|o| {
+                            o.dict
+                                .trim()
+                                .trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .chars()
+                                .take(64 * 1024)
+                                .collect()
+                        })
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            (base, diffs)
+        };
+    let has_differences = differences
+        .as_deref()
+        .is_some_and(|d| d.contains('/'));
+    match base_name.as_deref() {
+        Some("WinAnsiEncoding") | None if has_differences => {}
+        Some("WinAnsiEncoding") => {}
+        Some(_) if has_differences => {}
+        // A named non-WinAnsi base with no differences: keep
+        // the byte fallback rather than claiming a table we
+        // do not carry exactly.
+        _ => return None,
+    }
+    let mut entries: Vec<(u8, String)> = (0u16..=255)
+        .map(|c| (c as u8, winansi_char(c as u8).to_string()))
+        .collect();
+    if let Some(diffs) = &differences {
+        let mut code: Option<u32> = None;
+        for token in diffs.split_whitespace().take(4096) {
+            if let Some(name) = token.strip_prefix('/') {
+                if let Some(c) = code {
+                    if c <= 255 {
+                        if let Some(text) =
+                            glyph_name_unicode(&unescape_name(name))
+                        {
+                            entries[c as usize].1 = text;
+                        }
+                    }
+                    code = Some(c + 1);
+                }
+            } else if let Ok(n) = token.parse::<u32>() {
+                code = Some(n);
+            }
+        }
+    }
+    Some(crate::cmap::ToUnicode::from_single_byte(&entries))
+}
+
 fn font_tounicode(
     font_dict: &str,
     objects: &HashMap<u32, Object>,
@@ -5749,6 +6111,69 @@ mod tests {
         out.extend_from_slice(data);
         out.extend_from_slice(b"\nendstream");
         out
+    }
+
+
+    #[test]
+    fn simple_font_differences_encoding_extracts_real_text() {
+        // Subset simple font: codes 1..6 remapped by
+        // /Differences to C r a b fi Euro; code 65 keeps the
+        // WinAnsi base. Byte fallback would extract controls.
+        let content = b"BT /F1 12 Tf <01020304050641> Tj ET";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+               /Resources << /Font << /F1 6 0 R /F2 7 0 R >> >> \
+               /Contents 5 0 R >>"
+                .to_vec(),
+            b"<< >>".to_vec(),
+            stream_obj("", content),
+            b"<< /Type /Font /Subtype /TrueType /BaseFont /Subset \
+               /Encoding << /Type /Encoding \
+               /BaseEncoding /WinAnsiEncoding \
+               /Differences [1 /C /r /a /b /fi /Euro] >> >>"
+                .to_vec(),
+            // Referenced encoding dict with uniXXXX names.
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Other \
+               /Encoding 8 0 R >>"
+                .to_vec(),
+            b"<< /Differences [65 /uni03B1 /u03B2 /Omega.swash] >>".to_vec(),
+        ];
+        let s = scan(&make_pdf(&objects));
+        assert!(
+            s.page_texts[0].contains("Crab\u{fb01}\u{20ac}A"),
+            "Differences remap: {:?}",
+            s.page_texts[0]
+        );
+        // Direct map checks: referenced dict, uni/u forms,
+        // suffix stripping, unknown name keeps base.
+        let mut objs: HashMap<u32, Object> = HashMap::new();
+        objs.insert(
+            8,
+            Object {
+                dict: "<< /Differences [65 /uni03B1 /u03B2 /Omega.swash \
+                       /nosuchglyph] >>"
+                    .into(),
+                stream: None,
+            },
+        );
+        let map = font_encoding_map(
+            "<< /Subtype /Type1 /Encoding 8 0 R >>",
+            &objs,
+        )
+        .unwrap();
+        assert_eq!(map.decode(&[65, 66, 67, 68]), "\u{3b1}\u{3b2}\u{3a9}D");
+        // Named non-WinAnsi base without differences: no map
+        // claimed (byte fallback stays).
+        assert!(font_encoding_map(
+            "<< /Subtype /Type1 /Encoding /MacRomanEncoding >>",
+            &objs
+        )
+        .is_none());
+        assert_eq!(glyph_name_unicode("Eacute").as_deref(), Some("\u{c9}"));
+        assert_eq!(glyph_name_unicode("uni00410042").as_deref(), Some("AB"));
+        assert_eq!(glyph_name_unicode("nosuchglyph"), None);
     }
 
     #[test]
