@@ -979,9 +979,15 @@ impl App {
 // Chrome over crabby-core `file_tools` + `xattr`: tabbed modal in
 // the same visual language as Tags & Rating (padded card, chips,
 // right-aligned action pair), theme-driven so Light/Dark/Glass all
-// render from the same code. Actions run synchronously like
-// archive compress; results land in the dialog body and the status
-// bar, and the listing reloads after anything that changes files.
+// render from the same code. Every action (split / join / secure
+// erase / stamp / verify / write-tags) runs on a worker thread
+// with throttled progress and cooperative cancellation through the
+// core progress callbacks, so a multi-GB split or erase never
+// pauses the window; the dialog shows a progress bar with
+// bytes/files, percent, elapsed and ETA, Esc / Cancel requests
+// cancellation, and tabs/chips/actions are inert while a job runs.
+// Results land in the dialog body and the status bar, and the
+// listing reloads after anything that changes files.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FileToolsTab {
@@ -1002,6 +1008,289 @@ pub(crate) struct FileToolsDlg {
     pub erase_armed: bool,
     /// Body lines for the active tab (plan info / results).
     pub lines: Vec<String>,
+    /// Running worker job, if any. While `Some`, the dialog is
+    /// modal to itself: only cancellation is accepted.
+    pub worker: Option<FileToolsWorker>,
+}
+
+impl FileToolsDlg {
+    pub(crate) fn running(&self) -> bool {
+        self.worker.is_some()
+    }
+}
+
+/// What a worker's progress numbers count, for the progress label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgressUnit {
+    Bytes,
+    Files,
+}
+
+/// A File Tools job executing on its worker thread.
+pub(crate) struct FileToolsWorker {
+    rx: std::sync::mpsc::Receiver<FileToolsMsg>,
+    cancel: std::sync::Arc<AtomicBool>,
+    /// Cancel requested; waiting for the core callback to stop.
+    pub cancelling: bool,
+    pub done: u64,
+    pub total: u64,
+    pub unit: ProgressUnit,
+    pub tab: FileToolsTab,
+    pub started: Instant,
+    last_redraw: Instant,
+}
+
+enum FileToolsMsg {
+    Progress(u64, u64),
+    Done(FileToolsOutcome),
+}
+
+/// Worker result, applied on the UI thread by `poll_file_tools`.
+struct FileToolsOutcome {
+    result: Result<String, String>,
+    /// The job stopped because the user cancelled (partial work
+    /// is described in the summary; never reported as success).
+    cancelled: bool,
+    /// Erase success closes the dialog (the files are gone).
+    close_dialog: bool,
+}
+
+/// One unit of File Tools work, fully owned so it can move to the
+/// worker thread. Built on the UI thread from dialog state.
+enum FileToolsJob {
+    Split {
+        path: PathBuf,
+        part_size: u64,
+    },
+    Join {
+        path: PathBuf,
+    },
+    Erase {
+        paths: Vec<PathBuf>,
+        preset: usize,
+    },
+    Stamp {
+        path: PathBuf,
+    },
+    Verify {
+        path: PathBuf,
+    },
+    WriteTags {
+        paths: Vec<PathBuf>,
+        add: Vec<crabby_core::xattr::FinderTag>,
+    },
+}
+
+impl FileToolsJob {
+    fn tab(&self) -> FileToolsTab {
+        match self {
+            FileToolsJob::Split { .. } => FileToolsTab::Split,
+            FileToolsJob::Join { .. } => FileToolsTab::Join,
+            FileToolsJob::Erase { .. } => FileToolsTab::Erase,
+            _ => FileToolsTab::Attrs,
+        }
+    }
+    fn unit(&self) -> ProgressUnit {
+        match self {
+            FileToolsJob::WriteTags { .. } => ProgressUnit::Files,
+            _ => ProgressUnit::Bytes,
+        }
+    }
+    /// Run the job (worker thread). `progress(done, total)`
+    /// returns false once cancellation is requested; every core
+    /// API here honours it between chunks/files.
+    fn run(self, progress: &mut dyn FnMut(u64, u64) -> bool) -> FileToolsOutcome {
+        let outcome = |result, cancelled, close_dialog| FileToolsOutcome {
+            result,
+            cancelled,
+            close_dialog,
+        };
+        match self {
+            FileToolsJob::Split { path, part_size } => {
+                match crabby_core::file_tools::split_file(
+                    &path,
+                    &crabby_core::file_tools::SplitOptions {
+                        mode: crabby_core::file_tools::SplitMode::BySize(part_size),
+                        ..Default::default()
+                    },
+                    progress,
+                ) {
+                    Ok(r) => outcome(
+                        Ok(format!(
+                            "Split into {} part(s), SHA-256 {}…",
+                            r.parts.len(),
+                            &r.source_sha256_hex[..16]
+                        )),
+                        false,
+                        false,
+                    ),
+                    Err(e) => {
+                        let cancelled = matches!(e, crabby_core::file_tools::ToolError::Cancelled);
+                        outcome(Err(e.to_string()), cancelled, false)
+                    }
+                }
+            }
+            FileToolsJob::Join { path } => {
+                match crabby_core::file_tools::join_file(
+                    &path,
+                    &crabby_core::file_tools::JoinOptions::default(),
+                    progress,
+                ) {
+                    Ok(r) => outcome(
+                        Ok(format!(
+                            "Joined {} part(s) → {} ({}{})",
+                            r.parts_joined,
+                            r.dest
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            i18n::fmt_size(r.size),
+                            if r.hash_verified {
+                                ", hash verified"
+                            } else {
+                                ""
+                            }
+                        )),
+                        false,
+                        false,
+                    ),
+                    Err(e) => {
+                        let cancelled = matches!(e, crabby_core::file_tools::ToolError::Cancelled);
+                        outcome(Err(e.to_string()), cancelled, false)
+                    }
+                }
+            }
+            FileToolsJob::Erase { paths, preset } => {
+                let options = match preset {
+                    1 => crabby_core::file_tools::EraseOptions::dod3(),
+                    2 => crabby_core::file_tools::EraseOptions::seven_pass(),
+                    _ => crabby_core::file_tools::EraseOptions::default(),
+                };
+                let options = crabby_core::file_tools::EraseOptions {
+                    recursive: true,
+                    ..options
+                };
+                match crabby_core::file_tools::secure_erase(&paths, &options, progress) {
+                    Ok(r) => {
+                        let cancelled = r
+                            .files
+                            .iter()
+                            .any(|f| f.error.as_deref() == Some("cancelled"));
+                        let mut summary = r.summary();
+                        if cancelled {
+                            summary.push_str(
+                                ". Cancelled: the file being overwritten was left                                  present, remaining files were not touched.",
+                            );
+                        }
+                        outcome(Ok(summary), cancelled, !cancelled)
+                    }
+                    Err(e) => {
+                        let cancelled = matches!(e, crabby_core::file_tools::ToolError::Cancelled);
+                        outcome(Err(e.to_string()), cancelled, false)
+                    }
+                }
+            }
+            FileToolsJob::Stamp { path } => {
+                let backend = crabby_core::xattr::OsBackend;
+                let opts = crabby_core::xattr::XattrWriteOptions {
+                    allow_quarantine_removal: false,
+                    allow_foreign_apple: true,
+                };
+                match crabby_core::xattr::stamp_checksum_progress(&backend, &path, &opts, progress)
+                {
+                    Ok(hex) => outcome(
+                        Ok(format!("SHA-256 stamped: {}…", &hex[..16])),
+                        false,
+                        false,
+                    ),
+                    Err(e) => {
+                        let cancelled = matches!(e, crabby_core::xattr::XattrError::Cancelled);
+                        outcome(Err(e.to_string()), cancelled, false)
+                    }
+                }
+            }
+            FileToolsJob::Verify { path } => {
+                let backend = crabby_core::xattr::OsBackend;
+                match crabby_core::xattr::verify_checksum_progress(&backend, &path, progress) {
+                    Ok(verdict) => outcome(
+                        Ok(match verdict {
+                            crabby_core::xattr::ChecksumVerdict::Match => {
+                                "SHA-256 stamp matches the file.".to_string()
+                            }
+                            crabby_core::xattr::ChecksumVerdict::Mismatch { .. } => {
+                                "SHA-256 stamp does NOT match — file changed since stamping."
+                                    .to_string()
+                            }
+                            crabby_core::xattr::ChecksumVerdict::NoStamp => {
+                                "No SHA-256 stamp on this file yet.".to_string()
+                            }
+                            crabby_core::xattr::ChecksumVerdict::MalformedStamp(s) => {
+                                format!("Malformed SHA-256 stamp: {s}")
+                            }
+                        }),
+                        false,
+                        false,
+                    ),
+                    Err(e) => {
+                        let cancelled = matches!(e, crabby_core::xattr::XattrError::Cancelled);
+                        outcome(Err(e.to_string()), cancelled, false)
+                    }
+                }
+            }
+            FileToolsJob::WriteTags { paths, add } => {
+                let backend = crabby_core::xattr::OsBackend;
+                let opts = crabby_core::xattr::XattrWriteOptions {
+                    allow_quarantine_removal: false,
+                    allow_foreign_apple: true,
+                };
+                let reports = crabby_core::xattr::batch_edit_tags_progress(
+                    &backend,
+                    &paths,
+                    &add,
+                    &[],
+                    &opts,
+                    progress,
+                );
+                let ok = reports.iter().filter(|r| r.error.is_none()).count();
+                let cancelled = reports
+                    .iter()
+                    .any(|r| r.error.as_deref() == Some("cancelled"));
+                let mut summary = format!("Tags written to {ok}/{} file(s)", reports.len());
+                if cancelled {
+                    summary.push_str(". Cancelled: remaining files were not touched.");
+                }
+                outcome(Ok(summary), cancelled, false)
+            }
+        }
+    }
+}
+
+/// Progress fraction, `None` when the total is unknown/zero
+/// (indeterminate bar) or the file grew past its opening size.
+pub(crate) fn progress_fraction(done: u64, total: u64) -> Option<f32> {
+    if total == 0 {
+        return None;
+    }
+    Some((done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+}
+
+/// Estimated seconds remaining from elapsed time and fraction;
+/// `None` until there is enough signal to say anything honest.
+pub(crate) fn progress_eta_secs(done: u64, total: u64, elapsed_secs: f64) -> Option<u64> {
+    let frac = progress_fraction(done, total)? as f64;
+    if frac < 0.02 || frac >= 1.0 || elapsed_secs < 1.0 {
+        return None;
+    }
+    Some((elapsed_secs * (1.0 - frac) / frac).round() as u64)
+}
+
+/// `m:ss` (or `h:mm:ss`) clock label for elapsed/ETA.
+pub(crate) fn fmt_clock(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
 }
 
 const SPLIT_SIZES: [(&str, u64); 5] = [
@@ -1063,6 +1352,16 @@ impl FileToolsDlg {
 
 impl App {
     pub(crate) fn open_file_tools(&mut self) {
+        // Never replace a dialog whose worker is still running:
+        // its progress/cancel channel lives in the dialog.
+        if self
+            .file_tools
+            .as_ref()
+            .map(|d| d.running())
+            .unwrap_or(false)
+        {
+            return;
+        }
         let paths: Vec<PathBuf> = self
             .selected_entries()
             .iter()
@@ -1092,6 +1391,7 @@ impl App {
             erase_preset: 0,
             erase_armed: false,
             lines: Vec::new(),
+            worker: None,
         });
         self.refresh_file_tools_lines();
         self.focus = Focus::None;
@@ -1099,6 +1399,9 @@ impl App {
 
     fn refresh_file_tools_lines(&mut self) {
         let Some(dlg) = &self.file_tools else { return };
+        if dlg.running() {
+            return;
+        }
         let lines = match dlg.tab {
             FileToolsTab::Split => {
                 let path = &dlg.paths[0];
@@ -1219,8 +1522,172 @@ impl App {
         }
     }
 
+    /// Spawn `job` on a worker thread and attach it to the
+    /// dialog. Progress sends are throttled (1% steps or 100 ms)
+    /// so a fast job cannot flood the UI channel; the cancel flag
+    /// is checked on every core progress callback regardless.
+    fn start_file_tools_job(&mut self, job: FileToolsJob) {
+        let Some(dlg) = &mut self.file_tools else {
+            return;
+        };
+        if dlg.running() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<FileToolsMsg>();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let tab = job.tab();
+        let unit = job.unit();
+        let spawned = std::thread::Builder::new()
+            .name("crabby-file-tools".to_string())
+            .spawn(move || {
+                let mut last_sent = Instant::now() - Duration::from_millis(200);
+                let mut last_pct: i64 = -1;
+                let mut progress = |done: u64, total: u64| -> bool {
+                    if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return false;
+                    }
+                    let pct = progress_fraction(done, total)
+                        .map(|f| (f * 100.0) as i64)
+                        .unwrap_or(-1);
+                    if pct != last_pct || last_sent.elapsed() >= Duration::from_millis(100) {
+                        last_pct = pct;
+                        last_sent = Instant::now();
+                        let _ = tx.send(FileToolsMsg::Progress(done, total));
+                    }
+                    true
+                };
+                // A panicking job must still report: a dead worker
+                // with no Done would leave the dialog spinning.
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    job.run(&mut progress)
+                }))
+                .unwrap_or_else(|_| FileToolsOutcome {
+                    result: Err(i18n::t("tools.worker_failed")),
+                    cancelled: false,
+                    close_dialog: false,
+                });
+                let _ = tx.send(FileToolsMsg::Done(outcome));
+            });
+        match spawned {
+            Ok(_) => {
+                dlg.worker = Some(FileToolsWorker {
+                    rx,
+                    cancel,
+                    cancelling: false,
+                    done: 0,
+                    total: 0,
+                    unit,
+                    tab,
+                    started: Instant::now(),
+                    last_redraw: Instant::now(),
+                });
+                dlg.erase_armed = false;
+            }
+            Err(e) => {
+                dlg.lines = vec![i18n::tf("tools.failed", &[("error", &e.to_string())])];
+            }
+        }
+    }
+
+    /// Request cancellation of the running job (Esc / Cancel).
+    fn cancel_file_tools(&mut self) {
+        if let Some(worker) = self.file_tools.as_mut().and_then(|d| d.worker.as_mut()) {
+            worker
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            worker.cancelling = true;
+        }
+    }
+
+    /// UI-tick entry point (beside `poll_properties` in the main
+    /// loop): drain worker progress, apply the outcome when the
+    /// job finishes. Returns true when a redraw is due — progress
+    /// changed, the job finished, or the elapsed clock ticked.
+    pub(crate) fn poll_file_tools(&mut self) -> bool {
+        let Some(dlg) = &mut self.file_tools else {
+            return false;
+        };
+        let Some(worker) = &mut dlg.worker else {
+            return false;
+        };
+        let mut outcome: Option<FileToolsOutcome> = None;
+        let mut disconnected = false;
+        loop {
+            match worker.rx.try_recv() {
+                Ok(FileToolsMsg::Progress(done, total)) => {
+                    worker.done = done;
+                    worker.total = total;
+                }
+                Ok(FileToolsMsg::Done(o)) => {
+                    outcome = Some(o);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if outcome.is_none() && !disconnected {
+            // Still running: redraw at 4 Hz for the elapsed clock
+            // and the indeterminate bar, not every frame.
+            if worker.last_redraw.elapsed() >= Duration::from_millis(250) {
+                worker.last_redraw = Instant::now();
+                return true;
+            }
+            return false;
+        }
+        let outcome = outcome.unwrap_or_else(|| FileToolsOutcome {
+            result: Err(i18n::t("tools.worker_failed")),
+            cancelled: false,
+            close_dialog: false,
+        });
+        if let Some(dlg) = &mut self.file_tools {
+            dlg.worker = None;
+            dlg.erase_armed = false;
+        }
+        match outcome.result {
+            Ok(summary) => {
+                self.tab().status = if outcome.cancelled {
+                    i18n::tf("tools.cancelled", &[("summary", &summary)])
+                } else {
+                    i18n::tf("tools.done", &[("summary", &summary)])
+                };
+                if outcome.close_dialog {
+                    self.file_tools = None;
+                } else if let Some(dlg) = &mut self.file_tools {
+                    dlg.lines = vec![summary];
+                }
+                self.reload();
+            }
+            Err(error) => {
+                self.tab().status = if outcome.cancelled {
+                    i18n::t("tools.cancelled_plain")
+                } else {
+                    i18n::tf("tools.failed", &[("error", &error)])
+                };
+                if let Some(dlg) = &mut self.file_tools {
+                    dlg.lines = vec![if outcome.cancelled {
+                        i18n::t("tools.cancelled_plain")
+                    } else {
+                        error
+                    }];
+                }
+                // A cancelled split/join cleans its partial output;
+                // reload so the listing matches disk either way.
+                self.reload();
+            }
+        }
+        true
+    }
+
     fn file_tools_action(&mut self) {
         let Some(dlg) = &self.file_tools else { return };
+        if dlg.running() {
+            return;
+        }
         let (tab, paths, split_size, erase_preset, armed) = (
             dlg.tab,
             dlg.paths.clone(),
@@ -1228,46 +1695,14 @@ impl App {
             dlg.erase_preset,
             dlg.erase_armed,
         );
-        let mut progress = |_: u64, _: u64| true;
-        let result: Result<String, String> = match tab {
-            FileToolsTab::Split => crabby_core::file_tools::split_file(
-                &paths[0],
-                &crabby_core::file_tools::SplitOptions {
-                    mode: crabby_core::file_tools::SplitMode::BySize(SPLIT_SIZES[split_size].1),
-                    ..Default::default()
-                },
-                &mut progress,
-            )
-            .map(|r| {
-                format!(
-                    "Split into {} part(s), SHA-256 {}…",
-                    r.parts.len(),
-                    &r.source_sha256_hex[..16]
-                )
-            })
-            .map_err(|e| e.to_string()),
-            FileToolsTab::Join => crabby_core::file_tools::join_file(
-                &paths[0],
-                &crabby_core::file_tools::JoinOptions::default(),
-                &mut progress,
-            )
-            .map(|r| {
-                format!(
-                    "Joined {} part(s) → {} ({}{})",
-                    r.parts_joined,
-                    r.dest
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    i18n::fmt_size(r.size),
-                    if r.hash_verified {
-                        ", hash verified"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .map_err(|e| e.to_string()),
+        let job = match tab {
+            FileToolsTab::Split => FileToolsJob::Split {
+                path: paths[0].clone(),
+                part_size: SPLIT_SIZES[split_size].1,
+            },
+            FileToolsTab::Join => FileToolsJob::Join {
+                path: paths[0].clone(),
+            },
             FileToolsTab::Erase => {
                 if !armed {
                     if let Some(dlg) = &mut self.file_tools {
@@ -1275,64 +1710,27 @@ impl App {
                     }
                     return;
                 }
-                let options = match erase_preset {
-                    1 => crabby_core::file_tools::EraseOptions::dod3(),
-                    2 => crabby_core::file_tools::EraseOptions::seven_pass(),
-                    _ => crabby_core::file_tools::EraseOptions::default(),
-                };
-                let options = crabby_core::file_tools::EraseOptions {
-                    recursive: true,
-                    ..options
-                };
-                crabby_core::file_tools::secure_erase(&paths, &options, &mut progress)
-                    .map(|r| r.summary())
-                    .map_err(|e| e.to_string())
+                FileToolsJob::Erase {
+                    paths,
+                    preset: erase_preset,
+                }
             }
-            FileToolsTab::Attrs => {
-                let backend = crabby_core::xattr::OsBackend;
-                let opts = crabby_core::xattr::XattrWriteOptions {
-                    allow_quarantine_removal: false,
-                    allow_foreign_apple: true,
-                };
-                crabby_core::xattr::stamp_checksum(&backend, &paths[0], &opts)
-                    .map(|hex| format!("SHA-256 stamped: {}…", &hex[..16]))
-                    .map_err(|e| e.to_string())
-            }
+            FileToolsTab::Attrs => FileToolsJob::Stamp {
+                path: paths[0].clone(),
+            },
         };
-        match result {
-            Ok(summary) => {
-                self.tab().status = i18n::tf("tools.done", &[("summary", &summary)]);
-                if tab == FileToolsTab::Erase {
-                    self.file_tools = None;
-                } else if let Some(dlg) = &mut self.file_tools {
-                    dlg.erase_armed = false;
-                    dlg.lines = vec![summary];
-                }
-                self.reload();
-            }
-            Err(error) => {
-                self.tab().status = i18n::tf("tools.failed", &[("error", &error)]);
-                if let Some(dlg) = &mut self.file_tools {
-                    dlg.erase_armed = false;
-                    dlg.lines = vec![error];
-                }
-            }
-        }
+        self.start_file_tools_job(job);
     }
 
     /// Secondary Attrs-tab action: verify the checksum stamp, or
-    /// write sidecar tags onto the file as Finder/xdg tags.
+    /// write sidecar tags onto the file as Finder/xdg tags. Runs
+    /// on the same worker as the primary action.
     fn file_tools_secondary(&mut self) {
         let Some(dlg) = &self.file_tools else { return };
-        if dlg.tab != FileToolsTab::Attrs {
+        if dlg.tab != FileToolsTab::Attrs || dlg.running() {
             return;
         }
         let paths = dlg.paths.clone();
-        let backend = crabby_core::xattr::OsBackend;
-        let opts = crabby_core::xattr::XattrWriteOptions {
-            allow_quarantine_removal: false,
-            allow_foreign_apple: true,
-        };
         // Tags from the sidecar library, written natively so Finder
         // and Dolphin see them too.
         let mut add: Vec<crabby_core::xattr::FinderTag> = Vec::new();
@@ -1348,31 +1746,14 @@ impl App {
                 }
             }
         }
-        let summary = if !add.is_empty() {
-            let reports = crabby_core::xattr::batch_edit_tags(&backend, &paths, &add, &[], &opts);
-            let ok = reports.iter().filter(|r| r.error.is_none()).count();
-            format!("Tags written to {ok}/{} file(s)", reports.len())
+        let job = if !add.is_empty() {
+            FileToolsJob::WriteTags { paths, add }
         } else {
-            match crabby_core::xattr::verify_checksum(&backend, &paths[0]) {
-                Ok(crabby_core::xattr::ChecksumVerdict::Match) => {
-                    "SHA-256 stamp matches the file.".to_string()
-                }
-                Ok(crabby_core::xattr::ChecksumVerdict::Mismatch { .. }) => {
-                    "SHA-256 stamp does NOT match — file changed since stamping.".to_string()
-                }
-                Ok(crabby_core::xattr::ChecksumVerdict::NoStamp) => {
-                    "No SHA-256 stamp on this file yet.".to_string()
-                }
-                Ok(crabby_core::xattr::ChecksumVerdict::MalformedStamp(s)) => {
-                    format!("Malformed SHA-256 stamp: {s}")
-                }
-                Err(e) => e.to_string(),
+            FileToolsJob::Verify {
+                path: paths[0].clone(),
             }
         };
-        self.tab().status = summary.clone();
-        if let Some(dlg) = &mut self.file_tools {
-            dlg.lines = vec![summary];
-        }
+        self.start_file_tools_job(job);
     }
 
     pub(crate) fn draw_file_tools(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
@@ -1417,10 +1798,19 @@ impl App {
             t.text_muted,
         );
         // Tabs as chips.
+        let running = dlg.running();
         for (i, (tab, key)) in FileToolsDlg::tabs().iter().enumerate() {
             let tr = FileToolsDlg::tab_rect(r, i);
             let active = dlg.tab == *tab;
-            p.rounded_rect(tr, 6.0, if active { t.accent } else { t.control });
+            p.rounded_rect(
+                tr,
+                6.0,
+                if active && !running {
+                    t.accent
+                } else {
+                    t.control
+                },
+            );
             if !active {
                 p.border(tr, 6.0, 1.0, t.border);
             }
@@ -1431,7 +1821,13 @@ impl App {
                 tr.center().x - text.width(&text.fit(&label, 13.0, tr.width() - 12.0), 13.0) / 2.0,
                 tr.center().y + 5.0,
                 13.0,
-                if active { t.accent_text } else { t.text },
+                if active && !running {
+                    t.accent_text
+                } else if running {
+                    t.text_muted
+                } else {
+                    t.text
+                },
             );
         }
         // Option chips for Split / Erase.
@@ -1463,7 +1859,15 @@ impl App {
             );
             for (i, (label, active)) in chips.iter().enumerate() {
                 let cr = FileToolsDlg::chip_rect(r, i, chips.len());
-                p.rounded_rect(cr, 6.0, if *active { t.accent } else { t.control });
+                p.rounded_rect(
+                    cr,
+                    6.0,
+                    if *active && !running {
+                        t.accent
+                    } else {
+                        t.control
+                    },
+                );
                 if !active {
                     p.border(cr, 6.0, 1.0, t.border);
                 }
@@ -1473,16 +1877,27 @@ impl App {
                     cr.center().x - text.width(label, 12.5) / 2.0,
                     cr.center().y + 4.5,
                     12.5,
-                    if *active { t.accent_text } else { t.text },
+                    if *active && !running {
+                        t.accent_text
+                    } else if running {
+                        t.text_muted
+                    } else {
+                        t.text
+                    },
                 );
             }
         }
         // Body lines, wrapped by character budget.
         let body_top = if chips.is_empty() { 152.0 } else { 252.0 };
         let mut y = r.top() + body_top;
+        let body_bottom = if running {
+            r.bottom() - 132.0
+        } else {
+            r.bottom() - 84.0
+        };
         for line in &dlg.lines {
             for wrapped in wrap_line(line, 92) {
-                if y > r.bottom() - 84.0 {
+                if y > body_bottom {
                     break;
                 }
                 text.draw(
@@ -1496,30 +1911,131 @@ impl App {
                 y += 21.0;
             }
         }
-        // Buttons.
-        let action_label = i18n::t(match dlg.tab {
-            FileToolsTab::Split => "tools.split_action",
-            FileToolsTab::Join => "tools.join_action",
-            FileToolsTab::Erase => {
-                if dlg.erase_armed {
-                    "tools.erase_confirm"
-                } else {
-                    "tools.erase_action"
+        // Progress bar + label while a worker job runs.
+        if let Some(worker) = &dlg.worker {
+            let bar = Rect::new(r.left() + 24.0, r.bottom() - 104.0, r.width() - 48.0, 10.0);
+            p.rounded_rect(bar, 5.0, t.control);
+            p.border(bar, 5.0, 1.0, t.border);
+            let fill_color = if worker.tab == FileToolsTab::Erase {
+                Color::rgb(220, 38, 38)
+            } else {
+                t.accent
+            };
+            match progress_fraction(worker.done, worker.total) {
+                Some(frac) => {
+                    let fw = (bar.width() - 2.0) * frac;
+                    if fw > 4.0 {
+                        p.rounded_rect(
+                            Rect::new(bar.left() + 1.0, bar.top() + 1.0, fw, bar.height() - 2.0),
+                            4.0,
+                            fill_color,
+                        );
+                    }
+                }
+                None => {
+                    // Indeterminate: a segment sweeping the track,
+                    // driven by elapsed time (poll redraws at 4 Hz).
+                    let seg = bar.width() * 0.28;
+                    let span = (bar.width() - seg).max(1.0);
+                    let phase = (worker.started.elapsed().as_secs_f32() * 0.45) % 2.0;
+                    let offset = if phase < 1.0 {
+                        phase * span
+                    } else {
+                        (2.0 - phase) * span
+                    };
+                    p.rounded_rect(
+                        Rect::new(
+                            bar.left() + offset,
+                            bar.top() + 1.0,
+                            seg,
+                            bar.height() - 2.0,
+                        ),
+                        4.0,
+                        fill_color,
+                    );
                 }
             }
-            FileToolsTab::Attrs => "tools.stamp",
-        });
+            let elapsed = worker.started.elapsed();
+            let mut label = match (worker.unit, progress_fraction(worker.done, worker.total)) {
+                (ProgressUnit::Bytes, Some(frac)) => format!(
+                    "{} / {} · {}%",
+                    i18n::fmt_size(worker.done),
+                    i18n::fmt_size(worker.total),
+                    (frac * 100.0).round() as u32
+                ),
+                (ProgressUnit::Files, Some(frac)) => format!(
+                    "{} / {} · {}%",
+                    worker.done,
+                    worker.total,
+                    (frac * 100.0).round() as u32
+                ),
+                (ProgressUnit::Bytes, None) => i18n::fmt_size(worker.done),
+                (ProgressUnit::Files, None) => format!("{}", worker.done),
+            };
+            let eta = progress_eta_secs(worker.done, worker.total, elapsed.as_secs_f64());
+            label.push_str(" · ");
+            label.push_str(&i18n::tf(
+                "tools.progress_time",
+                &[
+                    ("elapsed", &fmt_clock(elapsed.as_secs())),
+                    (
+                        "eta",
+                        &eta.map(|e| fmt_clock(e)).unwrap_or_else(|| "—".to_string()),
+                    ),
+                ],
+            ));
+            if worker.cancelling {
+                label.push_str(&i18n::t("tools.cancelling"));
+            }
+            text.draw(
+                p,
+                &text.fit(&label, 12.5, r.width() - 48.0),
+                r.left() + 24.0,
+                r.bottom() - 116.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+        // Buttons.
+        let action_label = if let Some(worker) = &dlg.worker {
+            if worker.cancelling {
+                i18n::t("tools.cancelling_plain")
+            } else {
+                match progress_fraction(worker.done, worker.total) {
+                    Some(frac) => format!("{}%", (frac * 100.0).round() as u32),
+                    None => "…".to_string(),
+                }
+            }
+        } else {
+            i18n::t(match dlg.tab {
+                FileToolsTab::Split => "tools.split_action",
+                FileToolsTab::Join => "tools.join_action",
+                FileToolsTab::Erase => {
+                    if dlg.erase_armed {
+                        "tools.erase_confirm"
+                    } else {
+                        "tools.erase_action"
+                    }
+                }
+                FileToolsTab::Attrs => "tools.stamp",
+            })
+        };
         let action = FileToolsDlg::action_rect(r);
-        let danger = dlg.tab == FileToolsTab::Erase && dlg.erase_armed;
+        let danger = dlg.tab == FileToolsTab::Erase && dlg.erase_armed && !running;
         p.rounded_rect(
             action,
             6.0,
-            if danger {
+            if running {
+                t.control
+            } else if danger {
                 Color::rgb(220, 38, 38)
             } else {
                 t.accent
             },
         );
+        if running {
+            p.border(action, 6.0, 1.0, t.border);
+        }
         text.draw(
             p,
             &text.fit(&action_label, 13.5, action.width() - 16.0),
@@ -1527,12 +2043,18 @@ impl App {
                 - text.width(&text.fit(&action_label, 13.5, action.width() - 16.0), 13.5) / 2.0,
             action.center().y + 5.0,
             13.5,
-            t.accent_text,
+            if running { t.text_muted } else { t.accent_text },
         );
         let close = FileToolsDlg::close_rect(r);
         p.rounded_rect(close, 6.0, t.control);
         p.border(close, 6.0, 1.0, t.border);
-        let close_label = i18n::t("common.close");
+        // While running, Close becomes Cancel (the dialog cannot
+        // close out from under its worker).
+        let close_label = i18n::t(if running {
+            "common.cancel"
+        } else {
+            "common.close"
+        });
         text.draw(
             p,
             &close_label,
@@ -1541,7 +2063,7 @@ impl App {
             13.5,
             t.text,
         );
-        if dlg.tab == FileToolsTab::Attrs {
+        if dlg.tab == FileToolsTab::Attrs && !running {
             let secondary = FileToolsDlg::secondary_rect(r);
             p.rounded_rect(secondary, 6.0, t.control);
             p.border(secondary, 6.0, 1.0, t.border);
@@ -1564,6 +2086,19 @@ impl App {
         }
         let r = FileToolsDlg::rect(w, h);
         let pt = Point::new(x, y);
+        if self
+            .file_tools
+            .as_ref()
+            .map(|d| d.running())
+            .unwrap_or(false)
+        {
+            // Only cancellation is accepted while a job runs;
+            // clicks elsewhere (incl. outside) never close it.
+            if FileToolsDlg::close_rect(r).contains(pt) {
+                self.cancel_file_tools();
+            }
+            return true;
+        }
         if FileToolsDlg::action_rect(r).contains(pt) {
             self.file_tools_action();
             return true;
@@ -1613,6 +2148,17 @@ impl App {
     pub(crate) fn file_tools_key(&mut self, key: Key) -> bool {
         if self.file_tools.is_none() {
             return false;
+        }
+        if self
+            .file_tools
+            .as_ref()
+            .map(|d| d.running())
+            .unwrap_or(false)
+        {
+            if key == Key::Escape {
+                self.cancel_file_tools();
+            }
+            return true;
         }
         match key {
             Key::Escape => self.file_tools = None,
@@ -1804,6 +2350,118 @@ mod tests {
         assert_eq!(typeahead_match(&names, "zz", Some(0)), None);
         assert_eq!(typeahead_match(&names, "", Some(0)), None);
         assert_eq!(typeahead_match(&[], "a", None), None);
+    }
+
+    #[test]
+    fn file_tools_progress_math() {
+        assert_eq!(progress_fraction(0, 0), None);
+        assert_eq!(progress_fraction(50, 100), Some(0.5));
+        assert_eq!(
+            progress_fraction(150, 100),
+            Some(1.0),
+            "grew mid-job clamps"
+        );
+        assert_eq!(progress_eta_secs(0, 100, 10.0), None);
+        assert_eq!(progress_eta_secs(1, 100, 10.0), None, "too little signal");
+        assert_eq!(progress_eta_secs(50, 100, 10.0), Some(10));
+        assert_eq!(progress_eta_secs(100, 100, 10.0), None);
+        assert_eq!(fmt_clock(0), "0:00");
+        assert_eq!(fmt_clock(75), "1:15");
+        assert_eq!(fmt_clock(3725), "1:02:05");
+    }
+
+    #[test]
+    fn file_tools_job_cancel_semantics() {
+        // Split cancelled via progress callback: typed cancelled
+        // outcome and core cleanup leaves no parts behind.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-tools-job-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("big.bin");
+        std::fs::write(&src, vec![9u8; 2 * 1024 * 1024]).unwrap();
+        let job = FileToolsJob::Split {
+            path: src.clone(),
+            part_size: 256 * 1024,
+        };
+        let outcome = job.run(&mut |_, _| false);
+        assert!(outcome.cancelled);
+        assert!(outcome.result.is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "big.bin")
+            .collect();
+        assert!(leftovers.is_empty(), "cancelled split left {leftovers:?}");
+        // Stamp cancelled: no stamp written (verify says NoStamp
+        // where xattrs exist; on unsupported backends the stamp
+        // itself errors before hashing, which is also honest).
+        let job = FileToolsJob::Stamp { path: src.clone() };
+        let outcome = job.run(&mut |_, _| false);
+        if crabby_core::xattr::os_backend_support().is_ok() {
+            assert!(outcome.cancelled, "{:?}", outcome.result);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_tools_worker_runs_off_thread_and_polls_to_done() {
+        // End to end through the dialog: start a split job, the
+        // dialog reports running and refuses tab switches, poll
+        // lands the outcome and clears the worker.
+        let dir = std::env::temp_dir().join(format!("crabby-tools-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("movie.bin");
+        std::fs::write(&src, vec![5u8; 1024 * 1024]).unwrap();
+        let mut app = App::new();
+        app.file_tools = Some(FileToolsDlg {
+            paths: vec![src.clone()],
+            tab: FileToolsTab::Split,
+            split_size: 0,
+            erase_preset: 0,
+            erase_armed: false,
+            lines: Vec::new(),
+            worker: None,
+        });
+        app.start_file_tools_job(FileToolsJob::Split {
+            path: src.clone(),
+            part_size: 256 * 1024,
+        });
+        assert!(app.file_tools.as_ref().unwrap().running());
+        // While running: keys other than Esc are inert, clicks do
+        // not close, and a second job cannot start.
+        assert!(app.file_tools_key(Key::Tab));
+        assert_eq!(app.file_tools.as_ref().unwrap().tab, FileToolsTab::Split);
+        assert!(app.file_tools_click(2.0, 2.0, 1280.0, 820.0));
+        assert!(app.file_tools.is_some(), "outside click must not close");
+        let started = Instant::now();
+        while app
+            .file_tools
+            .as_ref()
+            .map(|d| d.running())
+            .unwrap_or(false)
+        {
+            app.poll_file_tools();
+            assert!(started.elapsed() < Duration::from_secs(30), "worker hung");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dlg = app.file_tools.as_ref().expect("dialog stays open");
+        assert!(
+            dlg.lines.iter().any(|l| l.contains("Split into 4 part")),
+            "{:?}",
+            dlg.lines
+        );
+        let parts = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                crabby_core::file_tools::parse_part_name(&e.file_name().to_string_lossy()).is_some()
+            })
+            .count();
+        assert_eq!(parts, 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2052,7 +2710,7 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        "file-tools" | "file-tools-attrs" => {
+        "file-tools" | "file-tools-attrs" | "file-tools-running" => {
             // File Tools dialog over the listing: Split tab (or
             // Attributes) for the first file, seeded with native
             // Finder/xdg tags + a checksum stamp when the
@@ -2086,6 +2744,32 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 );
                 let _ = crabby_core::xattr::stamp_checksum(&backend, &entry.path, &opts);
                 app.open_file_tools();
+                if scene == "file-tools-running" {
+                    // Mid-split worker state: real progress bar,
+                    // percent action, Cancel instead of Close.
+                    // Seeded directly (no thread) so the shot is
+                    // deterministic in every theme.
+                    let (_tx, rx) = std::sync::mpsc::channel::<FileToolsMsg>();
+                    if let Some(dlg) = &mut app.file_tools {
+                        dlg.lines = vec![
+                            "Splitting the selected file into numbered parts                              with a hash manifest."
+                                .to_string(),
+                        ];
+                        dlg.worker = Some(FileToolsWorker {
+                            rx,
+                            cancel: std::sync::Arc::new(AtomicBool::new(false)),
+                            cancelling: false,
+                            done: 62 * 1024 * 1024,
+                            total: 100 * 1024 * 1024,
+                            unit: ProgressUnit::Bytes,
+                            tab: FileToolsTab::Split,
+                            started: Instant::now()
+                                .checked_sub(Duration::from_secs(12))
+                                .unwrap_or_else(Instant::now),
+                            last_redraw: Instant::now(),
+                        });
+                    }
+                }
                 if scene == "file-tools-attrs" {
                     if let Some(dlg) = &mut app.file_tools {
                         dlg.tab = FileToolsTab::Attrs;

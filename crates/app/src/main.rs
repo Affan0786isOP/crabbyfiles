@@ -5801,6 +5801,9 @@ fn main() {
         if app.poll_properties() {
             dirty = true;
         }
+        if app.poll_file_tools() {
+            dirty = true;
+        }
         if app.poll_update() {
             dirty = true;
         }
