@@ -1089,6 +1089,17 @@ app, the testing still owed before the app can be called done.
       installer 206 lib + 17 bin tests, offline.
       Fixture evidence only; see docs/DISTRO_HELPER.md
       "Interrupted-install recovery journal"
+- [x] Journal-wired sandbox execution (2026-12-18,
+      glint): `execute_sandbox_journaled` + helper
+      `--journal PATH` (sandbox-only, strict rc2) create
+      the journal validated/dispatched after preflight
+      (preflight refusal leaves none), save per job
+      start/done/failure, complete at end; pre-existing
+      journal refused with classifier verdict, corrupt
+      refused untouched, mid-run failure records the
+      failed job with partition still pending; installer
+      210 lib + 17 bin tests, offline. Fixture evidence
+      only; real-execution journaling below stays owed
 - [ ] Helper writes the recovery journal during real
       execution + recovery resume proof: journal placement
       (target vs live medium) settled, resume after

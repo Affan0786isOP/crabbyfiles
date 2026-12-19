@@ -312,6 +312,22 @@ right; click an entry to reuse its result.
   `m` to `s`), and dB/dBm/pH log scales. Agent verbs gain
   read-gated `bond` / `convert_compound` / `cubic` /
   `checksum` / `date_add`.
+- `leap8` — Leap-8 depth: Black–Scholes option pricing
+  with Greeks, implied volatility (refusing prices outside
+  the no-arbitrage band), Cox–Ross–Rubinstein binomial
+  trees (European/American), weighted-graph algorithms
+  (Dijkstra/Bellman–Ford/Kruskal/Prim/topological/BFS/DFS/
+  components/Floyd–Warshall), computational geometry
+  (convex hull, point-in-polygon with boundary answer,
+  segment intersection, cubic Bézier, closest pair),
+  coding helpers (canonical Huffman, RLE, strict
+  LEB128/zigzag/base64, FNV/Adler/Fletcher), deterministic
+  u64 Miller–Rabin primality with prime-gap/twin/Goldbach
+  scans, a seeded SplitMix64/xoshiro256** RNG with Monte
+  Carlo estimators (standard error returned), boolean
+  truth tables, and GF(2^8) arithmetic. Agent verbs gain
+  read-gated `option_price` / `next_prime` /
+  `boolean_table` / `hull_area`.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

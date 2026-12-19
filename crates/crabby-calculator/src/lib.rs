@@ -31,6 +31,12 @@
 //! numbers (forward-mode autodiff), modular arithmetic
 //! depth, Diophantine/DP helpers, a simplex LP solver,
 //! fuzzy numbers, exact combinatorics, and string metrics.
+//! Leap-8 adds `leap8`: Black-Scholes/binomial option
+//! pricing with Greeks and implied volatility, weighted
+//! graph algorithms, computational geometry, Huffman/RLE/
+//! LEB128/base64 coding helpers, deterministic u64
+//! primality, a seeded RNG with Monte Carlo estimators,
+//! boolean truth tables, and GF(2^8) arithmetic.
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -44,6 +50,7 @@ pub mod convert;
 pub mod engine;
 pub mod graph;
 pub mod leap7;
+pub mod leap8;
 pub mod numeric;
 pub mod persist;
 pub mod strings;
@@ -146,4 +153,22 @@ pub use leap7::{
     TrapezoidalFuzzy, TriangularFuzzy, MAX_COIN_AMOUNT, MAX_COMBINATORIC_N, MAX_DENOMINATIONS,
     MAX_DP_CAPACITY, MAX_DP_ITEMS, MAX_GRADIENT_DIM, MAX_LP_DIM, MAX_METRIC_CHARS, MAX_MODULUS,
     MAX_MOD_SQRT_PRIME,
+};
+
+pub use leap8::{
+    adler32, base64_decode, base64_encode, bellman_ford, bfs_order, binomial_option, black_scholes,
+    boolean_is_contradiction, boolean_is_tautology, boolean_satisfying_count, boolean_truth_table,
+    boolean_variables, closest_pair, connected_components, convex_hull, dfs_order, dijkstra,
+    dijkstra_path, eval_boolean, fletcher16, floyd_warshall, fnv1a_32, fnv1a_64, gf256_add,
+    gf256_div, gf256_inv, gf256_mul, gf256_poly_eval, gf256_pow, goldbach_partitions,
+    huffman_decode, huffman_encode, implied_volatility, is_armstrong, is_happy, is_prime_u64,
+    kaprekar_iterations, kaprekar_step, kruskal_mst, leb128_decode_u64, leb128_encode_u64,
+    max_prime_gap, monte_carlo_integral, monte_carlo_pi, next_prime, option_intrinsic,
+    point_in_polygon, point_segment_distance, polygon_area_abs, polyline_length, prev_prime,
+    prim_mst_weight, rle_decode, rle_encode, sample_without_replacement, segment_intersection,
+    topological_sort, twin_prime_count, zigzag_decode, zigzag_encode, CubicBezier, Edge,
+    HuffmanEncoded, OptionKind, OptionQuote, Point, PointLocation, SplitMix64, Xoshiro256,
+    MAX_BINOMIAL_STEPS, MAX_BOOLEAN_BYTES, MAX_BOOLEAN_VARS, MAX_CLOSEST_POINTS, MAX_CODING_BYTES,
+    MAX_FLOYD_NODES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_MC_SAMPLES, MAX_POINTS, MAX_PRIME_SCAN,
+    MAX_RLE_OUTPUT,
 };
