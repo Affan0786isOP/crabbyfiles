@@ -1497,6 +1497,14 @@ pub const CHROME_KEYS: &[&str] = &[
     "lockseat_session",
     "events_a11y",
     "gate_kiosk",
+    "recursive_index",
+    "live_dbus",
+    "live_wayland",
+    "control_wasm",
+    "attrs_ipp",
+    "logind_session",
+    "registry_a11y",
+    "ime_kiosk",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1659,6 +1667,14 @@ const EN: &[(&str, &str)] = &[
     ("lockseat_session", "Lock + seats"),
     ("events_a11y", "A11y events"),
     ("gate_kiosk", "Kiosk gate"),
+    ("recursive_index", "Recursive"),
+    ("live_dbus", "D-Bus live"),
+    ("live_wayland", "Wayland live"),
+    ("control_wasm", "WASM control"),
+    ("attrs_ipp", "IPP attrs"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "A11y registry"),
+    ("ime_kiosk", "Kiosk IME"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1835,6 +1851,14 @@ const FR: &[(&str, &str)] = &[
     ("lockseat_session", "Verrou + sièges"),
     ("events_a11y", "Évén. accès"),
     ("gate_kiosk", "Porte kiosque"),
+    ("recursive_index", "Récursive"),
+    ("live_dbus", "D-Bus direct"),
+    ("live_wayland", "Wayland direct"),
+    ("control_wasm", "WASM contrôle"),
+    ("attrs_ipp", "IPP attributs"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "Registre accès"),
+    ("ime_kiosk", "Kiosque IME"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -2008,6 +2032,14 @@ const ES: &[(&str, &str)] = &[
     ("lockseat_session", "Bloqueo + asientos"),
     ("events_a11y", "Eventos acceso"),
     ("gate_kiosk", "Puerta quiosco"),
+    ("recursive_index", "Recursivo"),
+    ("live_dbus", "D-Bus en vivo"),
+    ("live_wayland", "Wayland en vivo"),
+    ("control_wasm", "WASM control"),
+    ("attrs_ipp", "IPP atributos"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "Registro acceso"),
+    ("ime_kiosk", "Quiosco IME"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2182,6 +2214,14 @@ const DE: &[(&str, &str)] = &[
     ("lockseat_session", "Sperre + Sitze"),
     ("events_a11y", "A11y-Ereignisse"),
     ("gate_kiosk", "Kiosk-Gate"),
+    ("recursive_index", "Rekursiv"),
+    ("live_dbus", "D-Bus live"),
+    ("live_wayland", "Wayland live"),
+    ("control_wasm", "WASM-Steuerung"),
+    ("attrs_ipp", "IPP-Attribute"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "A11y-Register"),
+    ("ime_kiosk", "Kiosk-IME"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2330,6 +2370,14 @@ const AR: &[(&str, &str)] = &[
     ("lockseat_session", "قفل ومقاعد"),
     ("events_a11y", "أحداث الوصول"),
     ("gate_kiosk", "بوابة الكشك"),
+    ("recursive_index", "مراقبة متكررة"),
+    ("live_dbus", "D-Bus مباشر"),
+    ("live_wayland", "Wayland مباشر"),
+    ("control_wasm", "تحكم WASM"),
+    ("attrs_ipp", "سمات IPP"),
+    ("logind_session", "Logind"),
+    ("registry_a11y", "سجل الوصول"),
+    ("ime_kiosk", "كشك IME"),
 ];
 
 // ---------- shell accessibility tree ----------

@@ -7,6 +7,72 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host next3-depth legs: recursive inotify/D-Bus live/Wayland live/WASM control/IPP attrs/logind/a11y registry/kiosk IME (2026-12-19)
+- **Fifth depth layer** over the shell-next28/29/30/31/32
+  host legs (new `host_next3` module, all eight next3-depth
+  candidates built, no substitution, no new dependency):
+  recursive inotify (scoped tree scan with depth/dir/file
+  caps and symlink refusal, watch-limit accounting with
+  whole-plan refusal over the limit, real recursive kernel
+  watches via the own-code syscall subset, dir create/delete
+  watch add/remove executed, rename cookie pairing,
+  coalescing, overflow-triggered rescan executed; names
+  counted, never stored); D-Bus live-if-present (session-bus
+  socket connect with timeouts + AUTH EXTERNAL / Hello /
+  GetNameOwner read-only execution when a socket exists,
+  honest unavailable otherwise, the same client executed
+  against a scoped fake bus on a Unix socket, signal
+  delivery queue with backpressure/coalescing and priority
+  retention; unique names/guid counted and redacted, no
+  mutating call); Wayland live-if-present (display socket
+  connect + wl_display.get_registry/sync roundtrip when
+  present, honest unavailable otherwise, the same client
+  executed against a scoped fake compositor, wl_shm pool
+  model with overlap/format/extent refusals, wl_buffer
+  lifecycle state machine, frame callback model);
+  extension runtime depth 4 (typed WASM interpreter depth:
+  i64/f32/f64 ops and conversions, block/loop/if/br control
+  flow, tables + call_indirect with exact type checks and
+  undefined-element traps, memory load/store bounds, fuel
+  accounting per opcode class, audit log 0600; first-party
+  generated modules only by checksum allowlist, third-party
+  and mutated modules refused before any opcode, FNV-1a
+  checksum with no cryptographic claim); IPP depth
+  (Get-Printer-Attributes and Get-Jobs request builders +
+  typed response parsers executed against a scoped fake
+  server on 127.0.0.1 with an ephemeral port, loopback
+  asserted both sides, subscription lease/event/sequence
+  model, job hold/release plan only with confirm-token
+  binding; the encoder refuses mutating ops, no real CUPS
+  contacted, nothing prints/holds/releases/cancels);
+  logind depth (session/seat property fixture model with
+  names counted/redacted and non-allowlisted keys refused,
+  inhibitor delay-lock timing execution in scoped state,
+  idle-hint propagation model, user-switching plan; no
+  power/lock/switch/credential execution); AT-SPI depth
+  (registry/application tree model with role/state/relation
+  allowlists, orphan/duplicate/cycle guards, editable-text
+  lengths model with contents never stored, announcement
+  priority queue with coalescing/expiry/counted drops);
+  kiosk/IME depth (app allowlist enforcement over a scoped
+  registry + process-launch plan with exec-prefix and
+  shell-metacharacter refusals, nothing launched, IME
+  composition state machine with preedit lengths only,
+  gesture sequence verifier with timing windows and replay
+  refusal). Card buttons run the legs (Recursive / D-Bus
+  live / Wayland live / WASM control / IPP attrs / Logind /
+  A11y registry / Kiosk IME, chrome i18n en/es/fr/de/ar);
+  CLI `surfaces hostexec indexer
+  recursive|recursive-counts`, `dbus live`, `wayland live`,
+  `wasm control`, `ipp attrs`, `session logind`,
+  `a11y registry`, `kiosk ime`, `assess <next3-plan>`. Two
+  agent verbs `hostlegs6_state` (sensitive, counts/journal
+  tails only) and `hostlegs6_assess`
+  (host-confirmation-only, plan/assess only; catalog 855
+  to 857, measured from the pin test). No live enforcement
+  beyond the scoped/fixture/loopback/fake-socket execution
+  above is claimed.
+
 ### Shell host next2-depth legs: inotify/D-Bus signals/Wayland xdg/WASM interp/IPP localhost/lock-seat/a11y events/kiosk gate (2026-12-19)
 - **Fourth depth layer** over the shell-next28/29/30/31
   host legs (new `host_next2` module, all eight next2-depth

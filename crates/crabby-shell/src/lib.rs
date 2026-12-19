@@ -17,6 +17,7 @@ pub mod host_deep;
 pub mod host_exec;
 pub mod host_next;
 pub mod host_next2;
+pub mod host_next3;
 pub mod idle_actuators;
 pub mod idle_watcher;
 pub mod layer_taskbar;

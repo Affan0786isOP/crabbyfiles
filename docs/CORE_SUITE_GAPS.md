@@ -2093,6 +2093,55 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host next3-depth legs, chief/shell-next33)
+
+Audit of base d08093ef (shell-next32 next2-depth legs
+landed; remaining depth was recursive inotify, D-Bus
+live-if-present, Wayland live-if-present, WASM
+typed/control/table/memory depth, IPP
+Get-Printer-Attributes/Get-Jobs depth, logind depth,
+AT-SPI registry depth and kiosk/IME depth): all eight
+next3-depth candidates built in the new `host_next3`
+module, no substitution, no new dependency (own-code
+inotify syscall subset and wire subsets keep the
+pure-Rust audited-dep policy), existing panels not
+rebuilt. Executed vs modelled/fixture per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| Recursive inotify | scoped tree scan (depth<=4, dirs<=64, files<=512, symlinked dir refused), watch-limit accounting (whole plan refuses over limit), real recursive kernel watches over the scoped tree (17 kernel events in CLI smoke), newly created subdir watch added from the create event, rm_watch + ignored accounting, rename cookie pairing (3 paired, 0 unpaired), burst coalescing, synthetic-overflow-triggered rescan diff executed; names counted, never stored | real-home-scale recursive watch, watch-limit behaviour against a real user home and fsnotify limits owed |
+| D-Bus live | session-bus address parsing (unix:path only; abstract refused), connect with 750ms timeouts + AUTH EXTERNAL / Hello / GetNameOwner read-only client executed end-to-end against a scoped fake bus on a Unix socket (guid/unique names counted by length, redacted), bounded signal queue backpressure/coalescing/priority retention executed | live session bus absent on this VM (honest unavailable row); real-bus Hello/GetNameOwner and AddMatch signal subscription/delivery owed |
+| Wayland live | display socket path resolution, get_registry+sync roundtrip client executed against a scoped fake compositor (4 globals parsed, callback done), wl_shm pool model (overlap/format/extent/shrink/destroyed refusals), wl_buffer lifecycle machine (early-destroy refused), frame callback model (double-request/backwards-timestamp refused) | live compositor absent on this VM (honest unavailable row); real compositor registry/shm/buffer/frame proof owed |
+| Extension WASM control | typed interpreter depth executed for first-party generated modules only (checksum allowlist): i64=42, f32=3.75, f64=6, block/loop/if/br sum=55, call_indirect via table=22 with exact type check (bad-type type-mismatch, oob undefined-element traps), memory store/load=1235 (oob memory-oob trap), per-class fuel accounting summing to total, audit log 0600; third-party and mutated modules refused pre-opcode | third-party extension execution under sandbox enforcement with cryptographic signature verification owed; FNV-1a checksum, no crypto claim |
+| IPP attrs | Get-Printer-Attributes + Get-Jobs request builders (read-only op allowlist; mutating ops and non-loopback URIs refuse in the encoder) and typed response parsers executed against a scoped fake server on 127.0.0.1 ephemeral, loopback asserted both sides (printer-state/queued counts, 3 job states; text values lengths only), subscription lease/event-allowlist/sequence model, hold/release plan with confirm-token binding | real CUPS/printer proof owed; hold/release/subscription creation are plan/model only, never encoded or sent |
+| Session logind | session/seat fixture property model (allowlisted keys, user/session names counted/redacted, non-allowlisted keys refused), inhibitor delay-lock timing executed in scoped state (delayed inside window, allowed after timeout, dup-held, released after last close), idle-hint propagation (notify once, idle_for, backwards-clock refusal), user-switching plan with seat-shape and lock-screen refusals | real logind inhibitor fds, seat attach, user switching and display-manager lock/unlock owed; no power/lock/switch execution exists |
+| AT-SPI registry | registry/application tree model (6 nodes, relations validated, focused node, role/state/relation allowlists, duplicate/orphan refusals), editable-text lengths model (insert/select/delete/caret, readonly refusal; contents never stored), announcement priority queue (assertive-first drain, coalescing, counted drops, expiry) | real AT-SPI registry/screen-reader proof owed; fixture-executed |
+| Kiosk/IME | allowlist enforcement over the scoped registry + process-launch plan (exec-prefix allowlist, shell-metacharacter/argv-cap refusals; nothing launched), IME composition state machine (compose/candidates/paging/commit/cancel, illegal-transition refusals, preedit lengths only), gesture sequence verifier (timing windows, wrong-order/too-fast/replay refusals) | real kiosk lockdown, live IME engine and physical exit gesture owed |
+
+Safety: scoped dirs only (absolute, no parent
+components, symlinks refused), fixed allowlists,
+caps/timeouts, network limited to the 127.0.0.1
+ephemeral fake IPP server and scoped Unix sockets,
+counts-only journal/agent forms, no credential/unlock/
+power/print/extension-execute verb or CLI op exists
+(asserted in tests). Card buttons run the legs
+(Recursive / D-Bus live / Wayland live / WASM control /
+IPP attrs / Logind / A11y registry / Kiosk IME; chrome
+i18n en/es/fr/de/ar). Agent verbs `hostlegs6_state`
+(sensitive, counts/journal tails) and `hostlegs6_assess`
+(host-confirmation-only, plan/assess only). Catalog 855
+to 857 measured from the pin test. Remaining shell
+backlog: real-host proof of every leg in
+TESTING_BACKLOG (live session-bus subscription and
+read-only calls, compositor registry/shm/buffer/frame,
+CUPS/IPP, logind inhibitor fds/seats/user-switch/
+display-manager lock, AT-SPI registry/screen reader,
+kiosk lockdown + IME engine, extension runtime with
+cryptographic verification, recursive inotify watch at
+real-home scale). No live enforcement beyond the
+scoped/fixture/loopback/fake-socket execution above is
+claimed.
+
 ## Closed 2026-12-19 (Shell host next2-depth legs, chief/shell-next32)
 
 Audit of base cd2f2719 (shell-next31 next-depth legs

@@ -58,7 +58,9 @@
 //!     dbus-props|wayland-proto|wasm-deep|ipp-hardened|
 //!     session-inhibit|a11y-tree|indexer-inotify|dbus-signals|
 //!     wayland-xdg|wasm-interp|ipp-localhost|session-lockseat|
-//!     a11y-events|kiosk-gate (render-only: run that non-destructive
+//!     a11y-events|kiosk-gate|indexer-recursive|dbus-live|
+//!     wayland-live|wasm-control|ipp-attrs|session-logind|
+//!     a11y-registry|kiosk-ime (render-only: run that non-destructive
 //!     host leg in the scoped state dir and show its executed
 //!     rows on the matching card; destructive legs stay
 //!     host-confirmed CLI only)
@@ -12508,6 +12510,26 @@ fn hostexec_card_rows(leg: &str) -> Vec<String> {
         "session-lockseat" => crabby_shell::host_next2::session_lockseat_rows(&dir, now),
         "a11y-events" => crabby_shell::host_next2::a11y_events_rows(&dir, now),
         "kiosk-gate" => crabby_shell::host_next2::kiosk_gate_proof(&dir, now),
+        // Shell-next33 next3-depth legs: scoped/fixture/
+        // loopback-fake-server/fake-socket execution; no
+        // power/print/third-party-code/compositor/session
+        // control, live services read-only if present.
+        "indexer-recursive" => crabby_shell::host_next3::recursive_watch_proof(&dir, now),
+        "dbus-live" => Ok(crabby_shell::host_next3::dbus_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wayland-live" => Ok(crabby_shell::host_next3::wayland_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "wasm-control" => crabby_shell::host_next3::wasm_control_proof(&dir, now),
+        "ipp-attrs" => Ok(crabby_shell::host_next3::ipp_attrs_rows(&dir, now)),
+        "session-logind" => crabby_shell::host_next3::session_logind_rows(&dir, now),
+        "a11y-registry" => crabby_shell::host_next3::a11y_registry_rows(&dir, now),
+        "kiosk-ime" => crabby_shell::host_next3::kiosk_ime_proof(&dir, now),
         _ => Err(format!("unknown host leg {leg}")),
     };
     match result {
@@ -12562,6 +12584,14 @@ fn group_card21(
             || r.starts_with("session-lockseat:")
             || r.starts_with("a11y-events:")
             || r.starts_with("kiosk-gate:")
+            || r.starts_with("inotify-recursive:")
+            || r.starts_with("dbus-live:")
+            || r.starts_with("wayland-live:")
+            || r.starts_with("wasm-control:")
+            || r.starts_with("ipp-attrs:")
+            || r.starts_with("session-logind:")
+            || r.starts_with("a11y-registry:")
+            || r.starts_with("kiosk-ime:")
     }) {
         // Shell-next28 executor result view: real executed
         // rows (scan findings, probe outcomes incl.
@@ -13787,6 +13817,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("probe_ipp").into(),
                 shell.locale.t("hardened_ipp").into(),
                 shell.locale.t("localhost_ipp").into(),
+                shell.locale.t("attrs_ipp").into(),
                 "Supplies plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -13912,6 +13943,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("deep_index").into(),
                 shell.locale.t("watch_index").into(),
                 shell.locale.t("inotify_index").into(),
+                shell.locale.t("recursive_index").into(),
                 "Privacy plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -13927,6 +13959,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("deep_session").into(),
                 shell.locale.t("inhibit_session").into(),
                 shell.locale.t("lockseat_session").into(),
+                shell.locale.t("logind_session").into(),
                 "Lock plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -13942,6 +13975,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("deep_compositor").into(),
                 shell.locale.t("proto_wayland").into(),
                 shell.locale.t("xdg_wayland").into(),
+                shell.locale.t("live_wayland").into(),
                 "Apply plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -13981,6 +14015,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             vec![
                 shell.locale.t("kiosk_proof").into(),
                 shell.locale.t("gate_kiosk").into(),
+                shell.locale.t("ime_kiosk").into(),
                 "Lockdown plan".into(),
                 "Exit plan".into(),
                 shell.locale.t("refresh").into(),
@@ -14009,6 +14044,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("deep_a11y").into(),
                 shell.locale.t("tree_a11y").into(),
                 shell.locale.t("events_a11y").into(),
+                shell.locale.t("registry_a11y").into(),
                 "Conflicts plan".into(),
                 "Contrast plan".into(),
                 shell.locale.t("refresh").into(),
@@ -14026,6 +14062,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("runtime_gate").into(),
                 shell.locale.t("wasm_deep").into(),
                 shell.locale.t("wasm_interp").into(),
+                shell.locale.t("control_wasm").into(),
                 shell.locale.t("refresh").into(),
             ],
             "Verify + sandbox + runtime gate + WASM depth execute; no third-party code runs, deny by default.",
@@ -14040,6 +14077,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 shell.locale.t("probe_dbus").into(),
                 shell.locale.t("props_dbus").into(),
                 shell.locale.t("signals_dbus").into(),
+                shell.locale.t("live_dbus").into(),
                 "Journal plan".into(),
                 shell.locale.t("refresh").into(),
             ],
@@ -17321,6 +17359,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "IPP localhost fake-server roundtrip executed".into();
                                 }
                                 ("print-queue-depth", 4) => {
+                                    shell.printqueue_lines = hostexec_card_rows("ipp-attrs");
+                                    shell.status =
+                                        "IPP attrs/jobs fake-server roundtrip executed".into();
+                                }
+                                ("print-queue-depth", 5) => {
                                     shell.printqueue_lines =
                                         shell.print_queue_depth.plan_rows("supplies-plan", "");
                                     shell.status = "Supplies: modelled levels".into();
@@ -17449,7 +17492,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Deep index executed in scoped demo corpus".into();
                                 }
                                 ("search-provider-depth", 2) => {
-                                    shell.searchproviders_lines = hostexec_card_rows("indexer-watch");
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-watch");
                                     shell.status = "Watcher executed in scoped corpus".into();
                                 }
                                 ("search-provider-depth", 3) => {
@@ -17458,6 +17502,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Inotify watch executed in scoped corpus".into();
                                 }
                                 ("search-provider-depth", 4) => {
+                                    shell.searchproviders_lines =
+                                        hostexec_card_rows("indexer-recursive");
+                                    shell.status =
+                                        "Recursive inotify executed in scoped tree".into();
+                                }
+                                ("search-provider-depth", 5) => {
                                     shell.searchproviders_lines =
                                         shell.search_provider_depth.plan_rows("privacy-plan", "");
                                     shell.status = "Search privacy: queries never logged".into();
@@ -17473,8 +17523,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Session depth executed; plans never execute".into();
                                 }
                                 ("session-power-depth", 2) => {
-                                    shell.sessionpower_lines = hostexec_card_rows("session-inhibit");
-                                    shell.status = "Inhibitor model executed; plans never execute".into();
+                                    shell.sessionpower_lines =
+                                        hostexec_card_rows("session-inhibit");
+                                    shell.status =
+                                        "Inhibitor model executed; plans never execute".into();
                                 }
                                 ("session-power-depth", 3) => {
                                     shell.sessionpower_lines =
@@ -17483,6 +17535,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Lock/seat models executed; plans never execute".into();
                                 }
                                 ("session-power-depth", 4) => {
+                                    shell.sessionpower_lines = hostexec_card_rows("session-logind");
+                                    shell.status =
+                                        "Logind models executed; plans never execute".into();
+                                }
+                                ("session-power-depth", 5) => {
                                     shell.sessionpower_lines =
                                         shell.session_power_depth.plan_rows("lock-plan", "");
                                     shell.status = "Lock: preview only".into();
@@ -17497,13 +17554,19 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 }
                                 ("window-rules-depth", 2) => {
                                     shell.windowrules_lines = hostexec_card_rows("wayland-proto");
-                                    shell.status = "Wayland protocol models executed read-only".into();
+                                    shell.status =
+                                        "Wayland protocol models executed read-only".into();
                                 }
                                 ("window-rules-depth", 3) => {
                                     shell.windowrules_lines = hostexec_card_rows("wayland-xdg");
                                     shell.status = "Wayland xdg models executed read-only".into();
                                 }
                                 ("window-rules-depth", 4) => {
+                                    shell.windowrules_lines = hostexec_card_rows("wayland-live");
+                                    shell.status =
+                                        "Wayland live/fake roundtrip executed read-only".into();
+                                }
+                                ("window-rules-depth", 5) => {
                                     shell.windowrules_lines =
                                         shell.window_rules_depth.plan_rows("apply-plan", "");
                                     shell.status = "Window rules apply: preview only".into();
@@ -17549,11 +17612,17 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         "Kiosk gate + IME models executed; no lockdown".into();
                                 }
                                 ("kiosk-depth", 2) => {
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk-ime");
+                                    shell.status =
+                                        "Kiosk allowlist + IME machine executed; no lockdown"
+                                            .into();
+                                }
+                                ("kiosk-depth", 3) => {
                                     shell.kiosk_lines =
                                         shell.kiosk_assigned_access.plan_rows("lockdown-plan", "");
                                     shell.status = "Kiosk lockdown: preview only".into();
                                 }
-                                ("kiosk-depth", 3) => {
+                                ("kiosk-depth", 4) => {
                                     shell.kiosk_lines =
                                         shell.kiosk_assigned_access.plan_rows("exit-plan", "");
                                     shell.status = "Kiosk exit: admin plan only".into();
@@ -17588,10 +17657,15 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "A11y event model executed; counts only".into();
                                 }
                                 ("accessibility-shortcuts-depth", 3) => {
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("a11y-registry");
+                                    shell.status =
+                                        "A11y registry model executed; counts only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 4) => {
                                     shell.a11yshortcuts_lines = hostexec_card_rows("ime");
                                     shell.status = "Shortcut conflict re-check executed".into();
                                 }
-                                ("accessibility-shortcuts-depth", 4) => {
+                                ("accessibility-shortcuts-depth", 5) => {
                                     shell.a11yshortcuts_lines = shell
                                         .accessibility_shortcuts_depth
                                         .plan_rows("contrast-plan", "");
@@ -17612,12 +17686,18 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 }
                                 ("extension-host-depth", 3) => {
                                     shell.extensions_lines = hostexec_card_rows("wasm-deep");
-                                    shell.status = "WASM depth executed; no third-party code ran".into();
+                                    shell.status =
+                                        "WASM depth executed; no third-party code ran".into();
                                 }
                                 ("extension-host-depth", 4) => {
                                     shell.extensions_lines = hostexec_card_rows("wasm-interp");
                                     shell.status =
                                         "WASM interp executed; first-party modules only".into();
+                                }
+                                ("extension-host-depth", 5) => {
+                                    shell.extensions_lines = hostexec_card_rows("wasm-control");
+                                    shell.status =
+                                        "WASM control executed; first-party modules only".into();
                                 }
                                 ("host-leg-executor-depth", 0) => {
                                     shell.hostlegs_lines = hostexec_card_rows("probes");
@@ -17630,13 +17710,21 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 }
                                 ("host-leg-executor-depth", 2) => {
                                     shell.hostlegs_lines = hostexec_card_rows("dbus-props");
-                                    shell.status = "D-Bus properties fixture executed; counts only".into();
+                                    shell.status =
+                                        "D-Bus properties fixture executed; counts only".into();
                                 }
                                 ("host-leg-executor-depth", 3) => {
                                     shell.hostlegs_lines = hostexec_card_rows("dbus-signals");
-                                    shell.status = "D-Bus signal fixtures executed; counts only".into();
+                                    shell.status =
+                                        "D-Bus signal fixtures executed; counts only".into();
                                 }
                                 ("host-leg-executor-depth", 4) => {
+                                    shell.hostlegs_lines = hostexec_card_rows("dbus-live");
+                                    shell.status =
+                                        "D-Bus live/fake-bus executed read-only; counts only"
+                                            .into();
+                                }
+                                ("host-leg-executor-depth", 5) => {
                                     shell.hostlegs_lines =
                                         shell.host_leg_executor.plan_rows("journal-plan", "");
                                     shell.status = "Executor journal: preview only".into();
@@ -20705,7 +20793,9 @@ fn surfaces_cli(args: &[String]) -> i32 {
         hostexec ipp hardened | hostexec session inhibit | hostexec a11y tree | \
         hostexec indexer inotify|inotify-counts | hostexec dbus signals | hostexec wayland xdg | hostexec wasm interp | \
         hostexec ipp localhost | hostexec session lockseat | hostexec a11y events | hostexec kiosk gate | \
-        hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan|indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan|indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan|indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan>";
+        hostexec indexer recursive|recursive-counts | hostexec dbus live | hostexec wayland live | hostexec wasm control | \
+        hostexec ipp attrs | hostexec session logind | hostexec a11y registry | hostexec kiosk ime | \
+        hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan|indexer-deep-plan|dbus-plan|ipp-plan|ext-runtime-plan|compositor-deep-plan|session-deep-plan|a11y-deep-plan|indexer-watch-plan|dbus-props-plan|wayland-proto-plan|wasm-deep-plan|ipp-hardened-plan|session-inhibit-plan|a11y-tree-plan|indexer-inotify-plan|dbus-signals-plan|wayland-xdg-plan|wasm-interp-plan|ipp-localhost-plan|session-lockseat-plan|a11y-events-plan|kiosk-gate-plan|indexer-recursive-plan|dbus-live-plan|wayland-live-plan|wasm-control-plan|ipp-attrs-plan|session-logind-plan|a11y-registry-plan|kiosk-ime-plan>";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -23231,7 +23321,7 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
         1
     };
     let usage = || -> i32 {
-        eprintln!("surfaces hostexec: usage: hostexec repair scan|execute <token>|reset-plan <module>|reset <module> <token> | probes run | layout export|diff|apply <token>|rollback-plan <backup>|rollback <backup> <token> | perf measure | extensions seed-demo|verify|grant <cap> <token>|revoke-grant <cap> <token>|ledger | guest seed-demo|proof|wipe <token> | session probe | cups probe | indexer seed-demo|build [abs-root]|query <term>|counts | ime probe | compositor probe|deep | kiosk proof | sandbox proof | indexer deep|deep-counts | dbus probe | ipp probe | ext-runtime gate | session deep | a11y deep | indexer watch|watch-counts | dbus props | wayland proto | wasm deep | ipp hardened | session inhibit | a11y tree | indexer inotify|inotify-counts | dbus signals | wayland xdg | wasm interp | ipp localhost | session lockseat | a11y events | kiosk gate | assess <plan>");
+        eprintln!("surfaces hostexec: usage: hostexec repair scan|execute <token>|reset-plan <module>|reset <module> <token> | probes run | layout export|diff|apply <token>|rollback-plan <backup>|rollback <backup> <token> | perf measure | extensions seed-demo|verify|grant <cap> <token>|revoke-grant <cap> <token>|ledger | guest seed-demo|proof|wipe <token> | session probe | cups probe | indexer seed-demo|build [abs-root]|query <term>|counts | ime probe | compositor probe|deep | kiosk proof | sandbox proof | indexer deep|deep-counts | dbus probe | ipp probe | ext-runtime gate | session deep | a11y deep | indexer watch|watch-counts | dbus props | wayland proto | wasm deep | ipp hardened | session inhibit | a11y tree | indexer inotify|inotify-counts | dbus signals | wayland xdg | wasm interp | ipp localhost | session lockseat | a11y events | kiosk gate | indexer recursive|recursive-counts | dbus live | wayland live | wasm control | ipp attrs | session logind | a11y registry | kiosk ime | assess <plan>");
         2
     };
     match args {
@@ -23546,7 +23636,56 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
             Ok(rows) => print(rows),
             Err(e) => fail(e),
         },
-        ["assess", op] => match crabby_shell::host_next2::agent_assess5(op) {
+        // Shell-next33 next3-depth legs (scoped/fixture/loopback/fake-socket).
+        ["indexer", "recursive"] => {
+            match crabby_shell::host_next3::recursive_watch_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "recursive-counts"] => {
+            print(crabby_shell::host_next3::recursive_watch_counts(&dir))
+        }
+        ["dbus", "live"] => print(crabby_shell::host_next3::dbus_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wayland", "live"] => print(crabby_shell::host_next3::wayland_live_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["wasm", "control"] => {
+            match crabby_shell::host_next3::wasm_control_proof(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["ipp", "attrs"] => {
+            print(crabby_shell::host_next3::ipp_attrs_rows(&dir, now))
+        }
+        ["session", "logind"] => {
+            match crabby_shell::host_next3::session_logind_rows(&dir, now) {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            }
+        }
+        ["a11y", "registry"] => match crabby_shell::host_next3::a11y_registry_rows(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["kiosk", "ime"] => match crabby_shell::host_next3::kiosk_ime_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["assess", op] => match crabby_shell::host_next3::agent_assess6(op) {
+            Some(result) => match result {
+                Ok(rows) => print(rows),
+                Err(e) => fail(e),
+            },
+            None => match crabby_shell::host_next2::agent_assess5(op) {
+
             Some(result) => match result {
                 Ok(rows) => print(rows),
                 Err(e) => fail(e),
@@ -23565,6 +23704,7 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
                     Ok(rows) => print(rows),
                     Err(e) => fail(e),
                 },
+            },
             },
             },
         },
@@ -23877,6 +24017,39 @@ fn main() {
                     shell.settings_query = "accessibility-shortcuts-depth".into();
                 }
                 "kiosk-gate" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                // Shell-next33 next3-depth legs.
+                "indexer-recursive" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "dbus-live" => {
+                    shell.hostlegs_lines = rows;
+                    shell.settings_query = "host-leg-executor-depth".into();
+                }
+                "wayland-live" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "wasm-control" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
+                }
+                "ipp-attrs" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "session-logind" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "a11y-registry" => {
+                    shell.a11yshortcuts_lines = rows;
+                    shell.settings_query = "accessibility-shortcuts-depth".into();
+                }
+                "kiosk-ime" => {
                     shell.kiosk_lines = rows;
                     shell.settings_query = "kiosk-depth".into();
                 }

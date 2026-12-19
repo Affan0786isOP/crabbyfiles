@@ -2522,6 +2522,112 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host next3-depth legs recursive-inotify/D-Bus-live/Wayland-live/WASM-control/IPP-attrs/session-logind/a11y-registry/kiosk-IME (2026-12-19, chief/shell-next33)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6, host_next:: 8,
+      host_next2 9, host_next3 10) 141 passed (131 base +
+      10 new shell_next33 tests: recursive scan caps/
+      cookie pairing/coalescing + real scoped-tree kernel
+      events with new-dir watch add/rm_watch/rescan +
+      state 0600; D-Bus fake-bus AUTH/Hello/GetNameOwner
+      roundtrip with redacted name lengths, signal queue
+      backpressure/coalescing/priority, address parsing,
+      honest unavailable; Wayland fake-compositor
+      get_registry+sync roundtrip, shm pool/buffer
+      lifecycle/frame callback refusals, honest
+      unavailable; WASM i64/f32/f64 typed results,
+      block/loop/if/br sum, call_indirect type checks,
+      memory bounds, per-class fuel summing to total,
+      third-party refusal, audit 0600; IPP GPA/Get-Jobs
+      localhost roundtrip, mutating-op encoder refusals,
+      subscription lease/sequence, hold/release plan;
+      logind fixture redaction, inhibitor delay timing,
+      idle-hint propagation, switch plan; AT-SPI registry
+      tree/relations, editable-text lengths, announcement
+      queue; kiosk allowlist/launch plan, IME machine,
+      gesture verifier replay refusal; agent assess6
+      plan-only with every execute-shaped op refused);
+      shell bin 36 passed; crabby-agent shell_apps 11 +
+      catalog_pin 1 passed (catalog pin measured 857 =
+      855 + 2 from the pin test, then updated). CLI smoke
+      in an isolated HOME/scoped state dir only: indexer
+      recursive (17 real kernel events, new-dir watch
+      added, cookie paired, overflow rescan) +
+      recursive-counts, dbus live (fake-bus roundtrip
+      executed, live unavailable: no session bus on this
+      VM, queue coalesced/dropped counts), wayland live
+      (fake-compositor roundtrip, live unavailable: no
+      WAYLAND_DISPLAY, shm/buffer/frame models), wasm
+      control (typed/control/table/memory/fuel outcomes),
+      ipp attrs (127.0.0.1 ephemeral fake server GPA +
+      Get-Jobs, subscription/plan models), session logind
+      (fixture/inhibitor/idle/switch-plan models), a11y
+      registry (tree/text/announcement models), kiosk ime
+      (allowlist/launch-plan/IME/gesture), assess
+      wasm-control-plan and indexer-inotify-plan ok,
+      assess ipp-print/power-off/unlock/wasm-execute
+      exit 1, wasm execute/session switch/kiosk launch/
+      dbus connect/wayland bind exit 2 usage; state/audit/
+      registry/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, the real
+      recursive inotify syscall subset on the scoped
+      tree, scoped fake-bus/fake-compositor Unix sockets,
+      and the 127.0.0.1 ephemeral fake IPP server; what
+      is modelled/fixture: see CORE_SUITE_GAPS
+      shell-next33 table (no session bus/compositor/
+      CUPS/AT-SPI service on this VM, no third-party
+      code, no power/print/compositor/session/kiosk
+      execution). 24 screenshots (hostnext3 recursive/
+      dbus-live/wayland-live/wasm-control/ipp-attrs/
+      session-logind/a11y-registry/kiosk-ime x
+      Light/Dark/Glass, real executor results incl.
+      honest unavailable from isolated HOMEs via
+      CRABBY_HOSTEXEC_CARD) read visually (contact sheet
+      of all 24 + full-size samples; opaque Glass, no
+      overlap/tofu; rows shortened and the recursive trio
+      re-rendered after first reads showed row/button
+      truncation); gallery header == refs == disk ==
+      2508 (2493 ### headings, 15 pre-existing grouped
+      entries untouched, refs/disk sets identical, no
+      duplicate refs; settings TOC 402 -> 426).
+      Pre-existing warnings/failures documented, not
+      chased: dead-code warnings in settings.rs/
+      settings_control_applets.rs/shell_surfaces.rs/
+      host_exec.rs, one unreachable-pattern warning in
+      main.rs, calendar unused-import warnings, and the
+      pre-existing crabby-agent calculator
+      expected-value typo failure (not in the scoped
+      filter). Re-runs disclosed: host_next3 lib tests
+      after first compile (4 failures fixed: Unix socket
+      SUN_LEN path, WASM i32.const LEB bound, rename-pair
+      count assertion), filtered lib suite, bin suite,
+      catalog pin measured then updated, CLI smoke once
+      (shm pool size fixed after), renders in two rounds
+      as above.
+- [ ] Real-host proof: live D-Bus AUTH/Hello/GetNameOwner
+      and AddMatch signal subscription/delivery against a
+      real session bus/login1/a11y bus; Wayland
+      get_registry/sync, wl_shm buffers and frame
+      callbacks against a live compositor; IPP
+      Get-Printer-Attributes/Get-Jobs against a real CUPS
+      with printers/jobs; recursive inotify watch over a
+      real home directory at scale incl. watch-limit
+      handling; extension runtime executing third-party
+      code under sandbox enforcement with cryptographic
+      signature verification; real logind inhibitor fds,
+      seat attach, user switching and display-manager
+      lock/unlock; AT-SPI registry/text/announcements
+      with a real screen reader; kiosk assigned-access
+      lockdown, live IME engine and physical exit
+      gesture; GUI pointer/keyboard interaction with the
+      new card buttons; native-speaker i18n review;
+      high-DPI; Windows/macOS/Linux real-host runs. No
+      live enforcement beyond the scoped/fixture/
+      loopback/fake-socket execution is claimed until
+      then.
 ## Shell host next2-depth legs inotify/D-Bus-signals/Wayland-xdg/WASM-interp/IPP-localhost/session-lockseat/a11y-events/kiosk-gate (2026-12-19, chief/shell-next32)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels 35,
