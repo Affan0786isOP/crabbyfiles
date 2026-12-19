@@ -92,19 +92,31 @@ fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
             if data.get(pos) != Some(&0xFF) {
                 return None;
             }
-            let marker = *data.get(pos + 1)?;
-            if marker == 0xDA || marker == 0xD9 {
+            // Skip 0xFF fill bytes; standalone markers (TEM,
+            // RSTn) carry no length field and must not be
+            // misread as segment headers.
+            let mut marker_at = pos + 1;
+            while data.get(marker_at) == Some(&0xFF) {
+                marker_at += 1;
+            }
+            let marker = *data.get(marker_at)?;
+            if marker == 0xDA || marker == 0xD9 || marker == 0x00 {
                 return None;
             }
-            let len = u16::from_be_bytes([*data.get(pos + 2)?, *data.get(pos + 3)?]) as usize;
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                pos = marker_at + 1;
+                continue;
+            }
+            let len_at = marker_at + 1;
+            let len = u16::from_be_bytes([*data.get(len_at)?, *data.get(len_at + 1)?]) as usize;
             if len < 2 {
                 return None;
             }
-            let segment = data.get(pos + 4..pos + 2 + len)?;
+            let segment = data.get(len_at + 2..len_at + len)?;
             if marker == 0xE1 && segment.starts_with(b"Exif\0\0") {
                 return Some(&segment[6..]);
             }
-            pos += 2 + len;
+            pos = len_at + len;
         }
     }
     if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
@@ -214,10 +226,29 @@ impl<'a> Tiff<'a> {
         if count < 1 {
             return None;
         }
+        // Signed types: a negative value is not a huge
+        // unsigned one (ISO -1 must not report as 4294967295,
+        // orientation -6 must not truncate into a valid tag).
         match ty {
-            1 | 6 => self.data.get(entry + 8).map(|b| *b as u32),
-            3 | 8 => self.u16(entry + 8).map(|v| v as u32),
-            4 | 9 => self.u32(entry + 8),
+            1 => self.data.get(entry + 8).map(|b| *b as u32),
+            6 => self
+                .data
+                .get(entry + 8)
+                .map(|b| *b as i8)
+                .filter(|v| *v >= 0)
+                .map(|v| v as u32),
+            3 => self.u16(entry + 8).map(|v| v as u32),
+            8 => self
+                .u16(entry + 8)
+                .map(|v| v as i16)
+                .filter(|v| *v >= 0)
+                .map(|v| v as u32),
+            4 => self.u32(entry + 8),
+            9 => self
+                .u32(entry + 8)
+                .map(|v| v as i32)
+                .filter(|v| *v >= 0)
+                .map(|v| v as u32),
             _ => None,
         }
     }
@@ -235,19 +266,20 @@ impl<'a> Tiff<'a> {
             let v = match ty {
                 5 => {
                     let (n, d) = (sub.u32(i * 8)?, sub.u32(i * 8 + 4)?);
+                    // x/0 is a missing value, not 0: reporting
+                    // it as 0 fabricates a GPS coordinate /
+                    // exposure the file never stated.
                     if d == 0 {
-                        0.0
-                    } else {
-                        n as f64 / d as f64
+                        return None;
                     }
+                    n as f64 / d as f64
                 }
                 10 => {
                     let (n, d) = (sub.u32(i * 8)? as i32, sub.u32(i * 8 + 4)? as i32);
                     if d == 0 {
-                        0.0
-                    } else {
-                        n as f64 / d as f64
+                        return None;
                     }
+                    n as f64 / d as f64
                 }
                 _ => return None,
             };
@@ -333,10 +365,12 @@ pub fn parse_orientation(data: &[u8]) -> Option<u16> {
     let ifd0 = t.u32(4)? as usize;
     for (tag, ty, count, e) in t.entries(ifd0) {
         if tag == 0x0112 {
+            // Range-check before narrowing: 65542 must not
+            // truncate to orientation 6.
             return t
                 .long(e, ty, count)
-                .map(|v| v as u16)
-                .filter(|v| (1..=8).contains(v));
+                .filter(|v| (1..=8).contains(v))
+                .map(|v| v as u16);
         }
     }
     None
@@ -361,7 +395,14 @@ pub fn orientation_label(v: u16) -> &'static str {
 /// as it should be displayed. Orientations 5-8 swap width/height.
 /// The file itself is never modified. Invalid/1 returns `img`.
 pub fn apply_orientation(img: Image, orientation: u16) -> Image {
-    if !(2..=8).contains(&orientation) || img.width == 0 || img.height == 0 {
+    if !(2..=8).contains(&orientation)
+        || img.width == 0
+        || img.height == 0
+        // Image fields are pub and Image::new only debug-
+        // asserts the match: a mismatched buffer must not
+        // index-panic here.
+        || img.pixels.len() as u64 != img.width as u64 * img.height as u64
+    {
         return img;
     }
     let (w, h) = (img.width as usize, img.height as usize);
@@ -424,11 +465,13 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             ),
             0x0112 => {
                 if let Some(v) = t.long(e, ty, count) {
-                    push(
-                        &mut fields,
-                        "Orientation",
-                        format!("{v} ({})", orientation_label(v as u16)),
-                    );
+                    if (1..=8).contains(&v) {
+                        push(
+                            &mut fields,
+                            "Orientation",
+                            format!("{v} ({})", orientation_label(v as u16)),
+                        );
+                    }
                 }
             }
             0x0131 => push(
@@ -566,33 +609,55 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
     }
     if let Some(ifd) = gps_ifd {
         let (mut lat_ref, mut lon_ref) = (String::new(), String::new());
-        let (mut lat, mut lon, mut alt) = (None, None, None);
+        let (mut lat, mut lon, mut alt, mut alt_ref) = (None, None, None, None);
         for (tag, ty, count, e) in t.entries(ifd) {
             match tag {
                 1 => lat_ref = t.ascii(e, ty, count).unwrap_or_default(),
                 2 => lat = t.rationals(e, ty, count),
                 3 => lon_ref = t.ascii(e, ty, count).unwrap_or_default(),
                 4 => lon = t.rationals(e, ty, count),
+                5 => alt_ref = t.long(e, ty, count),
                 6 => alt = t.rational(e, ty, count),
                 _ => {}
             }
         }
-        let dms = |parts: &[f64], reference: &str| -> Option<f64> {
-            if parts.len() < 3 {
-                return None;
-            }
-            let mut v = parts[0] + parts[1] / 60.0 + parts[2] / 3600.0;
-            if reference.starts_with('S') || reference.starts_with('W') {
-                v = -v;
-            }
-            Some(v)
-        };
+        // Strict DMS: a forged 999-degree latitude, 90
+        // minutes, or a bogus hemisphere ref is not a place;
+        // reporting it as coordinates is a false-ready claim.
+        let dms =
+            |parts: &[f64], reference: &str, limit: f64, pos: char, neg: char| -> Option<f64> {
+                if parts.len() < 3 {
+                    return None;
+                }
+                let (d, m, s) = (parts[0], parts[1], parts[2]);
+                if !(0.0..=limit).contains(&d)
+                    || !(0.0..60.0).contains(&m)
+                    || !(0.0..60.0).contains(&s)
+                    || d + m / 60.0 + s / 3600.0 > limit
+                {
+                    return None;
+                }
+                let reference = reference.trim().trim_matches('\0').trim();
+                let sign = if reference == pos.to_string() {
+                    1.0
+                } else if reference == neg.to_string() {
+                    -1.0
+                } else {
+                    return None;
+                };
+                Some(sign * (d + m / 60.0 + s / 3600.0))
+            };
         if let (Some(lat), Some(lon)) = (lat, lon) {
-            if let (Some(la), Some(lo)) = (dms(&lat, &lat_ref), dms(&lon, &lon_ref)) {
+            if let (Some(la), Some(lo)) = (
+                dms(&lat, &lat_ref, 90.0, 'N', 'S'),
+                dms(&lon, &lon_ref, 180.0, 'E', 'W'),
+            ) {
                 push(&mut fields, "GPS", format!("{la:.6}, {lo:.6}"));
             }
         }
         if let Some(a) = alt {
+            // GPSAltitudeRef 1 = below sea level.
+            let a = if alt_ref == Some(1) { -a.abs() } else { a };
             push(&mut fields, "Altitude", format!("{} m", trim_num(a)));
         }
     }
@@ -766,5 +831,71 @@ mod tests {
         assert_eq!(human_bytes(2048), "2.0 KB");
         assert_eq!(format_name(&[0xFF, 0xD8, 0]), "JPEG");
         assert_eq!(shutter(2.0), "2.0 s");
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    fn tiff_with_orientation(ty: u16, value: u32) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(b"II");
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x0112u16.to_le_bytes());
+        t.extend_from_slice(&ty.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&value.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+
+    #[test]
+    fn orientation_does_not_truncate_into_range() {
+        // 65542 as LONG must not become orientation 6.
+        assert_eq!(parse_orientation(&tiff_with_orientation(4, 65542)), None);
+        assert_eq!(parse_orientation(&tiff_with_orientation(4, 6)), Some(6));
+        // Signed -6 (SLONG) is not a valid orientation either.
+        assert_eq!(
+            parse_orientation(&tiff_with_orientation(9, (-6i32) as u32)),
+            None
+        );
+    }
+
+    #[test]
+    fn apply_orientation_tolerates_mismatched_buffer() {
+        // Image::new pads to geometry, so build the mismatch
+        // through the pub fields like a hostile caller could.
+        let mut img = Image::new(3, 2, vec![1; 6]);
+        img.pixels.truncate(1);
+        let out = apply_orientation(img, 6);
+        assert_eq!(out.pixels, vec![1], "returned unchanged, no panic");
+    }
+
+    #[test]
+    fn gps_forged_coordinates_not_reported() {
+        // Seed EXIF with a valid GPS fix reports it; forge the
+        // latitude degrees to 999 and it must disappear.
+        let seed = crate::hostile::seed_exif_tiff();
+        let fields = parse_exif_fields(&seed);
+        assert!(
+            fields.iter().any(|(l, _)| l == "GPS"),
+            "valid seed GPS reported: {fields:?}"
+        );
+        let mut forged = seed.clone();
+        // Latitude rationals start after shutter rational:
+        // find the 51/1 pair (51,0,0,0, 1,0,0,0) and forge it.
+        let at = forged
+            .windows(8)
+            .position(|w| w == [51, 0, 0, 0, 1, 0, 0, 0])
+            .unwrap();
+        forged[at..at + 4].copy_from_slice(&999u32.to_le_bytes());
+        let fields = parse_exif_fields(&forged);
+        assert!(
+            !fields.iter().any(|(l, _)| l == "GPS"),
+            "999-degree latitude must not report: {fields:?}"
+        );
     }
 }

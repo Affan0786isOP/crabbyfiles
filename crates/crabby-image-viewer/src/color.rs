@@ -107,7 +107,13 @@ fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
         if data.get(pos) != Some(&0xFF) {
             break;
         }
-        let marker = *data.get(pos + 1)?;
+        // Skip 0xFF fill bytes before the marker code.
+        let mut marker_at = pos + 1;
+        while data.get(marker_at) == Some(&0xFF) {
+            marker_at += 1;
+        }
+        let marker = *data.get(marker_at)?;
+        pos = marker_at - 1;
         if marker == 0xDA || marker == 0xD9 {
             break;
         }
@@ -121,6 +127,12 @@ fn jpeg_icc(data: &[u8]) -> Option<Vec<u8>> {
         }
         let segment = data.get(pos + 4..pos + 2 + len)?;
         if marker == 0xE2 && segment.starts_with(b"ICC_PROFILE\0") && segment.len() >= 14 {
+            // Every chunk must agree on the total count; a
+            // later chunk overwriting it could make a partial
+            // or spliced profile look complete.
+            if total != 0 && segment[13] != total {
+                return None;
+            }
             total = segment[13];
             chunks.push((segment[12], &segment[14..]));
         }
@@ -162,6 +174,12 @@ fn webp_iccp(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn tiff_icc(data: &[u8]) -> Option<Vec<u8>> {
+    // The magic check upstream only guarantees 4 bytes; the
+    // IFD offset read below needs 8. (Found by the chunk-4
+    // truncation sweep: a 5-byte "II*\0x" panicked here.)
+    if data.len() < 8 {
+        return None;
+    }
     let le = data.starts_with(b"II");
     let u16v = |b: &[u8]| -> Option<u16> {
         let a: [u8; 2] = b.get(..2)?.try_into().ok()?;
@@ -459,12 +477,16 @@ fn parse_profile(p: &[u8]) -> Option<Profile> {
         return None;
     }
     let declared = u32::from_be_bytes(p[0..4].try_into().ok()?) as usize;
-    if declared > p.len() + 4 || declared < 132 {
+    // The header's own size field must fit the bytes present:
+    // a profile claiming more than was extracted is truncated,
+    // not "close enough" to convert with.
+    if declared > p.len() || declared < 132 {
         return None;
     }
+    let p = &p[..declared];
     let space: [u8; 4] = p[16..20].try_into().ok()?;
     let count = u32::from_be_bytes(p[128..132].try_into().ok()?) as usize;
-    if count > 256 {
+    if count > 256 || 132 + count * 12 > p.len() {
         return None;
     }
     let tag = |sig: &[u8; 4]| -> Option<&[u8]> {
@@ -515,28 +537,34 @@ fn parse_desc(t: &[u8]) -> Option<String> {
         b"desc" => {
             // textDescriptionType: ASCII count at 8, then string.
             let n = u32::from_be_bytes(t.get(8..12)?.try_into().ok()?) as usize;
-            let s = t.get(12..12 + n.saturating_sub(1))?;
-            let s = String::from_utf8_lossy(s)
+            // Cap before allocating: a desc tag can declare
+            // megabytes of "name" the UI would carry whole.
+            let s = t.get(12..12 + n.saturating_sub(1).min(2048))?;
+            let s: String = String::from_utf8_lossy(s)
                 .trim()
                 .trim_matches('\0')
                 .trim()
-                .to_string();
+                .chars()
+                .take(512)
+                .collect();
             (!s.is_empty()).then_some(s)
         }
         b"mluc" => {
             // First record: language/country, length, offset.
             let len = u32::from_be_bytes(t.get(24..28)?.try_into().ok()?) as usize;
             let off = u32::from_be_bytes(t.get(28..32)?.try_into().ok()?) as usize;
-            let raw = t.get(off..off + len)?;
+            let raw = t.get(off..off + len.min(4096))?;
             let units: Vec<u16> = raw
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
-            let s = String::from_utf16_lossy(&units)
+            let s: String = String::from_utf16_lossy(&units)
                 .trim()
                 .trim_matches('\0')
                 .trim()
-                .to_string();
+                .chars()
+                .take(512)
+                .collect();
             (!s.is_empty()).then_some(s)
         }
         _ => None,
@@ -587,15 +615,17 @@ const SRGB_PRIMARIES: [[f64; 3]; 3] = [
 ];
 
 fn is_srgb(profile: &Profile) -> bool {
-    if profile.name.to_ascii_lowercase().contains("srgb") {
-        return true;
-    }
+    // Primaries are authoritative when present: a wide-gamut
+    // profile merely *named* "...sRGB..." (or "Not sRGB")
+    // must still convert, not pass through as if it were
+    // sRGB. The name is only a fallback for profiles with no
+    // matrix tags at all.
     match &profile.primaries {
         Some(p) => p
             .iter()
             .zip(SRGB_PRIMARIES.iter())
             .all(|(a, b)| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 0.01)),
-        None => false,
+        None => profile.name.to_ascii_lowercase().contains("srgb"),
     }
 }
 
@@ -791,7 +821,7 @@ mod tests {
 
     /// Build a minimal matrix/TRC ICC profile with the given
     /// description and primaries, gamma 2.2 TRCs.
-    fn make_profile(name: &str, prim: [[f64; 3]; 3]) -> Vec<u8> {
+    pub(super) fn make_profile(name: &str, prim: [[f64; 3]; 3]) -> Vec<u8> {
         let mut tags: Vec<(&[u8; 4], Vec<u8>)> = Vec::new();
         let mut desc = b"desc".to_vec();
         desc.extend([0; 4]);
@@ -1003,5 +1033,39 @@ mod tests {
         assert_eq!(info.conversion, Conversion::ConvertedToSrgb);
         let (out, _) = apply_color_profile(&qoi, Image::new(1, 1, vec![0xFF80_8080]));
         assert!(((out.pixels[0] >> 16) & 0xFF) > 0x80);
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_name_does_not_override_wide_gamut_primaries() {
+        // Display-P3 primaries with a name containing "sRGB":
+        // primaries are authoritative, so this must convert,
+        // not pass through as if it were sRGB.
+        let p3 = [
+            [0.5151, 0.2412, -0.0011],
+            [0.2919, 0.6922, 0.0419],
+            [0.1572, 0.0666, 0.7841],
+        ];
+        let profile = tests::make_profile("Not sRGB (Display P3)", p3);
+        let parsed = parse_profile(&profile).unwrap();
+        assert!(!is_srgb(&parsed));
+    }
+
+    #[test]
+    fn truncated_profile_declared_size_refused() {
+        let srgb = [
+            [0.4360657, 0.2224885, 0.0139160],
+            [0.3851471, 0.7168732, 0.0970764],
+            [0.1430664, 0.0606079, 0.7140961],
+        ];
+        let mut profile = tests::make_profile("sRGB", srgb);
+        // Claim 4 more bytes than are present.
+        let declared = u32::from_be_bytes(profile[0..4].try_into().unwrap()) + 4;
+        profile[0..4].copy_from_slice(&declared.to_be_bytes());
+        assert!(parse_profile(&profile).is_none());
     }
 }

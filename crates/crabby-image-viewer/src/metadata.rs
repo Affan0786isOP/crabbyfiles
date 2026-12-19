@@ -262,21 +262,33 @@ fn decode_entities(s: &str) -> String {
 /// Inner XML of `<tag ...>...</tag>`, first occurrence.
 fn element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}");
-    let start = xml.find(&open)? + open.len();
-    let after = &xml[start..];
-    // Next char must end the tag name (space, '>' or '/').
-    match after.chars().next() {
-        Some(c) if c.is_whitespace() || c == '>' || c == '/' => {}
-        _ => return None,
-    }
-    let gt = after.find('>')?;
-    if after[..gt].ends_with('/') {
-        return None; // self-closing
-    }
-    let body = &after[gt + 1..];
     let close = format!("</{tag}>");
-    let end = body.find(&close)?;
-    Some(&body[..end])
+    let mut rest = xml;
+    loop {
+        // A lookalike (`<dc:titlex>`) before the real element
+        // must not veto the search, and a self-closing real
+        // element must not hide a later valued one.
+        let start = rest.find(&open)? + open.len();
+        let after = &rest[start..];
+        // Next char must end the tag name (space, '>' or '/').
+        match after.chars().next() {
+            Some(c) if c.is_whitespace() || c == '>' || c == '/' => {}
+            _ => {
+                rest = after;
+                continue;
+            }
+        }
+        let Some(gt) = after.find('>') else {
+            return None;
+        };
+        if after[..gt].ends_with('/') {
+            rest = &after[gt + 1..];
+            continue;
+        }
+        let body = &after[gt + 1..];
+        let end = body.find(&close)?;
+        return Some(&body[..end]);
+    }
 }
 
 /// Text of `<tag>text</tag>` with nested markup stripped.
@@ -311,6 +323,14 @@ fn all_li(xml: &str, tag: &str) -> Vec<String> {
             break;
         };
         let after = &rest[at + 7..];
+        // `<rdf:lix>` is not an li element.
+        match after.chars().next() {
+            Some(c) if c.is_whitespace() || c == '>' || c == '/' => {}
+            _ => {
+                rest = after;
+                continue;
+            }
+        }
         let Some(gt) = after.find('>') else { break };
         if after[..gt].ends_with('/') {
             rest = &after[gt + 1..];
@@ -336,13 +356,32 @@ fn first_li(xml: &str, tag: &str) -> Option<String> {
 
 /// Attribute value `name="..."` or `name='...'`, first match.
 fn attr_value(xml: &str, name: &str) -> Option<String> {
-    let at = xml.find(name)?;
-    let rest = xml[at + name.len()..].trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    let body = &rest[quote.len_utf8()..];
-    let end = body.find(quote)?;
-    clean(&body[..end])
+    // Search past lookalikes (`xmp:RatingExtra=`, the name
+    // mentioned in text) instead of letting the first textual
+    // hit veto a real attribute later in the packet. The name
+    // must start at a word boundary (whitespace, as in a tag).
+    let mut rest = xml;
+    loop {
+        let at = rest.find(name)?;
+        let boundary = at == 0
+            || rest[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        let tail = &rest[at + name.len()..];
+        if boundary {
+            if let Some(v) = tail.trim_start().strip_prefix('=') {
+                let v = v.trim_start();
+                if let Some(quote) = v.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    let body = &v[quote.len_utf8()..];
+                    if let Some(end) = body.find(quote) {
+                        return clean(&body[..end]);
+                    }
+                }
+            }
+        }
+        rest = tail;
+    }
 }
 
 // ------------------------------------------------------------ IPTC-IIM
@@ -520,7 +559,7 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
         match dataset {
             5 => out.headline = Some(text),
             25 => {
-                if out.keywords.len() < MAX_KEYWORDS {
+                if out.keywords.len() < MAX_KEYWORDS && !out.keywords.contains(&text) {
                     out.keywords.push(text);
                 }
             }
@@ -538,12 +577,25 @@ pub fn parse_iim(data: &[u8]) -> IptcMetadata {
 }
 
 fn format_iim_date(text: &str) -> String {
-    // CCYYMMDD -> CCYY-MM-DD when it really looks like one.
+    // CCYYMMDD -> CCYY-MM-DD only for a real calendar date:
+    // 99999999 formatted as 9999-99-99 is a false claim.
     if text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit()) {
-        format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8])
-    } else {
-        text.to_string()
+        let year: u32 = text[0..4].parse().unwrap_or(0);
+        let month: u32 = text[4..6].parse().unwrap_or(0);
+        let day: u32 = text[6..8].parse().unwrap_or(0);
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            2 => 28,
+            _ => 0,
+        };
+        if (1..=days).contains(&day) {
+            return format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8]);
+        }
     }
+    text.to_string()
 }
 
 // ------------------------------------------------------ metadata strip
@@ -593,12 +645,55 @@ fn strip_jpeg(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), St
             .get(marker_at)
             .ok_or("strip metadata: truncated JPEG")?;
         if marker == 0xDA {
-            // Start of scan: entropy data to EOF is image data.
-            out.extend_from_slice(&data[pos..]);
-            break;
+            // Start of scan: copy the SOS header, then entropy
+            // data up to the next real marker (FF 00 is a
+            // stuffed data byte, FF D0-D7 restarts, FF fill
+            // bytes pad). Progressive JPEGs interleave further
+            // segments (and further scans) after entropy data,
+            // and anything after EOI is not image data at all:
+            // copying to EOF verbatim would smuggle appended
+            // or interleaved metadata through a "stripped"
+            // file, so resume the segment walk instead.
+            let len_at = marker_at + 1;
+            let len = u16::from_be_bytes([
+                *data.get(len_at).ok_or("strip metadata: truncated JPEG")?,
+                *data
+                    .get(len_at + 1)
+                    .ok_or("strip metadata: truncated JPEG")?,
+            ]) as usize;
+            if len < 2 || len_at + len > data.len() {
+                return Err("strip metadata: truncated JPEG scan header".into());
+            }
+            let entropy_at = len_at + len;
+            out.extend_from_slice(&data[pos..entropy_at]);
+            let mut i = entropy_at;
+            let end = loop {
+                if i + 1 >= data.len() {
+                    break data.len();
+                }
+                if data[i] == 0xFF {
+                    match data[i + 1] {
+                        0x00 | 0xD0..=0xD7 => i += 2,
+                        0xFF => i += 1, // fill byte
+                        _ => break i,
+                    }
+                } else {
+                    i += 1;
+                }
+            };
+            out.extend_from_slice(&data[entropy_at..end]);
+            if end >= data.len() {
+                break;
+            }
+            pos = end;
+            continue;
         }
         if marker == 0xD9 {
             out.extend_from_slice(&[0xFF, 0xD9]);
+            if marker_at + 1 < data.len() && !removed.iter().any(|r| r == "trailing data after EOI")
+            {
+                removed.push("trailing data after EOI".to_string());
+            }
             break;
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
@@ -663,6 +758,7 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
     let mut out = data[..8].to_vec();
     let mut removed = Vec::new();
     let mut pos = 8usize;
+    let mut first = true;
     loop {
         if pos + 8 > data.len() {
             return Err("strip metadata: truncated PNG".into());
@@ -674,6 +770,17 @@ fn strip_png(data: &[u8], strip_icc: bool) -> Result<(Vec<u8>, StripReport), Str
             .and_then(|v| v.checked_add(len))
             .filter(|&e| e <= data.len())
             .ok_or("strip metadata: truncated PNG chunk")?;
+        // A PNG whose first chunk is not IHDR, or whose CRCs
+        // do not verify, is corrupt: reporting a clean strip
+        // of it would be a false-ready claim.
+        if first && kind != b"IHDR" {
+            return Err("strip metadata: PNG does not start with IHDR".into());
+        }
+        first = false;
+        let stored_crc = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
+        if png_crc32(kind, &data[pos + 8..end - 4]) != stored_crc {
+            return Err("strip metadata: PNG chunk CRC mismatch".into());
+        }
         let label = match kind {
             b"eXIf" => Some("EXIF"),
             b"tEXt" | b"iTXt" | b"zTXt" => Some("text/XMP"),
@@ -985,6 +1092,7 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
     let mut replaced = false;
     let mut inserted = false;
     let mut pos = 8usize;
+    let mut first = true;
     loop {
         if pos + 8 > data.len() {
             return Err("embed XMP: truncated PNG".into());
@@ -996,6 +1104,14 @@ fn embed_png(data: &[u8], packet: &str) -> Result<(Vec<u8>, EmbedReport), String
             .and_then(|v| v.checked_add(len))
             .filter(|&e| e <= data.len())
             .ok_or("embed XMP: truncated PNG chunk")?;
+        if first && kind != b"IHDR" {
+            return Err("embed XMP: PNG does not start with IHDR".into());
+        }
+        first = false;
+        let stored_crc = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
+        if png_crc32(kind, &data[pos + 8..end - 4]) != stored_crc {
+            return Err("embed XMP: PNG chunk CRC mismatch".into());
+        }
         let is_old_xmp =
             kind == b"iTXt" && data[pos + 8..end - 4].starts_with(b"XML:com.adobe.xmp\0");
         if is_old_xmp {
@@ -1261,7 +1377,7 @@ mod tests {
             let mut v = (body.len() as u32).to_be_bytes().to_vec();
             v.extend_from_slice(kind);
             v.extend_from_slice(body);
-            v.extend_from_slice(&[0, 0, 0, 0]);
+            v.extend_from_slice(&png_crc32(kind, body).to_be_bytes());
             v
         };
         let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
@@ -1383,5 +1499,83 @@ mod tests {
             ..Default::default()
         };
         assert!(embed_xmp(&jpeg, &bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    #[test]
+    fn xmp_lookalikes_do_not_veto_real_fields() {
+        let xml = "<x:xmpmeta><dc:titlex>Wrong</dc:titlex>\
+                   <dc:title><rdf:Alt><rdf:li>Right</rdf:li></rdf:Alt></dc:title>\
+                   <rdf:Description xmp:RatingExtra=\"1\" xmp:Rating=\"5\"/></x:xmpmeta>";
+        let meta = parse_xmp(xml);
+        assert_eq!(meta.title.as_deref(), Some("Right"));
+        assert_eq!(meta.rating, Some(5));
+        // rdf:lix is not a keyword.
+        let xml2 = "<dc:subject><rdf:Bag><rdf:lix>no</rdf:lix>\
+                    <rdf:li>yes</rdf:li></rdf:Bag></dc:subject>";
+        assert_eq!(parse_xmp(xml2).keywords, vec!["yes"]);
+    }
+
+    #[test]
+    fn iptc_bad_date_and_duplicate_keywords() {
+        let mut stream = Vec::new();
+        for (dataset, text) in [(55u8, "99999999"), (25, "dusk"), (25, "dusk")] {
+            stream.extend([0x1C, 2, dataset]);
+            stream.extend_from_slice(&(text.len() as u16).to_be_bytes());
+            stream.extend_from_slice(text.as_bytes());
+        }
+        let meta = parse_iim(&stream);
+        assert_eq!(
+            meta.date_created.as_deref(),
+            Some("99999999"),
+            "not reformatted as a date"
+        );
+        assert_eq!(meta.keywords, vec!["dusk"]);
+        // A real leap date formats.
+        let mut stream = Vec::new();
+        stream.extend([0x1C, 2, 55]);
+        stream.extend_from_slice(&8u16.to_be_bytes());
+        stream.extend_from_slice(b"20240229");
+        assert_eq!(
+            parse_iim(&stream).date_created.as_deref(),
+            Some("2024-02-29")
+        );
+    }
+
+    #[test]
+    fn strip_jpeg_drops_appended_and_interleaved_metadata() {
+        // EXIF appended after EOI must not survive a strip.
+        let img = crate::synthetic_photo(1, 16, 12);
+        let mut jpeg = crate::encode_jpeg(&img, 85);
+        jpeg.extend_from_slice(b"Exif\0\0gps-appended-after-eoi");
+        let (clean, report) = strip_metadata(&jpeg, false).unwrap();
+        assert!(
+            !clean.windows(3).any(|w| w == b"gps"),
+            "appended EXIF dropped"
+        );
+        assert!(
+            report.removed.iter().any(|r| r.contains("trailing")),
+            "{report:?}"
+        );
+        // Re-strip is a no-op.
+        let (_, second) = strip_metadata(&clean, false).unwrap();
+        assert!(second.removed.is_empty(), "{second:?}");
+    }
+
+    #[test]
+    fn strip_png_rejects_bad_crc_and_missing_ihdr() {
+        let png = crate::hostile::seed_png(4, 4, true);
+        let mut bad_crc = png.clone();
+        let at = bad_crc.windows(4).position(|w| w == b"tEXt").unwrap_or(20);
+        bad_crc[at + 10] ^= 0xFF;
+        assert!(strip_metadata(&bad_crc, false).is_err());
+        // First chunk not IHDR.
+        let mut no_ihdr = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        no_ihdr.extend_from_slice(&png[8 + 25..]);
+        assert!(strip_metadata(&no_ihdr, false).is_err());
     }
 }

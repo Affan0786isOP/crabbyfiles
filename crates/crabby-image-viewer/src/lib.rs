@@ -26,6 +26,9 @@
 //!   JPEG/PNG/WebP containers.
 //! - [`tools`]: duplicate detection with keeper recommendation,
 //!   batch export and contact sheets (Leap-3 library tools).
+//! - [`hostile`]: strict structural audit (false-ready /
+//!   hostile-input findings per container) plus the seeded
+//!   mutation/truncation corpus harness over every parser.
 //! - [`tiff`]: TIFF/BigTIFF decoding (strips/tiles,
 //!   LZW/PackBits/Deflate/JPEG, predictors 1/2/3,
 //!   palette/gray/RGB/CMYK/YCbCr/CIELAB, every page of
@@ -44,6 +47,7 @@ pub mod exif;
 pub mod filters;
 pub mod formats;
 pub mod gallery;
+pub mod hostile;
 pub mod i18n;
 pub mod jpeg_encode;
 pub mod library;
@@ -84,6 +88,10 @@ pub use formats::{
     is_qoi, is_tga,
 };
 pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
+pub use hostile::{
+    audit_image, byte_mutation_sweep, corpus_sweep, run_parsers, seed_corpus, truncation_sweep,
+    AuditReport, CorpusStats, Finding, ParserOutcomes, Severity,
+};
 pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };
