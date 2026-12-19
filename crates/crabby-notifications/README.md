@@ -63,7 +63,10 @@ duplicate cannot unblock an app), clamps timestamps to
 1970-2100, and skips malformed lines; serialization is capped
 to the same counts the loader accepts, and `save` refuses to
 write a store `load` would reject. Writes are atomic
-(create-new 0600 temp + rename + fsync); `--post` additionally
+(create-new 0600 temp + rename + fsync, symlinked store
+parents refused; load is no-follow/non-blocking regular-file
+only, first focus record wins, unknown source/urgency rows
+are dropped rather than relabelled/escalated); `--post` additionally
 retries on top of a concurrent writer instead of clobbering
 it (optimistic fingerprint check, 3 attempts). Queues are
 capped everywhere: inbox 200, history 500, permissions 512,
@@ -145,9 +148,8 @@ library facade, not a network endpoint.
   racing the final rename can still lose an update
   (last-writer-wins in that narrow window).
 - No sound engine yet, so there are no per-app sound settings.
-- Quiet-hours/schedule clock uses UTC (offset 0) until the
-  suite shares a local-offset helper; the model already
-  accepts a caller-supplied offset (`set_clock_from_unix`),
-  and DST rules are the caller's job.
+- Quiet-hours/schedule clock uses a fixed local UTC offset
+  (env / system `date`, `--offset-min` override); there is no
+  timezone database, so DST transitions are not applied.
 
 See `docs/NOTIFICATIONS.md` for the full design.

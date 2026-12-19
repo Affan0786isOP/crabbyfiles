@@ -217,8 +217,28 @@ impl NotificationServer {
             .iter()
             .any(|a| a.id == action_id);
         if !exists {
-            return Err(format!("notification {id} has no action {action_id:?}"));
+            return Err(format!(
+                "notification {id} has no action {:?}",
+                sanitize_text(action_id, 64, false)
+            ));
         }
+        if self.resident_ids.contains(&id) && action_id != "default" {
+            self.push_signal(OutgoingSignal {
+                member: "ActionInvoked",
+                args: vec![
+                    Value::UInt32(id as u32),
+                    Value::String(action_id.to_string()),
+                ],
+            });
+            self.push_log(format!(
+                "action {:?} invoked on notification {id}",
+                sanitize_text(action_id, 64, false)
+            ));
+            return Ok(()); // resident: stays live, signal only
+        }
+        // Close first: a signal must never claim an action that
+        // the center then refused.
+        self.center.invoke_action(id, action_id, now_unix)?;
         self.push_signal(OutgoingSignal {
             member: "ActionInvoked",
             args: vec![
@@ -230,10 +250,6 @@ impl NotificationServer {
             "action {:?} invoked on notification {id}",
             sanitize_text(action_id, 64, false)
         ));
-        if self.resident_ids.contains(&id) && action_id != "default" {
-            return Ok(()); // resident: stays live, signal only
-        }
-        self.center.invoke_action(id, action_id, now_unix)?;
         self.queue_closed(id, &CloseReason::ActionInvoked(action_id.to_string()));
         Ok(())
     }
@@ -298,6 +314,35 @@ impl NotificationServer {
             Value::Int32(v) => *v,
             _ => return invalid_args("Notify expire_timeout must be int32"),
         };
+        // Wrong-typed consumed hints are InvalidArgs, never
+        // silently defaulted (a string "critical" must not
+        // quietly become normal, nor a byte urgency be dropped).
+        for (key, ok) in [
+            (
+                "urgency",
+                matches!(hint(hints, "urgency"), None | Some(Value::Byte(0..=2))),
+            ),
+            (
+                "category",
+                matches!(hint(hints, "category"), None | Some(Value::String(_))),
+            ),
+            (
+                "desktop-entry",
+                matches!(hint(hints, "desktop-entry"), None | Some(Value::String(_))),
+            ),
+            (
+                "transient",
+                matches!(hint(hints, "transient"), None | Some(Value::Bool(_))),
+            ),
+            (
+                "resident",
+                matches!(hint(hints, "resident"), None | Some(Value::Bool(_))),
+            ),
+        ] {
+            if !ok {
+                return invalid_args(format!("Notify hint {key} has the wrong type"));
+            }
+        }
         let bounded = crate::platform_bridge::bounded;
         let params = DBusNotifyParams {
             app_name: bounded(app_name, 256),
@@ -383,7 +428,12 @@ impl NotificationServer {
                 ),
             };
         }
-        let interface = msg.fields.interface.as_deref().unwrap_or(DBUS_INTERFACE);
+        let Some(interface) = msg.fields.interface.as_deref() else {
+            return Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownMethod",
+                message: "method call has no interface".into(),
+            };
+        };
         let member = msg.fields.member.as_deref().unwrap_or("");
         let args = match msg.body_values() {
             Ok(values) => values,
@@ -402,29 +452,44 @@ impl NotificationServer {
                 }
                 _ => invalid_args("CloseNotification takes one uint32 id"),
             },
-            (DBUS_INTERFACE, "GetCapabilities") => Reply::Return(vec![Value::array(
-                "s",
-                dbus_capabilities()
-                    .into_iter()
-                    .map(|c| Value::String(c.to_string()))
-                    .collect(),
-            )]),
-            (DBUS_INTERFACE, "GetServerInformation") => Reply::Return(vec![
+            (DBUS_INTERFACE, "GetCapabilities") if args.is_empty() => {
+                Reply::Return(vec![Value::array(
+                    "s",
+                    dbus_capabilities()
+                        .into_iter()
+                        .map(|c| Value::String(c.to_string()))
+                        .collect(),
+                )])
+            }
+            (DBUS_INTERFACE, "GetServerInformation") if args.is_empty() => Reply::Return(vec![
                 Value::String(SERVER_NAME.into()),
                 Value::String(SERVER_VENDOR.into()),
                 Value::String(SERVER_VERSION.into()),
                 Value::String(SPEC_VERSION.into()),
             ]),
-            ("org.freedesktop.DBus.Introspectable", "Introspect") => {
+            ("org.freedesktop.DBus.Introspectable", "Introspect") if args.is_empty() => {
                 Reply::Return(vec![Value::String(INTROSPECTION_XML.into())])
             }
-            ("org.freedesktop.DBus.Properties", "GetAll") => {
+            ("org.freedesktop.DBus.Properties", "GetAll")
+                if matches!(args.as_slice(), [Value::String(_)]) =>
+            {
                 Reply::Return(vec![Value::dict("s", "v", vec![])])
             }
-            ("org.freedesktop.DBus.Properties", "Get") => Reply::Error {
-                name: "org.freedesktop.DBus.Error.InvalidArgs",
-                message: "org.freedesktop.Notifications has no properties".into(),
-            },
+            ("org.freedesktop.DBus.Properties", "Get")
+                if matches!(args.as_slice(), [Value::String(_), Value::String(_)]) =>
+            {
+                Reply::Error {
+                    name: "org.freedesktop.DBus.Error.InvalidArgs",
+                    message: "org.freedesktop.Notifications has no properties".into(),
+                }
+            }
+            (DBUS_INTERFACE, "GetCapabilities")
+            | (DBUS_INTERFACE, "GetServerInformation")
+            | ("org.freedesktop.DBus.Introspectable", "Introspect")
+            | ("org.freedesktop.DBus.Properties", "GetAll")
+            | ("org.freedesktop.DBus.Properties", "Get") => {
+                invalid_args("wrong number or type of arguments")
+            }
             _ => Reply::Error {
                 name: "org.freedesktop.DBus.Error.UnknownMethod",
                 message: format!(
@@ -719,6 +784,57 @@ mod tests {
         assert!(
             server.center.get(1).is_none(),
             "default closes even resident"
+        );
+    }
+
+    #[test]
+    fn depth_strict_args_and_wrong_typed_hints() {
+        let mut server = NotificationServer::default();
+        // Extra args on no-arg methods are InvalidArgs, not success.
+        assert!(matches!(
+            server.handle_message(&call("GetCapabilities", vec![Value::String("x".into())]), 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        ));
+        assert!(matches!(
+            server.handle_message(&call("GetServerInformation", vec![Value::UInt32(1)]), 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.InvalidArgs",
+                ..
+            }
+        ));
+        // Wrong-typed urgency hint is refused, not silently defaulted.
+        let reply = server.handle_message(
+            &call(
+                "Notify",
+                notify_args(
+                    vec![],
+                    vec![hint_pair("urgency", Value::String("critical".into()))],
+                ),
+            ),
+            1000,
+        );
+        assert!(
+            matches!(
+                reply,
+                Reply::Error {
+                    name: "org.freedesktop.DBus.Error.InvalidArgs",
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        assert!(server.center.items().is_empty());
+        // Huge action id in error is bounded/sanitized.
+        let err = server
+            .invoke_action(1, &format!("x\u{1b}{}", "y".repeat(100_000)), 1000)
+            .unwrap_err();
+        assert!(
+            err.chars().count() <= 160 && !err.chars().any(|c| c.is_control()),
+            "{}",
+            err.len()
         );
     }
 

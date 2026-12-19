@@ -468,6 +468,16 @@ impl App {
             }
             "app-toggle" => {
                 // a = app_id (no colons), b = field
+                if !matches!(b, "allowed" | "banners" | "allow_in_focus" | "keep_history") {
+                    self.status = format!("Unknown permission field {b}.");
+                    return;
+                }
+                if self.center.permission(a).is_none()
+                    && self.center.permissions.len() >= crabby_notifications::model::MAX_PERMISSIONS
+                {
+                    self.status = "Permission table is full; cannot add that app.".into();
+                    return;
+                }
                 let app_name = self
                     .center
                     .permission(a)

@@ -30,6 +30,10 @@ fn esc(s: &str) -> String {
         .replace('\t', "\\t")
         .replace('\n', "\\n")
         .replace('\r', "\\r")
+        // Action lists are comma-joined id=label pairs; escape
+        // the separators so a label cannot inject phantom actions.
+        .replace(',', "\\,")
+        .replace('=', "\\=")
 }
 
 /// Unescape at most `max_chars` output characters, so a hostile
@@ -86,6 +90,52 @@ fn reason_tag(r: &CloseReason) -> String {
         CloseReason::Replaced => "replaced".into(),
         CloseReason::ActionInvoked(id) => format!("action:{}", esc(id)),
         CloseReason::Suppressed(why) => format!("suppressed:{}", esc(why)),
+    }
+}
+
+/// Split on unescaped `sep` (backslash escapes the next char),
+/// so escaped separators inside a field do not split it.
+fn split_escaped(s: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == sep {
+            out.push(&s[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+fn split_once_escaped(s: &str, sep: char) -> Option<(&str, &str)> {
+    let parts = split_escaped(s, sep);
+    if parts.len() < 2 {
+        return None;
+    }
+    let first = parts[0];
+    Some((first, &s[first.len() + sep.len_utf8()..]))
+}
+
+fn parse_source(s: &str) -> Option<Source> {
+    match s {
+        "local" => Some(Source::Local),
+        "dbus" => Some(Source::DBus),
+        "windows" => Some(Source::WindowsToast),
+        "macos" => Some(Source::MacToast),
+        "demo" => Some(Source::Demo),
+        _ => None,
+    }
+}
+fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
     }
 }
 
@@ -213,6 +263,7 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     let mut focus = FocusMode::Off;
     let mut quiet = QuietHours::default();
     let mut schedules = ScheduleSet::new();
+    let mut seen_focus = false;
     for line in lines {
         if line.len() > MAX_STORE_LINE_BYTES {
             continue; // hostile/corrupt line: skip, never split it
@@ -220,15 +271,27 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
         // Bounded field count: legit lines have at most 15.
         let f: Vec<&str> = line.split('\t').take(20).collect();
         match f.first().copied() {
-            Some("focus") if f.len() >= 5 => {
-                focus = FocusMode::parse(f[1]).unwrap_or(FocusMode::Off);
-                quiet = QuietHours {
-                    start_min: f[2].parse::<u16>().unwrap_or(22 * 60) % 1440,
-                    end_min: f[3].parse::<u16>().unwrap_or(7 * 60) % 1440,
-                    enabled: f[4] == "1",
-                };
+            Some("focus") if f.len() == 5 && !seen_focus => {
+                // First focus line wins; a later duplicate must
+                // not turn DND off. Malformed rows are skipped.
+                if let (Some(mode), Ok(start), Ok(end), Some(enabled)) = (
+                    FocusMode::parse(f[1]),
+                    f[2].parse::<u16>(),
+                    f[3].parse::<u16>(),
+                    parse_bool(f[4]),
+                ) {
+                    if start < 1440 && end < 1440 {
+                        seen_focus = true;
+                        focus = mode;
+                        quiet = QuietHours {
+                            start_min: start,
+                            end_min: end,
+                            enabled,
+                        };
+                    }
+                }
             }
-            Some("schedule") if f.len() >= 7 => {
+            Some("schedule") if f.len() == 7 => {
                 // Invalid rows (bad mode/days/times, duplicate
                 // name, over cap) are skipped, never fatal,
                 // like every other malformed line.
@@ -240,14 +303,14 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     let mut schedule =
                         FocusSchedule::new(unesc_bounded(f[1], 256), mode, days, start, end)
                             .ok()?;
-                    schedule.enabled = f[6] == "1";
+                    schedule.enabled = parse_bool(f[6])?;
                     Some(schedule)
                 })();
                 if let Some(schedule) = parsed {
                     let _ = schedules.add(schedule);
                 }
             }
-            Some("app") if f.len() >= 7 && permissions.len() < MAX_PERMISSIONS => {
+            Some("app") if f.len() == 7 && permissions.len() < MAX_PERMISSIONS => {
                 let app_id = sanitize_text(&unesc_bounded(f[1], 512), 128, false);
                 // Empty/duplicate permission rows are dropped: a
                 // later duplicate must not shadow the stored
@@ -259,23 +322,32 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                 {
                     continue;
                 }
+                let (Some(allowed), Some(banners), Some(allow_in_focus), Some(keep_history)) = (
+                    parse_bool(f[3]),
+                    parse_bool(f[4]),
+                    parse_bool(f[5]),
+                    parse_bool(f[6]),
+                ) else {
+                    continue;
+                };
                 permissions.push(AppPermission {
                     app_id,
                     app_name: sanitize_text(&unesc_bounded(f[2], 256), 60, false),
-                    allowed: f[3] == "1",
-                    banners: f[4] == "1",
-                    allow_in_focus: f[5] == "1",
-                    keep_history: f[6] == "1",
+                    allowed,
+                    banners,
+                    allow_in_focus,
+                    keep_history,
                 })
             }
-            Some("item") if f.len() >= 15 && items.len() < DEFAULT_MAX_ITEMS => {
+            Some("item") if f.len() == 15 && items.len() < DEFAULT_MAX_ITEMS => {
                 let actions = if f[9].is_empty() {
                     Vec::new()
                 } else {
-                    f[9].split(',')
+                    split_escaped(f[9], ',')
+                        .into_iter()
                         .take(32)
                         .filter_map(|pair| {
-                            let (id, label) = pair.split_once('=')?;
+                            let (id, label) = split_once_escaped(pair, '=')?;
                             Some(NotificationAction::new(
                                 sanitize_text(&unesc_bounded(id, 256), 64, false),
                                 sanitize_text(&unesc_bounded(label, 256), 40, false),
@@ -291,13 +363,30 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                     {
                         continue;
                     }
+                    let (Ok(urgency_byte), Some(source), Some(read), Some(created)) = (
+                        f[6].parse::<u8>(),
+                        parse_source(f[14]),
+                        parse_bool(f[12]),
+                        parse_ts(f[10]),
+                    ) else {
+                        continue;
+                    };
+                    if urgency_byte > 2
+                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
+                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
+                            .is_empty()
+                        || (!f[11].is_empty() && parse_ts(f[11]).is_none())
+                        || (!f[13].is_empty() && parse_ts(f[13]).is_none())
+                    {
+                        continue;
+                    }
                     items.push(Notification {
                         id,
                         app_id: sanitize_text(&unesc_bounded(f[2], 512), 128, false),
                         app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
                         title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
                         body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
-                        urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
+                        urgency: Urgency::from_dbus_byte(urgency_byte),
                         category: parse_opt(f[7])
                             .map(|v| sanitize_text(&v, 128, false))
                             .filter(|v| !v.is_empty()),
@@ -305,17 +394,35 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                             .map(|v| sanitize_text(&v, 128, false))
                             .filter(|v| !v.is_empty()),
                         actions,
-                        created_unix: parse_ts(f[10]).unwrap_or(0),
+                        created_unix: created,
                         expires_unix: parse_ts(f[11]),
-                        read: f[12] == "1",
+                        read,
                         snoozed_until_unix: parse_ts(f[13]),
-                        source: Source::from_tag(f[14]),
+                        source,
                     });
                 }
             }
-            Some("hist") if f.len() >= 11 && history.len() < DEFAULT_MAX_HISTORY => {
+            Some("hist") if f.len() == 11 && history.len() < DEFAULT_MAX_HISTORY => {
                 if let Ok(id) = f[1].parse::<u64>() {
-                    if id == 0 || id > MAX_NOTIFICATION_ID {
+                    if id == 0
+                        || id > MAX_NOTIFICATION_ID
+                        || history.iter().any(|h: &HistoryEntry| h.id == id)
+                    {
+                        continue;
+                    }
+                    let (Ok(urgency_byte), Some(source), Some(created), Some(closed)) = (
+                        f[6].parse::<u8>(),
+                        parse_source(f[10]),
+                        parse_ts(f[7]),
+                        parse_ts(f[8]),
+                    ) else {
+                        continue;
+                    };
+                    if urgency_byte > 2
+                        || sanitize_text(&unesc_bounded(f[2], 512), 128, false).is_empty()
+                        || sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false)
+                            .is_empty()
+                    {
                         continue;
                     }
                     history.push(HistoryEntry {
@@ -324,11 +431,11 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
                         app_name: sanitize_text(&unesc_bounded(f[3], 256), 60, false),
                         title: sanitize_text(&unesc_bounded(f[4], 1024), MAX_TITLE_CHARS, false),
                         body: sanitize_text(&unesc_bounded(f[5], 8192), MAX_BODY_CHARS, true),
-                        urgency: Urgency::from_dbus_byte(f[6].parse().unwrap_or(1)),
-                        created_unix: parse_ts(f[7]).unwrap_or(0),
-                        closed_unix: parse_ts(f[8]).unwrap_or(0),
+                        urgency: Urgency::from_dbus_byte(urgency_byte),
+                        created_unix: created,
+                        closed_unix: closed,
                         reason: parse_reason(f[9]),
-                        source: Source::from_tag(f[10]),
+                        source,
                     });
                 }
             }
@@ -341,11 +448,58 @@ pub fn deserialize(text: &str) -> Result<Center, String> {
     Ok(center)
 }
 
+/// Every existing component of `parent` must be a plain
+/// directory (macOS canonical /tmp, /var, /etc links exempt),
+/// so temp+rename cannot be redirected through a symlink.
+fn check_parent_components(parent: &Path) -> Result<(), String> {
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && std::fs::read_link(&cur)
+                    .map(|t| {
+                        matches!(
+                            t.to_str(),
+                            Some("private/tmp" | "private/var" | "private/etc")
+                        )
+                    })
+                    .unwrap_or(false);
+            if exempt {
+                continue;
+            }
+            return Err(format!(
+                "store directory component is a symlink: {}",
+                cur.display()
+            ));
+        }
+        if !md.is_dir() {
+            return Err(format!(
+                "store directory component is not a directory: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn save(center: &Center, path: &Path) -> Result<(), String> {
     use std::io::Write;
     // Never write a store `load` would refuse, and never
     // clobber the existing store with one: check before any
     // temp file is created.
+    if center.items().len() > DEFAULT_MAX_ITEMS
+        || center.history().len() > DEFAULT_MAX_HISTORY
+        || center.permissions.len() > MAX_PERMISSIONS
+        || center.schedules.len() > 16
+    {
+        return Err(
+            "center exceeds store format caps; refusing to save with silent truncation".into(),
+        );
+    }
     let text = serialize(center);
     if text.len() as u64 > MAX_STORE_BYTES {
         return Err(format!(
@@ -357,6 +511,12 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
     // symlink at a predictable .tmp path cannot redirect the
     // write; rename replaces the store path itself.
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        check_parent_components(parent)?;
+    }
     let stem = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -388,8 +548,10 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(format!("write {}: {e}", tmp.display()));
                 }
-                std::fs::rename(&tmp, path)
-                    .map_err(|e| format!("rename to {}: {e}", path.display()))?;
+                std::fs::rename(&tmp, path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("rename to {}: {e}", path.display())
+                })?;
                 #[cfg(unix)]
                 if let Some(dir) = parent {
                     if let Ok(d) = std::fs::File::open(dir) {
@@ -410,7 +572,37 @@ pub fn save(center: &Center, path: &Path) -> Result<(), String> {
 
 pub fn load(path: &Path) -> Result<Center, String> {
     use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        check_parent_components(parent)?;
+    }
+    // No-follow/non-blocking: a symlinked store is not read
+    // through and a fifo refuses instead of blocking.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_STORE_BYTES {
+        return Err(format!(
+            "store {} exceeds {MAX_STORE_BYTES} byte cap",
+            path.display()
+        ));
+    }
     let mut text = String::new();
     file.take(MAX_STORE_BYTES + 1)
         .read_to_string(&mut text)
@@ -517,7 +709,7 @@ mod tests {
              app\t\tNo Id\t1\t1\t1\t1\n\
              item\t0\tapp\tApp\tZero id\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
              item\t4294967296\tapp\tApp\tHuge id\tbody\t1\t\t\t\t{NOW}\t\t0\t\tlocal\n\
-             item\t7\tapp\tApp\t{big}\t{big}\t9\t\t\t\t-999999999999\t999999999999\t0\t\tlocal\n\
+             item\t7\tapp\tApp\t{big}\t{big}\t2\t\t\t\t-999999999999\t999999999999\t0\t\tlocal\n\
              hist\t8\tapp\tApp\tOld\t{big}\t1\t-5\t999999999999\taction:{big}\tlocal\n"
         );
         let c = deserialize(&text).unwrap();
@@ -564,6 +756,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn depth_duplicate_focus_unknown_source_and_symlinks_fail_closed() {
+        // Later duplicate focus line must not turn DND off.
+        let text = format!("{HEADER}\nfocus\tdnd\t1320\t420\t1\nfocus\toff\t1320\t420\t0\n");
+        assert_eq!(deserialize(&text).unwrap().focus, FocusMode::DoNotDisturb);
+        // Unknown source provenance is dropped, never relabelled Local;
+        // empty history rows are dropped too.
+        let text = format!("{HEADER}\nitem\t1\tapp\tApp\tHi\tbody\t9\t\t\t\t{NOW}\t\t0\t\tevil-source\nhist\t2\t\t\t\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tOld\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\nhist\t2\tapp\tApp\tDup\tbody\t1\t{NOW}\t{NOW}\tdismissed\tlocal\n");
+        let c = deserialize(&text).unwrap();
+        assert!(c.items().is_empty(), "{:?}", c.items());
+        assert_eq!(c.history().len(), 1);
+        #[cfg(unix)]
+        {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-notify-depth-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("real")).unwrap();
+            let store = dir.join("real/notifications.crabby");
+            save(&Center::default(), &store).unwrap();
+            let link = dir.join("link.crabby");
+            std::os::unix::fs::symlink(&store, &link).unwrap();
+            assert!(
+                load(&link).is_err(),
+                "symlinked store must not be read through"
+            );
+            std::os::unix::fs::symlink(dir.join("real"), dir.join("linkdir")).unwrap();
+            assert!(save(&Center::default(), &dir.join("linkdir/other.crabby")).is_err());
+            assert!(!dir.join("real/other.crabby").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn depth_action_separators_roundtrip_and_save_refuses_truncation() {
+        let mut c = Center::default();
+        c.post(
+            NewNotification::new("mail", "Mail", "Hi", "b").action("a,b", "x=y,z=w"),
+            NOW,
+        )
+        .unwrap();
+        let back = deserialize(&serialize(&c)).unwrap();
+        assert_eq!(back.items()[0].actions.len(), 1);
+        assert_eq!(back.items()[0].actions[0].id, "a,b");
+        assert_eq!(back.items()[0].actions[0].label, "x=y,z=w");
+        // Oversized center: save refuses instead of silently truncating.
+        let mut big = Center::default();
+        big.max_items = 10_000;
+        for i in 0..(DEFAULT_MAX_ITEMS + 1) {
+            big.post(
+                NewNotification::new("mail", "Mail", format!("n{i}"), ""),
+                NOW,
+            )
+            .unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("crabby-notify-trunc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        std::fs::write(&store, "keep").unwrap();
+        assert!(save(&big, &store).is_err());
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

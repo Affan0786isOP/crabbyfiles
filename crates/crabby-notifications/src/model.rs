@@ -68,7 +68,8 @@ impl Urgency {
     pub fn from_dbus_byte(b: u8) -> Urgency {
         match b {
             0 => Urgency::Low,
-            2..=u8::MAX => Urgency::Critical,
+            2 => Urgency::Critical,
+            // Unknown bytes never escalate to critical.
             _ => Urgency::Normal,
         }
     }
@@ -111,7 +112,7 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::Local => "Crabby app",
-            Source::DBus => "D-Bus (stub)",
+            Source::DBus => "D-Bus",
             Source::WindowsToast => "Windows toast (stub)",
             Source::MacToast => "macOS (stub)",
             Source::Demo => "Demo data",
@@ -510,7 +511,12 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
             // text past readers and filters (soft hyphen, word
             // joiner, invisible operators, language/tag chars).
             | '\u{00ad}'
-            | '\u{2060}'..='\u{2064}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{fff9}'..='\u{fffb}'
             | '\u{e0001}'
             | '\u{e0020}'..='\u{e007f}' => None,
             c => Some(c),
@@ -520,6 +526,9 @@ pub fn sanitize_text(s: &str, max: usize, allow_newlines: bool) -> String {
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     let t = s.trim();
     if t.chars().count() <= max {
         return t.to_string();
@@ -787,6 +796,7 @@ impl Center {
     /// input (empty title/app); permission and focus outcomes
     /// are reported in [`PostOutcome::delivery`], never errors.
     pub fn post(&mut self, new: NewNotification, now_unix: i64) -> Result<PostOutcome, String> {
+        let now_unix = clamp_timestamp(now_unix);
         let app_id = sanitize_text(&new.app_id, 128, false);
         let app_name = sanitize_text(&new.app_name, 60, false);
         let title = sanitize_text(&new.title, MAX_TITLE_CHARS, false);
@@ -806,10 +816,11 @@ impl Center {
         };
         let delivery = self.decide(&perm, new.urgency);
         let expires_unix = match new.expires_in_secs {
-            None => now_unix.checked_add(DEFAULT_TTL_SECS),
-            // Cap at a year; checked so hostile TTLs cannot
-            // overflow the expiry instant.
-            Some(secs) if secs > 0 => now_unix.checked_add(secs.min(365 * 24 * 3600)),
+            None => Some(clamp_timestamp(now_unix.saturating_add(DEFAULT_TTL_SECS))),
+            // Cap at a year and at the sane timestamp ceiling.
+            Some(secs) if secs > 0 => Some(clamp_timestamp(
+                now_unix.saturating_add(secs.min(365 * 24 * 3600)),
+            )),
             Some(_) => None, // 0 / negative = never expires
         };
         let body = sanitize_text(&new.body, MAX_BODY_CHARS, true);
@@ -910,7 +921,11 @@ impl Center {
         // id twice, even after restoring a store whose ids sit
         // at the ceiling: fall back to the smallest free id
         // (inbox+history are capped, so one always exists).
-        if self.next_id >= 1 && self.next_id <= MAX_NOTIFICATION_ID {
+        if self.next_id >= 1
+            && self.next_id <= MAX_NOTIFICATION_ID
+            && !self.items.iter().any(|n| n.id == self.next_id)
+            && !self.history.iter().any(|h| h.id == self.next_id)
+        {
             let id = self.next_id;
             self.next_id = self.next_id.saturating_add(1);
             return id;
@@ -966,7 +981,9 @@ impl Center {
         });
     }
 
-    fn push_history(&mut self, entry: HistoryEntry) {
+    fn push_history(&mut self, mut entry: HistoryEntry) {
+        entry.created_unix = clamp_timestamp(entry.created_unix);
+        entry.closed_unix = clamp_timestamp(entry.closed_unix);
         self.history.insert(0, entry);
         self.history.truncate(self.history_cap());
     }
@@ -1056,7 +1073,9 @@ impl Center {
     /// Snooze for `minutes` (clamped 1..=10080). Snoozed items
     /// stay live but leave the unread count until they wake.
     pub fn snooze(&mut self, id: u64, minutes: i64, now_unix: i64) -> Result<i64, String> {
-        let until = now_unix.saturating_add(minutes.clamp(1, 10_080) * 60);
+        let until = clamp_timestamp(
+            clamp_timestamp(now_unix).saturating_add(minutes.clamp(1, 10_080) * 60),
+        );
         let n = self
             .items
             .iter_mut()
@@ -1209,15 +1228,26 @@ impl Center {
             n.title = sanitize_text(&n.title, MAX_TITLE_CHARS, false);
             n.body = sanitize_text(&n.body, MAX_BODY_CHARS, true);
             n.actions = sanitize_actions(std::mem::take(&mut n.actions));
+            n.category = n
+                .category
+                .as_deref()
+                .map(|c| sanitize_text(c, 128, false))
+                .filter(|c| !c.is_empty());
+            n.group_key = n
+                .group_key
+                .as_deref()
+                .map(|g| sanitize_text(g, 128, false))
+                .filter(|g| !g.is_empty());
             n.created_unix = clamp_timestamp(n.created_unix);
             n.expires_unix = n.expires_unix.map(clamp_timestamp);
             n.snoozed_until_unix = n.snoozed_until_unix.map(clamp_timestamp);
         }
         items.retain(|n| !n.app_id.is_empty() && !n.title.is_empty());
+        let mut seen_hist = std::collections::HashSet::new();
         let mut history: Vec<HistoryEntry> = history
             .into_iter()
             .take(self.history_cap())
-            .filter(|h| h.id >= 1 && h.id <= MAX_NOTIFICATION_ID)
+            .filter(|h| h.id >= 1 && h.id <= MAX_NOTIFICATION_ID && seen_hist.insert(h.id))
             .collect();
         for h in &mut history {
             h.app_id = sanitize_text(&h.app_id, 128, false);
@@ -1236,6 +1266,7 @@ impl Center {
                 other => other,
             };
         }
+        history.retain(|h| !h.app_id.is_empty() && !h.title.is_empty());
         let mut seen_apps = std::collections::HashSet::new();
         let mut deduped: Vec<AppPermission> = Vec::new();
         for mut p in permissions.into_iter().take(MAX_PERMISSIONS) {
@@ -1793,8 +1824,11 @@ mod tests {
             .unwrap()
             .id
             .unwrap();
-        // Snooze near i64::MAX saturates instead of panicking.
-        assert_eq!(c.snooze(id, i64::MAX, i64::MAX - 10).unwrap(), i64::MAX);
+        // Snooze near i64::MAX clamps to the sane ceiling.
+        assert_eq!(
+            c.snooze(id, i64::MAX, i64::MAX - 10).unwrap(),
+            MAX_TIMESTAMP_UNIX
+        );
         assert_eq!(relative_label(i64::MAX, i64::MIN).contains("w ago"), true);
         assert_eq!(future_label(i64::MIN, i64::MAX).contains("in "), true);
         assert_eq!(relative_label(i64::MIN, i64::MAX), "just now");
@@ -1846,6 +1880,44 @@ mod tests {
         }
         assert_eq!(c2.permissions.len(), MAX_PERMISSIONS);
         assert!(!c2.permission("blocked").unwrap().allowed);
+    }
+
+    #[test]
+    fn depth_ids_never_collide_and_post_times_are_clamped() {
+        let mut c = Center::default();
+        let snap = Notification {
+            id: 1,
+            app_id: "mail".into(),
+            app_name: "Mail".into(),
+            title: "Old".into(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: vec![],
+            created_unix: NOW,
+            expires_unix: None,
+            read: false,
+            snoozed_until_unix: None,
+            source: Source::Local,
+        };
+        assert_eq!(c.restore_items(vec![snap]), 1);
+        let out = c.post(note("mail", "New"), NOW).unwrap();
+        assert_ne!(out.id, Some(1));
+        let mut ids: Vec<u64> = c.items().iter().map(|n| n.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), c.items().len());
+        let mut c2 = Center::default();
+        let id = c2.post(note("mail", "Hi"), i64::MAX).unwrap().id.unwrap();
+        let item = c2.get(id).unwrap();
+        assert_eq!(item.created_unix, MAX_TIMESTAMP_UNIX);
+        assert!(item.expires_unix.is_some_and(|t| t <= MAX_TIMESTAMP_UNIX));
+        assert_eq!(
+            Urgency::from_dbus_byte(9),
+            Urgency::Normal,
+            "unknown urgency must not escalate to critical"
+        );
     }
 
     #[test]
