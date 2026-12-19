@@ -117,9 +117,11 @@ pub fn xsdt_entry_count(header: &SdtHeader) -> usize {
 
 /// Read the `i`-th XSDT entry address from the full table bytes.
 pub fn xsdt_entry(bytes: &[u8], i: usize) -> Option<u64> {
-    let off = 36 + i * 8;
+    // Checked: a hostile/huge index must yield None, not overflow.
+    let off = i.checked_mul(8)?.checked_add(36)?;
+    let end = off.checked_add(8)?;
     bytes
-        .get(off..off + 8)
+        .get(off..end)
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 
@@ -142,6 +144,11 @@ impl McfgEntry {
     }
     /// ECAM window size in bytes.
     pub fn window_bytes(&self) -> u64 {
+        // Inverted range (only constructible by hand; parse_mcfg
+        // skips those) is an empty window, not an underflow.
+        if self.end_bus < self.start_bus {
+            return 0;
+        }
         ((self.end_bus as u64 - self.start_bus as u64) + 1) << 20
     }
 }
@@ -162,6 +169,7 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
     }
     let entries = (len - 44) / 16;
     let mut stored = 0usize;
+    let mut valid = 0usize;
     for i in 0..entries {
         let off = 44 + i * 16;
         let entry = McfgEntry {
@@ -170,15 +178,19 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
             start_bus: bytes[off + 10],
             end_bus: bytes[off + 11],
         };
-        if entry.end_bus < entry.start_bus || entry.base == 0 {
+        if entry.end_bus < entry.start_bus || entry.base == 0 || !entry.base.is_multiple_of(1 << 20)
+        {
             continue; // bogus entry: skip, do not trust the window
         }
+        valid += 1;
         if stored < out.len() {
             out[stored] = entry;
             stored += 1;
         }
     }
-    Ok((stored, entries.saturating_sub(stored)))
+    // Truncated = valid entries that did not fit; bogus entries
+    // are skipped, not truncation.
+    Ok((stored, valid - stored))
 }
 
 #[cfg(test)]
@@ -216,7 +228,7 @@ mod mcfg_tests {
         }; 4];
         let (n, truncated) = parse_mcfg(&b, &mut out).unwrap();
         assert_eq!(n, 1);
-        assert_eq!(truncated, 1); // bogus entry counted, not stored
+        assert_eq!(truncated, 0); // bogus entry skipped, not truncation
         assert_eq!(out[0].base, 0xB000_0000);
         assert!(out[0].contains(0, 200));
         assert!(!out[0].contains(1, 0));
@@ -299,5 +311,25 @@ mod tests {
         assert_eq!(xsdt_entry_count(&h), 2);
         assert_eq!(xsdt_entry(&b, 1), Some(0x2222_0000));
         assert_eq!(xsdt_entry(&b, 2), None);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn xsdt_entry_huge_index_does_not_overflow() {
+        assert_eq!(xsdt_entry(&[0u8; 64], usize::MAX), None);
+        assert_eq!(xsdt_entry(&[0u8; 64], usize::MAX / 8), None);
+    }
+    #[test]
+    fn mcfg_window_bytes_inverted_range_is_zero() {
+        let e = McfgEntry {
+            base: 0x1000_0000,
+            segment: 0,
+            start_bus: 10,
+            end_bus: 5,
+        };
+        assert_eq!(e.window_bytes(), 0);
     }
 }

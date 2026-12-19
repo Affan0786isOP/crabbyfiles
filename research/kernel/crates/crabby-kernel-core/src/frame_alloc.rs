@@ -150,6 +150,11 @@ impl<'a> BuddyFrameAllocator<'a> {
         if !base.is_multiple_of(span_bytes) {
             return Err(BuddyError::BaseMisaligned { base });
         }
+        // Span end must be representable: a span ending exactly at
+        // 2^64 would wrap every end computation to 0.
+        if base.checked_add(span_bytes).is_none() {
+            return Err(BuddyError::BaseMisaligned { base });
+        }
         let bits = &mut storage[..needed];
         bits.fill(0); // every node FREE
         Ok(BuddyFrameAllocator { base, order, bits })
@@ -196,6 +201,11 @@ impl<'a> BuddyFrameAllocator<'a> {
             let span_bytes = PAGE_SIZE << order;
             let mut best: Option<u64> = None;
             for r in regions.iter().filter(|r| policy.includes(r.kind)) {
+                // Unsanitized overflow region: r.end() saturates,
+                // which would make a wrapping span look contained.
+                if r.start.checked_add(r.len).is_none() {
+                    continue;
+                }
                 let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), span_bytes);
                 if start
                     .checked_add(span_bytes)
@@ -280,7 +290,8 @@ impl<'a> BuddyFrameAllocator<'a> {
         if frames == 0 {
             return None;
         }
-        let order = frames.next_power_of_two().trailing_zeros();
+        // checked: next_power_of_two panics above 2^63.
+        let order = frames.checked_next_power_of_two()?.trailing_zeros();
         self.allocate(order).map(|addr| (addr, order))
     }
 
@@ -764,5 +775,39 @@ mod tests {
             ),
             Err(BuddyError::StorageTooSmall { needed_words: 1 })
         ));
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn allocate_frames_huge_does_not_panic() {
+        let mut buf = [0u64; 4];
+        let mut a = BuddyFrameAllocator::new(&mut buf, 0x10_0000, 4).unwrap();
+        assert_eq!(a.allocate_frames(u64::MAX), None);
+        assert_eq!(a.allocate_frames(1 << 63), None);
+    }
+    #[test]
+    fn span_wrapping_address_space_rejected() {
+        let mut buf = [0u64; 4];
+        // Order-0 span at the last frame: end would wrap to 0.
+        assert!(BuddyFrameAllocator::new(&mut buf, u64::MAX - 4095, 0).is_err());
+    }
+    #[test]
+    fn from_regions_overflow_region_not_picked() {
+        let regions = [MemoryRegion {
+            start: u64::MAX - 0x1_0000,
+            len: 0x10_0000,
+            kind: MemoryKind::Usable,
+        }];
+        let mut buf = [0u64; 64];
+        assert!(BuddyFrameAllocator::from_regions(
+            &mut buf,
+            &regions,
+            MAX_ORDER,
+            ReclaimPolicy::default()
+        )
+        .is_err());
     }
 }

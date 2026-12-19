@@ -125,11 +125,12 @@ pub fn sanitize(regions: &mut [MemoryRegion]) -> Result<usize, SanitizeError> {
 }
 
 pub fn usable_bytes(regions: &[MemoryRegion]) -> u64 {
+    // Saturating: unsanitized/overlapping hostile regions must
+    // not overflow the accounting.
     regions
         .iter()
         .filter(|r| r.kind == MemoryKind::Usable)
-        .map(|r| r.len)
-        .sum()
+        .fold(0u64, |acc, r| acc.saturating_add(r.len))
 }
 
 pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
@@ -175,7 +176,10 @@ impl<'a> FrameAllocator<'a> {
             let r = self.regions[self.region_idx];
             if r.kind == MemoryKind::Usable {
                 let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), PAGE_SIZE);
-                if start + PAGE_SIZE <= r.end() {
+                if start
+                    .checked_add(PAGE_SIZE)
+                    .is_some_and(|end| end <= r.end())
+                {
                     self.next_frame = start;
                     return;
                 }
@@ -192,7 +196,11 @@ impl<'a> FrameAllocator<'a> {
                 return None;
             }
             let r = self.regions[self.region_idx];
-            if self.next_frame + PAGE_SIZE <= r.end() {
+            if self
+                .next_frame
+                .checked_add(PAGE_SIZE)
+                .is_some_and(|end| end <= r.end())
+            {
                 let frame = self.next_frame;
                 self.next_frame += PAGE_SIZE;
                 self.allocated += 1;
@@ -210,7 +218,16 @@ impl<'a> FrameAllocator<'a> {
 
 pub fn align_up(v: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
-    (v + align - 1) & !(align - 1)
+    if !align.is_power_of_two() {
+        return v;
+    }
+    // Saturating: aligning an address near u64::MAX must not wrap
+    // to a small address a caller would then trust (e.g. picking
+    // a frame-allocator span at 0 from a hostile memory map).
+    match v.checked_add(align - 1) {
+        Some(sum) => sum & !(align - 1),
+        None => u64::MAX,
+    }
 }
 
 #[cfg(test)]
@@ -297,5 +314,39 @@ mod tests {
             region(0x500_0000, 0x800_0000, MemoryKind::Reserved),
         ];
         assert_eq!(largest_usable_region(&regions).unwrap().start, 0x100_0000);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn align_up_saturates_and_usable_bytes_saturates() {
+        assert_eq!(align_up(u64::MAX - 100, PAGE_SIZE), u64::MAX);
+        let regions = [
+            MemoryRegion {
+                start: 0,
+                len: u64::MAX,
+                kind: MemoryKind::Usable,
+            },
+            MemoryRegion {
+                start: 0,
+                len: u64::MAX,
+                kind: MemoryKind::Usable,
+            },
+        ];
+        assert_eq!(usable_bytes(&regions), u64::MAX);
+    }
+    #[test]
+    fn frame_allocator_top_of_address_space() {
+        let regions = [MemoryRegion {
+            start: u64::MAX - 8191,
+            len: 8191,
+            kind: MemoryKind::Usable,
+        }];
+        let mut a = FrameAllocator::new(&regions);
+        // Only one whole frame fits below the wrap point; no panic.
+        assert_eq!(a.allocate_frame(), Some(u64::MAX - 8191 + 4095 & !4095));
+        assert_eq!(a.allocate_frame(), None);
     }
 }

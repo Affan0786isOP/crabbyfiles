@@ -116,11 +116,14 @@ pub fn build_identity<S: TableStore>(
     gib: u64,
 ) -> Result<IdentityStats, PagingError> {
     if gib == 0 || gib > 512 {
-        return Err(PagingError::TooLarge(gib * GIB));
+        return Err(PagingError::TooLarge(gib.saturating_mul(GIB)));
     }
     let mut tables = 0u64;
     let mut alloc = |store: &mut S| -> Result<u64, PagingError> {
         let f = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
+        if f & !ADDR_MASK != 0 {
+            return Err(PagingError::Misaligned(f));
+        }
         tables += 1;
         Ok(f)
     };
@@ -162,6 +165,11 @@ pub fn map_page_4k<S: TableStore>(
     if !va.is_multiple_of(PAGE_SIZE) || !pa.is_multiple_of(PAGE_SIZE) {
         return Err(PagingError::Misaligned(va | pa));
     }
+    // pa must fit the entry address field; bits above it would
+    // silently become flag/reserved bits in the leaf.
+    if pa & !ADDR_MASK != 0 {
+        return Err(PagingError::Misaligned(pa));
+    }
     let (i4, i3, i2, i1) = indices(va);
     let intermediate = flags::PRESENT | flags::WRITABLE | (leaf_flags & flags::USER);
 
@@ -173,10 +181,16 @@ pub fn map_page_4k<S: TableStore>(
     let pd_entry = store.table(pd)[i2];
     let pt = if !is_present(pd_entry) {
         let pt = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
+        if pt & !ADDR_MASK != 0 {
+            return Err(PagingError::Misaligned(pt));
+        }
         store.table_mut(pd)[i2] = pt | intermediate;
         pt
     } else if pd_entry & flags::HUGE != 0 {
         let pt = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
+        if pt & !ADDR_MASK != 0 {
+            return Err(PagingError::Misaligned(pt));
+        }
         let base = entry_addr(pd_entry) & !(HUGE_PAGE_SIZE - 1);
         let split_flags = pd_entry & !ADDR_MASK & !flags::HUGE;
         {
@@ -221,6 +235,9 @@ fn ensure_table<S: TableStore>(
         return Ok(entry_addr(entry));
     }
     let child = store.alloc_table().ok_or(PagingError::OutOfFrames)?;
+    if child & !ADDR_MASK != 0 {
+        return Err(PagingError::Misaligned(child));
+    }
     store.table_mut(parent_phys)[index] = child | entry_flags;
     Ok(child)
 }
@@ -235,6 +252,9 @@ pub struct Translation {
 /// Software page walk, for verification and debugging. Returns
 /// `None` for an unmapped address (e.g. a stack guard page).
 pub fn translate<S: TableStore>(store: &S, root_phys: u64, va: u64) -> Option<Translation> {
+    if !is_canonical(va) {
+        return None; // non-canonical aliases share indices; not a mapping
+    }
     let (i4, i3, i2, i1) = indices(va);
     let e4 = store.table(root_phys)[i4];
     if !is_present(e4) {
@@ -328,6 +348,9 @@ fn leaf_allows(entry: u64, write: bool, exec: bool) -> bool {
 /// that was mapped, if any. Intermediate tables are left in place
 /// (reclaiming them needs reference counts — later rung).
 pub fn unmap_page_4k<S: TableStore>(store: &mut S, root_phys: u64, va: u64) -> Option<u64> {
+    if !is_canonical(va) {
+        return None;
+    }
     let (i4, i3, i2, i1) = indices(va);
     let e4 = store.table(root_phys)[i4];
     if !is_present(e4) {
@@ -628,5 +651,75 @@ mod tests {
             false
         ));
         assert_eq!(unmap_page_4k(&mut store, stats.root_phys, 0x401000), None);
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    struct Store {
+        frames: [[u64; 512]; 24],
+        next: usize,
+    }
+    impl TableStore for Store {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.next >= 24 {
+                return None;
+            }
+            let p = self.next as u64 * PAGE_SIZE;
+            self.next += 1;
+            Some(p)
+        }
+        fn table_mut(&mut self, phys: u64) -> &mut [u64; 512] {
+            &mut self.frames[(phys / PAGE_SIZE) as usize]
+        }
+        fn table(&self, phys: u64) -> &[u64; 512] {
+            &self.frames[(phys / PAGE_SIZE) as usize]
+        }
+    }
+    #[test]
+    fn identity_huge_gib_error_does_not_overflow() {
+        let mut s = Store {
+            frames: [[0; 512]; 24],
+            next: 0,
+        };
+        assert!(build_identity(&mut s, u64::MAX).is_err());
+    }
+    #[test]
+    fn map_rejects_pa_outside_entry_addr_field() {
+        let mut s = Store {
+            frames: [[0; 512]; 24],
+            next: 0,
+        };
+        let stats = build_identity(&mut s, 4).unwrap();
+        assert!(map_page_4k(&mut s, stats.root_phys, 0x40_0000, 1 << 52, flags::PRESENT).is_err());
+        assert!(map_page_4k(
+            &mut s,
+            stats.root_phys,
+            0x40_0000,
+            u64::MAX - 4095,
+            flags::PRESENT
+        )
+        .is_err());
+    }
+    #[test]
+    fn noncanonical_alias_does_not_translate_or_unmap() {
+        let mut s = Store {
+            frames: [[0; 512]; 24],
+            next: 0,
+        };
+        let stats = build_identity(&mut s, 4).unwrap();
+        map_page_4k(
+            &mut s,
+            stats.root_phys,
+            0x40_0000,
+            0x30_0000,
+            flags::PRESENT | flags::USER,
+        )
+        .unwrap();
+        let alias = 0x40_0000 | (1u64 << 47); // non-canonical, same indices
+        assert_eq!(translate(&s, stats.root_phys, alias), None);
+        assert_eq!(unmap_page_4k(&mut s, stats.root_phys, alias), None);
+        assert!(translate(&s, stats.root_phys, 0x40_0000).is_some());
     }
 }

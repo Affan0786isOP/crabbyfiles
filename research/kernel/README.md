@@ -1,11 +1,9 @@
 # Crabby kernel research prototype (UEFI boot + CPU + PCI probe + sched/heap + userspace subsets)
 
-**Status: research prototype on an isolated branch
-(`research/kernel-userspace-elf-syscall-preempt`, stacked on
-`research/kernel-pci-virtio-nvme-sched-heap` →
-`research/kernel-cpu-irq`, building on the merged
-`research/kernel-uefi-prototype` hello). Not shipped, not in CI,
-not an operating system yet.** This is the P1 bare-metal bring-up
+**Status: research prototype, merged to `main` and quarantined in
+`research/kernel/` (own Cargo workspace, root `Cargo.toml`
+`exclude`). Not shipped, not in CI, not an operating system
+yet.** This is the P1 bare-metal bring-up
 from the dual-personality OS research: prove the UEFI boot path in
 Rust, own the CPU state firmware used to lend us (GDT/IDT, paging,
 stack, interrupt routing), enumerate the PCI bus and probe
@@ -80,7 +78,9 @@ probe decode against a synthetic config space, the boundary-tag
 heap allocator, scheduler policy (RR/priority/aging/sleep/
 preemption contract), ELF64 parsing + load planning, syscall
 dispatch + user-pointer validation, and TSS field offsets.
-**83 unit tests, all passing** (`cargo test` in this directory).
+**141 unit tests, all passing** (`cargo test` in this directory;
+count re-verified 2026-12-19 — it drifts as core models land, so
+trust `cargo test` over this number).
 
 The hardware-touching shell (`crates/crabby-boot-uefi`) contains
 hand-written raw UEFI structs and the only `unsafe` in the
@@ -199,7 +199,7 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 94 host tests
+cargo test                                   # 141 host tests
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
 ./scripts/qemu-smoke.sh                      # needs qemu-system-x86_64 + OVMF + python3
