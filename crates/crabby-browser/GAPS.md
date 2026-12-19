@@ -54,6 +54,20 @@ what is real today; this file is the owed list.
   async slices); many web apps will not run, heavy JS sites
   may render partially. Not Chrome/Firefox parity, and not
   claimed as such anywhere.
+- Hostile-page caps are labeled subset limits, not spec
+  behaviour: weighted JS parse-depth budget (about 190 nested
+  blocks/assignments, 70 nested parens; parsing runs on a
+  dedicated 16 MiB-stack thread), per-activation
+  eval/exec nesting caps, expression-chain cap, DOM depth
+  256 on appendChild with cycle rejection, cyclic
+  JSON.stringify throws TypeError, regex group nesting 64 /
+  matcher frames 512 (simple repeats iterative), media
+  condition nesting 32, selector combinator chains 64,
+  32,768 CSS rules / 4,096 declarations per block, and
+  250,000 HTML elements per document. Past a cap the page
+  degrades or the script errors; it must not abort the
+  process. Deep acyclic JS values drop iteratively; cyclic
+  values still leak (no GC).
 - Print paginates reader text extraction: layout/images not
   reproduced, no OS print spooler, non-Latin-1 becomes `?`.
 - Service workers run (Leap-17/18/19: register/install/

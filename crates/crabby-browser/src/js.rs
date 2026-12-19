@@ -106,6 +106,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::css_anim::{AnimationDirection, FillMode, TimingFunction};
 use crate::engine::{
@@ -128,6 +129,39 @@ pub const MAX_SCRIPTS: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_STRING: usize = 1024 * 1024;
 const MAX_ARRAY: usize = 1_000_000;
+/// Hostile-page stack guard: weighted recursive-descent
+/// budget. Parser frames differ hugely in size (measured
+/// in debug builds: statement frames ~28 KiB, primary
+/// ~12-15 KiB, unary ~5 KiB), and a frame stays live while
+/// its nested construct parses, so each guarded entry point
+/// charges its live-frame cost against this budget: ~190
+/// nested blocks/assignments/patterns, ~70 nested parens/
+/// array literals, ~380 unary/`**` operators, ~50 nested
+/// functions. Parsing runs on a dedicated 16 MiB-stack
+/// thread (see `parse_script`), which this budget fits
+/// with margin in debug and release; without the budget a
+/// 512 KiB `((((...`/`{{{{...` script would overflow any
+/// stack (process abort, not a catchable JS error). The
+/// budget also bounds AST depth, so eval/drop recursion
+/// stays finite (eval/exec have their own tighter caps).
+pub const MAX_PARSE_DEPTH: usize = 1536;
+/// Cap on iterative operator/member/comma chains, whose
+/// left-deep ASTs recurse in eval/drop just like nesting.
+pub const MAX_EXPR_CHAIN: usize = 128;
+/// Evaluator expression-nesting cap within one function
+/// activation (reset at call boundaries; call depth has
+/// its own cap). AST depth beyond this throws RangeError
+/// instead of overflowing the stack in eval.
+pub const MAX_EVAL_DEPTH: usize = 96;
+/// Statement-nesting cap within one activation, same idea.
+pub const MAX_EXEC_DEPTH: usize = 64;
+/// DOM depth cap for JS mutation, aligned with the HTML
+/// parser's 256: `appendChild` must not build trees the
+/// recursive layout/paint/serialize walks cannot survive,
+/// nor exponential self-append clones.
+pub const MAX_DOM_DEPTH: usize = 256;
+/// Node budget for one appended subtree (clone cost guard).
+pub const MAX_APPEND_NODES: usize = 100_000;
 
 // ------------------------------------------------------------------ values
 
@@ -171,6 +205,108 @@ pub enum Value {
     Map(Rc<RefCell<MapData>>),
     Set(Rc<RefCell<SetData>>),
     Iterator(Rc<RefCell<IteratorData>>),
+}
+
+impl Value {
+    /// Move this value's direct children into `work` when it
+    /// is the sole owner of its container and the container
+    /// is not currently borrowed. Shared (including cyclic)
+    /// and borrowed containers are left intact: shared ones
+    /// still have another owner, cyclic ones leak as they
+    /// did before (no GC in the subset), and borrowed ones
+    /// are being read up-stack.
+    fn drain_children(&mut self, work: &mut Vec<Value>) {
+        match self {
+            Value::Array(items) if Rc::strong_count(items) == 1 => {
+                if let Ok(mut items) = items.try_borrow_mut() {
+                    work.append(&mut items);
+                }
+            }
+            Value::Object(pairs) if Rc::strong_count(pairs) == 1 => {
+                if let Ok(mut pairs) = pairs.try_borrow_mut() {
+                    work.extend(pairs.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Map(data) if Rc::strong_count(data) == 1 => {
+                if let Ok(mut data) = data.try_borrow_mut() {
+                    for slot in data.slots.drain(..).flatten() {
+                        work.push(slot.0);
+                        work.push(slot.1);
+                    }
+                    work.extend(data.props.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Set(data) if Rc::strong_count(data) == 1 => {
+                if let Ok(mut data) = data.try_borrow_mut() {
+                    work.extend(data.slots.drain(..).flatten());
+                    work.extend(data.props.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Iterator(data) if Rc::strong_count(data) == 1 => {
+                if let Ok(mut data) = data.try_borrow_mut() {
+                    // Source containers go through the worklist
+                    // too: dropping them in place would recurse
+                    // into whatever deep value they hold.
+                    match &mut data.source {
+                        IterSource::Snapshot(values, _) => work.append(values),
+                        IterSource::Map(map, _) => work.push(Value::Map(map.clone())),
+                        IterSource::Set(set, _) => work.push(Value::Set(set.clone())),
+                        IterSource::Array(items, _) => work.push(Value::Array(items.clone())),
+                        IterSource::Pairs(..) | IterSource::Text(_) => {}
+                    }
+                    work.extend(data.props.drain(..).map(|(_, value)| value));
+                }
+            }
+            Value::Promise(state) if Rc::strong_count(state) == 1 => {
+                if let Ok(mut state) = state.try_borrow_mut() {
+                    if let Some(Ok(value) | Err(value)) = state.settled.take() {
+                        work.push(value);
+                    }
+                    // Chained promises (`p.then(..).then(..)`)
+                    // nest through waiter states; route them
+                    // through the worklist instead of dropping
+                    // the Rc chain recursively.
+                    for (on_ok, on_err, next) in state.waiters.drain(..) {
+                        work.extend(on_ok);
+                        work.extend(on_err);
+                        work.push(Value::Promise(next));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Iterative drop: a page can build arbitrarily deep values
+/// in a loop (`let a = []; for (...) a = [a];`), and the
+/// derived recursive drop of `Rc<RefCell<Vec<Value>>>`
+/// chains overflowed the stack when the value died.
+/// Draining children into a worklist keeps drop O(1) stack
+/// for acyclic sole-owned containers.
+impl Drop for Value {
+    fn drop(&mut self) {
+        // Fast path: scalars and leaf handles have no
+        // children to drain; avoid the worklist entirely.
+        if !matches!(
+            self,
+            Value::Array(_)
+                | Value::Object(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Iterator(_)
+                | Value::Promise(_)
+        ) {
+            return;
+        }
+        let mut work: Vec<Value> = Vec::new();
+        self.drain_children(&mut work);
+        while let Some(mut value) = work.pop() {
+            value.drain_children(&mut work);
+            // `value` now drops with its container emptied
+            // (or shared/borrowed, the pre-existing path).
+        }
+    }
 }
 
 /// `Map` storage: insertion-ordered slots. Deleted entries
@@ -265,8 +401,8 @@ pub struct NativeFn {
 pub struct Func {
     pub name: String,
     pub params: Vec<String>,
-    pub body: Rc<Vec<Stmt>>,
-    pub expr_body: Option<Rc<Expr>>,
+    pub body: Arc<Vec<Stmt>>,
+    pub expr_body: Option<Arc<Expr>>,
     pub env: EnvRef,
     pub this_capture: Option<Value>,
     pub is_async: bool,
@@ -348,6 +484,17 @@ impl Value {
         }
     }
     pub fn to_js_string(&self) -> String {
+        self.to_js_string_depth(0)
+    }
+    fn to_js_string_depth(&self, depth: usize) -> String {
+        // Cyclic arrays (`a=[];a.push(a);String(a)`) recurse
+        // forever in a naive join; browsers throw RangeError.
+        // This infallible helper truncates past the cap
+        // (empty, like null in a join) instead of aborting
+        // the process on a hostile page.
+        if depth > 64 {
+            return String::new();
+        }
         match self {
             Value::Undefined => "undefined".into(),
             Value::Null => "null".into(),
@@ -359,7 +506,7 @@ impl Value {
                 .iter()
                 .map(|v| match v {
                     Value::Undefined | Value::Null => String::new(),
-                    other => other.to_js_string(),
+                    other => other.to_js_string_depth(depth + 1),
                 })
                 .collect::<Vec<_>>()
                 .join(","),
@@ -374,10 +521,10 @@ impl Value {
                 }
                 Some("DOMException") => {
                     let name = object_get_own(self, "name")
-                        .map(|v| v.to_js_string())
+                        .map(|v| v.to_js_string_depth(depth + 1))
                         .unwrap_or_default();
                     let message = object_get_own(self, "message")
-                        .map(|v| v.to_js_string())
+                        .map(|v| v.to_js_string_depth(depth + 1))
                         .unwrap_or_default();
                     if message.is_empty() {
                         name
@@ -740,12 +887,12 @@ fn iterable_items(value: &Value) -> JsResult<Vec<Value>> {
             value.to_js_string()
         )));
     };
-    let Value::Iterator(data) = iterator else {
+    let Value::Iterator(data) = &iterator else {
         unreachable!("default_iterator returns an Iterator")
     };
     let mut out = Vec::new();
     loop {
-        let step = iterator_next(&data);
+        let step = iterator_next(data);
         if matches!(object_get_own(&step, "done"), Some(Value::Bool(true))) {
             return Ok(out);
         }
@@ -1247,8 +1394,8 @@ pub enum Expr {
     Func {
         name: String,
         params: Vec<String>,
-        body: Rc<Vec<Stmt>>,
-        expr_body: Option<Rc<Expr>>,
+        body: Arc<Vec<Stmt>>,
+        expr_body: Option<Arc<Expr>>,
         arrow: bool,
         is_async: bool,
     },
@@ -1427,7 +1574,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<AssignPattern> {
 pub struct ClassExpr {
     pub name: String,
     pub super_class: Option<Expr>,
-    pub ctor: Option<(Vec<String>, Rc<Vec<Stmt>>)>,
+    pub ctor: Option<(Vec<String>, Arc<Vec<Stmt>>)>,
     pub methods: Vec<ClassMemberExpr>,
     pub statics: Vec<ClassMemberExpr>,
     pub fields: Vec<(String, Option<Expr>)>,
@@ -1439,7 +1586,7 @@ pub struct ClassMemberExpr {
     pub name: String,
     pub kind: MemberKind,
     pub params: Vec<String>,
-    pub body: Rc<Vec<Stmt>>,
+    pub body: Arc<Vec<Stmt>>,
     pub is_async: bool,
 }
 
@@ -1451,7 +1598,7 @@ pub enum Stmt {
     FuncDecl {
         name: String,
         params: Vec<String>,
-        body: Rc<Vec<Stmt>>,
+        body: Arc<Vec<Stmt>>,
         is_async: bool,
     },
     ClassDecl {
@@ -1520,6 +1667,8 @@ struct Parser {
     /// body is parsed next (stack: defaults may nest functions).
     /// `parse_block_stmts` and arrow bodies consume the top.
     param_prologues: Vec<Vec<Stmt>>,
+    /// Current guarded recursion depth (see MAX_PARSE_DEPTH).
+    depth: usize,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -1613,6 +1762,58 @@ impl Parser {
     }
     fn semi(&mut self) {
         self.eat_punct(";");
+    }
+
+    fn enter(&mut self, cost: usize) -> Result<(), String> {
+        if self.depth + cost > MAX_PARSE_DEPTH {
+            return Err(format!(
+                "script nesting exceeds the {MAX_PARSE_DEPTH}-unit Crabby subset cap"
+            ));
+        }
+        self.depth += cost;
+        Ok(())
+    }
+
+    // Guarded wrappers: every recursive-descent cycle passes
+    // at least one of these (parens/literals/calls via
+    // primary, unary/await/new via unary, assignment/arrow/
+    // ternary branches via assign, `**` via binary, blocks/
+    // if/for/try via stmt, destructuring via pattern).
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.enter(8)?;
+        let out = self.parse_stmt_inner();
+        self.depth -= 8;
+        out
+    }
+    fn parse_assign(&mut self) -> Result<Expr, String> {
+        self.enter(8)?;
+        let out = self.parse_assign_inner();
+        self.depth -= 8;
+        out
+    }
+    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
+        self.enter(4)?;
+        let out = self.parse_binary_inner(min_prec);
+        self.depth -= 4;
+        out
+    }
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        self.enter(4)?;
+        let out = self.parse_unary_inner();
+        self.depth -= 4;
+        out
+    }
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        self.enter(6)?;
+        let out = self.parse_primary_inner();
+        self.depth -= 6;
+        out
+    }
+    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        self.enter(8)?;
+        let out = self.parse_pattern_inner();
+        self.depth -= 8;
+        out
     }
 
     fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
@@ -1723,7 +1924,7 @@ impl Parser {
     /// Parse a binding/assignment pattern: identifier, array
     /// pattern (`[a, , b = 1, ...rest]`) or object pattern
     /// (`{a, b: c = 1, "k": d, [expr]: e, ...rest}`).
-    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, String> {
         if self.eat_punct("[") {
             let mut elems = Vec::new();
             while !self.at_punct("]") {
@@ -2086,7 +2287,7 @@ impl Parser {
             };
             if self.at_punct("(") {
                 let params = self.parse_params()?;
-                let body = Rc::new(self.parse_block_stmts()?);
+                let body = Arc::new(self.parse_block_stmts()?);
                 if member_name == "constructor" && !is_static {
                     if class.ctor.is_some() {
                         return Err("duplicate constructor in class".into());
@@ -2226,7 +2427,7 @@ impl Parser {
                     "__default".into()
                 };
                 let params = self.parse_params()?;
-                let body = Rc::new(self.parse_block_stmts()?);
+                let body = Arc::new(self.parse_block_stmts()?);
                 return Ok(Stmt::Export {
                     stmt: Some(Box::new(Stmt::FuncDecl {
                         name: name.clone(),
@@ -2324,7 +2525,7 @@ impl Parser {
         if self.eat_ident("function") {
             let name = self.expect_ident()?;
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Stmt::Export {
                 stmt: Some(Box::new(Stmt::FuncDecl {
                     name: name.clone(),
@@ -2356,7 +2557,7 @@ impl Parser {
         Err("unsupported export form in the Crabby JS subset".into())
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         if self.eat_punct(";") {
             return Ok(Stmt::Empty);
         }
@@ -2374,7 +2575,7 @@ impl Parser {
             self.next();
             let name = self.expect_ident()?;
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Stmt::FuncDecl {
                 name,
                 params,
@@ -2385,7 +2586,7 @@ impl Parser {
         if self.eat_ident("function") {
             let name = self.expect_ident()?;
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Stmt::FuncDecl {
                 name,
                 params,
@@ -2654,14 +2855,21 @@ impl Parser {
     fn parse_expr(&mut self) -> Result<Expr, String> {
         // Comma operator: keep the last value.
         let mut expr = self.parse_assign()?;
+        let mut chain = 0usize;
         while self.eat_punct(",") {
+            chain += 1;
+            if chain > MAX_EXPR_CHAIN {
+                return Err(format!(
+                    "expression chain exceeds the {MAX_EXPR_CHAIN}-operator Crabby subset cap"
+                ));
+            }
             let next = self.parse_assign()?;
             expr = Expr::Binary(",".into(), Box::new(expr), Box::new(next));
         }
         Ok(expr)
     }
 
-    fn parse_assign(&mut self) -> Result<Expr, String> {
+    fn parse_assign_inner(&mut self) -> Result<Expr, String> {
         // Async arrow functions: async ident => ... /
         // async (params) => ... (`async` alone stays an ident).
         if self.at_ident("async") {
@@ -2747,14 +2955,14 @@ impl Parser {
             return Ok(Expr::Func {
                 name: String::new(),
                 params,
-                body: Rc::new(body),
+                body: Arc::new(body),
                 expr_body: None,
                 arrow: true,
                 is_async,
             });
         }
         if self.at_punct("{") {
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             Ok(Expr::Func {
                 name: String::new(),
                 params,
@@ -2769,8 +2977,8 @@ impl Parser {
             Ok(Expr::Func {
                 name: String::new(),
                 params,
-                body: Rc::new(Vec::new()),
-                expr_body: Some(Rc::new(expr)),
+                body: Arc::new(Vec::new()),
+                expr_body: Some(Arc::new(expr)),
                 arrow: true,
                 is_async,
             })
@@ -2829,9 +3037,16 @@ impl Parser {
         }
     }
 
-    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
+    fn parse_binary_inner(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > MAX_EXPR_CHAIN {
+                return Err(format!(
+                    "expression chain exceeds the {MAX_EXPR_CHAIN}-operator Crabby subset cap"
+                ));
+            }
             let Some((op, prec)) = self.binary_op() else {
                 break;
             };
@@ -2849,7 +3064,7 @@ impl Parser {
         Ok(lhs)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary_inner(&mut self) -> Result<Expr, String> {
         if self.at_ident("await") {
             self.next();
             let inner = self.parse_unary()?;
@@ -2884,7 +3099,14 @@ impl Parser {
             // Member-only callee: `new Error("x")` must not parse
             // as `new (Error("x"))`.
             let mut callee = self.parse_primary()?;
+            let mut chain = 0usize;
             loop {
+                chain += 1;
+                if chain > MAX_EXPR_CHAIN {
+                    return Err(format!(
+                        "member/call chain exceeds the {MAX_EXPR_CHAIN}-link Crabby subset cap"
+                    ));
+                }
                 if self.eat_punct(".") {
                     let name = self.expect_ident()?;
                     callee = Expr::Member(Box::new(callee), name);
@@ -2936,7 +3158,14 @@ impl Parser {
     }
 
     fn apply_postfix(&mut self, mut expr: Expr) -> Result<Expr, String> {
+        let mut chain = 0usize;
         loop {
+            chain += 1;
+            if chain > MAX_EXPR_CHAIN {
+                return Err(format!(
+                    "member/call chain exceeds the {MAX_EXPR_CHAIN}-link Crabby subset cap"
+                ));
+            }
             if self.eat_punct(".") || self.eat_punct("?.") {
                 let name = self.expect_ident()?;
                 expr = Expr::Member(Box::new(expr), name);
@@ -2964,7 +3193,7 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, String> {
+    fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         if self.at_ident("class") {
             return Ok(Expr::Class(Box::new(self.parse_class_expr()?)));
         }
@@ -2977,7 +3206,7 @@ impl Parser {
                 String::new()
             };
             let params = self.parse_params()?;
-            let body = Rc::new(self.parse_block_stmts()?);
+            let body = Arc::new(self.parse_block_stmts()?);
             return Ok(Expr::Func {
                 name: fname,
                 params,
@@ -3004,7 +3233,7 @@ impl Parser {
                         String::new()
                     };
                     let params = self.parse_params()?;
-                    let body = Rc::new(self.parse_block_stmts()?);
+                    let body = Arc::new(self.parse_block_stmts()?);
                     Ok(Expr::Func {
                         name: fname,
                         params,
@@ -3113,7 +3342,7 @@ impl Parser {
                     if self.at_punct("(") {
                         // Method shorthand { name(args) { ... } }
                         let params = self.parse_params()?;
-                        let body = Rc::new(self.parse_block_stmts()?);
+                        let body = Arc::new(self.parse_block_stmts()?);
                         pairs.push((
                             format!("{prefix}{key}"),
                             Expr::Func {
@@ -3145,12 +3374,35 @@ impl Parser {
 }
 
 pub fn parse_script(source: &str) -> Result<Vec<Stmt>, String> {
+    // Parse on a dedicated big-stack thread: recursive-descent
+    // frames are tens of KiB in debug builds, so even the
+    // weighted depth budget below needs ~3 MiB of stack --
+    // more than a default 2 MiB spawned thread (the shell's
+    // threads included) guarantees. The AST is `Arc`-shared
+    // precisely so it can cross back. Spawn failure falls
+    // back to parsing inline (the budget still bounds depth;
+    // it just needs the caller's stack to hold it).
+    let owned = source.to_string();
+    match std::thread::Builder::new()
+        .name("crabby-js-parse".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || parse_script_inner(&owned))
+    {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|_| Err("script parser thread panicked".into())),
+        Err(_) => parse_script_inner(source),
+    }
+}
+
+fn parse_script_inner(source: &str) -> Result<Vec<Stmt>, String> {
     let toks = lex(source)?;
     Parser {
         toks,
         pos: 0,
         temp_counter: 0,
         param_prologues: Vec::new(),
+        depth: 0,
     }
     .parse_program()
 }
@@ -3457,6 +3709,8 @@ pub struct Interp<'d> {
     pub navigation: Option<String>,
     steps: u64,
     depth: usize,
+    eval_depth: usize,
+    exec_depth: usize,
     this_stack: Vec<Value>,
     detached: Vec<Element>,
     listeners: Vec<Listener>,
@@ -3520,6 +3774,8 @@ impl<'d> Interp<'d> {
             navigation: None,
             steps: 0,
             depth: 0,
+            eval_depth: 0,
+            exec_depth: 0,
             this_stack: vec![Value::Window],
             detached: Vec::new(),
             listeners: Vec::new(),
@@ -3601,6 +3857,8 @@ impl<'d> Interp<'d> {
             navigation: None,
             steps: 0,
             depth: 0,
+            eval_depth: 0,
+            exec_depth: 0,
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
@@ -3649,6 +3907,8 @@ impl<'d> Interp<'d> {
             navigation: None,
             steps: 0,
             depth: 0,
+            eval_depth: 0,
+            exec_depth: 0,
             this_stack: vec![Value::Window],
             detached: runtime.detached,
             listeners: runtime.listeners,
@@ -4008,7 +4268,8 @@ impl<'d> Interp<'d> {
     fn await_value(&mut self, value: Value) -> JsResult<Value> {
         // `await` assimilates thenables exactly like
         // `Promise.resolve` does; plain values settle at once.
-        let Value::Promise(state) = promise_resolve_value(self, value) else {
+        let resolved = promise_resolve_value(self, value);
+        let Value::Promise(state) = &resolved else {
             unreachable!("promise_resolve_value always returns a promise")
         };
         for _ in 0..1000 {
@@ -4076,6 +4337,19 @@ impl<'d> Interp<'d> {
     }
 
     fn exec_stmt(&mut self, stmt: &Stmt, env: &EnvRef) -> JsResult<()> {
+        if self.exec_depth >= MAX_EXEC_DEPTH {
+            return Err(throw_error(
+                "RangeError",
+                "statement nesting exceeds the Crabby subset cap".into(),
+            ));
+        }
+        self.exec_depth += 1;
+        let out = self.exec_stmt_inner(stmt, env);
+        self.exec_depth -= 1;
+        out
+    }
+
+    fn exec_stmt_inner(&mut self, stmt: &Stmt, env: &EnvRef) -> JsResult<()> {
         self.tick()?;
         match stmt {
             Stmt::Empty => Ok(()),
@@ -4205,8 +4479,8 @@ impl<'d> Interp<'d> {
                 let iterator = if *keys {
                     None
                 } else {
-                    match default_iterator(&iterable) {
-                        Some(Value::Iterator(data)) => Some(data),
+                    match &default_iterator(&iterable) {
+                        Some(Value::Iterator(data)) => Some(data.clone()),
                         _ => {
                             return Err(type_error(format!(
                                 "{} is not iterable",
@@ -4353,6 +4627,19 @@ impl<'d> Interp<'d> {
     }
 
     fn eval(&mut self, expr: &Expr, env: &EnvRef) -> JsResult<Value> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(throw_error(
+                "RangeError",
+                "expression nesting exceeds the Crabby subset cap".into(),
+            ));
+        }
+        self.eval_depth += 1;
+        let out = self.eval_inner(expr, env);
+        self.eval_depth -= 1;
+        out
+    }
+
+    fn eval_inner(&mut self, expr: &Expr, env: &EnvRef) -> JsResult<Value> {
         self.tick()?;
         match expr {
             Expr::Num(n) => Ok(Value::Num(*n)),
@@ -4407,7 +4694,7 @@ impl<'d> Interp<'d> {
                     if key == "\u{0}spread" {
                         // Object spread: own enumerable pairs are
                         // copied; null/undefined are ignored.
-                        match self.eval(value_expr, env)? {
+                        match &self.eval(value_expr, env)? {
                             Value::Object(spread) => {
                                 for (k, v) in spread.borrow().iter() {
                                     if !k.starts_with("__crabby_") {
@@ -4427,7 +4714,7 @@ impl<'d> Interp<'d> {
                             }
                             Value::Null | Value::Undefined => {}
                             other => {
-                                if let Some(props) = collection_props(&other) {
+                                if let Some(props) = collection_props(other) {
                                     for (k, v) in props {
                                         if !k.starts_with("__crabby_") {
                                             set_pair(&mut out, k, v);
@@ -4856,6 +5143,10 @@ impl<'d> Interp<'d> {
                         .and_then(|cell| cell.borrow().clone()),
                 );
                 self.depth += 1;
+                // Expression/statement nesting budgets are
+                // per activation; call depth caps recursion.
+                let saved_eval_depth = std::mem::replace(&mut self.eval_depth, 0);
+                let saved_exec_depth = std::mem::replace(&mut self.exec_depth, 0);
                 let result = if let Some(expr) = &func.expr_body {
                     match self.eval(expr, &env) {
                         Ok(value) => Ok(value),
@@ -4869,6 +5160,8 @@ impl<'d> Interp<'d> {
                     }
                 };
                 self.depth -= 1;
+                self.eval_depth = saved_eval_depth;
+                self.exec_depth = saved_exec_depth;
                 self.this_stack.pop();
                 self.home_stack.pop();
                 if func.is_async {
@@ -5207,7 +5500,7 @@ impl<'d> Interp<'d> {
                     ));
                 }
                 let init = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let ports = match object_get_own(&init, "ports") {
+                let ports = match &object_get_own(&init, "ports") {
                     Some(Value::Array(items)) => items.borrow().clone(),
                     _ => Vec::new(),
                 };
@@ -5457,7 +5750,7 @@ impl<'d> Interp<'d> {
         let class_env = Env::child(env);
         let home_cell: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
         let make_func =
-            |name: &str, params: &[String], body: &Rc<Vec<Stmt>>, is_async: bool| -> Rc<Func> {
+            |name: &str, params: &[String], body: &Arc<Vec<Stmt>>, is_async: bool| -> Rc<Func> {
                 Rc::new(Func {
                     name: name.to_string(),
                     params: params.to_vec(),
@@ -5691,8 +5984,8 @@ impl<'d> Interp<'d> {
     }
 
     fn home_class(&self) -> JsResult<Rc<ClassDef>> {
-        match self.home_stack.last().cloned().flatten() {
-            Some(Value::Class(class)) => Ok(class),
+        match &self.home_stack.last().cloned().flatten() {
+            Some(Value::Class(class)) => Ok(class.clone()),
             _ => Err(throw_error(
                 "SyntaxError",
                 "super is only valid inside a class method or constructor".into(),
@@ -6289,9 +6582,9 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
     if state.borrow().settled.is_some() {
         return;
     }
-    match value {
+    match &value {
         Value::Promise(other) => {
-            if Rc::ptr_eq(state, &other) {
+            if Rc::ptr_eq(state, other) {
                 settle_promise(
                     interp,
                     state,
@@ -6304,7 +6597,7 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
                     ])),
                 );
             } else {
-                subscribe_promise(interp, &other, None, None, state.clone());
+                subscribe_promise(interp, other, None, None, state.clone());
             }
         }
         Value::Object(_) | Value::Class(_) => {
@@ -6334,7 +6627,7 @@ fn resolve_promise(interp: &mut Interp, state: &Rc<RefCell<PromiseState>>, value
                 settle_promise(interp, state, Ok(value));
             }
         }
-        other => settle_promise(interp, state, Ok(other)),
+        other => settle_promise(interp, state, Ok(other.clone())),
     }
 }
 
@@ -6417,7 +6710,7 @@ fn promise_combinator(interp: &mut Interp, kind: Combinator, input: &Value) -> V
     }));
     for (index, item) in items.into_iter().enumerate() {
         let wrapped = promise_resolve_value(interp, item);
-        let Value::Promise(state) = wrapped else {
+        let Value::Promise(state) = &wrapped else {
             unreachable!("promise_resolve_value always returns a promise")
         };
         let make_handler = |fulfilled: bool| {
@@ -6507,7 +6800,7 @@ fn promise_combinator(interp: &mut Interp, kind: Combinator, input: &Value) -> V
         };
         subscribe_promise(
             interp,
-            &state,
+            state,
             Some(make_handler(true)),
             Some(make_handler(false)),
             new_promise_state(),
@@ -6610,23 +6903,59 @@ fn set_attr(el: &mut Element, name: &str, value: &str) {
 }
 
 fn serialize_children(el: &Element) -> String {
+    // Iterative with an explicit stack: DOM depth is capped
+    // at parse/append time, but serialization must never be
+    // the walk that aborts on a tree built another way.
+    enum Frame<'a> {
+        Node(&'a Node),
+        Close(&'a str),
+    }
     let mut out = String::new();
-    for child in &el.children {
-        match child {
-            Node::Text(text) => out.push_str(&escape_html(text)),
-            Node::Element(child) => {
+    let mut stack: Vec<Frame> = el.children.iter().rev().map(Frame::Node).collect();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Close(tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+            Frame::Node(Node::Text(text)) => out.push_str(&escape_html(text)),
+            Frame::Node(Node::Element(child)) => {
                 out.push('<');
                 out.push_str(&child.tag);
                 for (name, value) in &child.attrs {
                     out.push_str(&format!(" {name}=\"{}\"", escape_html(value)));
                 }
                 out.push('>');
-                out.push_str(&serialize_children(child));
-                out.push_str(&format!("</{}>", child.tag));
+                stack.push(Frame::Close(&child.tag));
+                stack.extend(child.children.iter().rev().map(Frame::Node));
             }
         }
     }
     out
+}
+
+/// Iterative subtree measure for the appendChild guard:
+/// (max element depth below `el` counting `el` as 1, node
+/// count), saturating at the caps so a hostile tree is
+/// measured in bounded time/memory.
+fn subtree_measure(el: &Element) -> (usize, usize) {
+    let mut max_depth = 1usize;
+    let mut nodes = 1usize;
+    let mut stack: Vec<(&Element, usize)> = vec![(el, 1)];
+    while let Some((cur, depth)) = stack.pop() {
+        max_depth = max_depth.max(depth);
+        for child in &cur.children {
+            nodes = nodes.saturating_add(1);
+            if nodes > MAX_APPEND_NODES || depth > MAX_DOM_DEPTH {
+                return (max_depth.max(depth + 1), nodes);
+            }
+            if let Node::Element(child_el) = child {
+                stack.push((child_el, depth + 1));
+            }
+        }
+    }
+    (max_depth, nodes)
 }
 
 fn kebab_to_camel(name: &str) -> String {
@@ -8057,9 +8386,50 @@ impl<'d> Interp<'d> {
     }
 
     fn append_child(&mut self, parent: &Value, child: &Value) -> JsResult<Value> {
+        // Hierarchy guard (spec: HierarchyRequestError for
+        // cycles): appending an element into itself or a
+        // descendant, or nesting past MAX_DOM_DEPTH, is
+        // rejected. Without this a page could double its
+        // DOM every `d.appendChild(d)` (clone semantics)
+        // and exhaust memory in ~30 calls, or build a tree
+        // deep enough to overflow layout/serialize walks.
+        let cycle = match (parent, child) {
+            (Value::Element(p), Value::Element(c)) => p.len() >= c.len() && p[..c.len()] == c[..],
+            (Value::Detached(p), Value::Detached(c)) => p == c,
+            _ => false,
+        };
+        if cycle {
+            return Err(throw_error(
+                "HierarchyRequestError",
+                "appendChild would create a cycle".into(),
+            ));
+        }
         let Some(child_el) = self.handle_element(child) else {
             return Err(type_error("appendChild argument is not an element".into()));
         };
+        let (child_depth, child_nodes) = subtree_measure(&child_el);
+        if child_nodes > MAX_APPEND_NODES {
+            return Err(throw_error(
+                "HierarchyRequestError",
+                format!(
+                    "appendChild subtree exceeds the {MAX_APPEND_NODES}-node Crabby subset cap"
+                ),
+            ));
+        }
+        let parent_depth = match parent {
+            Value::Element(path) => path.len(),
+            Value::Detached(_) => self
+                .handle_element(parent)
+                .map(|el| subtree_measure(&el).0)
+                .unwrap_or(0),
+            _ => 0,
+        };
+        if parent_depth.saturating_add(child_depth) > MAX_DOM_DEPTH {
+            return Err(throw_error(
+                "HierarchyRequestError",
+                format!("appendChild would exceed the {MAX_DOM_DEPTH}-level DOM depth cap"),
+            ));
+        }
         let node = if child_el.tag == "#text" {
             child_el
                 .children
@@ -8454,7 +8824,7 @@ fn map_method(name: &str) -> Option<Value> {
             Some(Value::native(name, move |_i, this, args| {
                 require_map(&this, &method)?;
                 let f = object_proto_method(&this, &method).unwrap();
-                match f {
+                match &f {
                     Value::Native(native) => {
                         let call = native.call.clone();
                         call(_i, this, args)
@@ -8759,7 +9129,7 @@ fn set_method(name: &str) -> Option<Value> {
             Some(Value::native(name, move |interp, this, args| {
                 require_set(&this, &method)?;
                 let f = object_proto_method(&this, &method).unwrap();
-                match f {
+                match &f {
                     Value::Native(native) => {
                         let call = native.call.clone();
                         call(interp, this, args)
@@ -8789,7 +9159,7 @@ fn iterator_method(name: &str) -> Option<Value> {
                     )));
                 }
                 let f = object_proto_method(&this, &method).unwrap();
-                match f {
+                match &f {
                     Value::Native(native) => {
                         let call = native.call.clone();
                         call(interp, this, args)
@@ -9160,7 +9530,7 @@ fn string_prop(s: String, name: &str) -> Value {
                 Value::Str(slice(from, from + count))
             }
             "split" => {
-                if let Value::RegExp(re) = arg(0) {
+                if let Value::RegExp(re) = &arg(0) {
                     let limit = match args.get(1) {
                         Some(value) if !matches!(value, Value::Undefined) => {
                             value.to_number().max(0.0) as usize
@@ -9211,8 +9581,8 @@ fn string_prop(s: String, name: &str) -> Value {
                 }
             }
             "match" | "matchAll" | "search" => {
-                let re = match arg(0) {
-                    Value::RegExp(re) => re,
+                let re = match &arg(0) {
+                    Value::RegExp(re) => re.clone(),
                     Value::Undefined => Rc::new(RegExpValue {
                         regex: crate::regex::Regex::compile("", "")
                             .map_err(|e| throw_error("SyntaxError", e))?,
@@ -9299,7 +9669,7 @@ fn string_prop(s: String, name: &str) -> Value {
                             Ok(expand_replacement(&replacement.to_js_string(), &s, found))
                         }
                     };
-                if let Value::RegExp(re) = arg(0) {
+                if let Value::RegExp(re) = &arg(0) {
                     if replace_all && !re.regex.flags.global {
                         return Err(type_error(
                             "String.prototype.replaceAll called with a non-global RegExp".into(),
@@ -9410,75 +9780,118 @@ fn string_prop(s: String, name: &str) -> Value {
 
 // ---------------------------------------------------------- JSON
 
-fn json_stringify(value: &Value, depth: usize) -> Option<String> {
-    if depth > 64 {
-        return None;
+/// JSON.stringify core. Spec behaviour: a cyclic structure
+/// throws TypeError (it must not silently truncate to
+/// null/`{}`); acyclic shared references serialize fine
+/// because only the ancestor chain is tracked. The depth
+/// cap remains as the subset's stack guard and also
+/// surfaces as a thrown RangeError, not silent data loss.
+fn json_stringify(value: &Value) -> Result<Option<String>, Flow> {
+    fn inner(
+        value: &Value,
+        depth: usize,
+        ancestors: &mut Vec<usize>,
+    ) -> Result<Option<String>, Flow> {
+        if depth > 128 {
+            return Err(throw_error(
+                "RangeError",
+                "JSON.stringify nesting exceeds the Crabby subset cap".into(),
+            ));
+        }
+        // Identity of container values for cycle detection.
+        let identity = match value {
+            Value::Array(items) => Some(Rc::as_ptr(items) as usize),
+            Value::Object(pairs) => Some(Rc::as_ptr(pairs) as usize),
+            Value::Map(data) => Some(Rc::as_ptr(data) as usize),
+            Value::Set(data) => Some(Rc::as_ptr(data) as usize),
+            Value::Iterator(data) => Some(Rc::as_ptr(data) as usize),
+            _ => None,
+        };
+        if let Some(id) = identity {
+            if ancestors.contains(&id) {
+                return Err(type_error("Converting circular structure to JSON".into()));
+            }
+            ancestors.push(id);
+        }
+        let out = (|| -> Result<Option<String>, Flow> {
+            Ok(Some(match value {
+                Value::Undefined | Value::Func(_) | Value::Native(_) => return Ok(None),
+                Value::Null => "null".into(),
+                Value::Bool(b) => b.to_string(),
+                Value::Num(n) => {
+                    if n.is_finite() {
+                        format_js_number(*n)
+                    } else {
+                        "null".into()
+                    }
+                }
+                Value::Str(s) => json_escape(s),
+                Value::Array(items) => {
+                    let mut parts = Vec::new();
+                    for v in items.borrow().iter() {
+                        parts
+                            .push(inner(v, depth + 1, ancestors)?.unwrap_or_else(|| "null".into()));
+                    }
+                    format!("[{}]", parts.join(","))
+                }
+                Value::Object(pairs) => {
+                    // Typed arrays stringify by index, like arrays
+                    // with numeric keys: {"0":7,"1":8}.
+                    if let Some(values) = typed_values(value) {
+                        let parts: Vec<String> = values
+                            .iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                format!(
+                                    "{}:{}",
+                                    json_escape(&i.to_string()),
+                                    // Float typed arrays can hold
+                                    // NaN/Infinity: JSON encodes
+                                    // non-finite numbers as null.
+                                    if v.is_finite() {
+                                        format_js_number(*v)
+                                    } else {
+                                        "null".into()
+                                    }
+                                )
+                            })
+                            .collect();
+                        return Ok(Some(format!("{{{}}}", parts.join(","))));
+                    }
+                    let mut parts = Vec::new();
+                    for (k, v) in pairs.borrow().iter() {
+                        if k.starts_with("__crabby") {
+                            continue;
+                        }
+                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
+                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        }
+                    }
+                    format!("{{{}}}", parts.join(","))
+                }
+                // Map/Set/Iterator stringify as their own properties
+                // (usually {}); entries are not properties.
+                Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
+                    let mut parts = Vec::new();
+                    for (k, v) in collection_props(value).unwrap_or_default().iter() {
+                        if k.starts_with("__crabby") {
+                            continue;
+                        }
+                        if let Some(encoded) = inner(v, depth + 1, ancestors)? {
+                            parts.push(format!("{}:{encoded}", json_escape(k)));
+                        }
+                    }
+                    format!("{{{}}}", parts.join(","))
+                }
+                _ => return Ok(None),
+            }))
+        })();
+        if identity.is_some() {
+            ancestors.pop();
+        }
+        out
     }
-    Some(match value {
-        Value::Undefined | Value::Func(_) | Value::Native(_) => return None,
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Num(n) => {
-            if n.is_finite() {
-                format_js_number(*n)
-            } else {
-                "null".into()
-            }
-        }
-        Value::Str(s) => json_escape(s),
-        Value::Array(items) => {
-            let parts: Vec<String> = items
-                .borrow()
-                .iter()
-                .map(|v| json_stringify(v, depth + 1).unwrap_or_else(|| "null".into()))
-                .collect();
-            format!("[{}]", parts.join(","))
-        }
-        Value::Object(pairs) => {
-            // Typed arrays stringify by index, like arrays
-            // with numeric keys: {"0":7,"1":8}.
-            if let Some(values) = typed_values(value) {
-                let parts: Vec<String> = values
-                    .iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        format!(
-                            "{}:{}",
-                            json_escape(&i.to_string()),
-                            json_stringify(&Value::Num(*v), depth + 1)
-                                .unwrap_or_else(|| "null".into())
-                        )
-                    })
-                    .collect();
-                return Some(format!("{{{}}}", parts.join(",")));
-            }
-            let parts: Vec<String> = pairs
-                .borrow()
-                .iter()
-                .filter(|(k, _)| !k.starts_with("__crabby"))
-                .filter_map(|(k, v)| {
-                    json_stringify(v, depth + 1)
-                        .map(|encoded| format!("{}:{encoded}", json_escape(k)))
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        // Map/Set/Iterator stringify as their own properties
-        // (usually {}); entries are not properties.
-        Value::Map(_) | Value::Set(_) | Value::Iterator(_) => {
-            let parts: Vec<String> = collection_props(value)
-                .unwrap_or_default()
-                .iter()
-                .filter(|(k, _)| !k.starts_with("__crabby"))
-                .filter_map(|(k, v)| {
-                    json_stringify(v, depth + 1)
-                        .map(|encoded| format!("{}:{encoded}", json_escape(k)))
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        _ => return None,
-    })
+    inner(value, 0, &mut Vec::new())
 }
 
 fn json_escape(s: &str) -> String {
@@ -9521,8 +9934,8 @@ fn json_parse(text: &str) -> Result<Value, String> {
                     return Ok(Value::obj(pairs));
                 }
                 loop {
-                    let key = match parse_value(chars, pos, depth + 1)? {
-                        Value::Str(s) => s,
+                    let key = match &parse_value(chars, pos, depth + 1)? {
+                        Value::Str(s) => s.clone(),
                         _ => return Err("JSON object key is not a string".into()),
                     };
                     skip_ws(chars, pos);
@@ -9661,14 +10074,15 @@ impl EntryListKind {
 }
 
 fn entry_list_type(value: &Value) -> Option<String> {
-    match object_get_own(value, "__crabby_type") {
-        Some(Value::Str(name)) => Some(name),
+    match &object_get_own(value, "__crabby_type") {
+        Some(Value::Str(name)) => Some(name.clone()),
         _ => None,
     }
 }
 
 fn entry_list_entries(value: &Value) -> Option<Vec<(String, String)>> {
-    let Some(Value::Array(items)) = object_get_own(value, "__crabby_entries") else {
+    let entries = object_get_own(value, "__crabby_entries");
+    let Some(Value::Array(items)) = &entries else {
         return None;
     };
     let mut out = Vec::new();
@@ -10255,7 +10669,7 @@ fn group_by(interp: &mut Interp, args: &[Value], as_map: bool) -> JsResult<Value
                 Value::Undefined,
                 &[item.clone(), Value::Num(index as f64)],
             )?;
-            match map_get(data, &key) {
+            match &map_get(data, &key) {
                 Some(Value::Array(group)) => group.borrow_mut().push(item),
                 _ => map_set(data, key, Value::arr(vec![item]))?,
             }
@@ -10807,7 +11221,7 @@ fn extract_transfer(
     let items: Vec<Value> = match option_arg {
         None | Some(Value::Undefined) | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items.borrow().clone(),
-        Some(value @ Value::Object(_)) => match object_get_own(value, "transfer") {
+        Some(value @ Value::Object(_)) => match &object_get_own(value, "transfer") {
             None | Some(Value::Undefined) => Vec::new(),
             Some(Value::Array(items)) => items.borrow().clone(),
             Some(_) => {
@@ -14446,12 +14860,11 @@ impl<'d> Interp<'d> {
             Value::obj(vec![
                 (
                     "stringify".into(),
-                    Value::native("stringify", |_i, _t, args| {
-                        Ok(args
-                            .first()
-                            .and_then(|v| json_stringify(v, 0))
+                    Value::native("stringify", |_i, _t, args| match args.first() {
+                        Some(v) => Ok(json_stringify(v)?
                             .map(Value::Str)
-                            .unwrap_or(Value::Undefined))
+                            .unwrap_or(Value::Undefined)),
+                        None => Ok(Value::Undefined),
                     }),
                 ),
                 (
@@ -15595,7 +16008,7 @@ impl<'d> Interp<'d> {
                                 let source = input.clone();
                                 if let Some(state) = abort_state(&input) {
                                     if let Some(Value::Array(listeners)) =
-                                        object_get_own(&state, "listeners")
+                                        &object_get_own(&state, "listeners")
                                     {
                                         listeners.borrow_mut().push(Value::arr(vec![
                                             Value::Str("abort".into()),
@@ -16459,8 +16872,8 @@ pub fn dispatch_page_event_detailed(
 use crate::webapi::{DataViewKind, Encoding, TypedKind};
 
 fn webapi_type(value: &Value) -> Option<String> {
-    match object_get_own(value, "__crabby_webapi") {
-        Some(Value::Str(name)) => Some(name),
+    match &object_get_own(value, "__crabby_webapi") {
+        Some(Value::Str(name)) => Some(name.clone()),
         _ => None,
     }
 }
@@ -16505,8 +16918,8 @@ fn value_bytes(value: &Value) -> Vec<u8> {
 /// The shared hidden byte storage (`__crabby_bytes` array of
 /// numbers) behind an ArrayBuffer or Blob.
 fn shared_bytes(value: &Value) -> Option<Rc<RefCell<Vec<Value>>>> {
-    match object_get_own(value, "__crabby_bytes") {
-        Some(Value::Array(items)) => Some(items),
+    match &object_get_own(value, "__crabby_bytes") {
+        Some(Value::Array(items)) => Some(items.clone()),
         _ => None,
     }
 }
@@ -16708,7 +17121,8 @@ fn make_urlpattern(pattern: &crate::urlpattern::UrlPattern) -> Value {
 
 fn urlpattern_of(value: &Value) -> Option<crate::urlpattern::UrlPattern> {
     use crate::urlpattern::{UrlPattern, UrlPatternInit};
-    let Some(Value::Array(items)) = object_get_own(value, "__crabby_pattern_components") else {
+    let components = object_get_own(value, "__crabby_pattern_components");
+    let Some(Value::Array(items)) = &components else {
         return None;
     };
     let items = items.borrow();
@@ -16847,7 +17261,7 @@ fn fire_reader_event(interp: &mut Interp, reader: &Value, kind: &str) {
         ),
     ]);
     let mut handlers: Vec<Value> = Vec::new();
-    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+    if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
         for entry in listeners.borrow().iter() {
             if let Value::Array(pair) = entry {
                 let pair = pair.borrow();
@@ -17176,7 +17590,7 @@ fn fire_abort(interp: &mut Interp, signal: &Value, reason: Value) {
     }
     object_set_own(&state, "aborted", Value::Bool(true));
     object_set_own(&state, "reason", reason);
-    let listeners = match object_get_own(&state, "listeners") {
+    let listeners = match &object_get_own(&state, "listeners") {
         Some(Value::Array(items)) => items.borrow().clone(),
         _ => Vec::new(),
     };
@@ -17462,7 +17876,7 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
                     if let (Some(state), Some(handler)) = (abort_state(&this), args.get(1)) {
                         if is_callable(handler) && !signal_aborted(&this) {
                             if let Some(Value::Array(listeners)) =
-                                object_get_own(&state, "listeners")
+                                &object_get_own(&state, "listeners")
                             {
                                 listeners
                                     .borrow_mut()
@@ -17477,7 +17891,7 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
         ("AbortSignal", "removeEventListener") => {
             Value::native("removeEventListener", move |_i, _t, args| {
                 if let (Some(state), Some(handler)) = (abort_state(&this), args.get(1)) {
-                    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+                    if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
                         listeners.borrow_mut().retain(|entry| match entry {
                             Value::Array(pair) => !pair
                                 .borrow()
@@ -17557,7 +17971,7 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
             Value::native(name, move |_i, _t, args| {
                 let event = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 if let (Some(state), Some(handler)) = (reader_state(&this), args.get(1)) {
-                    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+                    if let Some(Value::Array(listeners)) = &object_get_own(&state, "listeners") {
                         if adding {
                             if is_callable(handler) {
                                 listeners
@@ -22586,5 +23000,194 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn hostile_nesting_is_a_parse_error_not_a_crash() {
+        // Each of these overflowed the recursive-descent
+        // parser (process abort) before MAX_PARSE_DEPTH.
+        // Split per construct so a stack overflow in one
+        // names itself instead of aborting the whole suite
+        // anonymously (the first weight tuning passed parens
+        // but still overflowed on assign/`**` chains).
+        fn rejected(label: &str, src: &str) {
+            eprintln!("hostile case: {label}");
+            let err = parse_script(src).expect_err("hostile nesting must be rejected");
+            assert!(err.contains("cap"), "{err}");
+        }
+        rejected(
+            "parens",
+            &format!("var x = {}1{};", "(".repeat(5000), ")".repeat(5000)),
+        );
+        rejected("unary", &format!("var x = {}true;", "!".repeat(5000)));
+        rejected("pow", &format!("var x = {};", vec!["2"; 5000].join("**")));
+        rejected(
+            "blocks",
+            &format!("{}var x = 1;{}", "{".repeat(5000), "}".repeat(5000)),
+        );
+        rejected(
+            "arrays",
+            &format!("var x = {}1{};", "[".repeat(5000), "]".repeat(5000)),
+        );
+        rejected(
+            "patterns",
+            &format!("const {}a{} = [];", "[".repeat(5000), "]".repeat(5000)),
+        );
+        rejected("assign", &format!("var a; a{}1;", " = a".repeat(5000)));
+        rejected(
+            "ternary",
+            &format!("var x = {}1;", "true ? 1 : ".repeat(5000)),
+        );
+        // Iterative chains build left-deep ASTs: also capped.
+        rejected(
+            "comma",
+            &format!("var x = ({});", vec!["1"; 5000].join(",")),
+        );
+        rejected("member", &format!("var x = a{};", ".b".repeat(5000)));
+        rejected("sum", &format!("var x = {};", vec!["1"; 5000].join("+")));
+        // Legit deep-but-sane code still parses and runs.
+        let ok = format!(
+            "document.getElementById(\"h\").textContent = {}40 + 2{};",
+            "(".repeat(30),
+            ")".repeat(30)
+        );
+        let (doc, report) = run(&page(&ok));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("42"));
+    }
+
+    #[test]
+    fn deep_ast_eval_and_exec_are_range_errors_not_crashes() {
+        // Parses within the weighted budget but exceeds the
+        // per-activation eval cap: catchable RangeError.
+        let unary = format!(
+            "try {{ {}true; document.getElementById(\"h\").textContent = \"ok\"; }} \
+             catch (e) {{ document.getElementById(\"h\").textContent = e.name; }}",
+            "!".repeat(150)
+        );
+        let (doc, report) = run(&page(&unary));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("RangeError"),
+            "{}",
+            doc.plain_text()
+        );
+        // Same for statement nesting past the exec cap.
+        let blocks = format!(
+            "try {{ {}var x = 1;{} }} \
+             catch (e) {{ document.getElementById(\"h\").textContent = e.name; }}",
+            "{".repeat(70),
+            "}".repeat(70)
+        );
+        let (doc, report) = run(&page(&blocks));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(
+            doc.plain_text().contains("RangeError"),
+            "{}",
+            doc.plain_text()
+        );
+        // Legit recursion and nesting still work: budgets
+        // reset per activation, call depth governs recursion.
+        let (doc, report) = run(&page(
+            "function f(n) { return n ? f(n - 1) + 1 : 0; } \
+             document.getElementById(\"h\").textContent = f(30);",
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("30"), "{}", doc.plain_text());
+    }
+
+    #[test]
+    fn append_child_cycle_and_depth_guards() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const d = document.createElement("div");
+            try { d.appendChild(d); out.push("self-ok"); }
+            catch (e) { out.push(e.name); }
+            const list = document.getElementById("list");
+            try { list.appendChild(list); out.push("doc-self-ok"); }
+            catch (e) { out.push(e.name); }
+            // Exponential self-append clone bomb stays bounded.
+            let bomb = document.createElement("div");
+            let bombErr = "none";
+            for (let i = 0; i < 40; i++) {
+              try { bomb.appendChild(bomb); } catch (e) { bombErr = e.name; break; }
+            }
+            out.push(bombErr);
+            // Deep detached chain hits the depth cap, page lives.
+            let root = document.createElement("div");
+            let deepErr = "none";
+            for (let i = 0; i < 600; i++) {
+              const next = document.createElement("div");
+              try { next.appendChild(root); } catch (e) { deepErr = e.name; break; }
+              root = next;
+            }
+            out.push(deepErr, root.innerHTML.length > 0);
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains("HierarchyRequestError | HierarchyRequestError | HierarchyRequestError | HierarchyRequestError | true"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cyclic_values_stringify_safely() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const a = [1, 2];
+            a.push(a);
+            out.push(String(a).length > 0);
+            try { JSON.stringify(a); out.push("json-ok"); }
+            catch (e) { out.push(e.name); }
+            const shared = { n: 7 };
+            out.push(JSON.stringify({ x: shared, y: shared }));
+            const o = {};
+            o.self = o;
+            try { JSON.stringify(o); out.push("obj-ok"); }
+            catch (e) { out.push(e.name); }
+            let deep = [1];
+            for (let i = 0; i < 200; i++) { deep = [deep]; }
+            out.push(String(deep).length >= 0);
+            out.push(JSON.stringify(new Float64Array([NaN, Infinity, 1.5])));
+            document.getElementById("h").textContent = out.join(" | ");
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "true | TypeError | {\"x\":{\"n\":7},\"y\":{\"n\":7}} | TypeError | true | {\"0\":null,\"1\":null,\"2\":1.5}"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn deep_values_drop_iteratively_not_recursively() {
+        // Built in a loop, so no parse/eval cap applies; the
+        // derived recursive drop overflowed when these died.
+        let mut array = Value::arr(vec![Value::Num(1.0)]);
+        for _ in 0..200_000 {
+            array = Value::arr(vec![array]);
+        }
+        drop(array);
+        let mut object = Value::obj(vec![("n".into(), Value::Num(1.0))]);
+        for _ in 0..200_000 {
+            object = Value::obj(vec![("next".into(), object)]);
+        }
+        drop(object);
+        // Same through a page: deep value dies with the realm.
+        let (doc, report) = run(&page(
+            "let a = [1]; for (let i = 0; i < 100000; i++) { a = [a]; } \
+             let o = { n: 1 }; for (let i = 0; i < 100000; i++) { o = { next: o }; } \
+             document.getElementById(\"h\").textContent = \"alive\";",
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert!(doc.plain_text().contains("alive"));
     }
 }
