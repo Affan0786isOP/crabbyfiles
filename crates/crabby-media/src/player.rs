@@ -411,9 +411,7 @@ impl Player {
         // restored/paused track shows its CC selection (and cue
         // at the restored position) without pressing play.
         self.subtitles = match self.current(library) {
-            Some(track) => {
-                SubtitleSelection::auto(&track.subtitles, &self.settings.subtitle_lang.clone())
-            }
+            Some(track) => self.pick_subtitles(track),
             None => SubtitleSelection::off(),
         };
     }
@@ -482,8 +480,7 @@ impl Player {
                 self.ab_loop = None;
                 self.state = PlaybackState::Playing;
                 self.output.start(track);
-                self.subtitles =
-                    SubtitleSelection::auto(&track.subtitles, &self.settings.subtitle_lang.clone());
+                self.subtitles = self.pick_subtitles(track);
                 if self.history.last() != Some(&id) {
                     self.history.push(id);
                 }
@@ -500,6 +497,37 @@ impl Player {
         self.position_secs = 0.0;
         self.output.stop();
         false
+    }
+
+    fn pick_subtitles(&self, track: &Track) -> SubtitleSelection {
+        SubtitleSelection::auto_with_prefs(
+            &track.subtitles,
+            &self.settings.subtitle_lang,
+            self.settings.subtitles_forced_only,
+            self.settings.subtitles_prefer_hi,
+        )
+    }
+
+    /// Start the restored (paused) current track at its
+    /// restored position. Used for autoplay-on-launch;
+    /// returns false when there is no current track.
+    pub fn start_restored(
+        &mut self,
+        library: &Library,
+        recent: &mut RecentlyPlayed,
+        now_secs: u64,
+    ) -> bool {
+        let Some(track) = self.current(library).cloned() else {
+            return false;
+        };
+        self.output.start(&track);
+        self.output.seek(self.position_secs);
+        self.state = PlaybackState::Playing;
+        if self.history.last() != Some(&track.id) {
+            self.history.push(track.id);
+        }
+        recent.record(track.id, now_secs);
+        true
     }
 
     pub fn pause(&mut self) {
@@ -740,9 +768,8 @@ impl Player {
         } else {
             None
         };
-        if let Some(track) = self.current(library) {
-            let lang = self.settings.subtitle_lang.clone();
-            self.subtitles = SubtitleSelection::auto(&track.subtitles, &lang);
+        if let Some(track) = self.current(library).cloned() {
+            self.subtitles = self.pick_subtitles(&track);
         }
     }
 

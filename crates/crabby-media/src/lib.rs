@@ -223,7 +223,11 @@ pub use h264_recon::{
     IntraNeighbours, ReconFrame, ReconMb,
 };
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
-pub use lyrics::{load_sidecar as load_sidecar_lyrics, parse_lrc, LyricLine, Lyrics};
+pub use lyrics::{
+    embedded_from_bytes as embedded_lyrics_from_bytes, load_embedded as load_embedded_lyrics,
+    load_for_track as load_lyrics_for_track, load_sidecar as load_sidecar_lyrics, parse_lrc,
+    LyricLine, Lyrics,
+};
 pub use matroska::{
     codec_label as matroska_codec_label, embedded_subtitle_codec_supported, extract_frames,
     extract_subtitle_cues, looks_like_ebml, parse_matroska, Chapter, DocType, MatroskaError,

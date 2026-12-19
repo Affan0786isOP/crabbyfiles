@@ -80,9 +80,9 @@ use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
 };
 use crabby_media::{
-    format_duration, load_embedded_cues, open_decoder, open_video, AudioOutput, CueSheet, Library,
-    MediaKind, PlaybackState, Player, Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions,
-    SortOrder, Track, VideoDecoder,
+    format_duration, load_embedded_cues, load_lyrics_for_track, open_decoder, open_video,
+    AudioOutput, CueSheet, Library, Lyrics, MediaKind, PlaybackState, Player, Playlist, Query,
+    RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -272,6 +272,9 @@ struct App {
     /// Decoded cover art for the current track, cached by id
     /// (None image = track has no decodable art).
     cover_img: RefCell<Option<(u64, Option<render::image::Image>)>>,
+    /// Lyrics sheet for the current track, cached by id
+    /// (None = no sidecar or embedded lyrics).
+    lyrics_cache: RefCell<Option<(u64, Option<Lyrics>)>>,
 }
 
 fn now_secs() -> u64 {
@@ -288,7 +291,17 @@ impl App {
             (lib, playlists, true, "Demo catalog loaded".to_string())
         } else {
             let mut lib = Library::new();
-            let report = lib.scan(folders, &ScanOptions::default());
+            // Honour the saved scan settings: peek the state
+            // file (bounded load) before scanning. A failed
+            // peek falls back to defaults; the full restore
+            // below still reports an unreadable state file.
+            let mut scan_options = ScanOptions::default();
+            if let Some(path) = &state_path {
+                if let Ok(saved) = persist::load(path) {
+                    scan_options.include_hidden = saved.settings.scan_hidden;
+                }
+            }
+            let report = lib.scan(folders, &scan_options);
             let status = format!(
                 "Scanned {} audio, {} video ({} errors)",
                 report.audio, report.video, report.errors
@@ -338,6 +351,7 @@ impl App {
             video_frame: RefCell::new(None),
             cue_sheet: RefCell::new(None),
             cover_img: RefCell::new(None),
+            lyrics_cache: RefCell::new(None),
         };
         // Start on the first playlist (or first tracks) so the
         // now-playing bar and queue show real model state.
@@ -415,6 +429,17 @@ impl App {
                                 }
                             );
                             restored = true;
+                            if app.player.settings.autoplay_on_launch
+                                && app.player.settings.resume_on_launch
+                                && app.player.start_restored(
+                                    &app.library,
+                                    &mut app.recent,
+                                    now_secs(),
+                                )
+                            {
+                                app.status =
+                                    format!("{} - autoplay on launch", app.status);
+                            }
                         }
                         Err(e) => {
                             // Remember for the whole session:
@@ -985,6 +1010,35 @@ impl App {
         sheet
             .cue_at(self.player.position_secs)
             .map(|cue| cue.text.clone())
+    }
+
+    /// Active lyric line at the transport position (synced
+    /// sheets), or the first line of a plain sheet. Sidecar
+    /// first, embedded tags as fallback; cached per track.
+    fn current_lyric(&self) -> Option<String> {
+        let track = self.player.current(&self.library)?;
+        {
+            let mut cache = self.lyrics_cache.borrow_mut();
+            if cache.as_ref().map(|(id, _)| *id) != Some(track.id) {
+                let sheet = if track.path.as_os_str().is_empty() {
+                    None
+                } else {
+                    load_lyrics_for_track(&track.path)
+                };
+                *cache = Some((track.id, sheet));
+            }
+        }
+        let cache = self.lyrics_cache.borrow();
+        let (_, sheet) = cache.as_ref()?;
+        let sheet = sheet.as_ref()?;
+        if sheet.is_synced() {
+            sheet
+                .active_index(self.player.position_secs)
+                .and_then(|i| sheet.lines.get(i))
+                .map(|l| l.text.clone())
+        } else {
+            sheet.lines.first().map(|l| l.text.clone())
+        }
     }
 
     fn play_track(&mut self, id: u64) {
@@ -3028,6 +3082,22 @@ fn draw_nowbar(
         12.0,
         bar_muted,
     );
+    // Active lyric line, centered in the progress column;
+    // size honours the subtitle/lyric scale setting.
+    if let Some(lyric) = app.current_lyric() {
+        let size = 12.5 * f32::from(app.player.settings.subtitle_scale_pct) / 100.0;
+        let w_lyric = text.width(&lyric, size);
+        let x = (prog.center().x - w_lyric / 2.0).max(prog.x() + 44.0 * v);
+        text.draw_fit(
+            p,
+            &lyric,
+            x,
+            prog.y() + 30.0 * v,
+            size,
+            (prog.width() - 88.0 * v).max(40.0),
+            bar_ink,
+        );
+    }
 
     // Right cluster: subtitles, volume, output honesty
     let rx = w - 300.0 * v;
