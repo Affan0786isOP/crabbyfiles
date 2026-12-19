@@ -30,6 +30,30 @@ version (currently 0.2.0, pre-release; packaging prep on
   A cheap magic sniff keeps the synchronous not-an-archive
   fallback (handler policy) exact. Single-entry / solid-7z
   decode limits are stated in the dialog.
+### Guest serve status freshness stamp (2026-12-18)
+- **Serve status snapshots are stamped, and stale live
+  snapshots no longer read as up**: `guest-agent serve
+  --status-file` (and `vm guest serve`) now publish v2
+  snapshots (`crabby-guest-serve-status 2`) stamped on
+  every publish with `writer-pid`, `updated-epoch-secs`,
+  and the bound socket's `socket-dev`/`socket-ino`
+  (0 = unknown/unbound; bind-error publish stamped with
+  no socket identity, initial publish after bind so its
+  identity is real). Legacy v1 snapshots still parse,
+  unstamped. `guest-agent status` and `vm guest status
+  --status-file PATH` print a freshness verdict (`live`,
+  `writer-gone`, `socket-mismatch`, or `legacy snapshot`
+  with freshness unknown, plus writer pid and snapshot
+  age) and exit 1 when a `listening`/`serving` snapshot's
+  stamp proves it stale — for `vm guest status` even when
+  a socket file is still present, so two stale artefacts
+  no longer agree into exit 0; legacy and terminal
+  snapshots keep exit 0. The stamp proves writer/socket
+  identity at publish and writer liveness now, still not
+  a heartbeat: counts stay last-reported, `live` means
+  "not proven gone" (a reused pid reads live), and no
+  guest attachment is proven. Fixture/socket CLI evidence
+  only; live QEMU guest and shell/UI consumer still owed.
 
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the

@@ -1886,6 +1886,26 @@ app, the testing still owed before the app can be called done.
       consumer and the live guest item below still owed —
       the snapshot stays last-reported state, not proof
       of life
+- [x] Guest serve status freshness (v2 writer stamp,
+      2026-12-18, glint): every serve publish (initial
+      post-bind, session start/end, terminal; bind-error
+      stamped socket-unbound) stamps `writer-pid` /
+      `updated-epoch-secs` / `socket-dev` / `socket-ino`
+      (0 = unknown/unbound), legacy v1 snapshots still
+      parse as unstamped; `guest-agent status` and
+      `vm guest status --status-file` print a freshness
+      verdict (`live` / `writer-gone` /
+      `socket-mismatch` / `legacy snapshot`, writer pid +
+      snapshot age) and exit 1 for a live state whose
+      stamp proves it stale — including `vm guest status`
+      with a socket file still present — while legacy and
+      terminal snapshots keep exit 0; fixture/socket CLI
+      evidence (dead writer pid, pid-1 live writer, legacy
+      v1, stamped listening-to-ended across a real client
+      session). Still not a heartbeat: `live` is "not
+      proven gone" (pid reuse reads live) and proves no
+      guest attached. Shell/UI consumer and the live guest
+      item below still owed
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM

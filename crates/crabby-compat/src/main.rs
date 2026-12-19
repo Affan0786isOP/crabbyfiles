@@ -22,7 +22,8 @@ use crabby_compat::guest_agent::{
 };
 use crabby_compat::guest_agent_client::{run_client_with_files, ClientFileOptions, ClientSession};
 use crabby_compat::guest_serve_status::{
-    read_serve_status, write_serve_status, GuestServeStatus, ServeState, ServeStopped,
+    read_serve_status, write_serve_status, GuestServeStatus, ServeFreshness, ServeState,
+    ServeStopped,
 };
 use crabby_compat::guest_transport::{
     serve_session_sequence_with_events, SequenceStop, ServeFileOptions, ServeSequenceEvent,
@@ -946,11 +947,22 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
 }
 
 /// Print one parsed serve `--status-file` snapshot. Counts
-/// and state only; the snapshot is last-reported state, not
-/// proof the serve process is still alive. Shared by
-/// `guest-agent status` and `vm guest ... status
+/// and state only. A v2 snapshot's stamp proves the writer
+/// and socket identity at publish time and (via the
+/// freshness verdict) writer liveness now, but it is still
+/// not a heartbeat: the counts are last-reported state and
+/// nothing here proves a guest is attached. A legacy v1
+/// snapshot carries no stamp, so its freshness is unknown.
+/// `socket` is the guest-agent socket path when the caller
+/// knows it (`vm guest status`), so socket identity can be
+/// checked; `guest-agent status` passes `None`. Returns
+/// the freshness verdict for the caller's exit-code rule.
+/// Shared by `guest-agent status` and `vm guest ... status
 /// --status-file PATH`.
-fn print_serve_status(status: &GuestServeStatus) {
+fn print_serve_status(
+    status: &GuestServeStatus,
+    socket: Option<&std::path::Path>,
+) -> ServeFreshness {
     println!("state: {}", status.state.token());
     println!("stopped: {}", status.stopped.token());
     println!(
@@ -970,11 +982,53 @@ fn print_serve_status(status: &GuestServeStatus) {
         "window control sent {}, unsent {}",
         status.window_control_sent, status.window_control_unsent
     );
-    println!("note: last-reported snapshot; not proof the serve process is alive");
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let freshness = status.freshness(now_epoch_secs, socket);
+    match freshness {
+        ServeFreshness::Legacy => {
+            println!("freshness: legacy snapshot (no writer stamp; freshness unknown)");
+            println!("note: last-reported snapshot; not proof the serve process is alive");
+        }
+        ServeFreshness::Live { age_secs } => {
+            println!(
+                "freshness: live (writer pid {}, snapshot age {}s)",
+                status.writer_pid, age_secs
+            );
+            println!(
+                "note: last-reported snapshot; the stamp proves writer/socket                  identity at publish and writer liveness now, still not a                  heartbeat or proof a guest is attached"
+            );
+        }
+        ServeFreshness::WriterGone { age_secs } => {
+            println!(
+                "freshness: writer-gone (writer pid {}, snapshot age {}s)",
+                status.writer_pid, age_secs
+            );
+            println!(
+                "note: last-reported snapshot; the stamped writer is gone, so                  a live state here is stale, not proof of life"
+            );
+        }
+        ServeFreshness::SocketMismatch { age_secs } => {
+            println!(
+                "freshness: socket-mismatch (writer pid {}, snapshot age {}s)",
+                status.writer_pid, age_secs
+            );
+            println!(
+                "note: last-reported snapshot; the socket now at the path is                  not the one the writer bound, so a live state here is                  stale, not proof of life"
+            );
+        }
+    }
+    freshness
 }
 
 /// `guest-agent status <status-file>`: strictly parse a
-/// serve `--status-file` snapshot and print it.
+/// serve `--status-file` snapshot and print it. Exit 0
+/// unless the snapshot claims a live state
+/// (listening/serving) while its v2 stamp proves it stale
+/// (writer gone or socket mismatch); legacy and terminal
+/// snapshots keep the old exit-0 behaviour.
 fn guest_agent_status(args: &[String]) -> ExitCode {
     let [path] = args else {
         return usage();
@@ -984,8 +1038,21 @@ fn guest_agent_status(args: &[String]) -> ExitCode {
     }
     match read_serve_status(std::path::Path::new(path)) {
         Ok(status) => {
-            print_serve_status(&status);
-            ExitCode::SUCCESS
+            let freshness = print_serve_status(&status, None);
+            let live = matches!(status.state, ServeState::Listening | ServeState::Serving);
+            let stale = matches!(
+                freshness,
+                ServeFreshness::WriterGone { .. } | ServeFreshness::SocketMismatch { .. }
+            );
+            if live && stale {
+                println!(
+                    "note: stale: snapshot reports {} but its writer stamp                      proves it is no longer live",
+                    status.state.token()
+                );
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             eprintln!("refused: {e}");
@@ -1025,16 +1092,26 @@ fn run_guest_serve(
         // not kill a live guest session.
         let status = std::rc::Rc::new(std::cell::RefCell::new(GuestServeStatus::default()));
         let status_write_failed = std::rc::Rc::new(std::cell::Cell::new(false));
-        let publish = |status: &GuestServeStatus| -> bool {
+        // Every publish stamps first (writer pid, publish
+        // time, socket dev/ino) so readers can tell a live
+        // serve from a stale snapshot; `socket` is `None`
+        // only for the bind-error publish, where no socket
+        // was ever bound. The initial publish happens after
+        // bind, so its socket identity is real.
+        let publish = |status: &GuestServeStatus, socket: Option<&std::path::Path>| -> bool {
             match &status_file {
                 None => true,
-                Some(file) => match write_serve_status(file, status) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        eprintln!("warning: cannot publish serve status: {e}");
-                        false
+                Some(file) => {
+                    let mut stamped = *status;
+                    stamped.stamp(socket);
+                    match write_serve_status(file, &stamped) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("warning: cannot publish serve status: {e}");
+                            false
+                        }
                     }
-                },
+                }
             }
         };
         let listener = match bind_guest_socket(&path) {
@@ -1044,11 +1121,11 @@ fn run_guest_serve(
                 let mut failed = GuestServeStatus::default();
                 failed.state = ServeState::Failed;
                 failed.stopped = ServeStopped::BindError;
-                let _ = publish(&failed);
+                let _ = publish(&failed, None);
                 return ExitCode::from(1);
             }
         };
-        if !publish(&status.borrow()) {
+        if !publish(&status.borrow(), Some(&path)) {
             remove_guest_socket(&path);
             eprintln!("refused: --status-file seam is not writable; not serving without it");
             return ExitCode::from(1);
@@ -1086,7 +1163,7 @@ fn run_guest_serve(
                 let mut failed = *status.borrow();
                 failed.state = ServeState::Failed;
                 failed.stopped = ServeStopped::AcceptError;
-                let _ = publish(&failed);
+                let _ = publish(&failed, Some(&path));
                 ExitCode::from(1)
             }
             Ok(()) => {
@@ -1148,6 +1225,7 @@ fn run_guest_serve(
                 let event_status = std::rc::Rc::clone(&status);
                 let event_failed = std::rc::Rc::clone(&status_write_failed);
                 let event_file = status_file.clone();
+                let event_socket = path.clone();
                 let mut on_event = move |event: ServeSequenceEvent<'_>| {
                     let mut current = event_status.borrow_mut();
                     match event {
@@ -1164,7 +1242,9 @@ fn run_guest_serve(
                         }
                     }
                     if let Some(file) = &event_file {
-                        if let Err(e) = write_serve_status(file, &current) {
+                        let mut stamped = *current;
+                        stamped.stamp(Some(&event_socket));
+                        if let Err(e) = write_serve_status(file, &stamped) {
                             eprintln!("warning: cannot publish serve status: {e}");
                             event_failed.set(true);
                         }
@@ -1251,7 +1331,7 @@ fn run_guest_serve(
                             SequenceStop::MaxSessions => ServeStopped::MaxSessions,
                             SequenceStop::NoMoreConnections => ServeStopped::AcceptTimeout,
                         };
-                        if !publish(&final_status) {
+                        if !publish(&final_status, Some(&path)) {
                             status_write_failed.set(true);
                         }
                         if status_write_failed.get() {
@@ -1268,7 +1348,7 @@ fn run_guest_serve(
                         let mut final_status = *status.borrow();
                         final_status.state = ServeState::Failed;
                         final_status.stopped = ServeStopped::AcceptError;
-                        let _ = publish(&final_status);
+                        let _ = publish(&final_status, Some(&path));
                         ExitCode::from(1)
                     }
                 }
@@ -1971,9 +2051,12 @@ fn probe_guest_socket(
 /// the socket path without connecting (connecting would
 /// consume a guest session) and, with `--status-file PATH`,
 /// also strictly reads that serve snapshot and prints its
-/// last-reported counts/state alongside the socket verdict
-/// (exit 0 only when the socket is present and the snapshot
-/// parses as listening/serving), `serve` is dry-run unless
+/// last-reported counts/state and freshness verdict
+/// alongside the socket verdict (exit 0 only when the
+/// socket is present, the snapshot parses as
+/// listening/serving, and its stamp is live or legacy;
+/// a stamp proving the snapshot stale exits 1), `serve`
+/// is dry-run unless
 /// `--execute`. A spec without `--guest-agent-socket` is
 /// refused: the channel is opt-in surface and planning a
 /// spec without it creates no virtio-serial port for QEMU
@@ -2097,8 +2180,12 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
             // channel up when both agree it is live.
             match read_serve_status(std::path::Path::new(status_path)) {
                 Ok(status) => {
-                    print_serve_status(&status);
+                    let freshness = print_serve_status(&status, Some(socket));
                     let live = matches!(status.state, ServeState::Listening | ServeState::Serving);
+                    let stale = matches!(
+                        freshness,
+                        ServeFreshness::WriterGone { .. } | ServeFreshness::SocketMismatch { .. }
+                    );
                     if live && probe == GuestSocketProbe::Absent {
                         println!(
                             "note: inconsistent: status file reports {} but the \
@@ -2114,7 +2201,21 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
                             status.state.token()
                         );
                     }
-                    if live && probe == GuestSocketProbe::Present {
+                    // Exit 0 only when socket present, state
+                    // live, and freshness is Live or Legacy
+                    // (legacy keeps the old behaviour, with
+                    // the unknown-freshness caveat printed
+                    // above). A live snapshot whose stamp
+                    // proves it stale exits 1 even when a
+                    // socket file is present: two stale
+                    // artefacts no longer agree into rc0.
+                    if live && stale {
+                        println!(
+                            "note: stale: status file reports {} but its                              writer stamp proves it is no longer live;                              the socket present at the path does not                              make this snapshot fresh",
+                            status.state.token()
+                        );
+                        ExitCode::from(1)
+                    } else if live && probe == GuestSocketProbe::Present {
                         ExitCode::SUCCESS
                     } else {
                         ExitCode::from(1)

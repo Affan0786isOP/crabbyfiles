@@ -484,6 +484,122 @@ fn status_with_status_file_combines_socket_and_seam() {
     );
     assert!(!text.contains("inconsistent"), "{text}");
     assert!(!text.contains("socket may be stale"), "{text}");
+    // Unstamped seam: legacy freshness, old rc0 kept.
+    assert!(text.contains("freshness: legacy snapshot"), "{text}");
+
+    // Present socket + live seam whose v2 stamp names a
+    // dead writer: two stale artefacts no longer agree
+    // into rc0.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write_seam(GuestServeStatus {
+        state: ServeState::Serving,
+        sessions_started: 1,
+        writer_pid: 4_000_000_000,
+        updated_epoch_secs: now,
+        ..GuestServeStatus::default()
+    });
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("present:"), "{text}");
+    assert!(text.contains("state: serving"), "{text}");
+    assert!(text.contains("freshness: writer-gone"), "{text}");
+    assert!(text.contains("stale"), "{text}");
+
+    // Present socket + live seam stamped by a live writer
+    // (pid 1, socket identity unbound 0/0): rc0, live.
+    write_seam(GuestServeStatus {
+        state: ServeState::Serving,
+        sessions_started: 1,
+        writer_pid: 1,
+        updated_epoch_secs: now,
+        ..GuestServeStatus::default()
+    });
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("freshness: live"), "{text}");
+    assert!(text.contains("writer pid 1"), "{text}");
+
+    // Present socket + live seam stamped with a different
+    // socket identity: socket-mismatch, rc1, even though
+    // the writer pid is alive.
+    write_seam(GuestServeStatus {
+        state: ServeState::Serving,
+        sessions_started: 1,
+        writer_pid: 1,
+        updated_epoch_secs: now,
+        socket_dev: 1,
+        socket_ino: 1,
+        ..GuestServeStatus::default()
+    });
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("present:"), "{text}");
+    assert!(text.contains("freshness: socket-mismatch"), "{text}");
+    assert!(text.contains("stale"), "{text}");
+
+    // Present socket + legacy v1 serving seam: rc0 with
+    // the unknown-freshness caveat.
+    std::fs::write(
+        &status_path,
+        "crabby-guest-serve-status 1\n\
+         state=serving\n\
+         stopped=none\n\
+         sessions-started=1\n\
+         sessions-clean=0\n\
+         sessions-failed=0\n\
+         messages=3\n\
+         peak-windows=0\n\
+         files-received=0\n\
+         files-sent=0\n\
+         files-aborted=0\n\
+         files-retained-for-resume=0\n\
+         window-control-sent=0\n\
+         window-control-unsent=0\n",
+    )
+    .unwrap();
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("freshness: legacy snapshot"), "{text}");
+    assert!(text.contains("freshness unknown"), "{text}");
 
     // Present socket + ended seam: socket may be stale, rc1.
     write_seam(ended);

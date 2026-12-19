@@ -945,11 +945,33 @@ refuse to launch, and `assoc decide` stays decision-only.
   `failed`/`bind-error`); later publish failures warn and
   fail the exit code without killing a live session.
   `guest-agent status <status-file>` strictly parses and
-  prints the snapshot; it is last-reported state, not proof
-  the serve process is alive (a killed serve leaves a stale
-  `serving` snapshot). Evidence is fixture/socket CLI tests
+  prints the snapshot. Snapshots are v2
+  (`crabby-guest-serve-status 2`): every publish is stamped
+  with `writer-pid`, `updated-epoch-secs`, and the bound
+  socket's `socket-dev`/`socket-ino` (0 = unknown/unbound;
+  the bind-error publish is stamped with no socket
+  identity, and the initial publish happens after bind, so
+  its socket identity is real). Legacy v1 snapshots still
+  parse, with zero stamp fields. Both status readers print
+  a freshness verdict from the stamp: `live` (writer pid
+  exists and, where the socket path is known and an
+  identity was stamped, it still names the same file),
+  `writer-gone`, `socket-mismatch` (socket path missing or
+  naming a different file), or `legacy snapshot` (no
+  stamp; freshness unknown), with the writer pid and
+  snapshot age where stamped. The stamp proves
+  writer/socket identity at publish and writer liveness
+  now, but it is still not a heartbeat — counts are
+  last-reported state and nothing proves a guest is
+  attached; a reused pid also reads as `live`, so `live`
+  means "not proven gone", not proof of identity.
+  `guest-agent status` exits 1 when a `listening`/`serving`
+  snapshot's stamp proves it stale (`writer-gone` or
+  `socket-mismatch`); legacy and terminal snapshots keep
+  exit 0. Evidence is fixture/socket CLI tests
   (listening-to-ended across a real client session,
-  symlink/bind/corrupt refusals); no live QEMU guest or
+  symlink/bind/corrupt refusals, dead-writer/live-writer/
+  legacy freshness exit codes); no live QEMU guest or
   shell consumer verified yet.
   The managed route consumes that seam:
   `vm guest <registry.txt> <name> status
@@ -967,14 +989,23 @@ refuse to launch, and `assoc decide` stays decision-only.
   flagged rather than reconciled: a `listening`/`serving`
   snapshot with an absent socket is inconsistent/stale,
   and an `ended`/`failed` snapshot with a present socket
-  may be looking at a stale socket. Exit 0 requires all
-  three: the socket present, the seam parsing strictly,
-  and the state `listening` or `serving`; anything else
-  exits 1. Even then the snapshot is last-reported state,
-  not proof of life — the socket probe does not connect,
-  so neither half proves a guest is attached. Evidence is
-  fixture/socket CLI tests; a live QEMU guest and a
-  shell/UI consumer are still owed.
+  may be looking at a stale socket. The freshness verdict
+  (above) is computed with the spec's socket path, so a
+  stamped socket identity is checked against the file
+  now at that path. Exit 0 requires the socket present,
+  the seam parsing strictly, the state `listening` or
+  `serving`, and freshness `live` or `legacy` (legacy
+  keeps the old behaviour with the unknown-freshness
+  caveat printed); a live state whose stamp proves it
+  stale (`writer-gone`/`socket-mismatch`) exits 1 with an
+  explicit stale note even when a socket file is present
+  — two stale artefacts no longer agree into exit 0.
+  Anything else exits 1. Even then the snapshot is
+  last-reported state, not proof of life — the socket
+  probe does not connect, so neither half proves a guest
+  is attached, and a reused writer pid reads as `live`.
+  Evidence is fixture/socket CLI tests; a live QEMU guest
+  and a shell/UI consumer are still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
