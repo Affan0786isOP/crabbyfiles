@@ -290,46 +290,104 @@ pub fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let c = c.to_lowercase().next().unwrap_or(c);
-        out.push(match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            'ñ' => 'n',
-            'ç' => 'c',
-            'ß' => 's',
-            other => other,
-        });
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => out.push('o'),
+            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'ñ' => out.push('n'),
+            'ç' => out.push('c'),
+            'ł' => out.push('l'),
+            'ą' => out.push('a'),
+            'ć' => out.push('c'),
+            'ę' => out.push('e'),
+            'ń' => out.push('n'),
+            'ś' => out.push('s'),
+            'ź' | 'ż' => out.push('z'),
+            'đ' | 'ð' => out.push('d'),
+            // Ligatures / sharp-s expand to their two-letter
+            // spelling so "strasse" finds "Straße" and "oeuvre"
+            // finds "œuvre"; a single-letter fold would lose the
+            // second letter a searcher actually types.
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'þ' => out.push_str("th"),
+            other => out.push(other),
+        }
     }
     out
 }
 
+/// Picker label for one display language: languages without a
+/// Settings catalogue (chrome falls back to English, row bodies
+/// stay English) are labelled partial so the picker never
+/// implies a full translation exists. `label` is the picker's
+/// own spelling; the catalogue check keys off the language id.
+pub fn language_picker_label(id: &str, label: &str) -> String {
+    if Lang::has_catalogue(id) {
+        label.to_string()
+    } else {
+        format!("{label} (partial)")
+    }
+}
+
+/// Same labelling keyed by picker display name, for renderers
+/// whose choice options carry names rather than ids. Unknown
+/// names pass through unchanged (never guessed partial).
+pub fn language_picker_label_for_name(name: &str) -> String {
+    match settings::LANGUAGES.iter().find(|(_, label)| *label == name) {
+        Some((id, label)) => language_picker_label(id, label),
+        None => name.to_string(),
+    }
+}
+
 // ------------------------------------------------------- sensitive keys
 
-const SENSITIVE_MARKERS: &[&str] = &[
+/// Whole-token markers: a key is split into segments on
+/// `.`/`_`/`-` and a segment must match exactly, so `pin`,
+/// `wifi_key`, `encryption_key`, `user_pin`, `remote.auth` and
+/// `auth` are sensitive while `keyboard`, `author` and
+/// `shipping` (which merely contain those letters) are not.
+const SENSITIVE_SEGMENTS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
     "secret",
+    "secrets",
     "token",
     "credential",
-    "private_key",
-    "api_key",
-    "apikey",
-    "pin_code",
-    ".pin",
-    "auth_key",
+    "credentials",
+    "pin",
+    "key",
+    "auth",
     "bearer",
     "cookie",
-    "session_key",
     "totp",
-    "otp_code",
+    "otp",
     "psk",
+    "apikey",
+    "autologin",
+    // Security-posture segments, not just secrets: an import
+    // must not flip auto-login, agent permissions, sign-in
+    // options or the privacy sensors, wherever spelled.
+    "agent",
+    "signin",
+    "location",
+    "microphone",
+    "camera",
+    "hotspot",
+];
+
+/// Multi-segment markers that only mean something together
+/// (`agent_access`, `auto_login`, `remote_desktop`,
+/// `nearby_discoverable`, `activity_history`, `private_key`
+/// is already covered by the `key` segment).
+const SENSITIVE_PHRASES: &[&str] = &[
     "agent_access",
     "auto_login",
-    "autologin",
     "remote_desktop",
     "nearby_discoverable",
     "activity_history",
@@ -337,28 +395,55 @@ const SENSITIVE_MARKERS: &[&str] = &[
 
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    if SENSITIVE_MARKERS.iter().any(|m| k.contains(m)) {
+    if SENSITIVE_PHRASES.iter().any(|m| k.contains(m)) {
         return true;
     }
-    // Security-posture keys, not just secrets: an import must not
-    // flip auto-login, agent permissions, sign-in options or the
-    // privacy sensors the settings agent API already treats as
-    // sensitive, and export/history must not disclose them either.
-    let segments: Vec<&str> = k.split('.').collect();
-    if segments.iter().any(|s| matches!(*s, "agent" | "signin")) {
+    let segments: Vec<&str> = k
+        .split(['.', '_', '-'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.iter().any(|seg| SENSITIVE_SEGMENTS.contains(seg)) {
         return true;
     }
-    // Sensor toggles under any prefix (core or ext.*): an import
-    // must not turn location/mic/camera on, wherever spelled.
-    k.split('.').any(|seg| {
-        matches!(
-            seg,
-            "location" | "microphone" | "camera" | "hotspot" | "agent_access"
-        )
-    }) || matches!(
-        k.as_str(),
-        "accounts.auto_login" | "privacy.location" | "privacy.microphone" | "privacy.camera"
-    )
+    // Family child data: names, limits, bedtimes and app lists
+    // under a `family` segment that names a child (or the ext
+    // family module at all) never export or import — an import
+    // must not invent or relax a child's restrictions, and an
+    // export must not disclose them.
+    if segments.contains(&"family")
+        && segments
+            .iter()
+            .any(|seg| matches!(*seg, "child" | "children" | "kid" | "kids"))
+    {
+        return true;
+    }
+    if k.starts_with("ext.family.") {
+        return true;
+    }
+    // Proxy credentials by key shape (`proxy_user`,
+    // `network.proxy.password` is already caught above).
+    if segments.contains(&"proxy")
+        && segments
+            .iter()
+            .any(|seg| matches!(*seg, "user" | "username" | "login"))
+    {
+        return true;
+    }
+    false
+}
+
+/// A value that embeds credentials in a URL
+/// (`scheme://user:pass@host`, `scheme://token@host`) is
+/// sensitive whatever key holds it — the classic case is a
+/// proxy URL. Checked on export (redact) and import (refuse).
+pub fn value_has_url_credentials(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // userinfo is everything before the last '@' in the
+    // authority; a bare host never contains one.
+    authority.contains('@')
 }
 
 pub const REDACTED: &str = "<redacted>";
@@ -376,7 +461,9 @@ pub const MAX_VALUE_CHARS: usize = 4096;
 pub fn export_text(cfg: &Config) -> String {
     let mut clean = Config::new();
     for (key, value) in cfg.flatten() {
-        if is_sensitive_key(&key) {
+        if is_sensitive_key(&key)
+            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
+        {
             clean.set(&key, ConfigValue::String(REDACTED.into()));
         } else {
             clean.set(&key, value);
@@ -542,6 +629,22 @@ fn validate_known_core_key(key: &str, value: &ConfigValue) -> Result<(), String>
     }
 }
 
+/// Unicode bidi controls and zero-width format characters:
+/// invisible in the panel, able to reorder or hide text.
+pub fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+    )
+}
+
 fn validate_import(text: &str) -> Result<Config, String> {
     if text.len() > MAX_IMPORT_BYTES {
         return Err(format!(
@@ -563,7 +666,23 @@ fn validate_import(text: &str) -> Result<Config, String> {
                 if s.chars().count() > MAX_VALUE_CHARS {
                     return Err(format!("value for {key} exceeds {MAX_VALUE_CHARS} chars"));
                 }
-                if s.chars().any(|c| c.is_control() && c != '\t') {
+                // Bidi/zero-width format characters are refused
+                // in every value: they make a stored label or
+                // path render as something other than what it
+                // is (Trojan-Source style spoofing in the panel).
+                if s.chars().any(is_bidi_or_zero_width) {
+                    return Err(format!(
+                        "value for {key} contains bidi or zero-width characters"
+                    ));
+                }
+                // Extension overrides are single-line scalars
+                // the registry replays into rows and backend
+                // state files; tab/control characters there can
+                // forge extra state lines, so ext values refuse
+                // them outright (core values keep the tab
+                // allowance their owners already rely on).
+                let ext = key.starts_with("ext.");
+                if s.chars().any(|c| c.is_control() && (ext || c != '\t')) {
                     return Err(format!("value for {key} contains control characters"));
                 }
                 Ok(())
@@ -607,7 +726,9 @@ pub fn import_preview(current: &Config, text: &str) -> Result<ImportPreview, Str
     let mut refused = Vec::new();
     let mut unchanged = 0;
     for (key, value) in incoming.flatten() {
-        if is_sensitive_key(&key) {
+        if is_sensitive_key(&key)
+            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
+        {
             refused.push(key);
         } else if current.get(&key) == Some(&value) {
             unchanged += 1;
@@ -632,7 +753,9 @@ pub fn import_apply(current: &Config, text: &str) -> Result<(Config, ImportPrevi
     let incoming = validate_import(text)?;
     let mut out = current.clone();
     for (key, value) in incoming.flatten() {
-        if !is_sensitive_key(&key) {
+        if !is_sensitive_key(&key)
+            && !matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
+        {
             out.set(&key, value);
         }
     }
@@ -674,7 +797,12 @@ pub fn history_path() -> PathBuf {
 }
 
 fn sanitize_field(s: &str) -> String {
+    // Control characters become spaces (one entry stays one
+    // line); bidi/zero-width format characters are stripped
+    // entirely so a planted log cannot make an id or value
+    // render as something other than what it is.
     s.chars()
+        .filter(|c| !is_bidi_or_zero_width(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(256)
         .collect()
@@ -683,7 +811,7 @@ fn sanitize_field(s: &str) -> String {
 /// One history line: `<unix>\t<id>\t<value>` with sensitive values
 /// redacted at write time, never merely hidden on read.
 pub fn history_line(unix_secs: i64, id: &str, value: &str) -> String {
-    let v = if is_sensitive_key(id) {
+    let v = if is_sensitive_key(id) || value_has_url_credentials(value) {
         REDACTED.to_string()
     } else {
         sanitize_field(value)
@@ -694,9 +822,13 @@ pub fn history_line(unix_secs: i64, id: &str, value: &str) -> String {
 pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
     // Bounded even for direct callers: a planted multi-MB log
     // yields at most the newest-cap worth of entries, and each
-    // field is sanitized/capped like the write path.
-    text.lines()
-        .take(MAX_HISTORY_ENTRIES * 4)
+    // field is sanitized/capped like the write path. The tail
+    // is taken, not the head: history is append-only, so the
+    // newest entries are at the end and a head-take would
+    // freeze the panel on the oldest 800 lines forever.
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(MAX_HISTORY_ENTRIES * 4)..];
+    tail.iter()
         .filter_map(|line| {
             let mut parts = line.splitn(3, '\t');
             let unix_secs: i64 = parts.next()?.trim().parse().ok()?;
@@ -829,23 +961,68 @@ pub fn recent_history(limit: usize) -> Vec<HistoryEntry> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppletActivation {
-    /// Switch the Settings panel to this category.
-    OpenCategory(Category),
+    /// Switch the Settings panel to this category, scrolled to
+    /// the applet's anchor row. `page`/`anchor` are the launch
+    /// plan's own target, carried through so the integrator can
+    /// resolve the anchor instead of dropping it.
+    OpenCategory {
+        category: Category,
+        page: &'static str,
+        anchor: &'static str,
+        requires_confirmation: bool,
+    },
     /// Registry-authored sibling binary + fixed argv; the shell
     /// launches it (never caller-supplied).
-    LaunchSibling { program: String, args: Vec<String> },
+    LaunchSibling {
+        program: String,
+        args: Vec<String>,
+        requires_confirmation: bool,
+    },
     /// Filtered Control Panel collection view.
-    Collection { filter: &'static str },
+    Collection {
+        filter: &'static str,
+        requires_confirmation: bool,
+    },
     /// Honest refusal with the registry's reason.
     Unavailable(String),
 }
 
-/// Settings page slug (applet mapping) -> panel category.
+impl AppletActivation {
+    /// Admin applets and Credential Manager must be confirmed
+    /// by the integrator before anything opens or launches;
+    /// the flag travels with the activation so it cannot be
+    /// dropped between plan and execution.
+    pub fn requires_confirmation(&self) -> bool {
+        match self {
+            AppletActivation::OpenCategory {
+                requires_confirmation,
+                ..
+            }
+            | AppletActivation::LaunchSibling {
+                requires_confirmation,
+                ..
+            }
+            | AppletActivation::Collection {
+                requires_confirmation,
+                ..
+            } => *requires_confirmation,
+            AppletActivation::Unavailable(_) => false,
+        }
+    }
+}
+
+/// Settings page slug (applet mapping) -> panel category. Every
+/// page in the applet catalogue's allowlist resolves; the
+/// category is the one the registry actually hosts the module
+/// under (notifications under Sound, search under Startup,
+/// multitasking under Personalization), so an applet click and
+/// a deep link land on the same page.
 pub fn category_for_page(page: &str) -> Option<Category> {
     Some(match page {
         "display" => Category::Display,
         "personalization" => Category::Personalization,
         "sound" => Category::Sound,
+        "notifications" => Category::Sound,
         "network" => Category::Network,
         "power" => Category::Power,
         "storage" => Category::Storage,
@@ -853,16 +1030,18 @@ pub fn category_for_page(page: &str) -> Option<Category> {
         "printers" => Category::Printers,
         "apps" | "default-apps" => Category::DefaultApps,
         "startup" => Category::Startup,
+        "search" => Category::Startup,
         "gaming" => Category::Gaming,
         "accounts" | "users" => Category::Users,
         "time-language" | "time" | "language" => Category::TimeLanguage,
         "update" | "system-update" => Category::Update,
         "privacy" | "privacy-security" => Category::Privacy,
         "accessibility" | "input" => Category::Accessibility,
+        "multitasking" => Category::Personalization,
         "control-panel" => Category::DefaultApps,
         "advanced" | "troubleshooting" | "policy" | "config_editor" => Category::Update,
         "scheduler" => Category::Startup,
-        "storage_spaces" => Category::Storage,
+        "storage_spaces" | "optimize" => Category::Storage,
         "color" => Category::Display,
         "fonts" => Category::Personalization,
         "charmap" => Category::Accessibility,
@@ -876,20 +1055,77 @@ pub fn category_for_page(page: &str) -> Option<Category> {
     })
 }
 
+/// Registry module slug behind an applet page slug, when the
+/// page is an extension module (`privacy-security` ->
+/// `privacy_security`, `system-update` -> `system_update`).
+pub fn module_for_page(page: &str) -> Option<&'static str> {
+    Some(match page {
+        "privacy-security" => "privacy_security",
+        "system-update" => "system_update",
+        "time-language" => "time_language",
+        "control-panel" => "control_applets",
+        other => crate::settings_registry::page_for_module(other)?.module,
+    })
+}
+
+/// Resolve an applet anchor to a row index in the target
+/// category's row list, for scroll/focus on open. Exact
+/// `ext.<module>.<anchor>` first, then any row of that module
+/// whose id carries the anchor as a segment, then the module
+/// header row — the anchor always lands somewhere honest on
+/// its own page rather than at the top of the category.
+pub fn resolve_anchor_row(row_ids: &[String], page: &str, anchor: &str) -> Option<usize> {
+    let module = module_for_page(page)?;
+    let exact = format!("ext.{module}.{anchor}");
+    if let Some(i) = row_ids.iter().position(|id| *id == exact) {
+        return Some(i);
+    }
+    let prefix = format!("ext.{module}.");
+    let anchor_norm = anchor.replace('-', "_");
+    if let Some(i) = row_ids.iter().position(|id| {
+        id.strip_prefix(&prefix).is_some_and(|native| {
+            native
+                .split(['.', '_', '-'])
+                .any(|seg| seg == anchor || seg == anchor_norm)
+                || native.replace('-', "_").contains(&anchor_norm)
+        })
+    }) {
+        return Some(i);
+    }
+    row_ids
+        .iter()
+        .position(|id| *id == format!("ext.{module}.__header"))
+}
+
 pub fn activate_applet(applet_id: &str) -> AppletActivation {
     match applets::plan_launch(applet_id, &[]) {
-        Ok(plan) => match plan.kind {
-            LaunchKind::SettingsDeepLink { page, .. } => match category_for_page(page) {
-                Some(cat) => AppletActivation::OpenCategory(cat),
-                None => AppletActivation::Unavailable(format!(
-                    "Settings page '{page}' is not in this panel yet"
-                )),
-            },
-            LaunchKind::SiblingBinary { program, args } => {
-                AppletActivation::LaunchSibling { program, args }
+        Ok(plan) => {
+            let requires_confirmation = plan.requires_confirmation;
+            match plan.kind {
+                LaunchKind::SettingsDeepLink { page, anchor, .. } => {
+                    match category_for_page(page) {
+                        Some(category) => AppletActivation::OpenCategory {
+                            category,
+                            page,
+                            anchor,
+                            requires_confirmation,
+                        },
+                        None => AppletActivation::Unavailable(format!(
+                            "Settings page '{page}' is not in this panel yet"
+                        )),
+                    }
+                }
+                LaunchKind::SiblingBinary { program, args } => AppletActivation::LaunchSibling {
+                    program,
+                    args,
+                    requires_confirmation,
+                },
+                LaunchKind::Collection { filter } => AppletActivation::Collection {
+                    filter,
+                    requires_confirmation,
+                },
             }
-            LaunchKind::Collection { filter } => AppletActivation::Collection { filter },
-        },
+        }
         Err(e) => AppletActivation::Unavailable(e.to_string()),
     }
 }
@@ -1045,7 +1281,7 @@ mod tests {
         // refusal; none panics, none invents a target.
         for a in applets::icon_view() {
             match activate_applet(a.id) {
-                AppletActivation::OpenCategory(_) => {}
+                AppletActivation::OpenCategory { .. } => {}
                 AppletActivation::LaunchSibling { program, .. } => {
                     assert!(program.starts_with("crabby-"), "{program}");
                 }
@@ -1158,5 +1394,163 @@ mod tests {
         assert_eq!(entries.len(), 1);
         // Sanitized on parse; redaction still applied by readers.
         assert!(!entries[0].id.contains('\t'));
+    }
+    #[test]
+    fn chunk3_sensitive_key_segment_based() {
+        for key in [
+            "pin",
+            "wifi.pin",
+            "wifi_key",
+            "network.wifi_key",
+            "encryption_key",
+            "user_pin",
+            "auth",
+            "remote.auth",
+            "ext.remote.auth",
+            "proxy_user",
+            "network.proxy.username",
+            "family.child.sam.screen_time",
+            "ext.family.family.child.sam",
+            "api_key",
+            "session_key",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be sensitive");
+        }
+        for key in [
+            "time.keyboard_layout",
+            "author.name",
+            "shipping.enabled",
+            "network.proxy_url",
+            "personalization.theme",
+            "display.brightness_pct",
+        ] {
+            assert!(!is_sensitive_key(key), "{key} must not be sensitive");
+        }
+        // Proxy URL credentials are sensitive by value.
+        assert!(value_has_url_credentials("http://user:pass@proxy:8080"));
+        assert!(value_has_url_credentials("socks5://token@proxy:1080"));
+        assert!(!value_has_url_credentials("http://proxy:8080"));
+        assert!(!value_has_url_credentials("not a url @ all"));
+        let current = sample();
+        let incoming = "network.proxy_url = \"http://user:pass@proxy:8080\"\n\
+                        wifi_key = \"hunter2\"\n\
+                        family.child.sam.limit = 60\n\
+                        personalization.theme = \"light\"\n";
+        let preview = import_preview(&current, incoming).unwrap();
+        assert_eq!(preview.changed, vec!["personalization.theme"]);
+        assert_eq!(preview.refused.len(), 3);
+        let mut c = sample();
+        c.set(
+            "network.proxy_url",
+            ConfigValue::String("http://user:pass@proxy:8080".into()),
+        );
+        assert!(!export_text(&c).contains("pass@"));
+    }
+
+    #[test]
+    fn chunk3_ext_values_refuse_control_tab_bidi() {
+        let current = sample();
+        for hostile in [
+            "ext.gaming.mode = \"on\tforged=line\"",
+            "ext.gaming.mode = \"on\u{202e}evil\"",
+            "ext.gaming.mode = \"on\u{200b}evil\"",
+            "personalization.theme = \"dark\u{2066}\"",
+        ] {
+            assert!(
+                import_preview(&current, hostile).is_err(),
+                "accepted hostile ext value: {hostile:?}"
+            );
+        }
+        assert!(import_preview(&current, "ext.gaming.mode = \"on\"").is_ok());
+    }
+
+    #[test]
+    fn chunk3_history_tail_and_sanitize() {
+        let mut text = String::new();
+        for i in 0..2000 {
+            text.push_str(&format!("{i}\text.gaming.game_mode\ton\n"));
+        }
+        let entries = parse_history(&text);
+        assert_eq!(entries.len(), MAX_HISTORY_ENTRIES * 4);
+        assert_eq!(entries.first().unwrap().unix_secs, 1200);
+        assert_eq!(entries.last().unwrap().unix_secs, 1999);
+        let line = history_line(1, "ext.x\u{202e}y", "a\u{200b}b\u{feff}c");
+        assert!(!line.contains('\u{202e}'));
+        assert!(line.ends_with("\tabc"), "{line:?}");
+    }
+
+    #[test]
+    fn chunk3_fold_and_picker_partial() {
+        assert_eq!(fold("Straße"), "strasse");
+        assert_eq!(fold("Œuvre"), "oeuvre");
+        assert_eq!(fold("Æsop"), "aesop");
+        assert_eq!(fold("Łódź"), "lodz");
+        assert_eq!(fold("Đakovo"), "dakovo");
+        assert_eq!(fold("Øresund"), "oresund");
+        assert_eq!(
+            language_picker_label("ja", "Japanese"),
+            "Japanese (partial)"
+        );
+        assert_eq!(language_picker_label("de", "German"), "German");
+        assert_eq!(language_picker_label_for_name("Hindi"), "Hindi (partial)");
+        assert_eq!(language_picker_label_for_name("Spanish"), "Spanish");
+        assert_eq!(language_picker_label_for_name("Klingon"), "Klingon");
+    }
+
+    #[test]
+    fn chunk3_activation_carries_confirmation_page_anchor() {
+        // Credential Manager is not admin but must confirm, and
+        // its page/anchor survive activation.
+        match activate_applet("credential-manager") {
+            AppletActivation::OpenCategory {
+                category,
+                page,
+                anchor,
+                requires_confirmation,
+            } => {
+                assert_eq!(category, Category::Users);
+                assert_eq!(page, "accounts");
+                assert_eq!(anchor, "credentials");
+                assert!(requires_confirmation);
+            }
+            other => panic!("credential-manager: {other:?}"),
+        }
+        // Admin sibling launch carries the flag.
+        let services = activate_applet("services");
+        assert!(services.requires_confirmation(), "{services:?}");
+        // Non-admin applet does not.
+        assert!(!activate_applet("display").requires_confirmation());
+        // Every allowlisted page resolves to a category, and
+        // the previously missing three land where the registry
+        // hosts them.
+        for page in applets::ALLOWED_PAGES {
+            assert!(category_for_page(page).is_some(), "page {page}");
+        }
+        assert_eq!(
+            category_for_page("multitasking"),
+            Some(Category::Personalization)
+        );
+        assert_eq!(category_for_page("notifications"), Some(Category::Sound));
+        assert_eq!(category_for_page("search"), Some(Category::Startup));
+        // Anchor resolution: exact, segment, header fallback.
+        let rows: Vec<String> = [
+            "display.brightness",
+            "ext.notifications.__header",
+            "ext.notifications.notifications.dnd",
+            "ext.accounts.__header",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(resolve_anchor_row(&rows, "notifications", "icons"), Some(1));
+        assert_eq!(
+            resolve_anchor_row(&rows, "notifications", "notifications.dnd"),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_anchor_row(&rows, "accounts", "credentials"),
+            Some(3)
+        );
+        assert_eq!(resolve_anchor_row(&rows, "nope", "x"), None);
     }
 }

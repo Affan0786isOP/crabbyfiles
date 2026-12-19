@@ -32,9 +32,58 @@ Companion docs (do not duplicate their content here; link out):
 `docs/EVENT_VIEWER.md`, `docs/UPDATES.md`, `docs/RECOVERY.md`,
 `docs/SHELL_INTEGRATION.md`, `docs/PRIVACY.md`.
 
+
+## 0. Current state (2026-12-19)
+
+Counts below are regenerated from code, not hand-counted; the
+2026-12-15 spec sections that follow are historical where they
+disagree with this section.
+
+- **16 core categories** (`Category::ALL`): Display, Sound,
+  Network, Power, Storage, Bluetooth, Printers, Default Apps,
+  Startup, Personalization, Gaming, Users, Time & Language,
+  Update, Privacy, Accessibility.
+- **36 registry extension modules** (`settings_registry::PAGES`)
+  render rows under those categories, including Control Panel
+  (61 applets: 8 Available, 9 Partial, 44 ModelOnly,
+  0 NotImplemented; 24 admin + Credential Manager are
+  confirmation-gated and danger-styled).
+- **59 core pages** (`settings_core::CORE_PAGES`) in 11 bundles:
+  1 Live, 44 Mixed, 8 Stored, 5 Sibling (Device Manager,
+  Services, Security center, Firewall, Recovery — clicking one
+  asks for confirmation, then launches the sibling program),
+  1 Locked. Audit invariant: a Stored page whose module has a
+  host or applet backend fails `audit_catalog()` and must be
+  reclassified.
+- **8 host-executor modules** (confirmed writes apply to the
+  host): input, accessibility, time_language, multitasking,
+  privacy_security, search, storage, apps.
+- **16 applet file backends** (advanced, scheduler, optimize,
+  troubleshooting, storage_spaces, policy, config_editor,
+  color, fonts, charmap, remote, power_plans, phone_modem,
+  family, explorer_options, speech); graphics_diag is
+  report-only and its rows render "not probed" when no probe
+  data exists, never zero counts.
+- **Deep links** unify every emitted spelling through
+  `settings_deeplink::parse_settings_deeplink`:
+  `crabby-settings://<page>[/<row>]`,
+  `settings://<category>/<row>` (registry/agent search),
+  `settings:<slug>`, extension-module slugs (notifications
+  lands under Sound, search under Startup — where the registry
+  hosts them), core page ids (`system.display`), and colon row
+  ids (`startup.entry:foo.desktop`).
+- **CLI** (`crabby-shell settings ...`) is strict: exact arity
+  per subcommand, extra positionals refused, `--confirm` at
+  most once and only trailing where meaningful (a literal
+  `--confirm` value stays settable), invalid `history` count is
+  a usage error (exit 2). `settings applet-plan <module>` is
+  the read-only plan/status surface for applet modules;
+  absent inventory is explicit "not probed" and no helper or
+  process is spawned.
+
 ---
 
-## 1. Verified current state (2026-12-15)
+## 1. Verified current state (2026-12-15, historical)
 
 Everything in this section was read from the tree, not assumed. Re-verify
 before quoting it after any settings change.

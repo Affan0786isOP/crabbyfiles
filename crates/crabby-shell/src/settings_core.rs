@@ -172,7 +172,9 @@ impl BackendStatus {
     pub fn label(self) -> &'static str {
         match self {
             BackendStatus::Live => "applies to the system",
-            BackendStatus::Mixed => "core rows apply; advanced rows stored unless dispatched",
+            BackendStatus::Mixed => {
+                "core/backend rows apply; remaining advanced rows stored unless dispatched"
+            }
             BackendStatus::Stored => "stored preferences; no system backend yet",
             BackendStatus::Sibling => "opens the sibling Crabby program",
             BackendStatus::Locked => "locked by design",
@@ -298,7 +300,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Multitasking",
         C::Personalization,
         Some("multitasking"),
-        Stored,
+        Mixed,
         "snap alt-tab workspaces virtual desktops tiling shake",
     ),
     page(
@@ -316,7 +318,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Advanced system settings",
         C::Update,
         Some("advanced"),
-        Stored,
+        Mixed,
         "environment variables performance startup recovery sysdm advanced",
     ),
     page(
@@ -325,7 +327,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Optimize drives",
         C::Storage,
         Some("optimize"),
-        Stored,
+        Mixed,
         "defrag trim ssd hdd fragmentation optimize drives",
     ),
     page(
@@ -334,7 +336,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Storage Spaces",
         C::Storage,
         Some("storage_spaces"),
-        Stored,
+        Mixed,
         "storage pool raid mirror parity pooled volumes resiliency",
     ),
     page(
@@ -343,7 +345,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Group Policy",
         C::Update,
         Some("policy"),
-        Stored,
+        Mixed,
         "group policy gpedit administrative templates computer user configuration",
     ),
     page(
@@ -352,7 +354,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Configuration Editor",
         C::Update,
         Some("config_editor"),
-        Stored,
+        Mixed,
         "registry regedit configuration tree keys values export import",
     ),
     page(
@@ -361,7 +363,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Power Options",
         C::Power,
         Some("power_plans"),
-        Stored,
+        Mixed,
         "power plan sleep hibernate screen timeout battery powercfg",
     ),
     page(
@@ -398,7 +400,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Mouse, touchpad & pen",
         C::Accessibility,
         Some("input"),
-        Stored,
+        Mixed,
         "mouse pointer touchpad keyboard pen touch speed scroll",
     ),
     page(
@@ -424,7 +426,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Color Management",
         C::Display,
         Some("color"),
-        Stored,
+        Mixed,
         "icc profile color management calibrate display printer rendering intent",
     ),
     // Network (5)
@@ -461,7 +463,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Remote Settings",
         C::Network,
         Some("remote"),
-        Stored,
+        Mixed,
         "remote desktop remote assistance allow remote connections rdp",
     ),
     page(
@@ -470,7 +472,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Phone and Modem",
         C::Network,
         Some("phone_modem"),
-        Stored,
+        Mixed,
         "phone modem dialing rules area code telephon",
     ),
     // Personalization (6)
@@ -516,7 +518,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Fonts",
         C::Personalization,
         Some("fonts"),
-        Stored,
+        Mixed,
         "fonts install font preview typefaces families hide",
     ),
     page(
@@ -525,7 +527,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "File Explorer Options",
         C::Personalization,
         Some("explorer_options"),
-        Stored,
+        Mixed,
         "folder options file explorer show hidden files extensions single click",
     ),
     // Apps (6)
@@ -553,7 +555,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Installed apps & optional features",
         C::DefaultApps,
         Some("apps"),
-        Stored,
+        Mixed,
         "installed uninstall optional features permissions",
     ),
     page(
@@ -579,7 +581,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Task Scheduler",
         C::Startup,
         Some("scheduler"),
-        Stored,
+        Mixed,
         "scheduled tasks cron trigger logon boot timer automation",
     ),
     // Accounts (4)
@@ -616,7 +618,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Family Safety",
         C::Users,
         Some("family"),
-        Stored,
+        Mixed,
         "family safety parental controls child account screen time limits",
     ),
     // Time & language (2)
@@ -673,7 +675,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Hearing",
         C::Accessibility,
         Some("accessibility"),
-        Stored,
+        Mixed,
         "captions live captions mono audio visual alerts",
     ),
     page(
@@ -691,7 +693,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Character Map",
         C::Accessibility,
         Some("charmap"),
-        Stored,
+        Mixed,
         "character map charmap unicode symbols special characters copy glyph",
     ),
     page(
@@ -700,7 +702,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Speech Recognition",
         C::Accessibility,
         Some("speech"),
-        Stored,
+        Mixed,
         "speech recognition voice control dictation microphone setup",
     ),
     // Privacy & security (5)
@@ -719,7 +721,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Search permissions",
         C::Startup,
         Some("search"),
-        Stored,
+        Mixed,
         "search indexing history web search find files",
     ),
     sibling_page(
@@ -772,7 +774,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Troubleshooting",
         C::Update,
         Some("troubleshooting"),
-        Stored,
+        Mixed,
         "troubleshooter diagnostics fix problems guided repair",
     ),
     sibling_page(
@@ -906,6 +908,20 @@ pub fn audit_catalog() -> Vec<String> {
             }
             (BackendStatus::Stored, None, _) => {
                 problems.push(format!("stored page {} has no ext module", p.id))
+            }
+            // A Stored page claims "no system backend yet"; if
+            // its module is a host-executor surface or has an
+            // applet file backend, that claim is stale and the
+            // page must be reclassified (Mixed), never left
+            // understating a backend that exists.
+            (BackendStatus::Stored, Some(module), _)
+                if settings_registry::is_host_module(module)
+                    || crate::settings_applet_backends::has_backend(module) =>
+            {
+                problems.push(format!(
+                    "stored page {} module {module} has a host/applet backend; reclassify",
+                    p.id
+                ))
             }
             _ => {}
         }
@@ -1242,6 +1258,51 @@ mod tests {
         let locked: Vec<_> = CORE_PAGES.iter().filter(|p| p.status == Locked).collect();
         assert_eq!(locked.len(), 1);
         assert_eq!(locked[0].id, "privacy.diagnostics");
+    }
+
+    #[test]
+    fn chunk3_stored_pages_have_no_backend() {
+        // Audit invariant: Stored means no host/applet backend.
+        assert_eq!(audit_catalog(), Vec::<String>::new());
+        for id in [
+            "system.multitasking",
+            "devices.input",
+            "privacy.search",
+            "accessibility.hearing",
+            "system.advanced",
+            "personalization.fonts",
+            "apps.scheduler",
+            "accounts.family-safety",
+            "system.group-policy",
+            "system.config-editor",
+            "system.power-options",
+            "personalization.explorer-options",
+            "accessibility.character-map",
+        ] {
+            assert_eq!(page_by_id(id).unwrap().status, Mixed, "{id}");
+        }
+        // Graphics Diagnostic has no backend state file and no
+        // host executor: Stored stays honest there.
+        assert_eq!(
+            page_by_id("system.graphics-diagnostic").unwrap().status,
+            Stored
+        );
+        // The five sibling pages name their programs.
+        let siblings: Vec<_> = CORE_PAGES
+            .iter()
+            .filter(|p| p.status == Sibling)
+            .map(|p| (p.id, p.sibling.unwrap()))
+            .collect();
+        assert_eq!(
+            siblings,
+            vec![
+                ("devices.device-manager", "crabby-devmgr"),
+                ("apps.services", "crabby-services"),
+                ("privacy.security-center", "crabby-security"),
+                ("privacy.firewall", "crabby-firewall"),
+                ("update.recovery", "crabby-recovery"),
+            ]
+        );
     }
 
     #[test]

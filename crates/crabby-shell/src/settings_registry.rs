@@ -42,12 +42,12 @@ use crate::{
     settings_accessibility, settings_accounts, settings_applet_backends, settings_apps,
     settings_charmap, settings_color, settings_config_editor, settings_control_applets,
     settings_devices, settings_display, settings_env, settings_explorer_options, settings_family,
-    settings_fonts, settings_gaming, settings_graphics_diag, settings_input, settings_multitasking,
-    settings_network, settings_notifications, settings_optimize, settings_personalization,
-    settings_phone_modem, settings_policy, settings_power, settings_power_plans,
-    settings_privacy_security, settings_remote, settings_scheduler, settings_search,
-    settings_sound, settings_speech, settings_storage, settings_storage_spaces,
-    settings_system_update, settings_time_language, settings_troubleshoot,
+    settings_fonts, settings_gaming, settings_input, settings_multitasking, settings_network,
+    settings_notifications, settings_optimize, settings_personalization, settings_phone_modem,
+    settings_policy, settings_power, settings_power_plans, settings_privacy_security,
+    settings_remote, settings_scheduler, settings_search, settings_sound, settings_speech,
+    settings_storage, settings_storage_spaces, settings_system_update, settings_time_language,
+    settings_troubleshoot,
 };
 
 /// One registered extension page.
@@ -837,13 +837,22 @@ fn native_rows(module: &str) -> Vec<Row> {
                 // Mapped applets are activatable (deep-link or
                 // sibling launch via settings_bundle); unmapped
                 // ones stay honest Info rows with the reason.
+                // Admin applets and Credential Manager ask for
+                // confirmation before opening; the row says so
+                // and renders danger-styled, matching the
+                // launch plan's requires_confirmation flag.
+                let needs_confirmation = a.admin || a.id == "credential-manager";
                 let kind = match a.status {
                     settings_control_applets::Status::NotImplemented => {
                         RowKind::Info(a.status.label().to_string())
                     }
                     _ => RowKind::Button {
-                        label: "Open".into(),
-                        danger: false,
+                        label: if needs_confirmation {
+                            "Open\u{2026}".into()
+                        } else {
+                            "Open".into()
+                        },
+                        danger: needs_confirmation,
                     },
                 };
                 row(
@@ -851,10 +860,15 @@ fn native_rows(module: &str) -> Vec<Row> {
                     a.id,
                     a.name.to_string(),
                     format!(
-                        "{} ({}) - {}",
+                        "{} ({}) - {}{}",
                         a.description,
                         a.windows_ref,
-                        a.status.label()
+                        a.status.label(),
+                        if needs_confirmation {
+                            "; administrator applet - asks for confirmation before opening"
+                        } else {
+                            ""
+                        }
                     ),
                     kind,
                 )
@@ -891,10 +905,29 @@ fn native_rows(module: &str) -> Vec<Row> {
             module,
             settings_phone_modem::PhoneModemSettings::default().rows(),
         ),
-        "graphics_diag" => native(
-            module,
-            settings_graphics_diag::GraphicsDiagReport::default().rows(),
-        ),
+        // No probe data reaches the registry render, so the
+        // rows say "not probed" instead of rendering a default
+        // report's zero counts as if hardware were measured.
+        "graphics_diag" => [
+            ("graphics.adapters", "Display adapters"),
+            ("graphics.sound_devices", "Sound devices"),
+            ("graphics.input_devices", "Input devices"),
+            ("graphics.total_vram_mb", "Total video memory"),
+            ("graphics.problems", "Problems"),
+            ("graphics.os_build", "OS build"),
+            ("graphics.directx_equivalent", "DirectX equivalent"),
+        ]
+        .into_iter()
+        .map(|(id, label)| {
+            row(
+                module,
+                id,
+                label.into(),
+                "Not probed: no graphics inventory has been collected on this host".into(),
+                RowKind::Info("not probed".into()),
+            )
+        })
+        .collect(),
         "family" => native(module, settings_family::FamilySettings::default().rows()),
         "explorer_options" => native(
             module,
@@ -1201,37 +1234,44 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     hits
 }
 
-/// Deep-link for a row: `settings://<category-slug>/<row-id>`.
+/// Deep-link for a row: `settings://<category-slug>/<row-id>`,
+/// the spelling agent search emits and
+/// `settings_deeplink::parse_settings_deeplink` accepts (the
+/// slug is the canonical deeplink slug, not a re-derived label).
 pub fn deep_link(cat: Category, row_id: &str) -> String {
-    let slug = cat
-        .label()
-        .to_ascii_lowercase()
-        .replace(" & ", "-")
-        .replace(' ', "-");
-    format!("settings://{slug}/{row_id}")
+    format!(
+        "settings://{}/{row_id}",
+        crate::settings_deeplink::category_slug(cat)
+    )
 }
 
-/// Parse `settings://display/display.brightness`,
-/// `display/display.brightness`, or a bare row id (category is
-/// then resolved by the caller against the registry).
+/// Parse a settings deep link in any emitted spelling
+/// (`settings://cat/row`, `crabby-settings://cat/row`,
+/// ext-module slugs, core page ids, bare ext row ids, colon
+/// row ids) via the one deeplink parser, returning the host
+/// category and row id. A bare non-ext row id keeps the old
+/// contract: category `None`, caller resolves it.
 pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
-    let rest = link
-        .trim()
-        .strip_prefix("settings://")
-        .unwrap_or(link.trim());
-    if rest.is_empty() {
+    let text = link.trim();
+    if text.is_empty() {
         return None;
     }
-    if let Some((head, tail)) = rest.split_once('/') {
-        if let Some(cat) = Category::from_name(head) {
-            return Some((Some(cat), tail.to_string()));
-        }
-        // ext.<module>/... style: module determines the category.
-        if let Some(page) = page_for_module(head) {
-            return Some((Some(page.category), format!("ext.{head}.{tail}")));
+    match crate::settings_deeplink::parse_settings_deeplink(text) {
+        Ok(parsed) => Some((
+            Some(parsed.category),
+            parsed.row.unwrap_or_else(|| parsed.slug.to_string()),
+        )),
+        Err(_) => {
+            // Bare row id with no page head (`display.brightness`,
+            // `startup.entry:foo.desktop`): not a deeplink page,
+            // but a row the caller can resolve by search.
+            if !text.contains('/') && !text.contains("://") {
+                Some((None, text.to_string()))
+            } else {
+                None
+            }
         }
     }
-    Some((None, rest.to_string()))
 }
 
 /// Category owning an extension row id, if registered.
@@ -3748,5 +3788,77 @@ mod tests {
             .find(|r| r.id == "ext.input.host.apply")
             .expect("input apply button");
         assert_eq!(apply.label, "Aplicar al sistema ahora");
+    }
+    #[test]
+    fn chunk3_admin_applet_rows_are_danger_and_say_confirmation() {
+        let page = page_for_module("control_applets").unwrap();
+        let rows = module_rows_with(page, &Config::new());
+        for id in [
+            "ext.control_applets.services",
+            "ext.control_applets.credential-manager",
+            "ext.control_applets.device-manager",
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("{id}"));
+            match &row.kind {
+                RowKind::Button { danger, .. } => assert!(*danger, "{id} must be danger"),
+                other => panic!("{id}: {other:?}"),
+            }
+            assert!(row.desc.contains("confirmation"), "{id}: {}", row.desc);
+        }
+        let display = rows
+            .iter()
+            .find(|r| r.id == "ext.control_applets.display")
+            .unwrap();
+        match &display.kind {
+            RowKind::Button { danger, .. } => assert!(!danger),
+            other => panic!("display: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunk3_graphics_diag_rows_not_probed_not_zero() {
+        let page = page_for_module("graphics_diag").unwrap();
+        let rows = module_rows_with(page, &Config::new());
+        assert_eq!(rows.len(), 7);
+        for row in &rows {
+            match &row.kind {
+                RowKind::Info(v) => assert_eq!(v, "not probed", "{}", row.id),
+                other => panic!("{}: {other:?}", row.id),
+            }
+            assert!(row.desc.contains("Not probed"), "{}", row.id);
+        }
+    }
+
+    #[test]
+    fn chunk3_parse_deep_link_unified_spellings() {
+        assert_eq!(
+            parse_deep_link("settings://display/display.brightness"),
+            Some((Some(Category::Display), "display.brightness".into()))
+        );
+        assert_eq!(
+            parse_deep_link("crabby-settings://notifications"),
+            Some((Some(Category::Sound), "ext.notifications.__header".into()))
+        );
+        assert_eq!(
+            parse_deep_link("system.display"),
+            Some((Some(Category::Display), "ext.display.__header".into()))
+        );
+        assert_eq!(
+            parse_deep_link("settings://startup/startup.entry:foo.desktop"),
+            Some((Some(Category::Startup), "startup.entry:foo.desktop".into()))
+        );
+        assert_eq!(
+            parse_deep_link("display.brightness"),
+            Some((None, "display.brightness".into()))
+        );
+        assert_eq!(parse_deep_link("https://example.com/display"), None);
+        // deep_link slug is the canonical deeplink slug.
+        assert_eq!(
+            deep_link(Category::TimeLanguage, "time.language"),
+            "settings://time-language/time.language"
+        );
     }
 }

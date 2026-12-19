@@ -1,5 +1,23 @@
 # Settings backends (Linux + Windows/macOS apply layer)
 
+Current counts (2026-12-19, regenerated from code): 36 registry
+extension modules render under 16 core categories; 8 host-executor
+modules apply confirmed writes to the host (input, accessibility,
+time_language, multitasking, privacy_security, search, storage,
+apps); 16 Control Panel applet modules have guarded file backends
+(advanced, scheduler, optimize, troubleshooting, storage_spaces,
+policy, config_editor, color, fonts, charmap, remote, power_plans,
+phone_modem, family, explorer_options, speech) and graphics_diag
+is report-only ("not probed" rows, never zero counts). The 59 core
+pages classify as 1 Live / 44 Mixed / 8 Stored / 5 Sibling /
+1 Locked; `audit_catalog()` fails any Stored page whose module has
+a host or applet backend. `crabby-shell settings applet-plan
+<module>` reports read-only plan/status from backend state with
+absent inventory as explicit "not probed" and spawns nothing.
+Sections below are dated where they describe a slice landing;
+undated slice tables describe the state as of 2026-12-18 or
+earlier and are historical where this header disagrees.
+
 Code: `crates/crabby-shell/src/settings_backends.rs` (Linux) and
 `settings_backends_platform.rs` (Windows/macOS + unified `*_for`
 entry points), wired from `settings.rs` (rows, `apply`,
@@ -151,9 +169,13 @@ reasons.
 Time & Language, Gaming, Accessibility, Privacy, Update), each
 with an honest backend status: Live, Mixed, Stored, Sibling
 (devmgr/services/security/firewall/recovery programs), or Locked
-(diagnostics/telemetry). `crabby-shell settings pages` lists them
-and self-audits coverage; Settings search surfaces page hits
-above row hits.
+(diagnostics/telemetry) — as of 2026-12-19: 1 Live, 44 Mixed,
+8 Stored, 5 Sibling, 1 Locked, with an audit invariant that a
+Stored page whose module has a host/applet backend fails the
+audit. `crabby-shell settings pages` lists them and self-audits
+coverage; Settings search surfaces page hits above row hits, and
+clicking a sibling page asks for confirmation, then launches the
+sibling program.
 
 Extension rows that duplicate a core setting
 (`settings_registry::core_dispatch_target`: exact native-id match
