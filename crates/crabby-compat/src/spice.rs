@@ -433,7 +433,7 @@ pub fn read_ticket_file(path: &Path) -> Result<String, String> {
         }
     }
     let mut buf = Vec::new();
-    open_no_follow(path)
+    open_no_follow(path, &meta)
         .and_then(|f| f.take(4097).read_to_end(&mut buf))
         .map_err(|e| format!("cannot read ticket file {}: {e}", path.display()))?;
     if buf.len() > 4096 {
@@ -462,7 +462,7 @@ pub fn read_ticket_file(path: &Path) -> Result<String, String> {
 /// stat-then-open swap window (Remy, #400). O_NOFOLLOW values:
 /// Linux 0o400000, macOS/BSD 0x0100; other platforms fall back
 /// to the symlink_metadata check above.
-fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_no_follow(path: &Path, expected: &std::fs::Metadata) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -479,12 +479,31 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     // O_NONBLOCK keeps a FIFO swapped in after the stat from
     // blocking the open itself; O_NOFOLLOW refuses a
     // swapped-in symlink.
-    if !file.metadata()?.is_file() {
+    let opened = file.metadata()?;
+    if !opened.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "ticket file is not a regular file",
         ));
     }
+    // The mode gate above ran on the pre-open stat: prove the
+    // opened handle is that same inode (a same-shaped regular
+    // file swapped in between could be group/world-readable,
+    // or simply not the ticket the operator chmodded).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if (opened.dev(), opened.ino()) != (expected.dev(), expected.ino())
+            || opened.permissions().mode() & 0o077 != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ticket file changed while opening",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected;
     Ok(file)
 }
 
@@ -636,7 +655,20 @@ mod tests {
                 .status()
                 .unwrap()
                 .success());
-            assert!(open_no_follow(&fifo).is_err());
+            let fifo_meta = std::fs::symlink_metadata(&fifo).unwrap();
+            assert!(open_no_follow(&fifo, &fifo_meta).is_err());
+            // A regular file whose identity differs from the
+            // pre-open stat (swapped in between) refuses too.
+            let good_meta = std::fs::symlink_metadata(&good).unwrap();
+            let other = dir.join("other");
+            std::fs::write(&other, "other-ticket").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(open_no_follow(&other, &good_meta).is_err());
+            assert!(open_no_follow(&good, &good_meta).is_ok());
             assert!(read_ticket_file(&fifo)
                 .unwrap_err()
                 .contains("regular file"));

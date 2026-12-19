@@ -478,9 +478,14 @@ pub fn write_looking_glass_config(
 /// (O_EXCL), so a symlink or fifo swapped onto a predictable
 /// temp path after preflight is never written through or
 /// blocked on, permissions are set on the open handle (never
-/// by path), the parent components are re-checked, and a
-/// target that appeared since preflight is refused rather
-/// than clobbered by the rename. Matches the clipboard-seam
+/// by path), the parent components are re-checked, and the
+/// target is published by hard link — which fails if a target
+/// appeared since preflight — rather than by a rename that
+/// would clobber it (rename is only the fallback for
+/// filesystems without hard links, after an absence re-check;
+/// that residual window is documented, as in file transfer).
+/// Failure cleanup removes the temp only while it still names
+/// the inode created here. Matches the clipboard-seam
 /// writer's guarded-IO shape.
 fn write_config_file(path: &Path, contents: &str) -> Result<(), String> {
     use std::io::Write;
@@ -523,7 +528,15 @@ fn write_config_file(path: &Path, contents: &str) -> Result<(), String> {
             Err(e) => return Err(format!("cannot create {}: {e}", tmp.display())),
         };
         // From here the temp file is ours; remove it on any
-        // failure so no partial config lingers.
+        // failure so no partial config lingers — but only
+        // while the temp path still names this inode.
+        #[cfg(unix)]
+        let temp_identity = {
+            use std::os::unix::fs::MetadataExt;
+            file.metadata().ok().map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(not(unix))]
+        let temp_identity: Option<(u64, u64)> = Some((0, 0));
         let install = (|| -> Result<(), String> {
             #[cfg(unix)]
             {
@@ -537,25 +550,93 @@ fn write_config_file(path: &Path, contents: &str) -> Result<(), String> {
                 .and_then(|()| file.sync_all())
                 .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
             drop(file);
+            // The temp path must still name our inode before
+            // anything is published from it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let still_ours = std::fs::symlink_metadata(&tmp)
+                    .map(|m| {
+                        !m.file_type().is_symlink() && temp_identity == Some((m.dev(), m.ino()))
+                    })
+                    .unwrap_or(false);
+                if !still_ours {
+                    return Err(format!(
+                        "config temp {} changed during the write; refusing to install it",
+                        tmp.display()
+                    ));
+                }
+            }
             // The target was absent at preflight; anything
             // there now arrived during the write and is not
-            // ours to replace.
-            match std::fs::symlink_metadata(path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "config target {} appeared during the write; \
-                         refusing to clobber it (re-run to compare)",
-                        path.display()
-                    ))
+            // ours to replace. Hard-link publish fails
+            // atomically if the target exists, closing the
+            // check-then-rename window.
+            match std::fs::hard_link(&tmp, path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let published = std::fs::symlink_metadata(path)
+                            .map(|m| {
+                                !m.file_type().is_symlink()
+                                    && temp_identity == Some((m.dev(), m.ino()))
+                            })
+                            .unwrap_or(false);
+                        if !published {
+                            let _ = std::fs::remove_file(path);
+                            return Err(format!(
+                                "config temp {} changed during install; refusing",
+                                tmp.display()
+                            ));
+                        }
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    Ok(())
                 }
-                Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                    "config target {} appeared during the write; \
+                     refusing to clobber it (re-run to compare)",
+                    path.display()
+                )),
+                Err(_) => {
+                    // No hard links on this filesystem: absence
+                    // re-check + rename (residual race, as
+                    // documented above).
+                    match std::fs::symlink_metadata(path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "config target {} appeared during the write; \
+                                 refusing to clobber it (re-run to compare)",
+                                path.display()
+                            ))
+                        }
+                        Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+                    }
+                    std::fs::rename(&tmp, path)
+                        .map_err(|e| format!("cannot install {}: {e}", path.display()))
+                }
             }
-            std::fs::rename(&tmp, path)
-                .map_err(|e| format!("cannot install {}: {e}", path.display()))
         })();
         if install.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let still_ours = std::fs::symlink_metadata(&tmp)
+                    .map(|m| {
+                        !m.file_type().is_symlink() && temp_identity == Some((m.dev(), m.ino()))
+                    })
+                    .unwrap_or(false);
+                if still_ours {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = temp_identity;
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
         return install;
     }
@@ -1207,6 +1288,18 @@ mod tests {
             std::fs::remove_file(&tmp).unwrap();
             std::fs::remove_file(&written.client_ini_path).unwrap();
             std::fs::remove_file(&written.tmpfiles_path).unwrap();
+            // Publish never clobbers a target that appeared
+            // after preflight: hard-link publish fails on the
+            // existing name and the foreign file stays intact
+            // (a rename would have replaced it).
+            std::fs::write(&written.client_ini_path, "foreign\n").unwrap();
+            let err = write_config_file(&written.client_ini_path, "[app]\n").unwrap_err();
+            assert!(err.contains("appeared during the write"), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&written.client_ini_path).unwrap(),
+                "foreign\n"
+            );
+            std::fs::remove_file(&written.client_ini_path).unwrap();
         }
         // Oversized existing config is refused by the length
         // gate, intact, with no partial config.

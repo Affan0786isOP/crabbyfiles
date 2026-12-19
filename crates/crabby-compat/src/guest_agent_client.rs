@@ -957,8 +957,19 @@ pub fn run_client_with_files(
     use crate::file_transfer::{FileReceiver, FileSender};
     use std::collections::BTreeMap;
 
-    let metadata =
-        std::fs::metadata(socket).map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
+    // symlink_metadata, never metadata: a symlinked socket
+    // path would connect the session (and any file transfer)
+    // to whatever endpoint the link names, not the host
+    // serve socket the operator spelled — same refusal as
+    // the QMP and SPICE socket paths.
+    let metadata = std::fs::symlink_metadata(socket)
+        .map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "{} is a symlink; refusing to connect through it",
+            socket.display()
+        ));
+    }
     if !metadata.file_type().is_socket() {
         return Err(format!(
             "{} exists but is not a socket; refusing to connect",
@@ -1358,6 +1369,32 @@ mod tests {
             caps: caps_granted,
             clipboard_max_bytes: ceiling,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_client_refuses_symlinked_socket() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-guest-client-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.sock");
+        let listener = UnixListener::bind(&real).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = run_client(
+            &link,
+            "test",
+            caps::HEARTBEAT,
+            &[],
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(listener.accept().is_err(), "nothing connected");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

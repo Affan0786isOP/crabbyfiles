@@ -142,8 +142,12 @@ fn socket_ready(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
-        std::fs::metadata(path)
-            .map(|m| m.file_type().is_socket())
+        // symlink_metadata, never metadata: a symlink to a
+        // socket is not the socket this daemon bound, and
+        // must neither count as readiness nor be removed as
+        // ours on stop (same rule as the swtpm supervisor).
+        std::fs::symlink_metadata(path)
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
             .unwrap_or(false)
     }
     #[cfg(not(unix))]
@@ -152,12 +156,32 @@ fn socket_ready(path: &Path) -> bool {
     }
 }
 
+/// `(dev, ino)` of the socket at `path`, when it is a plain
+/// (non-symlink) socket: pinned at readiness so stop/failure
+/// cleanup removes only the socket this daemon bound, never
+/// a foreign replacement swapped onto the path.
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_socket())
+            .map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Running daemons plus their socket paths. Dropping the
 /// supervisor stops everything, so a QEMU launch that fails
 /// after daemons started cannot leak them.
 #[derive(Debug, Default)]
 pub struct DaemonSupervisor {
-    children: Vec<(Child, PathBuf)>,
+    children: Vec<(Child, PathBuf, Option<(u64, u64)>)>,
 }
 
 impl DaemonSupervisor {
@@ -265,6 +289,7 @@ impl DaemonSupervisor {
             // exits must not be reported ready (QEMU would
             // connect to a dead daemon's stale socket).
             let mut readiness_error: Option<String> = None;
+            let mut identity: Option<(u64, u64)> = None;
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
@@ -281,11 +306,19 @@ impl DaemonSupervisor {
                     }
                 }
                 if socket_ready(&spec.socket_path) {
+                    identity = socket_identity(&spec.socket_path);
                     // Settle: a daemon that binds then dies can
                     // still look alive at the first poll after
                     // the socket appears; give it a brief window
                     // to exit, then re-prove alive + socket.
                     std::thread::sleep(Duration::from_millis(50));
+                    if socket_identity(&spec.socket_path) != identity {
+                        readiness_error = Some(format!(
+                            "virtiofsd for {:?} socket was replaced during startup; refusing",
+                            spec.shared_dir.display()
+                        ));
+                        break;
+                    }
                     if !socket_ready(&spec.socket_path) {
                         readiness_error = Some(format!(
                             "virtiofsd for {:?} socket vanished before readiness was proven",
@@ -323,13 +356,25 @@ impl DaemonSupervisor {
                 // Remove a socket the failed daemon left
                 // behind so it cannot be mistaken for a live
                 // daemon's (parent was already proven plain
-                // and not group/world-writable above).
-                if socket_ready(&spec.socket_path) {
+                // and not group/world-writable above, and the
+                // path was absent before spawn). Prefer the
+                // inode pinned while it was starting; a
+                // bind-then-die daemon can exit before the
+                // first readiness poll pins it, so fall back
+                // to the socket identity present now — the
+                // same cleanup shape as the swtpm supervisor.
+                // A non-socket replacement is never removed.
+                let cleanup_identity = identity.or_else(|| socket_identity(&spec.socket_path));
+                if cleanup_identity.is_some()
+                    && socket_identity(&spec.socket_path) == cleanup_identity
+                {
                     let _ = std::fs::remove_file(&spec.socket_path);
                 }
                 return Err(error);
             }
-            supervisor.children.push((child, spec.socket_path));
+            supervisor
+                .children
+                .push((child, spec.socket_path, identity));
         }
         Ok(supervisor)
     }
@@ -337,7 +382,7 @@ impl DaemonSupervisor {
     /// Kill and reap every daemon and remove its socket file.
     /// Idempotent; also called on drop.
     pub fn stop(&mut self) {
-        for (child, socket) in &mut self.children {
+        for (child, socket, identity) in &mut self.children {
             let _ = child.kill();
             let _ = child.wait();
             let parent_plain = socket
@@ -350,7 +395,11 @@ impl DaemonSupervisor {
                     .is_ok()
                 })
                 .unwrap_or(false);
-            if parent_plain && socket_ready(socket) {
+            #[cfg(unix)]
+            let ours = identity.is_some() && socket_identity(socket) == *identity;
+            #[cfg(not(unix))]
+            let ours = socket_ready(socket);
+            if parent_plain && ours {
                 let _ = std::fs::remove_file(socket);
             }
         }
@@ -457,6 +506,26 @@ mod tests {
         assert!(sup.is_empty());
         assert!(!socket.exists(), "socket removed on stop");
         sup.stop(); // idempotent
+                    // A foreign file swapped onto the socket path after
+                    // readiness is not ours: stop leaves it exactly as
+                    // found (identity pinned at readiness, symlink to a
+                    // socket never counts as ours either).
+        let mut sup = DaemonSupervisor::spawn_all(
+            &[argv(&socket, &shared, false)],
+            &bin,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::write(&socket, b"foreign").unwrap();
+        sup.stop();
+        assert_eq!(std::fs::read(&socket).unwrap(), b"foreign");
+        std::fs::remove_file(&socket).unwrap();
+        let victim = dir.join("victim.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&victim).unwrap();
+        std::os::unix::fs::symlink(&victim, &socket).unwrap();
+        assert!(!socket_ready(&socket), "symlink to socket is not ready");
+        assert_eq!(socket_identity(&socket), None);
     }
 
     #[cfg(unix)]
