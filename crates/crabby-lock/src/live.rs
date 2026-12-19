@@ -177,7 +177,12 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
         {
             continue;
         }
-        if rows.iter().any(|(_, u)| u.id == username) {
+        // One row per uid as well as per name: a second name
+        // for the current uid would also claim signed-in.
+        if rows
+            .iter()
+            .any(|(seen_uid, u)| u.id == username || *seen_uid == uid)
+        {
             continue;
         }
         let gecos = sanitize_display_text(f[4].split(',').next().unwrap_or(""), 64);
@@ -1093,6 +1098,14 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         assert!(!format!("{users:?}").contains("/home/"));
         assert_eq!(username_for_uid(PASSWD, 1000).as_deref(), Some("roshan"));
         assert_eq!(username_for_uid(PASSWD, 4242), None);
+        // A second name for the same uid must not also list
+        // (and must not also claim to be the signed-in user).
+        let alias = parse_passwd_users(
+            "roshan:x:1000:1000:R:/home/r:/bin/bash\nalias:x:1000:1000:A:/home/a:/bin/bash\n",
+            Some(1000),
+        );
+        assert_eq!(alias.len(), 1);
+        assert_eq!(alias[0].id, "roshan");
     }
 
     #[test]
