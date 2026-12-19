@@ -35,8 +35,9 @@ use crabby_compat::guest_transport::{
 };
 use crabby_compat::image_status::assess_image;
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
+use crabby_compat::learn_status::assess_learn_status;
 use crabby_compat::learning::{
-    classify_failure, load_store_file, save_store_file, LearningConsent,
+    classify_failure, load_store_file, program_key, save_store_file, LearningConsent,
 };
 use crabby_compat::lifecycle::{load_ledger_file, observed_state, save_ledger_file};
 use crabby_compat::looking_glass::{
@@ -1638,8 +1639,25 @@ fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
     // Validate subcommand + arity + value shapes before
     // touching the store file, so a malformed invocation never
     // opens it (same rule as profile_cli).
+    // `status` is the strict bridge: its store path and
+    // --program value shapes are validated here, before the
+    // file is opened, so every malformed form is rc2 against
+    // even a nonexistent store.
+    let status_args_ok = !store_path.is_empty()
+        && !store_path.chars().any(char::is_control)
+        && (args.len() == 3
+            || (args.len() == 5
+                && args[3] == "--program"
+                && !args[4].is_empty()
+                && !args[4].starts_with("--")
+                && !args[4].chars().any(char::is_control)
+                && matches!(
+                    program_key(std::path::Path::new(&args[4])).as_str(),
+                    key if !key.is_empty() && key != "." && key != ".."
+                )));
     let arity_ok = match sub {
         "show" => args.len() == 3,
+        "status" => status_args_ok,
         "consent" => args.len() == 4 && matches!(args[3].as_str(), "on" | "off"),
         "record-failure" => {
             (args.len() == 6 || (args.len() == 8 && args[6] == "--stderr-file"))
@@ -1693,6 +1711,40 @@ fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
                 println!("excluded: {key}");
             }
             ExitCode::SUCCESS
+        }
+        "status" if args.len() == 3 || args.len() == 5 => {
+            // Unlike `show`, a missing store is rc1 here: status
+            // assesses an existing store, and a typo'd path must
+            // not read as a clean bill of health. Never created.
+            if !existed {
+                eprintln!(
+                    "learn status: no store at {}; check the path, or create one \
+                     with `learn consent {} on`",
+                    store_path.display(),
+                    store_path.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let program = (args.len() == 5).then(|| std::path::Path::new(&args[4]));
+            let status = assess_learn_status(&store, now, skipped, program);
+            // Recommendation summary only for a known program;
+            // an unknown one is already a problem in the report.
+            let recommendation = match (program, &status.program) {
+                (Some(path), Some(resolved)) if resolved.known => {
+                    Some(store.recommend(path, &detect_runtimes(roots)))
+                }
+                _ => None,
+            };
+            print!("{}", status.render(recommendation.as_ref()));
+            if status.ready() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         "consent" if args.len() == 4 => {
             let consent = match args[3].as_str() {
