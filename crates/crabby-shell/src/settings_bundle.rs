@@ -16,15 +16,23 @@
 //!   Settings category / sibling program / honest refusal, and
 //!   persists favourites+recent via the applet `UserState` format.
 //!
-//! Pure Rust, no new dependencies, no telemetry, no process
-//! execution here (the shell integrator acts on plans).
+//! Pure Rust, no new dependencies, no telemetry. The one
+//! effectful corner is import-apply applet resync
+//! (`resync_imported_applets`): it drives the existing applet
+//! backend sync (and its allowlisted host executors, through a
+//! caller-supplied runner) so imported `ext.*` values reach
+//! backend/consumer state exactly like a confirmed row write
+//! or a reset/clear resync does.
 
 use std::path::PathBuf;
 
 use foundation::{Config, ConfigValue};
 
 use crate::settings::{self, Category};
+use crate::settings_applet_backends::{self, BackendRoots};
+use crate::settings_backends::CommandRunner;
 use crate::settings_control_applets::{self as applets, LaunchKind};
+use crate::settings_personalization::OsKind;
 
 // ------------------------------------------------------------------ i18n
 
@@ -760,6 +768,190 @@ pub fn import_apply(current: &Config, text: &str) -> Result<(Config, ImportPrevi
         }
     }
     Ok((out, preview))
+}
+
+// -------------------------------------------------- import applet resync
+
+/// One applet-backend module an import touched, with everything
+/// needed to resync it after the merged document is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportAppletResync {
+    pub module: String,
+    /// Native keys the import changed to a string value — the
+    /// keys the backend sync must carry.
+    pub changed_keys: Vec<String>,
+    /// Native keys the import changed that no backend sync can
+    /// carry: non-string values (overrides are strings) and
+    /// action keys (`host.*`, `uninstall.target`). They stay
+    /// stored-only and are reported as such, never claimed as
+    /// backend-applied.
+    pub stored_only_keys: Vec<String>,
+    /// The module's full string override set in the merged
+    /// document (native key -> value), mirroring a confirmed
+    /// row write: resyncing only the changed keys would drop
+    /// pre-existing overrides from a missing/stale backend
+    /// state file. Sensitive keys and URL-credential values
+    /// are excluded — an import-triggered resync must not push
+    /// them into backend/consumer files.
+    pub overrides: Vec<(String, String)>,
+}
+
+/// Plan the applet resync for an applied import: group the
+/// preview's changed keys by applet-backend module. Core keys
+/// (the system batch owns them), extension modules without a
+/// backend, and sensitive keys (refused by the preview, so
+/// they should never appear — excluded defensively, e.g.
+/// `ext.family.*`) plan nothing. Pure: callers can show the
+/// plan in a dry-run preview before anything is written.
+pub fn import_applet_resync_plan(merged: &Config, changed: &[String]) -> Vec<ImportAppletResync> {
+    let mut by_module: std::collections::BTreeMap<String, (Vec<String>, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for key in changed {
+        let Some(rest) = key.strip_prefix("ext.") else {
+            continue;
+        };
+        let Some((module, native)) = rest.split_once('.') else {
+            continue;
+        };
+        if native.is_empty()
+            || !settings_applet_backends::has_backend(module)
+            || is_sensitive_key(key)
+        {
+            continue;
+        }
+        let entry = by_module.entry(module.to_string()).or_default();
+        let syncable = !native.starts_with("host.")
+            && native != "uninstall.target"
+            && matches!(merged.get(key), Some(ConfigValue::String(_)));
+        if syncable {
+            entry.0.push(native.to_string());
+        } else {
+            entry.1.push(native.to_string());
+        }
+    }
+    by_module
+        .into_iter()
+        .map(|(module, (mut changed_keys, mut stored_only_keys))| {
+            changed_keys.sort();
+            changed_keys.dedup();
+            stored_only_keys.sort();
+            stored_only_keys.dedup();
+            let prefix = format!("ext.{module}.");
+            let mut overrides: Vec<(String, String)> =
+                crate::settings_registry::flatten_config_strings(merged, &format!("ext.{module}"))
+                    .into_iter()
+                    .filter(|(k, v)| !is_sensitive_key(k) && !value_has_url_credentials(v))
+                    .filter_map(|(k, v)| {
+                        let native = k.strip_prefix(&prefix)?;
+                        if native.starts_with("host.") || native == "uninstall.target" {
+                            return None;
+                        }
+                        Some((native.to_string(), v))
+                    })
+                    .collect();
+            overrides.sort();
+            ImportAppletResync {
+                module,
+                changed_keys,
+                stored_only_keys,
+                overrides,
+            }
+        })
+        .collect()
+}
+
+/// Outcome of resyncing one affected applet module after an
+/// import. `ok` is false only when the backend sync refused
+/// (e.g. corrupt state, preserved byte-for-byte): the imported
+/// values are then stored in settings but NOT applied to the
+/// applet, and callers must not report the import as fully
+/// applied. Stored-only keys and host-executor legs are
+/// reported in `note` without flipping `ok`, mirroring
+/// confirmed writes and reset/clear resync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportResyncOutcome {
+    pub module: String,
+    pub ok: bool,
+    pub note: String,
+}
+
+/// Resync every applet module an import changed, against
+/// explicit backend roots and host runner (tests inject both).
+/// Semantics mirror reset/clear (`resync_cleared_applets`) and
+/// confirmed row writes: full override set into
+/// `sync_module` (external consumers synced inside it,
+/// corrupt state refused fail-closed), then the round-2 host
+/// executor where one exists. Call after the merged document
+/// is written; a module whose changed keys are all stored-only
+/// is reported without touching its backend.
+pub fn resync_imported_applets_with(
+    roots: &BackendRoots,
+    merged: &Config,
+    changed: &[String],
+    runner: &dyn CommandRunner,
+    os: OsKind,
+) -> Vec<ImportResyncOutcome> {
+    import_applet_resync_plan(merged, changed)
+        .into_iter()
+        .map(|plan| {
+            let stored_only = if plan.stored_only_keys.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; {} imported key(s) stay stored-only (non-string or action keys \
+                     are not backend preferences): {}",
+                    plan.stored_only_keys.len(),
+                    plan.stored_only_keys.join(", ")
+                )
+            };
+            if plan.changed_keys.is_empty() {
+                return ImportResyncOutcome {
+                    module: plan.module.clone(),
+                    ok: true,
+                    note: format!("{}: backend not resynced{stored_only}", plan.module),
+                };
+            }
+            match settings_applet_backends::sync_module(roots, &plan.module, &plan.overrides) {
+                Ok(report) => {
+                    let mut note = format!("{}: {}{stored_only}", plan.module, report.suffix());
+                    if let Some(out) = settings_applet_backends::applet_host_outcome(
+                        roots,
+                        &plan.module,
+                        runner,
+                        os,
+                    ) {
+                        note.push_str(&format!("; host: {}", out.message));
+                    }
+                    ImportResyncOutcome {
+                        module: plan.module,
+                        ok: true,
+                        note,
+                    }
+                }
+                Err(e) => ImportResyncOutcome {
+                    module: plan.module.clone(),
+                    ok: false,
+                    note: format!(
+                        "{}: backend resync failed: {e}; imported values are stored \
+                         in settings but not applied to the applet backend{stored_only}",
+                        plan.module
+                    ),
+                },
+            }
+        })
+        .collect()
+}
+
+/// [`resync_imported_applets_with`] against the real backend
+/// roots and system runner — the one call import-apply
+/// callers (CLI, agent) make after writing the merged
+/// document.
+pub fn resync_imported_applets(merged: &Config, changed: &[String]) -> Vec<ImportResyncOutcome> {
+    let roots = settings_applet_backends::default_roots();
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    resync_imported_applets_with(&roots, merged, changed, &runner, OsKind::current())
 }
 
 /// Every extension override key (`ext.*`) currently stored.
@@ -1565,5 +1757,176 @@ mod tests {
             Some(3)
         );
         assert_eq!(resolve_anchor_row(&rows, "nope", "x"), None);
+    }
+
+    fn import_roots(tag: &str) -> crate::settings_applet_backends::BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-import-resync-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        crate::settings_applet_backends::BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    #[test]
+    fn import_resync_plan_groups_affected_applet_modules_only() {
+        // Pre-existing override for the same module rides along
+        // (full override set, like a confirmed row write), core
+        // and non-backend ext keys plan nothing, and sensitive
+        // ext keys never plan even if a caller passes them.
+        let mut current = Config::new();
+        current.set(
+            "ext.fonts.fonts.preview",
+            ConfigValue::String("Crabby".into()),
+        );
+        let incoming = "personalization.theme = \"light\"\n\
+                        ext.fonts.fonts.show_hidden = \"on\"\n\
+                        ext.gaming.game_mode = \"on\"\n\
+                        ext.advanced.env.show_system = \"on\"\n";
+        let (merged, preview) = import_apply(&current, incoming).unwrap();
+        let mut changed = preview.changed.clone();
+        changed.push("ext.family.child.name".into());
+        changed.push("ext.remote.remote.auth".into());
+        let plan = import_applet_resync_plan(&merged, &changed);
+        let modules: Vec<&str> = plan.iter().map(|p| p.module.as_str()).collect();
+        assert_eq!(modules, vec!["advanced", "fonts"], "{plan:?}");
+        let fonts = plan.iter().find(|p| p.module == "fonts").unwrap();
+        assert_eq!(fonts.changed_keys, vec!["fonts.show_hidden"]);
+        assert!(fonts
+            .overrides
+            .contains(&("fonts.show_hidden".into(), "on".into())));
+        assert!(fonts
+            .overrides
+            .contains(&("fonts.preview".into(), "Crabby".into())));
+        assert!(fonts.stored_only_keys.is_empty());
+    }
+
+    #[test]
+    fn import_resync_applies_to_backend_state() {
+        let roots = import_roots("apply");
+        let current = Config::new();
+        let (merged, preview) =
+            import_apply(&current, "ext.fonts.fonts.show_hidden = \"on\"\n").unwrap();
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].ok, "{outcomes:?}");
+        assert_eq!(outcomes[0].module, "fonts");
+        let state = std::fs::read_to_string(roots.state_dir.join("fonts.txt")).unwrap();
+        assert!(state.contains("fonts.show_hidden=true"), "{state}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_refuses_corrupt_backend_state() {
+        // Fail-closed like reset/clear: corrupt state is never
+        // overwritten, and the outcome says so instead of
+        // claiming the import applied to the applet.
+        let roots = import_roots("corrupt");
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        let state_file = roots.state_dir.join("fonts.txt");
+        std::fs::write(&state_file, "fonts.show_hidden=banana\n").unwrap();
+        let current = Config::new();
+        let (merged, preview) =
+            import_apply(&current, "ext.fonts.fonts.show_hidden = \"on\"\n").unwrap();
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(!outcomes[0].ok, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("resync failed"), "{outcomes:?}");
+        assert_eq!(
+            std::fs::read_to_string(&state_file).unwrap(),
+            "fonts.show_hidden=banana\n"
+        );
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_no_applet_keys_is_noop_and_unmerged_is_honest() {
+        let roots = import_roots("noop");
+        let runner = crate::settings_backends::MockRunner::new();
+        let os = crate::settings_personalization::OsKind::Other;
+        let (merged, preview) =
+            import_apply(&Config::new(), "personalization.theme = \"light\"\n").unwrap();
+        let outcomes = resync_imported_applets_with(&roots, &merged, &preview.changed, &runner, os);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert!(!roots.state_dir.exists());
+        // A value the model parser does not accept stays
+        // stored-only and the note says so.
+        let (merged, preview) =
+            import_apply(&Config::new(), "ext.fonts.fonts.nonexistent = \"on\"\n").unwrap();
+        let outcomes = resync_imported_applets_with(&roots, &merged, &preview.changed, &runner, os);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("stored-only"), "{outcomes:?}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_non_string_and_action_keys_stay_stored_only() {
+        // Overrides are strings; an imported bool under an
+        // applet module and an action key must not be claimed
+        // as backend-applied.
+        let roots = import_roots("stored-only");
+        let (merged, preview) = import_apply(
+            &Config::new(),
+            "ext.fonts.fonts.show_hidden = true\n\
+             ext.fonts.host.apply = \"requested\"\n",
+        )
+        .unwrap();
+        let plan = import_applet_resync_plan(&merged, &preview.changed);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].changed_keys.is_empty(), "{plan:?}");
+        assert_eq!(plan[0].stored_only_keys.len(), 2, "{plan:?}");
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("stored-only"), "{outcomes:?}");
+        assert!(!roots.state_dir.join("fonts.txt").exists());
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_runs_host_executor_for_host_applet_modules() {
+        let roots = import_roots("host");
+        let (merged, preview) =
+            import_apply(&Config::new(), "ext.advanced.env.show_system = \"on\"\n").unwrap();
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].ok, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("host:"), "{outcomes:?}");
+        let state = std::fs::read_to_string(roots.state_dir.join("advanced.txt")).unwrap();
+        assert!(state.contains("env.show_system=true"), "{state}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
     }
 }

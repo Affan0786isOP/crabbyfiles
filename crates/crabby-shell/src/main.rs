@@ -1266,6 +1266,19 @@ impl Shell {
         if let Err(e) = settings::write_config_document(&merged) {
             return format!("Could not save settings: {e}");
         }
+        // Profiles capture ext.* overrides too: resync affected
+        // applet backends like import-apply does, or backend
+        // files keep serving pre-profile values. Failures ride
+        // in the status line, never silently claimed applied.
+        let resync_suffix = {
+            let outcomes = settings_bundle::resync_imported_applets(&merged, &changed);
+            if outcomes.is_empty() {
+                String::new()
+            } else {
+                let notes: Vec<&str> = outcomes.iter().map(|o| o.note.as_str()).collect();
+                format!("; applet resync: {}", notes.join("; "))
+            }
+        };
         let report = apply_engine::run_config_change_batch(
             &crabby_shell::settings_backends::SystemRunner::default(),
             &self.snapshot,
@@ -1301,13 +1314,13 @@ impl Shell {
                     unix_now(),
                 );
                 format!(
-                    "Profile {name}: {} setting(s) written; system changes: {}. {journal}",
+                    "Profile {name}: {} setting(s) written; system changes: {}. {journal}{resync_suffix}",
                     changed.len(),
                     report.summary()
                 )
             }
             Err(e) => format!(
-                "Profile {name}: {} setting(s) written; system batch refused: {e}",
+                "Profile {name}: {} setting(s) written; system batch refused: {e}{resync_suffix}",
                 changed.len()
             ),
         }
@@ -10415,6 +10428,13 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                             for key in &changed {
                                 println!("  change {key}");
                             }
+                            let plan =
+                                settings_bundle::import_applet_resync_plan(&merged, &changed);
+                            if !plan.is_empty() {
+                                let modules: Vec<&str> =
+                                    plan.iter().map(|p| p.module.as_str()).collect();
+                                println!("applet resync on apply: {}", modules.join(", "));
+                            }
                             println!("system changes: {}", report.summary());
                             for step in &report.steps {
                                 println!("  {}: {}", step.id, step.outcome.label());
@@ -10431,6 +10451,22 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                     if let Err(e) = settings::write_config_document(&merged) {
                         eprintln!("could not save settings: {e}");
                         return 1;
+                    }
+                    // Same applet resync as import-apply:
+                    // profile ext.* overrides must reach
+                    // backend/consumer state, failures reported
+                    // and failing the command.
+                    let resync = settings_bundle::resync_imported_applets(&merged, &changed);
+                    let resync_failed = resync.iter().filter(|o| !o.ok).count();
+                    for outcome in &resync {
+                        println!("applet resync: {}", outcome.note);
+                    }
+                    if resync_failed > 0 {
+                        eprintln!(
+                            "settings written; applet resync failed for \
+                             {resync_failed} module(s) — profile values are \
+                             stored but not applied to those applets"
+                        );
                     }
                     let report = apply_engine::run_config_change_batch(
                         &runner,
@@ -10468,7 +10504,11 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
                                     unix_now(),
                                 )
                             );
-                            0
+                            if resync_failed > 0 {
+                                1
+                            } else {
+                                0
+                            }
                         }
                         Err(e) => {
                             eprintln!(
@@ -10868,6 +10908,30 @@ fn settings_cli(args: &[String]) -> i32 {
                         // before anything is written.
                         let merged_preview = settings_bundle::import_apply(&current, &text)
                             .map(|(merged, _)| merged);
+                        // Applet modules the apply would resync
+                        // (backend state + external consumers +
+                        // host executor), named in the preview so
+                        // --confirm is informed; the dry run
+                        // itself resyncs nothing.
+                        if let Ok(merged) = &merged_preview {
+                            let plan = settings_bundle::import_applet_resync_plan(
+                                merged,
+                                &preview.changed,
+                            );
+                            if !plan.is_empty() {
+                                let modules: Vec<String> = plan
+                                    .iter()
+                                    .map(|p| {
+                                        format!(
+                                            "{} ({} key(s))",
+                                            p.module,
+                                            p.changed_keys.len() + p.stored_only_keys.len()
+                                        )
+                                    })
+                                    .collect();
+                                println!("applet resync on apply: {}", modules.join(", "));
+                            }
+                        }
                         if let Ok(merged) = &merged_preview {
                             let snap = settings::snapshot();
                             let runner = crabby_shell::settings_backends::SystemRunner::default();
@@ -10904,6 +10968,34 @@ fn settings_cli(args: &[String]) -> i32 {
                                             &format!("{} keys", applied.changed.len()),
                                         );
                                         println!("imported {} setting(s)", applied.changed.len());
+                                        // Resync every applet module
+                                        // the import touched (backend
+                                        // state, external consumers,
+                                        // host executor), mirroring
+                                        // reset/clear: without it the
+                                        // backend files keep serving
+                                        // pre-import values. A refused
+                                        // resync (corrupt state) is
+                                        // reported and fails the
+                                        // command — the import is
+                                        // stored, not applied to that
+                                        // applet — but the independent
+                                        // system batch below still runs.
+                                        let resync = settings_bundle::resync_imported_applets(
+                                            &merged,
+                                            &applied.changed,
+                                        );
+                                        let resync_failed = resync.iter().filter(|o| !o.ok).count();
+                                        for outcome in &resync {
+                                            println!("applet resync: {}", outcome.note);
+                                        }
+                                        if resync_failed > 0 {
+                                            eprintln!(
+                                                "settings written; applet resync failed for \
+                                                 {resync_failed} module(s) — imported values \
+                                                 are stored but not applied to those applets"
+                                            );
+                                        }
                                         // System-plan steps for the
                                         // imported keys, one batch;
                                         // --confirm already gated
@@ -10953,7 +11045,11 @@ fn settings_cli(args: &[String]) -> i32 {
                                                 return 1;
                                             }
                                         }
-                                        0
+                                        if resync_failed > 0 {
+                                            1
+                                        } else {
+                                            0
+                                        }
                                     }
                                     Err(e) => {
                                         eprintln!("could not save settings: {e}");
