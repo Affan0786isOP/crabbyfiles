@@ -67,11 +67,26 @@ pub struct ProcessReport {
 }
 
 /// Sanitize one interpolated value: control characters
-/// (newlines included) become `?`, length is capped.
+/// (newlines included) and Unicode format/bidi controls become
+/// `?`, length is capped. `char::is_control` covers only Cc;
+/// a hostile process name carrying U+202E (right-to-left
+/// override) or zero-width joiners could otherwise visually
+/// forge report sections in a pasted bug report even with
+/// newlines stripped.
 fn clean(value: &str, cap: usize) -> String {
     let sanitized: String = value
         .chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(c,
+                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
         .collect();
     truncate_chars(&sanitized, cap)
 }
@@ -573,5 +588,17 @@ mod tests {
         .unwrap();
         assert!(report.truncated);
         assert!(report.text.contains("thread list truncated (0 of 500 shown)"));
+    }
+
+    #[test]
+    fn clean_strips_bidi_and_format_controls() {
+        let hostile = "app\u{202e}gnp.exe\u{200b}\u{2066}x\u{feff}\n[health findings] 0";
+        let cleaned = clean(hostile, 256);
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(!cleaned.contains('\u{200b}'));
+        assert!(!cleaned.contains('\u{2066}'));
+        assert!(!cleaned.contains('\u{feff}'));
+        assert!(!cleaned.contains('\n'));
+        assert!(cleaned.starts_with("app?gnp.exe??x?"));
     }
 }

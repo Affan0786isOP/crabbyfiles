@@ -7,17 +7,24 @@
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is
 //! a lock-screen preview window on the shared Crabby UI engine.
 //!
-//! SECURITY: this crate does not lock any real session and does
-//! not handle, store or verify real credentials. The entry model
-//! tracks only typed length; the default authenticator is an
-//! unavailable-backend stub that fails closed; the demo
-//! authenticator verifies nothing and is labelled as such
-//! everywhere it appears. Real locking and authentication belong
-//! to the compositor / OS — see `docs/LOCK_SCREEN.md` for the
-//! Wayland ext-session-lock, X11, Windows and macOS paths and
-//! the gaps between this preview and a secure lock screen.
+//! SECURITY: this crate does not lock any real session. By
+//! default it does not handle, store or verify real credentials:
+//! the entry model tracks only typed length, the default
+//! authenticator is an unavailable-backend stub that fails
+//! closed, and the demo authenticator verifies nothing and is
+//! labelled as such everywhere it appears. The one exception is
+//! the binary's explicit `--auth=unix-chkpwd` opt-in, which keeps
+//! typed characters in a wiped-on-clear secure buffer and verifies
+//! the current user via `/usr/sbin/unix_chkpwd`. Live mode reads
+//! real feeds (passwd users, sysfs battery, /proc network, Crabby
+//! Shell notification history, MPRIS media); sample data appears
+//! only in demo/render and is labelled. A logind lock *request*
+//! action is available; the OS owns the real lock surface. See
+//! `docs/LOCK_SCREEN.md` for the Wayland ext-session-lock, X11,
+//! Windows and macOS paths and the remaining gaps.
 
 pub mod agent;
+pub mod live;
 pub mod model;
 pub mod persist;
 pub mod shell;
@@ -25,13 +32,21 @@ pub use crabby_auth::time;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, LockSnapshot};
+pub use live::{
+    chkpwd_verdict, discover_users as discover_live_users, extract_mpris, mpris_control,
+    mpris_refresh, mpris_set_volume, network_status, notifications_path, parse_default_route,
+    parse_notifications, parse_passwd_users, parse_wireless, read_battery, read_battery_from,
+    read_network, read_notifications, request_system_lock, signal_bars, UnixChkpwdAuthenticator,
+    UNIX_CHKPWD_PATH,
+};
 pub use model::{
     caps_lock_hint, format_media_time, preview_notification, relative_age, shake_offset_ms,
     should_lock, AccessibilitySettings, AuthOutcome, Authenticator, AutoLockPolicy, BatteryState,
     BatteryStatus, CredentialEntry, CredentialKind, DemoAuthenticator, EntryFeedback,
     LockController, LockNotification, LockPhase, LockTrigger, LockoutPolicy, LockoutState,
     MediaSession, NetworkKind, NetworkStatus, NotificationPreview, NotificationPrivacy,
-    PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
+    PlaybackState, SecureAuthenticator, SecureEntry, SubmitResult, UnavailableAuthenticator,
+    UserAccount,
 };
 pub use persist::{
     default_path, default_path_from, IdleDecision, IdleTracker, LockInhibitor, LockPrefs,

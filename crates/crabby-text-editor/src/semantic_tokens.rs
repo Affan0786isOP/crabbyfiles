@@ -236,7 +236,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
     let mut tokens: Vec<SemanticToken> = Vec::new();
     // Cell so the push closure and the cap checks can both set it.
     let truncated = std::cell::Cell::new(false);
-    let mut push = |tokens: &mut Vec<SemanticToken>, t: SemanticToken| {
+    let push = |tokens: &mut Vec<SemanticToken>, t: SemanticToken| {
         if tokens.len() < cap {
             tokens.push(t);
         } else {

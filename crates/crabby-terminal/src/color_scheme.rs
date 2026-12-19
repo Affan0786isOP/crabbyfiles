@@ -16,8 +16,12 @@
 //! Parsing a scheme file is bounded and forgiving in the
 //! profile-import style: `key = value` lines, unknown keys and
 //! bad colors collected as warnings with line numbers, known
-//! keys applied. Nothing here touches the renderer; wiring a
-//! validated scheme into the pane palette is a follow-up.
+//! keys applied. The window loads a scheme through
+//! [`load_scheme`] at startup (config file beside the session
+//! file, or `CRABBY_TERMINAL_SCHEME`) and paints the pane
+//! with it: background, selection, cursor, and the 16 ANSI
+//! colors (remapped from the shared grid's built-in palette
+//! by [`ColorScheme::remap_core_color`]).
 
 /// Scheme-text lines examined.
 pub const MAX_SCHEME_LINES: usize = 512;
@@ -474,6 +478,71 @@ pub fn parse_scheme(text: &str) -> ParsedScheme {
     }
 }
 
+/// The shared VT grid's built-in 16-color palette and
+/// default foreground (crates/app terminal model). Cells
+/// carry resolved colors, so the window remaps a cell whose
+/// color is exactly one of these to the scheme's slot;
+/// 256-color/RGB program colors pass through untouched, as
+/// they should — the program asked for that exact color.
+pub const CORE_ANSI16: [Rgb; 16] = [
+    Rgb::new(40, 44, 52),
+    Rgb::new(224, 108, 117),
+    Rgb::new(152, 195, 121),
+    Rgb::new(229, 192, 123),
+    Rgb::new(97, 175, 239),
+    Rgb::new(198, 120, 221),
+    Rgb::new(86, 182, 194),
+    Rgb::new(171, 178, 191),
+    Rgb::new(92, 99, 112),
+    Rgb::new(255, 120, 130),
+    Rgb::new(170, 220, 140),
+    Rgb::new(255, 215, 140),
+    Rgb::new(120, 195, 255),
+    Rgb::new(220, 150, 255),
+    Rgb::new(110, 220, 230),
+    Rgb::new(240, 244, 250),
+];
+/// The grid's default foreground.
+pub const CORE_DEFAULT_FG: Rgb = Rgb::new(214, 222, 235);
+
+impl ColorScheme {
+    /// Map a grid-resolved color into this scheme: default
+    /// foreground and the 16 palette slots are replaced,
+    /// everything else (truecolor, 256-color cube, dim) is
+    /// returned unchanged.
+    pub fn remap_core_color(&self, color: Rgb) -> Rgb {
+        if color == CORE_DEFAULT_FG {
+            return self.foreground;
+        }
+        match CORE_ANSI16.iter().position(|c| *c == color) {
+            Some(i) => self.ansi[i],
+            None => color,
+        }
+    }
+}
+
+/// Load scheme text for the window: parse, then validate at
+/// WCAG AA. A scheme that fails is repaired (least-change
+/// blend) rather than refused or painted unreadable, and
+/// the repair is reported. Returns (scheme, problems,
+/// repaired). Problems are capped for the status bar.
+pub fn load_scheme(text: &str) -> (ColorScheme, Vec<String>, bool) {
+    let parsed = parse_scheme(text);
+    let mut problems = parsed.warnings;
+    let report = parsed.scheme.validate(DEFAULT_MIN_CONTRAST);
+    let (scheme, repaired) = if report.passes() {
+        (parsed.scheme, false)
+    } else {
+        problems.push(format!(
+            "scheme failed contrast ({}); colours repaired to pass",
+            report.summary()
+        ));
+        (parsed.scheme.repaired(DEFAULT_MIN_CONTRAST), true)
+    };
+    problems.truncate(8);
+    (scheme, problems, repaired)
+}
+
 fn ansi_index(key: &str) -> Option<usize> {
     let name = key.strip_prefix("ansi-").unwrap_or(key);
     if let Some(i) = ANSI_NAMES.iter().position(|n| *n == name) {
@@ -511,6 +580,32 @@ fn strip_comment(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_scheme_repairs_and_remaps() {
+        // Unreadable foreground on background: repaired, said so.
+        let (scheme, problems, repaired) =
+            load_scheme("background = #101010\nforeground = #181818\n");
+        assert!(repaired);
+        assert!(scheme.validate(DEFAULT_MIN_CONTRAST).passes());
+        assert!(!problems.is_empty());
+        // Passing scheme untouched (the repaired default,
+        // whose dim blacks now pass, round-trips as-is).
+        let passing = ColorScheme::default().repaired(DEFAULT_MIN_CONTRAST);
+        let (scheme, problems, repaired) = load_scheme(&passing.to_text());
+        assert!(!repaired, "{problems:?}");
+        assert_eq!(scheme, passing);
+        // Remap: palette + default fg replaced, truecolor kept.
+        let mut custom = ColorScheme::default();
+        custom.foreground = Rgb::new(1, 2, 3);
+        custom.ansi[1] = Rgb::new(9, 9, 9);
+        assert_eq!(custom.remap_core_color(CORE_DEFAULT_FG), Rgb::new(1, 2, 3));
+        assert_eq!(custom.remap_core_color(CORE_ANSI16[1]), Rgb::new(9, 9, 9));
+        assert_eq!(
+            custom.remap_core_color(Rgb::new(12, 34, 56)),
+            Rgb::new(12, 34, 56)
+        );
+    }
 
     #[test]
     fn parse_spellings() {

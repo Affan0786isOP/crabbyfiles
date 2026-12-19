@@ -259,6 +259,9 @@ pub fn map_page_4k<S: TableStore>(
         if e2 & flags::HUGE == 0 && e2 & (flags::DIRTY | flags::GLOBAL | (1 << 12)) != 0 {
             return Err(PagingError::InvalidFlags(e2));
         }
+        if e2 & flags::HUGE != 0 && entry_addr(e2) & (HUGE_PAGE_SIZE - 1) != 0 {
+            return Err(PagingError::InvalidFlags(e2));
+        }
     }
     // XD on any intermediate blocks execution below it and cannot
     // be cleared by the flag upgrade (that would widen access):
@@ -385,7 +388,20 @@ fn entry_valid(entry: u64, level: u8) -> bool {
     if level == 3 || level == 2 {
         allowed |= flags::HUGE;
     }
-    is_present(entry) && entry & !allowed == 0
+    if !is_present(entry) || entry & !allowed != 0 {
+        return false;
+    }
+    // Huge-page phys must be naturally aligned: the low address
+    // bits are reserved and fault on the CPU, so truncating
+    // them in translate/split would vouch for a mapping that
+    // does not exist.
+    if huge && level == 3 && entry_addr(entry) & (GIB - 1) != 0 {
+        return false;
+    }
+    if huge && level == 2 && entry_addr(entry) & (HUGE_PAGE_SIZE - 1) != 0 {
+        return false;
+    }
+    true
 }
 
 /// Software page walk, for verification and debugging. Returns
@@ -1007,5 +1023,65 @@ mod hostile_round3_tests {
         )
         .is_err());
         assert_eq!(s.frames[1][0], before);
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    struct Store {
+        frames: [[u64; 512]; 8],
+        next: usize,
+    }
+    impl TableStore for Store {
+        fn alloc_table(&mut self) -> Option<u64> {
+            if self.next >= self.frames.len() {
+                return None;
+            }
+            let p = self.next as u64 * PAGE_SIZE;
+            self.frames[self.next] = [0; 512];
+            self.next += 1;
+            Some(p)
+        }
+        fn table_mut(&mut self, phys: u64) -> &mut [u64; 512] {
+            &mut self.frames[(phys / PAGE_SIZE) as usize]
+        }
+        fn table(&self, phys: u64) -> &[u64; 512] {
+            &self.frames[(phys / PAGE_SIZE) as usize]
+        }
+    }
+    #[test]
+    fn misaligned_huge_page_phys_is_reserved_not_truncated() {
+        // 2 MiB leaf whose phys field has low bits set: the CPU
+        // faults on the reserved bits; translate must not vouch
+        // for the truncated base, and split must not proceed.
+        let mut s = Store {
+            frames: [[0; 512]; 8],
+            next: 0,
+        };
+        let stats = build_identity(&mut s, 4).unwrap();
+        let pd = entry_addr(s.table(entry_addr(s.table(stats.root_phys)[0]))[0]);
+        s.table_mut(pd)[0] = 0x1000 | flags::PRESENT | flags::WRITABLE | flags::HUGE;
+        assert_eq!(translate(&s, stats.root_phys, 0), None);
+        let before = s.table(pd)[0];
+        assert!(map_page_4k(
+            &mut s,
+            stats.root_phys,
+            0,
+            0x20_0000,
+            flags::PRESENT | flags::WRITABLE
+        )
+        .is_err());
+        assert_eq!(s.table(pd)[0], before);
+        // 1 GiB leaf, same reserved-bit shape, user-accessible bits set.
+        let mut s = Store {
+            frames: [[0; 512]; 8],
+            next: 0,
+        };
+        s.frames[0][0] = 0x1000 | flags::PRESENT | flags::WRITABLE | flags::USER;
+        s.frames[1][0] =
+            (GIB + 0x1000) | flags::PRESENT | flags::WRITABLE | flags::USER | flags::HUGE;
+        assert_eq!(translate(&s, 0, 0), None);
+        assert!(!user_accessible(&s, 0, 0, true, false));
     }
 }

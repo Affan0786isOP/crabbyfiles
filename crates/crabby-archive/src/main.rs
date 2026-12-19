@@ -82,11 +82,11 @@ use crabby_archive::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
 };
 use crabby_archive::{
-    analyze_listing, converted_name, edit_spec_for, edited_name, format_label, format_size,
-    load_archive_prefs, looks_like_archive, sample_archive, sample_deb_archive,
-    sample_split_archive, sample_zip64_archive, save_archive_prefs, ArchiveDoc, ArchivePrefs,
-    ConvertPlan, CreateFormat, CreateSpec, DropQueue, EditOp, EntryPreview, EntryStatus, EntryView,
-    Overwrite, QueueState, Result as ArchiveResult, SortKey,
+    analyze_listing, converted_name, edit_spec_for, edited_name, format_size, load_archive_prefs,
+    looks_like_archive, sample_archive, sample_deb_archive, sample_split_archive,
+    sample_zip64_archive, save_archive_prefs, ArchiveDoc, ArchivePrefs, ConvertPlan, CreateFormat,
+    CreateSpec, DropQueue, EditOp, EntryPreview, EntryStatus, EntryView, Overwrite, QueueState,
+    Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -1013,7 +1013,7 @@ impl App {
             format!("Archive: {}", self.doc.display_name),
             format!(
                 "Format: {} · {}",
-                format_label(self.doc.format),
+                self.doc.format.label(),
                 format_size(self.doc.archive_size)
             ),
             format!("Entries: {}", self.doc.entries.len()),
@@ -1061,6 +1061,7 @@ impl App {
         if let Some(container) = probe.container {
             lines.push(format!("Container: {container} (read-only format)"));
         }
+        lines.extend(self.doc.package_lines());
         if let Some(split) = &probe.split {
             lines.push(format!(
                 "Split volume: {} ({})",
@@ -2311,7 +2312,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let sub = format!(
         "{}  ·  {}  ·  {} files  ·  {}{}",
         app.doc.display_name,
-        format_label(app.doc.format),
+        app.doc.format.label(),
         app.doc.file_count(),
         format_size(app.doc.archive_size),
         if app.is_sample { "  ·  SAMPLE" } else { "" }
@@ -2369,7 +2370,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     text.draw(&mut p, "Archive", sx, sy, 14.0, t.text);
     sy += 12.0 * scale_s();
     let info: Vec<(String, String)> = vec![
-        ("Format".into(), format_label(app.doc.format).into()),
+        ("Format".into(), app.doc.format.label().into()),
         ("Archive size".into(), format_size(app.doc.archive_size)),
         ("Files".into(), app.doc.file_count().to_string()),
         ("Unpacked".into(), format_size(app.doc.total_unpacked())),
@@ -2891,7 +2892,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         let lines = [
             format!(
                 "{} ({}) -> {} ({})",
-                format_label(app.doc.format),
+                app.doc.format.label(),
                 format_size(app.doc.archive_size),
                 app.spec.format.label(),
                 app.spec.level.label()
@@ -4496,11 +4497,12 @@ mod gui_wiring_tests {
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
         assert!(apply_render_state(&mut app, Some("deb-inspect")));
         assert!(app.inspect);
-        assert_eq!(app.doc.entries.len(), 3);
+        assert_eq!(app.doc.entries.len(), 2);
+        assert_eq!(app.doc.format, crabby_archive::ArchiveKind::Deb);
         let lines = app.inspect_lines().join("\n");
-        assert!(lines.contains("Container: ar"), "{lines}");
-        assert!(lines.contains("Nested archive"), "{lines}");
-        assert!(lines.contains("data.tar.xz"), "{lines}");
+        assert!(lines.contains("Container: DEB package"), "{lines}");
+        assert!(lines.contains("crabby-sample 0.2.0 (amd64)"), "{lines}");
+        assert!(lines.contains("never executed"), "{lines}");
 
         let mut app = App::new(suite::theme_for(ThemeKind::Light));
         assert!(apply_render_state(&mut app, Some("tarxz-create")));

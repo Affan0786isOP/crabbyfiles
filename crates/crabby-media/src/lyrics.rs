@@ -16,8 +16,14 @@ const MAX_STAMPS_PER_LINE: usize = 64;
 const MAX_LYRIC_TEXT_CHARS: usize = 4096;
 const MAX_LYRIC_META_CHARS: usize = 512;
 
-fn cap_chars(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
+/// `(text, capped)`: `capped` when the char cap cut `s`, so
+/// sheets can signal truncation instead of presenting a
+/// prefix as the whole text. Exactly `max` chars is not
+/// truncation.
+fn cap_chars_capped(s: &str, max: usize) -> (String, bool) {
+    let mut chars = s.chars();
+    let text: String = chars.by_ref().take(max).collect();
+    (text, chars.next().is_some())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,9 +40,30 @@ pub struct Lyrics {
     pub artist: Option<String>,
     /// Global `[offset:+ms]` shift already applied to times.
     pub offset_ms: i64,
+    /// A cap cut the sheet (line/stamp/text/meta/embedded
+    /// char cap): retained lines are not the complete
+    /// lyrics. Exactly at a cap is not truncation.
+    pub truncated: bool,
+    /// Lyric lines dropped by the line/stamp caps (exact
+    /// where counted; zero when truncation has no exact
+    /// line count, e.g. a capped line's text).
+    pub dropped_lines: usize,
 }
 
 impl Lyrics {
+    /// Honest UI/status notice for a capped sheet.
+    pub fn truncation_notice(&self) -> Option<String> {
+        if self.dropped_lines > 0 {
+            Some(format!(
+                "lyrics truncated at cap ({} line(s) dropped; incomplete)",
+                self.dropped_lines
+            ))
+        } else if self.truncated {
+            Some("lyrics truncated (incomplete)".to_string())
+        } else {
+            None
+        }
+    }
     pub fn is_synced(&self) -> bool {
         self.lines.iter().any(|l| l.at_secs.is_some())
     }
@@ -109,7 +136,10 @@ fn parse_offset_ms(v: &str) -> i64 {
 pub fn parse_lrc(text: &str) -> Lyrics {
     let mut out = Lyrics::default();
     let mut offset_ms: i64 = 0;
-    for raw in text.lines().take(MAX_LYRIC_LINES * 2) {
+    let mut raw_lines = text.lines();
+    // Raw-line scan bound: content past it is truncation,
+    // signalled even though the dropped count is unknown.
+    for raw in raw_lines.by_ref().take(MAX_LYRIC_LINES * 2) {
         let mut rest = raw.trim();
         let mut stamps = Vec::new();
         while rest.starts_with('[') {
@@ -120,11 +150,22 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             if let Some(t) = parse_timestamp(tag) {
                 if stamps.len() < MAX_STAMPS_PER_LINE {
                     stamps.push(t);
+                } else {
+                    out.truncated = true;
+                    out.dropped_lines += 1;
                 }
             } else if let Some((k, v)) = tag.split_once(':') {
                 match k.trim().to_ascii_lowercase().as_str() {
-                    "ti" => out.title = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
-                    "ar" => out.artist = Some(cap_chars(v.trim(), MAX_LYRIC_META_CHARS)),
+                    "ti" => {
+                        let (title, capped) = cap_chars_capped(v.trim(), MAX_LYRIC_META_CHARS);
+                        out.truncated |= capped;
+                        out.title = Some(title);
+                    }
+                    "ar" => {
+                        let (artist, capped) = cap_chars_capped(v.trim(), MAX_LYRIC_META_CHARS);
+                        out.truncated |= capped;
+                        out.artist = Some(artist);
+                    }
                     "offset" => offset_ms = parse_offset_ms(v.trim()),
                     _ => {}
                 }
@@ -136,21 +177,34 @@ pub fn parse_lrc(text: &str) -> Lyrics {
         }
         if stamps.is_empty() {
             if out.lines.len() < MAX_LYRIC_LINES {
+                let (text, capped) = cap_chars_capped(rest, MAX_LYRIC_TEXT_CHARS);
+                out.truncated |= capped;
                 out.lines.push(LyricLine {
                     at_secs: None,
-                    text: cap_chars(rest, MAX_LYRIC_TEXT_CHARS),
+                    text,
                 });
+            } else {
+                out.truncated = true;
+                out.dropped_lines += 1;
             }
         } else {
             for t in stamps {
                 if out.lines.len() < MAX_LYRIC_LINES {
+                    let (text, capped) = cap_chars_capped(rest, MAX_LYRIC_TEXT_CHARS);
+                    out.truncated |= capped;
                     out.lines.push(LyricLine {
                         at_secs: Some(t),
-                        text: cap_chars(rest, MAX_LYRIC_TEXT_CHARS),
+                        text,
                     });
+                } else {
+                    out.truncated = true;
+                    out.dropped_lines += 1;
                 }
             }
         }
+    }
+    if raw_lines.next().is_some_and(|l| !l.trim().is_empty()) {
+        out.truncated = true;
     }
     out.offset_ms = offset_ms;
     if offset_ms != 0 {
@@ -233,7 +287,9 @@ pub fn load_embedded(track_path: &Path) -> Option<Lyrics> {
     if crate::track::is_isobmff_path(track_path) {
         if let Ok(info) = crate::mp4::probe_mp4_path(track_path) {
             if let Some(text) = info.metadata.lyrics {
-                let lyrics = parse_lrc(&cap_chars(&text, MAX_EMBEDDED_LYRICS_CHARS));
+                let (text, capped) = cap_chars_capped(&text, MAX_EMBEDDED_LYRICS_CHARS);
+                let mut lyrics = parse_lrc(&text);
+                lyrics.truncated |= capped;
                 if !lyrics.lines.is_empty() {
                     return Some(lyrics);
                 }
@@ -283,7 +339,9 @@ pub fn embedded_from_bytes(head: &[u8]) -> Option<Lyrics> {
     if crate::mp4::looks_like_isobmff(head) {
         let info = crate::mp4::parse_mp4(head).ok()?;
         let text = info.metadata.lyrics?;
-        let lyrics = parse_lrc(&cap_chars(&text, MAX_EMBEDDED_LYRICS_CHARS));
+        let (text, capped) = cap_chars_capped(&text, MAX_EMBEDDED_LYRICS_CHARS);
+        let mut lyrics = parse_lrc(&text);
+        lyrics.truncated |= capped;
         if !lyrics.lines.is_empty() {
             return Some(lyrics);
         }
@@ -292,8 +350,8 @@ pub fn embedded_from_bytes(head: &[u8]) -> Option<Lyrics> {
 }
 
 /// ID3 text decode: 0 Latin-1, 1 UTF-16 with BOM, 2 UTF-16BE,
-/// 3 UTF-8. Lossy, capped.
-fn id3_text(encoding: u8, bytes: &[u8]) -> String {
+/// 3 UTF-8. Lossy, capped; the flag says the cap cut it.
+fn id3_text(encoding: u8, bytes: &[u8]) -> (String, bool) {
     let text = match encoding {
         1 | 2 => {
             let (be, body) = if bytes.starts_with(&[0xFF, 0xFE]) {
@@ -318,7 +376,7 @@ fn id3_text(encoding: u8, bytes: &[u8]) -> String {
         3 => String::from_utf8_lossy(bytes).into_owned(),
         _ => bytes.iter().map(|&b| b as char).collect(),
     };
-    cap_chars(text.trim_end_matches('\0'), MAX_EMBEDDED_LYRICS_CHARS)
+    cap_chars_capped(text.trim_end_matches('\0'), MAX_EMBEDDED_LYRICS_CHARS)
 }
 
 /// Skip an ID3 terminated description; returns the offset of
@@ -385,7 +443,9 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
             let timestamp_format = body[4];
             if let Some(mut pos) = id3_skip_description(encoding, body, 6) {
                 let mut lines = Vec::new();
-                while pos < body.len() && lines.len() < MAX_LYRIC_LINES {
+                let mut truncated = false;
+                let mut dropped_lines = 0usize;
+                while pos < body.len() {
                     let Some(text_end) = id3_skip_description(encoding, body, pos)
                     else {
                         break;
@@ -396,10 +456,11 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
                     } else {
                         1
                     };
-                    let text = id3_text(
+                    let (text, text_capped) = id3_text(
                         encoding,
                         &body[pos..text_end.saturating_sub(term)],
                     );
+                    truncated |= text_capped;
                     let Some(ts) = body
                         .get(text_end..text_end + 4)
                         .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
@@ -407,7 +468,13 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
                         break;
                     };
                     pos = text_end + 4;
-                    if !text.trim().is_empty() {
+                    if !text.trim().is_empty() && lines.len() >= MAX_LYRIC_LINES {
+                        truncated = true;
+                        dropped_lines += 1;
+                    } else if !text.trim().is_empty() {
+                        let (text, capped) =
+                            cap_chars_capped(text.trim(), MAX_LYRIC_TEXT_CHARS);
+                        truncated |= capped;
                         lines.push(LyricLine {
                             // Format 2 = milliseconds. Format 1
                             // (MPEG frames) has no exact rate
@@ -415,7 +482,7 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
                             // in order rather than guessed.
                             at_secs: (timestamp_format == 2)
                                 .then(|| ts as f64 / 1000.0),
-                            text: cap_chars(text.trim(), MAX_LYRIC_TEXT_CHARS),
+                            text,
                         });
                     }
                 }
@@ -429,6 +496,8 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
                     }
                     return Some(Lyrics {
                         lines,
+                        truncated,
+                        dropped_lines,
                         ..Lyrics::default()
                     });
                 }
@@ -437,8 +506,9 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
         if id == b"USLT" && body.len() > 4 && unsynced.is_none() {
             let encoding = body[0];
             if let Some(start) = id3_skip_description(encoding, body, 4) {
-                let text = id3_text(encoding, &body[start..]);
-                let lyrics = parse_lrc(&text);
+                let (text, capped) = id3_text(encoding, &body[start..]);
+                let mut lyrics = parse_lrc(&text);
+                lyrics.truncated |= capped;
                 if !lyrics.lines.is_empty() {
                     unsynced = Some(lyrics);
                 }
@@ -485,10 +555,10 @@ fn flac_lyrics(head: &[u8]) -> Option<Lyrics> {
                         key.to_ascii_uppercase().as_str(),
                         "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED LYRICS"
                     ) {
-                        let lyrics = parse_lrc(&cap_chars(
-                            value,
-                            MAX_EMBEDDED_LYRICS_CHARS,
-                        ));
+                        let (value, capped) =
+                            cap_chars_capped(value, MAX_EMBEDDED_LYRICS_CHARS);
+                        let mut lyrics = parse_lrc(&value);
+                        lyrics.truncated |= capped;
                         if !lyrics.lines.is_empty() {
                             return Some(lyrics);
                         }
@@ -646,6 +716,40 @@ mod tests {
         head.extend_from_slice(&comment);
         let lyrics = embedded_from_bytes(&head).expect("early LYRICS entry");
         assert_eq!(lyrics.lines[0].text, "early line");
+    }
+
+    #[test]
+    fn proof4_lyric_caps_are_signalled_not_silent() {
+        // Line cap: excess lines counted, sheet not complete.
+        let mut text = String::new();
+        for i in 0..MAX_LYRIC_LINES + 5 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        let l = parse_lrc(&text);
+        assert_eq!(l.lines.len(), MAX_LYRIC_LINES);
+        assert!(l.truncated, "capped lyric sheet must say so");
+        assert_eq!(l.dropped_lines, 5);
+        assert!(l.truncation_notice().is_some());
+        // Exact cap is complete.
+        let text = "x\n".repeat(MAX_LYRIC_LINES);
+        let l = parse_lrc(&text);
+        assert!(!l.truncated, "exact cap is not truncation");
+        assert_eq!(l.dropped_lines, 0);
+        assert_eq!(l.truncation_notice(), None);
+        // Stamp flood on one line: excess stamps are dropped
+        // synced lines, counted.
+        let mut line = String::new();
+        for i in 0..MAX_STAMPS_PER_LINE + 3 {
+            line.push_str(&format!("[00:{:02}.00]", i % 60));
+        }
+        line.push_str("chorus\n");
+        let l = parse_lrc(&line);
+        assert_eq!(l.lines.len(), MAX_STAMPS_PER_LINE);
+        assert!(l.truncated);
+        assert_eq!(l.dropped_lines, 3);
+        // Overlong line text is capped and signalled.
+        let l = parse_lrc(&"y".repeat(MAX_LYRIC_TEXT_CHARS + 1));
+        assert!(l.truncated, "capped lyric text must say so");
     }
 
     #[test]
