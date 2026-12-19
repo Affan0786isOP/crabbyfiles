@@ -4,23 +4,32 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `crabby-compat detect | plan <program> |
 open <program> [--execute] [--prefix DIR] [--profile-store FILE]
 [--timeout-secs N] |
-prefix inspect <dir> | prefix plan-create <base> <name> [--proton]
+prefix inspect <dir> | prefix status <registry.txt> <id> |
+prefix plan-create <base> <name> [--proton]
 [--win32] | prefix create <base> <name> [--proton] [--win32]
 [--execute] | prefix plan-delete <dir> |
-prefix delete <dir> [--confirm <dir-name>] | assoc decide <file> |
+prefix delete <dir> [--confirm <dir-name>] |
+prefix run <registry.txt> <id> <program> [--execute]
+[--timeout-secs N] [--profile-store FILE] [-- args...] |
+assoc decide <file> |
 assoc status|install|uninstall --config-dir DIR [--execute] |
 image inspect <disk> | media inspect <install.iso> |
+profile templates | profile list|show|resolve|add-template|remove <store.txt> |
 profile templates | profile list|resolve|add-template|remove <store.txt> |
+profile copy <src-store.txt> <id> <dst-store.txt> [--as NEWID]
+[--execute] |
 vm registry list|add|remove|show <registry.txt> |
 vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name>
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 image registry list|add|remove|orphans <registry.txt> |
+image status <registry.txt> <id> |
 tools | run <program> [--execute] [--profile-store FILE] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
 vm-run --registry <registry.txt> <name> [--execute] |
 gaming import <settings.txt> [--program <exe>] |
+gaming status <settings.txt> [--game <exe>] |
  guest-agent check <capture.bin> | guest-agent serve <socket> |
   guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
   qmp check <transcript.txt> |
@@ -29,9 +38,39 @@ gaming import <settings.txt> [--program <exe>] |
   powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
   [tag] [--execute] |
   vm guest <registry.txt> <name> plan |
-  status [--status-file PATH] |
+  status [--status-file PATH [--require-stamp]
+  [--max-age-secs N]] |
   serve [--execute] [guest-agent serve flags...] |
+  vm display <registry.txt> <name> plan|status|client
+  [--client remote-viewer|spicy] [--client-bin PATH]
+  [--timeout-secs N] [--execute] |
+  spice client --socket PATH [--client remote-viewer|spicy]
+  [--client-bin PATH] [--timeout-secs N] [--execute] |
+  vm looking-glass <registry.txt> <name> plan|status|client
+  [--client-dir DIR] [--client PATH]
+  [--spice-port N|--no-spice] [--timeout-secs N] [--execute] |
+  vm status <registry.txt> <name> |
+  vm tpm <registry.txt> <name> plan --state-dir DIR |
+  status |
+  serve --state-dir DIR [--swtpm PATH] [--timeout-secs N]
+  [--execute] |
+  vm vfio <registry.txt> <name> plan|status|prepare|restore |
+  vm shared <registry.txt> <name> plan|status|
+  serve [--virtiofsd PATH] [--timeout-secs N] [--execute] |
+  vm disk <registry.txt> <name> plan|status|inspect|
+  snapshot-create <snap>|snapshot-revert <snap>|
+  snapshot-delete <snap>|clone <dest.qcow2>|resize <gib>
+  [--image-registry FILE --state stopped [--execute]] |
+  vm network <registry.txt> <name> plan|status |
+  vm firmware <registry.txt> <name> plan|status|
+  init-vars --template FILE [--execute]|
+  reset-vars --template FILE --state stopped [--execute] |
+  vm resources <registry.txt> <name> plan|status
+  [--meminfo PATH] [--kvm-path PATH] |
+  vm clone <registry.txt> <name> <new-name> --disk FILE
+  [--strip-unique] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
+  learn show|status|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
 spawns. `open --execute` (the `.desktop` association target)
@@ -76,7 +115,24 @@ refuse to launch, and `assoc decide` stays decision-only.
   recording is opt-in (`learn consent <store> on`; a missing
   store records nothing and `record-*` exits 1 saying so),
   per-program exclusion, forget/prune erasure, and `recommend`
-  ranking detected runtimes from the recorded history. Saves are
+  ranking detected runtimes from the recorded history.
+  `learn status <store> [--program KEY]` is the read-only
+  consistency check `show` is not: it flags history retained
+  while consent is off, future/pre-epoch timestamps, exact
+  duplicate records, duplicate success entries, excluded
+  programs still holding history, and stored keys no lookup can
+  match as problems, and very stale records (365+ days, with the
+  `prune` remedy), mixed success+failure history, and bare
+  exclusions as warnings. With `--program` it also resolves that
+  program's per-runtime failures/successes/score and the
+  recommendation summary; an unknown program is rc1 with the
+  `learn show` remedy. A missing store is rc1 and never created,
+  corrupt lines are warned and block readiness, malformed
+  arguments are rc2 before the file is read, and rc0 means
+  exactly the final `learn status: ready` line — stored text is
+  control-escaped so it cannot forge that line, and stderr
+  signatures are reported as counts/lengths only, never printed.
+  Saves are
   atomic (temp file + rename), owner-only (0600), refuse a
   symlinked target or symlinked parent directory (shared guard
   across the compat text stores: learning, profiles, gaming,
@@ -179,13 +235,34 @@ refuse to launch, and `assoc decide` stays decision-only.
   (`prefix registry list|add|remove|orphans <registry.txt>`:
   atomic 0600 save, symlink/non-file target refused, add inspects
   first and refuses missing/foreign directories, remove
-  unregisters only and leaves the directory untouched). Recorded
+  unregisters only and leaves the directory untouched). Managed
+  readiness is a separate read-only check (`prefix status
+  <registry.txt> <id>`, `prefix_status.rs`): the id is resolved
+  through the registry (an unknown id or an unreadable registry
+  refuses with exit 1; corrupt registry lines are counted and
+  warned about, as in the sibling registry commands), the
+  registered directory is re-inspected, and the report separates
+  drift *problems* — ways the directory no longer matches its
+  registered entry, such as a missing, foreign, or partial
+  prefix — from non-blocking *warnings* carried over from
+  inspection. Exit is 0 only when the prefix is ready (no
+  problems), 1 when it is not ready, and 2 for a malformed
+  invocation, which is refused before the registry is read.
+  Nothing is created, repaired, registered, or unregistered, and
+  readiness is inspection evidence only: no Wine/Proton is run,
+  so a ready prefix is structurally sound, not proven to launch
+  any particular program. Recorded
   prefix lifecycles persist the same way (`prefix lifecycle
-  list|register|remove|reconcile|adopt <ledger.txt> [registry.txt]`:
-  capped load, atomic 0600 save, symlink refused; reconcile is a
-  read-only drift report against re-inspection, and adopting the
-  observed state after external drift is an explicit step, never
-  silent). Create/delete/drive-mapping
+  list|register|remove|reconcile|adopt|status <ledger.txt>
+  [registry.txt] [id]`: capped load, atomic 0600 save, symlink
+  refused; reconcile is a read-only drift report against
+  re-inspection, adopting the observed state after external drift
+  is an explicit step, never silent, and status resolves one id
+  (recorded vs observed state, drift, and which operations are
+  allowed) read-only, refusing a symlinked registered path
+  without inspecting through it; a consistent status is
+  structural fixture evidence only, not proof a launch would
+  succeed). Create/delete/drive-mapping
   start as plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`), and drive mappings also have a
   guarded executor (`prefix drive list|add|remove <prefix-dir>
@@ -199,7 +276,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   refused, and removal unlinks only a real mapping symlink —
   never `c:`, never a regular file squatting on the letter,
   never the target directory. Proton compatdata mappings land
-  in `pfx/dosdevices`. Evidence is fixture prefixes only; no
+  in `pfx/dosdevices`. The same drive surface is also reachable
+  by managed registry id (`prefix drive <registry.txt> <id>
+  list|add <letter> <abs-target> [--execute]|remove <letter>
+  [--execute]`): the argument shape is validated strictly
+  before the registry file is read, a missing registry file is
+  refused and never created, corrupt registry lines are warned
+  about and skipped, and resolution refuses an unknown id or a
+  registered path that is a symlink, missing, or not a
+  directory, so mappings are never added to or removed from a
+  link target. Add/remove stay dry-run unless `--execute`, with
+  the same plan/executor refusals as the raw form, which is
+  unchanged (`prefix drive list|add|remove <prefix-dir> ...`).
+  Evidence is fixture prefixes only; no
   real Wine prefix drive has been remapped on this VM. Proton compatdata honestly has no
   init command — it initializes on first launch. Creation also
   has a guarded executor (`prefix create <base> <name>
@@ -228,6 +317,47 @@ refuse to launch, and `assoc decide` stays decision-only.
   so the rewrite cannot silently drop its corrupt lines, and a
   refused delete leaves the registry untouched. Evidence is
   fixture prefixes only; no real user prefix has been deleted.
+- **Managed-prefix launch** (`prefix run <registry.txt> <id>
+  <program> [--execute|--dry-run] [--timeout-secs N]
+  [--profile-store FILE] [-- args...]`, bridge in
+  `prefix_run.rs`): launches a Windows program inside a
+  registered prefix, dry-run by default; only `--execute`
+  spawns, through the same guarded plan/execute harness as raw
+  `run`. Arguments are strict (rc2, validated before the
+  registry or program is read: missing positionals,
+  unknown/repeated flags, `--execute` with `--dry-run`,
+  flag-swallowing values; `--` passes program args verbatim).
+  `--timeout-secs` mirrors raw `run` parsing exactly (plain
+  u64, so `0` parses), and the command plan then refuses
+  timeouts outside (0, 24h]. A missing registry refuses (rc1)
+  and is never created; corrupt registry lines are warned about
+  and skipped, matching `prefix registry list`. The entry is
+  resolved by exact id and its path re-checked live: unknown
+  id, a symlinked registered path (never followed, target
+  untouched), a missing path, or a non-directory all refuse
+  before anything is planned. A header (id, path, kind, arch,
+  recorded runtime or kind default, program) prints first;
+  fresh inspection then gates the launch — non-initialized
+  health (partial/empty/foreign/missing markers) or kind drift
+  refuses even with `--execute` and spawns nothing, while arch
+  drift (inferred, heuristic) and inspection warnings (e.g.
+  world-writable prefix, `z:` mapping to `/`) print as
+  warnings. The command is prefix-scoped and serves only the
+  Wine/Proton route: a program routing native, QEMU user-mode,
+  or seamless VM is refused with a pointer to raw
+  `crabby-compat run`, so a registered prefix never silently
+  launches code that ignores it; unavailable/rejected routes
+  refuse as in raw `run`. The registered kind/runtime is
+  honoured in the launch request (recorded runtime id wins,
+  otherwise Wine-only for a Wine prefix and Proton-only for
+  compatdata); `--profile-store` applies per-app settings
+  fail-closed (an unreadable store refuses the launch), but a
+  profile runtime choice cannot override the registered
+  kind/runtime — it is ignored with a warning. Evidence is
+  fixture prefixes with a fake `wine` on a fixture PATH
+  (dry-run plan rendering, refusal matrix, marker proof that
+  refusals/dry runs spawn nothing); a live Wine/Proton launch
+  inside a real registered prefix is still owed.
 - **Per-app profiles** (`profile.rs`): runtime choice, managed
   prefix, DXVK/VKD3D/esync/fsync, DLL overrides
   (`WINEDLLOVERRIDES`), extra env, args, Windows version, and a
@@ -252,9 +382,41 @@ refuse to launch, and `assoc decide` stays decision-only.
   symlink/non-file refused); `profile list|resolve` are read-only
   and never create the file, `add-template` copies a template in
   under an optional new id/name, `remove` edits the store only.
+  `profile show <store.txt> <id> [--prefix-registry FILE]` is
+  likewise read-only: arguments are validated before either file
+  is read, a missing store or registry exits 1 and is never
+  created, and corrupt lines are warned and skipped. It prints
+  one profile's readiness — its pinned runtime checked against
+  filesystem detection, its managed prefix checked against the
+  registry when one is named (present with its inspected health,
+  or missing from the registry; without `--prefix-registry` a
+  pinned prefix is reported as not checked) — ending
+  `ready: yes|no`, with exit 0 only when ready. Honest limits:
+  detection is presence-only (an executable exists; nothing is
+  run), so `ready: yes` is not proof the program launches, and
+  env values are withheld from the output, never printed.
   Resolution prints provenance and launches nothing on its
   own; `run`/`open --profile-store` apply the resolved
   profile as described above.
+  `profile copy <src-store.txt> <id> <dst-store.txt> [--as
+  NEWID] [--execute]` (`profile_copy.rs`) duplicates one profile
+  into another store: dry-run by default (the plan prints,
+  nothing is written, a missing destination is not created, an
+  existing one is byte-for-byte unchanged), and `--execute`
+  saves only the destination store, creating it if needed; the
+  source is never written and a missing source refuses rather
+  than being created. `--as` renames the copy, which also
+  allows duplicating within one store; without it an id already
+  present in the destination refuses. The plan warns when the
+  copied matcher overlaps a destination profile (it may shadow
+  or be shadowed in resolution), when the profile names a
+  managed prefix (the prefix itself is not copied), and when
+  its runtime choice may not suit the destination machine; env
+  values are copied but never printed. Evidence is fixture
+  stores only; no live profile has been copied between real
+  user stores. Resolution prints provenance and launches
+  nothing on its own; `run`/`open --profile-store` apply the
+  resolved profile as described above.
 - **`.exe` association** (`association.rs`): decision function for
   double-clicking a Windows program — structural classification
   (a renamed text file is rejected), per-extension handler table
@@ -297,6 +459,24 @@ refuse to launch, and `assoc decide` stays decision-only.
   list/orphans never create the file, and the
   snapshot/reconcile write-backs go through the same
   loader/saver.
+- **Managed image status** (`image status <registry.txt>
+  <id>`, `image_status.rs`): resolves one registered image
+  from the registry file and reports its readiness from
+  inspection only — the registered file's presence and
+  shape, its parsed header and backing chain, and the
+  registered snapshot records — printing problems and
+  warnings and exiting 0 only when the image is ready
+  (1 when it is not, when the id is unknown, or when the
+  registry is missing/unreadable; the registry is never
+  created, and corrupt registry lines warn exactly as
+  `image registry list` does). It is flagless and strict:
+  any other argument shape is a usage error (rc2) decided
+  before the registry file is read. Honest limits: no
+  `qemu-img` check is run and nothing is booted, so
+  "ready" means the managed records and the file on disk
+  agree as far as inspection can tell — it is not proof
+  the guest boots, that the filesystem inside is intact,
+  or that QEMU would accept the image.
 
 - **Execution harness** (`exec.rs`): PE/ELF/MSI/batch/shebang
   sniffing from file bytes (ELF class/endianness/`e_machine`
@@ -743,17 +923,31 @@ refuse to launch, and `assoc decide` stays decision-only.
   external overlays are untouched; listing dates carry no zone
   and are treated as UTC. Seamless windows/clipboard/
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
-  (Linux) installed inside the guest. SPICE itself is planning
-  only (`spice.rs`, CLI `spice plan`): loopback-TCP (ticket
-  required) or unix-socket server fragment, QXL/virtio-gpu
-  display, and the vdagent virtserialport channel are validated
-  and emitted as data (`spice plan --ticket-file FILE` reads
-  the ticket from a capped regular file so it never rides in
-  argv; `--ticket PW` still works but warns) — nothing spawns
-  QEMU or opens a socket, and no real SPICE session is
-  verified. The VM plan can now carry the unix-socket variant
-  (see the seamless-VM bullet), but that is still plan-level:
-  no client has connected to a Crabby-launched VM.
+  (Linux) installed inside the guest. The SPICE server side is
+  planning only (`spice.rs`, CLI `spice plan`): loopback-TCP
+  (ticket required) or unix-socket server fragment,
+  QXL/virtio-gpu display, and the vdagent virtserialport
+  channel are validated and emitted as data
+  (`spice plan --ticket-file FILE` reads the ticket from a
+  capped regular file so it never rides in argv;
+  `--ticket PW` still works but warns) — nothing spawns QEMU
+  or opens a socket. The client side now has a guarded spawn
+  (`spice_client.rs`, CLI `spice client --socket PATH
+  [--client remote-viewer|spicy] [--client-bin PATH]
+  [--timeout-secs N] [--execute]`, plus the `vm display`
+  bridge below): unix-socket only, so no ticket ever rides in
+  the client argv and filesystem permissions are the access
+  control; dry-run by default (plan, uri, and argv printed,
+  nothing spawned), and `--execute` spawns only the planned
+  argv under a timeout (no `--timeout-secs` waits for the GUI
+  client to close, like `looking-glass client`). The VM plan
+  can carry the unix-socket variant (see the seamless-VM
+  bullet), so QEMU binds the socket at VM start and the
+  client attaches after. Evidence is fixture/fake-client CLI
+  tests; no live SPICE session against a Crabby-launched VM
+  is verified, and the guest still needs SPICE guest tools
+  (Windows) or spice-vdagent (Linux) for clipboard and
+  drag-and-drop.
   Non-loopback binds are
   refused by construction.
 - virtiofs shared folders have a guarded daemon supervisor
@@ -930,6 +1124,31 @@ refuse to launch, and `assoc decide` stays decision-only.
   spec's clipboard policy. Evidence is fixture/socket CLI
   tests including an executed serve against the real
   `guest-agent client`; no live QEMU guest verified.
+  The SPICE display has the same managed bridge:
+  `vm display <registry.txt> <name> plan|status|client
+  [--client remote-viewer|spicy] [--client-bin PATH]
+  [--timeout-secs N] [--execute]` resolves the registered
+  spec's `spice-socket` (a spec registered without one is
+  refused with the re-register remedy, since its plan has no
+  SPICE server for a client to attach to). Arguments are
+  validated strictly (exit 2) before the registry is read;
+  `--client`/`--client-bin` are allowed on `plan` so the
+  equivalent raw `spice client --socket ...` command shows
+  the chosen client, while `--execute`/`--timeout-secs` are
+  client-only. `plan` prints the resolved socket, the
+  clipboard policy derived from the spec, the equivalent
+  command, and the start-order note (QEMU binds the socket
+  at VM start, so the VM starts first and the client
+  attaches after). `status` probes the socket path without
+  connecting: absent reports the start-the-VM remedy (exit
+  1), a bound socket reports present (exit 0) with the
+  stale-socket caveat — presence is not proof a VM is
+  running — and anything else at the path is refused (exit
+  1). `client` dry-runs by default and on `--execute` runs
+  the same guarded spawn as raw `spice client`, exiting 0
+  only when the client exits 0 without timing out.
+  Evidence is fixture/socket and fake-client CLI tests; no
+  live SPICE session or QEMU guest verified.
   Both serve routes accept `--status-file PATH`: a
   counts-only status snapshot (`guest_serve_status.rs`,
   strict fixed-key format, atomic 0600, symlinked
@@ -944,21 +1163,69 @@ refuse to launch, and `assoc decide` stays decision-only.
   silently without it; a bind failure still publishes
   `failed`/`bind-error`); later publish failures warn and
   fail the exit code without killing a live session.
-  `guest-agent status <status-file>` strictly parses and
-  prints the snapshot; it is last-reported state, not proof
-  the serve process is alive (a killed serve leaves a stale
-  `serving` snapshot). Evidence is fixture/socket CLI tests
-  (listening-to-ended across a real client session,
-  symlink/bind/corrupt refusals); no live QEMU guest or
-  shell consumer verified yet.
+  `guest-agent status <status-file> [--require-stamp]
+  [--max-age-secs N]` strictly parses and prints the
+  snapshot (flags strict: unknown, repeated, missing
+  value, or a non-canonical/zero-padded/negative `N` is
+  usage, exit 2; `N` is a canonical decimal `u64`, 0
+  allowed). Snapshots are v2
+  (`crabby-guest-serve-status 2`): every publish is stamped
+  with `writer-pid`, `updated-epoch-secs`, and the bound
+  socket's `socket-dev`/`socket-ino` (0 = unknown/unbound;
+  the bind-error publish is stamped with no socket
+  identity, and the initial publish happens after bind, so
+  its socket identity is real). Legacy v1 snapshots still
+  parse, with zero stamp fields, but that acceptance is a
+  migration window with a sunset: the legacy verdict says
+  so, and `--require-stamp` refuses unstamped snapshots
+  (v1 or unstamped v2) with exit 1 in any state. Both
+  status readers print a freshness verdict from the
+  stamp: `live` (writer pid exists and, where the socket
+  path is known and an identity was stamped, it still
+  names the same file), `writer-gone`, `socket-mismatch`
+  (socket path missing or naming a different file),
+  `clock-skew` (stamp ahead of the reader's clock by more
+  than a 120-second tolerance; not proof of life),
+  `stale-age` (a `listening`/`serving` snapshot older
+  than `--max-age-secs`; a terminal snapshot is supposed
+  to be old and is never `stale-age`), or `legacy
+  snapshot` (no stamp; freshness unknown), with the
+  writer pid and snapshot age where stamped. Without
+  `--max-age-secs` the printed age is advisory only — an
+  old live snapshot still reads `live` if its writer pid
+  exists. Where a socket path is known but the snapshot
+  bound no socket identity, the reader says the socket
+  identity is unbound in the snapshot and was not
+  verified, rather than implying the check happened. The
+  stamp proves writer/socket identity at publish and
+  writer liveness now, but it is still not a heartbeat —
+  counts are last-reported state and nothing proves a
+  guest is attached; a reused pid also reads as `live`,
+  so `live` means "not proven gone", not proof of
+  identity. `guest-agent status` exits 1 when a
+  `listening`/`serving` snapshot's verdict is stale
+  (`writer-gone`, `socket-mismatch`, `clock-skew`, or
+  `stale-age`), and under `--require-stamp` for any
+  unstamped snapshot; legacy without the flag and
+  terminal snapshots keep exit 0, and a corrupt or
+  missing snapshot is refused with exit 1. Evidence is
+  fixture/socket CLI tests (listening-to-ended across a
+  real client session, symlink/bind/corrupt refusals,
+  dead-writer/live-writer/legacy freshness exit codes,
+  `--require-stamp`/`--max-age-secs`/`clock-skew`/
+  unbound-identity cases and strict flag refusals); no
+  live QEMU guest or shell consumer verified yet.
   The managed route consumes that seam:
   `vm guest <registry.txt> <name> status
-  --status-file PATH` composes the no-connect socket probe
-  above with strict parsing of the snapshot
-  (`read_serve_status`). Arguments are validated strictly
-  (exit 2) before the registry is read: `--status-file
-  PATH` at most once, and an unknown flag, a repeat, or a
-  missing value is refused. With the flag, the socket
+  --status-file PATH [--require-stamp] [--max-age-secs N]`
+  composes the no-connect socket probe above with strict
+  parsing of the snapshot (`read_serve_status`).
+  Arguments are validated strictly (exit 2) before the
+  registry is read: `--status-file PATH` at most once and
+  first, then `--require-stamp`/`--max-age-secs N` in any
+  order, each at most once; the freshness flags without
+  `--status-file`, an unknown flag, a repeat, a missing
+  value, or a non-canonical `N` is refused. With the flag, the socket
   verdict prints first, then the snapshot's state and
   stopped tokens and its session/message/window-control
   counts, with the last-reported, not-proof-of-life note.
@@ -967,6 +1234,30 @@ refuse to launch, and `assoc decide` stays decision-only.
   flagged rather than reconciled: a `listening`/`serving`
   snapshot with an absent socket is inconsistent/stale,
   and an `ended`/`failed` snapshot with a present socket
+  may be looking at a stale socket. The freshness verdict
+  (above) is computed with the spec's socket path, so a
+  stamped socket identity is checked against the file
+  now at that path. Exit 0 requires the socket present,
+  the seam parsing strictly, the state `listening` or
+  `serving`, and freshness `live`, or `legacy` without
+  `--require-stamp` (legacy keeps the old behaviour with
+  the unknown-freshness and migration-window caveats
+  printed; under `--require-stamp` an unstamped snapshot
+  exits 1 in any state); a live state with a stale
+  verdict (`writer-gone`/`socket-mismatch`/`clock-skew`/
+  `stale-age` past `--max-age-secs`) exits 1 with an
+  explicit stale note even when a socket file is present
+  — two stale artefacts no longer agree into exit 0. A
+  stamped snapshot that bound no socket identity prints
+  that the identity is unbound and was not verified, so a
+  present socket plus a `live` verdict is never read as a
+  socket-identity check that did not happen.
+  Anything else exits 1. Even then the snapshot is
+  last-reported state, not proof of life — the socket
+  probe does not connect, so neither half proves a guest
+  is attached, and a reused writer pid reads as `live`.
+  Evidence is fixture/socket CLI tests; a live QEMU guest
+  and a shell/UI consumer are still owed.
   may be looking at a stale socket. Exit 0 requires all
   three: the socket present, the seam parsing strictly,
   and the state `listening` or `serving`; anything else
@@ -975,6 +1266,289 @@ refuse to launch, and `assoc decide` stays decision-only.
   so neither half proves a guest is attached. Evidence is
   fixture/socket CLI tests; a live QEMU guest and a
   shell/UI consumer are still owed.
+  Looking Glass has the same managed bridge:
+  `vm looking-glass <registry.txt> <name> plan|status|client
+  [--client-dir DIR] [--client PATH]
+  [--spice-port N|--no-spice] [--timeout-secs N]
+  [--execute]` resolves the registered spec's
+  `looking-glass` line — the shm path and WxH come from
+  the saved spec only, with no command-line override for
+  either, so the bridge cannot drift from the IVSHMEM
+  device the VM plan emits. A spec registered without
+  Looking Glass is refused with the re-register remedy
+  (`--looking-glass WxH:/abs/shm-path`), and arguments
+  are validated strictly (exit 2) before the registry is
+  read. `plan` is read-only: it prints the resolved shm
+  path, the WxH-derived size in MiB, and the equivalent
+  raw `looking-glass` command, and states the honesty
+  limits plainly — it only pays off with a
+  passed-through GPU, nothing here installs or starts
+  the guest host service, and no guest application is
+  launched or proven to be writing frames. `status`
+  probes the shm path without opening it: absent exits
+  1 naming the `looking-glass prepare` remedy, a regular
+  non-symlink file of exactly the planned size exits 0,
+  and a size mismatch, symlink, or non-regular file
+  exits 1 — exact size proves the file's shape only,
+  not that a guest is attached. `client` dry-runs by
+  default and on `--execute` spawns the host client
+  through the same preflight as raw `looking-glass
+  client` above. Evidence is fixture/fake-client CLI
+  tests only; a live passed-through-GPU guest run is
+  still owed.
+  One glance across all of a spec's seams:
+  `vm status <registry.txt> <name>` resolves the registered
+  spec and probes every seam it configures — disk, firmware
+  code/vars, QMP/guest-agent/SPICE/TPM sockets, and the
+  looking-glass shm — printing one `present`/`absent`/
+  `refused`/`not-configured` line per seam plus a
+  configured/present/absent/refused summary. The probe is
+  metadata-only: nothing is connected to (a connect to the
+  guest-agent socket would consume a guest session), a
+  symlinked or wrong-type path is refused rather than
+  followed, and a present socket may be stale, so presence
+  is not proof the VM is running. Exit 0 requires every
+  configured seam present; any absent or refused seam
+  exits 1, malformed arguments exit 2 before the registry
+  is read. Evidence is fixture CLI tests; no live QEMU
+  guest verified.
+  The TPM channel has the same managed bridge:
+  `vm tpm <registry.txt> <name> plan --state-dir DIR |
+  status | serve --state-dir DIR [--swtpm PATH]
+  [--timeout-secs N] [--execute]` resolves the registered
+  spec's `tpm-socket` (a spec registered without one is
+  refused with the re-register remedy, since its plan has
+  no `tpm-tis` device for QEMU to attach). The state
+  directory is deliberately not stored in the spec: it
+  holds the VM's TPM identity (key material), so the
+  operator supplies it on every `plan`/`serve` and must
+  keep passing the same directory to keep the same TPM;
+  on `--execute` it is created 0700 when missing, refused
+  when symlinked or group/world accessible, and never
+  deleted on stop. `plan` prints the resolved socket, the
+  state dir, the QEMU fragment (`-chardev
+  socket,id=chrtpm,...` plus the `tpmdev`/`tpm-tis`
+  pair), and the equivalent raw `tpm serve --socket ...
+  --state-dir ...` command, and spawns/creates nothing.
+  `status` takes no flags and probes the socket path
+  without connecting (a connect would land on the swtpm
+  control channel): absent reports the `vm tpm ... serve`
+  remedy, a bound socket reports present with the
+  stale-socket caveat, and a regular file or symlink is
+  refused with the victim intact. `serve` dry-runs by
+  default (`dry run: nothing spawned`, nothing created)
+  and on `--execute` runs the same guarded swtpm
+  supervisor as raw `tpm serve`, holding the socket for
+  `--timeout-secs` (default as raw serve, capped at
+  3600), then stops it: socket removed, state dir kept.
+  `--swtpm`/`--timeout-secs`/`--execute` are serve-only,
+  and arguments are validated strictly (exit 2) before
+  the registry is read. The alternative for a plain VM
+  start is `vm-run --registry <registry.txt> <name>
+  --execute --tpm-state-dir DIR [--swtpm PATH]`, which
+  spawns the supervisor for the QEMU run and stops it
+  after; `vm tpm serve` is for holding the TPM socket
+  independently of QEMU. Evidence is fixture/socket CLI
+  tests including an executed serve against a fake
+  `swtpm` fixture; no live swtpm/QEMU run or guest TPM
+  is proven yet — that proof is still owed.
+  Passthrough has the same managed bridge: `vm vfio
+  <registry.txt> <name> plan|status|prepare|restore
+  [--sysfs-root DIR] [--state FILE] [--romfile ADDR=FILE]...
+  [--execute]` resolves the registered spec's
+  `vfio-device`/`vfio-primary` lines (a spec with none is
+  refused with the re-register `--vfio-device` remedy for
+  every action) instead of making the operator retype the
+  addresses for raw `vfio`. `plan` prints the saved devices
+  and primary, the equivalent raw `vfio plan` command line,
+  and the raw plan itself (QEMU fragments, prepare/restore
+  steps, warnings, or every refusal), noting prepare must
+  run before `vm-run`; it creates nothing. `status` prints
+  per-device readiness from a sysfs snapshot (group, bound
+  driver, `ready`/`host-driver`/`unbound`/`missing`/
+  `boot-vga`, plus a `ready=<n>/<total>` summary) and exits
+  0 only when every device is bound to `vfio-pci`.
+  `prepare`/`restore` mirror raw execution and state
+  handling exactly — `--state FILE` required, dry-run by
+  default, original drivers recorded before prepare touches
+  sysfs, rollback attempted on prepare failure, state
+  removed after a clean restore — with two managed guards:
+  a `--romfile` (plan/prepare only) must name a spec device,
+  and restore refuses a state record naming any device
+  outside the spec, so it can never rebind a foreign
+  device. Arguments are validated strictly (exit 2) before
+  the registry is read. Evidence is fixture sysfs trees
+  plus a fake `modprobe` in the CLI tests (executed
+  prepare/restore writes land in the fixture only); no host
+  driver has been unbound through this bridge and no live
+  passthrough VM is verified — that proof is still owed on
+  real IOMMU hardware.
+- Shared folders have the same managed bridge:
+  `vm shared <registry.txt> <name> plan|status|serve
+  [--virtiofsd PATH] [--timeout-secs N] [--execute]`
+  resolves the registered spec's `--share` (9p) /
+  `--share-virtiofs` folders (a spec registered without
+  either is refused with the re-register remedy).
+  `plan` prints each folder's tag, backend, host path,
+  and read-only flag plus the virtiofsd daemon argvs and
+  the managed serve command; `status` probes host paths
+  and virtiofs sockets by metadata only — it never
+  connects, so a running daemon is undisturbed and a
+  stale socket is reported as its state, not as proof of
+  a live daemon — and exits 0 only when every folder is
+  ready (host dir present and, for virtiofs, its socket
+  present); a missing host dir, a non-directory or
+  symlinked host path, or an absent/refused socket exits
+  1. `serve` supervises the virtiofsd daemons through
+  the same guarded `DaemonSupervisor` as `vm-run`
+  (argv shape re-validated at spawn, binary pinned to an
+  absolute executable named `virtiofsd` — `--virtiofsd
+  PATH` or detected on PATH/libexec, absent is an honest
+  unavailable refusal — existing socket refused,
+  socket-ready wait, kill + socket cleanup on stop) and
+  holds them for `--timeout-secs` (1..=3600, default 30,
+  as `tpm serve`), dry-run by default printing the exact
+  daemon argvs and spawning nothing. 9p folders need no
+  daemon because QEMU serves them built-in, so a 9p-only
+  spec's serve dry-run prints the plan and that note,
+  while `--execute` refuses rather than pretend to hold
+  something. Arguments are validated strictly (exit 2:
+  serve-only flags, repeats, unknown flags, canonical
+  timeout) before the registry is read, as in `vm guest`.
+  Evidence is fixture dirs and a fake-`virtiofsd` script
+  in the CLI tests (socket appears under serve, removed
+  on stop); no real virtiofsd has been spawned and no
+  live guest mount verified — that needs a Linux host
+  with virtiofsd + QEMU and is still owed.
+  The saved network mode has the same managed view:
+  `vm network <registry.txt> <name> plan|status` resolves
+  the registered spec's `--network nat|host-only|off` mode
+  and prints the QEMU netdev argv fragments and exposure
+  class it plans (`vm_network.rs` is the single source for
+  those fragments). `nat` plans `-netdev user,id=net0` plus
+  `virtio-net-pci,netdev=net0`, exposure `outbound-only`:
+  QEMU user networking gives the guest outbound access with
+  no inbound listener. `host-only` plans `-netdev
+  socket,id=net0,listen=127.0.0.1:0` plus the same device,
+  exposure `loopback-listener`: the socket netdev listens
+  on the loopback interface only — the earlier
+  `listen=:0` fragment would have bound all interfaces,
+  exposing the guest link to the LAN, which is the
+  opposite of host-only. `off` plans `-nic none`, exposure
+  `none`, and is a valid configured state, not an error.
+  Both actions are read-only, take no flags, and validate
+  arguments strictly (exit 2) before the registry is read;
+  a missing registry or unknown VM is refused (exit 1)
+  with the `vm registry add` remedy, and the registry file
+  is never created. `status` prints the same configured
+  mode/exposure/argv plus an honest runtime line: QEMU
+  owns the netdev and nothing about its live state is
+  recorded anywhere the registry can see, so live state is
+  not observable from the registry and no probe is faked —
+  `status` connects and binds nothing. Honest limits: the
+  host-only listener port is ephemeral (`:0`, chosen by
+  the OS when QEMU starts) and is neither configurable in
+  the spec nor recorded anywhere, so a peer process cannot
+  discover it from CrabbyFiles state today; and the mode
+  is static config fixed at registration — changing it
+  means re-registering the spec and restarting the VM,
+  there is no live reconfiguration. Evidence is fixture
+  CLI tests over all three modes; no live QEMU netdev has
+  been verified.
+- The saved firmware spec has the same managed bridge:
+  `vm firmware <registry.txt> <name> plan|status|
+  init-vars --template FILE [--execute]|reset-vars
+  --template FILE --state stopped [--execute]`
+  (`vm_firmware.rs`) resolves the registered spec's OVMF
+  code/vars paths instead of making the operator retype
+  them; a spec registered without `--firmware-code`/
+  `--firmware-vars` is refused with the re-register remedy.
+  `plan` prints the resolved code/vars surface read-only
+  and exits 0; `status` probes both files and exits 0 only
+  when both are ready — a missing file, or a symlinked
+  vars path, reports not-ready (exit 1) with the victim
+  untouched. `init-vars` copies an explicit vars template
+  to the per-VM vars path (the copy Windows 11's UEFI/
+  Secure Boot install needs before first boot; never share
+  one vars file between VMs) and `reset-vars` replaces an
+  existing vars file from the template, discarding its
+  boot entries and enrolled keys; both are dry-run by
+  default and write only on `--execute`. Reset additionally
+  requires `--state stopped`, because replacing vars under
+  a running guest would corrupt its boot entries — that
+  state is operator-asserted, not verified: nothing here
+  proves QEMU is not running. Arguments are validated
+  strictly (exit 2) before the registry is read:
+  plan/status take no flags, init-vars forbids `--state`,
+  reset-vars requires exactly `--state stopped`, and an
+  unknown flag, a repeat, or a missing value is refused.
+  Honest limits: file presence/readiness is not OVMF
+  content validation — neither the code image nor the vars
+  template is parsed, a Secure-Boot-capable OVMF build and
+  enrolled Secure Boot keys in the vars image are not
+  verified, and a ready status does not prove the guest
+  will boot. Evidence is fixture-file CLI tests; a live
+  QEMU boot against real OVMF firmware is still owed.
+  Host resource fit has the same managed bridge:
+  `vm resources <registry.txt> <name> plan|status
+  [--meminfo PATH] [--kvm-path PATH]` resolves the
+  registered spec and assesses its saved vCPUs, RAM,
+  and KVM want (`--no-kvm` honoured) against a probed
+  host snapshot (`vm_resources.rs`): CPU count, total
+  and available RAM from a bounded `/proc/meminfo`
+  read, and KVM presence from the device path's
+  metadata only — `/dev/kvm` is never opened, a symlink
+  there is refused rather than followed, and a regular
+  file is reported as not a character device, so the
+  plan shows the software-emulation (`tcg`) QEMU argv
+  fragments instead of `accel=kvm`. `--meminfo` and
+  `--kvm-path` inject fixture or operator-chosen probe
+  paths in place of the `/proc/meminfo` and `/dev/kvm`
+  defaults; arguments are validated strictly (exit 2)
+  before the registry is read, and an unknown VM or
+  missing registry is refused (exit 1). `plan` prints
+  the full report — host snapshot, per-resource fit,
+  argv fragments, problems and warnings — and exits 0
+  even when the spec does not fit; `status` prints the
+  assessment ending in `verdict: fit`/`verdict: unfit`
+  and exits 0 only when the spec fits. Both are
+  read-only: nothing is created, connected to, or
+  spawned. Honest limits: this is a snapshot probe, not
+  a reservation — `MemAvailable` fluctuates with host
+  load and other VMs, the CPU count says nothing about
+  cgroup quotas or current load, and KVM device
+  presence is not permission (the path is never opened,
+  so an unopenable `/dev/kvm` still reports present;
+  only a real QEMU start proves acceleration works).
+  Evidence is fixture CLI tests (injected meminfo and a
+  regular-file KVM stand-in, fit/unfit/strict-args);
+  live QEMU proof on KVM hardware is still owed.
+  Cloning a registered spec has the same managed shape:
+  `vm clone <registry.txt> <name> <new-name> --disk FILE
+  [--strip-unique] [--execute]` copies the saved spec
+  under a new name pointing at the new disk, dry-run by
+  default; `--execute` registers the clone spec and saves
+  the registry, nothing more. Spec only: the disk image
+  itself is not copied, created, or verified — preparing
+  the clone's disk (for example via `image clone` against
+  the image registry, or a fresh install) is the
+  operator's step, and a clone registered against a disk
+  that does not exist will not boot until it does. A
+  duplicate new name, the source's own disk, an unknown
+  source name, and a missing registry file (never
+  created) are all refused; arguments are validated
+  strictly (exit 2) before the registry is read. Host
+  resources only one VM may own (the source's sockets
+  and the like) are not silently shared with the clone:
+  a source carrying them is refused unless
+  `--strip-unique` drops them from the clone spec, and
+  the render says what was stripped, so the clone is
+  re-registered with its own endpoints before it gets a
+  managed channel. Evidence is fixture CLI tests
+  (dry-run byte-for-byte, executed registration,
+  same-disk/duplicate/unknown/missing refusals,
+  strip-unique, strict args); no cloned VM has been
+  booted under live QEMU, and that proof is still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
@@ -998,7 +1572,63 @@ refuse to launch, and `assoc decide` stays decision-only.
   guard keys on a non-default imported global), a corrupt existing store
   refuses the write rather than silently dropping lines, and the
   write is atomic owner-only with symlinked targets refused. The
-  shell UI does not call this yet.
+  same settings file can be checked read-only (`gaming status
+  <settings.txt> [--game <exe>]`, `gaming_status.rs`): it reuses
+  the import path's bounded no-follow read and parser, reports
+  the profiles, default, and game assignments with their
+  problems and warnings (env keys named, env values never
+  printed), and ends in `ready: yes|no`, which governs the exit
+  code (0 ready, 1 not ready, missing, or unparseable; strict
+  argument errors exit 2 before the file is read). `--game`
+  resolves one executable through its assignment — explicit, or
+  inheriting the default profile; an executable with no
+  assignment, or an assignment whose profile does not resolve,
+  exits 1 with the remedy (check the executable name, or add an
+  assignment in Settings). Nothing is written or launched;
+  evidence is fixture settings text, and a live Settings file
+  from the shell is still owed. The shell UI does not call this
+  yet.
+
+## Managed VM disk bridge (`vm disk`)
+
+`vm disk <registry.txt> <name> plan|status|inspect` resolves a
+registered VM to its saved disk path and probes that path
+read-only: `plan` renders the disk plan and exits 0, `status`
+exits 0 only when the disk is ready, and `inspect` adds the
+image-inspection detail (format, header verification, sizes,
+backing file, warnings) behind the verdict, with the same
+exit rule. A missing disk is reported not-ready; a symlinked
+disk path is refused rather than followed. Nothing is created
+or modified by these actions.
+
+The mutating actions — `snapshot-create <snap>`,
+`snapshot-revert <snap>`, `snapshot-delete <snap>`,
+`clone <dest.qcow2>`, and grow-only `resize <gib>` — are the
+managed counterpart of raw `image snapshot-*|clone|resize`:
+instead of retyping the disk path and image-registry id, the
+operator names the VM, and the bridge resolves the image
+registry entry registered for the spec's exact disk path
+(snapshots are then resolved by name within that image). A
+disk with no exact-path entry, or an unknown snapshot name,
+is refused with the remedy rather than guessed at. Mutating
+actions require `--image-registry FILE` and `--state stopped`,
+are dry-run unless `--execute`, and delegate to the same
+vmimage `qemu-img` argv plans, guarded executor, and
+exit-0-only image-registry write-back (snapshot create/delete)
+as the raw image CLI. Argument validation is strict (exit 2:
+unknown or repeated flags, missing values, mutating flags on
+read-only actions, missing `--image-registry`/`--state`, a
+`--state` other than exactly `stopped`, an invalid snapshot
+name, a non-canonical resize size) and happens before either
+registry is read.
+
+Honest limits: `--state stopped` is operator-asserted, not
+probed — the bridge has no live VM-state source, so asserting
+it for a running VM is exactly as dangerous as with the raw
+image CLI. Evidence is fixture disks/registries and a fake
+`qemu-img` on PATH for dry runs; live `qemu-img` execution
+against a real image and any live QEMU guest proof are still
+owed.
 
 ## Screenshots
 

@@ -293,10 +293,15 @@ pub struct SessionServices {
     actuator_options: ActuatorOptions,
     roots: Option<BackendRoots>,
     publish_family_gate: bool,
-    /// Rendered text of the last successful family-gate
-    /// publish, for change dedup. Only updated on success,
-    /// so a failed publish retries next tick.
+    /// Dedup key (unstamped body) of the last successful
+    /// family-gate publish. Only updated on success, so a
+    /// failed publish retries next tick.
     last_family_gate_text: Option<String>,
+    /// Tick epoch of the last successful publish; an
+    /// unchanged verdict is republished once the stamp is
+    /// [`crate::family_gate::GATE_REFRESH_SECS`] old
+    /// so readers never see it age out under a live loop.
+    last_family_gate_publish_secs: Option<i64>,
     idle: IdleWatcher,
     family: Option<FamilySessionWatcher>,
 }
@@ -316,6 +321,7 @@ impl SessionServices {
             roots: config.roots,
             publish_family_gate: config.publish_family_gate,
             last_family_gate_text: None,
+            last_family_gate_publish_secs: None,
             idle: IdleWatcher::new(timeouts, config.lock_idle_timeout_secs, config.on_ac),
             family: config
                 .family
@@ -500,26 +506,35 @@ impl SessionServices {
                 let category = family.category().map(str::to_string);
                 let decision = decision.clone();
                 let roots = roots.clone();
-                match crate::family_gate::render_family_gate(
+                match crate::family_gate::family_gate_dedup_key(
                     &child,
                     input.date,
                     input.hour,
                     &decision,
                     category.as_deref(),
                 ) {
-                    Ok(text) if self.last_family_gate_text.as_deref() == Some(text.as_str()) => {
-                        // Unchanged snapshot: dedup, no rewrite.
+                    Ok(key)
+                        if self.last_family_gate_text.as_deref() == Some(key.as_str())
+                            && self.last_family_gate_publish_secs.is_some_and(|last| {
+                                input.now_secs.saturating_sub(last)
+                                    < crate::family_gate::GATE_REFRESH_SECS as i64
+                            }) =>
+                    {
+                        // Unchanged and stamp still young: dedup.
                     }
-                    Ok(_) => match crate::family_gate::publish_family_gate_decision(
+                    Ok(key) => match crate::family_gate::publish_family_gate_decision_at(
                         &roots,
                         &child,
                         input.date,
                         input.hour,
                         &decision,
                         category.as_deref(),
+                        std::process::id(),
+                        input.now_secs.max(0) as u64,
                     ) {
-                        Ok(published_text) => {
-                            self.last_family_gate_text = Some(published_text);
+                        Ok(_) => {
+                            self.last_family_gate_text = Some(key);
+                            self.last_family_gate_publish_secs = Some(input.now_secs);
                             family_gate_published = true;
                         }
                         Err(error) => family_gate_error = Some(error.to_string()),
@@ -1235,13 +1250,18 @@ mod tests {
         assert_eq!(report.family_gate_error, None);
         assert_eq!(
             std::fs::read_to_string(&gate).unwrap(),
-            "crabby-family-gate 1\n\
-             child\tJo\n\
-             date\t2026-12-18\n\
-             hour\t12\n\
-             decision\tallowed\n\
-             remaining-mins\t15\n\
-             category\tnone\n"
+            format!(
+                "crabby-family-gate 2\n\
+                 child\tJo\n\
+                 date\t2026-12-18\n\
+                 hour\t12\n\
+                 decision\tallowed\n\
+                 remaining-mins\t15\n\
+                 category\tnone\n\
+                 writer-pid\t{}\n\
+                 updated-epoch-secs\t1000000\n",
+                std::process::id()
+            )
         );
         #[cfg(unix)]
         {
@@ -1257,6 +1277,17 @@ mod tests {
         assert!(!report.family_gate_published);
         assert_eq!(report.family_gate_error, None);
         assert!(!gate.exists(), "unchanged snapshot is not rewritten");
+
+        // Stamp refresh: by GATE_REFRESH_SECS the seam is
+        // republished with a fresh stamp (here usage accrual
+        // also moves remaining-mins; the isolated refresh
+        // cadence is pinned in the loop dedup test).
+        let mut input = family_input(1_000_120);
+        input.hour = 12;
+        let report = svc.tick(&input, &mut exec);
+        assert!(report.family_gate_published);
+        let text = std::fs::read_to_string(&gate).unwrap();
+        assert!(text.contains("updated-epoch-secs\t1000120\n"), "{text:?}");
 
         // Hour change republishes even at the same instant.
         let mut input = family_input(1_000_000);

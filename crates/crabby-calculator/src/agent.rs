@@ -14,7 +14,7 @@ use crate::analysis::{
 };
 use crate::calc::{Calculator, HistoryEntry};
 use crate::convert::{convert, convert_named, find_unit, parse_quantity, BitOp, WordSize};
-use crate::engine::{evaluate, AngleMode};
+use crate::engine::{evaluate, evaluate_with_x, AngleMode};
 use crate::graph::{find_roots, integrate};
 
 /// Shared suite types (crabby-agent-types), re-exported under the
@@ -47,6 +47,12 @@ pub struct Health {
     pub max_expression_depth: usize,
     pub can_control: bool,
     pub require_confirmation: bool,
+}
+
+/// Expression evaluation in `x` (radians) for agent verbs
+/// that optimise over an interval.
+fn evaluate_with_x_for_agent(expr: &str, x: f64) -> Option<f64> {
+    evaluate_with_x(expr, AngleMode::Rad, x).ok()
 }
 
 pub struct AgentApi {
@@ -1214,6 +1220,657 @@ impl AgentApi {
         result
     }
 
+    /// Rational-root factorisation (Leap-9): ascending integer
+    /// coefficients `c0,c1,...,cn`; returns `(roots, remaining)`
+    /// with roots as exact `p/q` strings and the remaining
+    /// factor formatted. Audit records the degree only.
+    pub fn ratpoly_roots(
+        &mut self,
+        coefficients: &str,
+        now: i64,
+    ) -> Result<(Vec<String>, String), String> {
+        self.read_gate("ratpoly_roots", now)?;
+        let result = (|| {
+            if coefficients.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let mut coeffs = Vec::new();
+            for part in coefficients.split(',') {
+                coeffs.push(
+                    part.trim()
+                        .parse::<i128>()
+                        .map_err(|_| "coefficients must be integers c0,c1,...".to_string())?,
+                );
+            }
+            let poly = crate::leap9::RatPoly::from_ints(&coeffs)
+                .ok_or_else(|| "polynomial degree too large".to_string())?;
+            let (roots, rest) = poly
+                .factor_rational_roots()
+                .ok_or_else(|| "factorisation overflowed exact arithmetic".to_string())?;
+            let roots = roots
+                .iter()
+                .map(|r| {
+                    if r.denominator() == 1 {
+                        format!("{}", r.numerator())
+                    } else {
+                        format!("{}/{}", r.numerator(), r.denominator())
+                    }
+                })
+                .collect();
+            Ok((roots, rest.format()))
+        })();
+        self.log(
+            now,
+            "ratpoly_roots",
+            format!("coeffs text len {}", coefficients.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Spectral peak (Leap-9): Hann-windowed strongest tone
+    /// `(frequency_hz, amplitude)` of a comma-separated signal.
+    /// Audit records the sample count only.
+    pub fn spectral_peak(
+        &mut self,
+        signal: &str,
+        sample_rate: f64,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("spectral_peak", now)?;
+        let result = (|| {
+            if signal.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut samples = Vec::new();
+            for part in signal.split(',') {
+                samples.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "signal must be comma-separated numbers".to_string())?,
+                );
+            }
+            crate::leap9::spectral_peak(&samples, sample_rate).ok_or_else(|| {
+                "spectral_peak needs 4..=4096 finite samples and a positive sample rate".to_string()
+            })
+        })();
+        self.log(
+            now,
+            "spectral_peak",
+            format!("signal text len {}", signal.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Shannon entropy in bits (Leap-9) of a comma-separated
+    /// probability distribution. Audit records length only.
+    pub fn entropy(&mut self, probabilities: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("entropy", now)?;
+        let result = (|| {
+            if probabilities.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in probabilities.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "probabilities must be comma-separated".to_string())?,
+                );
+            }
+            crate::leap9::entropy_bits(&values)
+                .ok_or_else(|| "probabilities must be non-negative and sum to 1".to_string())
+        })();
+        self.log(
+            now,
+            "entropy",
+            format!("probabilities text len {}", probabilities.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Dimensional compatibility (Leap-9) of two unit
+    /// expressions such as `kg*m/s^2` and `N`.
+    pub fn units_compatible(&mut self, a: &str, b: &str, now: i64) -> Result<bool, String> {
+        self.read_gate("units_compatible", now)?;
+        let result = crate::leap9::units_compatible(a, b)
+            .ok_or_else(|| "unknown or malformed unit expression".to_string());
+        self.log(
+            now,
+            "units_compatible",
+            format!("unit text lens {} {}", a.len(), b.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Pell equation (Leap-10): fundamental solution `(x, y)`
+    /// of `x^2 - d*y^2 = 1`.
+    pub fn pell_solution(&mut self, d: u64, now: i64) -> Result<(i128, i128), String> {
+        self.read_gate("pell_solution", now)?;
+        let result = crate::leap10::pell_fundamental(d).ok_or_else(|| {
+            "d must be a non-square in range with an i128 fundamental unit".to_string()
+        });
+        self.log(
+            now,
+            "pell_solution",
+            format!("d {d}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// M/M/c queue metrics (Leap-10): arrival rate, per-server
+    /// service rate, server count.
+    pub fn mmc_queue(
+        &mut self,
+        lambda: f64,
+        mu: f64,
+        servers: u32,
+        now: i64,
+    ) -> Result<crate::leap10::QueueMetrics, String> {
+        self.read_gate("mmc_queue", now)?;
+        let result = crate::leap10::mmc_queue(lambda, mu, servers).ok_or_else(|| {
+            "queue needs positive finite rates, servers >= 1, lambda < servers*mu".to_string()
+        });
+        self.log(
+            now,
+            "mmc_queue",
+            format!("servers {servers}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Max flow (Leap-10): edges as `from>to:capacity`
+    /// separated by `;`, node count inferred. Returns
+    /// `(value, min_cut_capacity)` — equal by max-flow/min-cut.
+    pub fn max_flow(
+        &mut self,
+        edges: &str,
+        source: usize,
+        sink: usize,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("max_flow", now)?;
+        let result = (|| {
+            if edges.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut parsed = Vec::new();
+            let mut nodes = source.max(sink) + 1;
+            for part in edges.split(';').filter(|p| !p.trim().is_empty()) {
+                let (ends, cap) = part
+                    .split_once(':')
+                    .ok_or_else(|| "edges must be from>to:capacity;...".to_string())?;
+                let (from, to) = ends
+                    .split_once('>')
+                    .ok_or_else(|| "edges must be from>to:capacity;...".to_string())?;
+                let from: usize = from
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad node index".to_string())?;
+                let to: usize = to
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad node index".to_string())?;
+                let capacity: f64 = cap.trim().parse().map_err(|_| "bad capacity".to_string())?;
+                nodes = nodes.max(from + 1).max(to + 1);
+                parsed.push(crate::leap10::FlowEdge { from, to, capacity });
+            }
+            let flow = crate::leap10::max_flow(nodes, &parsed, source, sink)
+                .ok_or_else(|| "invalid flow network".to_string())?;
+            let cut = crate::leap10::min_cut_edges(&parsed, &flow)
+                .ok_or_else(|| "invalid flow network".to_string())?;
+            let cut_capacity: f64 = cut.iter().map(|&i| parsed[i].capacity).sum();
+            Ok((flow.value, cut_capacity))
+        })();
+        self.log(
+            now,
+            "max_flow",
+            format!("edges text len {}", edges.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Mean hitting times (Leap-10) for a Markov chain given
+    /// as rows of comma-separated probabilities separated
+    /// by `;`.
+    pub fn markov_hitting_times(
+        &mut self,
+        matrix: &str,
+        target: usize,
+        now: i64,
+    ) -> Result<Vec<f64>, String> {
+        self.read_gate("markov_hitting_times", now)?;
+        let result = (|| {
+            if matrix.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut rows = Vec::new();
+            for row in matrix.split(';').filter(|r| !r.trim().is_empty()) {
+                let mut values = Vec::new();
+                for part in row.split(',') {
+                    values.push(part.trim().parse::<f64>().map_err(|_| {
+                        "matrix must be rows of comma-separated probabilities separated by ;"
+                            .to_string()
+                    })?);
+                }
+                rows.push(values);
+            }
+            crate::leap10::markov_mean_hitting_times(&rows, target).ok_or_else(|| {
+                "chain must be row-stochastic and reach the target almost surely".to_string()
+            })
+        })();
+        self.log(
+            now,
+            "markov_hitting_times",
+            format!("matrix text len {}", matrix.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Kaplan–Meier median survival (Leap-11): comma-separated
+    /// times, a trailing `+` marks right-censoring, e.g.
+    /// `1,2,2.5+,3,4+`. Audit records length only.
+    pub fn kaplan_meier_median(&mut self, data: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("kaplan_meier_median", now)?;
+        let result =
+            (|| {
+                if data.len() > 64 * 1024 {
+                    return Err("input too long".to_string());
+                }
+                let mut times = Vec::new();
+                let mut events = Vec::new();
+                for part in data.split(',').filter(|p| !p.trim().is_empty()) {
+                    let part = part.trim();
+                    let (num, censored) = match part.strip_suffix('+') {
+                        Some(stripped) => (stripped, true),
+                        None => (part, false),
+                    };
+                    times.push(num.trim().parse::<f64>().map_err(|_| {
+                        "times must be comma-separated, + for censored".to_string()
+                    })?);
+                    events.push(!censored);
+                }
+                let curve = crate::leap11::kaplan_meier(&times, &events)
+                    .ok_or_else(|| "times must be non-negative and finite".to_string())?;
+                crate::leap11::median_survival(&curve).ok_or_else(|| {
+                    "median survival is not identified (curve stays above 0.5)".to_string()
+                })
+            })();
+        self.log(
+            now,
+            "kaplan_meier_median",
+            format!("data text len {}", data.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Routh–Hurwitz stability (Leap-11) of a characteristic
+    /// polynomial given as comma-separated coefficients,
+    /// highest degree first. Returns `(stable, rhp_poles)`.
+    pub fn routh_stable(&mut self, coeffs: &str, now: i64) -> Result<(bool, usize), String> {
+        self.read_gate("routh_stable", now)?;
+        let result = (|| {
+            if coeffs.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in coeffs.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "coefficients must be comma-separated".to_string())?,
+                );
+            }
+            let stable = crate::leap11::routh_hurwitz_stable(&values)
+                .ok_or_else(|| "invalid characteristic polynomial".to_string())?;
+            let rhp = crate::leap11::routh_rhp_poles(&values)
+                .ok_or_else(|| "invalid characteristic polynomial".to_string())?;
+            Ok((stable, rhp))
+        })();
+        self.log(
+            now,
+            "routh_stable",
+            format!("coeffs text len {}", coeffs.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Zero-sum 2x2 game value (Leap-11): payoffs as
+    /// `a,b;c,d`. Returns `(value, row_mix, col_mix)` where
+    /// the mixes are P(first strategy).
+    pub fn zero_sum_value(&mut self, payoffs: &str, now: i64) -> Result<(f64, f64, f64), String> {
+        self.read_gate("zero_sum_value", now)?;
+        let result = (|| {
+            if payoffs.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let mut rows = Vec::new();
+            for row in payoffs.split(';') {
+                let mut values = Vec::new();
+                for part in row.split(',') {
+                    values.push(
+                        part.trim()
+                            .parse::<f64>()
+                            .map_err(|_| "payoffs must be a,b;c,d".to_string())?,
+                    );
+                }
+                rows.push(values);
+            }
+            let sol = crate::leap11::zero_sum_2x2(&rows)
+                .ok_or_else(|| "payoffs must be a finite 2x2 matrix a,b;c,d".to_string())?;
+            Ok((sol.value, sol.row_mix, sol.col_mix))
+        })();
+        self.log(
+            now,
+            "zero_sum_value",
+            format!("payoffs text len {}", payoffs.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// SECDED(8,4) encode (Leap-11) of a data nibble 0..=15.
+    pub fn secded_encode(&mut self, nibble: u8, now: i64) -> Result<u8, String> {
+        self.read_gate("secded_encode", now)?;
+        let result = crate::leap11::secded84_encode(nibble)
+            .ok_or_else(|| "nibble must be in 0..=15".to_string());
+        self.log(
+            now,
+            "secded_encode",
+            format!("nibble {nibble}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Exact factorial (Leap-12 arbitrary precision) as a
+    /// decimal string; refuses past the limb cap.
+    pub fn bigint_factorial(&mut self, n: u32, now: i64) -> Result<String, String> {
+        self.read_gate("bigint_factorial", now)?;
+        let result = crate::leap12::bigint_factorial(n)
+            .map(|v| v.to_decimal_string())
+            .ok_or_else(|| "factorial exceeds the arbitrary-precision cap".to_string());
+        self.log(
+            now,
+            "bigint_factorial",
+            format!("n {n}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Heat-equation diffusion (Leap-12 explicit FTCS) of a
+    /// comma-separated initial profile, ends held at their
+    /// initial values. Refuses the unstable step regime.
+    pub fn heat_diffusion(
+        &mut self,
+        initial: &str,
+        alpha: f64,
+        dx: f64,
+        dt: f64,
+        steps: usize,
+        now: i64,
+    ) -> Result<Vec<f64>, String> {
+        self.read_gate("heat_diffusion", now)?;
+        let result = (|| {
+            if initial.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in initial.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "initial profile must be comma-separated".to_string())?,
+                );
+            }
+            let boundary = crate::leap12::Boundary::Dirichlet(
+                *values.first().ok_or("empty profile")?,
+                *values.last().ok_or("empty profile")?,
+            );
+            crate::leap12::heat_explicit(&values, alpha, dx, dt, steps, boundary)
+                .map(|sol| sol.values)
+                .ok_or_else(|| {
+                    "invalid profile or unstable step (need alpha*dt/dx^2 <= 1/2)".to_string()
+                })
+        })();
+        self.log(
+            now,
+            "heat_diffusion",
+            format!("profile text len {}, steps {steps}", initial.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// HMM log-likelihood (Leap-12). Spec format:
+    /// `initial | transition rows | emission rows | observations`
+    /// with rows separated by `;` and entries by `,`, e.g.
+    /// `0.6,0.4 | 0.7,0.3;0.4,0.6 | 0.9,0.1;0.2,0.8 | 0,1,1`.
+    pub fn hmm_log_likelihood(&mut self, spec: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("hmm_log_likelihood", now)?;
+        let result = (|| {
+            if spec.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let sections: Vec<&str> = spec.split('|').collect();
+            if sections.len() != 4 {
+                return Err(
+                    "spec must be initial | transition | emission | observations".to_string(),
+                );
+            }
+            let parse_row = |text: &str| -> Result<Vec<f64>, String> {
+                text.split(',')
+                    .map(|part| {
+                        part.trim()
+                            .parse::<f64>()
+                            .map_err(|_| "probabilities must be comma-separated".to_string())
+                    })
+                    .collect()
+            };
+            let parse_matrix = |text: &str| -> Result<Vec<Vec<f64>>, String> {
+                text.split(';').map(&parse_row).collect()
+            };
+            let initial = parse_row(sections[0])?;
+            let transition = parse_matrix(sections[1])?;
+            let emission = parse_matrix(sections[2])?;
+            let mut observations = Vec::new();
+            for part in sections[3].split(',') {
+                observations.push(
+                    part.trim()
+                        .parse::<usize>()
+                        .map_err(|_| "observations must be symbol indices".to_string())?,
+                );
+            }
+            let model = crate::leap12::Hmm::new(initial, transition, emission)
+                .ok_or_else(|| "rows must be stochastic distributions".to_string())?;
+            model.log_likelihood(&observations).ok_or_else(|| {
+                "observation sequence has zero probability under the model".to_string()
+            })
+        })();
+        self.log(
+            now,
+            "hmm_log_likelihood",
+            format!("spec text len {}", spec.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Global minimisation (Leap-12 differential evolution,
+    /// seeded) of an expression in `x` over `[lo, hi]`,
+    /// radians. Returns `(x, value)`. Unlike `minimize`
+    /// (local Brent), this searches the whole interval.
+    pub fn global_minimize(
+        &mut self,
+        expr: &str,
+        lo: f64,
+        hi: f64,
+        seed: u64,
+        evaluations: usize,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("global_minimize", now)?;
+        if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
+            self.log(
+                now,
+                "global_minimize",
+                "expression too large/deep".into(),
+                false,
+                "no state changed",
+            );
+            return Err("expression too large or too deeply nested".into());
+        }
+        let mut objective = |x: &[f64]| evaluate_with_x_for_agent(expr, x[0]).unwrap_or(f64::NAN);
+        let result =
+            crate::leap12::differential_evolution(&mut objective, &[(lo, hi)], seed, evaluations)
+                .map(|opt| (opt.x[0], opt.value))
+                .ok_or_else(|| {
+                    "global minimisation failed (bad interval, budget, or evaluation)".to_string()
+                });
+        self.log(
+            now,
+            "global_minimize",
+            format!("{expr} on [{lo}, {hi}], seed {seed}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// AR forecast (Leap-12): OLS autoregression of the
+    /// given order on comma-separated data, then a
+    /// recursive multi-step forecast.
+    pub fn ar_forecast(
+        &mut self,
+        data: &str,
+        order: usize,
+        horizon: usize,
+        now: i64,
+    ) -> Result<Vec<f64>, String> {
+        self.read_gate("ar_forecast", now)?;
+        let result = (|| {
+            if data.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in data.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "data must be comma-separated".to_string())?,
+                );
+            }
+            let fit = crate::leap12::ar_ols_fit(&values, order, true)
+                .ok_or_else(|| "cannot fit AR model to this data/order".to_string())?;
+            crate::leap12::ar_forecast(&values, fit.intercept, &fit.coefficients, horizon)
+                .ok_or_else(|| "forecast diverged or horizon out of range".to_string())
+        })();
+        self.log(
+            now,
+            "ar_forecast",
+            format!("data text len {}, order {order}", data.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Arbitrary-precision decimal square root (Leap-13) of
+    /// a decimal literal, to `scale` fractional digits,
+    /// returned as exact decimal text.
+    pub fn decimal_sqrt(&mut self, text: &str, scale: usize, now: i64) -> Result<String, String> {
+        self.read_gate("decimal_sqrt", now)?;
+        let result = (|| {
+            if text.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let value = crate::leap13::BigDecimal::parse(text)
+                .ok_or_else(|| "not a decimal literal".to_string())?;
+            value
+                .sqrt(scale, crate::leap13::RoundingMode::HalfEven)
+                .map(|v| v.to_plain_string())
+                .ok_or_else(|| "sqrt undefined (negative or scale over cap)".to_string())
+        })();
+        self.log(
+            now,
+            "decimal_sqrt",
+            format!("decimal text len {}, scale {scale}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Symbolic derivative (Leap-13) of an expression in
+    /// `x`, returned as simplified expression text.
+    pub fn symbolic_derivative(&mut self, expr: &str, now: i64) -> Result<String, String> {
+        self.read_gate("symbolic_derivative", now)?;
+        let result = crate::leap13::Expr::parse(expr)
+            .and_then(|e| e.differentiate())
+            .map(|d| d.to_string())
+            .ok_or_else(|| "cannot parse/differentiate expression".to_string());
+        self.log(
+            now,
+            "symbolic_derivative",
+            format!("expression text len {}", expr.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Singular values (Leap-13 SVD, descending) of a
+    /// matrix typed as `;`-separated rows of
+    /// comma-separated entries, e.g. `"1,2;3,4"`.
+    pub fn singular_values(&mut self, text: &str, now: i64) -> Result<Vec<f64>, String> {
+        self.read_gate("singular_values", now)?;
+        let result = (|| {
+            if text.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let rows: Vec<Vec<f64>> = text
+                .split(';')
+                .map(|r| parse_dataset(r.trim()))
+                .collect::<Result<_, _>>()?;
+            crate::leap13::svd(&rows)
+                .map(|s| s.s)
+                .ok_or_else(|| "invalid matrix (ragged, non-finite, or oversized)".to_string())
+        })();
+        self.log(
+            now,
+            "singular_values",
+            format!("matrix text len {}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -1602,6 +2259,226 @@ impl AgentApi {
             ActionInfo::new(
                 "hull_area",
                 "Convex hull area of x,y;x,y points",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "ratpoly_roots",
+                "Exact rational roots of an integer polynomial",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "spectral_peak",
+                "Strongest tone in a sampled signal",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "entropy",
+                "Shannon entropy of a probability distribution",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "units_compatible",
+                "Dimensional compatibility of two unit expressions",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "pell_solution",
+                "Fundamental solution of x^2 - d*y^2 = 1",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "mmc_queue",
+                "M/M/c queue steady-state metrics",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "max_flow",
+                "Max flow and min-cut capacity of from>to:capacity edges",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "markov_hitting_times",
+                "Mean hitting times for a row-stochastic matrix",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "kaplan_meier_median",
+                "Kaplan-Meier median survival of times (+ = censored)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "routh_stable",
+                "Routh-Hurwitz stability and RHP pole count",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "zero_sum_value",
+                "Value and optimal mixes of a 2x2 zero-sum game",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "secded_encode",
+                "SECDED(8,4) encoding of a data nibble",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "bigint_factorial",
+                "Exact arbitrary-precision factorial as decimal text",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "heat_diffusion",
+                "Heat-equation diffusion of an initial profile (explicit FTCS)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "hmm_log_likelihood",
+                "Hidden Markov model log-likelihood of observations",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "global_minimize",
+                "Seeded differential-evolution global minimum of an expression",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "ar_forecast",
+                "OLS autoregression forecast of comma-separated data",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "decimal_sqrt",
+                "Arbitrary-precision decimal square root as exact text",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "symbolic_derivative",
+                "Symbolic derivative of an expression in x",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "singular_values",
+                "Singular values of a matrix (SVD, descending)",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -2260,5 +3137,204 @@ mod tests {
         assert!(denied.next_prime(100, 2).is_err());
         assert!(denied.boolean_table("a", 3).is_err());
         assert!(denied.hull_area("0,0;1,0;0,1", 4).is_err());
+    }
+
+    #[test]
+    fn leap9_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let (mut roots, rest) = api.ratpoly_roots("-6,11,-6,1", 1).unwrap();
+        roots.sort();
+        assert_eq!(roots, vec!["1", "2", "3"]);
+        assert_eq!(rest, "1");
+        assert!(api.ratpoly_roots("1,oops", 2).is_err());
+        let signal: Vec<String> = (0..64)
+            .map(|i| format!("{}", (std::f64::consts::TAU * 4.0 * i as f64 / 64.0).sin()))
+            .collect();
+        let (freq, amp) = api.spectral_peak(&signal.join(","), 64.0, 3).unwrap();
+        assert!((freq - 4.0).abs() < 1e-12 && (amp - 1.0).abs() < 0.05);
+        assert!((api.entropy("0.5,0.5", 4).unwrap() - 1.0).abs() < 1e-12);
+        assert!(api.entropy("0.5,0.6", 5).is_err());
+        assert!(api.units_compatible("kg*m/s^2", "N", 6).unwrap());
+        assert!(!api.units_compatible("m", "s", 7).unwrap());
+        assert!(api.units_compatible("furlong", "m", 8).is_err());
+        assert_eq!(api.audit().len(), 8);
+        let actions = api.actions();
+        for name in [
+            "ratpoly_roots",
+            "spectral_peak",
+            "entropy",
+            "units_compatible",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.ratpoly_roots("-1,1", 1).is_err());
+        assert!(denied.spectral_peak("0,1,0,-1", 4.0, 2).is_err());
+        assert!(denied.entropy("0.5,0.5", 3).is_err());
+        assert!(denied.units_compatible("m", "m", 4).is_err());
+    }
+
+    #[test]
+    fn leap10_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(api.pell_solution(2, 1).unwrap(), (3, 2));
+        assert!(api.pell_solution(4, 2).is_err());
+        let m = api.mmc_queue(1.0, 1.0, 2, 3).unwrap();
+        assert!((m.prob_wait - 1.0 / 3.0).abs() < 1e-12);
+        assert!(api.mmc_queue(2.0, 1.0, 2, 4).is_err());
+        let (value, cut) = api
+            .max_flow(
+                "0>1:16;0>2:13;1>3:12;2>4:14;3>5:20;4>5:4;1>2:10;2>1:4;3>2:9;4>3:7",
+                0,
+                5,
+                5,
+            )
+            .unwrap();
+        assert!((value - 23.0).abs() < 1e-9 && (cut - 23.0).abs() < 1e-9);
+        assert!(api.max_flow("0-1:5", 0, 1, 6).is_err());
+        let h = api
+            .markov_hitting_times("0,1,0;0.25,0,0.75;0,0,1", 2, 7)
+            .unwrap();
+        assert!((h[1] - 5.0 / 3.0).abs() < 1e-12);
+        assert!(api.markov_hitting_times("0.5,0.6;0.5,0.5", 0, 8).is_err());
+        assert_eq!(api.audit().len(), 8);
+        let actions = api.actions();
+        for name in [
+            "pell_solution",
+            "mmc_queue",
+            "max_flow",
+            "markov_hitting_times",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.pell_solution(2, 1).is_err());
+        assert!(denied.mmc_queue(1.0, 1.0, 2, 2).is_err());
+        assert!(denied.max_flow("0>1:1", 0, 1, 3).is_err());
+        assert!(denied.markov_hitting_times("1,0;0,1", 0, 4).is_err());
+    }
+
+    #[test]
+    fn leap11_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(api.kaplan_meier_median("1,2,2.5+,3,4+", 1).unwrap(), 3.0);
+        assert!(api.kaplan_meier_median("1+,2+", 2).is_err());
+        assert_eq!(api.routh_stable("1,6,11,6", 3).unwrap(), (true, 0));
+        assert_eq!(api.routh_stable("1,2,3,10", 4).unwrap(), (false, 2));
+        assert!(api.routh_stable("x,y", 5).is_err());
+        let (value, row_mix, col_mix) = api.zero_sum_value("1,-1;-1,1", 6).unwrap();
+        assert!(
+            value.abs() < 1e-12 && (row_mix - 0.5).abs() < 1e-12 && (col_mix - 0.5).abs() < 1e-12
+        );
+        assert!(api.zero_sum_value("1,2", 7).is_err());
+        assert_eq!(
+            api.secded_encode(0b1011, 8).unwrap(),
+            crate::leap11::secded84_encode(0b1011).unwrap()
+        );
+        assert!(api.secded_encode(16, 9).is_err());
+        assert_eq!(api.audit().len(), 9);
+        let actions = api.actions();
+        for name in [
+            "kaplan_meier_median",
+            "routh_stable",
+            "zero_sum_value",
+            "secded_encode",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.kaplan_meier_median("1,2", 1).is_err());
+        assert!(denied.routh_stable("1,1", 2).is_err());
+        assert!(denied.zero_sum_value("1,0;0,1", 3).is_err());
+        assert!(denied.secded_encode(1, 4).is_err());
+    }
+
+    #[test]
+    fn leap12_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(
+            api.bigint_factorial(30, 1).unwrap(),
+            "265252859812191058636308480000000"
+        );
+        assert!(api.bigint_factorial(10_000, 2).is_err());
+        let diffused = api.heat_diffusion("0,1,0", 1.0, 1.0, 0.1, 10, 3).unwrap();
+        assert_eq!(diffused.len(), 3);
+        assert!(diffused[1] > 0.0 && diffused[1] < 1.0);
+        assert!(api.heat_diffusion("0,1,0", 1.0, 1.0, 1.0, 10, 4).is_err());
+        let ll = api
+            .hmm_log_likelihood("0.6,0.4 | 0.7,0.3;0.4,0.6 | 0.9,0.1;0.2,0.8 | 0,1,1", 5)
+            .unwrap();
+        assert!(ll < 0.0 && ll > -10.0);
+        assert!(api.hmm_log_likelihood("0.6,0.4 | 0,1", 6).is_err());
+        let (x, value) = api
+            .global_minimize("(x-2)^2 + 1", -5.0, 5.0, 7, 4_000, 7)
+            .unwrap();
+        assert!((x - 2.0).abs() < 0.01 && (value - 1.0).abs() < 0.01);
+        assert!(api.global_minimize("x", 5.0, -5.0, 7, 4_000, 8).is_err());
+        // AR(1)-ish data: forecast continues the decay pattern.
+        let forecast = api
+            .ar_forecast("8,4,2,1,0.5,0.25,0.125,0.0625,0.03125,0.015625", 1, 2, 9)
+            .unwrap();
+        assert_eq!(forecast.len(), 2);
+        assert!(forecast[0].abs() < 0.1);
+        assert!(api.ar_forecast("1,2", 1, 2, 10).is_err());
+        assert_eq!(api.audit().len(), 10);
+        let actions = api.actions();
+        for name in [
+            "bigint_factorial",
+            "heat_diffusion",
+            "hmm_log_likelihood",
+            "global_minimize",
+            "ar_forecast",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.bigint_factorial(5, 1).is_err());
+        assert!(denied.heat_diffusion("0,1,0", 1.0, 1.0, 0.1, 1, 2).is_err());
+        assert!(denied.hmm_log_likelihood("1 | 1 | 1 | 0", 3).is_err());
+        assert!(denied.global_minimize("x^2", -1.0, 1.0, 1, 100, 4).is_err());
+        assert!(denied.ar_forecast("1,2,3,4,5,6", 1, 1, 5).is_err());
+    }
+
+    #[test]
+    fn leap13_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(
+            api.decimal_sqrt("2", 20, 1).unwrap(),
+            "1.4142135623730950488"
+        );
+        assert!(api.decimal_sqrt("-2", 20, 2).is_err());
+        assert_eq!(api.symbolic_derivative("x^3 + 2x", 3).unwrap(), "3*x^2 + 2");
+        assert!(api.symbolic_derivative("foo(x)", 4).is_err());
+        let values = api.singular_values("3,0;0,-1", 5).unwrap();
+        assert_eq!(values.len(), 2);
+        assert!((values[0] - 3.0).abs() < 1e-12);
+        assert!((values[1] - 1.0).abs() < 1e-12);
+        assert!(api.singular_values("1,2;3", 6).is_err());
+        assert_eq!(api.audit().len(), 6);
+        let actions = api.actions();
+        for name in ["decimal_sqrt", "symbolic_derivative", "singular_values"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.decimal_sqrt("2", 10, 1).is_err());
+        assert!(denied.symbolic_derivative("x^2", 2).is_err());
+        assert!(denied.singular_values("1,0;0,1", 3).is_err());
     }
 }

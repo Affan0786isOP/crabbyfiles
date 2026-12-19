@@ -1266,7 +1266,7 @@ pub fn offset_difference_label(a: &WorldCity, b: &WorldCity, unix: i64) -> Strin
     if diff == 0 {
         return format!("{} and {} show the same time", a.name, b.name);
     }
-    let abs = diff.abs();
+    let abs = diff.unsigned_abs();
     let span = if abs % 60 == 0 {
         format!("{}h", abs / 60)
     } else if abs < 60 {

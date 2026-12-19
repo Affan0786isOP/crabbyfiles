@@ -56,7 +56,7 @@ use crabby_image_viewer::edit::{
 use crabby_image_viewer::filters::{apply_filter, render_export_with_quality, Filter, Resample};
 use crabby_image_viewer::i18n::{strings, Locale};
 use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
-use crabby_image_viewer::metadata::xmp_metadata;
+use crabby_image_viewer::metadata::{iptc_metadata, xmp_metadata};
 use crabby_image_viewer::prefs::{default_prefs_path, ViewerPrefs};
 use crabby_image_viewer::recents::{default_recents_path, Recents};
 use crabby_image_viewer::safeio;
@@ -751,6 +751,12 @@ impl App {
         // XMP (title/keywords/rating) after EXIF; labels that
         // EXIF already provided win.
         for (label, value) in xmp_metadata(&data).fields() {
+            if !head.iter().any(|(l, _)| *l == label) {
+                head.push((label, value));
+            }
+        }
+        // IPTC (headline/caption/byline) after XMP, same dedupe.
+        for (label, value) in iptc_metadata(&data).fields() {
             if !head.iter().any(|(l, _)| *l == label) {
                 head.push((label, value));
             }
@@ -2548,8 +2554,8 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         );
         let stack = app.history.current();
         let sliders = stack.adj.sliders();
-        for i in 0..10 {
-            let value = if i < 11 {
+        for i in 0..EDIT_SLIDERS {
+            let value = if i < EDIT_ADJ_SLIDERS {
                 sliders[i].1
             } else {
                 stack.straighten_deg
@@ -2726,7 +2732,7 @@ fn apply_focus_id(app: &mut App, id: &str) {
     }
     if let Some(n) = id.strip_prefix("edit-slider:") {
         if let Ok(i) = n.parse::<usize>() {
-            app.edit_focus = i.min(11);
+            app.edit_focus = i.min(EDIT_SLIDERS - 1);
         }
     }
 }
@@ -2869,7 +2875,7 @@ fn activate_id(app: &mut App, id: &str, vp: Rect) {
                 }
             } else if let Some(n) = id.strip_prefix("edit-slider:") {
                 if let Ok(i) = n.parse::<usize>() {
-                    app.edit_focus = i.min(11);
+                    app.edit_focus = i.min(EDIT_SLIDERS - 1);
                     app.status = format!(
                         "{} slider (Left/Right arrows adjust)",
                         edit_slider_label(app.edit_focus)
@@ -2941,8 +2947,9 @@ fn poll_a11y_commands(app: &mut App) -> bool {
                 if let Some(n) = action_id.strip_prefix("edit-slider:") {
                     if let Ok(i) = n.parse::<usize>() {
                         let start = app.history.current();
-                        edit_slider_value(app, i.min(11), value as f32);
-                        app.history.commit_from(edit_slider_label(i.min(11)), start);
+                        edit_slider_value(app, i.min(EDIT_SLIDERS - 1), value as f32);
+                        app.history
+                            .commit_from(edit_slider_label(i.min(EDIT_SLIDERS - 1)), start);
                         app.persist_edit_sidecar();
                     }
                 }
@@ -4294,6 +4301,11 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
     }
 }
 
+/// Adjustment sliders (see `Adjustments::sliders`) plus the
+/// straighten slider that follows them in the Edit panel.
+const EDIT_ADJ_SLIDERS: usize = 14;
+const EDIT_SLIDERS: usize = EDIT_ADJ_SLIDERS + 1;
+
 /// Editor panel layout shared by drawing and input.
 struct EditLayout {
     panel: Rect,
@@ -4308,11 +4320,11 @@ fn edit_layout(w: f32, h: f32) -> EditLayout {
         sliders_top: top + grown(124.0, ui_scale(), 0.5),
         // Density-token row height, clamped so filters + export
         // options still fit the panel at large densities.
-        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(21.0, 23.0),
+        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(19.0, 21.0),
     }
 }
 
-/// Slider rows: 0..11 adjustments, 11 = straighten.
+/// Slider rows: 0..14 adjustments, 14 = straighten.
 fn edit_slider_track(layout: &EditLayout, i: usize) -> Rect {
     Rect::new(
         layout.panel.x() + 108.0,
@@ -4363,7 +4375,7 @@ enum EditBtn {
 fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
     let x = layout.panel.x() + 16.0;
     let inner = layout.panel.width() - 32.0;
-    let y = layout.sliders_top + 12.0 * layout.slider_row_h + 8.0;
+    let y = layout.sliders_top + EDIT_SLIDERS as f32 * layout.slider_row_h + 8.0;
     let mut out = Vec::new();
     let t = strings(app.locale);
     let row1 = [
@@ -4584,8 +4596,8 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
 
     // Sliders.
     let sliders = stack.adj.sliders();
-    for i in 0..12 {
-        let (label, value, min, max) = if i < 11 {
+    for i in 0..EDIT_SLIDERS {
+        let (label, value, min, max) = if i < EDIT_ADJ_SLIDERS {
             sliders[i]
         } else {
             ("Straighten", stack.straighten_deg, -15.0, 15.0)
@@ -4648,7 +4660,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         );
         let shown = if i == 0 {
             format!("{value:+.2}")
-        } else if i == 11 {
+        } else if i == 11 || i == EDIT_SLIDERS - 1 {
             format!("{value:+.1}°")
         } else {
             format!("{:+.0}", value * 100.0)
@@ -4668,7 +4680,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         p,
         &format!("{} · {}", strings(app.locale).filter, app.filter.label()),
         x,
-        layout.sliders_top + 12.0 * layout.slider_row_h + 8.0 + 122.0,
+        layout.sliders_top + EDIT_SLIDERS as f32 * layout.slider_row_h + 8.0 + 122.0,
         12.0,
         theme.text_muted,
     );
@@ -5297,7 +5309,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn edit_slider_value(app: &mut App, index: usize, frac: f32) {
     let mut stack = app.history.current();
-    if index < 11 {
+    if index < EDIT_ADJ_SLIDERS {
         let (_, _, min, max) = stack.adj.sliders()[index];
         stack
             .adj
@@ -5322,16 +5334,19 @@ fn edit_slider_label(index: usize) -> &'static str {
         8 => "Vignette",
         9 => "Blacks",
         10 => "Whites",
+        11 => "Hue",
+        12 => "Grayscale",
+        13 => "Sepia",
         _ => "Straighten",
     }
 }
 
 /// Keyboard slider adjustment (Tab focuses, arrows nudge).
 fn edit_slider_nudge(app: &mut App, dir: f32) {
-    let i = app.edit_focus.min(11);
+    let i = app.edit_focus.min(EDIT_SLIDERS - 1);
     let stack = app.history.current();
     let sliders = stack.adj.sliders();
-    let (value, min, max) = if i < 11 {
+    let (value, min, max) = if i < EDIT_ADJ_SLIDERS {
         let (_, v, lo, hi) = sliders[i];
         (v, lo, hi)
     } else {
@@ -5348,10 +5363,10 @@ fn edit_slider_nudge(app: &mut App, dir: f32) {
 /// Reset the focused slider to its neutral value (Home in the
 /// Edit panel), as one undoable commit.
 fn edit_slider_reset(app: &mut App) {
-    let i = app.edit_focus.min(11);
+    let i = app.edit_focus.min(EDIT_SLIDERS - 1);
     let start = app.history.current();
     let mut next = start;
-    if i < 11 {
+    if i < EDIT_ADJ_SLIDERS {
         next.adj.set_slider(i, 0.0);
     } else {
         next.straighten_deg = 0.0;
@@ -5414,7 +5429,7 @@ fn edit_cycle_aspect(app: &mut App) {
 
 fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let layout = edit_layout(w, h);
-    for i in 0..12 {
+    for i in 0..EDIT_SLIDERS {
         let track = edit_slider_track(&layout, i);
         let hit = Rect::new(
             track.x() - 6.0,
@@ -5632,7 +5647,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             _ if app.edit_open => {
                 // No registry stop moved (shouldn't happen with
                 // the panel open): keep the legacy slider cycle.
-                app.edit_focus = (app.edit_focus + 1) % 12;
+                app.edit_focus = (app.edit_focus + 1) % EDIT_SLIDERS;
             }
             _ => {}
         }
@@ -5806,7 +5821,7 @@ fn key_mod(app: &mut App, key: Key, modifiers: Modifiers, vp: Rect) -> bool {
             match key {
                 Key::Up | Key::Down => {
                     let delta = if key == Key::Up { 11 } else { 1 };
-                    app.edit_focus = (app.edit_focus + delta) % 12;
+                    app.edit_focus = (app.edit_focus + delta) % EDIT_SLIDERS;
                     let id = format!("edit-slider:{}", app.edit_focus);
                     if !app.a11y.focus(&id) {
                         app.pending_focus = Some(id);
@@ -6597,6 +6612,9 @@ fn main() {
                 for (label, value) in xmp.fields() {
                     println!("{label}: {value}");
                 }
+                for (label, value) in iptc_metadata(&data).fields() {
+                    println!("{label}: {value}");
+                }
                 if let Ok(img) = decode_still(&data) {
                     let a = analyze(&img);
                     println!("Analysis: {}", a.summary());
@@ -6940,7 +6958,7 @@ fn main() {
             }) => {
                 if app.edit_open && (x as f32) >= w as f32 - edit_w() {
                     let layout = edit_layout(w as f32, h as f32);
-                    for i in 0..12 {
+                    for i in 0..EDIT_SLIDERS {
                         let track = edit_slider_track(&layout, i);
                         let hit = Rect::new(
                             track.x() - 6.0,
@@ -7322,7 +7340,11 @@ mod gui_wiring_tests {
         assert_eq!(app.index, index);
         key(&mut app, Key::Up, false, area);
         key(&mut app, Key::Up, false, area);
-        assert_eq!(app.edit_focus, 11, "focus wraps to Straighten");
+        assert_eq!(
+            app.edit_focus,
+            EDIT_SLIDERS - 1,
+            "focus wraps to Straighten"
+        );
         // PageUp coarse-nudges straighten by 5 steps (0.2 of range).
         key(&mut app, Key::PageUp, false, area);
         assert!(app.history.current().straighten_deg > 5.0);
