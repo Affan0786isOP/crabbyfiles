@@ -7,6 +7,66 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell personalization/network/time-language/privacy surfaces (2026-12-19)
+- **Personalization & theme is a shared surface**: the
+  6,649-line `settings_personalization` model had no shared
+  entry point. `PersonalizationSurface` drives theme
+  (Light/Dark/System/Glass), contrast-checked accent colour
+  (low-contrast accents refuse with the measured ratio),
+  wallpaper picture/slideshow/solid with fit modes and
+  per-monitor choices, lock screen picture/status app/fun
+  facts (off by default), Start layout with pinned/
+  recommended toggles, taskbar alignment/badges/widgets/
+  weather/overflow pins, fonts via the density scales,
+  colours/transparency/title-bar accent, and saved themes
+  with export/import plans, over the guarded backend state
+  file (canonicalized, atomic 0600, corrupt state refuses,
+  bounds refuse). Settings "personalization-theme" card, CLI
+  `surfaces personalization ...`, agent
+  `shell.personalization_state` (sensitive) /
+  `personalization_apply` (host-confirmation-only; an agent
+  cannot grow lock/Start exposure).
+- **Network & internet is a shared surface**:
+  `NetworkSurface` drives the connection inventory model
+  (ethernet/Wi-Fi/VPN/cellular counts and link states,
+  honest no-backend states, no addresses shown), known
+  Wi-Fi network management (forget/auto-connect/metered;
+  no passwords stored or shown), VPN profiles and connect
+  plans (no credentials), validated proxy manual/script
+  settings, data usage with limits, airplane mode, hotspot
+  plan and read-only adapter properties, behind the
+  Settings "network-internet" card, CLI
+  `surfaces network ...`, and agent `shell.network_state`
+  (sensitive) / `network_apply` (tighten-only; an agent
+  cannot enable radios, hotspot or proxy, and no connect or
+  password verb exists). Nothing connects or disconnects
+  without the NetworkManager/wpa_supplicant host leg.
+- **Time & language is a shared surface**:
+  `TimeLanguageSurface` drives date/time (auto set/timezone
+  from the named zone list, manual plan, 12/24h, first day
+  of week), region/format previews (locale, currency/date/
+  number), display/input languages with add/remove/move
+  plans, keyboard layouts and switching, speech/typing
+  (dictation, suggestions, autocorrect) and additional
+  clocks, behind the Settings "time-language" card, CLI
+  `surfaces time-language ...`, and agent
+  `shell.time_language_state` (sensitive) /
+  `time_language_apply` (tighten-only; clock sync cannot be
+  weakened). Precise location is never stored.
+- **Privacy & security is a shared surface**:
+  `PrivacySurface` drives per-capability app permissions
+  (camera/microphone/location/files/contacts/calendar)
+  with decision previews, diagnostics level, activity
+  history, advertising ID, app-launch tracking, a
+  search-permissions link to the Search surface,
+  find-my-device plan, device-encryption state and
+  firewall/antivirus status (read-only honest), behind the
+  Settings "privacy-security" card, CLI
+  `surfaces privacy ...`, and agent `shell.privacy_state`
+  (sensitive) / `privacy_apply` (tighten-only; granting is
+  user-only, telemetry stays locked off). Catalog pin
+  759 to 767.
+
 ### Shell update/apps/display/accounts surfaces (2026-12-19)
 - **Update & recovery is a shared surface**: the 3,602-line
   `settings_system_update` model had no shared entry point.

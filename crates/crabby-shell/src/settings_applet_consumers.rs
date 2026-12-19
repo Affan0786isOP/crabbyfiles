@@ -691,6 +691,36 @@ pub fn sync_consumers(
             );
             Ok(())
         }
+        // Shell-next19 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "personalization" => {
+            report.notes.push(
+                "personalization prefs stored; compositor/theming host leg not driven from here, nothing is repainted"
+                    .into(),
+            );
+            Ok(())
+        }
+        "network" => {
+            report.notes.push(
+                "network prefs stored; NetworkManager/wpa_supplicant host leg not driven from here, nothing is connected or broadcast and no password is stored"
+                    .into(),
+            );
+            Ok(())
+        }
+        "time_language" => {
+            report.notes.push(
+                "time/language prefs stored; timedate/locale/keyboard host legs not driven from here, the clock and layouts are unchanged"
+                    .into(),
+            );
+            Ok(())
+        }
+        "privacy_security" => {
+            report.notes.push(
+                "privacy prefs stored; privacy-portal enforcement host leg not driven from here, no permission is enforced and no telemetry is collected"
+                    .into(),
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

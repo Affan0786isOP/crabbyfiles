@@ -2092,3 +2092,39 @@ legs (package-manager/update backend, snapshot backend,
 default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell personalization/network/time-language/privacy, chief/shell-next19)
+
+Fresh model-only audit: `settings_personalization` (6,649
+lines), `settings_network` (5,796), `settings_time_language`
+(4,870) and `settings_privacy_security` (4,343) were the
+largest remaining shell models with no shared entry point
+(only `pub mod` in lib.rs, registry rows, and host-executor
+helpers no surface drove; earlier bundles wired other host
+executors, not these models). No substitutions were needed;
+gaming (4,017) is next. `PersonalizationSurface`/
+`NetworkSurface`/`TimeLanguageSurface`/`PrivacySurface` in
+shell_surfaces are the single shared entry points for the
+Settings "personalization-theme"/"network-internet"/
+"time-language"/"privacy-security" cards, CLI
+`surfaces personalization|network|time-language|privacy ...`,
+and eight agent verbs (catalog 759 to 767; all four state
+verbs sensitive, all apply verbs host-confirmation-only,
+agent writes tighten-only: radios/hotspot/proxy cannot be
+enabled, permissions cannot be granted or loosened,
+diagnostics/activity/tracking cannot be raised, lock-screen
+exposure cannot grow, clock sync cannot be weakened; no
+credential/unlock/Wi-Fi-password/VPN-secret verb). State
+persists through guarded backend state files
+(SURFACE_BACKEND_MODULES, canonicalized, atomic 0600,
+symlink/corrupt refused, strict parsers refuse
+unknown/duplicate keys, bounds refuse, credential-shaped
+network keys refuse, precise location never stored);
+connect/VPN/hotspot/clock/language/find-my-device execution
+are labelled preview plans with honest refusals. Search
+corpus + Personalization rows deep-link to the cards; chrome
+i18n en/fr/es/de/ar. Remaining: host backend legs
+(compositor theming/wallpaper, NetworkManager/
+wpa_supplicant, timedate/locale/keyboard, privacy-portal
+enforcement), live enforcement and real-host proof in
+TESTING_BACKLOG.

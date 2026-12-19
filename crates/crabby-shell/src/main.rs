@@ -210,13 +210,14 @@ use crabby_shell::shell_surfaces::{
     AppsAction, AppsSurface, DesktopAction, DesktopSurface, DevicesAction, DevicesSurface,
     DigestAction, DisplayAction, DisplaySurface, FamilyAction, FamilySurface, FocusAction,
     FocusSurface, IdleAction2, IdleSurface, LayoutAction, LayoutSurface, LockSurface,
-    NotificationAction2, NotificationSurface, PlanRequest, PlansSurface, PolicyAction,
-    PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface,
+    NetworkAction, NetworkSurface, NotificationAction2, NotificationSurface, PersonalizationAction,
+    PersonalizationSurface, PlanRequest, PlansSurface, PolicyAction, PolicyAuditAction,
+    PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface, PrivacyAction, PrivacySurface,
     ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction, SearchSurface,
     SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction, StartSurface,
-    StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface, ToastVerdict,
-    TraySurface, TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction, WindowSurface,
-    DESKTOP_SUITE_ICONS,
+    StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface,
+    TimeLanguageAction, TimeLanguageSurface, ToastVerdict, TraySurface, TraySurfaceAction,
+    UpdateAction, UpdateSurface, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -596,6 +597,18 @@ struct Shell {
     apps_lines: Vec<String>,
     display_lines: Vec<String>,
     accounts_lines: Vec<String>,
+    /// Personalization / network-internet / time-language /
+    /// privacy-security shared surfaces (shell-next19; Settings
+    /// search "personalization-theme" / "network-internet" /
+    /// "time-language" / "privacy-security").
+    personalization: PersonalizationSurface,
+    network_surface: NetworkSurface,
+    time_language: TimeLanguageSurface,
+    privacy_surface: PrivacySurface,
+    personalization_lines: Vec<String>,
+    network_lines: Vec<String>,
+    time_language_lines: Vec<String>,
+    privacy_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -855,6 +868,14 @@ impl Shell {
             apps_lines: Vec::new(),
             display_lines: Vec::new(),
             accounts_lines: Vec::new(),
+            personalization: PersonalizationSurface::load(),
+            network_surface: NetworkSurface::load(),
+            time_language: TimeLanguageSurface::load(),
+            privacy_surface: PrivacySurface::load(),
+            personalization_lines: Vec::new(),
+            network_lines: Vec::new(),
+            time_language_lines: Vec::new(),
+            privacy_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -1675,6 +1696,10 @@ impl Shell {
                     "apps-defaults",
                     "display-graphics",
                     "accounts-signin",
+                    "personalization-theme",
+                    "network-internet",
+                    "time-language",
+                    "privacy-security",
                 ]
                 .iter()
                 .find(|term| link.contains(&format!("shell.{term}.open")))
@@ -2562,6 +2587,14 @@ impl Shell {
         self.display_lines = self.display_surface.state_rows();
         self.accounts.reload();
         self.accounts_lines = self.accounts.state_rows();
+        self.personalization.reload();
+        self.personalization_lines = self.personalization.state_rows();
+        self.network_surface.reload();
+        self.network_lines = self.network_surface.state_rows();
+        self.time_language.reload();
+        self.time_language_lines = self.time_language.state_rows_at(unix_now());
+        self.privacy_surface.reload();
+        self.privacy_lines = self.privacy_surface.state_rows_at(unix_now());
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10219,6 +10252,43 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
                 shell.accounts.state.dynamic_lock
             ),
         ),
+        (
+            "shell.personalization-theme.open",
+            shell.locale.t("personalization_theme").to_string(),
+            format!(
+                "Personalization: {} theme, {} accent; search personalization-theme for wallpaper, lock screen, Start and taskbar",
+                shell.personalization.state.settings.theme.as_str(),
+                shell.personalization.state.settings.accent.as_config_str()
+            ),
+        ),
+        (
+            "shell.network-internet.open",
+            shell.locale.t("network_internet").to_string(),
+            format!(
+                "Network: Wi-Fi {}, airplane {}; search network-internet for known networks, VPN, proxy and data usage",
+                shell.network_surface.state.settings.wifi_enabled,
+                shell.network_surface.state.settings.airplane_mode
+            ),
+        ),
+        (
+            "shell.time-language.open",
+            shell.locale.t("time_language").to_string(),
+            format!(
+                "Time and language: {}, {}; search time-language for region, keyboard layouts and additional clocks",
+                shell.time_language.state.settings.time.timezone,
+                shell.time_language.state.settings.language.display_language().code()
+            ),
+        ),
+        (
+            "shell.privacy-security.open",
+            shell.locale.t("privacy_security").to_string(),
+            format!(
+                "Privacy: camera {}, microphone {}, location {}; search privacy-security for app permissions and diagnostics",
+                shell.privacy_surface.state.settings.camera,
+                shell.privacy_surface.state.settings.microphone,
+                shell.privacy_surface.state.settings.location
+            ),
+        ),
     ] {
         rows.push(settings::Row {
             id: id.into(),
@@ -10881,6 +10951,12 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "apps-defaults" | "installed apps" | "default apps" => Some("apps-defaults"),
         "display-graphics" | "night light" | "graphics preference" => Some("display-graphics"),
         "accounts-signin" | "sign-in options" | "accounts and sign-in" => Some("accounts-signin"),
+        "personalization-theme" | "personalization and theme" | "wallpaper" => {
+            Some("personalization-theme")
+        }
+        "network-internet" | "network and internet" | "known networks" => Some("network-internet"),
+        "time-language" | "time and language" | "additional clocks" => Some("time-language"),
+        "privacy-security" | "privacy and security" | "app permissions" => Some("privacy-security"),
         _ => None,
     }
 }
@@ -11283,6 +11359,67 @@ fn humanize_surface_row(row: &str) -> String {
             if rest == "true" { "on" } else { "off" }
         ),
         "signin_method" => format!("Sign-in {}", rest.replace(':', ": ")),
+        "theme" => format!("Theme: {rest}"),
+        "accent" => format!("Accent: {rest}"),
+        "accent_contrast" => format!("Accent contrast: {}", rest.replace(':', " - ")),
+        "wallpaper" => format!("Wallpaper: {rest}"),
+        "wallpaper_fit" => format!("Wallpaper fit: {rest}"),
+        "lock_background" => format!("Lock background: {}", rest.replace('_', " ")),
+        "lock_fun_facts" => format!(
+            "Lock fun facts: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "start_layout" => format!("Start layout: {}", rest.replace('_', " ")),
+        "taskbar_alignment" => format!("Taskbar alignment: {rest}"),
+        "taskbar_badges" => format!(
+            "Taskbar badges: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "saved_themes" => format!("Saved themes: {rest}"),
+        "wifi_enabled" => format!("Wi-Fi: {}", if rest == "true" { "on" } else { "off" }),
+        "airplane_mode" => format!(
+            "Airplane mode: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "connectivity" => rest.to_string(),
+        "saved_wifi" => format!("Known networks: {rest}"),
+        "vpn_profiles" => format!("VPN profiles: {rest}"),
+        "proxy_mode" => format!("Proxy: {rest}"),
+        "data_limit" => format!("Data limit: {rest}"),
+        "data_used" => format!("Data used: {rest}"),
+        "hotspot_enabled" => format!("Hotspot: {}", if rest == "true" { "on" } else { "off" }),
+        "timezone" => format!("Time zone: {rest}"),
+        "sync" => format!("Clock sync: {rest}"),
+        "hour_cycle" => format!("Hour cycle: {rest}"),
+        "time_preview" => format!("Time preview: {rest}"),
+        "region" => format!("Region: {rest}"),
+        "display_language" => format!("Display language: {rest}"),
+        "keyboard_layouts" => format!("Keyboard layouts: {rest}"),
+        "additional_clocks" => format!("Additional clocks: {rest}"),
+        "camera" => format!(
+            "Camera access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "microphone" => format!(
+            "Microphone access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "location" => format!(
+            "Location access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "contacts" => format!(
+            "Contacts access: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "diagnostics_level" => format!("Diagnostics level: {rest}"),
+        "advertising_id" => format!(
+            "Advertising ID: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "app_grants" => format!("App permission grants: {rest}"),
+        "encryption" => rest.to_string(),
+        "protection_health" => format!("Protection health: {rest}"),
         "load_error" => format!("State file problem: {rest}"),
         _ => row.replace('_', " "),
     }
@@ -11812,6 +11949,170 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                     },
                     "Require always".into(),
                     "Guest off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "personalization-theme" => {
+            let lines: Vec<String> = if shell.personalization_lines.is_empty() {
+                vec!["Personalization state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .personalization_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "theme:",
+                            "accent:",
+                            "accent_contrast:",
+                            "wallpaper:",
+                            "wallpaper_fit:",
+                            "lock_background:",
+                            "lock_fun_facts:",
+                            "start_layout:",
+                            "taskbar_alignment:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; compositor leg applies theme and wallpaper.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("personalization_theme").into(),
+                lines,
+                vec![
+                    "Glass theme".into(),
+                    "Accent blue".into(),
+                    "Export plan".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "network-internet" => {
+            let lines: Vec<String> = if shell.network_lines.is_empty() {
+                vec!["Network state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .network_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "wifi_enabled:",
+                            "airplane_mode:",
+                            "connectivity:",
+                            "saved_wifi:",
+                            "vpn_profiles:",
+                            "proxy_mode:",
+                            "data_limit:",
+                            "data_used:",
+                            "hotspot_enabled:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs plus inventory; host leg connects, no password stored."
+                            .into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("network_internet").into(),
+                lines,
+                vec![
+                    if shell.network_surface.state.settings.airplane_mode {
+                        "Airplane off".into()
+                    } else {
+                        "Airplane on".into()
+                    },
+                    "Scan plan".into(),
+                    "Metered on".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "time-language" => {
+            let lines: Vec<String> = if shell.time_language_lines.is_empty() {
+                vec!["Time and language state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .time_language_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "timezone:",
+                            "sync:",
+                            "hour_cycle:",
+                            "time_preview:",
+                            "region:",
+                            "display_language:",
+                            "keyboard_layouts:",
+                            "additional_clocks:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; timedate and keyboard legs apply them.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("time_language").into(),
+                lines,
+                vec![
+                    "24h clock".into(),
+                    "Sync plan".into(),
+                    "Typing off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "privacy-security" => {
+            let lines: Vec<String> = if shell.privacy_lines.is_empty() {
+                vec!["Privacy state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .privacy_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "camera:",
+                            "microphone:",
+                            "location:",
+                            "contacts:",
+                            "diagnostics_level:",
+                            "advertising_id:",
+                            "app_grants:",
+                            "encryption:",
+                            "protection_health:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; portal leg enforces, telemetry stays off.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("privacy_security").into(),
+                lines,
+                vec![
+                    "Camera off".into(),
+                    "Decide plan".into(),
+                    "Tracking off".into(),
                     shell.locale.t("refresh").into(),
                 ],
             )
@@ -14482,6 +14783,119 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.refresh_surface_caches();
                                     shell.status = "Accounts refreshed".into();
                                 }
+                                ("personalization-theme", 0) => {
+                                    let out = shell.personalization.apply(
+                                        PersonalizationAction::SetTheme {
+                                            mode: crabby_shell::settings_personalization::ThemeMode::Glass,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("personalization-theme", 1) => {
+                                    let out = shell.personalization.apply(
+                                        PersonalizationAction::SetAccent {
+                                            accent: "blue".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("personalization-theme", 2) => {
+                                    shell.personalization_lines =
+                                        shell.personalization.plan_rows("export-theme", "");
+                                    shell.status = "Theme export plan: preview only".into();
+                                }
+                                ("personalization-theme", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Personalization refreshed".into();
+                                }
+                                ("network-internet", 0) => {
+                                    let on = !shell.network_surface.state.settings.airplane_mode;
+                                    let out = shell
+                                        .network_surface
+                                        .apply(NetworkAction::SetAirplane { on }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("network-internet", 1) => {
+                                    shell.network_lines =
+                                        shell.network_surface.plan_rows("scan-wifi", "");
+                                    shell.status = "Wi-Fi scan plan: preview only".into();
+                                }
+                                ("network-internet", 2) => {
+                                    let out = shell.network_surface.apply(
+                                        NetworkAction::SetMetered {
+                                            interface: None,
+                                            on: true,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("network-internet", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Network refreshed".into();
+                                }
+                                ("time-language", 0) => {
+                                    let out = shell.time_language.apply(
+                                        TimeLanguageAction::SetHourCycle {
+                                            cycle: crabby_shell::settings_time_language::HourCycle::H24,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("time-language", 1) => {
+                                    shell.time_language_lines =
+                                        shell.time_language.plan_rows("sync-now", "");
+                                    shell.status = "Clock sync plan: preview only".into();
+                                }
+                                ("time-language", 2) => {
+                                    let out = shell.time_language.apply(
+                                        TimeLanguageAction::SetTypingSuggestions { on: false },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("time-language", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Time and language refreshed".into();
+                                }
+                                ("privacy-security", 0) => {
+                                    let out = shell.privacy_surface.apply(
+                                        PrivacyAction::SetMaster {
+                                            kind: "camera".into(),
+                                            on: false,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("privacy-security", 1) => {
+                                    shell.privacy_lines = shell
+                                        .privacy_surface
+                                        .plan_rows("decide", "example.app:camera");
+                                    shell.status = "Permission decision: preview only".into();
+                                }
+                                ("privacy-security", 2) => {
+                                    let out = shell.privacy_surface.apply(
+                                        PrivacyAction::SetLaunchTracking { on: false },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("privacy-security", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Privacy refreshed".into();
+                                }
                                 _ => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Policy audit refreshed".into();
@@ -14542,6 +14956,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "apps-defaults",
                             "display-graphics",
                             "accounts-signin",
+                            "personalization-theme",
+                            "network-internet",
+                            "time-language",
+                            "privacy-security",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -17235,7 +17653,66 @@ fn surfaces_cli(args: &[String]) -> i32 {
         accounts presence <password|pin|picture|security-key|fingerprint|face> <on|off> --confirm | \
         accounts work-school-add <label> <domain> --confirm | accounts work-school-remove <label> --confirm | \
         accounts email-add <label> <address|provider> --confirm | accounts email-remove <address> --confirm | \
-        accounts family-member <user> <on|off> --confirm";
+        accounts family-member <user> <on|off> --confirm | \
+        personalization state | personalization plan <export-theme|import-theme|apply-host> [arg] | \
+        personalization theme <light|dark|system|glass> --confirm | personalization accent <preset|#rrggbb> --confirm | \
+        personalization wallpaper <builtin:name|solid:#hex|picture:path|slideshow:folder> --confirm | \
+        personalization wallpaper-fit <fill|fit|stretch|tile|center|span> --confirm | \
+        personalization slideshow <secs> <shuffle on|off> --confirm | personalization wallpaper-color <#hex> --confirm | \
+        personalization monitor-wallpaper <monitor> <source|-> --confirm | \
+        personalization lock-background <same_as_desktop|builtin:name|solid:#hex|picture:path> --confirm | \
+        personalization lock-bool <clock|date|notifications> <on|off> --confirm | \
+        personalization lock-blur-dim <blur> <dim> --confirm | personalization lock-status-app <app> --confirm | \
+        personalization lock-fun-facts <on|off> --confirm | personalization start-style|start-layout <value> --confirm | \
+        personalization start-bool <pinned|recent|recommended> <on|off> --confirm | \
+        personalization taskbar-place <position:alignment> --confirm | \
+        personalization taskbar-bool <auto-hide|labels|combine|clock|badges|widgets|weather> <on|off> --confirm | \
+        personalization taskbar-thickness <px> --confirm | personalization taskbar-pin <app> <label> <on|off> --confirm | \
+        personalization font <family|mono|weight|text|ui> --confirm | personalization cursor <theme|size|color|-> --confirm | \
+        personalization effects <transparency|opacity|blur|animations|reduce> --confirm | \
+        personalization color-filter <kind|intensity> --confirm | personalization titlebar-accent <on|off> --confirm | \
+        personalization save-theme|apply-theme|remove-theme <name> --confirm | \
+        personalization app-override <app> <theme:accent> --confirm | personalization remove-override <app> --confirm | \
+        personalization reset-section <section> --confirm | \
+        network state | network plan <scan-wifi|connect-wifi|disconnect|vpn-connect|hotspot-start|adapter> [arg] | \
+        network wifi|ethernet|airplane|mobile-data|wifi-auto-connect <on|off> --confirm | \
+        network mac-randomization <off|on|per-network> --confirm | \
+        network add-wifi <ssid> <security|auto|metered|hidden> --confirm | network remove-wifi <ssid> --confirm | \
+        network wifi-bool <ssid> <auto-connect|metered|hidden> <on|off> --confirm | \
+        network add-vpn <id> <name|kind|endpoint> --confirm | network remove-vpn <id> --confirm | \
+        network desired-vpn <id|-> --confirm | network vpn-bool <id> <auto-connect|kill-switch|split-tunnel> <on|off> --confirm | \
+        network vpn-always-on <on|off> --confirm | network proxy <mode|http|https|socks|pac> --confirm | \
+        network proxy-bypass <csv> <use-for-all on|off> --confirm | network dns <mode|servers|search|url> --confirm | \
+        network ip <iface|v4mode|v4addr|v4gw|v6mode|v6addr|v6gw> --confirm | \
+        network firewall <enabled|profile|inbound|outbound|notify> --confirm | \
+        network hotspot <enabled|ssid|band|channel|security|max> --confirm | \
+        network data-usage <limit-bytes|0> <warn|reset-day> --confirm | network data-baseline <rx> <tx> --confirm | \
+        network metered <interface|default> <on|off> --confirm | \
+        time-language state | time-language plan <sync-now|set-time|install-language|download-voice> [arg] | \
+        time-language timezone <Area/City> --confirm | time-language auto-timezone <on|off> --confirm | \
+        time-language sync <automatic|manual|off> --confirm | time-language ntp-servers <csv> --confirm | \
+        time-language sync-interval <mins> <drift-secs> --confirm | time-language manual-datetime <text|-> --confirm | \
+        time-language hour-cycle <12h|24h> --confirm | time-language date-format <iso|mdy|dmy|ymd|long> --confirm | \
+        time-language first-weekday <day> --confirm | time-language time-bool <seconds|weekday> <on|off> --confirm | \
+        time-language region <country|locale|currency|units|temperature|paper> --confirm | \
+        time-language add-language|remove-language|display-language <locale> --confirm | \
+        time-language move-language <locale:delta> --confirm | time-language apply-to-login <on|off> --confirm | \
+        time-language add-layout|remove-layout|active-layout <id> --confirm | \
+        time-language keyboard-bool <per-window|autocorrect|spellcheck|ime-prediction|numlock> <on|off> --confirm | \
+        time-language switch-shortcut <value> --confirm | time-language ime <engine|page> --confirm | \
+        time-language repeat <delay-ms> <rate> --confirm | \
+        time-language speech-bool <tts|dictation|offline-only|retain> <on|off> --confirm | \
+        time-language tts <locale|voice|rate|pitch|volume> --confirm | time-language dictation <locale|shortcut> --confirm | \
+        time-language typing-suggestions <on|off> --confirm | time-language add-clock <label> <Area/City> --confirm | \
+        time-language remove-clock <label> --confirm | \
+        privacy state | privacy plan <decide|find-my-device|encryption|antivirus-scan|search-permissions|reset-all> [app:kind] | \
+        privacy master <camera|microphone|location|files|contacts|calendar> <on|off> --confirm | \
+        privacy default-policy <kind> <ask|deny> --confirm | privacy app-decision <app> <kind:decision[:scope]> --confirm | \
+        privacy remove-decision <app> <kind> --confirm | privacy reset-permissions --confirm | \
+        privacy diagnostics <local|retention|level> --confirm | privacy activity <enabled|retention|max> --confirm | \
+        privacy auto-lock <minutes> --confirm | privacy password-on-wake <on|off> --confirm | \
+        privacy access-log <enabled|retention> --confirm | privacy advertising-id|launch-tracking|find-my-device <on|off> --confirm | \
+        privacy grant-temporary <app> <kind> <minutes> --confirm | privacy revoke-temporary <app> <kind> --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -18996,6 +19473,336 @@ fn surfaces_cli(args: &[String]) -> i32 {
             };
             outcome_code(&AccountsSurface::load().apply(action, true))
         }
+        ["personalization", "state"] => {
+            for row in PersonalizationSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["personalization", "plan", what, rest @ ..] => {
+            let rows =
+                PersonalizationSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["personalization", op, rest @ ..] => {
+            if let Some(code) = need_confirm("personalization") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("theme", [v]) => Some(("theme", "", *v, 0, false)),
+                ("accent", [v]) => Some(("accent", "", *v, 0, false)),
+                ("wallpaper", [v]) => Some(("wallpaper", "", *v, 0, false)),
+                ("wallpaper-fit", [v]) => Some(("wallpaper_fit", "", *v, 0, false)),
+                ("slideshow", [secs, v]) => match (secs.parse::<u64>(), on_off(v)) {
+                    (Ok(n), Some(on)) => Some(("slideshow", "", "", n, on)),
+                    _ => None,
+                },
+                ("wallpaper-color", [v]) => Some(("wallpaper_color", "", *v, 0, false)),
+                ("monitor-wallpaper", [m, v]) => Some(("monitor_wallpaper", *m, *v, 0, false)),
+                ("lock-background", [v]) => Some(("lock_background", "", *v, 0, false)),
+                ("lock-bool", [which, v]) => on_off(v).map(|on| ("lock_bool", *which, "", 0, on)),
+                ("lock-blur-dim", [blur, dim]) => blur
+                    .parse()
+                    .ok()
+                    .map(|n| ("lock_blur_dim", "", *dim, n, false)),
+                ("lock-status-app", [v]) => Some(("lock_status_app", "", *v, 0, false)),
+                ("lock-fun-facts", [v]) => on_off(v).map(|on| ("lock_fun_facts", "", "", 0, on)),
+                ("start-style", [v]) => Some(("start_style", "", *v, 0, false)),
+                ("start-layout", [v]) => Some(("start_layout", "", *v, 0, false)),
+                ("start-bool", [which, v]) => on_off(v).map(|on| ("start_bool", *which, "", 0, on)),
+                ("taskbar-place", [v]) => Some(("taskbar_place", "", *v, 0, false)),
+                ("taskbar-bool", [which, v]) => {
+                    on_off(v).map(|on| ("taskbar_bool", *which, "", 0, on))
+                }
+                ("taskbar-thickness", [n]) => n
+                    .parse()
+                    .ok()
+                    .map(|n| ("taskbar_thickness", "", "", n, false)),
+                ("taskbar-pin", [app, label, v]) => {
+                    on_off(v).map(|on| ("taskbar_pin", *app, *label, 0, on))
+                }
+                ("font", [v]) => Some(("font", "", *v, 0, false)),
+                ("cursor", [v]) => Some(("cursor", "", *v, 0, false)),
+                ("effects", [v]) => Some(("effects", "", *v, 0, false)),
+                ("color-filter", [v]) => Some(("color_filter", "", *v, 0, false)),
+                ("titlebar-accent", [v]) => on_off(v).map(|on| ("titlebar_accent", "", "", 0, on)),
+                ("save-theme", [name]) => Some(("save_theme", *name, "", 0, false)),
+                ("apply-theme", [name]) => Some(("apply_theme", *name, "", 0, false)),
+                ("remove-theme", [name]) => Some(("remove_theme", *name, "", 0, false)),
+                ("app-override", [app, v]) => Some(("app_override", *app, *v, 0, false)),
+                ("remove-override", [app]) => Some(("remove_override", *app, "", 0, false)),
+                ("reset-section", [v]) => Some(("reset_section", "", *v, 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_personalization_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces personalization: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&PersonalizationSurface::load().apply(action, true))
+        }
+        ["network", "state"] => {
+            for row in NetworkSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["network", "plan", what, rest @ ..] => {
+            let rows = NetworkSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["network", op, rest @ ..] => {
+            if let Some(code) = need_confirm("network") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("wifi", [v]) => on_off(v).map(|on| ("wifi", "", "", 0, on)),
+                ("ethernet", [v]) => on_off(v).map(|on| ("ethernet", "", "", 0, on)),
+                ("airplane", [v]) => on_off(v).map(|on| ("airplane", "", "", 0, on)),
+                ("mobile-data", [v]) => on_off(v).map(|on| ("mobile_data", "", "", 0, on)),
+                ("wifi-auto-connect", [v]) => {
+                    on_off(v).map(|on| ("wifi_auto_connect", "", "", 0, on))
+                }
+                ("mac-randomization", [v]) => Some(("mac_randomization", "", *v, 0, false)),
+                ("add-wifi", [ssid, v]) => Some(("add_wifi", *ssid, *v, 0, false)),
+                ("remove-wifi", [ssid]) => Some(("remove_wifi", *ssid, "", 0, false)),
+                ("wifi-bool", [ssid, which, v]) => {
+                    on_off(v).map(|on| ("wifi_bool", *ssid, *which, 0, on))
+                }
+                ("add-vpn", [id, v]) => Some(("add_vpn", *id, *v, 0, false)),
+                ("remove-vpn", [id]) => Some(("remove_vpn", *id, "", 0, false)),
+                ("desired-vpn", [v]) => Some(("desired_vpn", "", *v, 0, false)),
+                ("vpn-bool", [id, which, v]) => {
+                    on_off(v).map(|on| ("vpn_bool", *id, *which, 0, on))
+                }
+                ("vpn-always-on", [v]) => on_off(v).map(|on| ("vpn_always_on", "", "", 0, on)),
+                ("proxy", [v]) => Some(("proxy", "", *v, 0, false)),
+                ("proxy-bypass", [v, all]) => on_off(all).map(|on| ("proxy_bypass", "", *v, 0, on)),
+                ("dns", [v]) => Some(("dns", "", *v, 0, false)),
+                ("ip", [v]) => Some(("ip", "", *v, 0, false)),
+                ("firewall", [v]) => Some(("firewall", "", *v, 0, false)),
+                ("hotspot", [v]) => Some(("hotspot", "", *v, 0, false)),
+                ("data-usage", [limit, v]) => match limit.parse::<u64>() {
+                    Ok(0) => Some(("data_usage", "", *v, 0, false)),
+                    Ok(n) => Some(("data_usage", "", *v, n, true)),
+                    Err(_) => None,
+                },
+                ("data-baseline", [rx, tx]) => rx
+                    .parse()
+                    .ok()
+                    .map(|n| ("data_baseline", "", *tx, n, false)),
+                ("metered", [iface, v]) => on_off(v).map(|on| ("metered", *iface, "", 0, on)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_network_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces network: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&NetworkSurface::load().apply(action, true))
+        }
+        ["time-language", "state"] => {
+            for row in TimeLanguageSurface::load().state_rows_at(unix_now()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["time-language", "plan", what, rest @ ..] => {
+            let rows =
+                TimeLanguageSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["time-language", op, rest @ ..] => {
+            if let Some(code) = need_confirm("time-language") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("timezone", [v]) => Some(("timezone", "", *v, 0, false)),
+                ("auto-timezone", [v]) => on_off(v).map(|on| ("auto_timezone", "", "", 0, on)),
+                ("sync", [v]) => Some(("sync", "", *v, 0, false)),
+                ("ntp-servers", [v]) => Some(("ntp_servers", "", *v, 0, false)),
+                ("sync-interval", [mins, drift]) => mins
+                    .parse()
+                    .ok()
+                    .map(|n| ("sync_interval", "", *drift, n, false)),
+                ("manual-datetime", [v]) => Some(("manual_datetime", "", *v, 0, false)),
+                ("hour-cycle", [v]) => Some(("hour_cycle", "", *v, 0, false)),
+                ("date-format", [v]) => Some(("date_format", "", *v, 0, false)),
+                ("first-weekday", [v]) => Some(("first_weekday", "", *v, 0, false)),
+                ("time-bool", [which, v]) => on_off(v).map(|on| ("time_bool", *which, "", 0, on)),
+                ("region", [v]) => Some(("region", "", *v, 0, false)),
+                ("add-language", [v]) => Some(("add_language", "", *v, 0, false)),
+                ("remove-language", [v]) => Some(("remove_language", "", *v, 0, false)),
+                ("display-language", [v]) => Some(("display_language", "", *v, 0, false)),
+                ("move-language", [v]) => Some(("move_language", "", *v, 0, false)),
+                ("apply-to-login", [v]) => on_off(v).map(|on| ("apply_to_login", "", "", 0, on)),
+                ("add-layout", [v]) => Some(("add_layout", "", *v, 0, false)),
+                ("remove-layout", [v]) => Some(("remove_layout", "", *v, 0, false)),
+                ("active-layout", [v]) => Some(("active_layout", "", *v, 0, false)),
+                ("keyboard-bool", [which, v]) => {
+                    on_off(v).map(|on| ("keyboard_bool", *which, "", 0, on))
+                }
+                ("switch-shortcut", [v]) => Some(("switch_shortcut", "", *v, 0, false)),
+                ("ime", [v]) => Some(("ime", "", *v, 0, false)),
+                ("repeat", [delay, rate]) => {
+                    delay.parse().ok().map(|n| ("repeat", "", *rate, n, false))
+                }
+                ("speech-bool", [which, v]) => {
+                    on_off(v).map(|on| ("speech_bool", *which, "", 0, on))
+                }
+                ("tts", [v]) => Some(("tts", "", *v, 0, false)),
+                ("dictation", [v]) => Some(("dictation", "", *v, 0, false)),
+                ("typing-suggestions", [v]) => {
+                    on_off(v).map(|on| ("typing_suggestions", "", "", 0, on))
+                }
+                ("add-clock", [label, tz]) => Some(("add_clock", *label, *tz, 0, false)),
+                ("remove-clock", [label]) => Some(("remove_clock", *label, "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_time_language_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces time-language: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&TimeLanguageSurface::load().apply(action, true))
+        }
+        ["privacy", "state"] => {
+            for row in PrivacySurface::load().state_rows_at(unix_now()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["privacy", "plan", what, rest @ ..] => {
+            let rows = PrivacySurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["privacy", op, rest @ ..] => {
+            if let Some(code) = need_confirm("privacy") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("master", [kind, v]) => on_off(v).map(|on| ("master", *kind, "", 0, on)),
+                ("default-policy", [kind, v]) => Some(("default_policy", *kind, *v, 0, false)),
+                ("app-decision", [app, v]) => Some(("app_decision", *app, *v, 0, false)),
+                ("remove-decision", [app, kind]) => {
+                    Some(("remove_decision", *app, *kind, 0, false))
+                }
+                ("reset-permissions", []) => Some(("reset_permissions", "", "", 0, false)),
+                ("diagnostics", [v]) => Some(("diagnostics", "", *v, 0, false)),
+                ("activity", [v]) => Some(("activity", "", *v, 0, false)),
+                ("auto-lock", [n]) => n.parse().ok().map(|n| ("auto_lock", "", "", n, false)),
+                ("password-on-wake", [v]) => {
+                    on_off(v).map(|on| ("password_on_wake", "", "", 0, on))
+                }
+                ("access-log", [v]) => Some(("access_log", "", *v, 0, false)),
+                ("advertising-id", [v]) => on_off(v).map(|on| ("advertising_id", "", "", 0, on)),
+                ("launch-tracking", [v]) => on_off(v).map(|on| ("launch_tracking", "", "", 0, on)),
+                ("find-my-device", [v]) => on_off(v).map(|on| ("find_my_device", "", "", 0, on)),
+                ("grant-temporary", [app, kind, mins]) => mins
+                    .parse()
+                    .ok()
+                    .map(|n| ("grant_temporary", *app, *kind, n, false)),
+                ("revoke-temporary", [app, kind]) => {
+                    Some(("revoke_temporary", *app, *kind, 0, false))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_privacy_action(
+                op2,
+                name,
+                value,
+                number,
+                on,
+                unix_now(),
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces privacy: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&PrivacySurface::load().apply(action, true))
+        }
         _ => {
             eprintln!("{USAGE}");
             2
@@ -20492,10 +21299,12 @@ mod layout_tests {
         // session + quick/switcher/idle/audit + family/policy/
         // search-privacy/plans + sound-mic/power-battery/focus/
         // devices + update-recovery/apps-defaults/
-        // display-graphics/accounts-signin + clear history.
+        // display-graphics/accounts-signin +
+        // personalization-theme/network-internet/time-language/
+        // privacy-security + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 23 + shell.profiles.len()
+            ShellAction::all().len() + 27 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

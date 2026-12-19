@@ -167,6 +167,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "apps_state"
                 | "display_state"
                 | "accounts_state"
+                // Shell-next19: personalization, network
+                // inventory/known networks, time/language,
+                // permission grants are personal/device data.
+                | "personalization_state"
+                | "network_state"
+                | "time_language_state"
+                | "privacy_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -227,7 +234,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                 "lock_policy_apply" | "window_apply" | "idle_apply" | "policy_audit_apply"
                         | "family_apply" | "policy_apply" | "sound_apply" | "power_apply"
                         | "focus_apply" | "devices_apply" | "update_apply" | "apps_apply"
-                        | "display_apply" | "accounts_apply"
+                        | "display_apply" | "accounts_apply" | "personalization_apply"
+                        | "network_apply" | "time_language_apply" | "privacy_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1532,12 +1540,30 @@ impl SemanticApp for ShellApp {
                         ]),
                     ),
                     // Shell-next17 surfaces.
-                    "sound_state" | "power_state" | "focus_state" | "devices_state"
-                    | "update_state" | "apps_state" | "display_state" | "accounts_state" => {
-                        (false, schema(&[]))
-                    }
-                    "sound_apply" | "power_apply" | "focus_apply" | "devices_apply"
-                    | "update_apply" | "apps_apply" | "display_apply" | "accounts_apply" => (
+                    "sound_state"
+                    | "power_state"
+                    | "focus_state"
+                    | "devices_state"
+                    | "update_state"
+                    | "apps_state"
+                    | "display_state"
+                    | "accounts_state"
+                    | "personalization_state"
+                    | "network_state"
+                    | "time_language_state"
+                    | "privacy_state" => (false, schema(&[])),
+                    "sound_apply"
+                    | "power_apply"
+                    | "focus_apply"
+                    | "devices_apply"
+                    | "update_apply"
+                    | "apps_apply"
+                    | "display_apply"
+                    | "accounts_apply"
+                    | "personalization_apply"
+                    | "network_apply"
+                    | "time_language_apply"
+                    | "privacy_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -3558,6 +3584,95 @@ impl SemanticApp for ShellApp {
                     .accounts_apply(action, confirmed, now)
                     .map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "weakening sign-in is user-only in Settings; no credential or unlock action exists")
+            }
+            "personalization_state" => {
+                let rows = self.api.personalization_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "personalization_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_personalization_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .personalization_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "lock/Start exposure loosening is user-only in Settings; nothing was repainted, compositor leg owed")
+            }
+            "network_state" => {
+                let rows = self.api.network_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "network_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_network_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .network_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling radios, hotspot or proxy and connecting are user-only in Settings; no password action exists")
+            }
+            "time_language_state" => {
+                let rows = self.api.time_language_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "time_language_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_time_language_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .time_language_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "weakening clock sync or enabling dictation/tracking is user-only in Settings; the clock was not set")
+            }
+            "privacy_state" => {
+                let rows = self.api.privacy_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "privacy_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_privacy_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                    now,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .privacy_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "granting or loosening permissions is user-only in Settings; nothing was enforced live")
             }
             other => Err(unknown("shell", other)),
         }

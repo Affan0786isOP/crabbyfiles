@@ -46,13 +46,14 @@ use crate::shell_surfaces::{
     AccountsAction, AccountsSurface, AppsAction, AppsSurface, DesktopAction, DesktopSurface,
     DevicesAction, DevicesSurface, DigestAction, DisplayAction, DisplaySurface, FamilyAction,
     FamilySurface, FocusAction, FocusSurface, IdleAction2, IdleSurface, LayoutAction,
-    LayoutSurface, LockAction, LockSurface, NotificationAction2, NotificationSurface, PlanRequest,
-    PlansSurface, PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction,
-    PowerSurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction,
-    SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction,
-    StartSurface, StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction,
-    TaskbarSurface, TraySurface, TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction,
-    WindowSurface,
+    LayoutSurface, LockAction, LockSurface, NetworkAction, NetworkSurface, NotificationAction2,
+    NotificationSurface, PersonalizationAction, PersonalizationSurface, PlanRequest, PlansSurface,
+    PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface,
+    PrivacyAction, PrivacySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
+    SearchAction, SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface,
+    StartAction, StartSurface, StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface,
+    TaskbarPinAction, TaskbarSurface, TimeLanguageAction, TimeLanguageSurface, TraySurface,
+    TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction, WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crate::switcher::{SwitcherGrouping, SwitcherOrder, SwitcherScope};
@@ -323,6 +324,15 @@ pub struct AgentApi {
     pub apps_surface: AppsSurface,
     pub display: DisplaySurface,
     pub accounts: AccountsSurface,
+    /// Personalization / network-internet / time-language /
+    /// privacy-security (shell-next19 shared surfaces). Agent
+    /// writes are tighten-only; state is sensitive at the bus;
+    /// nothing connects, sets the clock, enforces a permission
+    /// or repaints.
+    pub personalization: PersonalizationSurface,
+    pub network: NetworkSurface,
+    pub time_language: TimeLanguageSurface,
+    pub privacy_surface: PrivacySurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -370,6 +380,10 @@ impl AgentApi {
             apps_surface: AppsSurface::in_memory(),
             display: DisplaySurface::in_memory(),
             accounts: AccountsSurface::in_memory(),
+            personalization: PersonalizationSurface::in_memory(),
+            network: NetworkSurface::in_memory(),
+            time_language: TimeLanguageSurface::in_memory(),
+            privacy_surface: PrivacySurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -407,6 +421,10 @@ impl AgentApi {
         self.apps_surface = AppsSurface::load();
         self.display = DisplaySurface::load();
         self.accounts = AccountsSurface::load();
+        self.personalization = PersonalizationSurface::load();
+        self.network = NetworkSurface::load();
+        self.time_language = TimeLanguageSurface::load();
+        self.privacy_surface = PrivacySurface::load();
     }
 
     /// True when surfaces are attached to persisted stores
@@ -866,6 +884,41 @@ impl AgentApi {
             "Apply an accounts action: display name/picture plan, require-sign-in, dynamic lock, guest, auto-login, PIN length preference, sync prefs, presence flags, work/school and email placeholders, family list (tighten-only for agents; confirmation-gated; no credential or unlock action exists)",
         ));
         v.last_mut().unwrap().name = "accounts_apply";
+        // Shell-next19 surfaces: personalization, network,
+        // time/language, privacy/security (stored prefs +
+        // preview plans; host backend legs owed).
+        v.push(read(
+            "Personalization state: theme/accent with contrast, wallpaper/fit/slideshow/per-monitor, lock screen, Start layout, taskbar alignment/badges/widgets, fonts, effects, saved themes (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "personalization_state";
+        v.push(control(
+            "Apply a personalization action: theme, accent (contrast-checked), wallpaper, lock screen, Start, taskbar, font, cursor, effects, saved themes, app overrides (tighten-only for agents; confirmation-gated; compositor leg owed)",
+        ));
+        v.last_mut().unwrap().name = "personalization_apply";
+        v.push(read(
+            "Network and internet state: connection inventory counts, Wi-Fi/ethernet/airplane/mobile flags, known networks, VPN profiles, proxy/DNS/firewall/hotspot prefs, data usage (sensitive read; no passwords or addresses)",
+        ));
+        v.last_mut().unwrap().name = "network_state";
+        v.push(control(
+            "Apply a network action: radios, known networks, VPN, proxy, DNS, IP, firewall, hotspot, data limits, metered (tighten-only for agents; confirmation-gated; cannot enable radios/hotspot/proxy or connect; no password op exists)",
+        ));
+        v.last_mut().unwrap().name = "network_apply";
+        v.push(read(
+            "Time and language state: named timezone, sync, hour/date formats, region/currency previews, display/input languages, keyboard layouts, speech/typing prefs, additional clocks (sensitive read; no precise location)",
+        ));
+        v.last_mut().unwrap().name = "time_language_state";
+        v.push(control(
+            "Apply a time/language action: timezone, sync, formats, region, languages, keyboard layouts, speech/typing, additional clocks (tighten-only for agents; confirmation-gated; clock/layout host legs owed)",
+        ));
+        v.last_mut().unwrap().name = "time_language_apply";
+        v.push(read(
+            "Privacy and security state: per-capability masters/defaults/grants (camera, microphone, location, files, contacts, calendar), diagnostics/activity, advertising ID, launch tracking, find-my-device, encryption and firewall/antivirus status (sensitive read; telemetry locked off)",
+        ));
+        v.last_mut().unwrap().name = "privacy_state";
+        v.push(control(
+            "Apply a privacy action: permission masters/defaults/decisions, diagnostics, activity, auto-lock, access log, tracking flags (tighten-only for agents; confirmation-gated; granting is user-only; portal enforcement leg owed)",
+        ));
+        v.last_mut().unwrap().name = "privacy_apply";
         v
     }
 
@@ -3511,6 +3564,759 @@ impl AgentApi {
     }
 
     /// Shared op parsing for GUI/CLI/agent (one grammar).
+    pub fn personalization_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("personalization state")?;
+        self.personalization.reload();
+        Ok(self.personalization.state_rows())
+    }
+
+    pub fn personalization_apply(
+        &mut self,
+        action: PersonalizationAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("personalization_apply", confirmed, now)?;
+        self.personalization.reload();
+        let out = self.personalization.apply(action, false);
+        self.log(
+            now,
+            "personalization_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "personalization prefs can be changed again from Settings or this verb (nothing was repainted)",
+        );
+        Ok(out)
+    }
+
+    pub fn network_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("network state")?;
+        self.network.reload();
+        Ok(self.network.state_rows())
+    }
+
+    pub fn network_apply(
+        &mut self,
+        action: NetworkAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("network_apply", confirmed, now)?;
+        self.network.reload();
+        // Agent path is tighten-only; no connect/disconnect or
+        // password op exists in the grammar at all.
+        let out = self.network.apply(action, false);
+        self.log(
+            now,
+            "network_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "network prefs can be changed again from Settings or this verb (enabling radios/hotspot/proxy is user-only; nothing was connected)",
+        );
+        Ok(out)
+    }
+
+    pub fn time_language_state(&mut self, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("time-language state")?;
+        self.time_language.reload();
+        Ok(self.time_language.state_rows_at(now))
+    }
+
+    pub fn time_language_apply(
+        &mut self,
+        action: TimeLanguageAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("time_language_apply", confirmed, now)?;
+        self.time_language.reload();
+        let out = self.time_language.apply(action, false);
+        self.log(
+            now,
+            "time_language_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "time/language prefs can be changed again from Settings or this verb (clock and layouts were not changed)",
+        );
+        Ok(out)
+    }
+
+    pub fn privacy_state(&mut self, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("privacy state")?;
+        self.privacy_surface.reload();
+        Ok(self.privacy_surface.state_rows_at(now))
+    }
+
+    pub fn privacy_apply(
+        &mut self,
+        action: PrivacyAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("privacy_apply", confirmed, now)?;
+        self.privacy_surface.reload();
+        // Agent path is tighten-only: permissions can only be
+        // restricted, never granted or loosened.
+        let out = self.privacy_surface.apply(action, false);
+        self.log(
+            now,
+            "privacy_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "privacy prefs can be tightened again from Settings or this verb (granting is user-only; nothing was enforced live)",
+        );
+        Ok(out)
+    }
+
+    /// Shared op parsing for GUI/CLI/agent (one grammar).
+    pub fn parse_personalization_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<PersonalizationAction, String> {
+        use crate::settings_personalization::{
+            ColorFilterKind, FontWeight, StartLayout as PersStartLayout, StartMenuStyle,
+            TaskbarAlignment, TaskbarPosition, ThemeMode, WallpaperFit,
+        };
+        let fields = |n: usize| -> Result<Vec<&str>, String> {
+            let f: Vec<&str> = value.split('|').collect();
+            if f.len() != n {
+                return Err(format!("{op} value must have {n} |-separated fields"));
+            }
+            Ok(f)
+        };
+        let boolean = |v: &str| -> Result<bool, String> {
+            match v {
+                "true" | "on" => Ok(true),
+                "false" | "off" => Ok(false),
+                other => Err(format!("boolean must be on or off, not {other:?}")),
+            }
+        };
+        Ok(match op {
+            "theme" => PersonalizationAction::SetTheme {
+                mode: ThemeMode::parse(value).ok_or_else(|| {
+                    format!("theme must be light, dark, system or glass, not {value:?}")
+                })?,
+            },
+            "accent" => PersonalizationAction::SetAccent {
+                accent: value.into(),
+            },
+            "wallpaper" => PersonalizationAction::SetWallpaper {
+                source: value.into(),
+            },
+            "wallpaper_fit" => PersonalizationAction::SetWallpaperFit {
+                fit: WallpaperFit::parse(value)
+                    .ok_or_else(|| format!("wallpaper fit {value:?} refused"))?,
+            },
+            "slideshow" => PersonalizationAction::SetSlideshow {
+                secs: u32::try_from(number).map_err(|_| "seconds too large".to_string())?,
+                shuffle: on,
+            },
+            "wallpaper_color" => PersonalizationAction::SetWallpaperColor { hex: value.into() },
+            "monitor_wallpaper" => PersonalizationAction::SetMonitorWallpaper {
+                monitor: name.into(),
+                source: if value.is_empty() || value == "-" {
+                    None
+                } else {
+                    Some(value.into())
+                },
+            },
+            "lock_background" => PersonalizationAction::SetLockBackground {
+                background: value.into(),
+            },
+            "lock_bool" => PersonalizationAction::SetLockBool {
+                which: name.into(),
+                on,
+            },
+            "lock_blur_dim" => PersonalizationAction::SetLockBlurDim {
+                blur: u8::try_from(number).map_err(|_| "blur too large".to_string())?,
+                dim: value
+                    .parse()
+                    .map_err(|_| "dim must be a percent".to_string())?,
+            },
+            "lock_status_app" => PersonalizationAction::SetLockStatusApp { name: value.into() },
+            "lock_fun_facts" => PersonalizationAction::SetLockFunFacts { on },
+            "start_style" => PersonalizationAction::SetStartStyle {
+                style: StartMenuStyle::parse(value)
+                    .ok_or_else(|| format!("Start style {value:?} refused"))?,
+            },
+            "start_layout" => PersonalizationAction::SetStartLayout {
+                layout: PersStartLayout::parse(value)
+                    .ok_or_else(|| format!("Start layout {value:?} refused"))?,
+            },
+            "start_bool" => PersonalizationAction::SetStartBool {
+                which: name.into(),
+                on,
+            },
+            "taskbar_place" => {
+                let (pos, align) = value
+                    .split_once(':')
+                    .ok_or_else(|| "taskbar_place value must be position:alignment".to_string())?;
+                PersonalizationAction::SetTaskbarPlace {
+                    position: TaskbarPosition::parse(pos)
+                        .ok_or_else(|| format!("taskbar position {pos:?} refused"))?,
+                    alignment: TaskbarAlignment::parse(align)
+                        .ok_or_else(|| format!("taskbar alignment {align:?} refused"))?,
+                }
+            }
+            "taskbar_bool" => PersonalizationAction::SetTaskbarBool {
+                which: name.into(),
+                on,
+            },
+            "taskbar_thickness" => PersonalizationAction::SetTaskbarThickness {
+                px: u16::try_from(number).map_err(|_| "thickness too large".to_string())?,
+            },
+            "taskbar_pin" => PersonalizationAction::SetTaskbarPin {
+                app_id: name.into(),
+                label: value.into(),
+                on,
+            },
+            // value = family|mono|weight|text_scale|ui_scale
+            "font" => {
+                let f = fields(5)?;
+                PersonalizationAction::SetFont {
+                    family: f[0].into(),
+                    mono: f[1].into(),
+                    weight: FontWeight::parse(f[2])
+                        .ok_or_else(|| format!("font weight {:?} refused", f[2]))?,
+                    text_scale: f[3]
+                        .parse()
+                        .map_err(|_| "text scale must be a percent".to_string())?,
+                    ui_scale: f[4]
+                        .parse()
+                        .map_err(|_| "ui scale must be a percent".to_string())?,
+                }
+            }
+            // value = theme|size_px|color-or--
+            "cursor" => {
+                let f = fields(3)?;
+                PersonalizationAction::SetCursor {
+                    theme: f[0].into(),
+                    size_px: f[1]
+                        .parse()
+                        .map_err(|_| "cursor size must be px".to_string())?,
+                    color: if f[2] == "-" { None } else { Some(f[2].into()) },
+                }
+            }
+            // value = transparency|opacity|blur|animations|reduce-motion
+            "effects" => {
+                let f = fields(5)?;
+                PersonalizationAction::SetEffects {
+                    transparency: boolean(f[0])?,
+                    opacity: f[1]
+                        .parse()
+                        .map_err(|_| "opacity must be a percent".to_string())?,
+                    blur: boolean(f[2])?,
+                    animations: boolean(f[3])?,
+                    reduce_motion: boolean(f[4])?,
+                }
+            }
+            "color_filter" => {
+                let f = fields(2)?;
+                PersonalizationAction::SetColorFilter {
+                    kind: ColorFilterKind::parse(f[0])
+                        .ok_or_else(|| format!("colour filter {:?} refused", f[0]))?,
+                    intensity: f[1]
+                        .parse()
+                        .map_err(|_| "intensity must be a percent".to_string())?,
+                }
+            }
+            "titlebar_accent" => PersonalizationAction::SetTitlebarAccent { on },
+            "save_theme" => PersonalizationAction::SaveTheme { name: name.into() },
+            "apply_theme" => PersonalizationAction::ApplySavedTheme { name: name.into() },
+            "remove_theme" => PersonalizationAction::RemoveSavedTheme { name: name.into() },
+            // value = theme-or--:accent-or--
+            "app_override" => {
+                let (theme, accent) = value
+                    .split_once(':')
+                    .ok_or_else(|| "app_override value must be theme:accent".to_string())?;
+                PersonalizationAction::SetAppOverride {
+                    app_id: name.into(),
+                    theme: if theme == "-" {
+                        None
+                    } else {
+                        Some(theme.into())
+                    },
+                    accent: if accent == "-" {
+                        None
+                    } else {
+                        Some(accent.into())
+                    },
+                }
+            }
+            "remove_override" => PersonalizationAction::RemoveAppOverride {
+                app_id: name.into(),
+            },
+            "reset_section" => PersonalizationAction::ResetSection {
+                section: value.into(),
+            },
+            other => return Err(format!("unknown personalization action {other:?}")),
+        })
+    }
+
+    pub fn parse_network_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<NetworkAction, String> {
+        use crate::settings_network::{
+            DnsMode, FirewallDefault, FirewallProfile, HotspotBand, IpMode, MacRandomization,
+            ProxyMode, VpnKind, WifiSecurity,
+        };
+        let fields = |n: usize| -> Result<Vec<&str>, String> {
+            let f: Vec<&str> = value.split('|').collect();
+            if f.len() != n {
+                return Err(format!("{op} value must have {n} |-separated fields"));
+            }
+            Ok(f)
+        };
+        let boolean = |v: &str| -> Result<bool, String> {
+            match v {
+                "true" | "on" => Ok(true),
+                "false" | "off" => Ok(false),
+                other => Err(format!("boolean must be on or off, not {other:?}")),
+            }
+        };
+        let opt = |v: &str| -> Option<String> {
+            if v.is_empty() || v == "-" {
+                None
+            } else {
+                Some(v.into())
+            }
+        };
+        let csv = |v: &str| -> Vec<String> {
+            if v.is_empty() || v == "-" {
+                Vec::new()
+            } else {
+                v.split(',').map(|x| x.trim().to_string()).collect()
+            }
+        };
+        Ok(match op {
+            "wifi" => NetworkAction::SetWifiEnabled { on },
+            "ethernet" => NetworkAction::SetEthernetEnabled { on },
+            "airplane" => NetworkAction::SetAirplane { on },
+            "mobile_data" => NetworkAction::SetMobileData { on },
+            "wifi_auto_connect" => NetworkAction::SetWifiAutoConnect { on },
+            "mac_randomization" => NetworkAction::SetMacRandomization {
+                mode: MacRandomization::from_str(value)
+                    .ok_or_else(|| format!("MAC randomization {value:?} refused"))?,
+            },
+            // name = ssid, value = security|auto|metered|hidden
+            "add_wifi" => {
+                let f = fields(4)?;
+                NetworkAction::AddSavedWifi {
+                    ssid: name.into(),
+                    security: WifiSecurity::from_str(f[0])
+                        .ok_or_else(|| format!("Wi-Fi security {:?} refused", f[0]))?,
+                    auto_connect: boolean(f[1])?,
+                    metered: boolean(f[2])?,
+                    hidden: boolean(f[3])?,
+                }
+            }
+            "remove_wifi" => NetworkAction::RemoveSavedWifi { ssid: name.into() },
+            "wifi_bool" => NetworkAction::SetSavedWifiBool {
+                ssid: name.into(),
+                which: value.into(),
+                on,
+            },
+            // name = id, value = name|kind|endpoint
+            "add_vpn" => {
+                let f = fields(3)?;
+                NetworkAction::AddVpn {
+                    id: name.into(),
+                    name: f[0].into(),
+                    kind: VpnKind::from_str(f[1])
+                        .ok_or_else(|| format!("VPN kind {:?} refused", f[1]))?,
+                    endpoint: f[2].into(),
+                }
+            }
+            "remove_vpn" => NetworkAction::RemoveVpn { id: name.into() },
+            "desired_vpn" => NetworkAction::SetDesiredVpn { id: opt(value) },
+            "vpn_bool" => NetworkAction::SetVpnBool {
+                id: name.into(),
+                which: value.into(),
+                on,
+            },
+            "vpn_always_on" => NetworkAction::SetVpnAlwaysOn { on },
+            // value = mode|http|https|socks|pac (dash = none)
+            "proxy" => {
+                let f = fields(5)?;
+                NetworkAction::SetProxy {
+                    mode: ProxyMode::from_str(f[0])
+                        .ok_or_else(|| format!("proxy mode {:?} refused", f[0]))?,
+                    http: opt(f[1]),
+                    https: opt(f[2]),
+                    socks: opt(f[3]),
+                    pac_url: opt(f[4]),
+                }
+            }
+            "proxy_bypass" => NetworkAction::SetProxyBypass {
+                bypass: csv(value),
+                use_for_all: on,
+            },
+            // value = mode|servers-csv|search-csv|encrypted-url-or--
+            "dns" => {
+                let f = fields(4)?;
+                NetworkAction::SetDns {
+                    mode: DnsMode::from_str(f[0])
+                        .ok_or_else(|| format!("DNS mode {:?} refused", f[0]))?,
+                    servers: csv(f[1]),
+                    search_domains: csv(f[2]),
+                    encrypted_url: opt(f[3]),
+                }
+            }
+            // value = iface|v4mode|v4addr|v4gw|v6mode|v6addr|v6gw
+            "ip" => {
+                let f = fields(7)?;
+                NetworkAction::SetIp {
+                    interface: opt(f[0]),
+                    v4_mode: IpMode::from_str(f[1])
+                        .ok_or_else(|| format!("IPv4 mode {:?} refused", f[1]))?,
+                    v4_address: opt(f[2]),
+                    v4_gateway: opt(f[3]),
+                    v6_mode: IpMode::from_str(f[4])
+                        .ok_or_else(|| format!("IPv6 mode {:?} refused", f[4]))?,
+                    v6_address: opt(f[5]),
+                    v6_gateway: opt(f[6]),
+                }
+            }
+            // value = enabled|profile|inbound|outbound|notify
+            "firewall" => {
+                let f = fields(5)?;
+                NetworkAction::SetFirewall {
+                    enabled: boolean(f[0])?,
+                    profile: FirewallProfile::from_str(f[1])
+                        .ok_or_else(|| format!("firewall profile {:?} refused", f[1]))?,
+                    inbound: FirewallDefault::from_str(f[2])
+                        .ok_or_else(|| format!("firewall inbound {:?} refused", f[2]))?,
+                    outbound: FirewallDefault::from_str(f[3])
+                        .ok_or_else(|| format!("firewall outbound {:?} refused", f[3]))?,
+                    notify: boolean(f[4])?,
+                }
+            }
+            // value = enabled|ssid|band|channel-or--|security|max-clients
+            "hotspot" => {
+                let f = fields(6)?;
+                NetworkAction::SetHotspot {
+                    enabled: boolean(f[0])?,
+                    ssid: f[1].into(),
+                    band: HotspotBand::from_str(f[2])
+                        .ok_or_else(|| format!("hotspot band {:?} refused", f[2]))?,
+                    channel: if f[3] == "-" {
+                        None
+                    } else {
+                        Some(
+                            f[3].parse()
+                                .map_err(|_| "channel must be a number".to_string())?,
+                        )
+                    },
+                    security: WifiSecurity::from_str(f[4])
+                        .ok_or_else(|| format!("hotspot security {:?} refused", f[4]))?,
+                    max_clients: f[5]
+                        .parse()
+                        .map_err(|_| "max clients must be a number".to_string())?,
+                }
+            }
+            // number = limit bytes (on = has limit), value = warn|reset-day
+            "data_usage" => {
+                let f = fields(2)?;
+                NetworkAction::SetDataUsage {
+                    limit_bytes: if on { Some(number) } else { None },
+                    warn_percent: f[0]
+                        .parse()
+                        .map_err(|_| "warn must be a percent".to_string())?,
+                    reset_day: f[1]
+                        .parse()
+                        .map_err(|_| "reset day must be a number".to_string())?,
+                }
+            }
+            "data_baseline" => NetworkAction::ResetDataBaseline {
+                rx_bytes: number,
+                tx_bytes: value
+                    .parse()
+                    .map_err(|_| "tx bytes must be a number".to_string())?,
+            },
+            "metered" => NetworkAction::SetMetered {
+                interface: if name.is_empty() || name == "default" {
+                    None
+                } else {
+                    Some(name.into())
+                },
+                on,
+            },
+            other => return Err(format!("unknown network action {other:?}")),
+        })
+    }
+
+    pub fn parse_time_language_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<TimeLanguageAction, String> {
+        use crate::settings_time_language::{
+            ClockSync, DateFormat, HourCycle, ImeEngine, LayoutSwitchShortcut, Locale,
+            MeasurementUnits, PaperSize, TemperatureUnit, Weekday as TlWeekday,
+        };
+        let fields = |n: usize| -> Result<Vec<&str>, String> {
+            let f: Vec<&str> = value.split('|').collect();
+            if f.len() != n {
+                return Err(format!("{op} value must have {n} |-separated fields"));
+            }
+            Ok(f)
+        };
+        let locale = |v: &str| -> Result<Locale, String> {
+            Locale::from_code(v).ok_or_else(|| format!("locale {v:?} refused"))
+        };
+        Ok(match op {
+            "timezone" => TimeLanguageAction::SetTimezone { tz: value.into() },
+            "auto_timezone" => TimeLanguageAction::SetAutoTimezone { on },
+            "sync" => TimeLanguageAction::SetSync {
+                mode: ClockSync::from_str(value)
+                    .ok_or_else(|| format!("sync mode {value:?} refused"))?,
+            },
+            "ntp_servers" => TimeLanguageAction::SetNtpServers {
+                servers: value.split(',').map(|x| x.trim().to_string()).collect(),
+            },
+            "sync_interval" => TimeLanguageAction::SetSyncInterval {
+                mins: u32::try_from(number).map_err(|_| "minutes too large".to_string())?,
+                drift_warn_secs: value
+                    .parse()
+                    .map_err(|_| "drift warn must be seconds".to_string())?,
+            },
+            "manual_datetime" => TimeLanguageAction::SetManualDateTime {
+                text: if value.is_empty() || value == "-" {
+                    None
+                } else {
+                    Some(value.into())
+                },
+            },
+            "hour_cycle" => TimeLanguageAction::SetHourCycle {
+                cycle: HourCycle::from_str(value)
+                    .ok_or_else(|| format!("hour cycle {value:?} refused: use 12h or 24h"))?,
+            },
+            "date_format" => TimeLanguageAction::SetDateFormat {
+                format: DateFormat::from_str(value)
+                    .ok_or_else(|| format!("date format {value:?} refused"))?,
+            },
+            "first_weekday" => TimeLanguageAction::SetFirstWeekday {
+                day: TlWeekday::from_str(value)
+                    .ok_or_else(|| format!("weekday {value:?} refused"))?,
+            },
+            "time_bool" => TimeLanguageAction::SetTimeBool {
+                which: name.into(),
+                on,
+            },
+            // value = country|format-locale|currency|units|temperature|paper
+            "region" => {
+                let f = fields(6)?;
+                TimeLanguageAction::SetRegion {
+                    country: f[0].into(),
+                    format_locale: locale(f[1])?,
+                    currency: f[2].into(),
+                    units: MeasurementUnits::from_str(f[3])
+                        .ok_or_else(|| format!("units {:?} refused", f[3]))?,
+                    temperature: TemperatureUnit::from_str(f[4])
+                        .ok_or_else(|| format!("temperature {:?} refused", f[4]))?,
+                    paper: PaperSize::from_str(f[5])
+                        .ok_or_else(|| format!("paper {:?} refused", f[5]))?,
+                }
+            }
+            "add_language" => TimeLanguageAction::AddLanguage {
+                locale: locale(value)?,
+            },
+            "remove_language" => TimeLanguageAction::RemoveLanguage {
+                locale: locale(value)?,
+            },
+            "display_language" => TimeLanguageAction::SetDisplayLanguage {
+                locale: locale(value)?,
+            },
+            // value = locale:delta
+            "move_language" => {
+                let (loc, delta) = value
+                    .split_once(':')
+                    .ok_or_else(|| "move_language value must be locale:delta".to_string())?;
+                TimeLanguageAction::MoveLanguage {
+                    locale: locale(loc)?,
+                    delta: delta
+                        .parse()
+                        .map_err(|_| "delta must be a number".to_string())?,
+                }
+            }
+            "apply_to_login" => TimeLanguageAction::SetApplyToLogin { on },
+            "add_layout" => TimeLanguageAction::AddKeyboardLayout { id: value.into() },
+            "remove_layout" => TimeLanguageAction::RemoveKeyboardLayout { id: value.into() },
+            "active_layout" => TimeLanguageAction::SetActiveLayout { id: value.into() },
+            "keyboard_bool" => TimeLanguageAction::SetKeyboardBool {
+                which: name.into(),
+                on,
+            },
+            "switch_shortcut" => TimeLanguageAction::SetSwitchShortcut {
+                shortcut: LayoutSwitchShortcut::from_str(value)
+                    .ok_or_else(|| format!("switch shortcut {value:?} refused"))?,
+            },
+            "ime" => {
+                let f = fields(2)?;
+                TimeLanguageAction::SetIme {
+                    engine: ImeEngine::from_str(f[0])
+                        .ok_or_else(|| format!("IME engine {:?} refused", f[0]))?,
+                    page_size: f[1]
+                        .parse()
+                        .map_err(|_| "page size must be a number".to_string())?,
+                }
+            }
+            "repeat" => TimeLanguageAction::SetRepeat {
+                delay_ms: u32::try_from(number).map_err(|_| "delay too large".to_string())?,
+                rate_per_sec: value
+                    .parse()
+                    .map_err(|_| "rate must be a number".to_string())?,
+            },
+            "speech_bool" => TimeLanguageAction::SetSpeechBool {
+                which: name.into(),
+                on,
+            },
+            // value = locale|voice|rate|pitch|volume
+            "tts" => {
+                let f = fields(5)?;
+                TimeLanguageAction::SetTts {
+                    locale: locale(f[0])?,
+                    voice: f[1].into(),
+                    rate: f[2]
+                        .parse()
+                        .map_err(|_| "rate must be a percent".to_string())?,
+                    pitch: f[3]
+                        .parse()
+                        .map_err(|_| "pitch must be a percent".to_string())?,
+                    volume: f[4]
+                        .parse()
+                        .map_err(|_| "volume must be a percent".to_string())?,
+                }
+            }
+            "dictation" => {
+                let f = fields(2)?;
+                TimeLanguageAction::SetDictation {
+                    locale: locale(f[0])?,
+                    shortcut: f[1].into(),
+                }
+            }
+            "typing_suggestions" => TimeLanguageAction::SetTypingSuggestions { on },
+            "add_clock" => TimeLanguageAction::AddClock {
+                label: name.into(),
+                tz: value.into(),
+            },
+            "remove_clock" => TimeLanguageAction::RemoveClock { label: name.into() },
+            other => return Err(format!("unknown time-language action {other:?}")),
+        })
+    }
+
+    pub fn parse_privacy_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+        now_unix: i64,
+    ) -> Result<PrivacyAction, String> {
+        let fields = |n: usize| -> Result<Vec<&str>, String> {
+            let f: Vec<&str> = value.split('|').collect();
+            if f.len() != n {
+                return Err(format!("{op} value must have {n} |-separated fields"));
+            }
+            Ok(f)
+        };
+        let boolean = |v: &str| -> Result<bool, String> {
+            match v {
+                "true" | "on" => Ok(true),
+                "false" | "off" => Ok(false),
+                other => Err(format!("boolean must be on or off, not {other:?}")),
+            }
+        };
+        Ok(match op {
+            "master" => PrivacyAction::SetMaster {
+                kind: name.into(),
+                on,
+            },
+            "default_policy" => PrivacyAction::SetDefaultPolicy {
+                kind: name.into(),
+                policy: value.into(),
+            },
+            // name = app, value = kind:decision[:scope]
+            "app_decision" => {
+                let f: Vec<&str> = value.split(':').collect();
+                if f.len() < 2 || f.len() > 3 {
+                    return Err("app_decision value must be kind:decision[:scope]".into());
+                }
+                PrivacyAction::SetAppDecision {
+                    app_id: name.into(),
+                    kind: f[0].into(),
+                    decision: f[1].into(),
+                    scope: f.get(2).map(|s| s.to_string()),
+                }
+            }
+            "remove_decision" => PrivacyAction::RemoveAppDecision {
+                app_id: name.into(),
+                kind: value.into(),
+            },
+            "reset_permissions" => PrivacyAction::ResetAppPermissions,
+            // value = local-reports|retention-days|level
+            "diagnostics" => {
+                let f = fields(3)?;
+                PrivacyAction::SetDiagnostics {
+                    local_reports: boolean(f[0])?,
+                    retention_days: f[1]
+                        .parse()
+                        .map_err(|_| "retention must be days".to_string())?,
+                    level: f[2].into(),
+                }
+            }
+            // value = enabled|retention-days|max-entries
+            "activity" => {
+                let f = fields(3)?;
+                PrivacyAction::SetActivity {
+                    enabled: boolean(f[0])?,
+                    retention_days: f[1]
+                        .parse()
+                        .map_err(|_| "retention must be days".to_string())?,
+                    max_entries: f[2]
+                        .parse()
+                        .map_err(|_| "max entries must be a number".to_string())?,
+                }
+            }
+            "auto_lock" => PrivacyAction::SetAutoLock {
+                minutes: u16::try_from(number).map_err(|_| "minutes too large".to_string())?,
+            },
+            "password_on_wake" => PrivacyAction::SetRequirePasswordOnWake { on },
+            "access_log" => {
+                let f = fields(2)?;
+                PrivacyAction::SetAccessLog {
+                    enabled: boolean(f[0])?,
+                    retention_days: f[1]
+                        .parse()
+                        .map_err(|_| "retention must be days".to_string())?,
+                }
+            }
+            "advertising_id" => PrivacyAction::SetAdvertisingId { on },
+            "launch_tracking" => PrivacyAction::SetLaunchTracking { on },
+            "find_my_device" => PrivacyAction::SetFindMyDevice { on },
+            "grant_temporary" => PrivacyAction::GrantTemporary {
+                app_id: name.into(),
+                kind: value.into(),
+                minutes: i64::try_from(number).map_err(|_| "minutes too large".to_string())?,
+                now_unix,
+            },
+            "revoke_temporary" => PrivacyAction::RevokeTemporary {
+                app_id: name.into(),
+                kind: value.into(),
+            },
+            other => return Err(format!("unknown privacy action {other:?}")),
+        })
+    }
+
     pub fn parse_sound_action(
         op: &str,
         name: &str,
@@ -5175,12 +5981,21 @@ mod tests {
             "display_apply",
             "accounts_state",
             "accounts_apply",
+            "personalization_state",
+            "personalization_apply",
+            "network_state",
+            "network_apply",
+            "time_language_state",
+            "time_language_apply",
+            "privacy_state",
+            "privacy_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
         assert!(
             !names.iter().any(|n| n.contains("unlock")
                 || n.contains("credential")
+                || n.contains("password")
                 || n.contains("reset_execute")),
             "no credential/unlock/reset-execute verb may exist"
         );

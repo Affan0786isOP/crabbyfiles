@@ -5431,11 +5431,21 @@ mod catalog_pin_tests {
             "shell.display_apply",
             "shell.accounts_state",
             "shell.accounts_apply",
+            // Shell-next19 personalization/network/
+            // time-language/privacy surfaces (759 + 8 = 767).
+            "shell.personalization_state",
+            "shell.personalization_apply",
+            "shell.network_state",
+            "shell.network_apply",
+            "shell.time_language_state",
+            "shell.time_language_apply",
+            "shell.privacy_state",
+            "shell.privacy_apply",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 759; // + 8 shell-next18 update/apps/display/accounts verbs (751 + 8); measured from test output. Was 751: // + 8 shell-next17 sound/power/focus/devices verbs (743 + 8); measured from test output below. Was 743: // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union pin, stale by 13 against actual base 704 (facade verbs auto-counted on main without a pin bump); + 8 shell-surface verbs shell-next10 = 712; + 7 shell-next11 surface verbs (desktop x2, lock policy x2, window x2, tray_status) = 719; + 2 shell-next12 settings journal undo/redo = 721; + 4 shell-next13 taskbar pins/digest = 725; + 3 shell-next14 layout restore/session = 728)
+    const CATALOG_PIN: usize = 767; // + 8 shell-next19 personalization/network/time-language/privacy verbs (759 + 8); measured from test output. Was 759: // + 8 shell-next18 update/apps/display/accounts verbs (751 + 8); measured from test output. Was 751: // + 8 shell-next17 sound/power/focus/devices verbs (743 + 8); measured from test output below. Was 743: // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union pin, stale by 13 against actual base 704 (facade verbs auto-counted on main without a pin bump); + 8 shell-surface verbs shell-next10 = 712; + 7 shell-next11 surface verbs (desktop x2, lock policy x2, window x2, tray_status) = 719; + 2 shell-next12 settings journal undo/redo = 721; + 4 shell-next13 taskbar pins/digest = 725; + 3 shell-next14 layout restore/session = 728)
 }

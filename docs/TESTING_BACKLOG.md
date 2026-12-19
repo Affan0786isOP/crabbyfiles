@@ -2522,3 +2522,37 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell personalization/network/time-language/privacy (2026-12-19, chief/shell-next19)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 91 passed; shell bin layout
+      36 passed; crabby-agent shell/catalog 13 passed
+      (catalog pin measured 767 = 759 + 8). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed,
+      out-of-bound (slideshow), unknown-timezone and
+      connect/reset/set-time preview refusals, honest
+      known-network connect and permission-decide previews;
+      state files 0600. 12 screenshots
+      (personalization-theme/network-internet/
+      time-language-surface/privacy-security x
+      Light/Dark/Glass, seeded state) read visually;
+      gallery exact 2262 (header == refs == disk == TOC);
+      3 pre-existing media-aac sha256 duplicate groups
+      noted, untouched. Pre-existing unrelated
+      crabby-agent lib failures (calculator programmer
+      decimal; live-undo Wi-Fi nmcli/rfkill absent) not
+      chased.
+- [ ] Real-host proof: compositor theming/wallpaper/lock/
+      Start/taskbar apply on a real compositor;
+      NetworkManager/wpa_supplicant Wi-Fi scan/connect/
+      forget, VPN connect, hotspot broadcast, proxy/DNS/IP
+      apply and data-usage enforcement on real hardware;
+      timedate clock/timezone set, locale/language install,
+      keyboard layout/IME apply; privacy-portal permission
+      enforcement, find-my-device, disk-encryption and
+      firewall/antivirus status on a real system; GUI
+      pointer/keyboard, screen reader, native-speaker i18n,
+      high-DPI; Windows/macOS/Linux real-host equivalents
+      for every leg above. Previews and stored prefs here
+      claim none of it.

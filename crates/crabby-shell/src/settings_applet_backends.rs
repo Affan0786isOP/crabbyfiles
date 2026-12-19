@@ -86,6 +86,12 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "apps",
     "display",
     "accounts",
+    // Shell-next19: personalization, network/internet,
+    // time/language, privacy/security.
+    "personalization",
+    "network",
+    "time_language",
+    "privacy_security",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -330,6 +336,10 @@ fn default_text(module: &str) -> Option<String> {
         "apps" => crate::shell_surfaces::AppsState::default().to_text(),
         "display" => crate::shell_surfaces::DisplayState::default().to_text(),
         "accounts" => crate::shell_surfaces::AccountsState::default().to_text(),
+        "personalization" => crate::shell_surfaces::PersonalizationState::default().to_text(),
+        "network" => crate::shell_surfaces::NetworkState::default().to_text(),
+        "time_language" => crate::shell_surfaces::TimeLanguageState::default().to_text(),
+        "privacy_security" => crate::shell_surfaces::PrivacyState::default().to_text(),
         _ => return None,
     })
 }
@@ -453,6 +463,24 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         ),
         "accounts" => (
             crate::shell_surfaces::AccountsState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next19 surfaces: strict shared-state parsers;
+        // bounds and credential-shaped keys refuse.
+        "personalization" => (
+            crate::shell_surfaces::PersonalizationState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "network" => (
+            crate::shell_surfaces::NetworkState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "time_language" => (
+            crate::shell_surfaces::TimeLanguageState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "privacy_security" => (
+            crate::shell_surfaces::PrivacyState::parse_checked(text)?.to_text(),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

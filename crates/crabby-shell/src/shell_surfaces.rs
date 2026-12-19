@@ -10505,6 +10505,3460 @@ impl AccountsSurface {
     }
 }
 
+// ---- Personalization / network / time-language / privacy ----
+//
+// Shell-next19 model-only audit: settings_personalization
+// (6,649 lines), settings_network (5,796),
+// settings_time_language (4,870) and
+// settings_privacy_security (4,343) were the largest remaining
+// shell models with no shared entry point (only `pub mod` in
+// lib.rs, registry rows, and host-executor helpers no surface
+// drove). Nothing could read or write the models themselves
+// through one surface, no CLI or agent verb reached them, and
+// their decision logic (accent contrast, wallpaper/lock/Start/
+// taskbar validation, saved-network/VPN/proxy validation,
+// timezone/locale/keyboard validation, permission decisions)
+// had no consumer. The surfaces below are their single shared
+// entry points for the Settings cards, CLI and agent verbs.
+// Each surface owns one shared state struct wrapping the model
+// plus the surface-only preferences the model has no field for
+// (title-bar accent, lock status app/fun facts, taskbar
+// badges/widgets/weather, saved themes, per-monitor wallpaper;
+// mobile-data/VPN always-on flags; additional clocks and typing
+// suggestions; contacts/calendar permissions, advertising ID,
+// launch tracking, find-my-device, diagnostics level); that
+// state is what the guarded applet-backend file persists.
+//
+// Safety: state persists through the applet-backend guarded
+// state files (canonicalized, atomic 0600, symlink/corrupt
+// refused; see SURFACE_BACKEND_MODULES). Strict parsers refuse
+// unknown/duplicate keys; bounds refuse, never clamp. Agent
+// writes are tighten-only (radios/hotspot/proxy cannot be
+// enabled, permissions cannot be granted or loosened,
+// diagnostics/activity/tracking cannot be raised, lock-screen
+// exposure cannot grow); the confirmed user in Settings/CLI
+// may loosen. Nothing here connects, disconnects, broadcasts,
+// sets the clock or timezone, installs a language, enforces a
+// permission, or drives a compositor: connect/VPN/hotspot/
+// clock/language/find-my-device execution are preview plans
+// with honest refusals, and host backend legs are named as
+// owed in every outcome. No Wi-Fi password, VPN secret,
+// credential or unlock verb exists anywhere here; precise
+// location is never stored (timezones come from the named
+// zone list only).
+
+use crate::settings_network::{
+    human_bytes, valid_host_port, valid_hostname, valid_http_url, valid_interface_name, valid_ssid,
+    DnsMode, FirewallDefault, FirewallProfile, HotspotBand, IpMode, MacRandomization,
+    NetworkSettings, NetworkSnapshot, ProxyMode, SavedWifi, VpnKind, VpnProfile, WifiSecurity,
+};
+use crate::settings_personalization::{
+    accent_contrast, export_theme_json, Accent, ColorFilterKind, FontWeight, LockBackground,
+    PersonalizationSettings, PinnedApp, Rgb, Section as PersSection,
+    StartLayout as PersStartLayout, StartMenuStyle, TaskbarAlignment, TaskbarPosition, ThemeMode,
+    WallpaperFit, WallpaperSource, BUILTIN_WALLPAPERS,
+};
+use crate::settings_privacy_security::{
+    valid_app_id as valid_privacy_app_id, Access, Decision as PrivacyDecision, DefaultPolicy,
+    FileScope, PermissionKind, PrivacySecuritySettings,
+};
+use crate::settings_time_language::{
+    format_date, format_time, keyboard_layout, region_info, timezone_info, valid_currency,
+    valid_timezone, ClockSync, DateFormat, HourCycle, ImeEngine, LayoutSwitchShortcut, Locale,
+    ManualDateTime, MeasurementUnits, PaperSize, TemperatureUnit, TimeLanguageSettings,
+    Weekday as TlWeekday,
+};
+
+/// Split stored text into model lines and `surface.*` lines,
+/// refusing duplicate surface keys. Model parsers then apply
+/// their own strictness to the model lines.
+fn split_surface19<'a>(
+    text: &'a str,
+    surface: &str,
+) -> Result<(String, Vec<(String, String)>), String> {
+    let mut model = String::new();
+    let mut extra: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("surface.") {
+            let Some((k, v)) = rest.split_once('=') else {
+                return Err(format!(
+                    "{surface} state refused: malformed line {trimmed:?}"
+                ));
+            };
+            let (k, v) = (k.trim().to_string(), v.trim().to_string());
+            if extra.iter().any(|(seen, _)| *seen == k) {
+                return Err(format!(
+                    "{surface} state refused: duplicate key surface.{k}"
+                ));
+            }
+            extra.push((k, v));
+        } else {
+            model.push_str(line);
+            model.push('\n');
+        }
+    }
+    Ok((model, extra))
+}
+
+fn surface_lines19(pairs: &[(String, String)]) -> String {
+    let mut s = String::new();
+    for (k, v) in pairs {
+        s.push_str(&format!("surface.{k}={v}\n"));
+    }
+    s
+}
+
+// ---- Personalization ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedTheme19 {
+    pub name: String,
+    pub theme: ThemeMode,
+    pub accent: Accent,
+}
+
+/// The one shared personalization state: the model settings
+/// plus title-bar accent, lock-screen status app and fun-facts
+/// flag (off by default), Start pinned visibility, taskbar
+/// badges/widgets/weather toggles, saved themes and
+/// per-monitor wallpaper choices (stored; the compositor leg
+/// applies them).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersonalizationState {
+    pub settings: PersonalizationSettings,
+    pub titlebar_accent: bool,
+    pub lock_status_app: String,
+    pub lock_fun_facts: bool,
+    pub start_show_pinned: bool,
+    pub taskbar_badges: bool,
+    pub taskbar_widgets: bool,
+    pub taskbar_weather: bool,
+    pub saved_themes: Vec<SavedTheme19>,
+    /// (monitor id, wallpaper source grammar) pairs.
+    pub per_monitor_wallpaper: Vec<(String, String)>,
+}
+
+impl Default for PersonalizationState {
+    fn default() -> Self {
+        PersonalizationState {
+            settings: PersonalizationSettings::default(),
+            titlebar_accent: false,
+            lock_status_app: String::new(),
+            lock_fun_facts: false,
+            start_show_pinned: true,
+            taskbar_badges: true,
+            taskbar_widgets: false,
+            taskbar_weather: false,
+            saved_themes: Vec::new(),
+            per_monitor_wallpaper: Vec::new(),
+        }
+    }
+}
+
+fn wallpaper_grammar19(source: &WallpaperSource) -> String {
+    match source {
+        WallpaperSource::Builtin(name) => format!("builtin:{name}"),
+        WallpaperSource::SolidColor(c) => format!("solid:{}", c.to_hex()),
+        WallpaperSource::Picture(p) => format!("picture:{p}"),
+        WallpaperSource::Slideshow { folder } => format!("slideshow:{folder}"),
+    }
+}
+
+fn parse_wallpaper19(text: &str) -> Result<WallpaperSource, String> {
+    let (kind, rest) = text
+        .split_once(':')
+        .ok_or_else(|| format!("wallpaper {text:?} refused: use builtin:name, solid:#rrggbb, picture:path or slideshow:folder"))?;
+    Ok(match kind {
+        "builtin" => {
+            if !BUILTIN_WALLPAPERS.contains(&rest) {
+                return Err(format!(
+                    "wallpaper {rest:?} refused: built-ins are {}",
+                    BUILTIN_WALLPAPERS.join(", ")
+                ));
+            }
+            WallpaperSource::Builtin(rest.to_string())
+        }
+        "solid" => WallpaperSource::SolidColor(
+            Rgb::parse_hex(rest)
+                .ok_or_else(|| format!("wallpaper colour {rest:?} refused: use #rrggbb"))?,
+        ),
+        "picture" => {
+            WallpaperSource::Picture(clean18("personalization", "wallpaper path", rest, 512)?)
+        }
+        "slideshow" => WallpaperSource::Slideshow {
+            folder: clean18("personalization", "slideshow folder", rest, 512)?,
+        },
+        other => {
+            return Err(format!(
+                "wallpaper kind {other:?} refused: use builtin, solid, picture or slideshow"
+            ))
+        }
+    })
+}
+
+impl PersonalizationState {
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        for (k, v) in self.settings.to_key_values() {
+            s.push_str(&format!("{k}={v}\n"));
+        }
+        let mut extra: Vec<(String, String)> = vec![
+            ("titlebar_accent".into(), self.titlebar_accent.to_string()),
+            ("lock_status_app".into(), esc18(&self.lock_status_app)),
+            ("lock_fun_facts".into(), self.lock_fun_facts.to_string()),
+            (
+                "start_show_pinned".into(),
+                self.start_show_pinned.to_string(),
+            ),
+            ("taskbar_badges".into(), self.taskbar_badges.to_string()),
+            ("taskbar_widgets".into(), self.taskbar_widgets.to_string()),
+            ("taskbar_weather".into(), self.taskbar_weather.to_string()),
+        ];
+        for (i, t) in self.saved_themes.iter().enumerate() {
+            extra.push((
+                format!("saved_theme.{i}"),
+                format!(
+                    "{}|{}|{}",
+                    esc18(&t.name),
+                    t.theme.as_str(),
+                    t.accent.as_config_str()
+                ),
+            ));
+        }
+        for (i, (monitor, source)) in self.per_monitor_wallpaper.iter().enumerate() {
+            extra.push((
+                format!("monitor_wallpaper.{i}"),
+                format!("{}|{}", esc18(monitor), esc18(source)),
+            ));
+        }
+        s.push_str(&surface_lines19(&extra));
+        s
+    }
+
+    pub fn parse_checked(text: &str) -> Result<PersonalizationState, String> {
+        let (model, extra) = split_surface19(text, "personalization")?;
+        // The model parser is lenient (unknown keys ignored,
+        // bad values defaulted), so strictness lives here:
+        // every key must be a known model key, duplicates
+        // refuse, and each supplied value must round-trip to
+        // its canonical spelling.
+        let known: Vec<&'static str> = PersonalizationSettings::default()
+            .to_key_values()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let pairs = kv18(&model, "personalization")?;
+        for (k, _) in &pairs {
+            if !known.contains(&k.as_str()) {
+                return Err(format!("personalization state refused: unknown key {k:?}"));
+            }
+        }
+        let settings = PersonalizationSettings::from_key_values(
+            pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        let canonical: std::collections::BTreeMap<&'static str, String> =
+            settings.to_key_values().into_iter().collect();
+        for (k, v) in &pairs {
+            if canonical.get(k.as_str()).map(String::as_str) != Some(v.as_str()) {
+                return Err(format!(
+                    "personalization state refused: {k} value {v:?} is not a valid canonical value"
+                ));
+            }
+        }
+        let errors = settings.validate();
+        if !errors.is_empty() {
+            return Err(format!("personalization state refused: {errors:?}"));
+        }
+        let mut state = PersonalizationState {
+            settings,
+            ..PersonalizationState::default()
+        };
+        for (k, v) in &extra {
+            match k.as_str() {
+                "titlebar_accent" => state.titlebar_accent = bool18("personalization", k, v)?,
+                "lock_status_app" => {
+                    let name = unesc18(v)?;
+                    state.lock_status_app = if name.is_empty() {
+                        String::new()
+                    } else {
+                        clean18("personalization", "lock status app", &name, 128)?
+                    };
+                }
+                "lock_fun_facts" => state.lock_fun_facts = bool18("personalization", k, v)?,
+                "start_show_pinned" => state.start_show_pinned = bool18("personalization", k, v)?,
+                "taskbar_badges" => state.taskbar_badges = bool18("personalization", k, v)?,
+                "taskbar_widgets" => state.taskbar_widgets = bool18("personalization", k, v)?,
+                "taskbar_weather" => state.taskbar_weather = bool18("personalization", k, v)?,
+                _ if k.starts_with("saved_theme.") => {
+                    let f: Vec<&str> = v.split('|').collect();
+                    if f.len() != 3 {
+                        return Err(format!(
+                            "personalization state refused: bad saved theme {v:?}"
+                        ));
+                    }
+                    state.saved_themes.push(SavedTheme19 {
+                        name: clean18("personalization", "saved theme name", &unesc18(f[0])?, 64)?,
+                        theme: ThemeMode::parse(f[1]).ok_or_else(|| {
+                            format!("personalization state refused: bad theme {:?}", f[1])
+                        })?,
+                        accent: Accent::parse_config(f[2]).ok_or_else(|| {
+                            format!("personalization state refused: bad accent {:?}", f[2])
+                        })?,
+                    });
+                }
+                _ if k.starts_with("monitor_wallpaper.") => {
+                    let f: Vec<&str> = v.split('|').collect();
+                    if f.len() != 2 {
+                        return Err(format!(
+                            "personalization state refused: bad monitor wallpaper {v:?}"
+                        ));
+                    }
+                    let monitor = clean18("personalization", "monitor id", &unesc18(f[0])?, 64)?;
+                    let source = unesc18(f[1])?;
+                    parse_wallpaper19(&source)
+                        .map_err(|e| format!("personalization state refused: {e}"))?;
+                    state.per_monitor_wallpaper.push((monitor, source));
+                }
+                _ => {
+                    return Err(format!(
+                        "personalization state refused: unknown key surface.{k}"
+                    ))
+                }
+            }
+        }
+        if state.saved_themes.len() > 16 || state.per_monitor_wallpaper.len() > 8 {
+            return Err("personalization state refused: stored lists exceed their bounds".into());
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PersonalizationAction {
+    SetTheme {
+        mode: ThemeMode,
+    },
+    /// Accent grammar: preset name or #rrggbb; contrast-checked.
+    SetAccent {
+        accent: String,
+    },
+    SetWallpaper {
+        source: String,
+    },
+    SetWallpaperFit {
+        fit: WallpaperFit,
+    },
+    SetSlideshow {
+        secs: u32,
+        shuffle: bool,
+    },
+    SetWallpaperColor {
+        hex: String,
+    },
+    SetMonitorWallpaper {
+        monitor: String,
+        source: Option<String>,
+    },
+    /// same_as_desktop | builtin:name | solid:#hex | picture:path
+    SetLockBackground {
+        background: String,
+    },
+    SetLockBool {
+        which: String,
+        on: bool,
+    },
+    SetLockBlurDim {
+        blur: u8,
+        dim: u8,
+    },
+    SetLockStatusApp {
+        name: String,
+    },
+    SetLockFunFacts {
+        on: bool,
+    },
+    SetStartStyle {
+        style: StartMenuStyle,
+    },
+    SetStartLayout {
+        layout: PersStartLayout,
+    },
+    SetStartBool {
+        which: String,
+        on: bool,
+    },
+    SetTaskbarPlace {
+        position: TaskbarPosition,
+        alignment: TaskbarAlignment,
+    },
+    SetTaskbarBool {
+        which: String,
+        on: bool,
+    },
+    SetTaskbarThickness {
+        px: u16,
+    },
+    SetTaskbarPin {
+        app_id: String,
+        label: String,
+        on: bool,
+    },
+    SetFont {
+        family: String,
+        mono: String,
+        weight: FontWeight,
+        text_scale: u16,
+        ui_scale: u16,
+    },
+    SetCursor {
+        theme: String,
+        size_px: u16,
+        color: Option<String>,
+    },
+    SetEffects {
+        transparency: bool,
+        opacity: u8,
+        blur: bool,
+        animations: bool,
+        reduce_motion: bool,
+    },
+    SetColorFilter {
+        kind: ColorFilterKind,
+        intensity: u8,
+    },
+    SetTitlebarAccent {
+        on: bool,
+    },
+    SaveTheme {
+        name: String,
+    },
+    ApplySavedTheme {
+        name: String,
+    },
+    RemoveSavedTheme {
+        name: String,
+    },
+    SetAppOverride {
+        app_id: String,
+        theme: Option<String>,
+        accent: Option<String>,
+    },
+    RemoveAppOverride {
+        app_id: String,
+    },
+    ResetSection {
+        section: String,
+    },
+}
+
+pub struct PersonalizationSurface {
+    roots: Option<BackendRoots>,
+    pub state: PersonalizationState,
+    pub load_error: Option<String>,
+}
+
+impl PersonalizationSurface {
+    pub fn load() -> PersonalizationSurface {
+        PersonalizationSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> PersonalizationSurface {
+        let (state, load_error) = match load_module_state(
+            &roots,
+            "personalization",
+            PersonalizationState::parse_checked,
+            PersonalizationState::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (PersonalizationState::default(), Some(e)),
+        };
+        PersonalizationSurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> PersonalizationSurface {
+        PersonalizationSurface {
+            roots: None,
+            state: PersonalizationState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = PersonalizationSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let st = &self.state;
+        let s = &st.settings;
+        let resolved = s.theme.resolve(None);
+        let contrast = accent_contrast(s.accent.color(), resolved);
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("theme:{}", s.theme.as_str()),
+            format!("accent:{}", s.accent.as_config_str()),
+            format!(
+                "accent_contrast:{:.2}:{}",
+                contrast.ratio_vs_background,
+                if contrast.passes_non_text {
+                    "passes"
+                } else {
+                    "low"
+                }
+            ),
+            format!("wallpaper:{}", wallpaper_grammar19(&s.wallpaper.source)),
+            format!("wallpaper_fit:{}", s.wallpaper.fit.as_str()),
+            format!("slideshow_secs:{}", s.wallpaper.slideshow_interval_secs),
+            format!("monitor_wallpapers:{}", st.per_monitor_wallpaper.len()),
+            format!("lock_background:{}", s.lock_screen.background.kind_str()),
+            format!("lock_notifications:{}", s.lock_screen.show_notifications),
+            format!("lock_fun_facts:{}", st.lock_fun_facts),
+            format!(
+                "lock_status_app:{}",
+                if st.lock_status_app.is_empty() {
+                    "none"
+                } else {
+                    &st.lock_status_app
+                }
+            ),
+            format!("start_style:{}", s.start.style.as_str()),
+            format!("start_layout:{}", s.start.layout.as_str()),
+            format!("start_pinned:{}", st.start_show_pinned),
+            format!("start_recommended:{}", s.start.show_recommended_files),
+            format!("taskbar_alignment:{}", s.taskbar.alignment.as_str()),
+            format!("taskbar_badges:{}", st.taskbar_badges),
+            format!("taskbar_widgets:{}", st.taskbar_widgets),
+            format!("taskbar_weather:{}", st.taskbar_weather),
+            format!("taskbar_pins:{}", s.taskbar.pins.len()),
+            format!("font_family:{}", s.font.family),
+            format!("font_text_scale:{}", s.font.text_scale_pct),
+            format!("transparency:{}", s.effects.transparency),
+            format!("titlebar_accent:{}", st.titlebar_accent),
+            format!("saved_themes:{}", st.saved_themes.len()),
+            format!("app_overrides:{}", s.app_overrides.len()),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for t in &st.saved_themes {
+            out.push(format!(
+                "saved_theme:{}:{}:{}",
+                t.name,
+                t.theme.as_str(),
+                t.accent.as_config_str()
+            ));
+        }
+        for (monitor, source) in &st.per_monitor_wallpaper {
+            out.push(format!("monitor_wallpaper:{monitor}:{source}"));
+        }
+        out.push(
+            "backend:stored preference; compositor/theming host leg applies theme, wallpaper, lock screen, Start and taskbar, nothing is repainted from here"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only theme export/apply plans.
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "export-theme" => {
+                let json = export_theme_json(&self.state.settings);
+                out.push(format!(
+                    "plan_export:theme JSON schema export is {} bytes (preview only; writing it to a file is a user file action)",
+                    json.len()
+                ));
+                out.push("execution:preview only".into());
+            }
+            "import-theme" => {
+                out.push(format!(
+                    "plan_refused:importing {arg:?} needs the confirmed user to pick and review the file in Settings; nothing was imported"
+                ));
+            }
+            "apply-host" => {
+                out.push(
+                    "plan_apply:the compositor/theming host leg would apply the stored theme, wallpaper and taskbar prefs with user confirmation".into(),
+                );
+                out.push("execution:preview only; nothing was repainted".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown personalization plan {other:?}; use export-theme, import-theme or apply-host"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: PersonalizationAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("personalization write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            PersonalizationAction::SetTheme { mode } => {
+                next.settings.theme = *mode;
+                Ok(format!("theme stored: {}", mode.as_str()))
+            }
+            PersonalizationAction::SetAccent { accent } => {
+                let parsed = Accent::parse_config(accent).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!(
+                        "accent {accent:?} refused: use a preset name or #rrggbb"
+                    ))
+                })?;
+                let resolved = next.settings.theme.resolve(None);
+                let contrast = accent_contrast(parsed.color(), resolved);
+                if !contrast.passes_non_text {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "accent {accent} refused: contrast {:.2}:1 against the {} background is below the 3:1 non-text floor (never stored unreadable)",
+                        contrast.ratio_vs_background,
+                        resolved.as_str()
+                    )));
+                }
+                next.settings.accent = parsed;
+                Ok(format!(
+                    "accent stored: {} (contrast {:.2}:1, label AA {})",
+                    parsed.as_config_str(),
+                    contrast.ratio_vs_background,
+                    contrast.passes_label_aa
+                ))
+            }
+            PersonalizationAction::SetWallpaper { source } => {
+                next.settings.wallpaper.source =
+                    parse_wallpaper19(source).map_err(SurfaceOutcome::refused)?;
+                Ok(format!("wallpaper stored: {source}"))
+            }
+            PersonalizationAction::SetWallpaperFit { fit } => {
+                next.settings.wallpaper.fit = *fit;
+                Ok(format!("wallpaper fit stored: {}", fit.as_str()))
+            }
+            PersonalizationAction::SetSlideshow { secs, shuffle } => {
+                if !(30..=86_400).contains(secs) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "slideshow interval {secs}s refused: bound is 30..=86400 (never clamped)"
+                    )));
+                }
+                next.settings.wallpaper.slideshow_interval_secs = *secs;
+                next.settings.wallpaper.slideshow_shuffle = *shuffle;
+                Ok(format!("slideshow stored: every {secs}s shuffle={shuffle}"))
+            }
+            PersonalizationAction::SetWallpaperColor { hex } => {
+                next.settings.wallpaper.background_color =
+                    Rgb::parse_hex(hex).ok_or_else(|| {
+                        SurfaceOutcome::refused(format!(
+                            "wallpaper colour {hex:?} refused: use #rrggbb"
+                        ))
+                    })?;
+                Ok(format!("wallpaper background colour stored: {hex}"))
+            }
+            PersonalizationAction::SetMonitorWallpaper { monitor, source } => {
+                let monitor = clean18("personalization", "monitor id", monitor, 64)
+                    .map_err(SurfaceOutcome::refused)?;
+                next.per_monitor_wallpaper.retain(|(m, _)| *m != monitor);
+                match source {
+                    Some(source) => {
+                        parse_wallpaper19(source).map_err(SurfaceOutcome::refused)?;
+                        if next.per_monitor_wallpaper.len() >= 8 {
+                            return Err(SurfaceOutcome::refused(
+                                "per-monitor wallpaper refused: list bound is 8",
+                            ));
+                        }
+                        next.per_monitor_wallpaper
+                            .push((monitor.clone(), source.clone()));
+                        Ok(format!("per-monitor wallpaper stored: {monitor} {source}"))
+                    }
+                    None => Ok(format!("per-monitor wallpaper cleared stored: {monitor}")),
+                }
+            }
+            PersonalizationAction::SetLockBackground { background } => {
+                next.settings.lock_screen.background = if background == "same_as_desktop" {
+                    LockBackground::SameAsDesktop
+                } else {
+                    match parse_wallpaper19(background).map_err(SurfaceOutcome::refused)? {
+                        WallpaperSource::Builtin(n) => LockBackground::Builtin(n),
+                        WallpaperSource::SolidColor(c) => LockBackground::SolidColor(c),
+                        WallpaperSource::Picture(p) => LockBackground::Picture(p),
+                        WallpaperSource::Slideshow { .. } => {
+                            return Err(SurfaceOutcome::refused(
+                                "lock background refused: slideshow is not a lock background",
+                            ))
+                        }
+                    }
+                };
+                Ok(format!("lock background stored: {background}"))
+            }
+            PersonalizationAction::SetLockBool { which, on } => {
+                if *on && which == "notifications" && !allow_loosen {
+                    return Err(refuse_loosen("personalization", "lock notifications on"));
+                }
+                match which.as_str() {
+                    "clock" => next.settings.lock_screen.show_clock = *on,
+                    "date" => next.settings.lock_screen.show_date = *on,
+                    "notifications" => next.settings.lock_screen.show_notifications = *on,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "lock toggle {other:?} refused: use clock, date or notifications"
+                        )))
+                    }
+                }
+                Ok(format!("lock {which} stored: {on}"))
+            }
+            PersonalizationAction::SetLockBlurDim { blur, dim } => {
+                if *blur > 100 || *dim > 100 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "lock blur/dim {blur}/{dim} refused: bound is 0..=100 (never clamped)"
+                    )));
+                }
+                next.settings.lock_screen.blur_pct = *blur;
+                next.settings.lock_screen.dim_pct = *dim;
+                Ok(format!("lock blur/dim stored: {blur}%/{dim}%"))
+            }
+            PersonalizationAction::SetLockStatusApp { name } => {
+                if !name.trim().is_empty() && !allow_loosen {
+                    return Err(refuse_loosen("personalization", "lock status app set"));
+                }
+                next.lock_status_app = if name.trim().is_empty() {
+                    String::new()
+                } else {
+                    clean18("personalization", "lock status app", name, 128)
+                        .map_err(SurfaceOutcome::refused)?
+                };
+                Ok(format!(
+                    "lock status app stored: {}",
+                    if next.lock_status_app.is_empty() {
+                        "none"
+                    } else {
+                        &next.lock_status_app
+                    }
+                ))
+            }
+            PersonalizationAction::SetLockFunFacts { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("personalization", "lock fun facts on"));
+                }
+                next.lock_fun_facts = *on;
+                Ok(format!("lock fun facts stored: {on}"))
+            }
+            PersonalizationAction::SetStartStyle { style } => {
+                next.settings.start.style = *style;
+                Ok(format!("Start style stored: {}", style.as_str()))
+            }
+            PersonalizationAction::SetStartLayout { layout } => {
+                next.settings.start.layout = *layout;
+                Ok(format!("Start layout stored: {}", layout.as_str()))
+            }
+            PersonalizationAction::SetStartBool { which, on } => {
+                if *on && matches!(which.as_str(), "recent" | "recommended") && !allow_loosen {
+                    return Err(refuse_loosen(
+                        "personalization",
+                        "Start recent/recommended on",
+                    ));
+                }
+                match which.as_str() {
+                    "pinned" => next.start_show_pinned = *on,
+                    "recent" => next.settings.start.show_recent_apps = *on,
+                    "recommended" => next.settings.start.show_recommended_files = *on,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "Start toggle {other:?} refused: use pinned, recent or recommended"
+                        )))
+                    }
+                }
+                Ok(format!("Start {which} stored: {on}"))
+            }
+            PersonalizationAction::SetTaskbarPlace {
+                position,
+                alignment,
+            } => {
+                next.settings.taskbar.position = *position;
+                next.settings.taskbar.alignment = *alignment;
+                Ok(format!(
+                    "taskbar stored: {} {}",
+                    position.as_str(),
+                    alignment.as_str()
+                ))
+            }
+            PersonalizationAction::SetTaskbarBool { which, on } => {
+                if *on && matches!(which.as_str(), "widgets" | "weather") && !allow_loosen {
+                    return Err(refuse_loosen(
+                        "personalization",
+                        "taskbar widgets/weather on",
+                    ));
+                }
+                match which.as_str() {
+                    "auto-hide" => next.settings.taskbar.auto_hide = *on,
+                    "labels" => next.settings.taskbar.show_labels = *on,
+                    "combine" => next.settings.taskbar.combine_buttons = *on,
+                    "clock" => next.settings.taskbar.show_clock = *on,
+                    "badges" => next.taskbar_badges = *on,
+                    "widgets" => next.taskbar_widgets = *on,
+                    "weather" => next.taskbar_weather = *on,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "taskbar toggle {other:?} refused: use auto-hide, labels, combine, clock, badges, widgets or weather"
+                        )))
+                    }
+                }
+                Ok(format!("taskbar {which} stored: {on}"))
+            }
+            PersonalizationAction::SetTaskbarThickness { px } => {
+                if !(32..=96).contains(px) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "taskbar thickness {px}px refused: bound is 32..=96 (never clamped)"
+                    )));
+                }
+                next.settings.taskbar.thickness_px = *px;
+                Ok(format!("taskbar thickness stored: {px}px"))
+            }
+            PersonalizationAction::SetTaskbarPin { app_id, label, on } => {
+                if *on {
+                    if next
+                        .settings
+                        .taskbar
+                        .pins
+                        .iter()
+                        .any(|p| p.app_id == *app_id)
+                    {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "taskbar pin {app_id:?} refused: already pinned"
+                        )));
+                    }
+                    if next.settings.taskbar.pins.len() >= 32 {
+                        return Err(SurfaceOutcome::refused(
+                            "taskbar pin refused: list bound is 32",
+                        ));
+                    }
+                    next.settings.taskbar.pins.push(PinnedApp {
+                        app_id: clean18("personalization", "pin app id", app_id, 128)
+                            .map_err(SurfaceOutcome::refused)?,
+                        label: clean18("personalization", "pin label", label, 64)
+                            .map_err(SurfaceOutcome::refused)?,
+                    });
+                    Ok(format!("taskbar pin stored: {app_id}"))
+                } else {
+                    let before = next.settings.taskbar.pins.len();
+                    next.settings.taskbar.pins.retain(|p| p.app_id != *app_id);
+                    if next.settings.taskbar.pins.len() == before {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "taskbar pin {app_id:?} refused: not pinned"
+                        )));
+                    }
+                    Ok(format!("taskbar pin removed stored: {app_id}"))
+                }
+            }
+            PersonalizationAction::SetFont {
+                family,
+                mono,
+                weight,
+                text_scale,
+                ui_scale,
+            } => {
+                if !(80..=200).contains(text_scale) || !(80..=200).contains(ui_scale) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "font scale {text_scale}/{ui_scale} refused: bound is 80..=200 (never clamped)"
+                    )));
+                }
+                next.settings.font.family = clean18("personalization", "font family", family, 64)
+                    .map_err(SurfaceOutcome::refused)?;
+                next.settings.font.monospace_family =
+                    clean18("personalization", "monospace family", mono, 64)
+                        .map_err(SurfaceOutcome::refused)?;
+                next.settings.font.weight = *weight;
+                next.settings.font.text_scale_pct = *text_scale;
+                next.settings.font.ui_scale_pct = *ui_scale;
+                Ok(format!(
+                    "font stored: {} text {text_scale}% ui {ui_scale}% (density system applies it)",
+                    next.settings.font.family
+                ))
+            }
+            PersonalizationAction::SetCursor {
+                theme,
+                size_px,
+                color,
+            } => {
+                if !(16..=96).contains(size_px) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "cursor size {size_px}px refused: bound is 16..=96 (never clamped)"
+                    )));
+                }
+                next.settings.cursor.theme = clean18("personalization", "cursor theme", theme, 64)
+                    .map_err(SurfaceOutcome::refused)?;
+                next.settings.cursor.size_px = *size_px;
+                next.settings.cursor.color = match color {
+                    Some(hex) => Some(Rgb::parse_hex(hex).ok_or_else(|| {
+                        SurfaceOutcome::refused(format!(
+                            "cursor colour {hex:?} refused: use #rrggbb"
+                        ))
+                    })?),
+                    None => None,
+                };
+                Ok(format!(
+                    "cursor stored: {} {size_px}px",
+                    next.settings.cursor.theme
+                ))
+            }
+            PersonalizationAction::SetEffects {
+                transparency,
+                opacity,
+                blur,
+                animations,
+                reduce_motion,
+            } => {
+                if !(40..=100).contains(opacity) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "effects opacity {opacity}% refused: bound is 40..=100 (never clamped)"
+                    )));
+                }
+                if !*reduce_motion && next.settings.effects.reduce_motion && !allow_loosen {
+                    return Err(refuse_loosen("personalization", "reduce motion off"));
+                }
+                next.settings.effects.transparency = *transparency;
+                next.settings.effects.opacity_pct = *opacity;
+                next.settings.effects.blur = *blur;
+                next.settings.effects.animations = *animations;
+                next.settings.effects.reduce_motion = *reduce_motion;
+                Ok(format!(
+                    "effects stored: transparency={transparency} opacity={opacity}% blur={blur} animations={animations} reduce-motion={reduce_motion}"
+                ))
+            }
+            PersonalizationAction::SetColorFilter { kind, intensity } => {
+                if *intensity > 100 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "colour filter intensity {intensity} refused: bound is 0..=100 (never clamped)"
+                    )));
+                }
+                next.settings.color_filter.kind = *kind;
+                next.settings.color_filter.intensity_pct = *intensity;
+                Ok(format!(
+                    "colour filter stored: {} {intensity}%",
+                    kind.as_str()
+                ))
+            }
+            PersonalizationAction::SetTitlebarAccent { on } => {
+                next.titlebar_accent = *on;
+                Ok(format!("title-bar accent stored: {on}"))
+            }
+            PersonalizationAction::SaveTheme { name } => {
+                let name = clean18("personalization", "saved theme name", name, 64)
+                    .map_err(SurfaceOutcome::refused)?;
+                next.saved_themes.retain(|t| t.name != name);
+                if next.saved_themes.len() >= 16 {
+                    return Err(SurfaceOutcome::refused(
+                        "saved theme refused: list bound is 16",
+                    ));
+                }
+                next.saved_themes.push(SavedTheme19 {
+                    name: name.clone(),
+                    theme: next.settings.theme,
+                    accent: next.settings.accent,
+                });
+                Ok(format!("theme saved stored: {name}"))
+            }
+            PersonalizationAction::ApplySavedTheme { name } => {
+                let Some(saved) = next.saved_themes.iter().find(|t| t.name == *name).cloned()
+                else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "saved theme {name:?} refused: not saved"
+                    )));
+                };
+                next.settings.theme = saved.theme;
+                next.settings.accent = saved.accent;
+                Ok(format!("saved theme applied stored: {name}"))
+            }
+            PersonalizationAction::RemoveSavedTheme { name } => {
+                let before = next.saved_themes.len();
+                next.saved_themes.retain(|t| t.name != *name);
+                if next.saved_themes.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "saved theme {name:?} refused: not saved"
+                    )));
+                }
+                Ok(format!("saved theme removed stored: {name}"))
+            }
+            PersonalizationAction::SetAppOverride {
+                app_id,
+                theme,
+                accent,
+            } => {
+                let theme = match theme {
+                    Some(t) => Some(ThemeMode::parse(t).ok_or_else(|| {
+                        SurfaceOutcome::refused(format!("override theme {t:?} refused"))
+                    })?),
+                    None => None,
+                };
+                let accent = match accent {
+                    Some(a) => Some(Accent::parse_config(a).ok_or_else(|| {
+                        SurfaceOutcome::refused(format!("override accent {a:?} refused"))
+                    })?),
+                    None => None,
+                };
+                if !next.settings.set_app_override(app_id, theme, accent) {
+                    return Err(SurfaceOutcome::refused(
+                        "app override refused: override list bound reached",
+                    ));
+                }
+                Ok(format!("app theme override stored: {app_id}"))
+            }
+            PersonalizationAction::RemoveAppOverride { app_id } => {
+                if !next.settings.remove_app_override(app_id) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "app override {app_id:?} refused: none stored"
+                    )));
+                }
+                Ok(format!("app theme override removed stored: {app_id}"))
+            }
+            PersonalizationAction::ResetSection { section } => {
+                let parsed = PersSection::parse(section).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!("reset section {section:?} refused"))
+                })?;
+                next.settings.reset_section(parsed);
+                Ok(format!("personalization section reset stored: {section}"))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let errors = next.settings.validate();
+        if !errors.is_empty() {
+            return SurfaceOutcome::refused(format!("personalization write refused: {errors:?}"));
+        }
+        let text = next.to_text();
+        if let Err(e) = PersonalizationState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("personalization write refused: {e}"));
+        }
+        commit18(
+            &self.roots,
+            "personalization",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "compositor/theming host leg owed (nothing was repainted)",
+        )
+    }
+}
+
+// ---- Network & internet ----
+
+/// The one shared network state: the model settings plus
+/// mobile-data and VPN always-on flags. No Wi-Fi passphrase,
+/// VPN secret, hotspot password or proxy credential field
+/// exists in the model or here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkState {
+    pub settings: NetworkSettings,
+    pub mobile_data_enabled: bool,
+    pub vpn_always_on: bool,
+}
+
+impl Default for NetworkState {
+    fn default() -> Self {
+        NetworkState {
+            settings: NetworkSettings::default(),
+            mobile_data_enabled: false,
+            vpn_always_on: false,
+        }
+    }
+}
+
+impl NetworkState {
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.serialize();
+        s.push_str(&surface_lines19(&[
+            (
+                "mobile_data_enabled".into(),
+                self.mobile_data_enabled.to_string(),
+            ),
+            ("vpn_always_on".into(), self.vpn_always_on.to_string()),
+        ]));
+        s
+    }
+    pub fn parse_checked(text: &str) -> Result<NetworkState, String> {
+        let (model, extra) = split_surface19(text, "network")?;
+        // Model parse is strict: unknown/duplicate/secret keys
+        // refuse (and secret values are never echoed).
+        let settings = NetworkSettings::parse(&model).map_err(|errs| {
+            format!(
+                "network state refused: {}",
+                errs.iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?;
+        let errors = settings.validate();
+        if !errors.is_empty() {
+            return Err(format!(
+                "network state refused: {}",
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        let mut state = NetworkState {
+            settings,
+            ..NetworkState::default()
+        };
+        for (k, v) in &extra {
+            match k.as_str() {
+                "mobile_data_enabled" => state.mobile_data_enabled = bool18("network", k, v)?,
+                "vpn_always_on" => state.vpn_always_on = bool18("network", k, v)?,
+                _ => return Err(format!("network state refused: unknown key surface.{k}")),
+            }
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkAction {
+    SetWifiEnabled {
+        on: bool,
+    },
+    SetEthernetEnabled {
+        on: bool,
+    },
+    SetAirplane {
+        on: bool,
+    },
+    SetMobileData {
+        on: bool,
+    },
+    SetWifiAutoConnect {
+        on: bool,
+    },
+    SetMacRandomization {
+        mode: MacRandomization,
+    },
+    AddSavedWifi {
+        ssid: String,
+        security: WifiSecurity,
+        auto_connect: bool,
+        metered: bool,
+        hidden: bool,
+    },
+    RemoveSavedWifi {
+        ssid: String,
+    },
+    SetSavedWifiBool {
+        ssid: String,
+        which: String,
+        on: bool,
+    },
+    AddVpn {
+        id: String,
+        name: String,
+        kind: VpnKind,
+        endpoint: String,
+    },
+    RemoveVpn {
+        id: String,
+    },
+    SetDesiredVpn {
+        id: Option<String>,
+    },
+    SetVpnBool {
+        id: String,
+        which: String,
+        on: bool,
+    },
+    SetVpnAlwaysOn {
+        on: bool,
+    },
+    SetProxy {
+        mode: ProxyMode,
+        http: Option<String>,
+        https: Option<String>,
+        socks: Option<String>,
+        pac_url: Option<String>,
+    },
+    SetProxyBypass {
+        bypass: Vec<String>,
+        use_for_all: bool,
+    },
+    SetDns {
+        mode: DnsMode,
+        servers: Vec<String>,
+        search_domains: Vec<String>,
+        encrypted_url: Option<String>,
+    },
+    SetIp {
+        interface: Option<String>,
+        v4_mode: IpMode,
+        v4_address: Option<String>,
+        v4_gateway: Option<String>,
+        v6_mode: IpMode,
+        v6_address: Option<String>,
+        v6_gateway: Option<String>,
+    },
+    SetFirewall {
+        enabled: bool,
+        profile: FirewallProfile,
+        inbound: FirewallDefault,
+        outbound: FirewallDefault,
+        notify: bool,
+    },
+    SetHotspot {
+        enabled: bool,
+        ssid: String,
+        band: HotspotBand,
+        channel: Option<u16>,
+        security: WifiSecurity,
+        max_clients: u8,
+    },
+    SetDataUsage {
+        limit_bytes: Option<u64>,
+        warn_percent: u8,
+        reset_day: u8,
+    },
+    ResetDataBaseline {
+        rx_bytes: u64,
+        tx_bytes: u64,
+    },
+    SetMetered {
+        interface: Option<String>,
+        on: bool,
+    },
+}
+
+pub struct NetworkSurface {
+    roots: Option<BackendRoots>,
+    pub state: NetworkState,
+    pub load_error: Option<String>,
+}
+
+impl NetworkSurface {
+    pub fn load() -> NetworkSurface {
+        NetworkSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> NetworkSurface {
+        let (state, load_error) = match load_module_state(
+            &roots,
+            "network",
+            NetworkState::parse_checked,
+            NetworkState::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (NetworkState::default(), Some(e)),
+        };
+        NetworkSurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> NetworkSurface {
+        NetworkSurface {
+            roots: None,
+            state: NetworkState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = NetworkSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        self.state_rows_with_snapshot(&crate::settings_network::snapshot())
+    }
+    pub fn state_rows_with_snapshot(&self, snapshot: &NetworkSnapshot) -> Vec<String> {
+        let st = &self.state;
+        let s = &st.settings;
+        let count = |kind: crate::settings_network::InterfaceKind| {
+            snapshot
+                .interfaces
+                .iter()
+                .filter(|i| i.kind == kind)
+                .count()
+        };
+        let usage = snapshot.data_usage.since_baseline(
+            s.data_usage.baseline_rx_bytes,
+            s.data_usage.baseline_tx_bytes,
+        );
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("wifi_enabled:{}", s.wifi_enabled),
+            format!("ethernet_enabled:{}", s.ethernet_enabled),
+            format!("airplane_mode:{}", s.airplane_mode),
+            format!("mobile_data:{}", st.mobile_data_enabled),
+            format!("interfaces:{}", snapshot.interfaces.len()),
+            format!(
+                "wifi_interfaces:{}",
+                count(crate::settings_network::InterfaceKind::Wifi)
+            ),
+            format!(
+                "ethernet_interfaces:{}",
+                count(crate::settings_network::InterfaceKind::Ethernet)
+            ),
+            format!(
+                "vpn_interfaces:{}",
+                count(crate::settings_network::InterfaceKind::Vpn)
+            ),
+            format!(
+                "cellular_interfaces:{}",
+                count(crate::settings_network::InterfaceKind::Cellular)
+            ),
+            format!(
+                "connectivity:{} interface(s) up (reachability not probed)",
+                snapshot
+                    .interfaces
+                    .iter()
+                    .filter(|i| i.state == crate::settings_network::LinkState::Up)
+                    .count()
+            ),
+            format!("saved_wifi:{}", s.saved_wifi.len()),
+            format!("wifi_auto_connect:{}", s.wifi_auto_connect),
+            format!("mac_randomization:{}", s.mac_randomization.as_str()),
+            format!("vpn_profiles:{}", s.vpn_profiles.len()),
+            format!("desired_vpn:{}", s.desired_vpn.as_deref().unwrap_or("none")),
+            format!("vpn_always_on:{}", st.vpn_always_on),
+            format!("proxy_mode:{}", s.proxy.mode.as_str()),
+            format!("dns_mode:{}", s.dns.mode.as_str()),
+            format!("firewall_enabled:{}", s.firewall.enabled),
+            format!("firewall_profile:{}", s.firewall.profile.as_str()),
+            format!("hotspot_enabled:{}", s.hotspot.enabled),
+            format!(
+                "data_limit:{}",
+                s.data_usage
+                    .limit_bytes
+                    .map(human_bytes)
+                    .unwrap_or_else(|| "none".into())
+            ),
+            format!("data_used:{}", human_bytes(usage.total())),
+            format!(
+                "data_percent:{}",
+                usage
+                    .percent_of(s.data_usage.limit_bytes)
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "none".into())
+            ),
+            format!("metered_default:{}", s.metered_default),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for w in &s.saved_wifi {
+            out.push(format!(
+                "saved_network:{}:{}:auto={}:metered={}:hidden={}",
+                w.ssid,
+                w.security.as_str(),
+                w.auto_connect,
+                w.metered,
+                w.hidden
+            ));
+        }
+        for v in &s.vpn_profiles {
+            out.push(format!(
+                "vpn_profile:{}:{}:{}:auto={}:kill-switch={}",
+                v.id,
+                v.kind.as_str(),
+                v.endpoint,
+                v.auto_connect,
+                v.kill_switch
+            ));
+        }
+        for iface in &snapshot.interfaces {
+            // Name/kind/link only: no addresses or MACs in rows.
+            out.push(format!(
+                "interface:{}:{}:{}",
+                iface.name,
+                iface.kind.as_str(),
+                iface.state.as_str()
+            ));
+        }
+        out.push(
+            "backend:stored preference plus read-only interface inventory; NetworkManager/wpa_supplicant host leg connects, disconnects and broadcasts, nothing is connected from here and no password is stored or shown"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only connection plans; nothing connects here.
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "scan-wifi" => {
+                out.push("plan_scan:the NetworkManager/wpa_supplicant host leg would list nearby networks; no scan ran here".into());
+                out.push("execution:preview only".into());
+            }
+            "connect-wifi" => {
+                if self.state.settings.saved_wifi.iter().any(|w| w.ssid == arg) {
+                    out.push(format!(
+                        "plan_connect:{arg} is a known network; the host leg would connect with the keyring-held credential (never shown here)"
+                    ));
+                    out.push("execution:preview only; nothing connected".into());
+                } else {
+                    out.push(format!(
+                        "plan_refused:{arg:?} is not a known network; joining a new network needs the confirmed user in Settings (no password is collected here)"
+                    ));
+                }
+            }
+            "disconnect" => {
+                out.push("plan_disconnect:the host leg would disconnect the active connection with user confirmation".into());
+                out.push("execution:preview only; nothing disconnected".into());
+            }
+            "vpn-connect" => {
+                if self.state.settings.vpn_profiles.iter().any(|v| v.id == arg) {
+                    out.push(format!(
+                        "plan_vpn:{arg} would connect through the NetworkManager host leg; credentials stay in the keyring"
+                    ));
+                    out.push("execution:preview only; nothing connected".into());
+                } else {
+                    out.push(format!("plan_refused:VPN profile {arg:?} is not stored"));
+                }
+            }
+            "hotspot-start" => {
+                out.push("plan_hotspot:the host leg would broadcast the stored hotspot (its password is transient and host-only)".into());
+                out.push("execution:preview only; nothing broadcast".into());
+            }
+            "adapter" => {
+                out.push(format!(
+                    "plan_adapter:{arg} properties are read-only inventory in the state rows; changing adapter settings needs the host leg"
+                ));
+                out.push("execution:preview only".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown network plan {other:?}; use scan-wifi, connect-wifi, disconnect, vpn-connect, hotspot-start or adapter"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: NetworkAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("network write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            NetworkAction::SetWifiEnabled { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("network", "Wi-Fi enable"));
+                }
+                next.settings.wifi_enabled = *on;
+                Ok(format!("Wi-Fi enabled stored: {on} (radio host leg owed)"))
+            }
+            NetworkAction::SetEthernetEnabled { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("network", "ethernet enable"));
+                }
+                next.settings.ethernet_enabled = *on;
+                Ok(format!("ethernet enabled stored: {on}"))
+            }
+            NetworkAction::SetAirplane { on } => {
+                if !*on && next.settings.airplane_mode && !allow_loosen {
+                    return Err(refuse_loosen("network", "airplane mode off"));
+                }
+                next.settings.airplane_mode = *on;
+                if *on {
+                    // Model rule: airplane wins over Wi-Fi and
+                    // hotspot; turning it on stores them off.
+                    next.settings.wifi_enabled = false;
+                    next.settings.hotspot.enabled = false;
+                    next.mobile_data_enabled = false;
+                }
+                Ok(format!("airplane mode stored: {on} (radio host leg owed)"))
+            }
+            NetworkAction::SetMobileData { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("network", "mobile data enable"));
+                }
+                next.mobile_data_enabled = *on;
+                Ok(format!("mobile data stored: {on} (modem host leg owed)"))
+            }
+            NetworkAction::SetWifiAutoConnect { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("network", "Wi-Fi auto-connect on"));
+                }
+                next.settings.wifi_auto_connect = *on;
+                Ok(format!("Wi-Fi auto-connect stored: {on}"))
+            }
+            NetworkAction::SetMacRandomization { mode } => {
+                if *mode == MacRandomization::Off && !allow_loosen {
+                    return Err(refuse_loosen("network", "MAC randomization off"));
+                }
+                next.settings.mac_randomization = *mode;
+                Ok(format!("MAC randomization stored: {}", mode.as_str()))
+            }
+            NetworkAction::AddSavedWifi {
+                ssid,
+                security,
+                auto_connect,
+                metered,
+                hidden,
+            } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("network", "known network add"));
+                }
+                if !valid_ssid(ssid) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "SSID {ssid:?} refused: not a valid network name"
+                    )));
+                }
+                if next.settings.saved_wifi.iter().any(|w| w.ssid == *ssid) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "known network {ssid:?} refused: already stored"
+                    )));
+                }
+                if next.settings.saved_wifi.len() >= 64 {
+                    return Err(SurfaceOutcome::refused(
+                        "known network refused: list bound is 64",
+                    ));
+                }
+                next.settings.saved_wifi.push(SavedWifi {
+                    ssid: ssid.clone(),
+                    security: *security,
+                    auto_connect: *auto_connect,
+                    metered: *metered,
+                    hidden: *hidden,
+                });
+                Ok(format!(
+                    "known network stored: {ssid} {} (no password stored or shown)",
+                    security.as_str()
+                ))
+            }
+            NetworkAction::RemoveSavedWifi { ssid } => {
+                let before = next.settings.saved_wifi.len();
+                next.settings.saved_wifi.retain(|w| w.ssid != *ssid);
+                if next.settings.saved_wifi.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "known network {ssid:?} refused: not stored"
+                    )));
+                }
+                Ok(format!(
+                    "known network forgotten stored: {ssid} (host forget leg owed)"
+                ))
+            }
+            NetworkAction::SetSavedWifiBool { ssid, which, on } => {
+                if *on && which == "auto-connect" && !allow_loosen {
+                    return Err(refuse_loosen("network", "known network auto-connect on"));
+                }
+                if !*on && which == "metered" && !allow_loosen {
+                    return Err(refuse_loosen("network", "known network metered off"));
+                }
+                let Some(w) = next
+                    .settings
+                    .saved_wifi
+                    .iter_mut()
+                    .find(|w| w.ssid == *ssid)
+                else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "known network {ssid:?} refused: not stored"
+                    )));
+                };
+                match which.as_str() {
+                    "auto-connect" => w.auto_connect = *on,
+                    "metered" => w.metered = *on,
+                    "hidden" => w.hidden = *on,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "known network toggle {other:?} refused: use auto-connect, metered or hidden"
+                        )))
+                    }
+                }
+                Ok(format!("known network {ssid} {which} stored: {on}"))
+            }
+            NetworkAction::AddVpn {
+                id,
+                name,
+                kind,
+                endpoint,
+            } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("network", "VPN profile add"));
+                }
+                if !valid_token(id, 64) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "VPN id {id:?} refused: not a plain profile id"
+                    )));
+                }
+                if !valid_host_port(endpoint) && !valid_hostname(endpoint) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "VPN endpoint {endpoint:?} refused: use host or host:port with no credentials"
+                    )));
+                }
+                if next.settings.vpn_profiles.iter().any(|v| v.id == *id) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "VPN profile {id:?} refused: already stored"
+                    )));
+                }
+                if next.settings.vpn_profiles.len() >= 32 {
+                    return Err(SurfaceOutcome::refused(
+                        "VPN profile refused: list bound is 32",
+                    ));
+                }
+                next.settings.vpn_profiles.push(VpnProfile {
+                    id: id.clone(),
+                    name: clean18("network", "VPN name", name, 64)
+                        .map_err(SurfaceOutcome::refused)?,
+                    kind: *kind,
+                    endpoint: endpoint.clone(),
+                    auto_connect: false,
+                    kill_switch: false,
+                    split_tunnel: false,
+                });
+                Ok(format!(
+                    "VPN profile stored: {id} {} {endpoint} (no credential stored)",
+                    kind.as_str()
+                ))
+            }
+            NetworkAction::RemoveVpn { id } => {
+                let before = next.settings.vpn_profiles.len();
+                next.settings.vpn_profiles.retain(|v| v.id != *id);
+                if next.settings.vpn_profiles.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "VPN profile {id:?} refused: not stored"
+                    )));
+                }
+                if next.settings.desired_vpn.as_deref() == Some(id.as_str()) {
+                    next.settings.desired_vpn = None;
+                }
+                Ok(format!("VPN profile removed stored: {id}"))
+            }
+            NetworkAction::SetDesiredVpn { id } => {
+                if let Some(id) = id {
+                    if !allow_loosen {
+                        return Err(refuse_loosen("network", "VPN desired set"));
+                    }
+                    if !next.settings.vpn_profiles.iter().any(|v| v.id == *id) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "desired VPN {id:?} refused: not a stored profile"
+                        )));
+                    }
+                }
+                next.settings.desired_vpn = id.clone();
+                Ok(format!(
+                    "desired VPN stored: {} (connecting is a host-leg plan)",
+                    id.as_deref().unwrap_or("none")
+                ))
+            }
+            NetworkAction::SetVpnBool { id, which, on } => {
+                let loosen = match which.as_str() {
+                    "auto-connect" | "split-tunnel" => *on,
+                    "kill-switch" => !*on,
+                    _ => false,
+                };
+                if loosen && !allow_loosen {
+                    return Err(refuse_loosen("network", "VPN exposure loosen"));
+                }
+                let Some(v) = next.settings.vpn_profiles.iter_mut().find(|v| v.id == *id) else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "VPN profile {id:?} refused: not stored"
+                    )));
+                };
+                match which.as_str() {
+                    "auto-connect" => v.auto_connect = *on,
+                    "kill-switch" => v.kill_switch = *on,
+                    "split-tunnel" => v.split_tunnel = *on,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "VPN toggle {other:?} refused: use auto-connect, kill-switch or split-tunnel"
+                        )))
+                    }
+                }
+                Ok(format!("VPN {id} {which} stored: {on}"))
+            }
+            NetworkAction::SetVpnAlwaysOn { on } => {
+                if !*on && next.vpn_always_on && !allow_loosen {
+                    return Err(refuse_loosen("network", "VPN always-on off"));
+                }
+                next.vpn_always_on = *on;
+                Ok(format!("VPN always-on stored: {on}"))
+            }
+            NetworkAction::SetProxy {
+                mode,
+                http,
+                https,
+                socks,
+                pac_url,
+            } => {
+                if *mode != ProxyMode::Off && !allow_loosen {
+                    return Err(refuse_loosen("network", "proxy enable"));
+                }
+                for (label, value) in [("http", http), ("https", https), ("socks", socks)] {
+                    if let Some(value) = value {
+                        if !valid_host_port(value) {
+                            return Err(SurfaceOutcome::refused(format!(
+                                "proxy {label} {value:?} refused: use host:port with no credentials"
+                            )));
+                        }
+                    }
+                }
+                if let Some(url) = pac_url {
+                    if !valid_http_url(url) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "proxy script {url:?} refused: use an http(s) URL with no credentials"
+                        )));
+                    }
+                }
+                next.settings.proxy.mode = *mode;
+                next.settings.proxy.http = http.clone();
+                next.settings.proxy.https = https.clone();
+                next.settings.proxy.socks = socks.clone();
+                next.settings.proxy.pac_url = pac_url.clone();
+                Ok(format!(
+                    "proxy stored: {} (host leg applies it)",
+                    mode.as_str()
+                ))
+            }
+            NetworkAction::SetProxyBypass {
+                bypass,
+                use_for_all,
+            } => {
+                if bypass.len() > 32 || bypass.iter().any(|b| b.is_empty() || b.len() > 128) {
+                    return Err(SurfaceOutcome::refused(
+                        "proxy bypass refused: at most 32 entries of 1..=128 characters",
+                    ));
+                }
+                next.settings.proxy.bypass = bypass.clone();
+                next.settings.proxy.use_for_all = *use_for_all;
+                Ok(format!("proxy bypass stored: {} entries", bypass.len()))
+            }
+            NetworkAction::SetDns {
+                mode,
+                servers,
+                search_domains,
+                encrypted_url,
+            } => {
+                if *mode != DnsMode::Auto && !allow_loosen {
+                    return Err(refuse_loosen("network", "DNS change"));
+                }
+                if servers.len() > 8 || search_domains.len() > 8 {
+                    return Err(SurfaceOutcome::refused(
+                        "DNS refused: at most 8 servers and 8 search domains",
+                    ));
+                }
+                if let Some(url) = encrypted_url {
+                    if !valid_http_url(url) || !url.starts_with("https://") {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "encrypted DNS {url:?} refused: use an https URL with no credentials"
+                        )));
+                    }
+                }
+                next.settings.dns.mode = *mode;
+                next.settings.dns.servers = servers.clone();
+                next.settings.dns.search_domains = search_domains.clone();
+                next.settings.dns.encrypted_url = encrypted_url.clone();
+                Ok(format!(
+                    "DNS stored: {} (host leg applies it)",
+                    mode.as_str()
+                ))
+            }
+            NetworkAction::SetIp {
+                interface,
+                v4_mode,
+                v4_address,
+                v4_gateway,
+                v6_mode,
+                v6_address,
+                v6_gateway,
+            } => {
+                let dhcp = *v4_mode == IpMode::Dhcp && *v6_mode == IpMode::Dhcp;
+                if !dhcp && !allow_loosen {
+                    return Err(refuse_loosen("network", "IP configuration change"));
+                }
+                if let Some(iface) = interface {
+                    if !valid_interface_name(iface) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "interface {iface:?} refused: not a plain interface name"
+                        )));
+                    }
+                }
+                next.settings.ip.interface = interface.clone();
+                next.settings.ip.v4_mode = *v4_mode;
+                next.settings.ip.v4_address = v4_address.clone();
+                next.settings.ip.v4_gateway = v4_gateway.clone();
+                next.settings.ip.v6_mode = *v6_mode;
+                next.settings.ip.v6_address = v6_address.clone();
+                next.settings.ip.v6_gateway = v6_gateway.clone();
+                Ok("IP configuration stored (host leg applies it)".into())
+            }
+            NetworkAction::SetFirewall {
+                enabled,
+                profile,
+                inbound,
+                outbound,
+                notify,
+            } => {
+                let loosen = (!*enabled && next.settings.firewall.enabled)
+                    || (*inbound == FirewallDefault::Allow
+                        && next.settings.firewall.inbound_default == FirewallDefault::Deny)
+                    || (*profile != FirewallProfile::Public
+                        && next.settings.firewall.profile == FirewallProfile::Public);
+                if loosen && !allow_loosen {
+                    return Err(refuse_loosen("network", "firewall weaken"));
+                }
+                next.settings.firewall.enabled = *enabled;
+                next.settings.firewall.profile = *profile;
+                next.settings.firewall.inbound_default = *inbound;
+                next.settings.firewall.outbound_default = *outbound;
+                next.settings.firewall.notify_blocked = *notify;
+                Ok(format!(
+                    "firewall stored: enabled={enabled} profile={} inbound={} (enforcement host leg owed)",
+                    profile.as_str(),
+                    inbound.as_str()
+                ))
+            }
+            NetworkAction::SetHotspot {
+                enabled,
+                ssid,
+                band,
+                channel,
+                security,
+                max_clients,
+            } => {
+                if *enabled && !allow_loosen {
+                    return Err(refuse_loosen("network", "hotspot enable"));
+                }
+                if !valid_ssid(ssid) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "hotspot name {ssid:?} refused: not a valid network name"
+                    )));
+                }
+                if !(1..=32).contains(max_clients) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "hotspot clients {max_clients} refused: bound is 1..=32 (never clamped)"
+                    )));
+                }
+                next.settings.hotspot.enabled = *enabled;
+                next.settings.hotspot.ssid = ssid.clone();
+                next.settings.hotspot.band = *band;
+                next.settings.hotspot.channel = *channel;
+                next.settings.hotspot.security = *security;
+                next.settings.hotspot.max_clients = *max_clients;
+                Ok(format!(
+                    "hotspot stored: enabled={enabled} {ssid} {} (broadcast is a host-leg plan; no password stored)",
+                    security.as_str()
+                ))
+            }
+            NetworkAction::SetDataUsage {
+                limit_bytes,
+                warn_percent,
+                reset_day,
+            } => {
+                if !(1..=100).contains(warn_percent) || !(1..=28).contains(reset_day) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "data usage warn {warn_percent}% reset day {reset_day} refused: bounds are 1..=100 and 1..=28 (never clamped)"
+                    )));
+                }
+                let loosen = match (next.settings.data_usage.limit_bytes, limit_bytes) {
+                    (Some(_), None) => true,
+                    (Some(old), Some(new)) => *new > old,
+                    _ => false,
+                };
+                if loosen && !allow_loosen {
+                    return Err(refuse_loosen("network", "data limit raise"));
+                }
+                next.settings.data_usage.limit_bytes = *limit_bytes;
+                next.settings.data_usage.warn_percent = *warn_percent;
+                next.settings.data_usage.reset_day = *reset_day;
+                Ok(format!(
+                    "data usage stored: limit {} warn {warn_percent}% reset day {reset_day}",
+                    limit_bytes
+                        .map(human_bytes)
+                        .unwrap_or_else(|| "none".into())
+                ))
+            }
+            NetworkAction::ResetDataBaseline { rx_bytes, tx_bytes } => {
+                next.settings.data_usage.baseline_rx_bytes = *rx_bytes;
+                next.settings.data_usage.baseline_tx_bytes = *tx_bytes;
+                Ok("data usage baseline reset stored".into())
+            }
+            NetworkAction::SetMetered { interface, on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("network", "metered off"));
+                }
+                match interface {
+                    None => next.settings.metered_default = *on,
+                    Some(iface) => {
+                        if !valid_interface_name(iface) {
+                            return Err(SurfaceOutcome::refused(format!(
+                                "interface {iface:?} refused: not a plain interface name"
+                            )));
+                        }
+                        next.settings.metered_interfaces.retain(|i| i != iface);
+                        if *on {
+                            next.settings.metered_interfaces.push(iface.clone());
+                            next.settings.metered_interfaces.sort();
+                        }
+                    }
+                }
+                Ok(format!(
+                    "metered stored: {} {on}",
+                    interface.as_deref().unwrap_or("default")
+                ))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        next.settings.normalize();
+        let errors = next.settings.validate();
+        if !errors.is_empty() {
+            return SurfaceOutcome::refused(format!(
+                "network write refused: {}",
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        let text = next.to_text();
+        if let Err(e) = NetworkState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("network write refused: {e}"));
+        }
+        commit18(
+            &self.roots,
+            "network",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "NetworkManager/wpa_supplicant host leg owed (nothing was connected or broadcast)",
+        )
+    }
+}
+
+// ---- Time & language ----
+
+/// The one shared time/language state: the model settings plus
+/// additional clocks (label + named timezone, max 4) and the
+/// typing-suggestions toggle. Precise location is never
+/// stored; timezones come from the named zone list only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimeLanguageState {
+    pub settings: TimeLanguageSettings,
+    pub additional_clocks: Vec<(String, String)>,
+    pub typing_suggestions: bool,
+}
+
+impl Default for TimeLanguageState {
+    fn default() -> Self {
+        TimeLanguageState {
+            settings: TimeLanguageSettings::default(),
+            additional_clocks: Vec::new(),
+            typing_suggestions: false,
+        }
+    }
+}
+
+impl TimeLanguageState {
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.to_text();
+        let mut extra: Vec<(String, String)> = vec![(
+            "typing_suggestions".into(),
+            self.typing_suggestions.to_string(),
+        )];
+        for (i, (label, tz)) in self.additional_clocks.iter().enumerate() {
+            extra.push((format!("clock.{i}"), format!("{}|{}", esc18(label), tz)));
+        }
+        s.push_str(&surface_lines19(&extra));
+        s
+    }
+    pub fn parse_checked(text: &str) -> Result<TimeLanguageState, String> {
+        let (model, extra) = split_surface19(text, "time-language")?;
+        // Strictness over the lenient model parser: unknown and
+        // duplicate keys refuse (agent.permission.* keys repeat
+        // by design in the model text), parse errors refuse,
+        // and validation must pass with no clamping.
+        let known: Vec<String> = TimeLanguageSettings::default()
+            .to_text()
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim().to_string()))
+            .collect();
+        let mut seen: Vec<String> = Vec::new();
+        for line in model.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, _)) = line.split_once('=') else {
+                return Err(format!(
+                    "time-language state refused: malformed line {line:?}"
+                ));
+            };
+            let k = k.trim().to_string();
+            if !known.contains(&k) && !k.starts_with("agent.permission.") {
+                return Err(format!("time-language state refused: unknown key {k:?}"));
+            }
+            if seen.contains(&k) {
+                return Err(format!("time-language state refused: duplicate key {k:?}"));
+            }
+            seen.push(k);
+        }
+        let (settings, errors) = TimeLanguageSettings::parse_with_errors(&model);
+        if !errors.is_empty() {
+            return Err(format!("time-language state refused: {errors:?}"));
+        }
+        let errors = settings.validate();
+        if !errors.is_empty() {
+            return Err(format!("time-language state refused: {errors:?}"));
+        }
+        let mut state = TimeLanguageState {
+            settings,
+            ..TimeLanguageState::default()
+        };
+        for (k, v) in &extra {
+            match k.as_str() {
+                "typing_suggestions" => state.typing_suggestions = bool18("time-language", k, v)?,
+                _ if k.starts_with("clock.") => {
+                    let f: Vec<&str> = v.split('|').collect();
+                    if f.len() != 2 || !valid_timezone(f[1]) {
+                        return Err(format!(
+                            "time-language state refused: bad additional clock {v:?} (named timezone required)"
+                        ));
+                    }
+                    state.additional_clocks.push((
+                        clean18("time-language", "clock label", &unesc18(f[0])?, 48)?,
+                        f[1].to_string(),
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "time-language state refused: unknown key surface.{k}"
+                    ))
+                }
+            }
+        }
+        if state.additional_clocks.len() > 4 {
+            return Err("time-language state refused: additional clocks bound is 4".into());
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimeLanguageAction {
+    SetTimezone {
+        tz: String,
+    },
+    SetAutoTimezone {
+        on: bool,
+    },
+    SetSync {
+        mode: ClockSync,
+    },
+    SetNtpServers {
+        servers: Vec<String>,
+    },
+    SetSyncInterval {
+        mins: u32,
+        drift_warn_secs: u32,
+    },
+    SetManualDateTime {
+        text: Option<String>,
+    },
+    SetHourCycle {
+        cycle: HourCycle,
+    },
+    SetDateFormat {
+        format: DateFormat,
+    },
+    SetFirstWeekday {
+        day: TlWeekday,
+    },
+    SetTimeBool {
+        which: String,
+        on: bool,
+    },
+    SetRegion {
+        country: String,
+        format_locale: Locale,
+        currency: String,
+        units: MeasurementUnits,
+        temperature: TemperatureUnit,
+        paper: PaperSize,
+    },
+    AddLanguage {
+        locale: Locale,
+    },
+    RemoveLanguage {
+        locale: Locale,
+    },
+    SetDisplayLanguage {
+        locale: Locale,
+    },
+    MoveLanguage {
+        locale: Locale,
+        delta: i32,
+    },
+    SetApplyToLogin {
+        on: bool,
+    },
+    AddKeyboardLayout {
+        id: String,
+    },
+    RemoveKeyboardLayout {
+        id: String,
+    },
+    SetActiveLayout {
+        id: String,
+    },
+    SetKeyboardBool {
+        which: String,
+        on: bool,
+    },
+    SetSwitchShortcut {
+        shortcut: LayoutSwitchShortcut,
+    },
+    SetIme {
+        engine: ImeEngine,
+        page_size: u8,
+    },
+    SetRepeat {
+        delay_ms: u32,
+        rate_per_sec: u32,
+    },
+    SetSpeechBool {
+        which: String,
+        on: bool,
+    },
+    SetTts {
+        locale: Locale,
+        voice: String,
+        rate: u16,
+        pitch: u16,
+        volume: u8,
+    },
+    SetDictation {
+        locale: Locale,
+        shortcut: String,
+    },
+    SetTypingSuggestions {
+        on: bool,
+    },
+    AddClock {
+        label: String,
+        tz: String,
+    },
+    RemoveClock {
+        label: String,
+    },
+}
+
+pub struct TimeLanguageSurface {
+    roots: Option<BackendRoots>,
+    pub state: TimeLanguageState,
+    pub load_error: Option<String>,
+}
+
+impl TimeLanguageSurface {
+    pub fn load() -> TimeLanguageSurface {
+        TimeLanguageSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> TimeLanguageSurface {
+        let (state, load_error) = match load_module_state(
+            &roots,
+            "time_language",
+            TimeLanguageState::parse_checked,
+            TimeLanguageState::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (TimeLanguageState::default(), Some(e)),
+        };
+        TimeLanguageSurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> TimeLanguageSurface {
+        TimeLanguageSurface {
+            roots: None,
+            state: TimeLanguageState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = TimeLanguageSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        self.state_rows_at(0)
+    }
+    pub fn state_rows_at(&self, now_unix: i64) -> Vec<String> {
+        let st = &self.state;
+        let s = &st.settings;
+        let offset = crate::settings_time_language::timezone_offset_min(&s.time.timezone)
+            .unwrap_or(0) as i64
+            * 60;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("timezone:{}", s.time.timezone),
+            format!("auto_timezone:{}", s.time.auto_timezone),
+            format!("sync:{}", s.time.sync.as_str()),
+            format!("hour_cycle:{}", s.time.hour_cycle.as_str()),
+            format!("date_format:{}", s.time.date_format.as_str()),
+            format!("first_weekday:{}", s.time.first_weekday.as_str()),
+            format!(
+                "time_preview:{}",
+                if now_unix > 0 {
+                    format_time(now_unix, offset, s.time.hour_cycle, s.time.show_seconds)
+                } else {
+                    "unavailable".into()
+                }
+            ),
+            format!(
+                "date_preview:{}",
+                if now_unix > 0 {
+                    format_date(
+                        now_unix,
+                        offset,
+                        s.language.display_language(),
+                        s.time.date_format,
+                        s.time.show_weekday,
+                    )
+                } else {
+                    "unavailable".into()
+                }
+            ),
+            format!("region:{}", s.region.country),
+            format!("format_locale:{}", s.region.format_locale.code()),
+            format!("currency:{}", s.region.currency),
+            format!("number_preview:{}", s.region.format_number(1234.56)),
+            format!("currency_preview:{}", s.region.format_currency(1234.56)),
+            format!("display_language:{}", s.language.display_language().code()),
+            format!(
+                "languages:{}",
+                s.language
+                    .preferred
+                    .iter()
+                    .map(|l| l.code())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!("keyboard_layouts:{}", s.keyboard.layouts.join(",")),
+            format!(
+                "active_layout:{}",
+                s.keyboard
+                    .layouts
+                    .get(s.keyboard.active_layout)
+                    .cloned()
+                    .unwrap_or_default()
+            ),
+            format!("switch_shortcut:{}", s.keyboard.switch_shortcut.as_str()),
+            format!("autocorrect:{}", s.keyboard.autocorrect),
+            format!("typing_suggestions:{}", st.typing_suggestions),
+            format!("dictation:{}", s.speech.dictation_enabled),
+            format!("dictation_offline_only:{}", s.speech.offline_only),
+            format!("tts:{}", s.speech.tts_enabled),
+            format!("additional_clocks:{}", st.additional_clocks.len()),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for (label, tz) in &st.additional_clocks {
+            let off =
+                crate::settings_time_language::timezone_offset_min(tz).unwrap_or(0) as i64 * 60;
+            out.push(format!(
+                "clock:{label}:{tz}:{}",
+                if now_unix > 0 {
+                    format_time(now_unix, off, s.time.hour_cycle, false)
+                } else {
+                    "unavailable".into()
+                }
+            ));
+        }
+        out.push(
+            "backend:stored preference; timedate/locale/keyboard host legs set the clock, timezone, formats and layouts, precise location is never stored"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only clock/language plans.
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "sync-now" => {
+                out.push("plan_sync:the timedate/NTP host leg would sync the clock with user confirmation".into());
+                out.push("execution:preview only; the clock was not set".into());
+            }
+            "set-time" => {
+                out.push(format!(
+                    "plan_refused:setting the clock to {arg:?} needs the confirmed user and the timedate host leg; nothing was set"
+                ));
+            }
+            "install-language" => {
+                out.push(format!(
+                    "plan_language:{arg} would be installed by the locale host leg; stored preference only here"
+                ));
+                out.push("execution:preview only; nothing downloaded".into());
+            }
+            "download-voice" => {
+                out.push(format!(
+                    "plan_voice:{arg} would be fetched by the speech host leg; no download ran here"
+                ));
+                out.push("execution:preview only".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown time-language plan {other:?}; use sync-now, set-time, install-language or download-voice"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: TimeLanguageAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("time-language write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            TimeLanguageAction::SetTimezone { tz } => {
+                if !valid_timezone(tz) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "timezone {tz:?} refused: use a named zone from the timezone list (precise location is never stored)"
+                    )));
+                }
+                next.settings.time.timezone = tz.clone();
+                next.settings.time.auto_timezone = false;
+                Ok(format!("timezone stored: {tz} (timedate host leg owed)"))
+            }
+            TimeLanguageAction::SetAutoTimezone { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("time-language", "automatic timezone on"));
+                }
+                next.settings.time.auto_timezone = *on;
+                Ok(format!(
+                    "automatic timezone stored: {on} (named zone only; precise location is never stored)"
+                ))
+            }
+            TimeLanguageAction::SetSync { mode } => {
+                if *mode != ClockSync::Automatic && !allow_loosen {
+                    return Err(refuse_loosen("time-language", "clock sync weaken"));
+                }
+                next.settings.time.sync = *mode;
+                Ok(format!("clock sync stored: {}", mode.as_str()))
+            }
+            TimeLanguageAction::SetNtpServers { servers } => {
+                if servers.is_empty() || servers.len() > 8 {
+                    return Err(SurfaceOutcome::refused(
+                        "NTP servers refused: bound is 1..=8 servers",
+                    ));
+                }
+                for server in servers {
+                    if !valid_hostname(server) {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "NTP server {server:?} refused: not a plain hostname"
+                        )));
+                    }
+                }
+                next.settings.time.ntp_servers = servers.clone();
+                Ok(format!("NTP servers stored: {}", servers.join(",")))
+            }
+            TimeLanguageAction::SetSyncInterval {
+                mins,
+                drift_warn_secs,
+            } => {
+                if !(5..=10_080).contains(mins) || *drift_warn_secs > 86_400 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "sync interval {mins}m drift {drift_warn_secs}s refused: bounds are 5..=10080 and 0..=86400 (never clamped)"
+                    )));
+                }
+                next.settings.time.sync_interval_min = *mins;
+                next.settings.time.drift_warn_secs = *drift_warn_secs;
+                Ok(format!(
+                    "sync interval stored: {mins}m drift warn {drift_warn_secs}s"
+                ))
+            }
+            TimeLanguageAction::SetManualDateTime { text } => {
+                if text.is_some() && !allow_loosen {
+                    return Err(refuse_loosen("time-language", "manual date/time set"));
+                }
+                next.settings.time.manual_datetime = match text {
+                    Some(text) => Some(ManualDateTime::from_text(text).ok_or_else(|| {
+                        SurfaceOutcome::refused(format!(
+                            "manual date/time {text:?} refused: use YYYY-MM-DDTHH:MM:SS"
+                        ))
+                    })?),
+                    None => None,
+                };
+                Ok(format!(
+                    "manual date/time stored: {} (setting the clock is a host-leg plan)",
+                    text.as_deref().unwrap_or("none")
+                ))
+            }
+            TimeLanguageAction::SetHourCycle { cycle } => {
+                next.settings.time.hour_cycle = *cycle;
+                Ok(format!("hour cycle stored: {}", cycle.as_str()))
+            }
+            TimeLanguageAction::SetDateFormat { format } => {
+                next.settings.time.date_format = *format;
+                Ok(format!(
+                    "date format stored: {} ({})",
+                    format.as_str(),
+                    format.example()
+                ))
+            }
+            TimeLanguageAction::SetFirstWeekday { day } => {
+                next.settings.time.first_weekday = *day;
+                Ok(format!("first day of week stored: {}", day.as_str()))
+            }
+            TimeLanguageAction::SetTimeBool { which, on } => {
+                match which.as_str() {
+                    "seconds" => next.settings.time.show_seconds = *on,
+                    "weekday" => next.settings.time.show_weekday = *on,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "time toggle {other:?} refused: use seconds or weekday"
+                        )))
+                    }
+                }
+                Ok(format!("time {which} stored: {on}"))
+            }
+            TimeLanguageAction::SetRegion {
+                country,
+                format_locale,
+                currency,
+                units,
+                temperature,
+                paper,
+            } => {
+                if region_info(country).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "region {country:?} refused: not a known region code"
+                    )));
+                }
+                if !valid_currency(currency) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "currency {currency:?} refused: not a known currency code"
+                    )));
+                }
+                next.settings.region.country = country.clone();
+                next.settings.region.format_locale = *format_locale;
+                next.settings.region.currency = currency.clone();
+                next.settings.region.units = *units;
+                next.settings.region.temperature = *temperature;
+                next.settings.region.paper = *paper;
+                Ok(format!(
+                    "region stored: {country} {} {currency} (number preview {})",
+                    format_locale.code(),
+                    next.settings.region.format_number(1234.56)
+                ))
+            }
+            TimeLanguageAction::AddLanguage { locale } => {
+                if !next.settings.language.add(*locale) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "language {} refused: already listed or list full",
+                        locale.code()
+                    )));
+                }
+                Ok(format!("language added stored: {}", locale.code()))
+            }
+            TimeLanguageAction::RemoveLanguage { locale } => {
+                if !next.settings.language.remove(*locale) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "language {} refused: display/last language cannot be removed",
+                        locale.code()
+                    )));
+                }
+                Ok(format!("language removed stored: {}", locale.code()))
+            }
+            TimeLanguageAction::SetDisplayLanguage { locale } => {
+                next.settings.language.set_display_language(*locale);
+                Ok(format!("display language stored: {}", locale.code()))
+            }
+            TimeLanguageAction::MoveLanguage { locale, delta } => {
+                if !(-8..=8).contains(delta) || *delta == 0 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "language move {delta} refused: bound is -8..=8 excluding 0 (never clamped)"
+                    )));
+                }
+                if !next.settings.language.move_language(*locale, *delta) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "language {} refused: cannot move from its position",
+                        locale.code()
+                    )));
+                }
+                Ok(format!(
+                    "language order stored: {} moved {delta}",
+                    locale.code()
+                ))
+            }
+            TimeLanguageAction::SetApplyToLogin { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("time-language", "apply language to login on"));
+                }
+                next.settings.language.apply_to_login = *on;
+                Ok(format!("apply language to login stored: {on}"))
+            }
+            TimeLanguageAction::AddKeyboardLayout { id } => {
+                if keyboard_layout(id).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "keyboard layout {id:?} refused: not a known layout"
+                    )));
+                }
+                if next.settings.keyboard.layouts.iter().any(|l| l == id) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "keyboard layout {id:?} refused: already listed"
+                    )));
+                }
+                if next.settings.keyboard.layouts.len() >= 8 {
+                    return Err(SurfaceOutcome::refused(
+                        "keyboard layout refused: list bound is 8",
+                    ));
+                }
+                next.settings.keyboard.layouts.push(id.clone());
+                Ok(format!("keyboard layout added stored: {id}"))
+            }
+            TimeLanguageAction::RemoveKeyboardLayout { id } => {
+                if next.settings.keyboard.layouts.len() <= 1 {
+                    return Err(SurfaceOutcome::refused(
+                        "keyboard layout refused: the last layout cannot be removed",
+                    ));
+                }
+                let before = next.settings.keyboard.layouts.len();
+                next.settings.keyboard.layouts.retain(|l| l != id);
+                if next.settings.keyboard.layouts.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "keyboard layout {id:?} refused: not listed"
+                    )));
+                }
+                if next.settings.keyboard.active_layout >= next.settings.keyboard.layouts.len() {
+                    next.settings.keyboard.active_layout = 0;
+                }
+                Ok(format!("keyboard layout removed stored: {id}"))
+            }
+            TimeLanguageAction::SetActiveLayout { id } => {
+                let Some(pos) = next.settings.keyboard.layouts.iter().position(|l| l == id) else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "active layout {id:?} refused: add it first"
+                    )));
+                };
+                next.settings.keyboard.active_layout = pos;
+                Ok(format!(
+                    "active keyboard layout stored: {id} (keyboard host leg owed)"
+                ))
+            }
+            TimeLanguageAction::SetKeyboardBool { which, on } => {
+                match which.as_str() {
+                    "per-window" => next.settings.keyboard.per_window_layout = *on,
+                    "autocorrect" => next.settings.keyboard.autocorrect = *on,
+                    "spellcheck" => next.settings.keyboard.spellcheck = *on,
+                    "ime-prediction" => next.settings.keyboard.ime_prediction = *on,
+                    "numlock" => next.settings.keyboard.numlock_on_startup = *on,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "keyboard toggle {other:?} refused: use per-window, autocorrect, spellcheck, ime-prediction or numlock"
+                        )))
+                    }
+                }
+                Ok(format!("keyboard {which} stored: {on}"))
+            }
+            TimeLanguageAction::SetSwitchShortcut { shortcut } => {
+                next.settings.keyboard.switch_shortcut = *shortcut;
+                Ok(format!(
+                    "layout switch shortcut stored: {}",
+                    shortcut.as_str()
+                ))
+            }
+            TimeLanguageAction::SetIme { engine, page_size } => {
+                if !(3..=9).contains(page_size) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "IME page size {page_size} refused: bound is 3..=9 (never clamped)"
+                    )));
+                }
+                next.settings.keyboard.ime = *engine;
+                next.settings.keyboard.ime_candidate_page_size = *page_size;
+                Ok(format!("IME stored: {} page {page_size}", engine.as_str()))
+            }
+            TimeLanguageAction::SetRepeat {
+                delay_ms,
+                rate_per_sec,
+            } => {
+                if !(100..=1000).contains(delay_ms) || !(1..=50).contains(rate_per_sec) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "key repeat {delay_ms}ms {rate_per_sec}/s refused: bounds are 100..=1000 and 1..=50 (never clamped)"
+                    )));
+                }
+                next.settings.keyboard.repeat_delay_ms = *delay_ms;
+                next.settings.keyboard.repeat_rate_per_sec = *rate_per_sec;
+                Ok(format!("key repeat stored: {delay_ms}ms {rate_per_sec}/s"))
+            }
+            TimeLanguageAction::SetSpeechBool { which, on } => {
+                let loosen = match which.as_str() {
+                    "dictation" | "retain" => *on,
+                    "offline-only" => !*on,
+                    _ => false,
+                };
+                if loosen && !allow_loosen {
+                    return Err(refuse_loosen("time-language", "speech exposure loosen"));
+                }
+                if which == "retain" && *on {
+                    return Err(SurfaceOutcome::refused(
+                        "retain recordings refused: recordings are never kept",
+                    ));
+                }
+                match which.as_str() {
+                    "tts" => next.settings.speech.tts_enabled = *on,
+                    "dictation" => next.settings.speech.dictation_enabled = *on,
+                    "offline-only" => next.settings.speech.offline_only = *on,
+                    "retain" => next.settings.speech.retain_recordings = false,
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "speech toggle {other:?} refused: use tts, dictation, offline-only or retain"
+                        )))
+                    }
+                }
+                Ok(format!("speech {which} stored: {on}"))
+            }
+            TimeLanguageAction::SetTts {
+                locale,
+                voice,
+                rate,
+                pitch,
+                volume,
+            } => {
+                if !(50..=200).contains(rate) || !(50..=200).contains(pitch) || *volume > 100 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "TTS rate {rate} pitch {pitch} volume {volume} refused: bounds are 50..=200, 50..=200, 0..=100 (never clamped)"
+                    )));
+                }
+                next.settings.speech.tts_locale = *locale;
+                next.settings.speech.tts_voice = clean18("time-language", "TTS voice", voice, 64)
+                    .map_err(SurfaceOutcome::refused)?;
+                next.settings.speech.tts_rate_pct = *rate;
+                next.settings.speech.tts_pitch_pct = *pitch;
+                next.settings.speech.tts_volume_pct = *volume;
+                Ok(format!("TTS stored: {} rate {rate}%", locale.code()))
+            }
+            TimeLanguageAction::SetDictation { locale, shortcut } => {
+                next.settings.speech.dictation_locale = *locale;
+                next.settings.speech.dictation_shortcut =
+                    clean18("time-language", "dictation shortcut", shortcut, 48)
+                        .map_err(SurfaceOutcome::refused)?;
+                Ok(format!("dictation stored: {} {}", locale.code(), shortcut))
+            }
+            TimeLanguageAction::SetTypingSuggestions { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("time-language", "typing suggestions on"));
+                }
+                next.typing_suggestions = *on;
+                Ok(format!("typing suggestions stored: {on}"))
+            }
+            TimeLanguageAction::AddClock { label, tz } => {
+                if !valid_timezone(tz) || timezone_info(tz).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "additional clock timezone {tz:?} refused: use a named zone from the timezone list"
+                    )));
+                }
+                let label = clean18("time-language", "clock label", label, 48)
+                    .map_err(SurfaceOutcome::refused)?;
+                if next.additional_clocks.iter().any(|(l, _)| *l == label) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "additional clock {label:?} refused: already listed"
+                    )));
+                }
+                if next.additional_clocks.len() >= 4 {
+                    return Err(SurfaceOutcome::refused(
+                        "additional clock refused: list bound is 4",
+                    ));
+                }
+                next.additional_clocks.push((label.clone(), tz.clone()));
+                Ok(format!("additional clock stored: {label} {tz}"))
+            }
+            TimeLanguageAction::RemoveClock { label } => {
+                let before = next.additional_clocks.len();
+                next.additional_clocks.retain(|(l, _)| l != label);
+                if next.additional_clocks.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "additional clock {label:?} refused: not listed"
+                    )));
+                }
+                Ok(format!("additional clock removed stored: {label}"))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let errors = next.settings.validate();
+        if !errors.is_empty() {
+            return SurfaceOutcome::refused(format!("time-language write refused: {errors:?}"));
+        }
+        let text = next.to_text();
+        if let Err(e) = TimeLanguageState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("time-language write refused: {e}"));
+        }
+        commit18(
+            &self.roots,
+            "time_language",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "timedate/locale/keyboard host legs owed (clock and layouts were not changed)",
+        )
+    }
+}
+
+// ---- Privacy & security ----
+
+/// The one shared privacy/security state: the model settings
+/// (camera/microphone/location/files) plus contacts/calendar
+/// master switches, default policies and per-app decisions,
+/// advertising ID, app-launch tracking, find-my-device flag
+/// and the local diagnostics level. Telemetry stays locked
+/// off in the model; nothing here enforces a permission.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrivacyState {
+    pub settings: PrivacySecuritySettings,
+    pub contacts: bool,
+    pub calendar: bool,
+    pub contacts_default: String,
+    pub calendar_default: String,
+    /// (app id, kind contacts|calendar, decision) rows.
+    pub extra_decisions: Vec<(String, String, String)>,
+    pub advertising_id: bool,
+    pub launch_tracking: bool,
+    pub find_my_device: bool,
+    /// off | basic | full (local reports only; sharing always
+    /// needs per-report consent in the model).
+    pub diagnostics_level: String,
+}
+
+impl Default for PrivacyState {
+    fn default() -> Self {
+        PrivacyState {
+            settings: PrivacySecuritySettings::default(),
+            contacts: false,
+            calendar: false,
+            contacts_default: "ask".into(),
+            calendar_default: "ask".into(),
+            extra_decisions: Vec::new(),
+            advertising_id: false,
+            launch_tracking: false,
+            find_my_device: false,
+            diagnostics_level: "off".into(),
+        }
+    }
+}
+
+impl PrivacyState {
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.to_config_text();
+        let mut extra: Vec<(String, String)> = vec![
+            ("contacts".into(), self.contacts.to_string()),
+            ("calendar".into(), self.calendar.to_string()),
+            ("contacts_default".into(), self.contacts_default.clone()),
+            ("calendar_default".into(), self.calendar_default.clone()),
+            ("advertising_id".into(), self.advertising_id.to_string()),
+            ("launch_tracking".into(), self.launch_tracking.to_string()),
+            ("find_my_device".into(), self.find_my_device.to_string()),
+            ("diagnostics_level".into(), self.diagnostics_level.clone()),
+        ];
+        for (i, (app, kind, decision)) in self.extra_decisions.iter().enumerate() {
+            extra.push((
+                format!("decision.{i}"),
+                format!("{}|{}|{}", esc18(app), kind, decision),
+            ));
+        }
+        s.push_str(&surface_lines19(&extra));
+        s
+    }
+    pub fn parse_checked(text: &str) -> Result<PrivacyState, String> {
+        let (model, extra) = split_surface19(text, "privacy")?;
+        // Strictness over the model parser: unknown keys and
+        // malformed values come back as issues and refuse here;
+        // duplicates refuse except the repeating grant lines.
+        let mut seen: Vec<String> = Vec::new();
+        for line in model.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, _)) = line.split_once('=') else {
+                return Err(format!("privacy state refused: malformed line {line:?}"));
+            };
+            let k = k.trim().to_string();
+            if k != "app_permission" && k != "agent_permission" {
+                if seen.contains(&k) {
+                    return Err(format!("privacy state refused: duplicate key {k:?}"));
+                }
+                seen.push(k);
+            }
+        }
+        let (settings, issues) = PrivacySecuritySettings::parse_config(&model, 0);
+        if !issues.is_empty() {
+            return Err(format!(
+                "privacy state refused: {}",
+                issues
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        let issues = settings.validate(0);
+        if !issues.is_empty() {
+            return Err(format!(
+                "privacy state refused: {}",
+                issues
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        let mut state = PrivacyState {
+            settings,
+            ..PrivacyState::default()
+        };
+        for (k, v) in &extra {
+            match k.as_str() {
+                "contacts" => state.contacts = bool18("privacy", k, v)?,
+                "calendar" => state.calendar = bool18("privacy", k, v)?,
+                "contacts_default" | "calendar_default" => {
+                    if DefaultPolicy::from_key(v).is_none() {
+                        return Err(format!(
+                            "privacy state refused: {k} must be ask or deny, not {v:?}"
+                        ));
+                    }
+                    if k == "contacts_default" {
+                        state.contacts_default = v.clone();
+                    } else {
+                        state.calendar_default = v.clone();
+                    }
+                }
+                "advertising_id" => state.advertising_id = bool18("privacy", k, v)?,
+                "launch_tracking" => state.launch_tracking = bool18("privacy", k, v)?,
+                "find_my_device" => state.find_my_device = bool18("privacy", k, v)?,
+                "diagnostics_level" => {
+                    if !matches!(v.as_str(), "off" | "basic" | "full") {
+                        return Err(format!(
+                            "privacy state refused: diagnostics_level must be off, basic or full, not {v:?}"
+                        ));
+                    }
+                    state.diagnostics_level = v.clone();
+                }
+                _ if k.starts_with("decision.") => {
+                    let f: Vec<&str> = v.split('|').collect();
+                    if f.len() != 3
+                        || !matches!(f[1], "contacts" | "calendar")
+                        || PrivacyDecision::from_key(f[2]).is_none()
+                    {
+                        return Err(format!("privacy state refused: bad decision row {v:?}"));
+                    }
+                    let app = unesc18(f[0])?;
+                    if !valid_privacy_app_id(&app) {
+                        return Err(format!("privacy state refused: bad app id {app:?}"));
+                    }
+                    state.extra_decisions.push((app, f[1].into(), f[2].into()));
+                }
+                _ => return Err(format!("privacy state refused: unknown key surface.{k}")),
+            }
+        }
+        if state.extra_decisions.len() > 256 {
+            return Err("privacy state refused: decision list exceeds its bound".into());
+        }
+        Ok(state)
+    }
+    /// Decision preview for one app/kind, including the
+    /// contacts/calendar surface rows. Preview only.
+    pub fn decide_preview(&self, app_id: &str, kind: &str) -> String {
+        match PermissionKind::from_key(kind) {
+            Some(kind) => {
+                let access: Access = self.settings.check_app(app_id, kind, None);
+                format!(
+                    "decide:{app_id}:{}:{}:{}",
+                    kind.key(),
+                    access.is_allowed(),
+                    access.explain(kind)
+                )
+            }
+            None if matches!(kind, "contacts" | "calendar") => {
+                let (master, default) = if kind == "contacts" {
+                    (self.contacts, &self.contacts_default)
+                } else {
+                    (self.calendar, &self.calendar_default)
+                };
+                let decision = self
+                    .extra_decisions
+                    .iter()
+                    .find(|(a, k, _)| a == app_id && k == kind)
+                    .map(|(_, _, d)| d.as_str())
+                    .unwrap_or(default.as_str());
+                let allowed = master && decision == "allow";
+                format!(
+                    "decide:{app_id}:{kind}:{allowed}:master={master} decision={decision} (preview only; portal enforcement host leg owed)"
+                )
+            }
+            None => format!(
+                "decide_refused:kind {kind:?} refused: use camera, microphone, location, files, contacts or calendar"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrivacyAction {
+    SetMaster {
+        kind: String,
+        on: bool,
+    },
+    SetDefaultPolicy {
+        kind: String,
+        policy: String,
+    },
+    SetAppDecision {
+        app_id: String,
+        kind: String,
+        decision: String,
+        scope: Option<String>,
+    },
+    RemoveAppDecision {
+        app_id: String,
+        kind: String,
+    },
+    ResetAppPermissions,
+    SetDiagnostics {
+        local_reports: bool,
+        retention_days: u16,
+        level: String,
+    },
+    SetActivity {
+        enabled: bool,
+        retention_days: u16,
+        max_entries: usize,
+    },
+    SetAutoLock {
+        minutes: u16,
+    },
+    SetRequirePasswordOnWake {
+        on: bool,
+    },
+    SetAccessLog {
+        enabled: bool,
+        retention_days: u16,
+    },
+    SetAdvertisingId {
+        on: bool,
+    },
+    SetLaunchTracking {
+        on: bool,
+    },
+    SetFindMyDevice {
+        on: bool,
+    },
+    GrantTemporary {
+        app_id: String,
+        kind: String,
+        minutes: i64,
+        now_unix: i64,
+    },
+    RevokeTemporary {
+        app_id: String,
+        kind: String,
+    },
+}
+
+pub struct PrivacySurface {
+    roots: Option<BackendRoots>,
+    pub state: PrivacyState,
+    pub load_error: Option<String>,
+}
+
+impl PrivacySurface {
+    pub fn load() -> PrivacySurface {
+        PrivacySurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> PrivacySurface {
+        let (state, load_error) = match load_module_state(
+            &roots,
+            "privacy_security",
+            PrivacyState::parse_checked,
+            PrivacyState::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (PrivacyState::default(), Some(e)),
+        };
+        PrivacySurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> PrivacySurface {
+        PrivacySurface {
+            roots: None,
+            state: PrivacyState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = PrivacySurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        self.state_rows_at(0)
+    }
+    pub fn state_rows_at(&self, now_unix: i64) -> Vec<String> {
+        let st = &self.state;
+        let s = &st.settings;
+        let (health, reasons) = s.protection_health(now_unix);
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("camera:{}", s.camera),
+            format!("microphone:{}", s.microphone),
+            format!("location:{}", s.location),
+            format!("files:{}", s.files),
+            format!("contacts:{}", st.contacts),
+            format!("calendar:{}", st.calendar),
+            format!("telemetry:false"),
+            format!("diagnostics_level:{}", st.diagnostics_level),
+            format!("diagnostics_local_reports:{}", s.diagnostics.local_reports),
+            format!("activity_history:{}", s.activity.enabled),
+            format!("advertising_id:{}", st.advertising_id),
+            format!("launch_tracking:{}", st.launch_tracking),
+            format!("find_my_device:{}", st.find_my_device),
+            format!("auto_lock_minutes:{}", s.auto_lock_minutes),
+            format!("require_password_on_wake:{}", s.require_password_on_wake),
+            format!("access_log:{}", s.access_log_enabled),
+            format!(
+                "app_grants:{}",
+                s.app_grants().len() + st.extra_decisions.len()
+            ),
+            format!("temp_grants:{}", s.temp_grants().len()),
+            format!("encryption:{}", s.encryption_summary()),
+            format!("protection_health:{}", health.label()),
+            format!("firewall_status:{}", s.protection.firewall.label()),
+            format!("antivirus_status:{}", s.protection.antivirus.label()),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for kind in PermissionKind::ALL {
+            out.push(format!(
+                "permission:{}:master={}:default={}",
+                kind.key(),
+                s.global_enabled(kind),
+                s.default_policy(kind).key()
+            ));
+        }
+        out.push(format!(
+            "permission:contacts:master={}:default={}",
+            st.contacts, st.contacts_default
+        ));
+        out.push(format!(
+            "permission:calendar:master={}:default={}",
+            st.calendar, st.calendar_default
+        ));
+        for grant in s.app_grants() {
+            out.push(format!(
+                "grant:{}:{}:{}",
+                grant.app_id,
+                grant.kind.key(),
+                grant.decision.key()
+            ));
+        }
+        for (app, kind, decision) in &st.extra_decisions {
+            out.push(format!("grant:{app}:{kind}:{decision}"));
+        }
+        for reason in reasons.iter().take(3) {
+            out.push(format!("protection_note:{reason}"));
+        }
+        out.push(
+            "backend:stored preference plus read-only protection status; privacy-portal enforcement host leg applies permissions, search permissions live in the Search surface, no telemetry is collected"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only privacy plans.
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "decide" => {
+                let (app, kind) = arg.split_once(':').unwrap_or((arg, ""));
+                out.push(self.state.decide_preview(app, kind));
+                out.push("execution:preview only".into());
+            }
+            "find-my-device" => {
+                out.push(format!(
+                    "plan_find_my_device:stored flag is {}; locating this device needs the account/location host leg and the confirmed user",
+                    self.state.find_my_device
+                ));
+                out.push("execution:preview only; no location was read or shared".into());
+            }
+            "encryption" => {
+                out.push(format!("plan_encryption:{}", self.state.settings.encryption_summary()));
+                out.push("execution:preview only; disk encryption is a host-leg operation".into());
+            }
+            "antivirus-scan" => {
+                out.push("plan_scan:the antivirus host leg would scan with user confirmation".into());
+                out.push("execution:preview only; nothing scanned".into());
+            }
+            "search-permissions" => {
+                out.push("plan_search:search index/web/history permissions live in the Search surface; open search-privacy to review".into());
+                out.push("execution:preview only".into());
+            }
+            "reset-all" => {
+                out.push(
+                    "plan_refused:resetting every permission needs the confirmed user in Settings; nothing was reset".into(),
+                );
+            }
+            other => out.push(format!(
+                "plan_refused:unknown privacy plan {other:?}; use decide, find-my-device, encryption, antivirus-scan, search-permissions or reset-all"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: PrivacyAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("privacy write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            PrivacyAction::SetMaster { kind, on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "permission master on"));
+                }
+                match PermissionKind::from_key(kind) {
+                    Some(kind) => next.settings.set_global(kind, *on),
+                    None if kind == "contacts" => next.contacts = *on,
+                    None if kind == "calendar" => next.calendar = *on,
+                    None => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "permission kind {kind:?} refused: use camera, microphone, location, files, contacts or calendar"
+                        )))
+                    }
+                }
+                Ok(format!(
+                    "{kind} master stored: {on} (portal enforcement host leg owed)"
+                ))
+            }
+            PrivacyAction::SetDefaultPolicy { kind, policy } => {
+                let parsed = DefaultPolicy::from_key(policy).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!(
+                        "default policy {policy:?} refused: use ask or deny (allow is never a default)"
+                    ))
+                })?;
+                if parsed == DefaultPolicy::Ask && !allow_loosen {
+                    // Ask loosens a deny default; tightening to
+                    // deny is always allowed for agents.
+                    let current = match PermissionKind::from_key(kind) {
+                        Some(k) => next.settings.default_policy(k).key().to_string(),
+                        None if kind == "contacts" => next.contacts_default.clone(),
+                        None if kind == "calendar" => next.calendar_default.clone(),
+                        None => String::new(),
+                    };
+                    if current == "deny" {
+                        return Err(refuse_loosen("privacy", "default policy loosen"));
+                    }
+                }
+                match PermissionKind::from_key(kind) {
+                    Some(k) => next.settings.set_default_policy(k, parsed),
+                    None if kind == "contacts" => next.contacts_default = parsed.key().into(),
+                    None if kind == "calendar" => next.calendar_default = parsed.key().into(),
+                    None => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "permission kind {kind:?} refused"
+                        )))
+                    }
+                }
+                Ok(format!("{kind} default policy stored: {}", parsed.key()))
+            }
+            PrivacyAction::SetAppDecision {
+                app_id,
+                kind,
+                decision,
+                scope,
+            } => {
+                let parsed = PrivacyDecision::from_key(decision).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!(
+                        "decision {decision:?} refused: use deny, ask or allow"
+                    ))
+                })?;
+                if parsed == PrivacyDecision::Allow && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "app permission grant"));
+                }
+                if !valid_privacy_app_id(app_id) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "app id {app_id:?} refused: not a plain app id"
+                    )));
+                }
+                match PermissionKind::from_key(kind) {
+                    Some(k) => {
+                        let scope = match scope {
+                            Some(scope) => Some(FileScope::from_key(scope).ok_or_else(|| {
+                                SurfaceOutcome::refused(format!("file scope {scope:?} refused"))
+                            })?),
+                            None => None,
+                        };
+                        next.settings
+                            .set_app_permission(app_id, k, parsed, scope)
+                            .map_err(|e| {
+                                SurfaceOutcome::refused(format!("app decision refused: {e}"))
+                            })?;
+                    }
+                    None if matches!(kind.as_str(), "contacts" | "calendar") => {
+                        next.extra_decisions
+                            .retain(|(a, k, _)| !(a == app_id && k == kind));
+                        if next.extra_decisions.len() >= 256 {
+                            return Err(SurfaceOutcome::refused(
+                                "app decision refused: list bound is 256",
+                            ));
+                        }
+                        next.extra_decisions.push((
+                            app_id.clone(),
+                            kind.clone(),
+                            parsed.key().into(),
+                        ));
+                    }
+                    None => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "permission kind {kind:?} refused"
+                        )))
+                    }
+                }
+                Ok(format!(
+                    "app decision stored: {app_id} {kind} {} (preview: {})",
+                    parsed.key(),
+                    next.decide_preview(app_id, kind)
+                ))
+            }
+            PrivacyAction::RemoveAppDecision { app_id, kind } => {
+                let removed = match PermissionKind::from_key(kind) {
+                    Some(k) => next.settings.revoke_app_permission(app_id, k),
+                    None if matches!(kind.as_str(), "contacts" | "calendar") => {
+                        let before = next.extra_decisions.len();
+                        next.extra_decisions
+                            .retain(|(a, k, _)| !(a == app_id && k == kind));
+                        next.extra_decisions.len() != before
+                    }
+                    None => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "permission kind {kind:?} refused"
+                        )))
+                    }
+                };
+                if !removed {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "app decision {app_id} {kind} refused: none stored"
+                    )));
+                }
+                Ok(format!("app decision removed stored: {app_id} {kind}"))
+            }
+            PrivacyAction::ResetAppPermissions => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("privacy", "app permissions reset"));
+                }
+                let (grants, _temp) = next.settings.reset_app_permissions();
+                let extra = next.extra_decisions.len();
+                next.extra_decisions.clear();
+                Ok(format!(
+                    "app permissions reset stored: {} grant(s) cleared",
+                    grants + extra
+                ))
+            }
+            PrivacyAction::SetDiagnostics {
+                local_reports,
+                retention_days,
+                level,
+            } => {
+                if !(1..=90).contains(retention_days) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "diagnostics retention {retention_days}d refused: bound is 1..=90 (never clamped)"
+                    )));
+                }
+                let rank = |l: &str| match l {
+                    "full" => 2,
+                    "basic" => 1,
+                    _ => 0,
+                };
+                if !matches!(level.as_str(), "off" | "basic" | "full") {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "diagnostics level {level:?} refused: use off, basic or full"
+                    )));
+                }
+                if (*local_reports && !next.settings.diagnostics.local_reports
+                    || rank(level) > rank(&next.diagnostics_level)
+                    || *retention_days > next.settings.diagnostics.retention_days)
+                    && !allow_loosen
+                {
+                    return Err(refuse_loosen("privacy", "diagnostics raise"));
+                }
+                next.settings.diagnostics.local_reports = *local_reports;
+                next.settings.diagnostics.retention_days = *retention_days;
+                next.diagnostics_level = level.clone();
+                Ok(format!(
+                    "diagnostics stored: level={level} local={local_reports} retention={retention_days}d (sharing always needs per-report consent; telemetry stays off)"
+                ))
+            }
+            PrivacyAction::SetActivity {
+                enabled,
+                retention_days,
+                max_entries,
+            } => {
+                if !(1..=365).contains(retention_days) || !(10..=5000).contains(max_entries) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "activity retention {retention_days}d max {max_entries} refused: bounds are 1..=365 and 10..=5000 (never clamped)"
+                    )));
+                }
+                if (*enabled && !next.settings.activity.enabled
+                    || *retention_days > next.settings.activity.retention_days
+                    || *max_entries > next.settings.activity.max_entries)
+                    && !allow_loosen
+                {
+                    return Err(refuse_loosen("privacy", "activity history raise"));
+                }
+                next.settings.activity.enabled = *enabled;
+                next.settings.activity.retention_days = *retention_days;
+                next.settings.activity.max_entries = *max_entries;
+                Ok(format!(
+                    "activity history stored: enabled={enabled} retention={retention_days}d max={max_entries}"
+                ))
+            }
+            PrivacyAction::SetAutoLock { minutes } => {
+                if *minutes > 240 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "auto-lock {minutes}m refused: bound is 0..=240 (never clamped)"
+                    )));
+                }
+                let loosen = *minutes == 0 && next.settings.auto_lock_minutes != 0
+                    || *minutes > next.settings.auto_lock_minutes
+                        && next.settings.auto_lock_minutes != 0;
+                if loosen && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "auto-lock weaken"));
+                }
+                next.settings.auto_lock_minutes = *minutes;
+                Ok(format!("auto-lock stored: {minutes} minute(s)"))
+            }
+            PrivacyAction::SetRequirePasswordOnWake { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "password on wake off"));
+                }
+                next.settings.require_password_on_wake = *on;
+                Ok(format!(
+                    "require password on wake stored: {on} (no credential handled)"
+                ))
+            }
+            PrivacyAction::SetAccessLog {
+                enabled,
+                retention_days,
+            } => {
+                if !(1..=90).contains(retention_days) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "access log retention {retention_days}d refused: bound is 1..=90 (never clamped)"
+                    )));
+                }
+                if !*enabled && next.settings.access_log_enabled && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "access log off"));
+                }
+                next.settings.access_log_enabled = *enabled;
+                next.settings.access_log_retention_days = *retention_days;
+                Ok(format!(
+                    "access log stored: enabled={enabled} retention={retention_days}d"
+                ))
+            }
+            PrivacyAction::SetAdvertisingId { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "advertising ID on"));
+                }
+                next.advertising_id = *on;
+                Ok(format!("advertising ID stored: {on}"))
+            }
+            PrivacyAction::SetLaunchTracking { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "app launch tracking on"));
+                }
+                next.launch_tracking = *on;
+                Ok(format!("app launch tracking stored: {on}"))
+            }
+            PrivacyAction::SetFindMyDevice { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("privacy", "find my device on"));
+                }
+                next.find_my_device = *on;
+                Ok(format!(
+                    "find my device stored: {on} (locating is a host-leg plan; no location stored)"
+                ))
+            }
+            PrivacyAction::GrantTemporary {
+                app_id,
+                kind,
+                minutes,
+                now_unix,
+            } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("privacy", "temporary grant"));
+                }
+                if !(1..=1440).contains(minutes) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "temporary grant {minutes}m refused: bound is 1..=1440 (never clamped)"
+                    )));
+                }
+                let Some(k) = PermissionKind::from_key(kind) else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "temporary grant kind {kind:?} refused: use camera, microphone, location or files"
+                    )));
+                };
+                next.settings
+                    .grant_temporary_minutes(app_id, k, None, *minutes, *now_unix)
+                    .map_err(|e| {
+                        SurfaceOutcome::refused(format!("temporary grant refused: {e}"))
+                    })?;
+                Ok(format!(
+                    "temporary grant stored in memory only: {app_id} {kind} {minutes}m (never persisted)"
+                ))
+            }
+            PrivacyAction::RevokeTemporary { app_id, kind } => {
+                let Some(k) = PermissionKind::from_key(kind) else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "temporary grant kind {kind:?} refused"
+                    )));
+                };
+                if !next.settings.revoke_temporary(app_id, k) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "temporary grant {app_id} {kind} refused: none live"
+                    )));
+                }
+                Ok(format!("temporary grant revoked: {app_id} {kind}"))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let issues = next.settings.validate(0);
+        if !issues.is_empty() {
+            return SurfaceOutcome::refused(format!(
+                "privacy write refused: {}",
+                issues
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        let text = next.to_text();
+        if let Err(e) = PrivacyState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("privacy write refused: {e}"));
+        }
+        commit18(
+            &self.roots,
+            "privacy_security",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "privacy-portal enforcement host leg owed (no permission was enforced or granted live)",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12284,6 +15738,269 @@ mod tests {
         assert_eq!(
             corrupt
                 .apply(DisplayAction::SetTextSize { percent: 115 }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn shell_next19_personalization_network_time_privacy_surfaces() {
+        let dir = std::env::temp_dir().join(format!("crabby-next19-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::create_dir_all(&roots.config_home).unwrap();
+
+        // Personalization: contrast-checked accent, lock
+        // exposure tighten-only, bounds refuse, themes persist.
+        let mut pers = PersonalizationSurface::with_roots(roots.clone());
+        assert!(pers
+            .apply(
+                PersonalizationAction::SetTheme {
+                    mode: ThemeMode::Light
+                },
+                true
+            )
+            .is_applied());
+        assert_eq!(
+            pers.apply(
+                PersonalizationAction::SetAccent {
+                    accent: "#ffffff".into()
+                },
+                true
+            )
+            .status,
+            SurfaceStatus::Refused,
+            "low-contrast accent on light refused"
+        );
+        assert!(pers
+            .apply(
+                PersonalizationAction::SetAccent {
+                    accent: "blue".into()
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            pers.apply(PersonalizationAction::SetLockFunFacts { on: true }, false)
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not enable lock fun facts"
+        );
+        assert_eq!(
+            pers.apply(
+                PersonalizationAction::SetSlideshow {
+                    secs: 5,
+                    shuffle: false
+                },
+                true
+            )
+            .status,
+            SurfaceStatus::Refused,
+            "slideshow bound refused, never clamped"
+        );
+        assert!(pers
+            .apply(
+                PersonalizationAction::SaveTheme {
+                    name: "Evening".into()
+                },
+                true
+            )
+            .is_applied());
+        let rows = PersonalizationSurface::with_roots(roots.clone()).state_rows();
+        assert!(rows.iter().any(|r| r == "theme:light"));
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("saved_theme:Evening:light:")));
+        assert!(pers
+            .plan_rows("import-theme", "x.json")
+            .iter()
+            .any(|r| r.starts_with("plan_refused:")));
+        assert!(PersonalizationState::parse_checked("personalization.theme=banana\n").is_err());
+        assert!(PersonalizationState::parse_checked("unknown.key=1\n").is_err());
+        assert!(PersonalizationState::parse_checked(
+            "personalization.theme=dark\npersonalization.theme=light\n"
+        )
+        .is_err());
+
+        // Network: radios/hotspot/proxy tighten-only, known
+        // networks forgettable by agents, no secret keys.
+        let mut net = NetworkSurface::with_roots(roots.clone());
+        assert_eq!(
+            net.apply(NetworkAction::SetAirplane { on: false }, false)
+                .status,
+            SurfaceStatus::Applied,
+            "airplane already off; stored"
+        );
+        assert!(net
+            .apply(NetworkAction::SetAirplane { on: true }, false)
+            .is_applied());
+        assert_eq!(
+            net.apply(NetworkAction::SetAirplane { on: false }, false)
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not turn airplane mode off"
+        );
+        assert!(net
+            .apply(
+                NetworkAction::AddSavedWifi {
+                    ssid: "HomeNet".into(),
+                    security: WifiSecurity::Wpa3,
+                    auto_connect: true,
+                    metered: false,
+                    hidden: false,
+                },
+                true
+            )
+            .is_applied());
+        assert!(net
+            .apply(
+                NetworkAction::SetSavedWifiBool {
+                    ssid: "HomeNet".into(),
+                    which: "auto-connect".into(),
+                    on: false,
+                },
+                false
+            )
+            .is_applied());
+        assert!(net
+            .plan_rows("connect-wifi", "HomeNet")
+            .iter()
+            .any(|r| r.contains("preview only")));
+        assert!(net
+            .plan_rows("connect-wifi", "Stranger")
+            .iter()
+            .any(|r| r.starts_with("plan_refused:")));
+        assert!(NetworkState::parse_checked("[network]\nwifi_password = \"hunter2\"\n").is_err());
+        let rows = NetworkSurface::with_roots(roots.clone())
+            .state_rows_with_snapshot(&NetworkSnapshot::default());
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("saved_network:HomeNet:wpa3:")));
+        assert!(rows.iter().all(|r| !r.contains("hunter2")));
+
+        // Time/language: named zones only, sync tighten-only,
+        // additional clocks bounded, previews formatted.
+        let mut tl = TimeLanguageSurface::with_roots(roots.clone());
+        assert_eq!(
+            tl.apply(
+                TimeLanguageAction::SetTimezone {
+                    tz: "Mars/Olympus".into()
+                },
+                true
+            )
+            .status,
+            SurfaceStatus::Refused
+        );
+        assert!(tl
+            .apply(
+                TimeLanguageAction::SetTimezone {
+                    tz: "Europe/Berlin".into()
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            tl.apply(
+                TimeLanguageAction::SetSync {
+                    mode: ClockSync::Off
+                },
+                false
+            )
+            .status,
+            SurfaceStatus::Refused,
+            "agent may not weaken clock sync"
+        );
+        assert!(tl
+            .apply(
+                TimeLanguageAction::AddClock {
+                    label: "Berlin".into(),
+                    tz: "Europe/Berlin".into(),
+                },
+                true
+            )
+            .is_applied());
+        assert!(tl
+            .apply(
+                TimeLanguageAction::AddLanguage {
+                    locale: Locale::DeDe
+                },
+                true
+            )
+            .is_applied());
+        let rows = TimeLanguageSurface::with_roots(roots.clone()).state_rows_at(1_800_000_000);
+        assert!(rows.iter().any(|r| r == "timezone:Europe/Berlin"));
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("clock:Berlin:Europe/Berlin:")));
+        assert!(TimeLanguageState::parse_checked("time.timezone=Mars/Olympus\n").is_err());
+        assert!(TimeLanguageState::parse_checked("bogus.key=1\n").is_err());
+
+        // Privacy: granting is user-only, tightening works,
+        // telemetry locked, decision preview honest.
+        let mut privs = PrivacySurface::with_roots(roots.clone());
+        assert_eq!(
+            privs
+                .apply(
+                    PrivacyAction::SetMaster {
+                        kind: "camera".into(),
+                        on: true
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not enable camera master"
+        );
+        assert!(privs
+            .apply(
+                PrivacyAction::SetAppDecision {
+                    app_id: "example.app".into(),
+                    kind: "camera".into(),
+                    decision: "deny".into(),
+                    scope: None,
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            privs
+                .apply(
+                    PrivacyAction::SetAppDecision {
+                        app_id: "example.app".into(),
+                        kind: "contacts".into(),
+                        decision: "allow".into(),
+                        scope: None,
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not grant contacts"
+        );
+        assert!(privs
+            .plan_rows("decide", "example.app:camera")
+            .iter()
+            .any(|r| r.starts_with("decide:example.app:camera:false:")));
+        assert!(PrivacyState::parse_checked("privacy.telemetry=true\n").is_err());
+        let rows = PrivacySurface::with_roots(roots.clone()).state_rows_at(1_800_000_000);
+        assert!(rows.iter().any(|r| r == "telemetry:false"));
+        assert!(rows.iter().any(|r| r == "grant:example.app:camera:deny"));
+
+        // Corrupt state refuses writes and is preserved.
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "network"),
+            "[network]\nwifi_enabled = maybe\n",
+        )
+        .unwrap();
+        let mut corrupt = NetworkSurface::with_roots(roots.clone());
+        assert!(corrupt.load_error.is_some());
+        assert_eq!(
+            corrupt
+                .apply(NetworkAction::SetAirplane { on: true }, true)
                 .status,
             SurfaceStatus::Refused
         );
