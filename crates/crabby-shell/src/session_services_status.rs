@@ -64,22 +64,40 @@
 //! an identity — if the writer died and the OS recycled its
 //! pid for an unrelated process, the snapshot reads `live`
 //! again, so `live` means "a process with this pid exists",
-//! never "the writer is certainly alive". The timestamp
-//! still bounds staleness either way: judge age from
-//! `updated_epoch_secs` (see
-//! [`SessionServicesStatus::age_secs`]), and `next_wake`
-//! bounds when the next update is due. A `finished` snapshot
-//! is terminal, not stale: the loop returned and published
-//! its final counts, so freshness reports `finished`
-//! regardless of whether the writer pid still exists, and
-//! its age growing is expected, not a fault. A legacy
-//! version 1 snapshot has no pid to check and reports
-//! `legacy`; only its timestamp speaks. A failed publish
-//! cannot record itself in the file — the loop counts it in
-//! `status_errors` and the next successful publish carries
-//! the count. The file is owner-only (0600) but not
-//! tamper-proof against the account that owns it, same as
-//! the family-gate seam.
+//! never "the writer is certainly alive". Pid existence is
+//! read from the proc root, which does not cross pid
+//! namespaces: a reader inside a container (or a different
+//! namespace than the writer) can see a live writer as
+//! gone, or an unrelated in-namespace process as the
+//! writer, so `live` is weaker still for containerised
+//! readers. The timestamp still bounds staleness either
+//! way, but the age is advisory on its own: it only becomes
+//! a verdict (`stale-age`) when a reader judges it against
+//! a maximum age via
+//! [`SessionServicesStatus::freshness_at`], and then only
+//! for a non-terminal run; `next_wake` bounds when the next
+//! update is due. A snapshot stamped further into the
+//! future than [`FUTURE_STAMP_TOLERANCE_SECS`] is
+//! `clock-skew`, not brand-new: writer and reader clocks
+//! disagree, so no age computed from that stamp means
+//! anything (a stamp within tolerance reads as age 0). A
+//! `finished` snapshot is terminal, not stale: the loop
+//! returned and published its final counts, so freshness
+//! reports `finished` regardless of whether the writer pid
+//! still exists, and its age growing is expected, not a
+//! fault — it is never judged stale or clock-skewed. A
+//! legacy version 1 snapshot has no pid to check and
+//! reports `legacy`; only its timestamp speaks, and it is
+//! likewise never judged stale or clock-skewed. Accepting
+//! version 1 is a migration window, not a permanent
+//! promise: a reader that requires a writer stamp can
+//! refuse an unstamped snapshot (see
+//! [`SessionServicesStatus::is_stamped`]) rather than judge
+//! it. A failed publish cannot record itself in the file —
+//! the loop counts it in `status_errors` and the next
+//! successful publish carries the count. The file is
+//! owner-only (0600) but not tamper-proof against the
+//! account that owns it, same as the family-gate seam.
 
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -89,6 +107,14 @@ use std::path::{Component, Path, PathBuf};
 /// A rendered status is a few hundred bytes; anything
 /// bigger is not one.
 const MAX_STATUS_BYTES: usize = 4096;
+
+/// How far a snapshot's `updated_epoch_secs` may lie ahead
+/// of the reader's clock before the verdict is
+/// `clock-skew` instead of age 0. Covers ordinary clock
+/// jitter and small NTP steps between writer and reader;
+/// beyond it the stamp cannot be trusted to compute an
+/// age at all.
+pub const FUTURE_STAMP_TOLERANCE_SECS: u64 = 120;
 
 /// Where a session-services run is in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,10 +149,11 @@ impl SessionServicesState {
 
 /// How a snapshot stands relative to the process that
 /// wrote it, as judged by
-/// [`SessionServicesStatus::freshness`]. This is a reading
-/// of the snapshot plus the proc root at check time, not
-/// proof about the writer: see the module docs for the
-/// pid-reuse caveat.
+/// [`SessionServicesStatus::freshness`] and
+/// [`SessionServicesStatus::freshness_at`]. This is a
+/// reading of the snapshot plus the proc root at check
+/// time, not proof about the writer: see the module docs
+/// for the pid-reuse and pid-namespace caveats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusFreshness {
     /// Legacy version 1 snapshot: no writer pid recorded,
@@ -144,6 +171,15 @@ pub enum StatusFreshness {
     /// Terminal, not stale, whatever the writer pid does
     /// afterwards.
     Finished,
+    /// `updated_epoch_secs` lies more than
+    /// [`FUTURE_STAMP_TOLERANCE_SECS`] ahead of the
+    /// reader's clock: writer and reader clocks disagree,
+    /// so no age can be computed from this stamp.
+    ClockSkew { ahead_secs: u64 },
+    /// The writer appears live but a non-terminal run's
+    /// snapshot is older than the maximum age the reader
+    /// judged it against.
+    StaleAge { age_secs: u64 },
 }
 
 impl StatusFreshness {
@@ -154,6 +190,8 @@ impl StatusFreshness {
             StatusFreshness::Live => "live",
             StatusFreshness::WriterGone => "writer-gone",
             StatusFreshness::Finished => "finished",
+            StatusFreshness::ClockSkew { .. } => "clock-skew",
+            StatusFreshness::StaleAge { .. } => "stale-age",
         }
     }
 }
@@ -373,8 +411,19 @@ impl SessionServicesStatus {
         })
     }
 
+    /// Whether this snapshot carries a writer stamp
+    /// (`writer_pid` recorded, version 2). Every legacy
+    /// version 1 snapshot is unstamped. A reader closing
+    /// the version 1 migration window refuses an unstamped
+    /// snapshot on this rather than judging it.
+    pub fn is_stamped(&self) -> bool {
+        self.writer_pid.is_some()
+    }
+
     /// Judge this snapshot against the proc root (usually
-    /// `/proc`): a `finished` snapshot is
+    /// `/proc`), with no clock or maximum-age judgement:
+    /// the stamp age stays advisory (see [`Self::age_secs`]).
+    /// A `finished` snapshot is
     /// [`StatusFreshness::Finished`] regardless of pid —
     /// terminal, not stale. Otherwise a legacy snapshot with
     /// no writer pid is [`StatusFreshness::Legacy`], and a
@@ -384,22 +433,65 @@ impl SessionServicesStatus {
     /// [`StatusFreshness::WriterGone`] when it does not.
     /// `Live` only proves a process with that pid exists; a
     /// recycled pid reads live after the real writer died
-    /// (see the module docs), so pair it with
-    /// [`Self::age_secs`].
+    /// (see the module docs). See [`Self::freshness_at`]
+    /// for the clock-skew and stale-age verdicts.
     pub fn freshness(&self, proc_root: &Path) -> StatusFreshness {
+        self.freshness_at(proc_root, self.updated_epoch_secs, None)
+    }
+
+    /// Judge this snapshot against the proc root (usually
+    /// `/proc`) at `now_epoch_secs`. A `finished` snapshot
+    /// is [`StatusFreshness::Finished`] always: terminal,
+    /// never stale- or skew-judged, whatever the writer pid
+    /// or clocks do afterwards. Otherwise a legacy snapshot
+    /// with no writer pid is [`StatusFreshness::Legacy`],
+    /// likewise never stale- or skew-judged. Otherwise a
+    /// writer pid absent under the proc root is
+    /// [`StatusFreshness::WriterGone`] — checked before the
+    /// clock verdicts, since a dead writer is proven stale
+    /// whatever the clocks say. Failing that, an
+    /// `updated_epoch_secs` more than
+    /// [`FUTURE_STAMP_TOLERANCE_SECS`] ahead of
+    /// `now_epoch_secs` is [`StatusFreshness::ClockSkew`]
+    /// (a stamp within tolerance reads as age 0); failing
+    /// that, when `max_age_secs` is given and the age
+    /// exceeds it, the verdict is
+    /// [`StatusFreshness::StaleAge`] — an age exactly equal
+    /// to the maximum is still [`StatusFreshness::Live`].
+    /// Anything else is `Live`. Ages and ahead amounts
+    /// saturate at the `i64` bounds rather than
+    /// overflowing. `Live` only proves a process with that
+    /// pid exists under the proc root; a recycled pid reads
+    /// live after the real writer died, and the proc root
+    /// does not cross pid namespaces (see the module docs).
+    pub fn freshness_at(
+        &self,
+        proc_root: &Path,
+        now_epoch_secs: i64,
+        max_age_secs: Option<u64>,
+    ) -> StatusFreshness {
         if self.state == SessionServicesState::Finished {
             return StatusFreshness::Finished;
         }
-        match self.writer_pid {
-            None => StatusFreshness::Legacy,
-            Some(pid) => {
-                if std::fs::symlink_metadata(proc_root.join(pid.to_string())).is_ok() {
-                    StatusFreshness::Live
-                } else {
-                    StatusFreshness::WriterGone
-                }
-            }
+        let Some(pid) = self.writer_pid else {
+            return StatusFreshness::Legacy;
+        };
+        if std::fs::symlink_metadata(proc_root.join(pid.to_string())).is_err() {
+            return StatusFreshness::WriterGone;
         }
+        let ahead_secs = self.updated_epoch_secs.saturating_sub(now_epoch_secs);
+        if ahead_secs > FUTURE_STAMP_TOLERANCE_SECS as i64 {
+            return StatusFreshness::ClockSkew {
+                ahead_secs: ahead_secs as u64,
+            };
+        }
+        // Negative age (stamp within tolerance ahead of the
+        // reader) reads as age 0.
+        let age_secs = self.age_secs(now_epoch_secs).max(0) as u64;
+        if max_age_secs.is_some_and(|max| age_secs > max) {
+            return StatusFreshness::StaleAge { age_secs };
+        }
+        StatusFreshness::Live
     }
 
     /// Seconds between the snapshot's `updated_epoch_secs`
@@ -1058,6 +1150,191 @@ mod tests {
         let mut ancient = sample();
         ancient.updated_epoch_secs = i64::MIN;
         assert_eq!(ancient.age_secs(i64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn freshness_at_clock_skew_beyond_tolerance_only() {
+        assert_eq!(FUTURE_STAMP_TOLERANCE_SECS, 120);
+        assert_eq!(
+            StatusFreshness::ClockSkew { ahead_secs: 1 }.as_str(),
+            "clock-skew"
+        );
+        assert_eq!(
+            StatusFreshness::StaleAge { age_secs: 1 }.as_str(),
+            "stale-age"
+        );
+
+        // Fixture proc root: only pid 4242 "exists".
+        let temp = TempDir::new("freshness-skew");
+        let proc_root = temp.base.join("proc");
+        std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+        let live = sample_v2(); // updated_epoch_secs 1_700_000_120
+        let updated = live.updated_epoch_secs;
+
+        // Beyond tolerance: clock-skew, however tight a
+        // maximum age is also judged.
+        for max_age in [None, Some(0)] {
+            assert_eq!(
+                live.freshness_at(
+                    &proc_root,
+                    updated - FUTURE_STAMP_TOLERANCE_SECS as i64 - 1,
+                    max_age
+                ),
+                StatusFreshness::ClockSkew {
+                    ahead_secs: FUTURE_STAMP_TOLERANCE_SECS + 1
+                }
+            );
+        }
+        // At the tolerance boundary and inside it, a future
+        // stamp still reads Live at age 0 — even against a
+        // zero maximum age (age 0 is not over it).
+        for ahead in [FUTURE_STAMP_TOLERANCE_SECS as i64, 60, 1] {
+            assert_eq!(
+                live.freshness_at(&proc_root, updated - ahead, Some(0)),
+                StatusFreshness::Live,
+                "ahead {ahead}"
+            );
+        }
+
+        // Writer-gone beats skew: a dead writer is proven
+        // stale whatever the clocks say.
+        let mut gone = sample_v2();
+        gone.writer_pid = Some(4243);
+        assert_eq!(
+            gone.freshness_at(&proc_root, updated - 10_000, Some(0)),
+            StatusFreshness::WriterGone
+        );
+
+        // Ahead amount saturates rather than overflowing.
+        let mut far_future = sample_v2();
+        far_future.started_epoch_secs = i64::MAX;
+        far_future.updated_epoch_secs = i64::MAX;
+        assert_eq!(
+            far_future.freshness_at(&proc_root, i64::MIN, None),
+            StatusFreshness::ClockSkew {
+                ahead_secs: i64::MAX as u64
+            }
+        );
+    }
+
+    #[test]
+    fn freshness_at_stale_age_needs_max_age_and_boundary_is_live() {
+        // Fixture proc root: only pid 4242 "exists".
+        let temp = TempDir::new("freshness-stale");
+        let proc_root = temp.base.join("proc");
+        std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+        let live = sample_v2(); // updated_epoch_secs 1_700_000_120
+        let now = live.updated_epoch_secs + 100;
+
+        // Age over the maximum is stale-age, for starting
+        // and running alike.
+        for state in [
+            SessionServicesState::Starting,
+            SessionServicesState::Running,
+        ] {
+            let mut status = live.clone();
+            status.state = state;
+            assert_eq!(
+                status.freshness_at(&proc_root, now, Some(60)),
+                StatusFreshness::StaleAge { age_secs: 100 }
+            );
+            assert_eq!(
+                status.freshness_at(&proc_root, now, Some(99)),
+                StatusFreshness::StaleAge { age_secs: 100 }
+            );
+            // Age exactly equal to the maximum is still Live.
+            assert_eq!(
+                status.freshness_at(&proc_root, now, Some(100)),
+                StatusFreshness::Live
+            );
+            // No maximum given: age is advisory only.
+            assert_eq!(
+                status.freshness_at(&proc_root, now, None),
+                StatusFreshness::Live
+            );
+        }
+
+        // Writer-gone beats stale-age too.
+        let mut gone = sample_v2();
+        gone.writer_pid = Some(4243);
+        assert_eq!(
+            gone.freshness_at(&proc_root, now, Some(0)),
+            StatusFreshness::WriterGone
+        );
+
+        // Age saturates rather than overflowing.
+        let mut ancient = sample_v2();
+        ancient.started_epoch_secs = i64::MIN;
+        ancient.updated_epoch_secs = i64::MIN;
+        assert_eq!(
+            ancient.freshness_at(&proc_root, i64::MAX, Some(0)),
+            StatusFreshness::StaleAge {
+                age_secs: i64::MAX as u64
+            }
+        );
+    }
+
+    #[test]
+    fn freshness_at_finished_and_legacy_never_stale_or_skew() {
+        // Fixture proc root: only pid 4242 "exists".
+        let temp = TempDir::new("freshness-terminal");
+        let proc_root = temp.base.join("proc");
+        std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+
+        // Finished is terminal: never stale-age, never
+        // clock-skew, with a live pid, a gone pid, or no
+        // pid alike, however old or future-dated.
+        for writer_pid in [Some(4242), Some(4243), None] {
+            let mut finished = sample();
+            finished.state = SessionServicesState::Finished;
+            finished.writer_pid = writer_pid;
+            let updated = finished.updated_epoch_secs;
+            assert_eq!(
+                finished.freshness_at(&proc_root, updated + 10_000, Some(0)),
+                StatusFreshness::Finished
+            );
+            assert_eq!(
+                finished.freshness_at(&proc_root, updated - 10_000, Some(0)),
+                StatusFreshness::Finished
+            );
+        }
+
+        // Legacy has no stamp to judge: never stale-age,
+        // never clock-skew, however old or future-dated.
+        let legacy = sample();
+        let updated = legacy.updated_epoch_secs;
+        assert_eq!(
+            legacy.freshness_at(&proc_root, updated + 10_000, Some(0)),
+            StatusFreshness::Legacy
+        );
+        assert_eq!(
+            legacy.freshness_at(&proc_root, updated - 10_000, Some(0)),
+            StatusFreshness::Legacy
+        );
+    }
+
+    #[test]
+    fn is_stamped_and_freshness_delegation_unchanged() {
+        assert!(!sample().is_stamped());
+        assert!(sample_v2().is_stamped());
+
+        // freshness() keeps its pre-existing verdicts: it
+        // is freshness_at at the stamp instant with no
+        // maximum-age judgement.
+        let temp = TempDir::new("freshness-delegate");
+        let proc_root = temp.base.join("proc");
+        std::fs::create_dir_all(proc_root.join("4242")).unwrap();
+        let mut gone = sample_v2();
+        gone.writer_pid = Some(4243);
+        let mut finished = sample_v2();
+        finished.state = SessionServicesState::Finished;
+        for status in [sample(), sample_v2(), gone, finished] {
+            assert_eq!(
+                status.freshness(&proc_root),
+                status.freshness_at(&proc_root, status.updated_epoch_secs, None)
+            );
+        }
+        assert_eq!(sample_v2().freshness(&proc_root), StatusFreshness::Live);
     }
 
     #[test]
