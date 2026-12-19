@@ -27,7 +27,19 @@
 //! neither global is offered or the readout is ambiguous);
 //! `ewmh_control` can ask that WM to focus/move/restate/close
 //! them, but only behind a deny-by-default gate plus per-call
-//! confirmation for close, and the GUI does not drive it yet.
+//! confirmation for close; `wayland_toplevels` is the
+//! Wayland counterpart — enumerate real toplevels (app_id,
+//! title, state, outputs) via
+//! `zwlr_foreign_toplevel_manager_v1`, sync them into the
+//! model, read/activate workspaces via `ext-workspace-v1`,
+//! and send gated activate/close/maximize/minimize/
+//! fullscreen requests (same deny-by-default gate shape,
+//! close needs separate permission plus per-call
+//! confirmation). The GUI lists real Wayland toplevels when
+//! the compositor offers the global and labels the source;
+//! it does not drive control itself. GNOME/Mutter offers
+//! neither Wayland global, so those readouts honestly error
+//! there.
 //! `rules` adds declarative window rules (app/title pattern
 //! matching merged per-field with a provenance trace, applied
 //! to model windows); `placement` adds strut/work-area
@@ -39,11 +51,11 @@
 //! three are pure planners: they decide, the platform paths
 //! apply.
 //! `probe` reads real session/DRM/process
-//! state on Linux and documents the Wayland
-//! foreign-toplevel, Win32 and macOS Accessibility paths that
-//! would apply placements; until one is wired, windows here
-//! are model windows and the UI labels them as such. There is
-//! no kill/force-close anywhere in the API.
+//! state on Linux and names the control path that applies
+//! on this host; Win32 and macOS Accessibility remain
+//! unwired, and where no real channel answers the windows
+//! are model windows and the UI labels them as such. There
+//! is no kill/force-close anywhere in the API.
 
 pub mod agent;
 pub mod drag;
@@ -59,6 +71,7 @@ pub use crabby_suite_ui::png;
 pub mod probe;
 pub mod shell;
 pub mod shortcuts;
+pub mod wayland_toplevels;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, MonitorView, WindowView, WorkspaceView,
@@ -119,6 +132,18 @@ pub use shell::{
     DiagnosticSeverity, MAX_ACCESS_NODES, MAX_LABEL_CHARS,
 };
 pub use shortcuts::{Chord, ShortcutRegistry, WmAction};
+pub use wayland_toplevels::{
+    check_control_gate as wayland_check_control_gate, list_toplevels as wayland_list_toplevels,
+    list_workspaces as wayland_list_workspaces, parse_cli_spec as wayland_parse_cli_spec,
+    plan_control as wayland_plan_control, plan_workspace as wayland_plan_workspace,
+    sync_into as wayland_sync_into, sync_workspaces_into as wayland_sync_workspaces_into,
+    PlannedWaylandRequest, PlannedWorkspaceRequest, ToplevelSelector, ToplevelSnapshot,
+    WaylandControlRequest, WaylandGate, WaylandOutput, WaylandToplevel, WaylandWm,
+    WaylandWorkspace, WaylandWorkspaceGroup, WaylandWorkspaceRequest, WorkspaceSelector,
+    WorkspaceSnapshot, DEFAULT_TIMEOUT as WAYLAND_TIMEOUT,
+    TOPLEVEL_MANAGER_INTERFACE as WAYLAND_TOPLEVEL_MANAGER_INTERFACE,
+    WORKSPACE_MANAGER_INTERFACE as WAYLAND_WORKSPACE_MANAGER_INTERFACE,
+};
 
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {

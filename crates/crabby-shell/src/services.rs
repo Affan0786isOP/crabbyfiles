@@ -83,6 +83,55 @@ pub enum ServiceEvent {
     },
     /// Human-readable server state for the status line.
     Status(String),
+    /// Unity LauncherEntry progress/badge update
+    /// (com.canonical.Unity.LauncherEntry.Update): the real
+    /// producer protocol behind taskbar progress bars/badges.
+    LauncherEntry {
+        app_uri: String,
+        count: i64,
+        count_visible: bool,
+        progress: f64,
+        progress_visible: bool,
+        urgent: bool,
+    },
+}
+
+/// Parse a com.canonical.Unity.LauncherEntry.Update signal
+/// body: (s app_uri, a{sv} properties). Hostile values are
+/// clamped/capped; unknown properties ignored.
+pub fn parse_launcher_entry(values: &[Value]) -> Option<ServiceEvent> {
+    let app_uri = match values.first() {
+        Some(Value::String(u)) if u.len() <= 512 && !u.chars().any(|c| c.is_control()) => u.clone(),
+        _ => return None,
+    };
+    let (mut count, mut count_visible, mut progress, mut progress_visible, mut urgent) =
+        (0i64, false, 0.0f64, false, false);
+    if let Some(Value::Array { items, .. }) = values.get(1) {
+        for item in items.iter().take(32) {
+            if let Value::DictEntry(k, v) = item {
+                let (Value::String(key), Value::Variant { value, .. }) = (&**k, &**v) else {
+                    continue;
+                };
+                match (key.as_str(), &**value) {
+                    ("count", Value::Int64(n)) => count = (*n).clamp(0, 999_999),
+                    ("count", Value::Int32(n)) => count = i64::from(*n).clamp(0, 999_999),
+                    ("count-visible", Value::Bool(b)) => count_visible = *b,
+                    ("progress", Value::Double(d)) if d.is_finite() => progress = d.clamp(0.0, 1.0),
+                    ("progress-visible", Value::Bool(b)) => progress_visible = *b,
+                    ("urgent", Value::Bool(b)) => urgent = *b,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some(ServiceEvent::LauncherEntry {
+        app_uri,
+        count,
+        count_visible,
+        progress,
+        progress_visible,
+        urgent,
+    })
 }
 
 /// Commands the UI sends back to the server thread.
@@ -576,11 +625,14 @@ mod server {
                     ));
                 }
                 Ok(code) => {
+                    // Another daemon owns notifications; keep the
+                    // connection for LauncherEntry progress/badge
+                    // signals (bus won't deliver Notify calls to
+                    // a name we don't own).
                     let _ = events.send(ServiceEvent::Status(format!(
                         "Notifications: another server owns {NOTIFICATIONS_NAME} \
                          (reply {code}); local alerts only"
                     )));
-                    return;
                 }
                 Err(e) => {
                     let _ = events.send(ServiceEvent::Status(format!(
@@ -589,6 +641,9 @@ mod server {
                     return;
                 }
             }
+            let _ = conn.add_match(
+                "type='signal',interface='com.canonical.Unity.LauncherEntry',member='Update'",
+            );
             let mut last_tick = now_ms();
             loop {
                 // UI commands first (non-blocking drain).
@@ -630,6 +685,18 @@ mod server {
                                     .into(),
                             ));
                             return;
+                        }
+                        if msg.message_type == MessageType::Signal
+                            && msg.fields.interface.as_deref()
+                                == Some("com.canonical.Unity.LauncherEntry")
+                            && msg.fields.member.as_deref() == Some("Update")
+                        {
+                            if let Some(ev) =
+                                parse_launcher_entry(&msg.body_values().unwrap_or_default())
+                            {
+                                let _ = events.send(ev);
+                            }
+                            continue;
                         }
                         let (out, ev) = service.handle(&msg, now_ms());
                         for m in &out {
@@ -703,6 +770,50 @@ mod tests {
             ),
             V::Int32(expire),
         ]
+    }
+
+    #[test]
+    fn launcher_entry_parse_clamps_hostile() {
+        let ev = parse_launcher_entry(&[
+            V::String("application://firefox.desktop".into()),
+            V::dict(
+                "s",
+                "v",
+                vec![
+                    (V::String("count".into()), V::variant(V::Int64(-5)).unwrap()),
+                    (
+                        V::String("count-visible".into()),
+                        V::variant(V::Bool(true)).unwrap(),
+                    ),
+                    (
+                        V::String("progress".into()),
+                        V::variant(V::Double(7.5)).unwrap(),
+                    ),
+                    (
+                        V::String("progress-visible".into()),
+                        V::variant(V::Bool(true)).unwrap(),
+                    ),
+                    (
+                        V::String("urgent".into()),
+                        V::variant(V::Bool(true)).unwrap(),
+                    ),
+                ],
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            ev,
+            ServiceEvent::LauncherEntry {
+                app_uri: "application://firefox.desktop".into(),
+                count: 0,
+                count_visible: true,
+                progress: 1.0,
+                progress_visible: true,
+                urgent: true,
+            }
+        );
+        assert!(parse_launcher_entry(&[V::String("bad\u{7}".into())]).is_none());
+        assert!(parse_launcher_entry(&[]).is_none());
     }
 
     #[test]
