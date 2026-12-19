@@ -1,4 +1,4 @@
-//! Shell panels (shell-next22/23/24): the non-Settings shell surfaces
+//! Shell panels (shell-next22/23/24/25): the non-Settings shell surfaces
 //! that had no shared entry point — widgets board, clipboard
 //! history panel, emoji/symbol/GIF picker and the snipping /
 //! screenshot tool. Start, tray, notification center, taskbar
@@ -52,6 +52,10 @@ pub enum PanelKind {
     Flyout,
     DesktopMenu,
     Oobe,
+    StartRecs,
+    TrayOverflow,
+    NotifGroups,
+    SearchProviders,
 }
 
 impl PanelKind {
@@ -69,6 +73,10 @@ impl PanelKind {
             PanelKind::Flyout => "flyout",
             PanelKind::DesktopMenu => "desktopmenu",
             PanelKind::Oobe => "oobe",
+            PanelKind::StartRecs => "startrecs",
+            PanelKind::TrayOverflow => "trayoverflow",
+            PanelKind::NotifGroups => "notifgroups",
+            PanelKind::SearchProviders => "searchproviders",
         }
     }
     /// Guarded applet-backend state file stem.
@@ -86,6 +94,10 @@ impl PanelKind {
             PanelKind::Flyout => "flyout_depth",
             PanelKind::DesktopMenu => "desktop_menu_depth",
             PanelKind::Oobe => "oobe_depth",
+            PanelKind::StartRecs => "start_recommendations_depth",
+            PanelKind::TrayOverflow => "tray_overflow_depth",
+            PanelKind::NotifGroups => "notification_grouping_depth",
+            PanelKind::SearchProviders => "search_provider_depth",
         }
     }
     pub fn owed(self) -> &'static str {
@@ -126,6 +138,18 @@ impl PanelKind {
             PanelKind::Oobe => {
                 "installer/OOBE session host leg owed (first-run model stored; no account, network or privacy choice was applied to a real session)"
             }
+            PanelKind::StartRecs => {
+                "compositor Start host leg owed (recommendations model stored; nothing was launched, opened or tracked live)"
+            }
+            PanelKind::TrayOverflow => {
+                "compositor taskbar host leg owed (overflow and jump-list model stored; no tray icon, badge or jump list changed live)"
+            }
+            PanelKind::NotifGroups => {
+                "notification daemon host leg owed (grouping model stored; no notification was shown, grouped or acted on live, contents never stored)"
+            }
+            PanelKind::SearchProviders => {
+                "search/indexer host leg owed (provider model stored; no query was run, logged or sent to a web provider)"
+            }
         }
     }
     fn item_key(self) -> &'static str {
@@ -142,6 +166,10 @@ impl PanelKind {
             PanelKind::Flyout => "device",
             PanelKind::DesktopMenu => "entry",
             PanelKind::Oobe => "step",
+            PanelKind::StartRecs => "recommendation",
+            PanelKind::TrayOverflow => "icon",
+            PanelKind::NotifGroups => "group",
+            PanelKind::SearchProviders => "provider",
         }
     }
 }
@@ -858,6 +886,280 @@ pub const TILE_CATALOGUE: &[(&str, &str, &str)] = &[
     ("battery-saver", "Battery saver", "Power surface"),
 ];
 
+const STARTRECS_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_apps",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_files",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_websites",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_recent",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_most_used",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_pinned_folders",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "history_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "max_items",
+        kind: PrefKind::Num(1, 50),
+        default: "12",
+    },
+    PrefSpec {
+        key: "retention_days",
+        kind: PrefKind::Num(1, 365),
+        default: "30",
+    },
+    PrefSpec {
+        key: "clear_on_signout",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "layout",
+        kind: PrefKind::Choice(&["more-pins", "balanced", "more-recommendations"]),
+        default: "balanced",
+    },
+    PrefSpec {
+        key: "reason_labels",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "telemetry",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+];
+const TRAYOVERFLOW_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "overflow_enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "corner_behaviour",
+        kind: PrefKind::Choice(&["chevron", "always-show-all", "hide-overflow"]),
+        default: "chevron",
+    },
+    PrefSpec {
+        key: "combine_mode",
+        kind: PrefKind::Choice(&["always", "when-full", "never"]),
+        default: "when-full",
+    },
+    PrefSpec {
+        key: "show_labels",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_badges",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "alignment",
+        kind: PrefKind::Choice(&["center", "left"]),
+        default: "center",
+    },
+    PrefSpec {
+        key: "multi_monitor",
+        kind: PrefKind::Choice(&["all", "primary", "per-monitor"]),
+        default: "all",
+    },
+    PrefSpec {
+        key: "show_on_all_monitors",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "jump_lists_enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "jump_recent_max",
+        kind: PrefKind::Num(0, 30),
+        default: "10",
+    },
+    PrefSpec {
+        key: "attention_flash",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+const NOTIFGROUPS_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "grouping_enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "group_by",
+        kind: PrefKind::Choice(&["app", "priority", "none"]),
+        default: "app",
+    },
+    PrefSpec {
+        key: "sort_by",
+        kind: PrefKind::Choice(&["priority", "time", "app"]),
+        default: "priority",
+    },
+    PrefSpec {
+        key: "expand_default",
+        kind: PrefKind::Choice(&["collapsed", "expanded"]),
+        default: "collapsed",
+    },
+    PrefSpec {
+        key: "quiet_hours_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "quiet_start_hour",
+        kind: PrefKind::Num(0, 23),
+        default: "22",
+    },
+    PrefSpec {
+        key: "quiet_end_hour",
+        kind: PrefKind::Num(0, 23),
+        default: "7",
+    },
+    PrefSpec {
+        key: "history_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "retention_days",
+        kind: PrefKind::Num(0, 90),
+        default: "7",
+    },
+    PrefSpec {
+        key: "banner_actions",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "critical_breakthrough",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_previews",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "max_groups",
+        kind: PrefKind::Num(1, 100),
+        default: "20",
+    },
+];
+const SEARCHPROVIDERS_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "web_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "web_provider",
+        kind: PrefKind::Choice(&["none", "duckduckgo", "bing", "google"]),
+        default: "none",
+    },
+    PrefSpec {
+        key: "safe_search",
+        kind: PrefKind::Choice(&["strict", "moderate", "off"]),
+        default: "strict",
+    },
+    PrefSpec {
+        key: "query_logging",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "history_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_highlights",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_tips",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "indexing_scope",
+        kind: PrefKind::Choice(&["classic", "enhanced", "off"]),
+        default: "classic",
+    },
+    PrefSpec {
+        key: "max_results",
+        kind: PrefKind::Num(1, 100),
+        default: "20",
+    },
+    PrefSpec {
+        key: "show_recent_searches",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+];
+/// Search provider catalogue: (id, label, kind).
+pub const SEARCH_PROVIDER_CATALOGUE: &[(&str, &str, &str)] = &[
+    ("apps", "Apps", "apps"),
+    ("files", "Files", "files"),
+    ("settings", "Settings", "settings"),
+    ("web", "Web", "web"),
+    ("calendar", "Calendar", "calendar"),
+    ("mail", "Mail", "mail"),
+    ("contacts", "Contacts", "contacts"),
+];
+
 fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
     match kind {
         PanelKind::Widgets => WIDGET_PREFS,
@@ -872,6 +1174,10 @@ fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
         PanelKind::Flyout => FLYOUT_PREFS,
         PanelKind::DesktopMenu => DESKTOPMENU_PREFS,
         PanelKind::Oobe => OOBE_PREFS,
+        PanelKind::StartRecs => STARTRECS_PREFS,
+        PanelKind::TrayOverflow => TRAYOVERFLOW_PREFS,
+        PanelKind::NotifGroups => NOTIFGROUPS_PREFS,
+        PanelKind::SearchProviders => SEARCHPROVIDERS_PREFS,
     }
 }
 
@@ -1035,6 +1341,43 @@ impl PanelState {
                 "personalize:Personalize:link:shown".into(),
                 "terminal:Open terminal here:action:hidden".into(),
             ],
+            PanelKind::StartRecs => vec![
+                "r1:app:Files:recent:0:14".into(),
+                "r2:app:Terminal:frequent:1:42".into(),
+                "r3:file:Quarterly budget.xlsx:recent:0:3".into(),
+                "r4:file:Trip notes.md:frequent:2:9".into(),
+                "r5:website:Example docs:heuristic:5:2".into(),
+                "r6:folder:Documents:pinned:0:0".into(),
+                "r7:folder:Downloads:pinned:0:0".into(),
+                "r8:app:Calendar:heuristic:3:6".into(),
+            ],
+            PanelKind::TrayOverflow => vec![
+                "network:tray:Network:always:false:0".into(),
+                "volume:tray:Volume:always:false:0".into(),
+                "battery:tray:Battery:always:false:0".into(),
+                "bluetooth:tray:Bluetooth:overflow:false:0".into(),
+                "location:tray:Location:overflow:true:0".into(),
+                "microphone:tray:Microphone:overflow:true:0".into(),
+                "sync:tray:Sync:hidden:false:2".into(),
+                "jump-files:jump:Files jump list:recent:false:6".into(),
+                "jump-browser:jump:Browser jump list:pinned:false:4".into(),
+            ],
+            PanelKind::NotifGroups => vec![
+                "mail:Mail:high:5:collapsed:false:2".into(),
+                "calendar:Calendar:normal:2:expanded:false:1".into(),
+                "chat:Chat:normal:9:collapsed:false:3".into(),
+                "system:System:critical:1:expanded:true:0".into(),
+                "updates:Updates:low:3:collapsed:false:1".into(),
+            ],
+            PanelKind::SearchProviders => vec![
+                "apps:apps:Apps:true:8".into(),
+                "files:files:Files:true:8".into(),
+                "settings:settings:Settings:true:5".into(),
+                "calendar:calendar:Calendar:true:4".into(),
+                "mail:mail:Mail:true:4".into(),
+                "contacts:contacts:Contacts:true:4".into(),
+                "web:web:Web:false:5".into(),
+            ],
             PanelKind::Oobe => vec![
                 "language:Language:current:no".into(),
                 "keyboard:Keyboard:pending:yes".into(),
@@ -1105,6 +1448,11 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     if (key == "desktop_folder" || key == "save_folder") && value.split('/').any(|p| p == "..") {
         return Err(format!(
             "{name} {key} refused: parent-directory components are not stored"
+        ));
+    }
+    if key == "query_logging" && value == "true" {
+        return Err(format!(
+            "{name} query_logging refused: search queries are never logged"
         ));
     }
     if key == "telemetry" && value == "true" {
@@ -1392,6 +1740,86 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
                 return Err(format!(
                     "{name} entry refused: malformed context-menu entry record"
                 ));
+            }
+            Ok(item.to_string())
+        }
+
+        PanelKind::StartRecs => {
+            // id:kind:label:reason:age_days:uses (no paths/URLs stored)
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 6
+                || parts[0].is_empty()
+                || !matches!(parts[1], "app" | "file" | "website" | "folder")
+                || parts[2].is_empty()
+                || parts[2].chars().count() > 64
+                || parts[2].contains('/')
+                || parts[2].contains('\\')
+                || !matches!(parts[3], "recent" | "frequent" | "pinned" | "heuristic")
+                || parts[4].parse::<u32>().map(|d| d > 3650).unwrap_or(true)
+                || parts[5].parse::<u32>().map(|n| n > 100000).unwrap_or(true)
+            {
+                return Err(format!("{name} recommendation refused: malformed recommendation record (labels only, never paths or URLs)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::TrayOverflow => {
+            // id:kind:label:visibility:sensitive:badge (no jump paths)
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 6
+                || parts[0].is_empty()
+                || !matches!(parts[1], "tray" | "jump")
+                || parts[2].is_empty()
+                || parts[2].chars().count() > 48
+                || parts[2].contains('/')
+                || parts[2].contains('\\')
+                || !matches!(
+                    parts[3],
+                    "always" | "overflow" | "hidden" | "recent" | "pinned"
+                )
+                || (parts[1] == "tray" && !matches!(parts[3], "always" | "overflow" | "hidden"))
+                || (parts[1] == "jump" && !matches!(parts[3], "recent" | "pinned"))
+                || !matches!(parts[4], "true" | "false")
+                || parts[5].parse::<u32>().map(|n| n > 999).unwrap_or(true)
+            {
+                return Err(format!("{name} icon refused: malformed tray/jump-list record (counts only, never jump-list paths)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::NotifGroups => {
+            // id:app:priority:count:state:breakthrough:banner_actions (no contents)
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 7
+                || parts[0].is_empty()
+                || parts[1].is_empty()
+                || parts[1].chars().count() > 48
+                || !matches!(parts[2], "critical" | "high" | "normal" | "low")
+                || parts[3].parse::<u32>().map(|n| n > 9999).unwrap_or(true)
+                || !matches!(parts[4], "collapsed" | "expanded")
+                || !matches!(parts[5], "true" | "false")
+                || parts[6].parse::<u32>().map(|n| n > 8).unwrap_or(true)
+            {
+                return Err(format!("{name} group refused: malformed notification-group record (counts only, contents are never stored)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::SearchProviders => {
+            // id:kind:label:enabled:cap
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 5
+                || parts[0].is_empty()
+                || !matches!(
+                    parts[1],
+                    "apps" | "files" | "settings" | "web" | "calendar" | "mail" | "contacts"
+                )
+                || parts[2].is_empty()
+                || parts[2].chars().count() > 48
+                || !matches!(parts[3], "true" | "false")
+                || parts[4]
+                    .parse::<u32>()
+                    .map(|n| n == 0 || n > 50)
+                    .unwrap_or(true)
+            {
+                return Err(format!("{name} provider refused: malformed search-provider record (queries are never stored)"));
             }
             Ok(item.to_string())
         }
@@ -1862,6 +2290,125 @@ impl PanelSurface {
                 ));
                 out.push("links:display and personalize entries deep-link to Display and Personalization".into());
                 out.push("privacy:desktop folder path is redacted for agents; templates create nothing from the model".into());
+            }
+
+            PanelKind::StartRecs => {
+                let count = |k: &str| {
+                    s.items
+                        .iter()
+                        .filter(|i| i.split(':').nth(1) == Some(k))
+                        .count()
+                };
+                out.push(format!(
+                    "recommendations:{} apps:{} files:{} websites:{} folders:{}",
+                    s.items.len(),
+                    count("app"),
+                    count("file"),
+                    count("website"),
+                    count("folder")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted && matches!(p[1], "file" | "website" | "folder") {
+                        "<redacted>"
+                    } else {
+                        p[2]
+                    };
+                    out.push(format!("recommendation:{}:{}:{}:reason {} (heuristic, on-device):{} day(s) ago:{} use(s)", p[0], p[1], label, p[3], p[4], p[5]));
+                }
+                out.push(format!("most_used:{} most-used list follows show_most_used; pinned folders follow show_pinned_folders", s.items.iter().filter(|i| i.split(':').nth(3) == Some("frequent")).count()));
+                out.push("layout_link:Start layout (more pins / balanced / more recommendations) links to Personalization".into());
+                out.push("privacy:file, website and folder names are redacted for agents; reasons are labelled heuristics, no telemetry, clear history removes every recommendation".into());
+            }
+            PanelKind::TrayOverflow => {
+                let count = |v: &str| {
+                    s.items
+                        .iter()
+                        .filter(|i| i.split(':').nth(3) == Some(v))
+                        .count()
+                };
+                out.push(format!(
+                    "icons:{} always:{} overflow:{} hidden:{} jump_lists:{}",
+                    s.items.len(),
+                    count("always"),
+                    count("overflow"),
+                    count("hidden"),
+                    s.items
+                        .iter()
+                        .filter(|i| i.split(':').nth(1) == Some("jump"))
+                        .count()
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted && p[1] == "jump" {
+                        "<redacted>"
+                    } else {
+                        p[2]
+                    };
+                    out.push(format!(
+                        "icon:{}:{}:{}:{}:sensitive {}:badge {}",
+                        p[0], p[1], label, p[3], p[4], p[5]
+                    ));
+                }
+                out.push(format!("buttons:combine {}, labels {}, badges {}; alignment links to Personalization taskbar settings", s.pref("combine_mode"), s.pref("show_labels"), s.pref("show_badges")));
+                out.push(format!(
+                    "multi_monitor:{} taskbar on all monitors {}; overflow corner {}",
+                    s.pref("multi_monitor"),
+                    s.pref("show_on_all_monitors"),
+                    s.pref("corner_behaviour")
+                ));
+                out.push("privacy:jump-list paths are never stored or returned to agents, counts only; sensitive indicators stay in overflow unless the user always-shows them".into());
+            }
+            PanelKind::NotifGroups => {
+                let total: u32 = s
+                    .items
+                    .iter()
+                    .filter_map(|i| i.split(':').nth(3)?.parse::<u32>().ok())
+                    .sum();
+                out.push(format!(
+                    "groups:{} notifications_modelled:{}",
+                    s.items.len(),
+                    total
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "group:{}:{}:priority {}:{} item(s):{}:breakthrough {}:{} action(s)",
+                        p[0], label, p[2], p[3], p[4], p[5], p[6]
+                    ));
+                }
+                out.push(format!(
+                    "ordering:group by {}, sort by {}, expand default {}; critical first",
+                    s.pref("group_by"),
+                    s.pref("sort_by"),
+                    s.pref("expand_default")
+                ));
+                out.push("links:quiet hours link to Focus, history retention links to Notifications settings".into());
+                out.push("privacy:notification contents are never stored or returned to agents, counts and priorities only".into());
+            }
+            PanelKind::SearchProviders => {
+                let enabled = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("true"))
+                    .count();
+                out.push(format!("providers:{} enabled:{}", s.items.len(), enabled));
+                for (idx, item) in s.items.iter().enumerate() {
+                    let p: Vec<&str> = item.split(':').collect();
+                    out.push(format!(
+                        "provider:{}:{}:{}:enabled {}:cap {}:order {}",
+                        p[0],
+                        p[1],
+                        p[2],
+                        p[3],
+                        p[4],
+                        idx + 1
+                    ));
+                }
+                out.push(format!("web_privacy:web {}, provider {}, safe search {}; queries are never logged or returned to agents", s.pref("web_enabled"), s.pref("web_provider"), s.pref("safe_search")));
+                out.push("indexing_link:indexing scope links to the Search settings surface; highlights and tips are local toggles".into());
+                out.push("privacy:no search query or recent search is stored in the provider model; web results need the indexer/search host leg".into());
             }
             PanelKind::Oobe => {
                 let done = s
@@ -2389,6 +2936,140 @@ impl PanelSurface {
                 out.push(format!("plan_grid:alignment grid spacing {}px with {} icons; snap keeps labels clear of the taskbar", s.pref("icon_spacing_px"), s.pref("icon_size")));
                 preview(&mut out, "no icon snapped anywhere");
             }
+
+            (PanelKind::StartRecs, "recommended-plan") => {
+                out.push(format!("plan_recommended:{} item(s) capped at {}; apps {}, files {}, websites {}; reasons labelled heuristic", s.items.len(), s.pref("max_items"), s.pref("show_apps"), s.pref("show_files"), s.pref("show_websites")));
+                preview(&mut out, "the compositor Start leg renders recommendations; nothing was launched or opened");
+            }
+            (PanelKind::StartRecs, "recent-plan") => {
+                out.push(format!("plan_recent:recent apps and files {}; retention {} day(s); clear-on-signout {}", s.pref("show_recent"), s.pref("retention_days"), s.pref("clear_on_signout")));
+                preview(&mut out, "history is modelled locally; no file was opened");
+            }
+            (PanelKind::StartRecs, "most-used-plan") => {
+                out.push(format!("plan_most_used:most-used list {}; remove an entry to drop it from the list, clear history empties it", s.pref("show_most_used")));
+                preview(
+                    &mut out,
+                    "usage counts are modelled, no telemetry was collected",
+                );
+            }
+            (PanelKind::StartRecs, "folders-plan") => {
+                out.push(format!("plan_folders:pinned folders {}; choose folders in Start, layout links to Personalization", s.pref("show_pinned_folders")));
+                preview(&mut out, "no folder was opened");
+            }
+            (PanelKind::StartRecs, "layout-plan") => {
+                out.push(format!("plan_layout:layout {}; Start layout lives in Personalization, this panel mirrors it", s.pref("layout")));
+                preview(&mut out, "Start was not resized or rearranged live");
+            }
+            (PanelKind::StartRecs, "privacy-plan") => {
+                out.push(format!("plan_privacy:history {}; per-type toggles apps/files/websites; file names redacted for agents; telemetry always off", s.pref("history_enabled")));
+                preview(&mut out, "nothing was tracked or sent");
+            }
+            (PanelKind::TrayOverflow, "overflow-plan") => {
+                let over: Vec<&str> = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("overflow"))
+                    .map(|i| i.split(':').next().unwrap_or(""))
+                    .collect();
+                out.push(format!(
+                    "plan_overflow:corner {}; in overflow {}",
+                    s.pref("corner_behaviour"),
+                    over.join(", ")
+                ));
+                preview(
+                    &mut out,
+                    "the compositor taskbar leg renders the overflow flyout",
+                );
+            }
+            (PanelKind::TrayOverflow, "tray-plan") => {
+                out.push(format!("plan_tray:show/hide per icon, always-show list is user-chosen; sensitive indicators need the user to always-show"));
+                preview(&mut out, "no tray icon changed live");
+            }
+            (PanelKind::TrayOverflow, "buttons-plan") => {
+                out.push(format!(
+                    "plan_buttons:combine {}, labels {}, badges {}, attention flash {}",
+                    s.pref("combine_mode"),
+                    s.pref("show_labels"),
+                    s.pref("show_badges"),
+                    s.pref("attention_flash")
+                ));
+                preview(&mut out, "taskbar buttons were not regrouped live");
+            }
+            (PanelKind::TrayOverflow, "jump-plan") => {
+                out.push(format!("plan_jump:jump lists {}, recent cap {}; recent/pinned counts only, paths never stored; clear removes jump entries", s.pref("jump_lists_enabled"), s.pref("jump_recent_max")));
+                preview(&mut out, "no jump-list entry was opened");
+            }
+            (PanelKind::TrayOverflow, "alignment-plan") => {
+                out.push(format!(
+                    "plan_alignment:alignment {}; taskbar alignment links to Personalization",
+                    s.pref("alignment")
+                ));
+                preview(&mut out, "the taskbar was not realigned live");
+            }
+            (PanelKind::TrayOverflow, "monitors-plan") => {
+                out.push(format!("plan_monitors:multi-monitor {}; taskbar on all monitors {}; per-monitor buttons follow the window's display in the compositor leg", s.pref("multi_monitor"), s.pref("show_on_all_monitors")));
+                preview(&mut out, "no display or taskbar changed live");
+            }
+            (PanelKind::NotifGroups, "grouping-plan") => {
+                out.push(format!("plan_grouping:grouping {}, group by {}, {} group(s); per-app rules set priority, expand state and breakthrough", s.pref("grouping_enabled"), s.pref("group_by"), s.items.len()));
+                preview(&mut out, "the notification daemon leg groups live notifications; contents never stored here");
+            }
+            (PanelKind::NotifGroups, "expand-plan") => {
+                out.push(format!("plan_expand:expand default {}; expand or collapse a group to show its modelled count, never its contents to agents", s.pref("expand_default")));
+                preview(&mut out, "no notification was expanded live");
+            }
+            (PanelKind::NotifGroups, "priority-plan") => {
+                out.push(format!("plan_priority:sort {}; critical, then high, normal, low under priority ordering", s.pref("sort_by")));
+                preview(&mut out, "notification order was not changed live");
+            }
+            (PanelKind::NotifGroups, "quiet-plan") => {
+                out.push(format!("plan_quiet:quiet hours {} {}:00-{}:00 links to Focus; breakthrough list is user-chosen", s.pref("quiet_hours_enabled"), s.pref("quiet_start_hour"), s.pref("quiet_end_hour")));
+                preview(&mut out, "Focus was not started");
+            }
+            (PanelKind::NotifGroups, "history-plan") => {
+                out.push(format!(
+                    "plan_history:history {}, retention {} day(s) links to Notifications settings",
+                    s.pref("history_enabled"),
+                    s.pref("retention_days")
+                ));
+                preview(&mut out, "no notification history was read");
+            }
+            (PanelKind::NotifGroups, "banner-plan") => {
+                out.push(format!("plan_banner:banner actions {}; actions are modelled counts, invoking one is a daemon-leg action", s.pref("banner_actions")));
+                preview(&mut out, "no banner action was invoked");
+            }
+            (PanelKind::SearchProviders, "providers-plan") => {
+                let order: Vec<&str> = s
+                    .items
+                    .iter()
+                    .map(|i| i.split(':').next().unwrap_or(""))
+                    .collect();
+                out.push(format!("plan_providers:order {}; per-provider enable and result caps apply in the search leg", order.join(", ")));
+                preview(&mut out, "no search was run");
+            }
+            (PanelKind::SearchProviders, "web-plan") => {
+                out.push(format!("plan_web:web {}, provider {}, safe search {}; enabling web search is a user choice, queries are never logged", s.pref("web_enabled"), s.pref("web_provider"), s.pref("safe_search")));
+                preview(&mut out, "no query was sent to a web provider");
+            }
+            (PanelKind::SearchProviders, "privacy-plan") => {
+                out.push("plan_privacy:query logging always off, recent searches off unless the user enables them; queries never cross the agent seam".into());
+                preview(&mut out, "no query was recorded");
+            }
+            (PanelKind::SearchProviders, "indexing-plan") => {
+                out.push(format!(
+                    "plan_indexing:indexing scope {} links to the Search settings surface",
+                    s.pref("indexing_scope")
+                ));
+                preview(&mut out, "the indexer was not started or rescoped live");
+            }
+            (PanelKind::SearchProviders, "highlights-plan") => {
+                out.push(format!("plan_highlights:search highlights {}, tips {}; both are local presentation toggles", s.pref("show_highlights"), s.pref("show_tips")));
+                preview(&mut out, "no highlight content was fetched");
+            }
+            (PanelKind::SearchProviders, "caps-plan") => {
+                out.push(format!("plan_caps:overall cap {}; per-provider caps bound each provider's modelled results, refusing never clamping", s.pref("max_results")));
+                preview(&mut out, "no results were produced");
+            }
             (PanelKind::Oobe, "steps-plan") => {
                 out.push(format!("plan_steps:language, keyboard, network, account, privacy, apps, finish; current {}; completed {}", s.pref("current_step"), s.pref("completed")));
                 preview(
@@ -2445,7 +3126,12 @@ impl PanelSurface {
                 apply_add(kind, &mut next, value)
             }
             PanelAction::Remove { value } => {
-                if !allow_loosen && kind != PanelKind::Clipboard {
+                if !allow_loosen
+                    && !matches!(
+                        kind,
+                        PanelKind::Clipboard | PanelKind::StartRecs | PanelKind::NotifGroups
+                    )
+                {
                     return Err(refuse_loosen(name, "removing panel entries"));
                 }
                 apply_remove(kind, &mut next, value)
@@ -2457,21 +3143,32 @@ impl PanelSurface {
                 apply_move(kind, &mut next, value, *delta)
             }
             PanelAction::Clear { value } => {
-                if kind == PanelKind::Clipboard && value != "confirm-clear" {
+                if matches!(kind, PanelKind::Clipboard | PanelKind::StartRecs)
+                    && value != "confirm-clear"
+                {
                     return Err(format!(
                         "{name} clear-all refused: re-run with the confirm-clear token"
                     ));
                 }
-                if !allow_loosen && kind != PanelKind::Clipboard {
+                if !allow_loosen
+                    && !matches!(
+                        kind,
+                        PanelKind::Clipboard | PanelKind::StartRecs | PanelKind::NotifGroups
+                    )
+                {
                     return Err(refuse_loosen(name, "clearing the panel"));
                 }
                 if matches!(
                     kind,
-                    PanelKind::TaskView | PanelKind::Greeter | PanelKind::Flyout | PanelKind::Oobe
+                    PanelKind::TaskView
+                        | PanelKind::Greeter
+                        | PanelKind::Flyout
+                        | PanelKind::Oobe
+                        | PanelKind::SearchProviders
                 ) {
                     return Err(format!(
                         "{name} clear refused: at least one {} must remain; remove entries one at a time or reset",
-                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", _ => "step" }
+                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", PanelKind::SearchProviders => "provider (disable providers instead)", _ => "step" }
                     ));
                 }
                 let n = match kind {
@@ -2484,6 +3181,12 @@ impl PanelSurface {
                     PanelKind::Emoji => {
                         let before = next.items.len();
                         next.items.retain(|i| i.starts_with("fav:"));
+                        before - next.items.len()
+                    }
+                    PanelKind::TrayOverflow => {
+                        // Clear jump-list entries; tray icons stay.
+                        let before = next.items.len();
+                        next.items.retain(|i| i.split(':').nth(1) != Some("jump"));
                         before - next.items.len()
                     }
                     _ => {
@@ -2539,6 +3242,14 @@ fn notification_rank(v: &str) -> i64 {
     match v {
         "count" => 1,
         "preview" => 2,
+        _ => 0,
+    }
+}
+
+fn safe_search_rank(v: &str) -> i64 {
+    match v {
+        "moderate" => 1,
+        "off" => 2,
         _ => 0,
     }
 }
@@ -2762,6 +3473,112 @@ fn apply_set(
                 *item = validate_item(kind, &format!("{}:{}:{}:{}", p[0], p[1], p[2], value))?;
                 return Ok(format!("{name} entry {target} stored: {value}"));
             }
+
+            (PanelKind::StartRecs, "reason") => {
+                if !allow_loosen {
+                    return Err(refuse_loosen(name, "changing a recommendation reason"));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| {
+                        format!("{name} reason refused: no recommendation {target:?}")
+                    })?;
+                let p: Vec<&str> = item.split(':').collect();
+                *item = validate_item(
+                    kind,
+                    &format!("{}:{}:{}:{}:{}:{}", p[0], p[1], p[2], value, p[4], p[5]),
+                )?;
+                return Ok(format!(
+                    "{name} recommendation {target} reason stored: {value} (heuristic)"
+                ));
+            }
+            (PanelKind::TrayOverflow, "visibility") | (PanelKind::TrayOverflow, "badge") => {
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no tray icon {target:?}"))?;
+                let p: Vec<&str> = item.split(':').collect();
+                if !allow_loosen && scope == "visibility" && value == "always" && p[4] == "true" {
+                    return Err(refuse_loosen(
+                        name,
+                        "always-showing a sensitive tray indicator",
+                    ));
+                }
+                if !allow_loosen && scope == "badge" {
+                    return Err(refuse_loosen(name, "setting a badge count"));
+                }
+                let candidate = if scope == "visibility" {
+                    format!("{}:{}:{}:{}:{}:{}", p[0], p[1], p[2], value, p[4], p[5])
+                } else {
+                    format!("{}:{}:{}:{}:{}:{}", p[0], p[1], p[2], p[3], p[4], value)
+                };
+                *item = validate_item(kind, &candidate)?;
+                return Ok(format!("{name} icon {target} {scope} stored: {value}"));
+            }
+            (PanelKind::NotifGroups, "priority")
+            | (PanelKind::NotifGroups, "expanded")
+            | (PanelKind::NotifGroups, "breakthrough") => {
+                if !allow_loosen && scope == "breakthrough" && value == "true" {
+                    return Err(refuse_loosen(name, "enabling notification breakthrough"));
+                }
+                if !allow_loosen && scope == "priority" && value == "critical" {
+                    return Err(refuse_loosen(name, "raising a group to critical priority"));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| {
+                        format!("{name} {scope} refused: no notification group {target:?}")
+                    })?;
+                let p: Vec<&str> = item.split(':').collect();
+                let candidate = match scope {
+                    "priority" => format!(
+                        "{}:{}:{}:{}:{}:{}:{}",
+                        p[0], p[1], value, p[3], p[4], p[5], p[6]
+                    ),
+                    "expanded" => format!(
+                        "{}:{}:{}:{}:{}:{}:{}",
+                        p[0], p[1], p[2], p[3], value, p[5], p[6]
+                    ),
+                    _ => format!(
+                        "{}:{}:{}:{}:{}:{}:{}",
+                        p[0], p[1], p[2], p[3], p[4], value, p[6]
+                    ),
+                };
+                *item = validate_item(kind, &candidate)?;
+                return Ok(format!("{name} group {target} {scope} stored: {value}"));
+            }
+            (PanelKind::SearchProviders, "enabled") | (PanelKind::SearchProviders, "cap") => {
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| {
+                        format!("{name} {scope} refused: no search provider {target:?}")
+                    })?;
+                let p: Vec<&str> = item.split(':').collect();
+                if !allow_loosen && scope == "enabled" && value == "true" && p[1] == "web" {
+                    return Err(refuse_loosen(name, "enabling the web search provider"));
+                }
+                if !allow_loosen && scope == "cap" {
+                    let new: i64 = value.parse().unwrap_or(i64::MAX);
+                    let old: i64 = p[4].parse().unwrap_or(0);
+                    if new > old {
+                        return Err(refuse_loosen(name, "raising a provider result cap"));
+                    }
+                }
+                let candidate = if scope == "enabled" {
+                    format!("{}:{}:{}:{}:{}", p[0], p[1], p[2], value, p[4])
+                } else {
+                    format!("{}:{}:{}:{}:{}", p[0], p[1], p[2], p[3], value)
+                };
+                *item = validate_item(kind, &candidate)?;
+                return Ok(format!("{name} provider {target} {scope} stored: {value}"));
+            }
             (PanelKind::Oobe, "state") => {
                 if target == "privacy" && value == "skipped" {
                     return Err(format!(
@@ -2850,6 +3667,28 @@ fn apply_set(
                     | "pin_option"
                     | "biometric_option"
                     | "smartcard_option"
+                    | "show_apps"
+                    | "show_files"
+                    | "show_websites"
+                    | "show_recent"
+                    | "show_most_used"
+                    | "show_pinned_folders"
+                    | "reason_labels"
+                    | "overflow_enabled"
+                    | "show_labels"
+                    | "show_badges"
+                    | "show_on_all_monitors"
+                    | "jump_lists_enabled"
+                    | "attention_flash"
+                    | "grouping_enabled"
+                    | "banner_actions"
+                    | "critical_breakthrough"
+                    | "show_previews"
+                    | "enabled"
+                    | "web_enabled"
+                    | "show_highlights"
+                    | "show_tips"
+                    | "show_recent_searches"
             );
         let weakening = canonical == "false"
             && old == "true"
@@ -2867,6 +3706,8 @@ fn apply_set(
                     | "battery_saver"
                     | "resume_on_boot"
                     | "password_option"
+                    | "clear_on_signout"
+                    | "quiet_hours_enabled"
             );
         let growing = matches!(
             key,
@@ -2885,6 +3726,10 @@ fn apply_set(
                 | "icon_spacing_px"
                 | "progress_pct"
                 | "max_transfer_mb"
+                | "max_items"
+                | "jump_recent_max"
+                | "max_groups"
+                | "max_results"
         ) && canonical.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0);
         let exposing = (key == "location_mode" && canonical != "none")
             || (key == "city" && !canonical.is_empty())
@@ -2910,7 +3755,25 @@ fn apply_set(
                     | "network_setup"
                     | "account_setup"
             ) && canonical != old)
-            || (key == "diagnostics" && canonical != "off" && canonical != old);
+            || (key == "diagnostics" && canonical != "off" && canonical != old)
+            || (key == "layout"
+                && canonical == "more-recommendations"
+                && old != "more-recommendations")
+            || (key == "corner_behaviour"
+                && canonical == "always-show-all"
+                && old != "always-show-all")
+            || (matches!(
+                key,
+                "combine_mode"
+                    | "alignment"
+                    | "multi_monitor"
+                    | "group_by"
+                    | "sort_by"
+                    | "expand_default"
+                    | "web_provider"
+                    | "indexing_scope"
+            ) && canonical != old)
+            || (key == "safe_search" && safe_search_rank(&canonical) > safe_search_rank(&old));
         if enabling || weakening || growing || exposing {
             return Err(refuse_loosen(name, &format!("setting {key}")));
         }
@@ -2928,6 +3791,38 @@ fn apply_set(
         };
         if vol > cap {
             return Err(format!("{name} {key}={} is out of bounds (volume {vol}% over cap {cap}%); refusing, not clamping", canonical));
+        }
+    }
+    if kind == PanelKind::SearchProviders && (key == "web_enabled" || key == "web_provider") {
+        let web = if key == "web_enabled" {
+            canonical.as_str()
+        } else {
+            state.pref("web_enabled")
+        };
+        let provider = if key == "web_provider" {
+            canonical.as_str()
+        } else {
+            state.pref("web_provider")
+        };
+        if web == "true" && provider == "none" {
+            return Err(format!(
+                "{name} {key} refused: choose a web provider before enabling web search"
+            ));
+        }
+    }
+    if kind == PanelKind::NotifGroups && (key == "quiet_start_hour" || key == "quiet_end_hour") {
+        let start: i64 = if key == "quiet_start_hour" {
+            canonical.parse().unwrap_or(0)
+        } else {
+            state.pref("quiet_start_hour").parse().unwrap_or(0)
+        };
+        let end: i64 = if key == "quiet_end_hour" {
+            canonical.parse().unwrap_or(0)
+        } else {
+            state.pref("quiet_end_hour").parse().unwrap_or(0)
+        };
+        if start == end {
+            return Err(format!("{name} {key}={canonical} is out of bounds (quiet hours need distinct start and end); refusing, not clamping"));
         }
     }
     if kind == PanelKind::Oobe && key == "completed" && canonical == "true" {
@@ -3291,6 +4186,143 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
             state.items.push(record);
             Ok(format!("{name} entry entry{next_id} added stored"))
         }
+
+        PanelKind::StartRecs => {
+            // kind:label:reason
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 3 {
+                return Err(format!("{name} add refused: use <app|file|website|folder>:<label>:<recent|frequent|pinned|heuristic>"));
+            }
+            let cap: usize = state.pref("max_items").parse().unwrap_or(12);
+            if state.items.len() >= cap.max(32) {
+                return Err(format!(
+                    "{name} add refused: recommendations are full; refusing, not dropping"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| i.split(':').next()?.strip_prefix('r')?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("r{next_id}:{}:{}:{}:0:0", parts[0], parts[1], parts[2]);
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!("{name} recommendation r{next_id} added stored"))
+        }
+        PanelKind::TrayOverflow => {
+            // kind:label:visibility  (tray) or jump:label:recent|pinned
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 3 {
+                return Err(format!(
+                    "{name} add refused: use <tray|jump>:<label>:<visibility>"
+                ));
+            }
+            if state.items.len() >= 64 {
+                return Err(format!(
+                    "{name} add refused: taskbar model is full (64 entries)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("icon")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "icon{next_id}:{}:{}:{}:false:0",
+                parts[0], parts[1], parts[2]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!("{name} icon icon{next_id} added stored"))
+        }
+        PanelKind::NotifGroups => {
+            // app:priority
+            let Some((label, priority)) = value.rsplit_once(':') else {
+                return Err(format!(
+                    "{name} add refused: use <app>:<critical|high|normal|low>"
+                ));
+            };
+            if label.contains(':') {
+                return Err(format!("{name} add refused: labels cannot contain ':'"));
+            }
+            let cap: usize = state.pref("max_groups").parse().unwrap_or(20);
+            if state.items.len() >= cap.max(32) {
+                return Err(format!(
+                    "{name} add refused: notification groups are full; refusing, not dropping"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("group")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("group{next_id}:{label}:{priority}:0:collapsed:false:0");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} group group{next_id} added stored (counts only)"
+            ))
+        }
+        PanelKind::SearchProviders => {
+            // catalogue id, or kind:label:cap
+            if let Some((id, label, pkind)) = SEARCH_PROVIDER_CATALOGUE
+                .iter()
+                .find(|(id, ..)| *id == value)
+            {
+                if state.items.iter().any(|i| i.split(':').next() == Some(id)) {
+                    return Err(format!("{name} add refused: provider {id} already exists"));
+                }
+                let enabled = if *pkind == "web" { "false" } else { "true" };
+                state
+                    .items
+                    .push(format!("{id}:{pkind}:{label}:{enabled}:5"));
+                return Ok(format!("{name} provider {id} added stored"));
+            }
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 3 || state.items.len() >= 16 {
+                return Err(format!("{name} add refused: use a catalogue id or <kind>:<label>:<cap> (16 providers max)"));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("provider")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "provider{next_id}:{}:{}:false:{}",
+                parts[0], parts[1], parts[2]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} provider provider{next_id} added stored (disabled)"
+            ))
+        }
         PanelKind::Oobe => {
             // label (optional extra step, skippable)
             if value.is_empty() || value.contains(':') || value.chars().count() > 40 {
@@ -3326,6 +4358,16 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
 
 fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<String, String> {
     let name = kind.name();
+    if kind == PanelKind::SearchProviders && value == "apps" {
+        return Err(format!(
+            "{name} remove refused: the apps provider cannot be removed (disable it instead)"
+        ));
+    }
+    if kind == PanelKind::NotifGroups && value == "system" {
+        return Err(format!(
+            "{name} remove refused: the system group cannot be removed"
+        ));
+    }
     if kind == PanelKind::Oobe && matches!(value, "language" | "privacy" | "finish") {
         return Err(format!("{name} remove refused: core step {value} cannot be removed (the privacy step is never skippable)"));
     }
@@ -3483,7 +4525,7 @@ pub fn parse_panel_action(
         }),
         "reset" => Ok(PanelAction::Reset),
         other => Err(format!(
-            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute or power op exists)"
+            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute, launch, open-file, search-execute or power op exists)"
         )),
     }
 }
@@ -4295,6 +5337,402 @@ mod tests {
             );
         }
         assert!(parse_panel_action("unlock", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next25_start_recommendations_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::StartRecs);
+        assert_eq!(s.state.items.len(), 8);
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "app:Notes:recent".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(
+                PanelAction::Add {
+                    value: "file:/home/user/secret.txt:recent".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(s.apply(set("reason:r9", "frequent"), true).is_applied());
+        assert!(s.apply(set("show_websites", "true"), true).is_applied());
+        assert!(s
+            .apply(set("layout", "more-recommendations"), true)
+            .is_applied());
+        assert!(!s.apply(set("max_items", "999"), true).is_applied());
+        assert!(!s.apply(set("telemetry", "true"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Move {
+                    value: "r9".into(),
+                    delta: -1
+                },
+                true
+            )
+            .is_applied());
+        // Clear history needs the confirm token; agent may clear (tightening).
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        // Agent: cannot enable recommendations/history/websites/layout exposure.
+        let mut a = PanelSurface::in_memory(PanelKind::StartRecs);
+        assert!(a.apply(set("show_files", "false"), false).is_applied());
+        assert!(!a.apply(set("show_files", "true"), false).is_applied());
+        assert!(!a.apply(set("show_websites", "true"), false).is_applied());
+        assert!(!a.apply(set("history_enabled", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("layout", "more-recommendations"), false)
+            .is_applied());
+        assert!(!a.apply(set("max_items", "50"), false).is_applied());
+        assert!(!a.apply(set("reason:r1", "pinned"), false).is_applied());
+        assert!(a
+            .agent_rows()
+            .iter()
+            .all(|r| !r.contains("Quarterly budget")
+                && !r.contains("Example docs")
+                && !r.contains("Documents")));
+        assert!(a.state_rows().iter().any(|r| r.contains("heuristic")));
+        assert!(a
+            .apply(PanelAction::Remove { value: "r3".into() }, false)
+            .is_applied());
+        assert!(a
+            .apply(
+                PanelAction::Clear {
+                    value: "confirm-clear".into()
+                },
+                false
+            )
+            .is_applied());
+        assert!(a.state.items.is_empty());
+        for plan in [
+            "recommended-plan",
+            "recent-plan",
+            "most-used-plan",
+            "folders-plan",
+            "layout-plan",
+            "privacy-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("launch", "", "", 0).is_err());
+        assert!(parse_panel_action("open-file", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next25_taskbar_overflow_depth() {
+        let mut t = PanelSurface::in_memory(PanelKind::TrayOverflow);
+        assert_eq!(t.state.items.len(), 9);
+        assert!(t
+            .apply(
+                PanelAction::Add {
+                    value: "tray:Printer:overflow".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!t
+            .apply(
+                PanelAction::Add {
+                    value: "jump:/home/user/doc:recent".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(t
+            .apply(set("visibility:bluetooth", "always"), true)
+            .is_applied());
+        assert!(t
+            .apply(set("visibility:location", "always"), true)
+            .is_applied());
+        assert!(t.apply(set("badge:sync", "5"), true).is_applied());
+        assert!(t.apply(set("combine_mode", "never"), true).is_applied());
+        assert!(t.apply(set("alignment", "left"), true).is_applied());
+        assert!(!t.apply(set("jump_recent_max", "99"), true).is_applied());
+        // Clear removes only jump-list entries.
+        assert!(t
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        assert!(t
+            .state
+            .items
+            .iter()
+            .all(|i| i.split(':').nth(1) != Some("jump")));
+        // Agent: cannot always-show sensitive indicators, show labels/badges, or raise jump cap.
+        let mut a = PanelSurface::in_memory(PanelKind::TrayOverflow);
+        assert!(!a
+            .apply(set("visibility:location", "always"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("visibility:microphone", "always"), false)
+            .is_applied());
+        assert!(a
+            .apply(set("visibility:bluetooth", "always"), false)
+            .is_applied());
+        assert!(a
+            .apply(set("visibility:network", "overflow"), false)
+            .is_applied());
+        assert!(!a.apply(set("show_labels", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("corner_behaviour", "always-show-all"), false)
+            .is_applied());
+        assert!(!a.apply(set("jump_recent_max", "30"), false).is_applied());
+        assert!(!a.apply(set("badge:sync", "9"), false).is_applied());
+        assert!(a
+            .agent_rows()
+            .iter()
+            .all(|r| !r.contains("Files jump list")));
+        assert!(a
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("paths are never stored")));
+        for plan in [
+            "overflow-plan",
+            "tray-plan",
+            "buttons-plan",
+            "jump-plan",
+            "alignment-plan",
+            "monitors-plan",
+        ] {
+            assert!(
+                t.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_next25_notification_grouping_depth() {
+        let mut n = PanelSurface::in_memory(PanelKind::NotifGroups);
+        assert_eq!(n.state.items.len(), 5);
+        assert!(n
+            .apply(
+                PanelAction::Add {
+                    value: "News:low".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(n.apply(set("priority:chat", "high"), true).is_applied());
+        assert!(n.apply(set("expanded:chat", "expanded"), true).is_applied());
+        assert!(n
+            .apply(set("breakthrough:calendar", "true"), true)
+            .is_applied());
+        assert!(n
+            .apply(set("quiet_hours_enabled", "true"), true)
+            .is_applied());
+        assert!(!n.apply(set("quiet_end_hour", "22"), true).is_applied());
+        assert!(!n.apply(set("max_groups", "999"), true).is_applied());
+        assert!(!n
+            .apply(
+                PanelAction::Remove {
+                    value: "system".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(n
+            .apply(
+                PanelAction::Move {
+                    value: "updates".into(),
+                    delta: -1
+                },
+                true
+            )
+            .is_applied());
+        // Agent: no breakthrough, no previews/history, no critical raise; quiet hours may tighten.
+        let mut a = PanelSurface::in_memory(PanelKind::NotifGroups);
+        assert!(!a
+            .apply(set("breakthrough:mail", "true"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("critical_breakthrough", "true"), false)
+            .is_applied());
+        assert!(!a.apply(set("show_previews", "true"), false).is_applied());
+        assert!(!a.apply(set("history_enabled", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("priority:mail", "critical"), false)
+            .is_applied());
+        assert!(a
+            .apply(set("quiet_hours_enabled", "true"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("quiet_hours_enabled", "false"), false)
+            .is_applied());
+        assert!(a
+            .agent_rows()
+            .iter()
+            .all(|r| !r.contains("group:mail:Mail")));
+        assert!(a
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("contents are never stored")));
+        assert!(a
+            .apply(PanelAction::Clear { value: "".into() }, false)
+            .is_applied());
+        assert!(a.state.items.is_empty());
+        for plan in [
+            "grouping-plan",
+            "expand-plan",
+            "priority-plan",
+            "quiet-plan",
+            "history-plan",
+            "banner-plan",
+        ] {
+            assert!(
+                n.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_next25_search_provider_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::SearchProviders);
+        assert_eq!(s.state.items.len(), 7);
+        assert!(!s.apply(set("web_enabled", "true"), true).is_applied());
+        assert!(s
+            .apply(set("web_provider", "duckduckgo"), true)
+            .is_applied());
+        assert!(s.apply(set("web_enabled", "true"), true).is_applied());
+        assert!(s.apply(set("enabled:web", "true"), true).is_applied());
+        assert!(s.apply(set("cap:files", "12"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "files:Work files:6".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(
+                PanelAction::Add {
+                    value: "web".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(
+                PanelAction::Remove {
+                    value: "apps".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        assert!(!s.apply(set("query_logging", "true"), true).is_applied());
+        assert!(!s.apply(set("max_results", "999"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Move {
+                    value: "web".into(),
+                    delta: -1
+                },
+                true
+            )
+            .is_applied());
+        // Agent: cannot enable web, weaken safe search, enable logging/history, raise caps.
+        let mut a = PanelSurface::in_memory(PanelKind::SearchProviders);
+        assert!(!a.apply(set("web_enabled", "true"), false).is_applied());
+        assert!(!a.apply(set("enabled:web", "true"), false).is_applied());
+        assert!(a.apply(set("enabled:mail", "false"), false).is_applied());
+        assert!(!a.apply(set("safe_search", "off"), false).is_applied());
+        assert!(!a.apply(set("web_provider", "bing"), false).is_applied());
+        assert!(!a.apply(set("history_enabled", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("show_recent_searches", "true"), false)
+            .is_applied());
+        assert!(!a.apply(set("cap:files", "50"), false).is_applied());
+        assert!(a.apply(set("cap:files", "3"), false).is_applied());
+        assert!(a
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("queries are never logged")));
+        for plan in [
+            "providers-plan",
+            "web-plan",
+            "privacy-plan",
+            "indexing-plan",
+            "highlights-plan",
+            "caps-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("search", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next25_panel_persistence_guards() {
+        let dir = std::env::temp_dir().join(format!("crabby-panels25-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.clone(),
+        };
+        for (kind, module) in [
+            (PanelKind::StartRecs, "start_recommendations_depth"),
+            (PanelKind::TrayOverflow, "tray_overflow_depth"),
+            (PanelKind::NotifGroups, "notification_grouping_depth"),
+            (PanelKind::SearchProviders, "search_provider_depth"),
+        ] {
+            let mut surf = PanelSurface::with_roots(kind, roots.clone());
+            assert!(
+                surf.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+            let path = state_file(&roots, module);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{module}"
+                );
+            }
+            assert!(
+                PanelSurface::with_roots(kind, roots.clone())
+                    .load_error
+                    .is_none(),
+                "{module}"
+            );
+            std::fs::write(&path, format!("panel={}\nbogus=1\n", kind.name())).unwrap();
+            let mut corrupt = PanelSurface::with_roots(kind, roots.clone());
+            assert!(corrupt.load_error.is_some(), "{module}");
+            assert!(
+                !corrupt.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+        }
+        // Hand-edited query logging refuses.
+        let spath = state_file(&roots, "search_provider_depth");
+        std::fs::write(&spath, "panel=searchproviders\nquery_logging=true\n").unwrap();
+        assert!(PanelSurface::with_roots(PanelKind::SearchProviders, roots)
+            .load_error
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

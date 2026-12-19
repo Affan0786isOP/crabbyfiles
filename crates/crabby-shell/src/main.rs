@@ -662,6 +662,13 @@ struct Shell {
     flyout_depth: PanelSurface,
     desktop_menu_depth: PanelSurface,
     oobe_depth: PanelSurface,
+    /// Shell-next25 depth panels (Settings search
+    /// "start-recommendations-depth" / "taskbar-overflow-depth" /
+    /// "notification-grouping-depth" / "search-provider-depth").
+    start_recommendations_depth: PanelSurface,
+    tray_overflow_depth: PanelSurface,
+    notification_grouping_depth: PanelSurface,
+    search_provider_depth: PanelSurface,
     widgets_lines: Vec<String>,
     clipboard_lines: Vec<String>,
     emoji_lines: Vec<String>,
@@ -674,6 +681,10 @@ struct Shell {
     flyout_lines: Vec<String>,
     desktopmenu_lines: Vec<String>,
     oobe_lines: Vec<String>,
+    startrecs_lines: Vec<String>,
+    trayoverflow_lines: Vec<String>,
+    notifgroups_lines: Vec<String>,
+    searchproviders_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -973,6 +984,10 @@ impl Shell {
             flyout_depth: PanelSurface::load(PanelKind::Flyout),
             desktop_menu_depth: PanelSurface::load(PanelKind::DesktopMenu),
             oobe_depth: PanelSurface::load(PanelKind::Oobe),
+            start_recommendations_depth: PanelSurface::load(PanelKind::StartRecs),
+            tray_overflow_depth: PanelSurface::load(PanelKind::TrayOverflow),
+            notification_grouping_depth: PanelSurface::load(PanelKind::NotifGroups),
+            search_provider_depth: PanelSurface::load(PanelKind::SearchProviders),
             widgets_lines: Vec::new(),
             clipboard_lines: Vec::new(),
             emoji_lines: Vec::new(),
@@ -985,6 +1000,10 @@ impl Shell {
             flyout_lines: Vec::new(),
             desktopmenu_lines: Vec::new(),
             oobe_lines: Vec::new(),
+            startrecs_lines: Vec::new(),
+            trayoverflow_lines: Vec::new(),
+            notifgroups_lines: Vec::new(),
+            searchproviders_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2748,6 +2767,14 @@ impl Shell {
         self.desktopmenu_lines = self.desktop_menu_depth.state_rows();
         self.oobe_depth.reload();
         self.oobe_lines = self.oobe_depth.state_rows();
+        self.start_recommendations_depth.reload();
+        self.startrecs_lines = self.start_recommendations_depth.state_rows();
+        self.tray_overflow_depth.reload();
+        self.trayoverflow_lines = self.tray_overflow_depth.state_rows();
+        self.notification_grouping_depth.reload();
+        self.notifgroups_lines = self.notification_grouping_depth.state_rows();
+        self.search_provider_depth.reload();
+        self.searchproviders_lines = self.search_provider_depth.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10637,6 +10664,47 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
                 shell.oobe_depth.state.pref("completed")
             ),
         ),
+
+        (
+            "shell.start-recommendations-depth.open",
+            shell.locale.t("start_recommendations_depth").to_string(),
+            format!(
+                "Start recommendations: {} item(s), files {}, websites {}; search start-recommendations-depth for recent, most-used and pinned folders",
+                shell.start_recommendations_depth.state.items.len(),
+                shell.start_recommendations_depth.state.pref("show_files"),
+                shell.start_recommendations_depth.state.pref("show_websites")
+            ),
+        ),
+        (
+            "shell.taskbar-overflow-depth.open",
+            shell.locale.t("taskbar_overflow_depth").to_string(),
+            format!(
+                "Taskbar overflow: {} icon(s), combine {}, alignment {}; search taskbar-overflow-depth for tray, badges and jump lists",
+                shell.tray_overflow_depth.state.items.len(),
+                shell.tray_overflow_depth.state.pref("combine_mode"),
+                shell.tray_overflow_depth.state.pref("alignment")
+            ),
+        ),
+        (
+            "shell.notification-grouping-depth.open",
+            shell.locale.t("notification_grouping_depth").to_string(),
+            format!(
+                "Notification grouping: {} group(s), group by {}, quiet hours {}; search notification-grouping-depth for priority and breakthrough",
+                shell.notification_grouping_depth.state.items.len(),
+                shell.notification_grouping_depth.state.pref("group_by"),
+                shell.notification_grouping_depth.state.pref("quiet_hours_enabled")
+            ),
+        ),
+        (
+            "shell.search-provider-depth.open",
+            shell.locale.t("search_provider_depth").to_string(),
+            format!(
+                "Search providers: {} provider(s), web {}, safe search {}; search search-provider-depth for provider order and caps",
+                shell.search_provider_depth.state.items.len(),
+                shell.search_provider_depth.state.pref("web_enabled"),
+                shell.search_provider_depth.state.pref("safe_search")
+            ),
+        ),
         (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
@@ -11353,6 +11421,18 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
             Some("desktop-menu-depth")
         }
         "oobe-depth" | "first-run setup" | "oobe" | "setup steps" => Some("oobe-depth"),
+        "start-recommendations-depth" | "start recommendations" | "recommended" | "most used" => {
+            Some("start-recommendations-depth")
+        }
+        "taskbar-overflow-depth" | "taskbar overflow" | "tray overflow" | "jump lists" => {
+            Some("taskbar-overflow-depth")
+        }
+        "notification-grouping-depth" | "notification grouping" | "group notifications" => {
+            Some("notification-grouping-depth")
+        }
+        "search-provider-depth" | "search providers" | "web search" | "safe search" => {
+            Some("search-provider-depth")
+        }
         _ => None,
     }
 }
@@ -13280,6 +13360,70 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             "Privacy step never skippable; session leg runs real setup.",
             "First-run state loads on the next surface poll.",
+        ),
+        "start-recommendations-depth" => group_card21(
+            &shell.startrecs_lines,
+            &[
+                "recommendations:",
+                "recommendation:",
+                "most_used:",
+                "layout_link:",
+                "privacy:",
+            ],
+            shell.locale.t("start_recommendations_depth").into(),
+            vec![
+                "Hide files".into(),
+                "Recommended plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Reasons are labelled heuristics; compositor Start leg renders, nothing launched.",
+            "Start recommendations state loads on the next surface poll.",
+        ),
+        "taskbar-overflow-depth" => group_card21(
+            &shell.trayoverflow_lines,
+            &["icons:", "icon:", "buttons:", "multi_monitor:", "privacy:"],
+            shell.locale.t("taskbar_overflow_depth").into(),
+            vec![
+                "Overflow plan".into(),
+                "Buttons plan".into(),
+                "Jump plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Overflow model stored; compositor taskbar leg renders tray and jump lists.",
+            "Taskbar overflow state loads on the next surface poll.",
+        ),
+        "notification-grouping-depth" => group_card21(
+            &shell.notifgroups_lines,
+            &["groups:", "group:", "ordering:", "links:", "privacy:"],
+            shell.locale.t("notification_grouping_depth").into(),
+            vec![
+                "Grouping plan".into(),
+                "Quiet plan".into(),
+                "Banner plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Counts only, contents never stored; daemon leg groups live notifications.",
+            "Notification grouping state loads on the next surface poll.",
+        ),
+        "search-provider-depth" => group_card21(
+            &shell.searchproviders_lines,
+            &[
+                "providers:",
+                "provider:",
+                "web_privacy:",
+                "indexing_link:",
+                "privacy:",
+            ],
+            shell.locale.t("search_provider_depth").into(),
+            vec![
+                "Providers plan".into(),
+                "Web plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Queries never logged; search/indexer leg runs real searches.",
+            "Search provider state loads on the next surface poll.",
         ),
         _ => {
             let lines: Vec<String> = if shell.audit_lines.is_empty() {
@@ -16560,6 +16704,79 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.oobe_lines = shell.oobe_depth.plan_rows("steps-plan", "");
                                     shell.status = "Setup steps: preview only".into();
                                 }
+                                ("start-recommendations-depth", 0) => {
+                                    let out = shell.start_recommendations_depth.apply(
+                                        PanelAction::Set {
+                                            key: "show_files".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("start-recommendations-depth", 1) => {
+                                    shell.startrecs_lines = shell
+                                        .start_recommendations_depth
+                                        .plan_rows("recommended-plan", "");
+                                    shell.status = "Start recommendations: preview only".into();
+                                }
+                                ("start-recommendations-depth", 2) => {
+                                    shell.startrecs_lines = shell
+                                        .start_recommendations_depth
+                                        .plan_rows("privacy-plan", "");
+                                    shell.status =
+                                        "Recommendation privacy: heuristic, no telemetry".into();
+                                }
+                                ("taskbar-overflow-depth", 0) => {
+                                    shell.trayoverflow_lines =
+                                        shell.tray_overflow_depth.plan_rows("overflow-plan", "");
+                                    shell.status = "Taskbar overflow: preview only".into();
+                                }
+                                ("taskbar-overflow-depth", 1) => {
+                                    shell.trayoverflow_lines =
+                                        shell.tray_overflow_depth.plan_rows("buttons-plan", "");
+                                    shell.status = "Taskbar buttons: preview only".into();
+                                }
+                                ("taskbar-overflow-depth", 2) => {
+                                    shell.trayoverflow_lines =
+                                        shell.tray_overflow_depth.plan_rows("jump-plan", "");
+                                    shell.status = "Jump lists: counts only".into();
+                                }
+                                ("notification-grouping-depth", 0) => {
+                                    shell.notifgroups_lines = shell
+                                        .notification_grouping_depth
+                                        .plan_rows("grouping-plan", "");
+                                    shell.status = "Notification grouping: preview only".into();
+                                }
+                                ("notification-grouping-depth", 1) => {
+                                    shell.notifgroups_lines = shell
+                                        .notification_grouping_depth
+                                        .plan_rows("quiet-plan", "");
+                                    shell.status = "Quiet hours: Focus link".into();
+                                }
+                                ("notification-grouping-depth", 2) => {
+                                    shell.notifgroups_lines = shell
+                                        .notification_grouping_depth
+                                        .plan_rows("banner-plan", "");
+                                    shell.status = "Banner actions: preview only".into();
+                                }
+                                ("search-provider-depth", 0) => {
+                                    shell.searchproviders_lines =
+                                        shell.search_provider_depth.plan_rows("providers-plan", "");
+                                    shell.status = "Search providers: preview only".into();
+                                }
+                                ("search-provider-depth", 1) => {
+                                    shell.searchproviders_lines =
+                                        shell.search_provider_depth.plan_rows("web-plan", "");
+                                    shell.status =
+                                        "Web search: user choice, queries never logged".into();
+                                }
+                                ("search-provider-depth", 2) => {
+                                    shell.searchproviders_lines =
+                                        shell.search_provider_depth.plan_rows("privacy-plan", "");
+                                    shell.status = "Search privacy: queries never logged".into();
+                                }
                                 ("widgets-board", _)
                                 | ("clipboard-history", _)
                                 | ("emoji-picker", _)
@@ -16571,7 +16788,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 | ("print-queue-depth", _)
                                 | ("flyout-depth", _)
                                 | ("desktop-menu-depth", _)
-                                | ("oobe-depth", _) => {
+                                | ("oobe-depth", _)
+                                | ("start-recommendations-depth", _)
+                                | ("taskbar-overflow-depth", _)
+                                | ("notification-grouping-depth", _)
+                                | ("search-provider-depth", _) => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Panel refreshed".into();
                                 }
@@ -16661,6 +16882,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "flyout-depth",
                             "desktop-menu-depth",
                             "oobe-depth",
+                            "start-recommendations-depth",
+                            "taskbar-overflow-depth",
+                            "notification-grouping-depth",
+                            "search-provider-depth",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -19470,7 +19695,19 @@ fn surfaces_cli(args: &[String]) -> i32 {
         printqueue|flyout|desktopmenu|oobe remove <id> --confirm | \
         printqueue|flyout|desktopmenu|oobe move <id> <delta> --confirm | \
         printqueue|desktopmenu clear --confirm | \
-        printqueue|flyout|desktopmenu|oobe reset --confirm";
+        printqueue|flyout|desktopmenu|oobe reset --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders state | \
+        startrecs plan <recommended-plan|recent-plan|most-used-plan|folders-plan|layout-plan|privacy-plan> | \
+        trayoverflow plan <overflow-plan|tray-plan|buttons-plan|jump-plan|alignment-plan|monitors-plan> | \
+        notifgroups plan <grouping-plan|expand-plan|priority-plan|quiet-plan|history-plan|banner-plan> | \
+        searchproviders plan <providers-plan|web-plan|privacy-plan|indexing-plan|highlights-plan|caps-plan> | \
+        startrecs|trayoverflow|notifgroups|searchproviders set <key> <value> --confirm | \
+        startrecs add <kind:label:reason> --confirm | trayoverflow add <kind:label:visibility> --confirm | \
+        notifgroups add <app:priority> --confirm | searchproviders add <catalogue-id|kind:label:cap> --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders remove <id> --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders move <id> <delta> --confirm | \
+        startrecs clear confirm-clear --confirm | trayoverflow|notifgroups clear --confirm | \
+        startrecs|trayoverflow|notifgroups|searchproviders reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -21815,7 +22052,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
             }
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
-        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"), "state"] => {
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"), "state"] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
@@ -21828,7 +22066,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "printqueue" => PanelKind::PrintQueue,
                 "flyout" => PanelKind::Flyout,
                 "desktopmenu" => PanelKind::DesktopMenu,
-                _ => PanelKind::Oobe,
+                "oobe" => PanelKind::Oobe,
+                "startrecs" => PanelKind::StartRecs,
+                "trayoverflow" => PanelKind::TrayOverflow,
+                "notifgroups" => PanelKind::NotifGroups,
+                _ => PanelKind::SearchProviders,
             };
             for row in PanelSurface::load(kind).state_rows() {
                 println!("{row}");
@@ -21836,7 +22078,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
             0
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
-        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"), "plan", what, rest @ ..] =>
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"), "plan", what, rest @ ..] =>
         {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
@@ -21850,7 +22093,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "printqueue" => PanelKind::PrintQueue,
                 "flyout" => PanelKind::Flyout,
                 "desktopmenu" => PanelKind::DesktopMenu,
-                _ => PanelKind::Oobe,
+                "oobe" => PanelKind::Oobe,
+                "startrecs" => PanelKind::StartRecs,
+                "trayoverflow" => PanelKind::TrayOverflow,
+                "notifgroups" => PanelKind::NotifGroups,
+                _ => PanelKind::SearchProviders,
             };
             let arg = rest.join(" ");
             let rows = PanelSurface::load(kind).plan_rows(what, &arg);
@@ -21865,8 +22112,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
             }
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
-        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"), op, rest @ ..] =>
-        {
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"), op, rest @ ..] => {
             if let Some(code) = need_confirm(panel) {
                 return code;
             }
@@ -21905,7 +22152,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "printqueue" => PanelKind::PrintQueue,
                 "flyout" => PanelKind::Flyout,
                 "desktopmenu" => PanelKind::DesktopMenu,
-                _ => PanelKind::Oobe,
+                "oobe" => PanelKind::Oobe,
+                "startrecs" => PanelKind::StartRecs,
+                "trayoverflow" => PanelKind::TrayOverflow,
+                "notifgroups" => PanelKind::NotifGroups,
+                _ => PanelKind::SearchProviders,
             };
             outcome_code(&PanelSurface::load(kind).apply(action, true))
         }
@@ -23414,10 +23665,12 @@ mod layout_tests {
         // advanced-system + widgets-board/clipboard-history/
         // emoji-picker/snipping-tool + task-view-overview/
         // quick-tile-edit/share-sheet/lock-greeter + print-queue-depth/
-        // flyout-depth/desktop-menu-depth/oobe-depth + clear history.
+        // flyout-depth/desktop-menu-depth/oobe-depth + start-recommendations-depth/
+        // taskbar-overflow-depth/notification-grouping-depth/search-provider-depth
+        // + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 49 + shell.profiles.len()
+            ShellAction::all().len() + 53 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

@@ -2522,6 +2522,59 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth (2026-12-19, chief/shell-next25)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels,
+      agent::, core::, settings_applet_backends) 81
+      passed (5 new panel tests: recommendations
+      add/reason/layout/clear-history-confirm and
+      enable/history/websites/layout tighten-only with
+      redacted file names, tray visibility/badge/combine/
+      alignment/jump-clear and sensitive always-show
+      tighten-only, notification group priority/expand/
+      breakthrough/quiet-hours bounds and breakthrough/
+      previews/history tighten-only with contents never
+      stored, search provider web-gating/caps/order and
+      web/logging/safe-search tighten-only, no launch/
+      open-file/search op in the grammar, 0600 persistence
+      and corrupt refusal for all four state files plus
+      hand-edited query-logging refusal); shell bin 36
+      passed; crabby-agent shell/catalog 13 passed
+      (catalog pin measured 819 = 811 + 8 from the pin
+      test's own left/right output, then updated). CLI
+      smoke in an isolated HOME for all four panels incl.
+      unconfirmed refusal, out-of-bounds refusals,
+      clear-history confirm token, query-logging refusal
+      and preview plans; state files 0600. 12 screenshots
+      (start-recommendations-depth/taskbar-overflow-depth/
+      notification-grouping-depth/search-provider-depth x
+      Light/Dark/Glass, seeded state) read visually
+      (opaque Glass, no overlap/truncation/tofu, seeded
+      state and host-leg notes visible); gallery header
+      == refs == disk == 2340 (2325 headings, 15
+      pre-existing grouped entries untouched).
+      Pre-existing warnings documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs
+      and the shell-next23 unreachable-pattern warning for
+      virtual desktops in main.rs (untouched, not in touched
+      code).
+- [ ] Real-host proof: compositor Start with live recent/
+      most-used recommendations, pinned folders, per-type
+      privacy toggles and clear history against real usage;
+      compositor taskbar/tray with live overflow flyout,
+      always-show indicators, combine/labels/badges, jump
+      lists with real recent/pinned entries, alignment and
+      multi-monitor taskbars; notification daemon with live
+      per-app grouping, expand/collapse, priority ordering,
+      quiet hours/Focus, history retention, banner actions
+      and critical breakthrough; search/indexer leg with
+      live provider results in registry order, web provider
+      queries with safe search, indexing scope, highlights/
+      tips and result caps; GUI pointer/keyboard
+      interaction with the four cards; screen-reader pass;
+      native-speaker i18n review (en/es/fr/de/ar chrome);
+      high-DPI rendering; Windows/macOS/Linux real-host
+      runs. No live enforcement is claimed until then.
 ## Shell print-queue/flyout/desktop-menu/OOBE depth (2026-12-19, chief/shell-next24)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels, agent::,

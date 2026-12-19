@@ -205,6 +205,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "flyout_state"
                 | "desktopmenu_state"
                 | "oobe_state"
+                | "startrecs_state"
+                | "trayoverflow_state"
+                | "notifgroups_state"
+                | "searchproviders_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -276,6 +280,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "share_apply" | "greeter_apply"
                         | "printqueue_apply" | "flyout_apply"
                         | "desktopmenu_apply" | "oobe_apply"
+                        | "startrecs_apply" | "trayoverflow_apply"
+                        | "notifgroups_apply" | "searchproviders_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1613,7 +1619,11 @@ impl SemanticApp for ShellApp {
                     | "printqueue_state"
                     | "flyout_state"
                     | "desktopmenu_state"
-                    | "oobe_state" => (false, schema(&[])),
+                    | "oobe_state"
+                    | "startrecs_state"
+                    | "trayoverflow_state"
+                    | "notifgroups_state"
+                    | "searchproviders_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1647,7 +1657,11 @@ impl SemanticApp for ShellApp {
                     | "printqueue_apply"
                     | "flyout_apply"
                     | "desktopmenu_apply"
-                    | "oobe_apply" => (
+                    | "oobe_apply"
+                    | "startrecs_apply"
+                    | "trayoverflow_apply"
+                    | "notifgroups_apply"
+                    | "searchproviders_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -4206,6 +4220,90 @@ impl SemanticApp for ShellApp {
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.oobe_apply(action, confirmed, now).map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "settling or skipping first-run steps is user-only in the shell panel and the privacy step is never agent-skippable; no credential was handled")
+            }
+            "startrecs_state" => {
+                let rows = self.api.startrecs_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "startrecs_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .startrecs_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling recommendations/history/websites is user-only in the shell panel; nothing was launched or opened")
+            }
+            "trayoverflow_state" => {
+                let rows = self.api.trayoverflow_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "trayoverflow_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .trayoverflow_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "always-showing sensitive tray indicators is user-only in the shell panel; jump-list paths are never returned")
+            }
+            "notifgroups_state" => {
+                let rows = self.api.notifgroups_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "notifgroups_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .notifgroups_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling notification breakthrough/previews/history is user-only in the shell panel; contents are never returned")
+            }
+            "searchproviders_state" => {
+                let rows = self.api.searchproviders_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "searchproviders_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .searchproviders_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling the web provider, query logging or history is user-only in the shell panel; no query was run or logged")
             }
             other => Err(unknown("shell", other)),
         }

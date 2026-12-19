@@ -7,6 +7,61 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth panels (2026-12-19)
+- **The four depth candidates named by shell-next24 are now
+  dedicated panels**: audit of base bb93129e found Start
+  recommendations only as StartSurface pinned/Recommended
+  rows, tray overflow only as tray/taskbar overflow flyouts,
+  notification grouping only as the notification center/digest
+  model, and search providers only as the search overlay/
+  federation model; none had a depth card/CLI/agent seam, so
+  no substitution was needed and existing surfaces were not
+  rebuilt. They now share one model each (`shell_panels`)
+  across the shell cards "start-recommendations-depth" /
+  "taskbar-overflow-depth" / "notification-grouping-depth" /
+  "search-provider-depth" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces
+  startrecs|trayoverflow|notifgroups|searchproviders
+  state|plan|set|add|remove|move|clear|reset`, and eight
+  agent verbs `shell.startrecs_state`/`startrecs_apply`,
+  `trayoverflow_state`/`trayoverflow_apply`,
+  `notifgroups_state`/`notifgroups_apply`,
+  `searchproviders_state`/`searchproviders_apply` (catalog
+  811 to 819, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Start
+  recommendations: recent/most-used/pinned model with
+  per-type apps/files/websites toggles, pinned folders,
+  most-used management, clear history (confirm token),
+  Personalization layout link, reasons labelled heuristic,
+  no telemetry. Taskbar overflow: tray show/hide/always-show
+  per icon, overflow corner behaviour, combine mode/labels/
+  badges, jump-list recent/pinned counts with clear,
+  alignment link, multi-monitor rules. Notification
+  grouping: per-app group priority/expand-collapse/
+  breakthrough rules, priority ordering, quiet-hours Focus
+  link, history-retention link, banner-action counts,
+  critical breakthrough list; contents never stored or
+  returned. Search providers: apps/files/settings/web/
+  calendar/mail/contacts registry with per-provider enable/
+  order/caps, web privacy (queries never logged, provider
+  choice, safe search), indexing-scope Search link,
+  highlights/tips toggles. Guarded applet-backend state
+  files (canonicalized, atomic 0600, symlink/corrupt
+  refused, strict parsers, bounds refuse, never clamp). No
+  credential, unlock, launch, open-file or search-execute
+  verb exists; agents cannot enable recommendations/history
+  exposure, always-show sensitive tray indicators, enable
+  notification breakthrough, or enable the web provider/
+  query logging; file names, jump-list paths, notification
+  contents and search queries are redacted or never stored.
+  Execution is preview plans with honest host-leg refusals
+  (compositor Start/taskbar, notification daemon, search/
+  indexer owed). Remaining shell backlog: no named
+  dedicated-panel/depth candidate from the shell-next24
+  audit remains; host-leg depth (compositor Start/taskbar/
+  notifications/search, CUPS, flyouts/desktop, installer/
+  OOBE session) and real-host proof remain.
+
 ### Shell print-queue/flyout/desktop-menu/OOBE depth panels (2026-12-19)
 - **Host-leg depth for the four already-covered surfaces is
   now dedicated panels**: audit of base 5672f6b1 found print

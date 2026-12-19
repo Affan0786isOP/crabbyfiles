@@ -126,6 +126,12 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "flyout_depth",
     "desktop_menu_depth",
     "oobe_depth",
+    // Shell-next25 depth panels: Start recommendations,
+    // taskbar overflow, notification grouping, search providers.
+    "start_recommendations_depth",
+    "tray_overflow_depth",
+    "notification_grouping_depth",
+    "search_provider_depth",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -438,6 +444,22 @@ fn default_text(module: &str) -> Option<String> {
             crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Oobe)
                 .to_text_for(crate::shell_panels::PanelKind::Oobe)
         }
+        "start_recommendations_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::StartRecs)
+                .to_text_for(crate::shell_panels::PanelKind::StartRecs)
+        }
+        "tray_overflow_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::TrayOverflow,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::TrayOverflow),
+        "notification_grouping_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::NotifGroups,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::NotifGroups),
+        "search_provider_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::SearchProviders,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::SearchProviders),
         _ => return None,
     })
 }
@@ -722,6 +744,38 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 text,
             )?
             .to_text_for(crate::shell_panels::PanelKind::Oobe),
+            0,
+        ),
+        "start_recommendations_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::StartRecs,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::StartRecs),
+            0,
+        ),
+        "tray_overflow_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::TrayOverflow,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::TrayOverflow),
+            0,
+        ),
+        "notification_grouping_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::NotifGroups,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::NotifGroups),
+            0,
+        ),
+        "search_provider_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::SearchProviders,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::SearchProviders),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

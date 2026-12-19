@@ -383,6 +383,15 @@ pub struct AgentApi {
     pub flyout_depth: PanelSurface,
     pub desktop_menu_depth: PanelSurface,
     pub oobe_depth: PanelSurface,
+    /// Shell-next25 depth panels: Start recommendations,
+    /// taskbar overflow, notification grouping, search
+    /// providers. Tighten-only; file/jump/notification/search
+    /// contents redacted or never stored; no launch/open-file/
+    /// search-execute/credential verb.
+    pub start_recommendations_depth: PanelSurface,
+    pub tray_overflow_depth: PanelSurface,
+    pub notification_grouping_depth: PanelSurface,
+    pub search_provider_depth: PanelSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -465,6 +474,10 @@ impl AgentApi {
             flyout_depth: PanelSurface::in_memory(PanelKind::Flyout),
             desktop_menu_depth: PanelSurface::in_memory(PanelKind::DesktopMenu),
             oobe_depth: PanelSurface::in_memory(PanelKind::Oobe),
+            start_recommendations_depth: PanelSurface::in_memory(PanelKind::StartRecs),
+            tray_overflow_depth: PanelSurface::in_memory(PanelKind::TrayOverflow),
+            notification_grouping_depth: PanelSurface::in_memory(PanelKind::NotifGroups),
+            search_provider_depth: PanelSurface::in_memory(PanelKind::SearchProviders),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -528,6 +541,10 @@ impl AgentApi {
         self.flyout_depth = PanelSurface::load(PanelKind::Flyout);
         self.desktop_menu_depth = PanelSurface::load(PanelKind::DesktopMenu);
         self.oobe_depth = PanelSurface::load(PanelKind::Oobe);
+        self.start_recommendations_depth = PanelSurface::load(PanelKind::StartRecs);
+        self.tray_overflow_depth = PanelSurface::load(PanelKind::TrayOverflow);
+        self.notification_grouping_depth = PanelSurface::load(PanelKind::NotifGroups);
+        self.search_provider_depth = PanelSurface::load(PanelKind::SearchProviders);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -1098,6 +1115,10 @@ impl AgentApi {
             ("flyout", "Flyout depth state: per-device battery levels, known-network/airplane/VPN states, output/input and per-app volume (sensitive read; device/network labels redacted)", "Apply a flyout action: set a preference or lower a level (tighten-only for agents; confirmation-gated; cannot enable discoverability/VPN/spatial or raise volume/brightness beyond caps)"),
             ("desktopmenu", "Desktop menu depth state: sort/group/auto-arrange, icon size/spacing, system-icon exposure, context-menu entries (sensitive read; desktop folder redacted)", "Apply a desktop menu action: set a preference or hide an entry (tighten-only for agents; confirmation-gated; cannot expose system locations/hidden files or show entries)"),
             ("oobe", "First-run setup depth state: step states, skip rules, resume/progress, privacy choices, account presence flag (sensitive read; no credential handled)", "Apply a first-run action: set a privacy-tightening preference (tighten-only for agents; confirmation-gated; cannot skip/settle steps, privacy steps are never agent-skippable, no credential op exists)"),
+            ("startrecs", "Start recommendations depth state: recent/most-used/pinned counts by type, per-type toggles, layout and retention prefs (sensitive read; file/website/folder names redacted, reasons labelled heuristic, no telemetry)", "Apply a Start recommendations action: set a tightening preference, remove an entry or clear history with confirm-clear (tighten-only for agents; confirmation-gated; cannot enable recommendations/history/websites; no launch/open-file op exists)"),
+            ("trayoverflow", "Taskbar overflow depth state: tray always/overflow/hidden counts, sensitive indicators, combine/labels/badges, jump-list counts, alignment and multi-monitor rules (sensitive read; jump-list paths never stored)", "Apply a taskbar overflow action: set a preference or icon visibility (tighten-only for agents; confirmation-gated; cannot always-show sensitive indicators or show labels)"),
+            ("notifgroups", "Notification grouping depth state: per-app group counts/priorities/expand/breakthrough, quiet hours, retention and banner-action counts (sensitive read; contents never stored or returned)", "Apply a notification grouping action: set a tightening preference, collapse a group or clear groups (tighten-only for agents; confirmation-gated; cannot enable breakthrough/previews/history)"),
+            ("searchproviders", "Search provider depth state: provider registry order/enable/caps, web provider and safe-search, indexing scope, highlights/tips (sensitive read; queries never logged or returned)", "Apply a search provider action: set a tightening preference, disable a provider or lower a cap (tighten-only for agents; confirmation-gated; cannot enable web provider/query logging/history or weaken safe search; no search-execute op exists)"),
             ("greeter", "Lock greeter state: user counts/roles, sign-in option presence flags, lock notification/media/widget exposure prefs (sensitive read; user labels redacted, no credential handled)", "Apply a lock greeter action: set a preference (tighten-only for agents; confirmation-gated; cannot expose lock content or enable sign-in options/power menu; no unlock/credential/power op exists)"),
         ] {
             v.push(read(desc));
@@ -1113,7 +1134,11 @@ impl AgentApi {
                 "printqueue" => "printqueue_state",
                 "flyout" => "flyout_state",
                 "desktopmenu" => "desktopmenu_state",
-                _ => "oobe_state",
+                "oobe" => "oobe_state",
+                "startrecs" => "startrecs_state",
+                "trayoverflow" => "trayoverflow_state",
+                "notifgroups" => "notifgroups_state",
+                _ => "searchproviders_state",
             };
             v.push(control(apply_desc));
             v.last_mut().unwrap().name = match name {
@@ -1128,7 +1153,11 @@ impl AgentApi {
                 "printqueue" => "printqueue_apply",
                 "flyout" => "flyout_apply",
                 "desktopmenu" => "desktopmenu_apply",
-                _ => "oobe_apply",
+                "oobe" => "oobe_apply",
+                "startrecs" => "startrecs_apply",
+                "trayoverflow" => "trayoverflow_apply",
+                "notifgroups" => "notifgroups_apply",
+                _ => "searchproviders_apply",
             };
         }
         v
@@ -4308,6 +4337,78 @@ impl AgentApi {
         Ok(out)
     }
 
+    pub fn startrecs_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Start recommendations depth state")?;
+        self.start_recommendations_depth.reload();
+        Ok(self.start_recommendations_depth.agent_rows())
+    }
+    pub fn startrecs_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("startrecs_apply", confirmed, now)?;
+        self.start_recommendations_depth.reload();
+        let out = self.start_recommendations_depth.apply(action, false);
+        self.log(now, "startrecs_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (enabling recommendations/history is user-only; nothing was launched or opened)");
+        Ok(out)
+    }
+
+    pub fn trayoverflow_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("taskbar overflow depth state")?;
+        self.tray_overflow_depth.reload();
+        Ok(self.tray_overflow_depth.agent_rows())
+    }
+    pub fn trayoverflow_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("trayoverflow_apply", confirmed, now)?;
+        self.tray_overflow_depth.reload();
+        let out = self.tray_overflow_depth.apply(action, false);
+        self.log(now, "trayoverflow_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (always-showing sensitive indicators is user-only; no tray icon changed live)");
+        Ok(out)
+    }
+
+    pub fn notifgroups_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("notification grouping depth state")?;
+        self.notification_grouping_depth.reload();
+        Ok(self.notification_grouping_depth.agent_rows())
+    }
+    pub fn notifgroups_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("notifgroups_apply", confirmed, now)?;
+        self.notification_grouping_depth.reload();
+        let out = self.notification_grouping_depth.apply(action, false);
+        self.log(now, "notifgroups_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (enabling breakthrough/previews is user-only; contents were never read)");
+        Ok(out)
+    }
+
+    pub fn searchproviders_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("search provider depth state")?;
+        self.search_provider_depth.reload();
+        Ok(self.search_provider_depth.agent_rows())
+    }
+    pub fn searchproviders_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("searchproviders_apply", confirmed, now)?;
+        self.search_provider_depth.reload();
+        let out = self.search_provider_depth.apply(action, false);
+        self.log(now, "searchproviders_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (enabling web search/logging is user-only; no query was run or logged)");
+        Ok(out)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -6932,6 +7033,14 @@ mod tests {
             "desktopmenu_apply",
             "oobe_state",
             "oobe_apply",
+            "startrecs_state",
+            "startrecs_apply",
+            "trayoverflow_state",
+            "trayoverflow_apply",
+            "notifgroups_state",
+            "notifgroups_apply",
+            "searchproviders_state",
+            "searchproviders_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

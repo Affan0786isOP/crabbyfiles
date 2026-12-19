@@ -2093,6 +2093,69 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth, chief/shell-next25)
+
+Shell-next24's named next largest depth candidates, verified
+against base bb93129e (Start/tray/notification-center/search
+surfaces wired in shell-next10-15 existed; no depth
+card/CLI/agent seam for any of the four, so all four were
+built and no substitution was needed; existing surfaces not
+rebuilt):
+
+| Surface | Before | Disposition |
+|---|---|---|
+| Start recommendations | StartSurface pinned/Recommended rows | **start-recommendations-depth panel built** |
+| Taskbar/tray overflow | tray + taskbar overflow flyouts | **taskbar-overflow-depth panel built** |
+| Notification grouping | notification center/digest model | **notification-grouping-depth panel built** |
+| Search providers | search overlay/federation model | **search-provider-depth panel built** |
+
+The four depth panels extend `shell_panels` as the single
+shared entry points for the shell cards, CLI `surfaces
+startrecs|trayoverflow|notifgroups|searchproviders
+state|plan|set|add|remove|move|clear|reset` and eight agent
+verbs (catalog 811 to 819, measured from the pin test; state
+sensitive, apply host-confirmation-only, tighten-only:
+agents cannot enable recommendations/history exposure,
+always-show sensitive tray indicators, enable notification
+breakthrough/previews/history, or enable the web provider/
+query logging/history or weaken safe search; file names,
+jump-list labels, notification app labels are redacted in
+agent rows and notification contents/search queries are
+never stored or returned; no credential, unlock, launch,
+open-file or search-execute verb exists, asserted in
+tests). Start recommendations: recent apps/files/websites
+with per-type toggles, pinned folders choice, most-used
+list management, clear history, Start layout link to
+Personalization, recommendation reasons labelled heuristic,
+no telemetry. Taskbar overflow: system-tray overflow model
+(show/hide/always-show per icon, overflow corner behaviour),
+taskbar buttons (combine mode, labels, badges), jump lists
+model (recent/pinned counts per app, clear; paths never
+stored), taskbar alignment link, multi-monitor taskbar
+rules. Notification grouping: per-app grouping rules,
+group expand/collapse, priority ordering, quiet hours link
+to Focus, notification history retention link, banner
+actions model, critical breakthrough list; contents never
+returned to agents. Search providers: provider registry
+(apps/files/settings/web/calendar/mail/contacts),
+per-provider enable/order, web search privacy (query never
+logged, provider choice, safe search), indexing scope link
+to the Search surface, search highlights/tips toggles,
+provider result caps. Guarded applet-backend state files
+(`start_recommendations_depth`, `tray_overflow_depth`,
+`notification_grouping_depth`, `search_provider_depth`
+join SURFACE_BACKEND_MODULES; canonicalized, atomic 0600,
+symlink/corrupt refused, strict parsers, bounds refuse,
+never clamp). Updated shell audit: every dedicated panel
+and depth candidate named through shell-next24 now has a
+shared card/CLI/agent seam. Remaining shell surface backlog
+after this bundle: no named dedicated-panel or depth gap
+remains from the shell-next24 audit; what remains is
+host-leg depth (compositor Start/taskbar/notification/
+search legs, indexer, CUPS, compositor flyouts/desktop,
+installer/OOBE session) and real-host proof in
+TESTING_BACKLOG. No live enforcement is claimed.
+
 ## Closed 2026-12-19 (Shell print-queue/flyout/desktop-menu/OOBE depth, chief/shell-next24)
 
 Shell-next23's stated remaining backlog was host-leg depth
