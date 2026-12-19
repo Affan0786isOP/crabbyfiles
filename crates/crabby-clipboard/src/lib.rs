@@ -37,7 +37,16 @@
 //! scored explanations, bulk-curation planning with a
 //! bounded undo/redo journal, capture/watcher policy
 //! simulation (echo/debounce/rate-limit decisions), and a
-//! provenance lineage graph with prune planning.
+//! provenance lineage graph with prune planning, and
+//! Leap-11 depth: content-addressed storage planning
+//! (chunking/dedupe, tiers, quota eviction, compaction,
+//! Merkle scrub), cross-device sync protocol planning
+//! (vector clocks, tombstones, delta batching, backoff,
+//! clock-skew guard), data-loss-prevention policy
+//! planning (rules, floors, linting, simulation),
+//! frecency ranking with diversity re-ranking and
+//! profile comparison, and script/language detection
+//! with directionality and homoglyph hygiene.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -56,14 +65,17 @@ pub mod capture;
 pub mod codec;
 pub mod collections;
 pub mod convert;
+pub mod dlp;
 pub mod exchange;
 pub mod fingerprint;
 pub mod forensics;
+pub mod frecency;
 pub mod grid;
 pub mod i18n;
 pub mod insights;
 pub mod interchange;
 pub mod journal;
+pub mod langdetect;
 pub mod lineage;
 pub mod metrics;
 pub mod mime;
@@ -73,7 +85,9 @@ pub mod persist;
 pub mod query;
 pub mod rich;
 pub mod share;
+pub mod storage;
 pub mod structured;
+pub mod syncproto;
 pub mod transform;
 pub mod vault;
 pub use crabby_suite_ui::png;
@@ -231,4 +245,35 @@ pub use lineage::{
 pub use query::{
     evaluate_entry, parse_query, query_help, search_history, search_history_parsed, FieldFilter,
     QueryHit, QueryNode, QueryReport, MAX_QUERY_CLAUSES, MAX_QUERY_HITS,
+};
+
+pub use dlp::{
+    balanced_policy, compare_policies, destination_matrix, lint_policy, permissive_policy,
+    preset_policy, simulate_policy, strict_policy, Channel, Destination, DlpAction, DlpDecision,
+    DlpPolicy, DlpReason, DlpRule, DlpSimulation, LintFinding, LintKind, PolicyComparison,
+    MAX_DLP_ENTRIES, MAX_DLP_RULES,
+};
+pub use frecency::{
+    compare_profiles, kind_prior, project_ranking, rank_diverse, rank_frecency, score_entry,
+    staleness_report, DiverseRank, FrecencyWeights, ProfileComparison, RankMover, RankProjection,
+    RankedEntry, ScoreFactors, StaleCandidate, StalenessReport, MAX_FRECENCY_ENTRIES,
+    MAX_FRECENCY_RANKS,
+};
+pub use langdetect::{
+    analyze_entry, analyze_text, count_bidi_controls, guess_language, hygiene_report,
+    language_distribution, paste_direction, script_census, script_of, HygieneReport, Language,
+    LanguageDistribution, LanguageGuess, LanguageReport, PasteDirection, Script, ScriptCensus,
+    MAX_LANG_ENTRIES, MAX_LANG_SCAN_BYTES,
+};
+pub use storage::{
+    compare_quota_policies, merkle_root, merkle_root_hex, plan_chunks, plan_compaction,
+    plan_entry_chunks, plan_quota, plan_scrub, plan_storage, tier_for, verify_merkle_root, Chunk,
+    ChunkConfig, ChunkPlan, ChunkStrategy, CompactionPlan, EntryStorage, EvictionPolicy, QuotaPlan,
+    ScrubPlan, StoragePlan, StorageTier, TierPolicy, TierTotals, MAX_CHUNKS, MAX_STORAGE_ENTRIES,
+};
+pub use syncproto::{
+    assess_clock_skew, backoff_schedule, backoff_total_ms, manifest_from_history,
+    plan_conflict_resolutions, plan_delta, validate_device_id, ClockOrder, ConflictResolution,
+    ConflictStrategy, DeltaAction, DeltaConfig, DeltaPlan, DeltaStep, Manifest, ManifestEntry,
+    SkewAssessment, SkewVerdict, TransferBatch, VectorClock, MAX_MANIFEST_ENTRIES,
 };
