@@ -218,6 +218,19 @@ version (currently 0.2.0, pre-release; packaging prep on
   Mock/scripted-transport proof only; live Microsoft
   account and real-desktop proof owed in
   `docs/TESTING_BACKLOG.md`.
+### Explorer archive worker + details columns (2026-12-18)
+- **Archive compress/extract run on a worker thread** behind a
+  modal progress dialog (bytes/percent/elapsed/ETA, Esc/Cancel
+  between entries, input gating, typed worker failure, listing
+  reload): cancelled compress writes no archive, cancelled
+  extract leaves written files in place and reports the count,
+  and the encrypted-archive password prompt retries through
+  the worker with its attempt count intact. Core extractors
+  gained progress/cancellation variants for every format.
+- **Details columns**: choose visible columns (Name/Type/Size/
+  Modified/Extension/Rating/Tags) from the header menu, drag
+  separators to resize, size-to-fit, reset — remembered per
+  folder. Extension sorts; Rating/Tags are display-only.
 
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new

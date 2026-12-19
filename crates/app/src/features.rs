@@ -4251,6 +4251,9 @@ impl App {
         // Archive password prompt is topmost: it is raised by
         // the operation it blocks and owns input until resolved.
         self.draw_archive_prompt(p, text, w, h);
+        // Archive compress/extract progress dialog: modal while
+        // its worker runs, above everything it blocks.
+        self.draw_archive_job(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -4275,6 +4278,9 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.archive_job_key(key) {
+            return Some(false);
+        }
         if self.file_tools_key(key) {
             return Some(false);
         }
@@ -4580,6 +4586,9 @@ impl App {
         None
     }
     pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
+        if self.archive_job_text() {
+            return true;
+        }
         if self.archive_prompt_text(s) {
             return true;
         }
@@ -4668,6 +4677,9 @@ impl App {
         h: f32,
         window: &mut dyn Window,
     ) -> bool {
+        if self.archive_job_click(x, y, w, h) {
+            return true;
+        }
         if self.archive_prompt_click(x, y, w, h) {
             return true;
         }
