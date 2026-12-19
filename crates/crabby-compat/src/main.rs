@@ -61,6 +61,7 @@ use crabby_compat::spice_client::{
     SpiceSocketProbe,
 };
 use crabby_compat::swtpm::{detect_swtpm, plan_swtpm, SwtpmSupervisor};
+use crabby_compat::swtpm::{detect_swtpm, plan_swtpm, SwtpmSpec, SwtpmSupervisor};
 use crabby_compat::vfio::{
     execute_vfio_steps, load_prepared_state, plan_passthrough, probe_iommu_groups,
     restore_steps_for, save_prepared_state, PassthroughRequest, PciAddress,
@@ -2743,6 +2744,96 @@ fn vm_status_cli(args: &[String]) -> ExitCode {
     // vm control/vm guest).
     let (Some(registry_file), Some(name)) = (args.get(2), args.get(3)) else {
     if args.len() > 4 || registry_file.starts_with("--") || name.starts_with("--") {
+/// Print the swtpm argv, QEMU fragment, and binary verdict
+/// shared by raw `tpm plan|serve` and `vm tpm plan|serve`.
+fn print_swtpm_plan(spec: &SwtpmSpec, binary: Option<&std::path::Path>) {
+    println!("tpm plan: {}", spec.argv().join(" "));
+    println!(
+        "  QEMU: -chardev socket,id=chrtpm,path={} \
+         -tpmdev emulator,id=tpm0,chardev=chrtpm \
+         -device tpm-tis,tpmdev=tpm0",
+        spec.socket_path.display()
+    );
+    match binary {
+        Some(path) => println!("  swtpm binary: {}", path.display()),
+        None => println!("  swtpm binary: not found on PATH (unavailable)"),
+
+/// Spawn the guarded swtpm supervisor, hold it for `hold`,
+/// then stop it (socket removed, state dir kept), shared by
+/// raw `tpm serve --execute` and `vm tpm serve --execute`.
+/// `SwtpmSupervisor::spawn` already refuses an existing
+/// socket path instead of replacing it, so callers must not
+/// pre-probe the socket (that would be a racy double check).
+fn execute_swtpm_serve(spec: &SwtpmSpec, binary: &std::path::Path, hold: Duration) -> ExitCode {
+    let mut supervisor = match SwtpmSupervisor::spawn(spec, binary, Duration::from_secs(10)) {
+        Ok(supervisor) => supervisor,
+        Err(e) => {
+            eprintln!("refused: {e}");
+        "swtpm serving {} (state {}); holding for {:?}",
+        spec.socket_path.display(),
+        spec.state_dir.display(),
+        hold
+    std::thread::sleep(hold);
+    supervisor.stop();
+    println!("swtpm stopped; socket removed, state dir kept");
+    ExitCode::SUCCESS
+
+/// `vm tpm <registry.txt> <name> plan|status|serve
+/// --state-dir DIR [--swtpm PATH] [--timeout-secs N]
+/// [--execute]` — managed swtpm for a registered VM, the
+/// counterpart of `vm control`/`vm guest` for the TPM
+/// socket: resolve the saved spec's `tpm_socket` instead of
+/// making the operator retype it for raw `tpm serve`. The
+/// spec does not store a state dir, so `plan`/`serve`
+/// require `--state-dir DIR` explicitly; `status` takes no
+/// flags and probes the socket path metadata only, never
+/// connecting (connecting would consume the TPM channel).
+/// `plan`/`status` are read-only; `serve` is dry-run unless
+/// `--execute`. A spec without `--tpm-socket` is refused.
+fn vm_tpm_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    if !matches!(action.as_str(), "plan" | "status" | "serve") {
+    // Validate the action and flags before reading the
+    // registry, so a malformed invocation never opens it
+    // (same rule as vm guest/vm control). Repeats, unknown
+    // flags, positionals, missing values, and values
+    // starting with `--` are all usage errors.
+    let mut state_dir: Option<PathBuf> = None;
+    let mut swtpm: Option<PathBuf> = None;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--execute" => {
+                if execute {
+                execute = true;
+            "--state-dir" | "--swtpm" => {
+                let slot = if rest[i] == "--state-dir" {
+                    &mut state_dir
+                } else {
+                    &mut swtpm
+                };
+                match rest.get(i + 1) {
+                    Some(v) if !v.starts_with("--") && slot.is_none() => {
+                        *slot = Some(PathBuf::from(v));
+                        i += 2;
+                    _ => return usage(),
+            "--timeout-secs" => match rest.get(i + 1) {
+                Some(v) if timeout_secs.is_none() && !v.starts_with("--") => {
+                    match v.parse::<u64>() {
+                        // Mirror raw `tpm`: 0..=3600.
+                        Ok(n) if n <= 3600 => timeout_secs = Some(n),
+                        _ => return usage(),
+                    i += 2;
+                _ => return usage(),
+            _ => return usage(),
+    // Per-action flag rules: status takes no flags at all;
+    // plan/serve require --state-dir (the spec does not
+    // store it); --swtpm/--timeout-secs/--execute are
+    // serve-only.
+    let flags_ok = match action.as_str() {
+        "status" => state_dir.is_none() && swtpm.is_none() && timeout_secs.is_none() && !execute,
+        "plan" => state_dir.is_some() && swtpm.is_none() && timeout_secs.is_none() && !execute,
+        "serve" => state_dir.is_some(),
+        _ => false,
+    if !flags_ok {
     }
     let file = PathBuf::from(registry_file);
     let (registry, skipped, _) = match load_vm_registry_file(&file) {
@@ -2806,6 +2897,21 @@ fn vm_status_cli(args: &[String]) -> ExitCode {
                     "absent: {} (no SPICE server bound; start the VM with \
                      `vm-run --registry {} {}` — QEMU binds the socket at VM \
                      start — or check the registered --spice-socket path)",
+    let Some(socket) = &spec.tpm_socket else {
+            "refused: VM {name:?} was registered without --tpm-socket, so it has no \
+             TPM socket to plan or serve; re-register it with --tpm-socket \
+             /abs/path.sock and restart it with vm-run --registry"
+    if action == "status" {
+        // Probe metadata only, never connect: connecting
+        // would consume the TPM channel QEMU dials.
+        // symlink_metadata so a symlink is reported as one
+        // (and left untouched), not followed to its target.
+        return match std::fs::symlink_metadata(socket) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    "absent: {} (no swtpm serving; start `crabby-compat vm tpm {} {} \
+                     serve --state-dir DIR --execute`, or run the VM with \
+                     vm-run --registry --tpm-state-dir DIR, which spawns swtpm \
+                     automatically)",
                     socket.display(),
                     file.display(),
                     name
@@ -3054,7 +3160,81 @@ fn vm_status_cli(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
-    }
+                if let Some(parent) = socket.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                        println!(
+                            "note: parent directory {} does not exist; binding \
+                             would fail until it is created",
+                            parent.display()
+                        );
+                }
+            }
+            Err(e) => {
+                eprintln!("refused: cannot stat {}: {e}", socket.display());
+            Ok(md) if md.file_type().is_symlink() => {
+                eprintln!(
+                    "refused: {} is a symlink; swtpm refuses symlinked socket \
+                     paths, remove it or re-register with a real path \
+                     (left untouched)",
+                );
+            Ok(md) => {
+                #[cfg(unix)]
+                let is_socket = {
+                    use std::os::unix::fs::FileTypeExt;
+                    md.file_type().is_socket()
+                };
+                #[cfg(not(unix))]
+                let is_socket = false;
+                if is_socket {
+                        "present: {} is a socket (presence is not proof swtpm is \
+                         alive: a stale socket may have been left behind, and \
+                         status does not connect, so it cannot tell which)",
+                        socket.display()
+                } else {
+                        "refused: {} exists but is not a socket; swtpm would \
+                         refuse to bind over it (left untouched)",
+    let state_dir = state_dir.expect("plan/serve require --state-dir, validated above");
+    let tpm_spec = match plan_swtpm(socket, &state_dir) {
+        Ok(spec) => spec,
+        Err(e) => {
+            eprintln!("refused: {e}");
+        }
+    };
+    // plan takes no --swtpm, so this is detection there;
+    // serve honours an explicit --swtpm over detection.
+    let binary = match &swtpm {
+        Some(path) => Some(path.clone()),
+        None => detect_swtpm(&roots.path_dirs),
+    println!("vm: {} ({})", spec.name, spec.guest.label());
+    println!("tpm socket: {}", socket.display());
+    println!("tpm state dir: {}", state_dir.display());
+    print_swtpm_plan(&tpm_spec, binary.as_deref());
+        "equivalent raw command: crabby-compat tpm serve --socket {} --state-dir {}",
+        socket.display(),
+        state_dir.display()
+        "note: state dir is the TPM identity and is kept; swtpm must serve before \
+         QEMU starts (vm-run --registry --tpm-state-dir spawns it automatically)"
+    if action == "plan" {
+        println!("dry run: nothing spawned");
+        return ExitCode::SUCCESS;
+    if !execute {
+        println!("dry run: nothing spawned (pass --execute to serve)");
+    let Some(binary) = binary else {
+        eprintln!("unavailable: swtpm not found on PATH; nothing spawned");
+        return ExitCode::from(1);
+    if swtpm.is_some() && std::fs::symlink_metadata(&binary).is_err() {
+        eprintln!(
+            "unavailable: swtpm binary {} not found; nothing spawned",
+            binary.display()
+        );
+    // No socket pre-probe here: SwtpmSupervisor::spawn
+    // already refuses an existing socket path (see
+    // execute_swtpm_serve), and probing first would race it.
+    execute_swtpm_serve(
+        &tpm_spec,
+        &binary,
+        Duration::from_secs(timeout_secs.unwrap_or(30)),
+    )
 }
 
 fn vm_registry_cli(args: &[String]) -> ExitCode {
@@ -3706,6 +3886,7 @@ fn main() -> ExitCode {
             vm_looking_glass_cli(&args, &roots)
         }
         Some("vm") if args.get(1).map(String::as_str) == Some("status") => vm_status_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("tpm") => vm_tpm_cli(&args, &roots),
         Some("vm-plan") => {
             let Some((
                 guest,
@@ -7363,17 +7544,7 @@ fn main() -> ExitCode {
                 Some(path) => Some(path),
                 None => detect_swtpm(&roots.path_dirs),
             };
-            println!("tpm plan: {}", spec.argv().join(" "));
-            println!(
-                "  QEMU: -chardev socket,id=chrtpm,path={} \
-                 -tpmdev emulator,id=tpm0,chardev=chrtpm \
-                 -device tpm-tis,tpmdev=tpm0",
-                spec.socket_path.display()
-            );
-            match &binary {
-                Some(path) => println!("  swtpm binary: {}", path.display()),
-                None => println!("  swtpm binary: not found on PATH (unavailable)"),
-            }
+            print_swtpm_plan(&spec, binary.as_deref());
             if !serve {
                 return ExitCode::SUCCESS;
             }
@@ -7385,25 +7556,11 @@ fn main() -> ExitCode {
                 eprintln!("unavailable: swtpm not found on PATH; nothing spawned");
                 return ExitCode::from(1);
             };
-            let hold = Duration::from_secs(timeout_secs.unwrap_or(30));
-            let mut supervisor =
-                match SwtpmSupervisor::spawn(&spec, &binary, Duration::from_secs(10)) {
-                    Ok(supervisor) => supervisor,
-                    Err(e) => {
-                        eprintln!("refused: {e}");
-                        return ExitCode::from(1);
-                    }
-                };
-            println!(
-                "swtpm serving {} (state {}); holding for {:?}",
-                spec.socket_path.display(),
-                spec.state_dir.display(),
-                hold
-            );
-            std::thread::sleep(hold);
-            supervisor.stop();
-            println!("swtpm stopped; socket removed, state dir kept");
-            ExitCode::SUCCESS
+            execute_swtpm_serve(
+                &spec,
+                &binary,
+                Duration::from_secs(timeout_secs.unwrap_or(30)),
+            )
         }
         Some("vfio") => {
             // Probing/planning read sysfs only. Prepare/restore

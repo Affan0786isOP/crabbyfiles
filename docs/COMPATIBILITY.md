@@ -41,6 +41,10 @@ gaming import <settings.txt> [--program <exe>] |
   [--client-dir DIR] [--client PATH]
   [--spice-port N|--no-spice] [--timeout-secs N] [--execute] |
   vm status <registry.txt> <name> |
+  vm tpm <registry.txt> <name> plan --state-dir DIR |
+  status |
+  serve --state-dir DIR [--swtpm PATH] [--timeout-secs N]
+  [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -1142,6 +1146,46 @@ refuse to launch, and `assoc decide` stays decision-only.
   exits 1, malformed arguments exit 2 before the registry
   is read. Evidence is fixture CLI tests; no live QEMU
   guest verified.
+  The TPM channel has the same managed bridge:
+  `vm tpm <registry.txt> <name> plan --state-dir DIR |
+  status | serve --state-dir DIR [--swtpm PATH]
+  [--timeout-secs N] [--execute]` resolves the registered
+  spec's `tpm-socket` (a spec registered without one is
+  refused with the re-register remedy, since its plan has
+  no `tpm-tis` device for QEMU to attach). The state
+  directory is deliberately not stored in the spec: it
+  holds the VM's TPM identity (key material), so the
+  operator supplies it on every `plan`/`serve` and must
+  keep passing the same directory to keep the same TPM;
+  on `--execute` it is created 0700 when missing, refused
+  when symlinked or group/world accessible, and never
+  deleted on stop. `plan` prints the resolved socket, the
+  state dir, the QEMU fragment (`-chardev
+  socket,id=chrtpm,...` plus the `tpmdev`/`tpm-tis`
+  pair), and the equivalent raw `tpm serve --socket ...
+  --state-dir ...` command, and spawns/creates nothing.
+  `status` takes no flags and probes the socket path
+  without connecting (a connect would land on the swtpm
+  control channel): absent reports the `vm tpm ... serve`
+  remedy, a bound socket reports present with the
+  stale-socket caveat, and a regular file or symlink is
+  refused with the victim intact. `serve` dry-runs by
+  default (`dry run: nothing spawned`, nothing created)
+  and on `--execute` runs the same guarded swtpm
+  supervisor as raw `tpm serve`, holding the socket for
+  `--timeout-secs` (default as raw serve, capped at
+  3600), then stops it: socket removed, state dir kept.
+  `--swtpm`/`--timeout-secs`/`--execute` are serve-only,
+  and arguments are validated strictly (exit 2) before
+  the registry is read. The alternative for a plain VM
+  start is `vm-run --registry <registry.txt> <name>
+  --execute --tpm-state-dir DIR [--swtpm PATH]`, which
+  spawns the supervisor for the QEMU run and stops it
+  after; `vm tpm serve` is for holding the TPM socket
+  independently of QEMU. Evidence is fixture/socket CLI
+  tests including an executed serve against a fake
+  `swtpm` fixture; no live swtpm/QEMU run or guest TPM
+  is proven yet — that proof is still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
