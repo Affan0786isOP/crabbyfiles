@@ -39,6 +39,7 @@ use crate::analytics::{
 use crate::bundle::{
     pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
 };
+use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
 use crate::convert::{convert_entry_value, ValueKind};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
@@ -51,6 +52,7 @@ use crate::insights::{
     QueryExplanation, RetentionForecast, DEFAULT_SIMILARITY_THRESHOLD,
 };
 use crate::interchange::{parse_cf_html, CfHtml};
+use crate::journal::{plan_bulk, BulkAction, BulkPlan};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
@@ -61,6 +63,7 @@ use crate::paste::{
     plan_paste, plan_paste_sequence, PastePlan, PasteSequenceOptions, PasteSequencePlan,
     PasteTarget, SequenceSeparator,
 };
+use crate::query::{search_history, QueryReport};
 use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
     ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
@@ -585,6 +588,27 @@ impl AgentApi {
             ActionInfo {
                 name: "value_convert",
                 description: "Leap-9 convert one entry's value (colour/date-time/duration/URL/quantity) with a rendered report; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "query_search",
+                description: "Leap-10 boolean/field query over history with scored explanations; sensitive entries never evaluated or counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "bulk_plan",
+                description: "Leap-10 dry-run bulk curation plan (pin/unpin/remove/move-to-front/mark-copied) per id; sensitive pin/move withheld, nothing mutates",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "capture_simulate",
+                description: "Leap-10 watcher policy simulation over an observation stream; sensitive observations withheld, decisions carry no text",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -1841,6 +1865,106 @@ impl AgentApi {
         })
     }
 
+    /// Leap-10 boolean/field query over history.
+    /// Read-gated; sensitive entries are never evaluated
+    /// or counted, and a sensitive-looking query is
+    /// refused. Refusals audited without the query text.
+    pub fn query_search(&mut self, query: &str, now: i64) -> Result<QueryReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "query_search",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        search_history(&self.history, query).map_err(|e| {
+            self.log(
+                now,
+                "query_search",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-10 dry-run bulk curation plan. Read-gated and
+    /// pure: planning never mutates, so it needs no
+    /// control permission; applying remains the caller's
+    /// confirmed control action.
+    pub fn bulk_plan(
+        &mut self,
+        ids: &[u64],
+        action_token: &str,
+        now: i64,
+    ) -> Result<BulkPlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "bulk_plan",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(action) = BulkAction::from_token(action_token) else {
+            self.log(
+                now,
+                "bulk_plan",
+                "bad action".into(),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown bulk action {action_token:?}"));
+        };
+        plan_bulk(&self.history, ids, action).map_err(|e| {
+            self.log(
+                now,
+                "bulk_plan",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-10 watcher policy simulation over caller-
+    /// supplied observations under the default config.
+    /// Read-gated; sensitive observations are withheld
+    /// and decisions carry no text.
+    pub fn capture_simulate(
+        &mut self,
+        observations: &[Observation],
+        now: i64,
+    ) -> Result<CaptureReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "capture_simulate",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        simulate_capture(observations, &CaptureConfig::default()).map_err(|e| {
+            self.log(
+                now,
+                "capture_simulate",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2788,5 +2912,66 @@ mod tests {
         assert!(denied
             .paste_sequence(&[color_id], "plain", "newline", 303)
             .is_err());
+    }
+    #[test]
+    fn leap10_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let note_id = match history.add("quarterly invoice draft", Source::Manual, 100) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let secret_id = match history.add("password: hunter2secret", Source::Manual, 101) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let report = api.query_search("invoice AND NOT kind:url", 200).unwrap();
+        assert_eq!(report.hits.len(), 1);
+        assert_eq!(report.hits[0].id, note_id);
+        assert_eq!(report.scanned, 1);
+        let plan = api
+            .bulk_plan(&[note_id, secret_id, 999], "pin", 201)
+            .unwrap();
+        assert_eq!(plan.applicable_ids(), vec![note_id]);
+        assert_eq!(plan.withheld, 1);
+        assert_eq!(plan.unknown, 1);
+        assert!(api.bulk_plan(&[note_id], "explode", 202).is_err());
+        let capture = api
+            .capture_simulate(
+                &[
+                    Observation {
+                        at_ms: 0,
+                        app: "editor".into(),
+                        text: "hello".into(),
+                        self_write: false,
+                    },
+                    Observation {
+                        at_ms: 1_000,
+                        app: "editor".into(),
+                        text: "password: hunter2secret".into(),
+                        self_write: false,
+                    },
+                ],
+                203,
+            )
+            .unwrap();
+        assert_eq!(capture.stats.accepted, 1);
+        assert_eq!(capture.stats.sensitive_withheld, 1);
+        for name in ["query_search", "bulk_plan", "capture_simulate"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.query_search("invoice", 300).is_err());
+        assert!(denied.bulk_plan(&[note_id], "pin", 301).is_err());
+        assert!(denied.capture_simulate(&[], 302).is_err());
     }
 }
