@@ -168,6 +168,10 @@ pub use bundle_depth::{
 pub use dev_responses::{
     dev_responses_path, load_dev_responses, save_dev_responses, DevResponse, DevResponsesBook,
 };
+pub use family_approvals::{
+    family_approvals_path, load_family_approvals, save_family_approvals, FamilyApproval,
+    FamilyApprovalsBook,
+};
 pub use parental::{
     load_parental, parental_path, save_parental, AppRating, Approval, ApprovalState, FamilyProfile,
     ParentalBook,
@@ -194,6 +198,10 @@ pub use update_notes_diff::{
     load_update_notes_diff, save_update_notes_diff, update_notes_diff_path, DiffNote, NoteCategory,
     UpdateNotesDiffBook,
 };
+pub use update_scheduling::{
+    load_update_scheduling, save_update_scheduling, update_scheduling_path, UpdateSchedule,
+    UpdateSchedulingBook,
+};
 pub mod detail_media;
 pub use detail_media::{
     app_detail_path, load_app_detail, save_app_detail, AppDetail, MediaItem, MediaKind,
@@ -204,8 +212,10 @@ pub use price_history::{
     load_price_history, money as price_money, price_history_path, save_price_history, AlertState,
     PriceHistory, PriceObservation, SaleAlert,
 };
+pub mod family_approvals;
 pub mod sharing;
 pub mod subscriptions;
+pub mod update_scheduling;
 pub use sharing::{load_sharing, save_sharing, sharing_path, ShareEntry, ShareState, Sharing};
 pub mod wishlist;
 pub use wishlist::{

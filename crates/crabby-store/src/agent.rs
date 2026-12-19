@@ -1590,6 +1590,96 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// update_scheduling (Leap-45). Read-only.
+    pub fn update_scheduling_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("update_scheduling_list", now)?;
+        let book = crate::update_scheduling::load_update_scheduling(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "update_scheduling_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one update_scheduling entry/step (Leap-45; control +
+    /// confirmation). Local record only.
+    pub fn update_scheduling_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("update_scheduling_record", confirmed, now)?;
+        let (home, _) = self.library_state("update_scheduling_record", now)?;
+        let mut book = crate::update_scheduling::load_update_scheduling(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::update_scheduling::save_update_scheduling(&home, &book)
+            .map_err(|e| format!("could not save update_scheduling book: {e}"))?;
+        self.log(
+            now,
+            "update_scheduling_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
+    /// family_approvals (Leap-45). Read-only.
+    pub fn family_approvals_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("family_approvals_list", now)?;
+        let book = crate::family_approvals::load_family_approvals(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "family_approvals_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one family_approvals entry/step (Leap-45; control +
+    /// confirmation). Local record only.
+    pub fn family_approvals_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("family_approvals_record", confirmed, now)?;
+        let (home, _) = self.library_state("family_approvals_record", now)?;
+        let mut book = crate::family_approvals::load_family_approvals(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::family_approvals::save_family_approvals(&home, &book)
+            .map_err(|e| format!("could not save family_approvals book: {e}"))?;
+        self.log(
+            now,
+            "family_approvals_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -3483,6 +3573,42 @@ impl AgentApi {
             mk(
                 "subscriptions_record",
                 "Record one subscription (app-id|plan|period|price-cents|currency|state|renew-day|auto-renew|seats) or lifecycle step locally; duplicates and illegal transitions refuse, nothing is charged or renewed (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "update_scheduling_list",
+                "Recorded per-app update windows with metered and battery rules, mode and next day plus scheduling audit and due plan; local model only, nothing downloaded or installed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "update_scheduling_record",
+                "Record one update schedule (app|window|metered|battery-pct|mode|next-day) or reschedule/mode/window step locally; duplicates and past reschedules refuse, nothing is downloaded (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "family_approvals_list",
+                "Recorded family purchase approval requests with profile, app, approver role, state, expiry and price plus lifecycle audit and queue plan; local model only, no PIN or payment, nothing charged (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "family_approvals_record",
+                "Record one approval request (id|profile|app|role|state|requested-day|expiry-day|price-cents) or decide/expire/cancel step locally; wrong-role and illegal transitions refuse, nothing is charged (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

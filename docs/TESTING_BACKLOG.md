@@ -2340,6 +2340,70 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-45 dv-manager/data-connections/presenter-view/restore-compare/update-scheduling/family-approvals (2026-12-19, chief/bos-next30)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 339 lib +
+      3 bins (was 328+3), crabby-store 268 lib + 44
+      bins (was 262+43), crabby-backup 323 lib + 30
+      bins (was 320+29), all passing. New tests
+      exactly once: 3 model tests per surface (18) +
+      Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px, new
+      DV/connections/presenter buttons present at
+      1280px) + Store dialog test (seventh-row detail
+      buttons pairwise disjoint at 1180px and 760px,
+      inside at 1180px) + Backup health section test
+      (all 13 health buttons pairwise disjoint and
+      inside the dialog at 1180x760, fourth row) =
+      22. Catalog pin measured 910 from the pin test
+      failure output (left 910, right 898), pin
+      updated with reason, pin test re-run passing.
+      p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-45 backup/store verbs present on both
+      sides. Not chased (other lanes).
+- [x] Re-run disclosures: first catalog compile
+      failed (store call arms initially landed in the
+      approver-plan match), arms moved to the call
+      match, pin then measured. CLI smoke found the
+      Office --confirm guard missing the three new
+      --add-* flags; guard extended, office bin
+      rebuilt, confirm smoke re-run green. No test
+      assertions were weakened.
+- [x] CLI smoke with isolated dirs: all six surfaces
+      recorded via CLI, sidecars verified mode 600;
+      refusals (credential-shaped connection source
+      and reversed DV range exit 2, wrong-role family
+      decision refused, duplicate restore point exit
+      2); office record without --confirm prints plan
+      only.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read; Glass opaque,
+      no overlap or blank panels, Backup fourth
+      button row visible. Gallery recount: header ==
+      refs == disk == 2406 (2388 + 18); ### headings
+      2403, the 3-heading gap (browser-locale-fr
+      trio refs without headings) is pre-existing at
+      base 176dc1f5, unchanged by this leap.
+- [ ] Owed proof: real workbook/deck interop for DV
+      manager, connections and presenter view (no
+      cell read/changed, nothing fetched, nothing
+      played); deriving restore-point counts from
+      real manifests in the GUI; real update-schedule
+      and family-approval data sources (recorded
+      model only); live host grant/confirmation flow
+      for the 12 new verbs; real pointer/screen-reader
+      proof; native-speaker review of new strings.
+      Fresh BOS candidate audit owed (backlog empty
+      of audited candidates after Leap-45).
+
 ## Backup + Office + Store Leap-44 transitions/sections/footnotes/properties/subscriptions/job-health (2026-12-19, chief/bos-next29)
 
 - [x] Scoped offline tests (cargo --offline -j2,

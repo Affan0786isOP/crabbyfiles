@@ -8,6 +8,41 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-45, chief/bos-next30)
+
+Substitution audit of the six Leap-44 depth candidates
+against base 176dc1f5 (grep evidence): every candidate
+had a real base surface but a genuinely missing depth
+layer, so all six were built as the missing layer only,
+nothing rebuilt:
+
+| Candidate | Existing base | Missing layer built |
+|---|---|---|
+| Sheets DV manager depth | Leap-22 DV rules + prompt/dropdown + agent dv verbs | Manager list/order, input-message/error-alert audit, invalid-cell findings over supplied values |
+| Sheets external data connections | Writer external links (Leap-37) | Sheets connection records (kind/source/refresh/state), credential-shaped source refusal, refresh plan, stale/broken audit |
+| Slides presenter view | Presenter drawing + timing estimate | Notes/next-slide/timer recorded model, rehearsal-timings audit, show plan |
+| Backup restore-point comparison | Snapshot compare/diffplan + restore tags/pins | Named-pair comparison surface: added/removed/changed, size/file deltas, tag/pin diff, diff plan |
+| Store update scheduling | Leap-4 schedule planner + schedule_plan verb | Persisted per-app windows, metered/battery rules, audit |
+| Store family purchase approvals | Leap-39 parental profiles/approvals | Request lifecycle with approver roles, expiry, audit |
+
+Built six whole recorded-model surfaces: Office DV
+manager, data connections, presenter view; Backup
+restore-point comparison; Store update scheduling,
+family approvals. Each: shared model + GUI + CLI +
+agent verbs (+12, catalog pin measured 910) +
+en/es/fr/de i18n + tests + Light/Dark/Glass
+screenshots. Strict atomic 0600 sidecars,
+bounds/duplicates/illegal transitions refuse never
+clamp, secret-shaped refused, demo refuses and
+persists nothing, recorded-model-only labelling,
+Glass opaque, no emojis/telemetry/secrets.
+
+Remaining BOS candidates: none named. The six
+Leap-44 candidates are built; BOS candidate backlog
+is EMPTY of audited candidates. A fresh audit is
+owed before naming further depth candidates; do not
+invent candidates without substitution evidence.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-44, chief/bos-next29)
 
 Fresh audit of twelve candidates against the whole

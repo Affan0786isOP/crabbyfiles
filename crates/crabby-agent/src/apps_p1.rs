@@ -452,6 +452,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-44: health plan names jobs and
                 // their outcome history.
                 | "job_health_plan"
+                // Leap-45: compare plan names restore
+                // points, tags and pins.
+                | "restore_compare_plan"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -498,6 +501,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-44: subscriptions name apps,
                 // plans and prices.
                 | "subscriptions_list"
+                // Leap-45: scheduling names apps/windows;
+                // approvals name family profiles/apps.
+                | "update_scheduling_list" | "family_approvals_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10565,6 +10571,13 @@ impl SemanticApp for BackupApp {
                     "job_health_record",
                     &[("job_id", "string", true), ("entry", "string", true)],
                 ),
+                // Leap-45 restore-point comparison
+                // (recorded facts only).
+                verb("restore_compare_plan", false, &[("job_id", "string", true)]),
+                destructive(
+                    "restore_compare_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -11001,6 +11014,11 @@ impl SemanticApp for BackupApp {
             ),
             "job_health_record" => format!(
                 "Record job health entry/outcome {:?} in backup job {}'s directory (duplicates and predated outcomes refuse; recorded facts only, nothing run or repaired)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "restore_compare_record" => format!(
+                "Record restore point/step {:?} in backup job {}'s directory (duplicates refuse; recorded facts only, no snapshot read, restored or deleted)",
                 arg_str(args, "entry").unwrap_or("?"),
                 arg_str(args, "job_id").unwrap_or("?")
             ),
@@ -12965,6 +12983,36 @@ impl SemanticApp for BackupApp {
                     "recorded facts only; nothing run or repaired",
                 )
             }
+            "restore_compare_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .restore_compare_plan(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded facts only; no snapshot read, restored or deleted"),
+                    ),
+                ]))
+            }
+            "restore_compare_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .restore_compare_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded facts only; no snapshot read, restored or deleted",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -14232,6 +14280,12 @@ impl SemanticApp for StoreApp {
                 // only).
                 verb("subscriptions_list", false, &[]),
                 destructive("subscriptions_record", &[("spec", "string", true)]),
+                // Leap-45 update scheduling + family
+                // approvals (local records only).
+                verb("update_scheduling_list", false, &[]),
+                destructive("update_scheduling_record", &[("spec", "string", true)]),
+                verb("family_approvals_list", false, &[]),
+                destructive("family_approvals_record", &[("spec", "string", true)]),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -14464,6 +14518,14 @@ impl SemanticApp for StoreApp {
             ),
             "subscriptions_record" => format!(
                 "Record subscription/step {:?} in the local store home (duplicates and illegal transitions refuse; recorded model only, nothing is charged, renewed or cancelled)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "update_scheduling_record" => format!(
+                "Record update schedule/step {:?} in the local store home (duplicates and past reschedules refuse; recorded model only, nothing is downloaded or installed)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "family_approvals_record" => format!(
+                "Record family approval request/step {:?} in the local store home (wrong-role and illegal transitions refuse; recorded model only, no PIN or payment, nothing is charged)",
                 arg_str(args, "spec").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
@@ -16234,6 +16296,48 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("lines", strs_json(&lines))]),
                     "local model only; nothing charged, renewed or cancelled",
+                )
+            }
+            "update_scheduling_list" => {
+                let lines = self.api.update_scheduling_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; nothing downloaded or installed"),
+                    ),
+                ]))
+            }
+            "update_scheduling_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .update_scheduling_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; nothing downloaded or installed",
+                )
+            }
+            "family_approvals_list" => {
+                let lines = self.api.family_approvals_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; no PIN or payment, nothing charged"),
+                    ),
+                ]))
+            }
+            "family_approvals_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .family_approvals_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; no PIN or payment, nothing charged",
                 )
             }
             "reclaim_library" => {

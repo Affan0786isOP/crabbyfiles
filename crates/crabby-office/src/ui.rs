@@ -16,8 +16,10 @@ use crate::cf_manager::CfManagerBook;
 use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::consolidation::ConsolidationBook;
 use crate::cross_refs::CrossRefsBook;
+use crate::data_connections::DataConnectionsBook;
 use crate::defined_names::DefinedNamesBook;
 use crate::doc_properties::DocPropertiesBook;
+use crate::dv_manager::DvManagerBook;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::external_links::ExternalLinks;
 use crate::figures_index::FiguresIndex;
@@ -30,6 +32,7 @@ use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, L
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
 use crate::pdf_options::PdfOptions;
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
+use crate::presenter_view::PresenterViewBook;
 use crate::print_titles::PrintTitlesBook;
 use crate::readability::ReadabilityBook;
 use crate::sheet::{
@@ -297,6 +300,15 @@ pub struct OfficeApp {
     /// audit/plan. Demo refuses to record.
     pub doc_properties_panel: Option<DocPropertiesBook>,
     pub doc_properties_pending_record: bool,
+    /// Leap-45 presenter_view panel: recorded model + two-step record.
+    pub presenter_view_panel: Option<PresenterViewBook>,
+    pub presenter_view_pending_record: bool,
+    /// Leap-45 data_connections panel: recorded model + two-step record.
+    pub data_connections_panel: Option<DataConnectionsBook>,
+    pub data_connections_pending_record: bool,
+    /// Leap-45 dv_manager panel: recorded model + two-step record.
+    pub dv_manager_panel: Option<DvManagerBook>,
+    pub dv_manager_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -433,6 +445,12 @@ impl OfficeApp {
             footnote_manager_pending_record: false,
             doc_properties_panel: None,
             doc_properties_pending_record: false,
+            presenter_view_panel: None,
+            presenter_view_pending_record: false,
+            data_connections_panel: None,
+            data_connections_pending_record: false,
+            dv_manager_panel: None,
+            dv_manager_pending_record: false,
         }
     }
 
@@ -880,6 +898,12 @@ impl OfficeApp {
         } else if self.footnote_manager_panel.take().is_some() {
             self.footnote_manager_pending_record = false;
             self.status = "Footnotes closed. Document unchanged.".into();
+        } else if self.dv_manager_panel.take().is_some() {
+            self.dv_manager_pending_record = false;
+        } else if self.data_connections_panel.take().is_some() {
+            self.data_connections_pending_record = false;
+        } else if self.presenter_view_panel.take().is_some() {
+            self.presenter_view_pending_record = false;
         } else if self.doc_properties_panel.take().is_some() {
             self.doc_properties_pending_record = false;
             self.status =
@@ -2934,6 +2958,156 @@ impl OfficeApp {
         }
     }
 
+    /// Leap-45 dv_manager panel over the shared model.
+    pub fn begin_dv_manager(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("dv_manager.none").into();
+            return;
+        }
+        self.dv_manager_panel = Some(DvManagerBook::demo());
+        self.dv_manager_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("dv_manager.title"),
+            if self.demo {
+                "(demo DV rules)"
+            } else {
+                "(demo DV rules; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn dv_manager_lines(&self) -> Vec<String> {
+        match &self.dv_manager_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_dv_manager_record(&mut self) {
+        if self.demo {
+            self.status = "Demo dv-manager preview (in-memory only): recording is disabled and nothing persists or changes cells".into();
+            return;
+        }
+        let Some(book) = &mut self.dv_manager_panel else {
+            return;
+        };
+        if !self.dv_manager_pending_record {
+            self.dv_manager_pending_record = true;
+            self.status = format!(
+                "Review: record the drop list rule in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.dv_manager_pending_record = false;
+        match book.apply_record("drop|E2:E9|list|Yes,No|4|yes|stop|yes") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("DV manager refused: {e}"),
+        }
+    }
+
+    /// Leap-45 data_connections panel over the shared model.
+    pub fn begin_data_connections(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("data_connections.none").into();
+            return;
+        }
+        self.data_connections_panel = Some(DataConnectionsBook::demo());
+        self.data_connections_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("data_connections.title"),
+            if self.demo {
+                "(demo connections)"
+            } else {
+                "(demo connections; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn data_connections_lines(&self) -> Vec<String> {
+        match &self.data_connections_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_data_connections_record(&mut self) {
+        if self.demo {
+            self.status = "Demo data-connections preview (in-memory only): recording is disabled and nothing persists, is fetched or contacted".into();
+            return;
+        }
+        let Some(book) = &mut self.data_connections_panel else {
+            return;
+        };
+        if !self.data_connections_pending_record {
+            self.data_connections_pending_record = true;
+            self.status = format!(
+                "Review: record the rates connection in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.data_connections_pending_record = false;
+        match book.apply_record("rates|csv|rates.csv|daily|ok|21010") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Data connections refused: {e}"),
+        }
+    }
+
+    /// Leap-45 presenter_view panel over the shared model.
+    pub fn begin_presenter_view(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("presenter_view.none").into();
+            return;
+        }
+        self.presenter_view_panel = Some(PresenterViewBook::demo());
+        self.presenter_view_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("presenter_view.title"),
+            if self.demo {
+                "(demo presenter slides)"
+            } else {
+                "(demo presenter slides; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn presenter_view_lines(&self) -> Vec<String> {
+        match &self.presenter_view_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_presenter_view_record(&mut self) {
+        if self.demo {
+            self.status = "Demo presenter-view preview (in-memory only): recording is disabled and nothing persists or plays".into();
+            return;
+        }
+        let Some(book) = &mut self.presenter_view_panel else {
+            return;
+        };
+        if !self.presenter_view_pending_record {
+            self.presenter_view_pending_record = true;
+            self.status = format!(
+                "Review: record presenter slide 3 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.presenter_view_pending_record = false;
+        match book.apply_record("3|60|4|40|0|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Presenter view refused: {e}"),
+        }
+    }
+
     /// Leap-44 writer_sections panel over the shared model.
     pub fn begin_writer_sections(&mut self) {
         if self.mode != AppMode::Writer {
@@ -3986,6 +4160,24 @@ impl OfficeApp {
         {
             return;
         }
+        if self.dv_manager_panel.is_some()
+            && !matches!(id, "act:dv-manager-close" | "act:dv-manager-record")
+        {
+            return;
+        }
+        if self.data_connections_panel.is_some()
+            && !matches!(
+                id,
+                "act:data-connections-close" | "act:data-connections-record"
+            )
+        {
+            return;
+        }
+        if self.presenter_view_panel.is_some()
+            && !matches!(id, "act:presenter-view-close" | "act:presenter-view-record")
+        {
+            return;
+        }
         if self.doc_properties_panel.is_some()
             && !matches!(id, "act:doc-properties-close" | "act:doc-properties-record")
         {
@@ -4578,6 +4770,15 @@ impl OfficeApp {
             (AppMode::Writer, "doc-properties") => self.begin_doc_properties(),
             (_, "doc-properties-close") => self.escape(),
             (_, "doc-properties-record") => self.apply_doc_properties_record(),
+            (AppMode::Slides, "presenter-view") => self.begin_presenter_view(),
+            (_, "presenter-view-close") => self.escape(),
+            (_, "presenter-view-record") => self.apply_presenter_view_record(),
+            (AppMode::Sheets, "data-connections") => self.begin_data_connections(),
+            (_, "data-connections-close") => self.escape(),
+            (_, "data-connections-record") => self.apply_data_connections_record(),
+            (AppMode::Sheets, "dv-manager") => self.begin_dv_manager(),
+            (_, "dv-manager-close") => self.escape(),
+            (_, "dv-manager-record") => self.apply_dv_manager_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -4819,6 +5020,9 @@ impl OfficeApp {
             || self.writer_sections_panel.is_some()
             || self.footnote_manager_panel.is_some()
             || self.doc_properties_panel.is_some()
+            || self.presenter_view_panel.is_some()
+            || self.data_connections_panel.is_some()
+            || self.dv_manager_panel.is_some()
         {
             return;
         }
@@ -4933,6 +5137,9 @@ impl OfficeApp {
             || self.writer_sections_panel.is_some()
             || self.footnote_manager_panel.is_some()
             || self.doc_properties_panel.is_some()
+            || self.presenter_view_panel.is_some()
+            || self.data_connections_panel.is_some()
+            || self.dv_manager_panel.is_some()
         {
             return;
         }
@@ -5467,6 +5674,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:defined-names", "Names", "contents"),
                     b("act:consolidation", "Consolidate", "merge"),
                     b("act:cf-manager", "CF mgr", "conditional"),
+                    b("act:dv-manager", "DV mgr", "validate"),
+                    b("act:data-connections", "Data conn", "merge"),
                 ],
             },
             RibbonGroup {
@@ -5576,6 +5785,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:theme-variants", "Themes", "contents"),
                     b("act:slide-animation", "Animate", "timing"),
                     b("act:slide-transitions", "Transition", "timing"),
+                    b("act:presenter-view", "Presenter", "play"),
                 ],
             },
             RibbonGroup {
@@ -10708,6 +10918,105 @@ fn draw_slide_transitions_overlay(
     );
 }
 
+fn draw_dv_manager_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.dv_manager_panel.is_none() {
+        return;
+    }
+    let lines = app.dv_manager_lines();
+    let record = app.locale.t("dv_manager.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "dv_manager.title",
+        "dv_manager.note",
+        &lines,
+        "dv-manager-summary",
+        &[
+            ("act:dv-manager-record", &record),
+            ("act:dv-manager-close", "Close"),
+        ],
+    );
+}
+
+fn draw_data_connections_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.data_connections_panel.is_none() {
+        return;
+    }
+    let lines = app.data_connections_lines();
+    let record = app.locale.t("data_connections.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "data_connections.title",
+        "data_connections.note",
+        &lines,
+        "data-connections-summary",
+        &[
+            ("act:data-connections-record", &record),
+            ("act:data-connections-close", "Close"),
+        ],
+    );
+}
+
+fn draw_presenter_view_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.presenter_view_panel.is_none() {
+        return;
+    }
+    let lines = app.presenter_view_lines();
+    let record = app.locale.t("presenter_view.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "presenter_view.title",
+        "presenter_view.note",
+        &lines,
+        "presenter-view-summary",
+        &[
+            ("act:presenter-view-record", &record),
+            ("act:presenter-view-close", "Close"),
+        ],
+    );
+}
+
 fn draw_writer_sections_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -11028,6 +11337,9 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_writer_sections_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_footnote_manager_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_doc_properties_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_presenter_view_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_data_connections_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_dv_manager_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -11330,6 +11642,111 @@ mod tests {
             writer.doc_properties_panel.as_ref().unwrap().entries.len(),
             7
         );
+    }
+
+    #[test]
+    fn leap45_dv_connections_presenter_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (AppMode::Sheets, "act:dv-manager", "invalid-cell: B2=-3"),
+            (
+                AppMode::Sheets,
+                "act:data-connections",
+                "broken: connection ledger",
+            ),
+            (
+                AppMode::Slides,
+                "act:presenter-view",
+                "rehearsal-over: slide 2",
+            ),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:dv-manager" => app.dv_manager_lines(),
+                "act:data-connections" => app.data_connections_lines(),
+                _ => app.presenter_view_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_dv_manager();
+        sheets.apply_dv_manager_record();
+        assert!(sheets.dv_manager_pending_record);
+        sheets.apply_dv_manager_record();
+        assert_eq!(sheets.dv_manager_panel.as_ref().unwrap().entries.len(), 4);
+        sheets.escape();
+        sheets.begin_data_connections();
+        sheets.apply_data_connections_record();
+        sheets.apply_data_connections_record();
+        assert_eq!(
+            sheets
+                .data_connections_panel
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            4
+        );
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_presenter_view();
+        slides.apply_presenter_view_record();
+        slides.apply_presenter_view_record();
+        assert_eq!(
+            slides.presenter_view_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+    }
+
+    #[test]
+    fn leap45_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        for (mode, tab) in [(AppMode::Sheets, 2usize), (AppMode::Slides, 3)] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    if mode == AppMode::Sheets {
+                        assert!(ids.contains(&"act:dv-manager"), "{ids:?}");
+                        assert!(ids.contains(&"act:data-connections"), "{ids:?}");
+                    } else {
+                        assert!(ids.contains(&"act:presenter-view"), "{ids:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

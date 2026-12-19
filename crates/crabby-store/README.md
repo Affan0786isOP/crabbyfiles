@@ -771,3 +771,11 @@ CLI and `store.subscriptions_list` +
 `store.subscriptions_record`. Local model only: no
 server is contacted and nothing is charged, renewed
 or cancelled.
+
+Leap-45: update scheduling and family purchase
+approvals recorded models (per-app windows with
+metered/battery rules; approval lifecycle with
+approver roles and expiry), detail dialogs, CLI and
+agent verbs, 0600 sidecars. Local models only:
+nothing is downloaded, installed or charged, and no
+PIN or payment is taken.

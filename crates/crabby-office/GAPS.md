@@ -895,3 +895,12 @@ editor models (GUI panels, CLI, agent verbs, 0600
 sidecars). Real OOXML/ODF interop for transitions,
 sections, notes and properties remains open; nothing
 is played, exported or written into files yet.
+
+Leap-45 closed: sheets DV manager depth, sheets
+external data connections and slides presenter view
+as recorded editor models over the Leap-22 DV rules,
+Writer external links and presenter drawing/timing
+estimate (GUI panels, CLI, agent verbs, 0600
+sidecars). Real workbook/deck interop remains open:
+no cell is read or changed, nothing is fetched or
+contacted, and nothing is played.

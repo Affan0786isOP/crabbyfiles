@@ -449,3 +449,11 @@ dialog, `--job-health` CLI and
 `backup.job_health_plan` + `backup.job_health_record`.
 Real outcome/verify/drill data sources remain owed;
 no job is run, verified or repaired by scoring.
+
+Leap-45 closed: restore-point comparison depth as a
+recorded comparison model over the existing snapshot
+diff and restore tags/pins (health-dialog section,
+CLI, agent verbs, 0600 sidecar). Counts are recorded
+facts; no snapshot is read, restored or deleted, and
+deriving the counts automatically from real manifests
+in the GUI remains open.

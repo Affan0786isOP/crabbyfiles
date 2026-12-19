@@ -605,6 +605,45 @@ pub enum OfficeAction {
         properties: String,
         property: String,
     },
+    /// Leap-45 dv_manager (read): recorded model, audit and plan.
+    DvManagerList {
+        sheet: String,
+        header: String,
+        rules: String,
+    },
+    /// Leap-45 dv_manager (write): record/step.
+    DvManagerRecord {
+        sheet: String,
+        header: String,
+        rules: String,
+        rule: String,
+    },
+    /// Leap-45 data_connections (read): recorded model, audit and plan.
+    DataConnectionsList {
+        sheet: String,
+        header: String,
+        connections: String,
+    },
+    /// Leap-45 data_connections (write): record/step.
+    DataConnectionsRecord {
+        sheet: String,
+        header: String,
+        connections: String,
+        connection: String,
+    },
+    /// Leap-45 presenter_view (read): recorded model, audit and plan.
+    PresenterViewList {
+        deck: String,
+        header: String,
+        slides: String,
+    },
+    /// Leap-45 presenter_view (write): record/step.
+    PresenterViewRecord {
+        deck: String,
+        header: String,
+        slides: String,
+        slide: String,
+    },
 }
 
 impl OfficeAction {
@@ -648,6 +687,9 @@ impl OfficeAction {
                 | Self::WriterSectionsRecord { .. }
                 | Self::FootnoteManagerRecord { .. }
                 | Self::DocPropertiesRecord { .. }
+                | Self::DvManagerRecord { .. }
+                | Self::DataConnectionsRecord { .. }
+                | Self::PresenterViewRecord { .. }
         )
     }
 
@@ -734,6 +776,12 @@ impl OfficeAction {
             Self::FootnoteManagerRecord { .. } => "writer.footnote_manager_record",
             Self::DocPropertiesList { .. } => "writer.doc_properties",
             Self::DocPropertiesRecord { .. } => "writer.doc_properties_record",
+            Self::DvManagerList { .. } => "sheets.dv_manager",
+            Self::DvManagerRecord { .. } => "sheets.dv_manager_record",
+            Self::DataConnectionsList { .. } => "sheets.data_connections",
+            Self::DataConnectionsRecord { .. } => "sheets.data_connections_record",
+            Self::PresenterViewList { .. } => "slides.presenter_view",
+            Self::PresenterViewRecord { .. } => "slides.presenter_view_record",
         }
     }
 }
@@ -1895,6 +1943,91 @@ impl OfficeAgent {
                     document, header, properties,
                 )?;
                 let lines = book.apply_record(property)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::DvManagerList {
+                sheet,
+                header,
+                rules,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(rules)?;
+                let book = crate::dv_manager::DvManagerBook::parse_spec(sheet, header, rules)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::DvManagerRecord {
+                sheet,
+                header,
+                rules,
+                rule,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(rules)?;
+                bounded(rule)?;
+                let mut book = crate::dv_manager::DvManagerBook::parse_spec(sheet, header, rules)?;
+                let lines = book.apply_record(rule)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::DataConnectionsList {
+                sheet,
+                header,
+                connections,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(connections)?;
+                let book = crate::data_connections::DataConnectionsBook::parse_spec(
+                    sheet,
+                    header,
+                    connections,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::DataConnectionsRecord {
+                sheet,
+                header,
+                connections,
+                connection,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(connections)?;
+                bounded(connection)?;
+                let mut book = crate::data_connections::DataConnectionsBook::parse_spec(
+                    sheet,
+                    header,
+                    connections,
+                )?;
+                let lines = book.apply_record(connection)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::PresenterViewList {
+                deck,
+                header,
+                slides,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(slides)?;
+                let book =
+                    crate::presenter_view::PresenterViewBook::parse_spec(deck, header, slides)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::PresenterViewRecord {
+                deck,
+                header,
+                slides,
+                slide,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(slides)?;
+                bounded(slide)?;
+                let mut book =
+                    crate::presenter_view::PresenterViewBook::parse_spec(deck, header, slides)?;
+                let lines = book.apply_record(slide)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

@@ -7,6 +7,77 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-45 (2026-12-19)
+- **Sheets data-validation manager depth**: recorded
+  rules in priority order (range/kind/operand, input
+  message, error alert, allow-blank) over the Leap-22
+  DV rules, with duplicate-priority, no-input-message,
+  no/soft error-alert, overlapping-range and
+  invalid-cell findings over supplied values, behind
+  the Sheets Insert "DV mgr" panel, `--dv-manager`
+  CLI and `office.sheets_dv_manager{,_record}`. No
+  cell is read or changed.
+- **Sheets external data connections**: recorded
+  connection kind/source/refresh/state with
+  broken/stale/overdue-refresh and duplicate-source
+  audit and a refresh plan, behind the Sheets Insert
+  "Data conn" panel, `--data-connections` CLI and
+  `office.sheets_data_connections{,_record}`.
+  Credential-shaped sources are refused; nothing is
+  fetched or contacted.
+- **Slides presenter view depth**: recorded presenter
+  notes word counts, next-slide pointers, timers and
+  rehearsal seconds over the existing presenter
+  drawing/timing estimate, with missing-notes,
+  next-mismatch, early-end and rehearsal-over audit
+  and a show plan, behind the Slides Design
+  "Presenter" panel, `--presenter-view` CLI and
+  `office.slides_presenter_view{,_record}`. Nothing
+  is played.
+- **Backup restore-point comparison depth**: recorded
+  restore points (day/size/files/added/removed/
+  changed/tags/pinned) compared as a named pair with
+  size/file deltas, tag-only-on and pin-state diff,
+  size-shrink/pin-dropped/backwards audit and a diff
+  plan, over the existing snapshot diff and restore
+  tags. Behind the health dialog restore-compare
+  section (fourth button row), `--restore-compare`
+  CLI and `backup.restore_compare_plan` +
+  `backup.restore_compare_record`. No snapshot is
+  read, restored or deleted.
+- **Store update scheduling depth**: recorded per-app
+  update windows with metered/battery rules, mode and
+  next day over the Leap-4 schedule planner, with
+  overnight-window, metered-auto, no-battery-floor,
+  overdue and manual-only audit and a due plan,
+  behind the detail "Update scheduling" dialog,
+  `--update-scheduling` CLI and
+  `store.update_scheduling_list` +
+  `store.update_scheduling_record`. Nothing is
+  downloaded or installed.
+- **Store family purchase approvals depth**: recorded
+  approval requests (profile/app/approver role/state/
+  requested/expiry/price) over the Leap-39 parental
+  gate, with expired-pending, expiring-soon,
+  approved-past-expiry, high-price and
+  duplicate-pending audit and an expiry-ordered
+  queue; decide steps refuse the wrong role, expired
+  requests and illegal transitions. Behind the
+  detail "Family approvals" dialog,
+  `--family-approvals` CLI and
+  `store.family_approvals_list` +
+  `store.family_approvals_record`. No PIN or payment
+  is taken and nothing is charged.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo previews
+  refuse recording and persist nothing, en/es/fr/de
+  i18n, Light/Dark/Glass screenshots. Agent catalog
+  +12 verbs, pin measured 910 (was 898). The six
+  Leap-44 depth candidates are now built; a fresh
+  audit is owed before naming further BOS candidates
+  (see `docs/CORE_SUITE_GAPS.md`).
+
 ### Backup + Office + Store Leap-44 (2026-12-19)
 - **Slides transitions**: recorded per-slide transition
   kind (none/fade/push/wipe/zoom/morph/cut), duration,

@@ -379,6 +379,18 @@ struct App {
     subscriptions_blocked: Option<String>,
     subscriptions_demo: bool,
     subscriptions_plan_armed: bool,
+    /// Leap-45 family_approvals dialog: recorded local model only.
+    family_approvals_dialog: bool,
+    family_approvals_book: FamilyApprovalsBook,
+    family_approvals_blocked: Option<String>,
+    family_approvals_demo: bool,
+    family_approvals_plan_armed: bool,
+    /// Leap-45 update_scheduling dialog: recorded local model only.
+    update_scheduling_dialog: bool,
+    update_scheduling_book: UpdateSchedulingBook,
+    update_scheduling_blocked: Option<String>,
+    update_scheduling_demo: bool,
+    update_scheduling_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -698,6 +710,15 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (SubscriptionsBook::default(), Some(e)),
         };
+        let (family_approvals_book, family_approvals_blocked) = match load_family_approvals(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (FamilyApprovalsBook::default(), Some(e)),
+        };
+        let (update_scheduling_book, update_scheduling_blocked) =
+            match load_update_scheduling(&home) {
+                Ok(b) => (b.unwrap_or_default(), None),
+                Err(e) => (UpdateSchedulingBook::default(), Some(e)),
+            };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -855,6 +876,16 @@ impl App {
             subscriptions_blocked,
             subscriptions_demo: false,
             subscriptions_plan_armed: false,
+            family_approvals_dialog: false,
+            family_approvals_book,
+            family_approvals_blocked,
+            family_approvals_demo: false,
+            family_approvals_plan_armed: false,
+            update_scheduling_dialog: false,
+            update_scheduling_book,
+            update_scheduling_blocked,
+            update_scheduling_demo: false,
+            update_scheduling_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -2083,6 +2114,82 @@ impl App {
             );
             return;
         }
+        if self.update_scheduling_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "upd-sched-dialog",
+                HitMeta::button(self.t("upd_sched_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "upd-sched-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("upd_sched_title"),
+                    self.update_scheduling_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "upd-sched-record",
+                HitMeta::button(self.t("upd_sched_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "upd-sched-plan",
+                HitMeta::button(self.t("upd_sched_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "upd-sched-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.family_approvals_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "family-approvals-dialog",
+                HitMeta::button(self.t("fam_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "family-approvals-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("fam_title"),
+                    self.family_approvals_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "family-approvals-record",
+                HitMeta::button(self.t("fam_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "family-approvals-plan",
+                HitMeta::button(self.t("fam_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "family-approvals-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -2603,6 +2710,20 @@ impl App {
                             HitMeta::button(self.t("subs_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_family_approvals {
+                        self.hits.push_semantic(
+                            btn,
+                            "family-approvals-open",
+                            HitMeta::button(self.t("fam_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_update_scheduling {
+                        self.hits.push_semantic(
+                            btn,
+                            "upd-sched-open",
+                            HitMeta::button(self.t("upd_sched_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -3086,6 +3207,22 @@ impl App {
             }
             "subs-record" => self.subscriptions_record_gui(),
             "subs-plan" => self.subscriptions_plan_gui(),
+            "family-approvals-open" => self.open_family_approvals_dialog(),
+            "family-approvals-close" => {
+                self.family_approvals_dialog = false;
+                self.family_approvals_plan_armed = false;
+                self.pending_focus = Some("family-approvals-open".into());
+            }
+            "family-approvals-record" => self.family_approvals_record_gui(),
+            "family-approvals-plan" => self.family_approvals_plan_gui(),
+            "upd-sched-open" => self.open_update_scheduling_dialog(),
+            "upd-sched-close" => {
+                self.update_scheduling_dialog = false;
+                self.update_scheduling_plan_armed = false;
+                self.pending_focus = Some("upd-sched-open".into());
+            }
+            "upd-sched-record" => self.update_scheduling_record_gui(),
+            "upd-sched-plan" => self.update_scheduling_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -3223,6 +3360,10 @@ impl App {
                     self.activate("bundle-depth-close");
                 } else if self.region_pricing_dialog {
                     self.activate("region-close");
+                } else if self.update_scheduling_dialog {
+                    self.activate("upd-sched-close");
+                } else if self.family_approvals_dialog {
+                    self.activate("family-approvals-close");
                 } else if self.subscriptions_dialog {
                     self.activate("subs-close");
                 } else if self.wishlist_dialog {
@@ -6170,6 +6311,147 @@ impl App {
         self.status = "Demo subscriptions preview (in-memory only): recording is disabled and nothing persists, charges or renews".into();
     }
 
+    fn open_update_scheduling_dialog(&mut self) {
+        self.update_scheduling_dialog = true;
+        self.update_scheduling_plan_armed = false;
+        self.status = self.t("upd_sched_status").to_string();
+        self.pending_focus = Some("upd-sched-record".into());
+    }
+
+    fn update_scheduling_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("upd_sched_note").to_string()];
+        if let Some(blocked) = &self.update_scheduling_blocked {
+            lines.push(format!(
+                "Update scheduling file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.update_scheduling_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn update_scheduling_record_gui(&mut self) {
+        if self.update_scheduling_demo {
+            self.status = "Demo update-scheduling preview (in-memory only): recording is disabled and nothing persists, downloads or installs".into();
+            return;
+        }
+        if let Some(blocked) = &self.update_scheduling_blocked {
+            self.status =
+                format!("Update scheduling file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|02:00-04:00|block|50|auto|21011", self.selected);
+        let result = self
+            .update_scheduling_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_update_scheduling(&self.home, &self.update_scheduling_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Update scheduling refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn update_scheduling_plan_gui(&mut self) {
+        if self.update_scheduling_demo {
+            self.status = "Demo update-scheduling preview (in-memory only): recording is disabled and nothing persists, downloads or installs".into();
+            return;
+        }
+        if !self.update_scheduling_plan_armed {
+            self.update_scheduling_plan_armed = true;
+            self.status = "Review the recorded update schedules, then confirm to show the scheduling audit. Local model only; nothing is downloaded or installed.".into();
+            return;
+        }
+        self.update_scheduling_plan_armed = false;
+        let findings = self.update_scheduling_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.update_scheduling_book.summary());
+    }
+
+    fn seed_update_scheduling_demo(&mut self) {
+        self.persisted = false;
+        self.update_scheduling_demo = true;
+        self.update_scheduling_book = UpdateSchedulingBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_update_scheduling_dialog();
+        self.status = "Demo update-scheduling preview (in-memory only): recording is disabled and nothing persists, downloads or installs".into();
+    }
+
+    fn open_family_approvals_dialog(&mut self) {
+        self.family_approvals_dialog = true;
+        self.family_approvals_plan_armed = false;
+        self.status = self.t("fam_status").to_string();
+        self.pending_focus = Some("family-approvals-record".into());
+    }
+
+    fn family_approvals_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("fam_note").to_string()];
+        if let Some(blocked) = &self.family_approvals_blocked {
+            lines.push(format!(
+                "Family approvals file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.family_approvals_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn family_approvals_record_gui(&mut self) {
+        if self.family_approvals_demo {
+            self.status = "Demo family-approvals preview (in-memory only): recording is disabled and nothing persists or is charged".into();
+            return;
+        }
+        if let Some(blocked) = &self.family_approvals_blocked {
+            self.status = format!("Family approvals file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("req-gui|kid|{}|parent|pending|21010|21017|0", self.selected);
+        let result = self
+            .family_approvals_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_family_approvals(&self.home, &self.family_approvals_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Family approvals refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn family_approvals_plan_gui(&mut self) {
+        if self.family_approvals_demo {
+            self.status = "Demo family-approvals preview (in-memory only): recording is disabled and nothing persists or is charged".into();
+            return;
+        }
+        if !self.family_approvals_plan_armed {
+            self.family_approvals_plan_armed = true;
+            self.status = "Review the recorded approval requests, then confirm to show the approvals audit. Local model only; nothing is charged.".into();
+            return;
+        }
+        self.family_approvals_plan_armed = false;
+        let findings = self.family_approvals_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.family_approvals_book.summary());
+    }
+
+    fn seed_family_approvals_demo(&mut self) {
+        self.persisted = false;
+        self.family_approvals_demo = true;
+        self.family_approvals_book = FamilyApprovalsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_family_approvals_dialog();
+        self.status = "Demo family-approvals preview (in-memory only): recording is disabled and nothing persists or is charged".into();
+    }
+
     fn open_batch_dialog(&mut self) {
         self.batch_dialog = true;
         self.batch_pending = None;
@@ -8192,6 +8474,8 @@ struct Layout {
     detail_bundle_depth: Option<Rect>,
     detail_region_pricing: Option<Rect>,
     detail_subscriptions: Option<Rect>,
+    detail_family_approvals: Option<Rect>,
+    detail_update_scheduling: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -8261,6 +8545,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_bundle_depth = None;
     let mut detail_region_pricing = None;
     let mut detail_subscriptions = None;
+    let mut detail_family_approvals = None;
+    let mut detail_update_scheduling = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -8308,6 +8594,10 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         // Leap-44 seventh row; the About body shifts down
         // by the same 46px in draw_detail.
         detail_subscriptions = Some(Rect::new(cx + 128.0, top_h() + 434.0, 160.0, 38.0));
+        // Leap-45 fills the free seventh-row slots.
+        detail_family_approvals = Some(Rect::new(cx + 464.0, top_h() + 434.0, 160.0, 38.0));
+        // Leap-45 fills the free seventh-row slots.
+        detail_update_scheduling = Some(Rect::new(cx + 296.0, top_h() + 434.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -8403,6 +8693,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_bundle_depth,
         detail_region_pricing,
         detail_subscriptions,
+        detail_family_approvals,
+        detail_update_scheduling,
         check_updates,
         updates_btn,
         channel_btn,
@@ -8745,6 +9037,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.subscriptions_dialog {
         draw_subscriptions_dialog(app, text, &mut p, w, h);
+    }
+    if app.family_approvals_dialog {
+        draw_family_approvals_dialog(app, text, &mut p, w, h);
+    }
+    if app.update_scheduling_dialog {
+        draw_update_scheduling_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -9521,6 +9819,42 @@ fn draw_subscriptions_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h:
         [
             (app.t("subs_record"), false),
             (app.t("subs_plan"), app.subscriptions_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_update_scheduling_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "upd_sched_title",
+        "upd_sched_note",
+        &app.update_scheduling_lines(),
+        [
+            (app.t("upd_sched_record"), false),
+            (app.t("upd_sched_plan"), app.update_scheduling_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_family_approvals_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "fam_title",
+        "fam_note",
+        &app.family_approvals_lines(),
+        [
+            (app.t("fam_record"), false),
+            (app.t("fam_plan"), app.family_approvals_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -10565,6 +10899,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_subscriptions {
         draw_button(p, text, app, btn, app.t("subs_open"), false);
     }
+    if let Some(btn) = lay.detail_family_approvals {
+        draw_button(p, text, app, btn, app.t("fam_open"), false);
+    }
+    if let Some(btn) = lay.detail_update_scheduling {
+        draw_button(p, text, app, btn, app.t("upd_sched_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -10789,7 +11129,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions|update-scheduling|family-approvals]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -11057,6 +11397,22 @@ Usage:
                seats or pause/resume/cancel/expire/
                renew step; local model only, nothing
                charged, renewed or cancelled)
+  crabby-store --update-scheduling [--home <dir>]
+               [--upd-sched-record <spec>]
+               (Leap-45 recorded per-app update
+               windows/metered/battery rules; spec
+               app|window|metered|battery-pct|mode|
+               next-day or reschedule/mode/window
+               step; local model only, nothing
+               downloaded or installed)
+  crabby-store --family-approvals [--home <dir>]
+               [--family-record <spec>]
+               (Leap-45 recorded family purchase
+               approvals; spec id|profile|app|role|
+               state|requested-day|expiry-day|
+               price-cents or decide/expire/cancel
+               step; local model only, no PIN or
+               payment, nothing charged)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -13262,6 +13618,48 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--update-scheduling") || has("--upd-sched-record") {
+            // Leap-45: recorded update_scheduling model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_update_scheduling(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--upd-sched-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_update_scheduling(&home, &book)?;
+                println!(
+                    "recorded update_scheduling at {}",
+                    update_scheduling_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--family-approvals") || has("--family-record") {
+            // Leap-45: recorded family_approvals model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_family_approvals(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--family-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_family_approvals(&home, &book)?;
+                println!(
+                    "recorded family_approvals at {}",
+                    family_approvals_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -13883,6 +14281,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--region-record",
         "--subscriptions",
         "--subs-record",
+        "--update-scheduling",
+        "--upd-sched-record",
+        "--family-approvals",
+        "--family-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -13982,6 +14384,8 @@ fn main() {
                     Some("bundle-depth") => View::Detail,
                     Some("region-pricing") => View::Detail,
                     Some("subscriptions") => View::Detail,
+                    Some("family-approvals") => View::Detail,
+                    Some("update-scheduling") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -14235,6 +14639,16 @@ fn main() {
         // Labeled demo fixture with the subscriptions
         // dialog up; recording refuses, nothing persists.
         app.seed_subscriptions_demo();
+    }
+    if args.iter().any(|a| a == "update-scheduling") {
+        // Labeled demo fixture with the update_scheduling dialog up;
+        // recording refuses, nothing persists.
+        app.seed_update_scheduling_demo();
+    }
+    if args.iter().any(|a| a == "family-approvals") {
+        // Labeled demo fixture with the family_approvals dialog up;
+        // recording refuses, nothing persists.
+        app.seed_family_approvals_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -16208,6 +16622,79 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap45_update_scheduling_and_family_dialogs_demo_refuse() {
+        let (mut app, dir) = a11y_app("leap45-store");
+        app.seed_update_scheduling_demo();
+        assert!(app.update_scheduling_dialog);
+        assert_eq!(app.update_scheduling_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"upd-sched-dialog"), "{ids:?}");
+        assert!(ids.contains(&"upd-sched-plan"), "{ids:?}");
+        app.activate("upd-sched-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!update_scheduling_path(&dir).exists());
+        app.activate("upd-sched-close");
+        assert!(!app.update_scheduling_dialog);
+        app.update_scheduling_demo = false;
+        app.update_scheduling_book = UpdateSchedulingBook::demo();
+        app.update_scheduling_plan_gui();
+        assert!(app.update_scheduling_plan_armed);
+        app.update_scheduling_plan_gui();
+        assert!(app.status.contains("overnight-window:"), "{}", app.status);
+        app.seed_family_approvals_demo();
+        assert!(app.family_approvals_dialog);
+        assert_eq!(app.family_approvals_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"family-approvals-dialog"), "{ids:?}");
+        app.activate("family-approvals-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!family_approvals_path(&dir).exists());
+        app.activate("family-approvals-close");
+        assert!(!app.family_approvals_dialog);
+        app.family_approvals_demo = false;
+        app.family_approvals_book = FamilyApprovalsBook::demo();
+        app.family_approvals_plan_gui();
+        app.family_approvals_plan_gui();
+        assert!(app.status.contains("expiring-soon:"), "{}", app.status);
+        // Seventh-row detail buttons do not overlap each
+        // other or the subscriptions button at 1180/760.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        for width in [1180.0f32, 760.0] {
+            app.sync_a11y(width, 760.0);
+            let rects: Vec<(&str, Rect)> = app
+                .hits
+                .entries()
+                .filter(|(_, id, _)| {
+                    matches!(
+                        *id,
+                        "subs-open" | "upd-sched-open" | "family-approvals-open"
+                    )
+                })
+                .map(|(rect, id, _)| (id, rect))
+                .collect();
+            assert_eq!(rects.len(), 3, "width {width}: {rects:?}");
+            for (i, (id_a, a)) in rects.iter().enumerate() {
+                for (id_b, b) in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{id_a} overlaps {id_b} at {width}px");
+                }
+            }
+            if width == 1180.0 {
+                for (_, r) in &rects {
+                    assert!(r.right() <= width, "escapes 1180px: {r:?}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

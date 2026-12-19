@@ -218,6 +218,21 @@ struct Args {
     props_header: Option<String>,
     properties: Option<String>,
     add_property: Option<String>,
+    /// `--presenter-view` (Leap-45) recorded model.
+    presenter_view: Option<String>,
+    presenter_view_header: Option<String>,
+    presenter_view_entries: Option<String>,
+    add_presenter_view: Option<String>,
+    /// `--data-connections` (Leap-45) recorded model.
+    data_connections: Option<String>,
+    data_connections_header: Option<String>,
+    data_connections_entries: Option<String>,
+    add_data_connections: Option<String>,
+    /// `--dv-manager` (Leap-45) recorded model.
+    dv_manager: Option<String>,
+    dv_manager_header: Option<String>,
+    dv_manager_entries: Option<String>,
+    add_dv_manager: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -347,6 +362,18 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         props_header: None,
         properties: None,
         add_property: None,
+        presenter_view: None,
+        presenter_view_header: None,
+        presenter_view_entries: None,
+        add_presenter_view: None,
+        data_connections: None,
+        data_connections_header: None,
+        data_connections_entries: None,
+        add_data_connections: None,
+        dv_manager: None,
+        dv_manager_header: None,
+        dv_manager_entries: None,
+        add_dv_manager: None,
         confirm: false,
         revised: None,
         author: None,
@@ -544,6 +571,34 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--props-header" => a.props_header = Some(value("--props-header", inline, &mut it)?),
             "--properties" => a.properties = Some(value("--properties", inline, &mut it)?),
             "--add-property" => a.add_property = Some(value("--add-property", inline, &mut it)?),
+            "--dv-manager" => a.dv_manager = Some(value("--dv-manager", inline, &mut it)?),
+            "--dv-header" => a.dv_manager_header = Some(value("--dv-header", inline, &mut it)?),
+            "--dv-rules" => a.dv_manager_entries = Some(value("--dv-rules", inline, &mut it)?),
+            "--add-dv-rule" => a.add_dv_manager = Some(value("--add-dv-rule", inline, &mut it)?),
+            "--data-connections" => {
+                a.data_connections = Some(value("--data-connections", inline, &mut it)?)
+            }
+            "--conn-header" => {
+                a.data_connections_header = Some(value("--conn-header", inline, &mut it)?)
+            }
+            "--connections" => {
+                a.data_connections_entries = Some(value("--connections", inline, &mut it)?)
+            }
+            "--add-connection" => {
+                a.add_data_connections = Some(value("--add-connection", inline, &mut it)?)
+            }
+            "--presenter-view" => {
+                a.presenter_view = Some(value("--presenter-view", inline, &mut it)?)
+            }
+            "--presenter-header" => {
+                a.presenter_view_header = Some(value("--presenter-header", inline, &mut it)?)
+            }
+            "--presenter-slides" => {
+                a.presenter_view_entries = Some(value("--presenter-slides", inline, &mut it)?)
+            }
+            "--add-presenter-slide" => {
+                a.add_presenter_view = Some(value("--add-presenter-slide", inline, &mut it)?)
+            }
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -599,10 +654,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.writer_sections.is_none()
         && a.footnote_manager.is_none()
         && a.doc_properties.is_none()
+        && a.presenter_view.is_none()
+        && a.data_connections.is_none()
+        && a.dv_manager.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master, --print-titles, --theme-variants, --cf-manager, --cross-refs, --slide-animation, --slide-transitions, --writer-sections, --footnote-manager or --doc-properties"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master, --print-titles, --theme-variants, --cf-manager, --cross-refs, --slide-animation, --slide-transitions, --writer-sections, --footnote-manager, --doc-properties, --dv-manager, --data-connections or --presenter-view"
                 .into(),
         );
     }
@@ -794,6 +852,44 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--doc-properties needs --properties name|kind|value|scope|editable;...".into(),
         );
     }
+    if a.dv_manager.is_none()
+        && (a.dv_manager_header.is_some()
+            || a.dv_manager_entries.is_some()
+            || a.add_dv_manager.is_some())
+    {
+        return Err("--dv-header/--dv-rules/--add-dv-rule need --dv-manager <sheet>".into());
+    }
+    if a.dv_manager.is_some() && a.dv_manager_entries.is_none() {
+        return Err(
+            "--dv-manager needs --dv-rules id|range|kind|operand|priority|prompt|alert|blank;..."
+                .into(),
+        );
+    }
+    if a.data_connections.is_none()
+        && (a.data_connections_header.is_some()
+            || a.data_connections_entries.is_some()
+            || a.add_data_connections.is_some())
+    {
+        return Err(
+            "--conn-header/--connections/--add-connection need --data-connections <sheet>".into(),
+        );
+    }
+    if a.data_connections.is_some() && a.data_connections_entries.is_none() {
+        return Err(
+            "--data-connections needs --connections name|kind|source|refresh|state|last-day;..."
+                .into(),
+        );
+    }
+    if a.presenter_view.is_none()
+        && (a.presenter_view_header.is_some()
+            || a.presenter_view_entries.is_some()
+            || a.add_presenter_view.is_some())
+    {
+        return Err("--presenter-header/--presenter-slides/--add-presenter-slide need --presenter-view <deck>".into());
+    }
+    if a.presenter_view.is_some() && a.presenter_view_entries.is_none() {
+        return Err("--presenter-view needs --presenter-slides slide|notes-words|next|timer-sec|rehearsal-sec|state;...".into());
+    }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
     }
@@ -850,9 +946,12 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.add_section.is_none()
         && a.add_note.is_none()
         && a.add_property.is_none()
+        && a.add_dv_manager.is_none()
+        && a.add_data_connections.is_none()
+        && a.add_presenter_view.is_none()
     {
         return Err(
-            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref, --add-animation, --add-transition, --add-section, --add-note or --add-property"
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref, --add-animation, --add-transition, --add-section, --add-note, --add-property, --add-dv-rule, --add-connection or --add-presenter-slide"
                 .into(),
         );
     }
@@ -1141,7 +1240,7 @@ Usage: crabby-office [--app writer|sheets|slides]
                   preview over supplied values;
                   --add-cf-rule <spec|move:name:prio|
                   toggle-stop:name> only records with
-                  --confirm. --save-sidecar <dir>
+  --confirm. --save-sidecar <dir>
                   records the model (0600). No cell is
                   read or formatted
   --cross-refs <document>
@@ -1216,6 +1315,33 @@ Usage: crabby-office [--app writer|sheets|slides]
                   --save-sidecar <dir> records the
                   model (0600). Nothing is written
                   into any file
+  --dv-manager <sheet>
+                  Recorded model (Leap-45):
+                  --dv-rules id|range|kind|operand|priority|prompt|alert|blank;...
+                  with --dv-header <supplied values> lists
+                  audit findings and plan;
+                  --add-dv-rule <spec|reorder:/prompt:/alert:> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). No cell is read or changed
+  --data-connections <sheet>
+                  Recorded model (Leap-45):
+                  --connections name|kind|source|refresh|state|last-day;...
+                  with --conn-header <as-of day> lists
+                  audit findings and plan;
+                  --add-connection <spec|refresh:/state:> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is fetched or contacted
+  --presenter-view <deck>
+                  Recorded model (Leap-45):
+                  --presenter-slides slide|notes-words|next|timer-sec|rehearsal-sec|state;...
+                  with --presenter-header <slide count> lists
+                  audit findings and plan;
+                  --add-presenter-slide <spec|rehearse:/timer:/state:> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is played
   --help          This text
   --version       Print version and exit
 
@@ -2578,6 +2704,136 @@ fn run_slide_transitions(args: &Args) -> i32 {
     }
 }
 
+/// Leap-45: headless `--dv-manager` over the shared recorded
+/// model. Exit 0, 2 refused. Recording only with --confirm.
+fn run_dv_manager(args: &Args) -> i32 {
+    let Some(owner) = &args.dv_manager else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::dv_manager::DvManagerBook::parse_spec(
+            owner,
+            args.dv_manager_header.as_deref().unwrap_or_default(),
+            args.dv_manager_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_dv_manager {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("DV rule plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::dv_manager::save_dv_manager(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded dv manager at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: dv-manager refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-45: headless `--data-connections` over the shared recorded
+/// model. Exit 0, 2 refused. Recording only with --confirm.
+fn run_data_connections(args: &Args) -> i32 {
+    let Some(owner) = &args.data_connections else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::data_connections::DataConnectionsBook::parse_spec(
+            owner,
+            args.data_connections_header.as_deref().unwrap_or_default(),
+            args.data_connections_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_data_connections {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Connection plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::data_connections::save_data_connections(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded data connections at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: data-connections refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-45: headless `--presenter-view` over the shared recorded
+/// model. Exit 0, 2 refused. Recording only with --confirm.
+fn run_presenter_view(args: &Args) -> i32 {
+    let Some(owner) = &args.presenter_view else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::presenter_view::PresenterViewBook::parse_spec(
+            owner,
+            args.presenter_view_header.as_deref().unwrap_or_default(),
+            args.presenter_view_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_presenter_view {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Presenter slide plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::presenter_view::save_presenter_view(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded presenter view at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: presenter-view refused: {e}");
+            2
+        }
+    }
+}
+
 /// Leap-44: headless `--writer-sections` over the shared
 /// recorded model. Exit 0, 2 refused. Recording only
 /// with --confirm.
@@ -2804,6 +3060,15 @@ fn main() {
     }
     if args.footnote_manager.is_some() {
         std::process::exit(run_footnote_manager(&args));
+    }
+    if args.dv_manager.is_some() {
+        std::process::exit(run_dv_manager(&args));
+    }
+    if args.data_connections.is_some() {
+        std::process::exit(run_data_connections(&args));
+    }
+    if args.presenter_view.is_some() {
+        std::process::exit(run_presenter_view(&args));
     }
     if args.doc_properties.is_some() {
         std::process::exit(run_doc_properties(&args));
@@ -3304,6 +3569,24 @@ fn main() {
         // the labelled demo model.
         app.mode = AppMode::Writer;
         app.begin_doc_properties();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("dv-manager") {
+        // Screenshot QA (Leap-45): dv_manager panel over the
+        // labelled demo model.
+        app.mode = AppMode::Sheets;
+        app.begin_dv_manager();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("data-connections") {
+        // Screenshot QA (Leap-45): data_connections panel over the
+        // labelled demo model.
+        app.mode = AppMode::Sheets;
+        app.begin_data_connections();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("presenter-view") {
+        // Screenshot QA (Leap-45): presenter_view panel over the
+        // labelled demo model.
+        app.mode = AppMode::Slides;
+        app.begin_presenter_view();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

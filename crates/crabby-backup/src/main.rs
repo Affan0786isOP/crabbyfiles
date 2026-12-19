@@ -634,6 +634,10 @@ struct App {
     /// dialog: two-step health record; demo refuses.
     job_health_pending: bool,
     job_health_note: String,
+    /// Restore-point comparison (Leap-45) in the health
+    /// dialog: two-step compare record; demo refuses.
+    restore_compare_pending: bool,
+    restore_compare_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -777,6 +781,8 @@ impl App {
             priority_note: String::new(),
             job_health_pending: false,
             job_health_note: String::new(),
+            restore_compare_pending: false,
+            restore_compare_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1941,6 +1947,11 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.job_health_record", &[])),
             );
             self.hits.push_semantic(
+                health_restore_compare_rect(d),
+                "health-restore-compare-record",
+                HitMeta::button(tr(&self.locale, "health.restore_compare_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2356,6 +2367,7 @@ impl App {
                 self.tags_pending = false;
                 self.priority_pending = false;
                 self.job_health_pending = false;
+                self.restore_compare_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
@@ -2369,6 +2381,7 @@ impl App {
             "health-tags-record" => self.tags_record_action(),
             "health-priority-record" => self.priority_record_action(),
             "health-job-health-record" => self.job_health_record_action(),
+            "health-restore-compare-record" => self.restore_compare_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -5192,6 +5205,89 @@ impl App {
         }
     }
 
+    /// Leap-45 restore-compare lines for the health dialog.
+    fn restore_compare_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.restore_compare_title", &[])];
+        if !self.real {
+            let book = RestoreCompareBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.restore_compare_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings()
+                .into_iter()
+                .find(|l| l.starts_with("size-shrink:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_restore_compare(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No restore-point comparison recorded for job {} yet; recording stores recorded counts and tag/pin state only.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Restore-compare file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.restore_compare_note.is_empty() {
+            lines.push(self.restore_compare_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-45: two-step health record for the selected
+    /// job. Demo refuses; no snapshot is read or restored.
+    fn restore_compare_record_action(&mut self) {
+        if !self.real {
+            self.restore_compare_note =
+                "Demo restore-compare preview (in-memory only): recording is disabled and nothing persists, is restored or deleted."
+                    .into();
+            self.status = self.restore_compare_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_restore_compare(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.restore_compare_note =
+                    format!("Restore-compare file refused ({e}); not overwriting it.");
+                self.status = self.restore_compare_note.clone();
+                return;
+            }
+        };
+        let today = now_unix() / 86_400;
+        let spec = format!("snap-{today}|{today}|0|0|0|0|0|-|no");
+        if !self.restore_compare_pending {
+            self.restore_compare_pending = true;
+            self.restore_compare_note = format!(
+                "Review: record restore point snap-{today} for job {:?} (recorded counts only). Then confirm.",
+                job.name
+            );
+            self.status = self.restore_compare_note.clone();
+            return;
+        }
+        self.restore_compare_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_restore_compare(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.restore_compare_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.restore_compare_note.clone();
+            }
+            Err(e) => {
+                self.restore_compare_note = format!("Restore compare refused: {e}");
+                self.status = self.restore_compare_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -5607,6 +5703,7 @@ impl App {
             lines.extend(self.tags_lines());
             lines.extend(self.priority_lines());
             lines.extend(self.job_health_lines());
+            lines.extend(self.restore_compare_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -5697,6 +5794,7 @@ impl App {
         lines.extend(self.tags_lines());
         lines.extend(self.priority_lines());
         lines.extend(self.job_health_lines());
+        lines.extend(self.restore_compare_lines());
         lines
     }
 
@@ -5932,7 +6030,7 @@ fn restore_dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.health_lines();
     let dw = (w - 160.0).min(860.0);
-    let dh = (246.0 + lines.len() as f32 * 19.0).min(h - 40.0);
+    let dh = (294.0 + lines.len() as f32 * 19.0).min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 fn health_close_rect(d: Rect) -> Rect {
@@ -5941,39 +6039,44 @@ fn health_close_rect(d: Rect) -> Rect {
 fn health_target_rect(d: Rect) -> Rect {
     // Leap-42: health buttons are 160px, four across, so
     // tags/priority fit without a fourth row.
-    Rect::new(d.x() + 24.0, d.bottom() - 152.0, 160.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 200.0, 160.0, 36.0)
 }
 fn health_template_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 196.0, d.bottom() - 152.0, 160.0, 36.0)
+    Rect::new(d.x() + 196.0, d.bottom() - 200.0, 160.0, 36.0)
 }
 fn health_set_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 368.0, d.bottom() - 152.0, 160.0, 36.0)
+    Rect::new(d.x() + 368.0, d.bottom() - 200.0, 160.0, 36.0)
 }
 fn health_remap_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 160.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 152.0, 160.0, 36.0)
 }
 fn health_deps_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 196.0, d.bottom() - 104.0, 160.0, 36.0)
+    Rect::new(d.x() + 196.0, d.bottom() - 152.0, 160.0, 36.0)
 }
 fn health_hooks_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 160.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 104.0, 160.0, 36.0)
 }
 fn health_media_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 196.0, d.bottom() - 56.0, 160.0, 36.0)
+    Rect::new(d.x() + 196.0, d.bottom() - 104.0, 160.0, 36.0)
 }
 fn health_audit_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 368.0, d.bottom() - 104.0, 160.0, 36.0)
+    Rect::new(d.x() + 368.0, d.bottom() - 152.0, 160.0, 36.0)
 }
 fn health_tags_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 540.0, d.bottom() - 152.0, 160.0, 36.0)
+    Rect::new(d.x() + 540.0, d.bottom() - 200.0, 160.0, 36.0)
 }
 fn health_priority_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 540.0, d.bottom() - 104.0, 160.0, 36.0)
+    Rect::new(d.x() + 540.0, d.bottom() - 152.0, 160.0, 36.0)
 }
 fn health_job_health_rect(d: Rect) -> Rect {
     // Leap-44 fills the free third-row slot beside
     // hooks/media; Close stays at the right edge.
-    Rect::new(d.x() + 368.0, d.bottom() - 56.0, 160.0, 36.0)
+    Rect::new(d.x() + 368.0, d.bottom() - 104.0, 160.0, 36.0)
+}
+fn health_restore_compare_rect(d: Rect) -> Rect {
+    // Leap-45 adds a fourth button row; the rows above
+    // shift up 48px and the dialog grows by the same.
+    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 160.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -8079,14 +8182,14 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.0,
         pal.muted,
     );
-    let visible = (((d.bottom() - 160.0) - (d.y() + 78.0)) / 19.0)
+    let visible = (((d.bottom() - 208.0) - (d.y() + 78.0)) / 19.0)
         .floor()
         .max(1.0) as usize
         + 1;
     let scroll = app.health_scroll.min(lines.len().saturating_sub(visible));
     let mut ly = d.y() + 78.0;
     for line in lines.iter().skip(scroll) {
-        if ly > d.bottom() - 160.0 {
+        if ly > d.bottom() - 208.0 {
             break;
         }
         text.draw(
@@ -8109,7 +8212,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 lines.len()
             ),
             d.right() - 24.0,
-            d.bottom() - 162.0,
+            d.bottom() - 210.0,
             11.0,
             pal.muted,
         );
@@ -8243,6 +8346,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             &tr(&app.locale, "health.job_health_record", &[]),
             13.5,
             health_job_health_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_restore_compare_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.restore_compare_record", &[]),
+            13.5,
+            health_restore_compare_rect(d).width() - 12.0,
         ),
         false,
     );
@@ -8699,6 +8814,7 @@ enum RenderState {
     RestoreTags,
     JobPriority,
     JobHealth,
+    RestoreCompare,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -8736,6 +8852,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "restore-tags" => Some(RenderState::RestoreTags),
         "job-priority" => Some(RenderState::JobPriority),
         "job-health" => Some(RenderState::JobHealth),
+        "restore-compare" => Some(RenderState::RestoreCompare),
         _ => None,
     }
 }
@@ -8996,7 +9113,8 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         | RenderState::EncryptionAudit
         | RenderState::RestoreTags
         | RenderState::JobPriority
-        | RenderState::JobHealth => {
+        | RenderState::JobHealth
+        | RenderState::RestoreCompare => {
             // Health dialog: demo fixture alternate-location
             // + dependency sections (labelled) or the
             // recorded books.
@@ -9018,6 +9136,7 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                     | RenderState::RestoreTags
                     | RenderState::JobPriority
                     | RenderState::JobHealth
+                    | RenderState::RestoreCompare
             ) {
                 // Leap-40 sections sit below the fold;
                 // scroll to them (clamped in draw).
@@ -10868,6 +10987,43 @@ fn main() {
         return;
     }
 
+    if let Some(dir) = &args.restore_compare {
+        // Leap-45: recorded restore-point comparison list /
+        // add (recorded facts only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_restore_compare(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.compare_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_restore_compare(dir, &book) {
+                Ok(path) => println!("recorded restore comparison at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
     if let Some(dir) = &args.backup_set {
         // Leap-38: recorded backup sets list / add /
         // portable JSON export / strict import with a
@@ -12608,6 +12764,63 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("media-rotation"),
             Some(RenderState::MediaRotation)
+        );
+    }
+
+    #[test]
+    fn leap45_restore_compare_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Restore-point comparison")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("size-shrink:")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-restore-compare-record"), "{ids:?}");
+        let d = health_dialog_rect(&app, 1180.0, 760.0);
+        let rects = [
+            health_target_rect(d),
+            health_template_rect(d),
+            health_set_rect(d),
+            health_tags_rect(d),
+            health_remap_rect(d),
+            health_deps_rect(d),
+            health_audit_rect(d),
+            health_priority_rect(d),
+            health_hooks_rect(d),
+            health_media_rect(d),
+            health_job_health_rect(d),
+            health_restore_compare_rect(d),
+            health_close_rect(d),
+        ];
+        for (i, a) in rects.iter().enumerate() {
+            assert!(
+                a.x() >= d.x() && a.right() <= d.right() && a.bottom() <= d.bottom(),
+                "health button escapes dialog: {a:?} in {d:?}"
+            );
+            for b in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "health buttons overlap: {a:?} {b:?}");
+            }
+        }
+        app.activate("health-restore-compare-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("restore-compare"),
+            Some(RenderState::RestoreCompare)
         );
     }
 

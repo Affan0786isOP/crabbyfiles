@@ -2840,6 +2840,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "restore_compare_plan",
+                "Recorded restore-point comparison (added/removed/changed counts, size and file deltas, tag/pin state) with diff plan for a job directory; recorded facts only, no snapshot read, restored or deleted",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "restore_compare_record",
+                "Record one restore point (point|day|size-mb|files|added|removed|changed|tags|pinned) or compare/pin/tag step in the job directory; duplicates refuse, nothing is restored or deleted",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -4033,6 +4047,47 @@ impl AgentApi {
             format!("recorded job health for job {job_id}"),
             true,
             "recorded facts only; nothing run or repaired",
+        );
+        Ok(lines)
+    }
+
+    /// Restore-point comparison (Leap-45). Read-only.
+    pub fn restore_compare_plan(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("restore_compare_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_restore_compare(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "restore_compare_plan",
+            format!("read restore comparison for job {job_id}"),
+            true,
+            "recorded facts only; no snapshot read, restored or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Record one restore point / step (Leap-45; control
+    /// + confirmation).
+    pub fn restore_compare_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("restore_compare_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_restore_compare(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_restore_compare(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save restore comparison: {e}"))?;
+        self.log(
+            now,
+            "restore_compare_record",
+            format!("recorded restore comparison for job {job_id}"),
+            true,
+            "recorded facts only; no snapshot read, restored or deleted",
         );
         Ok(lines)
     }

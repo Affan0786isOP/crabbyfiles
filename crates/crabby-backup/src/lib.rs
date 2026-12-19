@@ -268,6 +268,7 @@ pub mod job_priority;
 pub mod job_templates;
 pub mod media_rotation;
 pub mod recovery_kit;
+pub mod restore_compare;
 pub mod restore_remap;
 pub mod restore_tags;
 pub mod shared_store;
@@ -308,6 +309,10 @@ pub use planning::{
 };
 pub use recovery_kit::{
     kit_path, load_kit, save_kit, validate_fingerprint, EscrowChoice, RecoveryKitPlan,
+};
+pub use restore_compare::{
+    load_restore_compare, restore_compare_path, save_restore_compare, RestoreCompareBook,
+    RestoreComparePoint,
 };
 pub use restore_remap::{
     load_restore_remap, restore_remap_path, save_restore_remap,
@@ -5675,6 +5680,13 @@ pub struct Args {
     pub job_health: Option<String>,
     pub health_add: Option<String>,
     pub health_as_of: Option<String>,
+    /// `--restore-compare <dir>` (Leap-45): recorded
+    /// restore-point comparison; with
+    /// `--compare-add <spec>` record one point or
+    /// compare/pin/tag step. Recorded facts only: no
+    /// snapshot is read, restored or deleted.
+    pub restore_compare: Option<String>,
+    pub compare_add: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6384,7 +6396,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--priority-as-of"
             | "--job-health"
             | "--health-add"
-            | "--health-as-of" => {
+            | "--health-as-of"
+            | "--restore-compare"
+            | "--compare-add" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6445,6 +6459,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--job-health" => a.job_health = Some(v),
                     "--health-add" => a.health_add = Some(v),
                     "--health-as-of" => a.health_as_of = Some(v),
+                    "--restore-compare" => a.restore_compare = Some(v),
+                    "--compare-add" => a.compare_add = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6742,6 +6758,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.job_health.is_none() && (a.health_add.is_some() || a.health_as_of.is_some()) {
         return invalid("--health-add/--health-as-of need --job-health <dir>");
     }
+    if a.restore_compare.is_none() && a.compare_add.is_some() {
+        return invalid("--compare-add needs --restore-compare <dir>");
+    }
     if let Some(day) = &a.health_as_of {
         day.parse::<u64>().map_err(|_| {
             BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
@@ -6852,7 +6871,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health|restore-compare picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -7056,6 +7075,16 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    --health-as-of adds staleness
                    checks. Recorded facts only:
                    nothing is run or repaired
+  --restore-compare <dir> [--compare-add <spec>]
+                   Recorded restore-point comparison
+                   (Leap-45). Spec: point|day|size-mb|
+                   files|added|removed|changed|tags|
+                   pinned or compare:<from>:<to> /
+                   pin:<point>:<yes|no> /
+                   tag:<point>:<tag>. --compare-add
+                   records one step. Recorded facts
+                   only: no snapshot is read,
+                   restored or deleted
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]
