@@ -130,6 +130,22 @@
 //!   (600s) into unknown identity, never a pinned stale app.
 //!   No compositor/launcher producer writes this seam yet;
 //!   this CLI is the operator producer until one does.
+//! Foreground-app aliases (producer identity, e.g. a
+//! WM_CLASS value, mapped to the exact allowed-apps
+//! identity; strict args validated before the file is
+//! read, exit 2; file-state/IO failure exit 1 with the
+//! existing file left intact):
+//!   crabby-shell foreground-app-alias --list [--file PATH]
+//!   crabby-shell foreground-app-alias --add PRODUCER
+//!     --allowed NAME [--execute] [--file PATH]
+//!   crabby-shell foreground-app-alias --remove PRODUCER
+//!     [--execute] [--file PATH]
+//!   --file defaults to applets/foreground-app-aliases.txt
+//!   under the backend roots. Add/remove are dry-run plans
+//!   unless --execute writes (guarded atomic 0600, planned
+//!   file re-parsed through the reader first, corrupt or
+//!   symlinked existing file refused with the remedy
+//!   named, never silently overwritten).
 //!
 //! Honest limits: user activity is the --activity-file
 //! mtime seam and/or, only when explicitly opted in with
@@ -12620,6 +12636,238 @@ fn foreground_app_cli(args: &[String]) -> i32 {
     }
 }
 
+/// Usage for `crabby-shell foreground-app-alias`, printed
+/// to stderr on any argument error (exit 2).
+const FOREGROUND_APP_ALIAS_USAGE: &str = "\
+usage: crabby-shell foreground-app-alias --list [--file PATH]
+       crabby-shell foreground-app-alias --add PRODUCER --allowed NAME [--execute] [--file PATH]
+       crabby-shell foreground-app-alias --remove PRODUCER [--execute] [--file PATH]
+  --list          print the aliases in file order, one
+                  <producer><TAB><allowed> line per entry
+                  (read-only; an absent file lists zero)
+  --add PRODUCER  plan mapping the exact producer identity
+                  (e.g. a WM_CLASS value like Firefox) to
+                  the allowed-apps identity --allowed
+  --allowed NAME  the exact allowed-apps identity for --add
+  --remove PRODUCER
+                  plan removing PRODUCER's alias
+  --execute       write the planned change; without it the
+                  add/remove is a dry run and nothing is
+                  written or created
+  --file PATH     alias file path (default:
+                  applets/foreground-app-aliases.txt under
+                  the backend roots, beside the seam; point
+                  it beside a custom --foreground-app-file
+                  seam when the loop uses one)
+Identities are exact strings (case and spaces kept, never
+trimmed or folded): non-empty, at most 96 bytes, no control
+characters, not the reserved 'none', and a producer may not
+start with '#'. Adding a producer that already has an alias
+is refused (remove it first); a corrupt or symlinked alias
+file is refused, never silently overwritten. Exactly one
+of --list/--add/--remove is required.";
+
+enum ForegroundAppAliasMode {
+    List,
+    Add { producer: String, allowed: String },
+    Remove { producer: String },
+}
+
+struct ForegroundAppAliasArgs {
+    mode: ForegroundAppAliasMode,
+    execute: bool,
+    file: Option<std::path::PathBuf>,
+}
+
+/// Strict parse, mirroring `foreground-app`: unknown,
+/// repeated, conflicting, or value-less flags and a missing
+/// or doubled mode are errors (caller prints usage, exits
+/// 2). Unlike `foreground-app`, identity validation also
+/// happens here — via the reader contract in
+/// `foreground_app` — so every argument is proven before
+/// the alias file is read at all; only file-state failures
+/// (duplicate, caps, corrupt/symlinked/missing entry, IO)
+/// are the caller's exit-1 path.
+fn parse_foreground_app_alias_args(args: &[String]) -> Result<ForegroundAppAliasArgs, String> {
+    use crabby_shell::foreground_app::{
+        validate_foreground_app_alias, validate_foreground_app_alias_producer,
+    };
+    let mut list = false;
+    let mut add: Option<String> = None;
+    let mut allowed: Option<String> = None;
+    let mut remove: Option<String> = None;
+    let mut execute = false;
+    let mut file: Option<std::path::PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--list" => {
+                if list {
+                    return Err("--list given more than once".into());
+                }
+                list = true;
+            }
+            "--add" => {
+                if add.is_some() {
+                    return Err("--add given more than once".into());
+                }
+                add = Some(session_services_value(args, &mut i, "--add")?);
+            }
+            "--allowed" => {
+                if allowed.is_some() {
+                    return Err("--allowed given more than once".into());
+                }
+                allowed = Some(session_services_value(args, &mut i, "--allowed")?);
+            }
+            "--remove" => {
+                if remove.is_some() {
+                    return Err("--remove given more than once".into());
+                }
+                remove = Some(session_services_value(args, &mut i, "--remove")?);
+            }
+            "--execute" => {
+                if execute {
+                    return Err("--execute given more than once".into());
+                }
+                execute = true;
+            }
+            "--file" => {
+                if file.is_some() {
+                    return Err("--file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--file")?;
+                if value.is_empty() {
+                    return Err("--file must be non-empty".into());
+                }
+                file = Some(std::path::PathBuf::from(value));
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+        i += 1;
+    }
+    let modes = usize::from(list) + usize::from(add.is_some()) + usize::from(remove.is_some());
+    if modes != 1 {
+        return Err("exactly one of --list/--add/--remove is required".into());
+    }
+    if allowed.is_some() && add.is_none() {
+        return Err("--allowed requires --add".into());
+    }
+    if execute && list {
+        return Err("--execute conflicts with --list (list is read-only)".into());
+    }
+    let mode = if list {
+        ForegroundAppAliasMode::List
+    } else if let Some(producer) = add {
+        let Some(allowed) = allowed else {
+            return Err("--add requires --allowed NAME".into());
+        };
+        validate_foreground_app_alias(&producer, &allowed)?;
+        ForegroundAppAliasMode::Add { producer, allowed }
+    } else {
+        let producer = remove.expect("exactly one mode checked above");
+        validate_foreground_app_alias_producer(&producer)?;
+        ForegroundAppAliasMode::Remove { producer }
+    };
+    Ok(ForegroundAppAliasArgs {
+        mode,
+        execute,
+        file,
+    })
+}
+
+/// `crabby-shell foreground-app-alias` — list/add/remove
+/// the producer-identity → allowed-apps-identity aliases
+/// ([`crabby_shell::foreground_app`]) the session-services
+/// loop applies to the foreground-app seam. Add/remove are
+/// dry-run plans unless `--execute` is given (the house
+/// convention); exit 2 on any argument error, before the
+/// file is read; exit 1 on a corrupt/symlinked file, a
+/// duplicate or missing alias, a cap, or an IO failure —
+/// in every refusal the existing file is left intact.
+fn foreground_app_alias_cli(args: &[String]) -> i32 {
+    use crabby_shell::foreground_app::{
+        add_foreground_app_alias, foreground_app_aliases_file, load_foreground_app_aliases,
+        remove_foreground_app_alias,
+    };
+    let parsed = match parse_foreground_app_alias_args(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!(
+                "crabby-shell foreground-app-alias: {}",
+                session_services_one_line(&error)
+            );
+            eprintln!("{FOREGROUND_APP_ALIAS_USAGE}");
+            return 2;
+        }
+    };
+    let path = parsed.file.unwrap_or_else(|| {
+        foreground_app_aliases_file(&crabby_shell::settings_applet_backends::default_roots())
+    });
+    match parsed.mode {
+        ForegroundAppAliasMode::List => match load_foreground_app_aliases(&path) {
+            Ok(aliases) => {
+                println!("path={}", path.display());
+                println!("present={}", u8::from(aliases.is_some()));
+                let aliases = aliases.unwrap_or_default();
+                println!("aliases={}", aliases.len());
+                for (producer, allowed) in aliases.entries() {
+                    println!("{producer}\t{allowed}");
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!(
+                    "crabby-shell foreground-app-alias: {}",
+                    session_services_one_line(&error)
+                );
+                1
+            }
+        },
+        ForegroundAppAliasMode::Add { producer, allowed } => {
+            let change = add_foreground_app_alias(&path, &producer, &allowed, parsed.execute);
+            print_foreground_app_alias_change("add", &producer, change, parsed.execute)
+        }
+        ForegroundAppAliasMode::Remove { producer } => {
+            let change = remove_foreground_app_alias(&path, &producer, parsed.execute);
+            print_foreground_app_alias_change("remove", &producer, change, parsed.execute)
+        }
+    }
+}
+
+/// Report one planned/written alias change, or its refusal
+/// (exit 1, file intact — the library guarantees it).
+fn print_foreground_app_alias_change(
+    action: &str,
+    producer: &str,
+    change: Result<crabby_shell::foreground_app::ForegroundAppAliasChange, String>,
+    execute: bool,
+) -> i32 {
+    match change {
+        Ok(change) => {
+            println!("path={}", change.path.display());
+            println!("action={action}");
+            println!("producer={producer}");
+            println!("allowed={}", change.allowed);
+            println!("aliases={}", change.entries.len());
+            println!("dry-run={}", u8::from(!execute));
+            println!("written={}", u8::from(change.written));
+            if !execute {
+                println!("dry run: nothing written (pass --execute to write)");
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!(
+                "crabby-shell foreground-app-alias: {}",
+                session_services_one_line(&error)
+            );
+            1
+        }
+    }
+}
+
 #[cfg(unix)]
 fn start_notification_server(shell: &mut Shell) {
     use crabby_shell::services::{spawn_notification_server, NotificationService};
@@ -12698,6 +12946,7 @@ fn print_help() {
          \x20 crabby-shell session-services --status --status-file PATH\n\
          \x20 crabby-shell family-gate --child NAME [--publish] ...\n\
          \x20 crabby-shell foreground-app --app NAME|--none|--show ...\n\
+         \x20 crabby-shell foreground-app-alias --list|--add PRODUCER --allowed NAME|--remove PRODUCER [--execute] ...\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
@@ -12738,6 +12987,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("foreground-app") {
         std::process::exit(foreground_app_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("foreground-app-alias") {
+        std::process::exit(foreground_app_alias_cli(&args[1..]));
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -14980,6 +15232,238 @@ mod session_services_cli_tests {
                 "{args:?} must be a usage error"
             );
         }
+    }
+
+    #[test]
+    fn foreground_app_alias_args_parse() {
+        let parsed = parse_foreground_app_alias_args(&ss_args(&["--list"])).expect("list parses");
+        assert!(matches!(parsed.mode, ForegroundAppAliasMode::List));
+        assert!(!parsed.execute);
+        assert!(parsed.file.is_none());
+        // Flags in any order; dry-run is the default.
+        let parsed = parse_foreground_app_alias_args(&ss_args(&[
+            "--allowed",
+            "Browser",
+            "--file",
+            "/tmp/aliases.txt",
+            "--add",
+            "org.mozilla.firefox",
+        ]))
+        .expect("add parses");
+        assert!(matches!(
+            parsed.mode,
+            ForegroundAppAliasMode::Add { ref producer, ref allowed }
+                if producer == "org.mozilla.firefox" && allowed == "Browser"
+        ));
+        assert!(!parsed.execute, "add is a dry run unless --execute");
+        assert_eq!(
+            parsed.file.as_deref(),
+            Some(std::path::Path::new("/tmp/aliases.txt"))
+        );
+        let parsed =
+            parse_foreground_app_alias_args(&ss_args(&["--remove", "Firefox", "--execute"]))
+                .expect("remove parses");
+        assert!(matches!(
+            parsed.mode,
+            ForegroundAppAliasMode::Remove { ref producer } if producer == "Firefox"
+        ));
+        assert!(parsed.execute);
+    }
+
+    #[test]
+    fn foreground_app_alias_args_strict_matrix() {
+        // Every one is a usage error (exit 2 in the CLI),
+        // decided before the alias file is read.
+        for args in [
+            vec![],
+            vec!["--bogus"],
+            vec!["Firefox"],
+            vec!["--help"],
+            vec!["--list", "--list"],
+            vec!["--list", "--add", "Firefox", "--allowed", "Browser"],
+            vec!["--list", "--remove", "Firefox"],
+            vec![
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--remove",
+                "Paint",
+            ],
+            vec!["--add", "Firefox"],
+            vec!["--add", "Firefox", "--allowed"],
+            vec!["--add"],
+            vec!["--remove"],
+            vec!["--allowed", "Browser"],
+            vec!["--list", "--allowed", "Browser"],
+            vec!["--remove", "Firefox", "--allowed", "Browser"],
+            vec!["--list", "--execute"],
+            vec!["--execute"],
+            vec!["--add", "Firefox", "--add", "Paint", "--allowed", "Browser"],
+            vec![
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--allowed",
+                "Web",
+            ],
+            vec!["--remove", "Firefox", "--remove", "Paint"],
+            vec!["--remove", "Firefox", "--execute", "--execute"],
+            vec!["--list", "--file", "/tmp/a.txt", "--file", "/tmp/b.txt"],
+            vec!["--list", "--file"],
+            vec!["--list", "--file", ""],
+            vec!["--list", "--file=/tmp/a.txt"],
+            vec!["--add", "--allowed", "Browser"],
+            // Identity validation is argument validation:
+            // reader-contract failures are usage errors too.
+            vec!["--add", "", "--allowed", "Browser"],
+            vec!["--add", "Firefox", "--allowed", ""],
+            vec!["--add", "none", "--allowed", "Browser"],
+            vec!["--add", "Firefox", "--allowed", "none"],
+            vec!["--add", "#Firefox", "--allowed", "Browser"],
+            vec!["--add", "Fire\tfox", "--allowed", "Browser"],
+            vec!["--add", "Firefox", "--allowed", "Brow\nser"],
+            vec!["--remove", "none"],
+            vec!["--remove", "#Firefox"],
+            vec!["--remove", ""],
+        ] {
+            assert!(
+                parse_foreground_app_alias_args(&ss_args(&args)).is_err(),
+                "{args:?} must be a usage error"
+            );
+        }
+        let oversize = "F".repeat(97);
+        assert!(parse_foreground_app_alias_args(&ss_args(&[
+            "--add",
+            &oversize,
+            "--allowed",
+            "Browser",
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn foreground_app_alias_cli_exit_codes_and_file_state() {
+        let dir = seam_dir("alias-cli");
+        let path = dir.join("foreground-app-aliases.txt");
+        let file = path.to_string_lossy().into_owned();
+        // List of an absent file: exit 0, creates nothing.
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--list", "--file", &file])),
+            0
+        );
+        assert!(!path.exists());
+        // Dry-run add: exit 0, writes nothing.
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--file",
+                &file,
+            ])),
+            0
+        );
+        assert!(!path.exists(), "dry run must not create the file");
+        // Execute add, list, duplicate refusal (1), remove
+        // dry-run (still there), remove execute, remove again (1).
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Browser",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            0
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--list", "--file", &file])),
+            0
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Firefox",
+                "--allowed",
+                "Web",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            1
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--remove", "Firefox", "--file", &file])),
+            0
+        );
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("Firefox\tBrowser"));
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--remove",
+                "Firefox",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            0
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--remove",
+                "Firefox",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            1
+        );
+        // Corrupt file: list/add/remove all exit 1, victim intact.
+        std::fs::write(&path, "not a mapping\n").unwrap();
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--list", "--file", &file])),
+            1
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "Paint",
+                "--allowed",
+                "Drawing",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            1
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a mapping\n");
+        // Argument errors exit 2 before the file is read:
+        // even against the corrupt file, a bad identity or
+        // flag shape is a usage error, and the file is intact.
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&[
+                "--add",
+                "none",
+                "--allowed",
+                "Browser",
+                "--execute",
+                "--file",
+                &file,
+            ])),
+            2
+        );
+        assert_eq!(
+            foreground_app_alias_cli(&ss_args(&["--bogus", "--file", &file])),
+            2
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a mapping\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
