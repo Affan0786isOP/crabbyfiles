@@ -112,6 +112,7 @@ use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 
 pub mod agent;
 pub mod analysis;
+pub mod edit;
 #[cfg(test)]
 mod hostile;
 #[cfg(test)]
@@ -126,6 +127,7 @@ pub use crabby_core::archive::ArchiveFormat;
 use crabby_core::tar::{gzip_level, TarWriter};
 pub use crabby_core::zipcrypto;
 pub use crabby_core::zipcrypto::{decrypt_zip_entry, zip_entry_encryption, ZipEncryption};
+pub use edit::{edit_spec_for, edited_name, EditOp, EditPlan, EditReport};
 pub use probe::{probe_archive, ArchiveProbe};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -394,7 +396,7 @@ pub fn classify_link_target(entry_name: &str, link_kind: Option<&str>, target: &
 /// target, and escape class so a user can tell a hostile
 /// `/etc/passwd` symlink from a benign internal one — both
 /// refused, for the chain reason on `EntryView::is_link`.
-fn link_refusal(entry: &EntryView) -> ArchiveError {
+pub(crate) fn link_refusal(entry: &EntryView) -> ArchiveError {
     let kind = entry.link_kind.unwrap_or("link");
     let class = entry
         .link_escape()
@@ -2569,7 +2571,7 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
 impl ArchiveDoc {
     /// Whether this entry's encryption can actually be decrypted
     /// with a password (mirrors the read/extract gates).
-    fn entry_decryptable(&self, entry: &EntryView) -> bool {
+    pub(crate) fn entry_decryptable(&self, entry: &EntryView) -> bool {
         if !entry.encryption.is_encrypted() {
             return false;
         }
