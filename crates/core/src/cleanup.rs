@@ -307,6 +307,11 @@ pub struct CleanupReport {
     /// Totals for every category (empty ones included, zeroed).
     pub totals: Vec<CategoryTotal>,
     pub skipped_hidden: u64,
+    /// Entries withheld by a caller exclusion predicate
+    /// ([`scan_cleanup_filtered`]): counted, never named in
+    /// candidates/totals/errors, and excluded subtrees are not
+    /// descended. Zero for plain scans.
+    pub skipped_excluded: u64,
     pub depth_limited_dirs: u64,
     pub errors: Vec<CleanupEntryError>,
     pub error_count: u64,
@@ -357,6 +362,44 @@ impl CleanupReport {
                 .cloned()
                 .collect(),
         }
+    }
+    /// Stable fingerprint of the reviewed report: root, scan
+    /// time, per-category totals, and every listed candidate's
+    /// path/category/size/mtime/reclaimable bytes. A host can
+    /// bind a confirmation prompt (or an agent plan preview) to
+    /// exactly this scan; any drift in the listed set changes
+    /// the fingerprint. Unlisted candidates beyond the
+    /// per-category cap are covered through the totals.
+    pub fn fingerprint(&self) -> String {
+        let mut material = format!(
+            "{}\t{}\t{}\t{}\n",
+            self.root.display(),
+            self.scanned_at_unix,
+            self.visited,
+            self.skipped_excluded
+        );
+        for total in &self.totals {
+            material.push_str(&format!(
+                "total\t{}\t{}\t{}\t{}\n",
+                total.category.tag(),
+                total.items,
+                total.logical_bytes,
+                total.reclaimable_bytes
+            ));
+        }
+        let mut listed: Vec<&CleanupCandidate> = self.candidates.iter().collect();
+        listed.sort_by(|a, b| a.path.cmp(&b.path));
+        for cand in listed {
+            material.push_str(&format!(
+                "item\t{}\t{}\t{}\t{}\t{}\n",
+                cand.path.display(),
+                cand.category.tag(),
+                cand.size,
+                cand.modified_unix,
+                cand.reclaimable_bytes
+            ));
+        }
+        crate::sha256::sha256_hex(material.as_bytes())
     }
     /// Plan over every preselected candidate.
     pub fn preselected_plan(&self) -> CleanupPlan {
@@ -676,12 +719,47 @@ pub fn scan_cleanup(root: &Path, options: &CleanupOptions) -> Result<CleanupRepo
     scan_cleanup_with(root, options, &AtomicBool::new(false), &mut |_| {})
 }
 
+/// Scan with a caller exclusion predicate, applied *during*
+/// the walk: an excluded entry is counted in
+/// `skipped_excluded`, never named in candidates, totals, or
+/// errors, and an excluded directory is not descended (so a
+/// denied/sensitive subtree cannot be probed through totals).
+/// Excluded entries still occupy their parent folder, so a
+/// folder containing only excluded entries is never reported
+/// empty. Hard-link accounting stays honest: an excluded
+/// extra link still suppresses reclaimable credit through the
+/// inode link count. The root itself is never excluded by
+/// the predicate; callers validate it first.
+pub fn scan_cleanup_filtered(
+    root: &Path,
+    options: &CleanupOptions,
+    exclude: &dyn Fn(&Path) -> bool,
+) -> Result<CleanupReport, CleanupError> {
+    scan_cleanup_inner(
+        root,
+        options,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        Some(exclude),
+    )
+}
+
 /// Scan with cancellation and a visited-count progress callback.
 pub fn scan_cleanup_with(
     root: &Path,
     options: &CleanupOptions,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize),
+) -> Result<CleanupReport, CleanupError> {
+    scan_cleanup_inner(root, options, cancel, progress, None)
+}
+
+fn scan_cleanup_inner(
+    root: &Path,
+    options: &CleanupOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize),
+    exclude: Option<&dyn Fn(&Path) -> bool>,
 ) -> Result<CleanupReport, CleanupError> {
     options.validate()?;
     let root_meta = fs::metadata(root).map_err(|e| {
@@ -720,6 +798,7 @@ pub fn scan_cleanup_with(
             })
             .collect(),
         skipped_hidden: 0,
+        skipped_excluded: 0,
         depth_limited_dirs: 0,
         errors: Vec::new(),
         error_count: 0,
@@ -779,6 +858,10 @@ pub fn scan_cleanup_with(
             counted_children += 1;
             if !options.include_hidden && is_hidden_name(&name) {
                 report.skipped_hidden += 1;
+                continue;
+            }
+            if exclude.is_some_and(|f| f(&path)) {
+                report.skipped_excluded += 1;
                 continue;
             }
             let meta = match fs::symlink_metadata(&path) {
@@ -1057,6 +1140,12 @@ pub fn format_cleanup_report(report: &CleanupReport) -> String {
             " (partial scan: totals are a floor)"
         }
     );
+    if report.skipped_excluded > 0 {
+        out.push_str(&format!(
+            "- {} entr(ies) excluded by policy (not counted above)\n",
+            report.skipped_excluded
+        ));
+    }
     for total in &report.totals {
         if total.items == 0 {
             continue;
@@ -1280,6 +1369,62 @@ mod tests {
         assert!(root.join("sub").is_dir());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&trash_dir);
+    }
+
+    #[test]
+    fn filtered_scan_excludes_without_leaking_or_descending() {
+        let root = temp_root("filtered");
+        write(&root.join("keep.tmp"), 10);
+        write(&root.join("secret.tmp"), 20);
+        write(&root.join("vault/inner.tmp"), 30);
+        write(&root.join("only-excluded/hidden.tmp"), 40);
+        let report = scan_cleanup_filtered(&root, &options(), &|path: &Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name == "secret.tmp" || name == "vault" || name == "hidden.tmp"
+        })
+        .unwrap();
+        assert_eq!(report.skipped_excluded, 3);
+        // Only keep.tmp is a candidate; excluded names appear
+        // nowhere in candidates or errors, and the folder that
+        // holds only an excluded file is not "empty".
+        assert_eq!(report.candidates.len(), 1);
+        assert!(report.candidates[0].path.ends_with("keep.tmp"));
+        assert_eq!(report.total_for(CleanupCategory::Temporary).items, 1);
+        assert_eq!(report.total_for(CleanupCategory::EmptyFolders).items, 0);
+        assert!(report.errors.is_empty());
+        let text = format_cleanup_report(&report);
+        assert!(!text.contains("secret"));
+        assert!(text.contains("excluded by policy"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filtered_scan_hardlink_to_excluded_reclaims_nothing() {
+        let root = temp_root("filtered-hardlink");
+        write(&root.join("a.tmp"), 100);
+        fs::hard_link(root.join("a.tmp"), root.join("excluded.bin")).unwrap();
+        let report = scan_cleanup_filtered(&root, &options(), &|path: &Path| {
+            path.file_name().is_some_and(|n| n == "excluded.bin")
+        })
+        .unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].reclaimable_bytes, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn report_fingerprint_binds_listed_set_and_totals() {
+        let root = temp_root("fingerprint");
+        write(&root.join("a.tmp"), 10);
+        let first = scan_cleanup(&root, &options()).unwrap();
+        let again = scan_cleanup(&root, &options()).unwrap();
+        assert_eq!(first.fingerprint(), again.fingerprint());
+        assert_eq!(first.fingerprint().len(), 64);
+        write(&root.join("b.tmp"), 10);
+        let changed = scan_cleanup(&root, &options()).unwrap();
+        assert_ne!(first.fingerprint(), changed.fingerprint());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
