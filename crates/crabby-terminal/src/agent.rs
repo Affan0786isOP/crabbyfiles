@@ -1445,6 +1445,80 @@ impl AgentApi {
         Ok(text)
     }
 
+    /// Leap-15 planner (read-gated, audited): drive keyboard
+    /// copy mode over supplied lines with a key string.
+    /// Counts only; line/yank/search text never surfaces.
+    /// Yanks are redacted inside the planner.
+    pub fn check_copy_mode(
+        &mut self,
+        lines: &[String],
+        keys: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("check_copy_mode", now)?;
+        let mut mode = crate::leap15::copy_mode::CopyMode::new(lines.iter(), 24);
+        mode.set_redact_yanks(true);
+        let outcome = mode.feed_keys(keys);
+        let text = format!(
+            "{}; outcome {:?}",
+            crate::leap15::copy_mode::summary(&mode),
+            outcome
+        );
+        self.log(now, "check_copy_mode", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-15 planner (read-gated, audited): label a number
+    /// of quick-select targets with prefix-free hints.
+    /// Counts only.
+    pub fn plan_hint_labels(
+        &mut self,
+        targets: usize,
+        alphabet: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("plan_hint_labels", now)?;
+        let capped = targets.min(crate::leap15::hints::MAX_TARGETS + 1);
+        let targets: Vec<crate::leap15::hints::HintTarget> = (0..capped)
+            .map(|i| crate::leap15::hints::HintTarget {
+                row: i,
+                col: 0,
+                len: 1,
+                kind: crate::leap15::hints::HintKind::Custom,
+            })
+            .collect();
+        let plan = crate::leap15::hints::plan_hints(&targets, alphabet);
+        let text = crate::leap15::hints::summary(&plan);
+        self.log(now, "plan_hint_labels", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-15 planner (read-gated, audited): run the seeded
+    /// VT parser fuzz-hardening audit. Counts only.
+    pub fn audit_vt_fuzz(&mut self, seed: u64, cases: usize, now: i64) -> Result<String, String> {
+        self.planner_gate("audit_vt_fuzz", now)?;
+        let report = crate::leap15::fuzz_audit::audit(seed, cases.min(10_000));
+        let text = crate::leap15::fuzz_audit::summary(&report);
+        self.log(now, "audit_vt_fuzz", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-15 planner (read-gated, audited): run bytes
+    /// through DECSCUSR/DECRQSS/status-line state. Counts
+    /// only; status text never surfaces.
+    pub fn check_cursor_status(&mut self, payload: &[u8], now: i64) -> Result<String, String> {
+        self.planner_gate("check_cursor_status", now)?;
+        let mut state = crate::leap15::cursor_status::CursorStatus::new();
+        let outcomes = state.feed(payload);
+        let text = format!(
+            "{}; {} outcome(s)",
+            crate::leap15::cursor_status::summary(&state),
+            outcomes.len()
+        );
+        self.log(now, "check_cursor_status", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1513,7 +1587,11 @@ impl AgentApi {
             info("estimate_scrollback_archive", "Estimate compressed scrollback archive size for a line count (planner, no scrollback read)", p.can_read, false, read_reason.clone()),
             info("check_vt_geometry", "Run bytes through VT margin/origin/DECSCL geometry state, counts only (planner)", p.can_read, false, read_reason.clone()),
             info("check_font_runs", "Segment text into font-fallback runs, counts only (planner)", p.can_read, false, read_reason.clone()),
-            info("plan_cast_playback", "Parse asciicast v2 and plan playback/seek/frames, counts only (planner, nothing replayed)", p.can_read, false, read_reason),
+            info("plan_cast_playback", "Parse asciicast v2 and plan playback/seek/frames, counts only (planner, nothing replayed)", p.can_read, false, read_reason.clone()),
+            info("check_copy_mode", "Drive keyboard copy mode over supplied lines, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_hint_labels", "Label quick-select targets with prefix-free hints, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("audit_vt_fuzz", "Run seeded VT parser fuzz-hardening audit, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_cursor_status", "Run DECSCUSR/DECRQSS/status-line state over bytes, counts only (planner)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -2657,6 +2735,55 @@ mod tests {
         assert!(denied.plan_cast_playback(cast, 100, now).is_err());
         let actions = api.actions();
         for name in ["check_vt_geometry", "check_font_runs", "plan_cast_playback"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap15_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_800;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let lines = vec![
+            "export API_KEY=sk-live-0123456789abcdef0123456789".to_string(),
+            "ordinary secret line".to_string(),
+        ];
+        let copy = api.check_copy_mode(&lines, "ggVy", now).unwrap();
+        assert!(copy.contains("copy-mode:"), "{copy}");
+        assert!(
+            !copy.contains("secret") && !copy.contains("sk-live"),
+            "{copy}"
+        );
+        let hints = api.plan_hint_labels(30, "", now).unwrap();
+        assert!(hints.contains("30 labelled"), "{hints}");
+        let fuzz = api.audit_vt_fuzz(42, 200, now).unwrap();
+        assert!(fuzz.contains("0 violation(s)"), "{fuzz}");
+        let cursor = api
+            .check_cursor_status(b"\x1b[5 q\x1b[2$}\x1b[1$~secret-status", now)
+            .unwrap();
+        assert!(cursor.contains("bar blinking"), "{cursor}");
+        assert!(!cursor.contains("secret"), "{cursor}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("sk-live"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_copy_mode(&lines, "gg", now).is_err());
+        assert!(denied.plan_hint_labels(3, "", now).is_err());
+        assert!(denied.audit_vt_fuzz(1, 10, now).is_err());
+        assert!(denied.check_cursor_status(b"x", now).is_err());
+        let actions = api.actions();
+        for name in [
+            "check_copy_mode",
+            "plan_hint_labels",
+            "audit_vt_fuzz",
+            "check_cursor_status",
+        ] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),
                 "{name} missing from catalog"
