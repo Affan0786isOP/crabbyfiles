@@ -7,6 +7,20 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Release-facts secondary-count pin (2026-12-18)
+- **Checker drift sweep on fresh main found no count drift**
+  (catalog 691, suite 40, screenshots 2127 exact
+  header==refs==disk==TOC, crates 51; release-facts,
+  doc-drift, suite-catalog, workspace, dependencies and
+  test-packaging green), so the unpinned restatements are now
+  pinned instead: `check-release-facts.py` verifies
+  ARCHITECTURE current-status counts, the draft-notes
+  re-measure line, and every stacked line-start gallery
+  header against source (inline historical gallery counts
+  stay exempt snapshots). Mutation fixtures in the checker
+  self-test and `test-packaging.py`. Offline only; nothing
+  signed, submitted, or published.
+
 ### Family-gate seam for login/lock (2026-12-18)
 - **Login/lock consult family decisions**: shell
   `family_decision_now` verdicts were invisible outside
