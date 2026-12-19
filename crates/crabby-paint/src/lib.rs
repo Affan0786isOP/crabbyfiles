@@ -199,6 +199,66 @@
 //! LSB steganography embed/extract/audit, all in `leap15`.
 //! All library/agent-API only; GUI wiring is owed
 //! integration.
+//!
+//! Leap-16 depth: Canny edge detection and structure tensors,
+//! exact Euclidean distance transforms (signed fields,
+//! chamfer, jump-flood nearest-seed labels, medial axis),
+//! mean-shift segmentation, GLCM/Haralick and LBP texture
+//! descriptors, active contours (Kass snake, Chan-Vese level
+//! set), and curve fitting/simplification (Ramer-Douglas-
+//! Peucker, Visvalingam-Whyatt, TLS line, Kasa/Taubin circle,
+//! Schneider cubic Bezier), all in `leap16`. All
+//! library/agent-API only; GUI wiring is owed integration.
+
+//! Leap-18 depth: OKLab/OKLCh perceptual colour with Bradford
+//! adaptation and CCT, image-forensics audit (noise, JPEG
+//! blockiness, error-level, copy-move, double quantisation),
+//! keyframe timelines with easing/motion paths, a software
+//! 3-D mesh renderer, and polygon booleans/ear clipping, all
+//! in `leap18`. All library/agent-API only; GUI wiring is
+//! owed integration.
+//!
+//! Leap-19 depth: windowed SSIM/MS-SSIM/GMSD quality
+//! metrics, void-and-cluster blue-noise masks with direct
+//! binary search halftoning, live-wire intelligent scissors,
+//! EAN/UPC/ITF barcode encode/decode, and WLS/domain-
+//! transform edge-preserving smoothing, all in `leap19`.
+//! All library/agent-API only; GUI wiring is owed
+//! integration.
+//!
+//! Leap-20 depth: census/SGM stereo disparity, Gray-Scott
+//! and cellular automata, marching-tetrahedra isosurfaces,
+//! Radon/FBP tomography, k-d tree/DBSCAN/agglomerative
+//! clustering, and Jacobi/PCA/SVD/NMF factorisation, all in
+//! `leap20`. Library/agent-API only; GUI wiring is owed.
+//!
+//! Leap-21 depth: recursive ray tracing with a BVH and
+//! Halton supersampling, wave-function-collapse tile
+//! synthesis, terrain pit-filling/D8 drainage/thermal and
+//! hydraulic erosion, Verlet cloth and ballistic particles,
+//! PageRank/Louvain/spectral graph segmentation, and
+//! Gaussian-process (kriging) interpolation, all in
+//! `leap21`. Library/agent-API only; GUI wiring is owed.
+//!
+//!
+//! Leap-22 depth: QR-code encoding (byte mode, versions
+//! 1-4, Reed-Solomon, mask penalty scoring), dark-channel
+//! dehazing with colour-constancy illuminant estimation,
+//! and Kubelka-Munk pigment mixing with a mixture solver,
+//! all in `leap22`; thin-plate-spline and moving-least-
+//! squares scattered-data warps, alpha shapes, rotating
+//! calipers, minimum enclosing circle, and volumetric ray
+//! casting (compositing/MIP/isosurface, slices), all in
+//! `leap22_geo`. Library/agent-API only; GUI wiring is owed.
+//!
+//! Leap-17 depth: scale-space keypoints with SIFT-like
+//! descriptors, mutual matching and affine RANSAC
+//! verification, HOG descriptors, integral images with
+//! Haar-like features and local statistics, image moments
+//! (Hu invariants, shape statistics, Zernike moments), and
+//! visual saliency (spectral residual, centre-surround,
+//! fixation peaks, saliency crop), all in `leap17`. All
+//! library/agent-API only; GUI wiring is owed integration.
 
 pub mod access;
 pub mod agent;
@@ -220,6 +280,14 @@ pub mod hough;
 pub mod imaging;
 pub mod leap14;
 pub mod leap15;
+pub mod leap16;
+pub mod leap17;
+pub mod leap18;
+pub mod leap19;
+pub mod leap20;
+pub mod leap21;
+pub mod leap22;
+pub mod leap22_geo;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -394,8 +462,8 @@ pub use color_mgmt::{
     MAX_ICC_TAGS, MAX_METADATA_BYTES, MAX_METADATA_ITEMS, MAX_METADATA_STRING_CHARS,
 };
 pub use vector_path::{
-    boolean_mask, clip_polygon_convex, fill_path, stroke_path, BoolOp, FillRule, NodeKind,
-    PathNode, VectorPath, MAX_BOOLEAN_PIXELS, MAX_FLATTENED_POINTS, MAX_PATH_COORD, MAX_PATH_NODES,
+    boolean_mask, fill_path, stroke_path, BoolOp, FillRule, NodeKind, PathNode, VectorPath,
+    MAX_BOOLEAN_PIXELS, MAX_FLATTENED_POINTS, MAX_PATH_COORD, MAX_PATH_NODES,
 };
 
 pub use frequency::{
@@ -536,4 +604,124 @@ pub use leap15::{
     SampleReport, SensorDefect, SensorReport, StegoAudit, MAX_GABOR_KERNEL, MAX_GABOR_ORIENTATIONS,
     MAX_GABOR_SCALES, MAX_GUIDED_RADIUS, MAX_LEAP15_PIXELS, MAX_LLOYD_ITERATIONS, MAX_PHASE_PIXELS,
     MAX_RETINEX_SCALES, MAX_SAMPLE_POINTS, MAX_SENSOR_DEFECTS, MAX_STEGO_BYTES, STEGO_OVERHEAD,
+};
+
+pub use leap16::{
+    canny_detect, canny_report, chamfer_distance, chan_vese_segment, distance_outline,
+    distance_report, exact_distance_transform, fit_bezier_cubic, fit_circle_kasa,
+    fit_circle_taubin, fit_line_tls, glcm, glcm_feature_distance, glcm_report, gradient_field,
+    hysteresis, jitter_points, label_areas, lbp_canvas, lbp_code, lbp_descriptor, lbp_distance,
+    lbp_transitions, lbp_uniform_bin, mean_shift_report, mean_shift_segment, medial_axis,
+    nearest_seed_labels, non_max_suppress, polyline_curvature, polyline_length, rdp_simplify,
+    rdp_simplify_closed, signed_distance, signed_polygon_area, snake_circle, snake_fit,
+    structure_tensor, tensor_report, threshold_mask, visvalingam_simplify, BezierFit, CannyReport,
+    CannyResult, ChanVeseResult, ChanVeseSpec, CircleFit, DistanceField, DistanceReport,
+    DistanceSide, Glcm, GlcmFeatures, GlcmReport, GradientField, LbpDescriptor, LineFit,
+    MeanShiftKernel, MeanShiftRegion, MeanShiftReport, MeanShiftResult, MeanShiftSpec, SnakeResult,
+    SnakeSpec, StructureTensor, TensorReport, MAX_CANNY_SIGMA, MAX_CONTOUR_ITERATIONS,
+    MAX_CURVE_COORD, MAX_GLCM_DISTANCE, MAX_GLCM_LEVELS, MAX_LEAP16_PIXELS,
+    MAX_MEAN_SHIFT_ITERATIONS, MAX_MEAN_SHIFT_SPATIAL, MAX_POLYLINE_POINTS, MAX_SEEDS,
+    MAX_SNAKE_POINTS,
+};
+
+pub use leap17::{
+    apply_affine, box_blur_integral, canvas_moments, center_surround_saliency, combine_saliency,
+    describe_keypoints, descriptor_distance, detect_keypoints, estimate_affine, field_moments,
+    haar_feature_bank, haar_feature_value, haar_report, hog_cell_histograms, hog_descriptor,
+    hog_distance, hog_report, hu_distance, integral_from_field, integral_image, keypoint_report,
+    local_contrast_normalize, local_stats, local_std_canvas, luma_moments, mask_moments,
+    match_descriptors, moments_report, ransac_affine, rect_mean, rect_std, rect_sum, rect_variance,
+    render_hog, saliency_best_window, saliency_canvas, saliency_crop, saliency_peaks,
+    saliency_report, shape_stats, spectral_residual_saliency, zernike_distance, zernike_moments,
+    AffineModel, AffineRansac, DescriptorMatch, HaarFeature, HaarKind, HaarReport, HogDescriptor,
+    HogReport, HogSpec, IntegralImage, Keypoint, KeypointDescriptor, KeypointReport, KeypointSpec,
+    LocalStats, Moments, MomentsReport, SaliencyPeak, SaliencyReport, ShapeStats, ZernikeMoment,
+    DESCRIPTOR_DIM, MAX_AFFINE_POINTS, MAX_HAAR_FEATURES, MAX_HOG_CELL, MAX_HOG_DIM, MAX_KEYPOINTS,
+    MAX_KEYPOINT_OCTAVES, MAX_LEAP17_PIXELS, MAX_LEAP17_WORK, MAX_LOCAL_RADIUS, MAX_MATCH_PAIRS,
+    MAX_POINT_COORD_17, MAX_RANSAC_ITERATIONS_17, MAX_SALIENCY_PEAKS, MAX_SCALES_PER_OCTAVE,
+    MAX_ZERNIKE_ORDER,
+};
+
+pub use leap18::{
+    argb_to_cct, argb_to_oklab, argb_to_oklch, argb_to_xyz, blockiness_report, bradford_adapt,
+    cct_to_argb, copy_move_detect, delta_e_94, delta_e_cmc, delta_e_ok, dirty_rect, dirty_tiles,
+    double_quantization_score, ear_clip_triangulate, error_level_canvas, forensic_report,
+    forensic_suspicion, frame_schedule, gamut_map_oklch, interpolate_oklch, lab_to_xyz,
+    linear_to_srgb, mesh_report, noise_heat_canvas, noise_report, noise_residual, oklab_to_argb,
+    oklab_to_oklch, oklch_in_gamut, oklch_to_argb, oklch_to_oklab, perceptual_gradient,
+    perceptual_report, polygon_boolean, polygon_centroid18, polygon_contains_point,
+    polygon_is_convex, polygon_is_simple, polygons_intersect, region_area, render_mesh,
+    retime_frames, srgb_to_linear, white_balance, xyz_to_argb, xyz_to_lab, BlockinessReport,
+    BooleanOp, Camera, ColourKey, ColourTrack, CopyMovePair, DirtyRect, Easing, ForensicReport,
+    Mesh, MeshReport, MotionPath, NoiseReport, Oklab, Oklch, PerceptualReport, Polygon18,
+    PolygonRegion, RenderOptions, ScalarKey, ScalarTrack, Shading, TrackLoopMode, Vec3, WhitePoint,
+    Xyz, MAX_BOOLEAN_POINTS, MAX_COORD_18, MAX_COPY_MOVE_PAIRS, MAX_FORENSIC_BLOCK,
+    MAX_GRADIENT_STEPS, MAX_KEYFRAMES, MAX_LEAP18_PIXELS, MAX_LEAP18_WORK, MAX_MESH_FACES,
+    MAX_MESH_VERTICES, MAX_MOTION_PATH_POINTS, MAX_RENDER_DIM,
+};
+
+pub use leap19::{
+    apply_blue_noise_mask, barcode_check_digit, barcode_scanline, blue_noise_halftone,
+    channel_ssim, decode_barcode_scanline, direct_binary_search, domain_transform_smooth,
+    dot_gain_simulate, encode_barcode, gmsd, ink_coverage19, live_wire_field, live_wire_map,
+    live_wire_path, ms_ssim, quality_report19, render_barcode, snap_to_edge, void_and_cluster_mask,
+    windowed_ssim, wls_detail_enhance, wls_smooth, worst_ssim_tiles, Barcode19, BarcodeKind,
+    BlueNoiseMask, DbsReport, DbsSpec, DomainTransformSpec, DotGainReport, LiveWireField,
+    LiveWireMap, LiveWireWeights, QualityReport19, QualityVerdict, SsimMap, SsimTile, WlsReport,
+    WlsSpec, MAX_BARCODE_DIGITS, MAX_BARCODE_MODULES, MAX_BARCODE_RENDER_DIM, MAX_BLUE_NOISE_SIZE,
+    MAX_DBS_PASSES, MAX_DT_ITERATIONS, MAX_LEAP19_PIXELS, MAX_LEAP19_WORK, MAX_WLS_ITERATIONS,
+    MS_SSIM_WEIGHTS,
+};
+
+pub use leap20::{
+    agglomerative, anaglyph, brians_brain, canvas_color_pca, census_transform, cyclic_ca,
+    davies_bouldin, dbscan, dbscan_canvas_colors, depth_from_disparity, disparity_canvas,
+    fill_occlusions, filtered_back_projection, gray_scott, inverse_radon_canvas, jacobi_eigen,
+    life_soup, low_rank_approx, marching_tetrahedra, nmf, nmf_canvas, patch_pca, pca_fit,
+    pca_reconstruction_mse, radon_report, radon_transform, reaction_report, render_cells,
+    render_iso_mesh, render_labels, render_reaction, run_life_like, sgm_disparity,
+    silhouette_score, smooth_min, stereo_consistency_check, stereo_report, CaResult, DbscanResult,
+    Dendrogram, DisparityMap, EigenDecomp, GrayScottSpec, IsoMesh, KdTree, LifeRule, Linkage,
+    Merge, NmfResult, PatchPcaReport, PcaModel, RadonReport, RampFilter, ReactionField,
+    ReactionReport, ScalarField, SdfShape, Sinogram, StereoReport, StereoSpec, MAX_CA_STEPS,
+    MAX_CENSUS_RADIUS, MAX_CLUSTER_POINTS, MAX_DISPARITY, MAX_EIGEN_DIM, MAX_FACTOR_RANK,
+    MAX_HIERARCHICAL_POINTS, MAX_LEAP20_PIXELS, MAX_LEAP20_WORK, MAX_MATRIX_ENTRIES,
+    MAX_NMF_ITERATIONS, MAX_RADON_ANGLES, MAX_SDF_PRIMITIVES, MAX_VOLUME_VOXELS,
+};
+
+pub use leap21::{
+    canvas_grid_graph, demo_ray_scene, fill_pits, flow_accumulation, gp_fit, gp_grid, gp_loo_rmse,
+    gp_select_length_scale, halton, hillshade, hydraulic_erosion, louvain, modularity,
+    normalized_cut, pagerank, ray_cast_bruteforce, render_cloth, render_fountain, render_gp,
+    render_labels21, render_raytraced, render_rivers, render_terrain, segment_canvas_louvain,
+    simulate_cloth, simulate_fountain, spectral_bisection, terrain_stats, thermal_erosion,
+    wfc_render, wfc_render_tiles, wfc_solve, Bvh, ClothResult, ClothSpec, FountainResult,
+    FountainSpec, GpKernel, GpModel, GpSpec, HeightField, HydraulicSpec, LouvainResult, RayCamera,
+    RayHit, RayLight, RayMaterial, RayPrimitive, RayReport, RayScene, SpectralCut, TerrainStats,
+    WeightedGraph, WfcResult, WfcTiles, MAX_CLOTH_ITERATIONS, MAX_CLOTH_PARTICLES,
+    MAX_EROSION_DROPLETS, MAX_FOUNTAIN_PARTICLES, MAX_GP_QUERIES, MAX_GP_SAMPLES, MAX_GRAPH_EDGES,
+    MAX_GRAPH_NODES, MAX_LEAP21_PIXELS, MAX_LEAP21_WORK, MAX_PHYSICS_STEPS, MAX_RAY_DEPTH,
+    MAX_RAY_LIGHTS, MAX_RAY_PRIMITIVES, MAX_RAY_SAMPLES, MAX_TERRAIN_CELLS, MAX_THERMAL_PASSES,
+    MAX_WFC_CELLS, MAX_WFC_NODES, MAX_WFC_TILES,
+};
+
+pub use leap22::{
+    apply_haze, box_filter_field, builtin_pigments, correct_illuminant, dark_channel, dehaze,
+    estimate_atmospheric_light, estimate_illuminant, glaze_reflectance, illuminant_angular_error,
+    ks_ratio_from_reflectance, mix_pigments, mix_pigments_argb, mixing_chart,
+    pigment_from_reflectance, pigment_ramp, qr_data_capacity, qr_encode, qr_encode_masked,
+    qr_format_bits, qr_penalty, qr_render, qr_report, qr_version_for, reed_solomon_ec,
+    reflectance_from_ks, solve_mixture, transmission_map, ConstancyMethod, DehazeReport,
+    DehazeSpec, MixtureSolution, Pigment, QrCode, QrLevel, QrReport, MAX_DARK_RADIUS,
+    MAX_LEAP22_PIXELS, MAX_LEAP22_WORK, MAX_MIX_ITERATIONS, MAX_PIGMENTS, MAX_QR_BYTES,
+    MAX_QR_VERSION,
+};
+
+pub use leap22_geo::{
+    alpha_shape, calipers_report, convex_hull22, gradient_magnitude_volume, min_enclosing_circle,
+    mls_deform_point, phantom_volume, polygon_area22, raycast_volume, volume_slice,
+    warp_canvas_mls, warp_canvas_tps, AlphaShape, CalipersReport, Circle22, MlsKind, ScalarVolume,
+    SliceAxis, TpsWarp, TransferFunction, TransferStop, VolumeCamera, VolumeMode,
+    MAX_CONTROL_POINTS, MAX_LEAP22_GEO_PIXELS, MAX_LEAP22_GEO_WORK, MAX_RAY_STEPS22,
+    MAX_SHAPE_POINTS, MAX_TRANSFER_STOPS, MAX_VOLUME_DIM, MAX_VOLUME_VOXELS22,
 };
