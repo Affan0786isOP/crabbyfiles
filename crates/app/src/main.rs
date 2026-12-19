@@ -125,6 +125,7 @@ use ui::{
 
 mod a11y;
 mod archive_ui;
+mod cleanup_ui;
 mod crash;
 mod explorer_depth;
 mod features;
@@ -153,6 +154,7 @@ mod volumes_ui;
 mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
+use cleanup_ui::CleanupDlg;
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use folder_tools::{CompareDlg, OrganizeDlg};
@@ -874,6 +876,7 @@ struct App {
     open_with_dlg: Option<OpenWithDlg>,
     trash_dlg: Option<TrashDlg>,
     volumes_dlg: Option<VolumesDlg>,
+    cleanup_dlg: Option<CleanupDlg>,
     associations: crabby_core::AssociationStore,
     associations_path: PathBuf,
     file_tools: Option<explorer_depth::FileToolsDlg>,
@@ -1083,6 +1086,7 @@ impl App {
             open_with_dlg: None,
             trash_dlg: None,
             volumes_dlg: None,
+            cleanup_dlg: None,
             associations: crabby_core::AssociationStore::load_from(&settings::associations_path()),
             associations_path: settings::associations_path(),
             file_tools: None,
@@ -5848,6 +5852,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_network_job() {
+            dirty = true;
+        }
+        if app.poll_cleanup() {
             dirty = true;
         }
         if app.poll_update() {

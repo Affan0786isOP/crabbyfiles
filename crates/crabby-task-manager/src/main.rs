@@ -224,6 +224,15 @@ enum ConfirmAction {
     PriorityStep {
         raise: bool,
     },
+    /// Efficiency mode toggle direction, captured at arm time.
+    Efficiency {
+        enable: bool,
+    },
+    /// Affinity preset index (see `affinity_presets`), captured
+    /// at arm time so a second click applies what was named.
+    Affinity {
+        preset: u8,
+    },
 }
 
 struct App {
@@ -275,6 +284,9 @@ struct App {
     prefs_unknown_lines: Vec<String>,
     locale: Locale,
     details_open: bool,
+    /// Cached deep inspection of the selected process, refreshed
+    /// with the sampler while the Details panel is open.
+    inspection: Option<ProcessInspection>,
     /// Alert thresholds for the Insights health report.
     thresholds: AlertThresholds,
     /// Latest health report, recomputed on every refresh.
@@ -337,6 +349,7 @@ impl App {
                 _ => locale_from_env(|k| std::env::var(k).ok()),
             },
             details_open: false,
+            inspection: None,
             thresholds: AlertThresholds::default(),
             health: evaluate_health(
                 &[],
@@ -393,6 +406,9 @@ impl App {
                     self.save_history_file();
                 }
             }
+        }
+        if self.details_open {
+            self.inspection = self.selected.map(inspect_process);
         }
         self.apply_collapsed_names();
         self.last_refresh = Instant::now();
@@ -786,6 +802,9 @@ impl App {
     fn select(&mut self, pid: u32) {
         if self.selected != Some(pid) {
             self.confirm = None;
+            if self.details_open {
+                self.inspection = Some(inspect_process(pid));
+            }
         }
         self.selected = Some(pid);
     }
@@ -1058,6 +1077,126 @@ impl App {
         }
     }
 
+    /// Toggle efficiency mode (nice 19 / Idle class) for the
+    /// selection. Two-step confirmation like every other
+    /// process-changing action; the armed prompt names the
+    /// exact current -> target priority.
+    fn request_efficiency_toggle(&mut self) {
+        let Some(row) = self.selected_row() else {
+            self.status = tr(self.locale, "select_process_first").into();
+            return;
+        };
+        let (pid, name) = (row.proc.pid, row.proc.name.clone());
+        if let Err(e) = kill_guard(pid, std::process::id()) {
+            self.status = e;
+            self.confirm = None;
+            return;
+        }
+        let enable = efficiency_state(pid) != EfficiencyState::On;
+        let action = ConfirmAction::Efficiency { enable };
+        if self.confirm == Some((pid, action)) {
+            if !self.confirm_identity_ok() {
+                return;
+            }
+            self.confirm = None;
+            let identity = self.confirm_identity.take();
+            self.status = match identity
+                .as_ref()
+                .map_or(Ok(()), verify_process_identity)
+                .and_then(|()| set_efficiency_mode(pid, enable))
+            {
+                Ok((_, m)) => m,
+                Err(e) => e,
+            };
+            self.refresh();
+            return;
+        }
+        match efficiency_preview(pid, enable) {
+            Ok((current, target)) => {
+                self.confirm = Some((pid, action));
+                self.arm_identity();
+                self.status = format!(
+                    "{name} efficiency mode {} ({current} -> {target})? Click {} again to confirm.",
+                    if enable { "on" } else { "off" },
+                    tr(self.locale, "efficiency")
+                );
+            }
+            Err(e) => {
+                self.confirm = None;
+                self.status = e;
+            }
+        }
+    }
+
+    /// Cycle CPU affinity through the presets (All CPUs ->
+    /// First half -> CPU 0 only -> All). The preset is captured
+    /// at arm time; the second click applies exactly what the
+    /// prompt named. Linux-only backend for now; other
+    /// platforms refuse honestly at arm time.
+    fn request_affinity_cycle(&mut self) {
+        let Some(row) = self.selected_row() else {
+            self.status = tr(self.locale, "select_process_first").into();
+            return;
+        };
+        let (pid, name) = (row.proc.pid, row.proc.name.clone());
+        if let Err(e) = kill_guard(pid, std::process::id()) {
+            self.status = e;
+            self.confirm = None;
+            return;
+        }
+        let online = (self.snap.cores.len() as u32).max(1);
+        let presets = affinity_presets(online);
+        // Next preset after the one matching the current mask;
+        // an unmatched mask cycles to All CPUs first.
+        let current = process_affinity(pid);
+        let next = match &current {
+            Some(mask) => presets
+                .iter()
+                .position(|(_, cpus)| cpus == mask)
+                .map(|i| (i + 1) % presets.len())
+                .unwrap_or(0),
+            None => 0,
+        };
+        let action = ConfirmAction::Affinity { preset: next as u8 };
+        if let Some((armed_pid, ConfirmAction::Affinity { preset })) = self.confirm {
+            if armed_pid == pid {
+                if !self.confirm_identity_ok() {
+                    return;
+                }
+                self.confirm = None;
+                let identity = self.confirm_identity.take();
+                let (label, cpus) = &presets[(preset as usize).min(presets.len() - 1)];
+                self.status = match identity
+                    .as_ref()
+                    .map_or(Ok(()), verify_process_identity)
+                    .and_then(|()| set_affinity(pid, cpus))
+                {
+                    Ok(m) => format!("{m} ({label})"),
+                    Err(e) => e,
+                };
+                self.refresh();
+                return;
+            }
+        }
+        if current.is_none() && !cfg!(target_os = "linux") {
+            self.confirm = None;
+            self.status = "CPU affinity is not available on this platform in this app yet".into();
+            return;
+        }
+        self.confirm = Some((pid, action));
+        self.arm_identity();
+        let (label, cpus) = &presets[next];
+        self.status = format!(
+            "{name} affinity {} -> {label} (CPUs {})? Click {} again to confirm.",
+            current
+                .as_ref()
+                .map(|m| format_cpu_list(m))
+                .unwrap_or_else(|| "unknown".into()),
+            format_cpu_list(cpus),
+            tr(self.locale, "affinity")
+        );
+    }
+
     fn export_snapshot(&mut self) {
         let dir = std::env::var_os("CRABBY_TM_EXPORT_DIR")
             .map(std::path::PathBuf::from)
@@ -1203,6 +1342,11 @@ impl App {
             "tree-toggle" if self.tab == TabChoice::Processes => self.toggle_tree_mode(),
             "details-toggle" if self.tab == TabChoice::Processes => {
                 self.details_open = !self.details_open;
+                self.inspection = if self.details_open {
+                    self.selected.map(inspect_process)
+                } else {
+                    None
+                };
             }
             "export-snapshot" => self.export_snapshot(),
             "pause-toggle" => {
@@ -1253,6 +1397,10 @@ impl App {
             "suspend" if self.tab == TabChoice::Processes => self.request_suspend_toggle(),
             "prio-down" if self.tab == TabChoice::Processes => self.request_priority_step(false),
             "prio-up" if self.tab == TabChoice::Processes => self.request_priority_step(true),
+            "efficiency-toggle" if self.tab == TabChoice::Processes => {
+                self.request_efficiency_toggle()
+            }
+            "affinity-cycle" if self.tab == TabChoice::Processes => self.request_affinity_cycle(),
             "end-task" if self.tab == TabChoice::Processes => self.request_kill(KillSignal::Term),
             "end-tree" if self.tab == TabChoice::Processes => {
                 self.request_end_tree(KillSignal::Term)
@@ -2101,7 +2249,12 @@ fn register_hits(
             if app.tree_mode && *child_count > 0 {
                 let indent = (*depth).min(10) as f32 * 18.0;
                 hits.push_semantic(
-                    Rect::new(cols.name_x + indent, rect.y(), 20.0, rect.height()),
+                    Rect::new(
+                        cols.name_x + indent,
+                        rect.y(),
+                        24.0,
+                        rect.height().max(24.0),
+                    ),
                     format!("tree-expander:{pid}"),
                     HitMeta::button(format!(
                         "{} {name} subtree",
@@ -2425,6 +2578,29 @@ fn register_hits(
             }
             hits.push_semantic(rect, id, meta);
         }
+    }
+    if app.tab == TabChoice::Processes && app.details_open && app.selected.is_some() {
+        let (eff_btn, aff_btn) = details_button_rects(details_panel_rect(l));
+        let eff_armed = matches!(app.confirm, Some((_, ConfirmAction::Efficiency { .. })));
+        let aff_armed = matches!(app.confirm, Some((_, ConfirmAction::Affinity { .. })));
+        hits.push_semantic(
+            eff_btn,
+            "efficiency-toggle",
+            HitMeta::button(if eff_armed {
+                tr(app.locale, "confirm_efficiency").to_string()
+            } else {
+                tr(app.locale, "efficiency").to_string()
+            }),
+        );
+        hits.push_semantic(
+            aff_btn,
+            "affinity-cycle",
+            HitMeta::button(if aff_armed {
+                tr(app.locale, "confirm_affinity").to_string()
+            } else {
+                tr(app.locale, "affinity").to_string()
+            }),
+        );
     }
     hits.push_semantic(
         l.footer,
@@ -4402,10 +4578,25 @@ fn draw_startup(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     }
 }
 
+/// Details panel geometry, shared by draw + hit registration.
+fn details_panel_rect(l: &Layout) -> Rect {
+    let w = 420.0f32.min(l.table.width() - 24.0);
+    let h = (l.table.height() - 12.0).max(200.0);
+    Rect::new(l.table.right() - w - 12.0, l.table.y() + 6.0, w, h)
+}
+
+fn details_button_rects(panel: Rect) -> (Rect, Rect) {
+    let bw = (panel.width() - 40.0) / 2.0;
+    (
+        Rect::new(panel.x() + 16.0, panel.bottom() - 52.0, bw, 36.0),
+        Rect::new(panel.x() + 24.0 + bw, panel.bottom() - 52.0, bw, 36.0),
+    )
+}
+
 fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let t = &app.theme;
-    let w = 380.0f32.min(l.table.width() - 24.0);
-    let panel = Rect::new(l.table.right() - w - 12.0, l.table.y() + 12.0, w, 364.0);
+    let panel = details_panel_rect(l);
+    let w = panel.width();
     // Opaque overlay surface: Glass chrome is translucent and
     // the table behind must not bleed through the text.
     p.rounded_rect(panel, 12.0, t.dialog_surface());
@@ -4413,7 +4604,7 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let row = app
         .selected
         .and_then(|pid| app.rows.iter().find(|r| r.proc.pid == pid));
-    let lines: Vec<String> = match row {
+    let mut lines: Vec<String> = match row {
         Some(r) => vec![
             format!("{} — pid {}", r.proc.name, r.proc.pid),
             format!(
@@ -4456,7 +4647,6 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     .map(human_bytes)
                     .unwrap_or_else(|| "unavailable".into())
             ),
-            format!("children: {}", descendant_count(&app.rows, r.proc.pid)),
             match subtree_summary(&app.rows, r.proc.pid, 0) {
                 Some(sub) => format!(
                     "subtree: {} proc · {:.1}% CPU · {} RSS · {} threads",
@@ -4482,22 +4672,168 @@ fn draw_details(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                     )
                 }
             },
-            r.proc.cmdline.clone(),
+            // cmdline lives in the footer detail line.
         ],
         None => vec![
             tr(app.locale, "details").to_string(),
             tr(app.locale, "select_process").into(),
         ],
     };
-    for (i, line) in lines.iter().enumerate() {
+    // Deep inspection (threads/fds/memory composition/signals/
+    // affinity), cached on refresh; only shown for the pid it
+    // was taken from so a selection change never shows stale
+    // data under a new name.
+    if let (Some(r), Some(insp)) = (row, &app.inspection) {
+        if insp.pid == r.proc.pid {
+            lines.push(insp.summary_line());
+            if let Some(exe) = &insp.exe {
+                lines.push(format!("exe: {exe}"));
+            }
+            if let Some(cwd) = &insp.cwd {
+                lines.push(format!("cwd: {cwd}"));
+            }
+            if let Some(cgroup) = &insp.cgroup {
+                lines.push(format!("cgroup: {cgroup}"));
+            }
+            let mem = &insp.memory;
+            if mem.pss_kb.is_some() || mem.uss_kb().is_some() {
+                lines.push(format!(
+                    "PSS {} · USS {} · shared {} · swap {}",
+                    mem.pss_kb.map(human_kb).unwrap_or_else(|| "n/a".into()),
+                    mem.uss_kb().map(human_kb).unwrap_or_else(|| "n/a".into()),
+                    mem.shared_kb()
+                        .map(human_kb)
+                        .unwrap_or_else(|| "n/a".into()),
+                    mem.swap_kb.map(human_kb).unwrap_or_else(|| "n/a".into()),
+                ));
+            }
+            if let (Some(v), Some(nv)) =
+                (insp.voluntary_ctx_switches, insp.nonvoluntary_ctx_switches)
+            {
+                lines.push(format!("ctx switches: {v} voluntary · {nv} involuntary"));
+            }
+            if !insp.signals.blocked.is_empty() || !insp.signals.pending.is_empty() {
+                lines.push(format!(
+                    "signals blocked: {} · pending: {}",
+                    if insp.signals.blocked.is_empty() {
+                        "none".into()
+                    } else {
+                        insp.signals.blocked.join(" ")
+                    },
+                    if insp.signals.pending.is_empty() {
+                        "none".into()
+                    } else {
+                        insp.signals.pending.join(" ")
+                    },
+                ));
+            }
+            if !insp.threads.is_empty() {
+                let top: Vec<String> = insp
+                    .threads
+                    .iter()
+                    .take(4)
+                    .map(|th| {
+                        format!(
+                            "{} {} {}",
+                            th.tid,
+                            th.state,
+                            human_cpu_time(th.cpu_time_secs())
+                        )
+                    })
+                    .collect();
+                lines.push(format!(
+                    "busiest threads: {}{}",
+                    top.join(" · "),
+                    if insp.threads_truncated {
+                        " (list truncated)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if !insp.fds.is_empty() {
+                let kinds: Vec<String> = insp
+                    .fd_kind_counts()
+                    .iter()
+                    .map(|(k, n)| format!("{n} {}", k.label()))
+                    .collect();
+                lines.push(format!(
+                    "open fds: {}{}",
+                    kinds.join(" · "),
+                    if insp.fds_truncated {
+                        " (list truncated)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            for note in &insp.notes {
+                lines.push(note.clone());
+            }
+            lines.push(efficiency_state(r.proc.pid).label().to_string());
+        }
+    }
+    let max_lines = ((panel.height() - 96.0) / 19.5).max(1.0) as usize;
+    for (i, line) in lines.iter().take(max_lines).enumerate() {
+        if line.is_empty() {
+            continue;
+        }
         text.draw(
             p,
-            &text.fit(line, if i == 0 { 16.0 } else { 13.5 }, w - 32.0),
+            &text.fit(line, if i == 0 { 16.0 } else { 13.0 }, w - 32.0),
             panel.x() + 16.0,
-            panel.y() + 36.0 + i as f32 * 32.0,
-            if i == 0 { 16.0 } else { 13.5 },
+            panel.y() + 30.0 + i as f32 * 19.5,
+            if i == 0 { 16.0 } else { 13.0 },
             if i == 0 { t.text } else { t.text_muted },
         );
+    }
+    // Efficiency / Affinity actions (two-step, like the footer
+    // buttons; armed state is named on the button itself).
+    if row.is_some() {
+        let (eff_btn, aff_btn) = details_button_rects(panel);
+        let eff_armed = matches!(app.confirm, Some((_, ConfirmAction::Efficiency { .. })));
+        let aff_armed = matches!(app.confirm, Some((_, ConfirmAction::Affinity { .. })));
+        for (rect, label, armed) in [
+            (
+                eff_btn,
+                if eff_armed {
+                    tr(app.locale, "confirm_efficiency")
+                } else {
+                    tr(app.locale, "efficiency")
+                },
+                eff_armed,
+            ),
+            (
+                aff_btn,
+                if aff_armed {
+                    tr(app.locale, "confirm_affinity")
+                } else {
+                    tr(app.locale, "affinity")
+                },
+                aff_armed,
+            ),
+        ] {
+            p.rounded_rect(
+                rect,
+                10.0,
+                if armed {
+                    t.danger.with_alpha(36)
+                } else if rect.contains(app.hover) {
+                    t.control_hover
+                } else {
+                    t.control
+                },
+            );
+            p.border(rect, 10.0, 1.0, if armed { t.danger } else { t.border });
+            text.draw_center(
+                p,
+                label,
+                rect.center().x,
+                rect.center().y + 5.0,
+                13.5,
+                if armed { t.danger } else { t.text },
+            );
+        }
     }
 }
 
@@ -5201,6 +5537,41 @@ fn apply_render_state(app: &mut App, state: Option<&str>) {
                     Err("render state must never signal".into())
                 });
                 debug_assert!(!executed);
+            }
+        }
+        Some("details-inspector") => {
+            // Details panel with the deep inspection of this
+            // app's own process (real /proc read, read-only).
+            app.tab = TabChoice::Processes;
+            app.query.clear();
+            app.details_open = true;
+            let pid = std::process::id();
+            if app.rows.iter().any(|r| r.proc.pid == pid) {
+                app.select(pid);
+            } else if let Some(first) = app.rows.first() {
+                let pid = first.proc.pid;
+                app.select(pid);
+            }
+            app.inspection = app.selected.map(inspect_process);
+            app.status =
+                "Details: threads, fds, PSS/USS, signals, affinity · Efficiency/Affinity ask first"
+                    .into();
+        }
+        Some("efficiency-confirm") => {
+            // Armed efficiency confirmation (arms only; render
+            // never clicks again, so nothing is reniced).
+            app.tab = TabChoice::Processes;
+            app.query.clear();
+            app.details_open = true;
+            if let Some(row) = app
+                .rows
+                .iter()
+                .find(|r| r.proc.pid != std::process::id() && r.proc.pid > 1)
+            {
+                let pid = row.proc.pid;
+                app.select(pid);
+                app.inspection = Some(inspect_process(pid));
+                app.request_efficiency_toggle();
             }
         }
         Some("a11y-focus") => {
