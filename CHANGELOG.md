@@ -7,6 +7,19 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Family-gate auto-publish (2026-12-18)
+- **Session loop publishes the family-gate seam**:
+  `crabby-shell session-services --family-child NAME` now
+  auto-publishes `applets/family-gate.txt` whenever the
+  verdict changes, so crabby-login/crabby-lock (via
+  `CRABBY_FAMILY_GATE_FILE`) see bedtime/screen-time/category
+  blocks without a manual `family-gate --publish`. Publishing
+  happens even under `--dry-run` (dry-run only stops the idle
+  actuators); `--no-family-gate-publish` (strict rc2 args)
+  opts out, and the loop summary reports
+  `family_gate_publishes`/`family_gate_errors`. Fixture/model
+  evidence only; live greeter/session enforcement still owed.
+
 ### Journal-wired sandbox execution (2026-12-18)
 - **Recovery journal written during sandbox runs**: the
   #639 journal/classifier had no writer. New

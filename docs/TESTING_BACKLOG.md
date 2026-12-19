@@ -1644,6 +1644,19 @@ app, the testing still owed before the app can be called done.
       attempt with the family reason before lockout/
       authenticator (no lockout penalty, preview honesty
       kept). Fixture/model evidence only
+- [x] Family-gate auto-publish wiring (2026-12-18, glint):
+      `session_services` tick publishes `applets/family-gate.txt`
+      on verdict change when a family child is configured
+      (`publish_family_gate` config, default on; CLI
+      `--no-family-gate-publish` strict rc2 opt-out, conflicts
+      with `--touch-activity`; publishing happens even under
+      `--dry-run`, which only stops idle actuators; summary
+      line gains `family_gate_publishes`/`family_gate_errors`);
+      packaged unit comment + test-packaging pins document the
+      drop-in behavior and the `CRABBY_FAMILY_GATE_FILE`
+      pointer login/lock need. Fixture/model evidence only —
+      live greeter/session enforcement stays owed in the
+      live-session item below
 - [x] Session-services DST timezone database (2026-12-18,
       glint): `LoopOptions.tz_database` resolves the family
       date/hour offset per tick via `TzDatabase::offset_at`

@@ -59,10 +59,16 @@
 //!   `/etc/localtime` on its own. Evidence so far is
 //!   synthetic TZif fixtures; proof against real system
 //!   tzdata in a live session is still owed.
-//! - A family block is counted and reported, not enforced
-//!   here: ending or locking a blocked session, and warning
+//! - A family block is counted and reported, and each tick's
+//!   family decision is published to the family-gate seam
+//!   (`applets/family-gate.txt`) by the tick itself, unless
+//!   publishing was opted out in the services config.
+//!   Enforcement is login/lock reading that seam; ending or
+//!   locking the already-running blocked session, and warning
 //!   UI, remain the caller's job (the callback sees the
-//!   events). Likewise there is no live-session proof in
+//!   events), and gate publishing happens regardless of
+//!   actuator dry-run, since keeping the seam current is the
+//!   point. Likewise there is no live-session proof in
 //!   this module that a dispatched lock/sleep does anything
 //!   in a running Crabby session; that depends on the
 //!   executor the caller passes.
@@ -131,7 +137,11 @@ impl Default for LoopOptions {
 /// `family_blocks` counts family block *transitions*
 /// ([`SessionEvent::Blocked`] events), so a session that
 /// stays blocked across many ticks counts once, on entry;
-/// `audit_errors` counts failed policy-audit writes.
+/// `family_gate_publishes` counts ticks that wrote the
+/// family-gate seam (unchanged snapshots are deduped by the
+/// tick and do not count) and `family_gate_errors` counts
+/// ticks whose gate publish failed; `audit_errors` counts
+/// failed policy-audit writes.
 /// `last_next_wake_delay_secs` is the final tick's reported
 /// delay, or `None` when no tick ran (or the final tick
 /// reported nothing pending and no cap applied — the loop
@@ -143,6 +153,8 @@ pub struct LoopSummary {
     pub refusals: u64,
     pub failures: u64,
     pub family_blocks: u64,
+    pub family_gate_publishes: u64,
+    pub family_gate_errors: u64,
     pub audit_errors: u64,
     pub last_next_wake_delay_secs: Option<i64>,
 }
@@ -406,13 +418,14 @@ impl ActuatorExecutor for DryRunExecutor {
 /// least 1. The report goes to `on_report` and into the
 /// returned [`LoopSummary`] — `family_blocks` counts
 /// [`SessionEvent::Blocked`] transitions, not ticks spent
-/// blocked. Between ticks the loop sleeps the report's
-/// `next_wake_delay_secs` (or the cap when the report has
-/// none) clamped to `1..=cap`; it never sleeps after the
-/// final bounded tick. The clamp floor of 1 means a report
-/// asking to tick again immediately still yields a
-/// one-second sleep, so a stuck deadline cannot busy-spin
-/// the loop.
+/// blocked, and the family-gate publish/error counts come
+/// from each report's gate fields. Between ticks the loop
+/// sleeps the report's `next_wake_delay_secs` (or the cap
+/// when the report has none) clamped to `1..=cap`; it never
+/// sleeps after the final bounded tick. The clamp floor of
+/// 1 means a report asking to tick again immediately still
+/// yields a one-second sleep, so a stuck deadline cannot
+/// busy-spin the loop.
 pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
     services: &mut SessionServices,
     executor: &mut E,
@@ -459,6 +472,12 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
                 .filter(|event| matches!(event, SessionEvent::Blocked(_)))
                 .count() as u64,
         );
+        if report.family_gate_published {
+            summary.family_gate_publishes = summary.family_gate_publishes.saturating_add(1);
+        }
+        if report.family_gate_error.is_some() {
+            summary.family_gate_errors = summary.family_gate_errors.saturating_add(1);
+        }
         summary.audit_errors = summary
             .audit_errors
             .saturating_add(report.audit_errors.len() as u64);
@@ -537,6 +556,36 @@ mod tests {
     /// X11, on AC, no family, no roots; tests opt into more.
     fn services(ac: EffectiveTimeouts, lock_secs: i64, kind: SessionKind) -> SessionServices {
         SessionServices::new(SessionServicesConfig::new(ac, ac, lock_secs, true, kind))
+    }
+
+    /// Jo with an optional daily cap, family + roots wired
+    /// into a services instance (gate publishing on, as by
+    /// default).
+    fn family_services(roots: BackendRoots, cap_mins: Option<u32>) -> SessionServices {
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = cap_mins;
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(roots);
+        SessionServices::new(config)
     }
 
     // --- civil date/hour -----------------------------------
@@ -846,6 +895,8 @@ mod tests {
         assert_eq!(summary.refusals, 0);
         assert_eq!(summary.failures, 0);
         assert_eq!(summary.family_blocks, 0);
+        assert_eq!(summary.family_gate_publishes, 0);
+        assert_eq!(summary.family_gate_errors, 0);
         assert_eq!(summary.audit_errors, 0);
         // Nothing pending, so each tick reports the cap.
         assert_eq!(summary.last_next_wake_delay_secs, Some(60));
@@ -1042,9 +1093,75 @@ mod tests {
         assert_eq!(summary.ticks, 17);
         assert_eq!(blocked_ticks, 2, "two ticks spent blocked");
         assert_eq!(summary.family_blocks, 1, "only the block transition counts");
+        // Gate seam: remaining-mins changes every minute
+        // until exhaustion (16 distinct snapshots), then the
+        // final still-blocked tick dedups.
+        assert_eq!(summary.family_gate_publishes, 16);
+        assert_eq!(summary.family_gate_errors, 0);
         assert_eq!(summary.audit_errors, 0);
         assert_eq!(clock.sleeps.borrow().len(), 16);
         assert!(clock.sleeps.borrow().iter().all(|delay| *delay == 60));
+    }
+
+    #[test]
+    fn loop_counts_family_gate_publishes_with_dedup() {
+        // Jo with no cap: every tick renders the same
+        // allowed/none snapshot within the hour, so three
+        // ticks publish once and dedup twice.
+        let temp = TempDir::new("gate-publishes");
+        let roots = temp.roots();
+        let mut svc = family_services(roots.clone(), None);
+        let mut executor = DryRunExecutor::default();
+        // 2026-12-18 12:00 UTC; family cadence sleeps 60s.
+        let clock = FakeClock::new(1_797_595_200);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut published_flags = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(3), 60),
+            &mut |report| published_flags.push(report.family_gate_published),
+        );
+        assert_eq!(summary.ticks, 3);
+        assert_eq!(published_flags, vec![true, false, false]);
+        assert_eq!(summary.family_gate_publishes, 1);
+        assert_eq!(summary.family_gate_errors, 0);
+        let gate = crate::family_gate::family_gate_file(&roots);
+        let text = std::fs::read_to_string(&gate).unwrap();
+        assert!(text.contains("child\tJo\n"), "{text:?}");
+        assert!(text.contains("decision\tallowed\n"), "{text:?}");
+        assert!(text.contains("remaining-mins\tnone\n"), "{text:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loop_counts_family_gate_errors_without_stopping() {
+        // Symlinked gate target: every tick's publish fails,
+        // is counted, and the loop keeps ticking; the victim
+        // is never written through.
+        let temp = TempDir::new("gate-errors");
+        let roots = temp.roots();
+        let mut svc = family_services(roots.clone(), Some(15));
+        let victim = temp.base.join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        std::os::unix::fs::symlink(&victim, crate::family_gate::family_gate_file(&roots)).unwrap();
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(1_797_595_200);
+        let mut probe = FakeProbe::new(true, &[]);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &options(Some(3), 60),
+            &mut |_| {},
+        );
+        assert_eq!(summary.ticks, 3);
+        assert_eq!(summary.family_gate_publishes, 0);
+        assert_eq!(summary.family_gate_errors, 3);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
     }
 
     /// Minimal synthetic TZif v1 fixture: standard time
