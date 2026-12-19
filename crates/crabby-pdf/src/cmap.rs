@@ -94,9 +94,17 @@ impl ToUnicode {
     /// glyph") instead of the raw-code gibberish extraction
     /// produced before CMaps were applied.
     pub fn decode(&self, bytes: &[u8]) -> String {
+        self.decode_capped(bytes).0
+    }
+
+    /// [`decode`](Self::decode) plus a truncation flag:
+    /// `true` when the decoded-text cap stopped decoding
+    /// with input bytes left, so callers need not present
+    /// a capped prefix as the complete text.
+    pub fn decode_capped(&self, bytes: &[u8]) -> (String, bool) {
         let mut out = String::new();
         let mut i = 0;
-        while i < bytes.len() && out.len() < MAX_DECODED_BYTES {
+        while i < bytes.len() {
             let mut chosen: Option<(u8, &String)> = None;
             for &len in &self.code_lengths {
                 let len = len as usize;
@@ -114,10 +122,16 @@ impl ToUnicode {
             }
             match chosen {
                 Some((len, text)) => {
+                    if out.len() + text.len() > MAX_DECODED_BYTES {
+                        return (out, true);
+                    }
                     out.push_str(text);
                     i += len as usize;
                 }
                 None => {
+                    if out.len() + '\u{fffd}'.len_utf8() > MAX_DECODED_BYTES {
+                        return (out, true);
+                    }
                     // Advance by the longest plausible code so one
                     // unknown glyph yields one replacement char,
                     // not one per byte.
@@ -137,7 +151,7 @@ impl ToUnicode {
                 }
             }
         }
-        out
+        (out, false)
     }
 
     fn in_codespace(&self, len: u8, code: u32) -> bool {
@@ -154,16 +168,36 @@ impl ToUnicode {
         if src.is_empty() || src.len() > 4 || dst_units.is_empty() {
             return;
         }
-        if dst_units.len() > MAX_DST_UNITS || self.map.len() >= MAX_ENTRIES {
-            return;
-        }
         let len = src.len() as u8;
+        // Register the code length even when the destination
+        // is rejected: decode must step over the whole code
+        // (one U+FFFD), not emit one per byte.
         if !self.code_lengths.contains(&len) {
             self.code_lengths.push(len);
             self.code_lengths.sort_unstable_by(|a, b| b.cmp(a));
         }
-        self.map
-            .insert((len, code_value(src)), String::from_utf16_lossy(dst_units));
+        if dst_units.len() > MAX_DST_UNITS {
+            return;
+        }
+        // The entry cap bounds new codes; updating an
+        // existing code stays possible at the cap.
+        if self.map.len() >= MAX_ENTRIES && !self.map.contains_key(&(len, code_value(src))) {
+            return;
+        }
+        // A producer-supplied destination must not inject
+        // control characters (ESC, NUL, C1) into extracted
+        // text; tab/newline/CR are legitimate text.
+        let text: String = String::from_utf16_lossy(dst_units)
+            .chars()
+            .map(|c| {
+                if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+                    '\u{fffd}'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        self.map.insert((len, code_value(src)), text);
     }
 }
 
@@ -243,23 +277,24 @@ fn tokenize(data: &[u8]) -> Vec<Tok> {
                     .map(|e| i + e)
                     .unwrap_or(data.len());
                 let raw = &data[i + 1..end];
-                let decoded = crate::scan::decode_hex_bytes(raw);
-                toks.push(Tok::Hex(if decoded.len() > MAX_TOKEN_BYTES {
+                // Count digits before decoding: decoding a
+                // megabyte token only to reject it is the
+                // allocation the cap exists to prevent.
+                let digits = raw.iter().filter(|b| b.is_ascii_hexdigit()).count();
+                toks.push(Tok::Hex(if digits > MAX_TOKEN_BYTES * 2 {
                     vec![0; MAX_TOKEN_BYTES + 1]
                 } else {
-                    decoded
+                    crate::scan::decode_hex_bytes(raw)
                 }));
                 i = (end + 1).min(data.len());
             }
             b'(' => {
                 // Literal-string destination (rare; spec says hex,
                 // but a few producers emit UTF-16BE literals).
-                let (bytes, used) = crate::scan::read_literal(data, i + 1);
-                toks.push(Tok::Hex(if bytes.len() > MAX_TOKEN_BYTES {
-                    vec![0; MAX_TOKEN_BYTES + 1]
-                } else {
-                    bytes
-                }));
+                // Bounded scan: retain at most the cap, count
+                // the rest, never materialise a giant literal.
+                let (bytes, used) = read_literal_bounded(data, i + 1);
+                toks.push(Tok::Hex(bytes));
                 i += 1 + used;
             }
             b'[' => {
@@ -290,6 +325,87 @@ fn tokenize(data: &[u8]) -> Vec<Tok> {
         }
     }
     toks
+}
+
+/// `scan::read_literal` with retention capped at
+/// [`MAX_TOKEN_BYTES`]: oversize literals return the
+/// marker length (dropped downstream, never truncated
+/// into a valid mapping) while `used` still spans the
+/// whole literal so tokenisation stays in sync.
+fn read_literal_bounded(bytes: &[u8], start: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    let mut push = |out: &mut Vec<u8>, b: u8| {
+        total += 1;
+        if out.len() <= MAX_TOKEN_BYTES {
+            out.push(b);
+        }
+    };
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                match bytes[i] {
+                    b'n' => push(&mut out, b'\n'),
+                    b'r' => push(&mut out, b'\r'),
+                    b't' => push(&mut out, b'\t'),
+                    b'b' => push(&mut out, 0x08),
+                    b'f' => push(&mut out, 0x0c),
+                    b'(' => push(&mut out, b'('),
+                    b')' => push(&mut out, b')'),
+                    b'\\' => push(&mut out, b'\\'),
+                    b'\n' => {}
+                    b'\r' => {
+                        if bytes.get(i + 1) == Some(&b'\n') {
+                            i += 1;
+                        }
+                    }
+                    d @ b'0'..=b'7' => {
+                        let mut val = (d - b'0') as u32;
+                        for _ in 0..2 {
+                            match bytes.get(i + 1) {
+                                Some(n @ b'0'..=b'7') => {
+                                    val = val * 8 + (n - b'0') as u32;
+                                    i += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        push(&mut out, val as u8);
+                    }
+                    other => push(&mut out, other),
+                }
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                push(&mut out, b'(');
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+                push(&mut out, b')');
+            }
+            b => {
+                push(&mut out, b);
+                i += 1;
+            }
+        }
+    }
+    if total > MAX_TOKEN_BYTES {
+        (vec![0; MAX_TOKEN_BYTES + 1], i - start)
+    } else {
+        (out, i - start)
+    }
 }
 
 /// Parse a (already filter-decoded) ToUnicode CMap stream.
@@ -537,5 +653,34 @@ mod tests {
         let cmap = parse_cmap(cmap_text.as_bytes());
         assert!(cmap.codespaces.len() <= MAX_CODESPACES);
         assert_eq!(cmap.decode(&[0, 1]), "A");
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    #[test]
+    fn proof2_control_destination_is_not_injected() {
+        let cmap = parse_cmap(b"1 beginbfchar <0001> <001B00000041> endbfchar");
+        let text = cmap.decode(&[0, 1]);
+        assert!(!text.contains('\u{1b}') && !text.contains('\0'), "{text:?}");
+        assert!(text.contains('A'), "{text:?}");
+    }
+    #[test]
+    fn proof2_decode_truncation_is_signalled() {
+        let map = ToUnicode::from_single_byte(&[(65, "x".repeat(32))]);
+        let (text, truncated) = map.decode_capped(&vec![65u8; 600_000]);
+        assert!(truncated);
+        assert!(text.len() <= MAX_DECODED_BYTES);
+        let (text, truncated) = map.decode_capped(b"AA");
+        assert!(!truncated && text.len() == 64);
+    }
+    #[test]
+    fn proof2_oversize_destination_not_truncated_into_valid() {
+        let mut data = b"1 beginbfchar <0001> <".to_vec();
+        data.extend(std::iter::repeat(b'0').take(100_000));
+        data.extend_from_slice(b"41> endbfchar");
+        let cmap = parse_cmap(&data);
+        assert_eq!(cmap.decode(&[0, 1]), "\u{fffd}");
     }
 }

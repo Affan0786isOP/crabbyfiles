@@ -33,9 +33,11 @@ pub struct OutlineRow {
 
 impl OutlineRow {
     pub fn page_span_label(&self) -> Option<String> {
-        let start = self.page? + 1;
+        let start = self.page?.saturating_add(1);
         match self.end_page {
-            Some(end) if end + 1 > start => Some(format!("pp. {start}–{}", end + 1)),
+            Some(end) if end.saturating_add(1) > start => {
+                Some(format!("pp. {start}–{}", end.saturating_add(1)))
+            }
             _ => Some(format!("p. {start}")),
         }
     }
@@ -63,6 +65,11 @@ pub fn outline_rows(outline: &[OutlineItem], page_count: usize) -> Vec<OutlineRo
     walk(outline, &mut Vec::new(), &mut rows);
     for i in 0..rows.len() {
         let Some(start) = rows[i].page else { continue };
+        if start >= page_count {
+            // Destination outside the document: no span to
+            // claim (end_page stays None, like unresolved).
+            continue;
+        }
         let depth = rows[i].depth;
         let mut end = page_count.saturating_sub(1);
         for next in &rows[i + 1..] {
@@ -115,10 +122,14 @@ pub fn breadcrumb(rows: &[OutlineRow], page: usize) -> Option<String> {
 pub fn section_progress(rows: &[OutlineRow], page: usize) -> Option<(usize, usize)> {
     let row = active_row(rows, page)?;
     let start = row.page?;
-    let end = row.end_page.unwrap_or(start);
+    let end = row.end_page.unwrap_or(start).max(start);
+    // A page past the section end (stale/forged rows)
+    // clamps to the end instead of reporting progress
+    // beyond the section length.
+    let page = page.clamp(start, end);
     Some((
-        page.saturating_sub(start) + 1,
-        end.saturating_sub(start) + 1,
+        page.saturating_sub(start).saturating_add(1),
+        end.saturating_sub(start).saturating_add(1),
     ))
 }
 
@@ -162,7 +173,23 @@ pub fn visible_rows<'a>(
 ) -> Vec<&'a OutlineRow> {
     rows.iter()
         .filter(|row| {
-            (1..row.path.len()).all(|n| !collapsed.contains(&row.path[..n].join("\u{1f}")))
+            // Build ancestor keys incrementally: joining
+            // every prefix from scratch is quadratic in
+            // path depth and title length.
+            let mut key = String::new();
+            for (n, title) in row.path.iter().enumerate() {
+                if n + 1 >= row.path.len() {
+                    break;
+                }
+                if n > 0 {
+                    key.push('\u{1f}');
+                }
+                key.push_str(title);
+                if collapsed.contains(&key) {
+                    return false;
+                }
+            }
+            true
         })
         .collect()
 }
@@ -181,18 +208,18 @@ pub struct HitGroup {
 }
 
 pub fn group_hits_by_page(hits: &[SearchHit]) -> Vec<HitGroup> {
-    let mut groups: Vec<HitGroup> = Vec::new();
+    // BTreeMap: linear-scan grouping is quadratic when
+    // hits span many pages; map order is the sorted-page
+    // order the panel wants, indices stay in hit order.
+    let mut by_page: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (i, hit) in hits.iter().enumerate() {
-        match groups.iter_mut().find(|g| g.page == hit.page) {
-            Some(g) => g.hit_indices.push(i),
-            None => groups.push(HitGroup {
-                page: hit.page,
-                hit_indices: vec![i],
-            }),
-        }
+        by_page.entry(hit.page).or_default().push(i);
     }
-    groups.sort_by_key(|g| g.page);
-    groups
+    by_page
+        .into_iter()
+        .map(|(page, hit_indices)| HitGroup { page, hit_indices })
+        .collect()
 }
 
 /// Split a hit snippet into (before, matched, after) for
@@ -338,5 +365,60 @@ mod tests {
         let (before, matched, _) = highlight_segments("line one two", "one  two", false);
         assert_eq!(before, "line one two");
         assert!(matched.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    fn row(page: Option<usize>, end: Option<usize>) -> OutlineRow {
+        OutlineRow {
+            title: "T".into(),
+            page,
+            depth: 0,
+            path: vec!["T".into()],
+            has_children: false,
+            end_page: end,
+        }
+    }
+    #[test]
+    fn proof2_forged_pages_do_not_panic_or_overclaim() {
+        assert!(row(Some(usize::MAX), Some(usize::MAX))
+            .page_span_label()
+            .is_some());
+        assert_eq!(
+            section_progress(&[row(Some(2), Some(4))], 100),
+            Some((3, 3))
+        );
+        let item = OutlineItem {
+            title: "X".into(),
+            page: Some(50),
+            depth: 0,
+            children: Vec::new(),
+        };
+        assert_eq!(outline_rows(&[item], 10)[0].end_page, None);
+        let item = OutlineItem {
+            title: "X".into(),
+            page: Some(0),
+            depth: 0,
+            children: Vec::new(),
+        };
+        assert_eq!(outline_rows(&[item], 0)[0].end_page, None);
+    }
+    #[test]
+    fn proof2_group_hits_many_pages() {
+        let hits: Vec<SearchHit> = (0..5000)
+            .rev()
+            .map(|p| SearchHit {
+                page: p,
+                offset: 0,
+                len: 1,
+                snippet: String::new(),
+            })
+            .collect();
+        let groups = group_hits_by_page(&hits);
+        assert_eq!(groups.len(), 5000);
+        assert_eq!(groups[0].page, 0);
+        assert_eq!(groups[4999].page, 4999);
     }
 }

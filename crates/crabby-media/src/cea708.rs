@@ -389,6 +389,8 @@ pub(crate) struct Cea708Decoder {
     /// commands at stream end, and characters written with
     /// no current window.
     pub(crate) malformed: usize,
+    /// Last usable presentation time (see cea608).
+    last_time: f64,
 }
 
 impl Cea708Decoder {
@@ -400,6 +402,12 @@ impl Cea708Decoder {
     /// bits are the caller's to validate; `cc_valid` false
     /// triplets are padding.
     pub(crate) fn feed_triplet(&mut self, valid: bool, cc_type: u8, b1: u8, b2: u8, time: f64) {
+        let time = if time.is_finite() && time >= 0.0 {
+            self.last_time = time;
+            time
+        } else {
+            self.last_time
+        };
         if !valid {
             // Padding; a packet still short of its declared
             // length at padding is truncated, not complete.
@@ -583,6 +591,16 @@ impl Cea708Decoder {
         start_secs: f64,
         duration_secs: f64,
     ) -> Result<(), String> {
+        let start_secs = if start_secs.is_finite() && start_secs >= 0.0 {
+            start_secs
+        } else {
+            self.last_time
+        };
+        let duration_secs = if duration_secs.is_finite() && duration_secs >= 0.0 {
+            duration_secs
+        } else {
+            0.0
+        };
         let payload = payload.strip_prefix(b"ccdp").unwrap_or(payload);
         if payload.starts_with(&[0x96, 0x69]) {
             // One or more concatenated CDPs.
@@ -1551,5 +1569,34 @@ mod tests {
                 (4.0, Some(6.0), "Shown".to_string()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::test_fixtures::*;
+    use super::*;
+    #[test]
+    fn proof2_nonfinite_timestamps_never_reach_cues() {
+        let mut load = define_window0(1, 32);
+        load[1] |= 0x20;
+        load.extend_from_slice(b"Hi");
+        let mut decoder = Cea708Decoder::new();
+        for triplet in stream_triplets(0, 1, &load) {
+            decoder.feed_triplet(true, triplet[0] & 0x03, triplet[1], triplet[2], f64::NAN);
+        }
+        for triplet in stream_triplets(1, 1, &[0x8A, 0x01]) {
+            decoder.feed_triplet(
+                true,
+                triplet[0] & 0x03,
+                triplet[1],
+                triplet[2],
+                5.0,
+            );
+        }
+        let result = decoder.finish();
+        assert_eq!(result.cues.len(), 1, "{:?}", result.cues);
+        assert!(result.cues[0].0.is_finite() && result.cues[0].0 >= 0.0);
+        assert_eq!(result.cues[0].1, Some(5.0));
     }
 }
