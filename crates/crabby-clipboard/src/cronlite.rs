@@ -32,9 +32,10 @@ pub const MAX_CRON_NEXT: usize = 100;
 pub const MAX_CRON_WINDOW_DAYS: i64 = 366;
 pub const MAX_CRON_COLLISION_EXPRS: usize = 32;
 pub const MAX_CRON_FIRES: usize = 10_000;
-/// Search horizon for the next fire: a little over four
-/// years so February-29 schedules always resolve.
-const SEARCH_HORIZON_SECS: i64 = 5 * 366 * 86_400;
+/// Search horizon for the next fire: over eight years so
+/// February-29 schedules always resolve, including across
+/// a non-leap century year (2096 -> 2104).
+const SEARCH_HORIZON_SECS: i64 = 9 * 366 * 86_400;
 
 const MONTH_NAMES: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
@@ -499,31 +500,39 @@ impl CronExpr {
     /// the schedule cannot fire within the search horizon
     /// (for example February 30th).
     pub fn next_after(&self, after_unix: i64) -> Option<i64> {
-        // Start at the next whole minute.
-        let mut t = after_unix.div_euclid(60) * 60 + 60;
+        // Deadline first: near i64::MAX there is no room for
+        // a horizon, and computing the start minute first
+        // would overflow (panic in debug, wrap to a past
+        // fire in release). Every jump below is checked for
+        // the same reason.
         let deadline = after_unix.checked_add(SEARCH_HORIZON_SECS)?;
+        // Start at the next whole minute. Adding the
+        // 1..=60s delta (rather than flooring then adding
+        // 60) also works at i64::MIN, where the floored
+        // minute itself is unrepresentable.
+        let mut t = after_unix.checked_add(60 - after_unix.rem_euclid(60))?;
         while t <= deadline {
             let b = break_down(t);
             if !self.months[b.month as usize] {
                 // Jump to the first of next month.
                 let (y, m) = if b.month == 12 {
-                    (b.year + 1, 1)
+                    (b.year.checked_add(1)?, 1)
                 } else {
                     (b.year, b.month + 1)
                 };
-                t = days_from_civil(y, m, 1) * 86_400;
+                t = days_from_civil(y, m, 1).checked_mul(86_400)?;
                 continue;
             }
             if !self.day_matches(b.year, b.month, b.day, b.epoch_day) {
-                t = (b.epoch_day + 1) * 86_400;
+                t = b.epoch_day.checked_add(1)?.checked_mul(86_400)?;
                 continue;
             }
             if !self.hours[b.hour as usize] {
-                t += i64::from(60 - b.minute) * 60;
+                t = t.checked_add(i64::from(60 - b.minute) * 60)?;
                 continue;
             }
             if !self.minutes[b.minute as usize] {
-                t += 60;
+                t = t.checked_add(60)?;
                 continue;
             }
             return Some(t);
@@ -745,12 +754,27 @@ impl CronExpr {
         let next_fires = self.next_n(now_unix, count)?;
         // Fires per week from a 28-day window (four exact
         // weeks) so weekday schedules average cleanly.
-        let (window, _) = self.fires_in_window(now_unix, 28, MAX_CRON_FIRES)?;
+        let (window, truncated) = self.fires_in_window(now_unix, 28, MAX_CRON_FIRES)?;
+        // A truncated window (e.g. every-minute schedules hit
+        // the fire cap long before 28 days) must not report
+        // the capped count as the weekly rate; derive the
+        // rate from the observed span instead.
+        let fires_per_week_x100 = if truncated && window.len() >= 2 {
+            let span = window[window.len() - 1] - window[0];
+            if span > 0 {
+                (((window.len() as u64 - 1) * 7 * 86_400 * 100) / span as u64)
+                    .min(u64::from(u32::MAX)) as u32
+            } else {
+                (window.len() as u32 * 100) / 4
+            }
+        } else {
+            (window.len() as u32 * 100) / 4
+        };
         Ok(CronReport {
             description: self.describe(),
             warnings: self.warnings(),
             next_fires,
-            fires_per_week_x100: (window.len() as u32 * 100) / 4,
+            fires_per_week_x100,
         })
     }
 }
@@ -1016,6 +1040,41 @@ mod tests {
         assert_eq!(report.collisions.len(), 2); // two Mondays
         assert_eq!(report.collisions[0].expr_indices, vec![0, 1]);
         assert!(cron_collisions(&[], JAN1_2024, 7).is_err());
+    }
+
+    #[test]
+    fn next_after_i64_extremes_do_not_overflow() {
+        let every_minute = CronExpr::parse("* * * * *").unwrap();
+        assert_eq!(every_minute.next_after(i64::MAX), None);
+        assert_eq!(every_minute.next_after(i64::MAX - 1000), None);
+        let daily = CronExpr::parse("30 9 * * *").unwrap();
+        assert_eq!(daily.next_after(i64::MAX), None);
+        assert!(daily.next_n(i64::MAX, 3).unwrap().is_empty());
+        assert!(daily.fires_in_window(i64::MAX, 1, 10).is_err());
+        assert!(daily.report(i64::MAX, 1).is_err());
+        // The low extreme still resolves without wrapping.
+        let first = every_minute.next_after(i64::MIN).unwrap();
+        assert!(first > i64::MIN);
+        assert!(every_minute.matches(first));
+        assert_eq!(daily.next_after(i64::MIN).map(|t| t > i64::MIN), Some(true));
+    }
+
+    #[test]
+    fn feb29_across_non_leap_century() {
+        // 2100 is not a leap year: after 2096 the next
+        // February 29 is 2104, beyond a five-year horizon.
+        let leap = CronExpr::parse("0 0 29 feb *").unwrap();
+        assert_eq!(
+            leap.next_after(ts(2097, 3, 1, 0, 0)),
+            Some(ts(2104, 2, 29, 0, 0))
+        );
+    }
+
+    #[test]
+    fn report_rate_not_capped_by_truncated_window() {
+        let every_minute = CronExpr::parse("* * * * *").unwrap();
+        let report = every_minute.report(JAN1_2024, 1).unwrap();
+        assert_eq!(report.fires_per_week_x100, 10_080 * 100);
     }
 
     #[test]

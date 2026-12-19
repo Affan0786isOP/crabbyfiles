@@ -30,6 +30,14 @@ pub const MAX_COMPRESS_INPUT_BYTES: usize = 1 << 20;
 pub const MAX_DECOMPRESS_OUTPUT_BYTES: usize = 1 << 20;
 pub const MAX_COMPRESS_TOKENS: usize = 1 << 19;
 pub const MAX_HISTORY_SCAN_ENTRIES: usize = 512;
+/// Total input bytes one history report may feed through
+/// the codecs. Without it, 512 entries at the 1 MiB input
+/// cap meant ~512 MiB of LZ+Huffman work per call.
+pub const MAX_HISTORY_SCAN_BYTES: usize = 4 << 20;
+/// Entries examined (including sensitive/oversized skips)
+/// per history report, so a huge history cannot make the
+/// scan itself unbounded.
+const MAX_HISTORY_EXAMINED_ENTRIES: usize = 4096;
 const WINDOW: usize = 32_768;
 const MIN_MATCH: usize = 4;
 const MAX_MATCH: usize = 8_192;
@@ -712,11 +720,20 @@ pub fn history_compression_report(history: &History) -> HistoryCompressionReport
     let mut container = 0usize;
     let mut savings: Vec<(usize, u64)> = Vec::new();
     let mut mode_counts: Vec<(CompressMode, usize)> = Vec::new();
+    let mut examined = 0usize;
     for entry in history.entries.iter() {
-        if scanned >= MAX_HISTORY_SCAN_ENTRIES {
+        if scanned >= MAX_HISTORY_SCAN_ENTRIES || examined >= MAX_HISTORY_EXAMINED_ENTRIES {
             break;
         }
-        if entry.is_sensitive() || entry.text.len() > MAX_COMPRESS_INPUT_BYTES {
+        examined += 1;
+        // Length first: oversized entries are skipped
+        // without paying a sensitivity scan over them, and
+        // the cumulative byte budget bounds total codec
+        // work. Sensitive entries stay excluded throughout.
+        if entry.text.len() > MAX_COMPRESS_INPUT_BYTES
+            || original.saturating_add(entry.text.len()) > MAX_HISTORY_SCAN_BYTES
+            || entry.is_sensitive()
+        {
             continue;
         }
         let Ok((bytes, report)) = compress_bytes(entry.text.as_bytes()) else {
@@ -955,6 +972,40 @@ mod tests {
         let report = history_compression_report(&history);
         assert_eq!(report.scanned, 1);
         assert!(report.saved_bytes > 0);
+        assert_eq!(report.best_entry_ids, vec![7]);
+    }
+
+    #[test]
+    fn history_report_respects_total_byte_budget() {
+        // 40 x 256 KiB = 10 MiB of candidates; the report
+        // must stop at the cumulative byte budget instead of
+        // compressing every entry.
+        let mut history = History::new(100);
+        for i in 0..40u64 {
+            let mut e = entry(&"ab".repeat(131_072), false);
+            e.id = i + 1;
+            history.entries.push(e);
+        }
+        let report = history_compression_report(&history);
+        assert!(
+            report.original_bytes <= MAX_HISTORY_SCAN_BYTES,
+            "{report:?}"
+        );
+        assert_eq!(report.scanned, MAX_HISTORY_SCAN_BYTES / (256 * 1024));
+        assert!(report.scanned < 40);
+    }
+
+    #[test]
+    fn history_report_sensitive_entries_do_not_consume_budget() {
+        let mut history = History::new(10);
+        let mut secret = entry(&"x".repeat(MAX_COMPRESS_INPUT_BYTES), true);
+        secret.id = 99;
+        history.entries.push(secret);
+        history
+            .entries
+            .push(entry(&"repeat me ".repeat(100), false));
+        let report = history_compression_report(&history);
+        assert_eq!(report.scanned, 1);
         assert_eq!(report.best_entry_ids, vec![7]);
     }
 
