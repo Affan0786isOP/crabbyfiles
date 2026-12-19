@@ -50,11 +50,20 @@ fn desc(
     requires_confirmation: bool,
     input_schema: Json,
 ) -> ActionDescriptor {
+    // Descriptor copy matches enforcement: a host-confirmation-
+    // only verb says client-asserted confirmation is not enough.
+    let description = if is_host_confirmation_only(app, name) {
+        format!(
+            "{description} (host confirmation only; client-asserted confirmation is not accepted)"
+        )
+    } else {
+        description.to_string()
+    };
     ActionDescriptor {
         id: format!("{app}.{name}"),
         app: app.to_string(),
         name: name.to_string(),
-        description: description.to_string(),
+        description,
         mutates,
         requires_confirmation,
         available: !is_unavailable(app, name),
@@ -154,7 +163,11 @@ fn is_sensitive(app: &str, name: &str) -> bool {
             )
             | (
                 "settings",
+                // plan_set/plan_reset return current values, so
+                // they are the same disclosure class as get/list
+                // and must not launder them through `readonly`.
                 "get" | "audit" | "list" | "history" | "export" | "search" | "plan_import"
+                    | "plan_set" | "plan_reset"
             )
             | ("security", "audit")
             | ("devmgr", "audit")
@@ -177,7 +190,13 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
             | ("shell", "launch_app")
             | ("launcher", "launch")
             | ("wm", "close")
-            | ("settings", "import")
+            | ("settings", "import" | "set" | "reset")
+            | (
+                "shell",
+                "apply_settings_import"
+                    | "rollback_settings_import"
+                    | "apply_profile_migration"
+            )
     )
 }
 
@@ -1004,10 +1023,96 @@ fn profile_plan_json(plan: &crabby_shell::settings_migration::ProfileMigrationPl
     ])
 }
 
+/// Bounded profiles load: missing file is an empty store, but
+/// oversized/non-UTF-8 is an error the caller surfaces as
+/// unavailable instead of silently treating profiles as empty
+/// (a following profile migration would then overwrite them).
+fn load_profiles_bounded() -> Result<crabby_shell::settings_profiles::ProfileStore, String> {
+    use std::io::Read;
+    const MAX_PROFILES_BYTES: u64 = 2 * 1024 * 1024;
+    let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(crabby_shell::settings_profiles::ProfileStore::new())
+        }
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let mut buf = Vec::new();
+    f.by_ref()
+        .take(MAX_PROFILES_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_PROFILES_BYTES {
+        return Err(format!(
+            "{} exceeds {MAX_PROFILES_BYTES} bytes; refusing settings-bundle verbs",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|_| format!("{} is not valid UTF-8; refusing to overwrite it", path.display()))?;
+    Ok(crabby_shell::settings_profiles::ProfileStore::deserialize(
+        &text,
+    ))
+}
+
+/// Atomic owner-only text write (temp file + rename), for the
+/// profiles store the shell GUI also writes.
+fn write_text_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+    let write_tmp = |tmp: &std::path::Path| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Where the shell settings-bundle verbs get their document.
+/// `Live` reloads the checked settings file + profiles before
+/// every bundle verb and persists mutations back; `InProcess`
+/// is host-supplied state via [`ShellApp::new`] (mutations stay
+/// in-process, which the descriptor says); `Unavailable` lists
+/// the bundle verbs as not available instead of running them
+/// against an empty document nobody chose.
+enum BundleMode {
+    InProcess,
+    Live,
+    Unavailable(String),
+}
+
 pub struct ShellApp {
     api: crabby_shell::agent::AgentApi,
     undo_notifications: Vec<(u64, Vec<crabby_shell::Notification>)>,
     next_undo_key: u64,
+    bundle_mode: BundleMode,
 }
 
 impl ShellApp {
@@ -1016,7 +1121,76 @@ impl ShellApp {
             api,
             undo_notifications: Vec::new(),
             next_undo_key: 1,
+            bundle_mode: BundleMode::InProcess,
         }
+    }
+
+    fn empty_api() -> crabby_shell::agent::AgentApi {
+        crabby_shell::agent::AgentApi::new(
+            crabby_shell::NotificationCenter::default(),
+            crabby_shell::ClipboardHistory::new(200),
+            Vec::new(),
+            crabby_shell::agent::AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                can_screenshot: false,
+                require_confirmation: true,
+            },
+        )
+    }
+
+    /// Live shell adapter: settings-bundle verbs load the
+    /// checked settings document and the named profiles from
+    /// disk (reloaded before every bundle verb, persisted on
+    /// mutation). A corrupt/oversized settings or profiles
+    /// file makes the bundle verbs unavailable with the reason
+    /// in the descriptor, never an empty-document fake.
+    pub fn live() -> ShellApp {
+        let mut app = ShellApp::new(Self::empty_api());
+        app.bundle_mode = BundleMode::Live;
+        if let Err(e) = app.refresh_bundle_live() {
+            app.bundle_mode = BundleMode::Unavailable(e.to_string());
+        }
+        app
+    }
+
+    /// Reload settings config + profiles from disk (checked /
+    /// bounded). No-op for host-supplied in-process state;
+    /// unavailable mode refuses honestly.
+    fn refresh_bundle_live(&mut self) -> Result<(), BusError> {
+        match &self.bundle_mode {
+            BundleMode::InProcess => Ok(()),
+            BundleMode::Unavailable(reason) => Err(BusError::Unavailable {
+                id: "shell.settings_bundle".into(),
+                reason: reason.clone(),
+            }),
+            BundleMode::Live => {
+                self.api.settings_config =
+                    crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                self.api.settings_profiles = load_profiles_bounded().map_err(err)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Persist a bundle mutation in live mode: only the side
+    /// that changed (config for import/rollback, profiles for
+    /// profile migration), atomically. In-process mode keeps
+    /// the mutation in memory, as its descriptor says.
+    fn persist_bundle(&self, config: bool) -> Result<(), BusError> {
+        if !matches!(self.bundle_mode, BundleMode::Live) {
+            return Ok(());
+        }
+        if config {
+            crabby_shell::settings::write_config_document(&self.api.settings_config)
+                .map_err(|e| err(format!("save settings: {e}")))?;
+        } else {
+            let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
+            write_text_atomic(&path, &self.api.settings_profiles.serialize())
+                .map_err(|e| err(format!("save settings profiles: {e}")))?;
+        }
+        Ok(())
     }
 
     fn stash_notifications(&mut self, items: Vec<crabby_shell::Notification>) -> u64 {
@@ -1031,20 +1205,18 @@ impl ShellApp {
 
     /// Empty in-process shell state; sensitive clipboard reads
     /// and screenshots stay off (separate permissions the bus
-    /// cannot express).
+    /// cannot express). Settings-bundle verbs are unavailable
+    /// here: there is no settings document behind them, and
+    /// running them against an empty one would fake success.
+    /// Live registration uses [`ShellApp::live`].
     pub fn empty() -> ShellApp {
-        ShellApp::new(crabby_shell::agent::AgentApi::new(
-            crabby_shell::NotificationCenter::default(),
-            crabby_shell::ClipboardHistory::new(200),
-            Vec::new(),
-            crabby_shell::agent::AgentPermissions {
-                can_read: true,
-                can_read_sensitive: false,
-                can_control: true,
-                can_screenshot: false,
-                require_confirmation: true,
-            },
-        ))
+        let mut app = ShellApp::new(Self::empty_api());
+        app.bundle_mode = BundleMode::Unavailable(
+            "no live settings state in this shell adapter; \
+             settings-bundle verbs need the live registration"
+                .into(),
+        );
+        app
     }
 }
 
@@ -1269,6 +1441,35 @@ impl SemanticApp for ShellApp {
                 )
             })
             .collect();
+        // Settings-bundle honesty per adapter mode: live loads
+        // and persists the real document/profiles, in-process
+        // is host-supplied state only, unavailable is listed
+        // but never grantable.
+        for d in out.iter_mut() {
+            if matches!(
+                d.name.as_str(),
+                "export_settings_bundle"
+                    | "plan_settings_import"
+                    | "plan_profile_migration"
+                    | "apply_settings_import"
+                    | "rollback_settings_import"
+                    | "apply_profile_migration"
+            ) {
+                match &self.bundle_mode {
+                    BundleMode::Live => d.description.push_str(
+                        " (live settings document and profiles, reloaded before each verb; mutations persist)",
+                    ),
+                    BundleMode::InProcess => d.description.push_str(
+                        " (host-supplied in-process settings state only; mutations are not persisted)",
+                    ),
+                    BundleMode::Unavailable(reason) => {
+                        d.available = false;
+                        d.description
+                            .push_str(&format!(" [unavailable: {reason}]"));
+                    }
+                }
+            }
+        }
         out.push(desc(
             "shell",
             "clear_notifications",
@@ -2296,6 +2497,7 @@ impl SemanticApp for ShellApp {
                 )
             }
             "export_settings_bundle" => {
+                self.refresh_bundle_live()?;
                 let pages: Vec<String> = match args.get("pages") {
                     Some(Json::Arr(items)) => items
                         .iter()
@@ -2327,6 +2529,7 @@ impl SemanticApp for ShellApp {
                 ]))
             }
             "plan_settings_import" => {
+                self.refresh_bundle_live()?;
                 let plan = self
                     .api
                     .plan_settings_import(
@@ -2338,6 +2541,7 @@ impl SemanticApp for ShellApp {
                 read(migration_plan_json(&plan))
             }
             "plan_profile_migration" => {
+                self.refresh_bundle_live()?;
                 let plan = self
                     .api
                     .plan_profile_migration(
@@ -2348,6 +2552,7 @@ impl SemanticApp for ShellApp {
                 read(profile_plan_json(&plan))
             }
             "apply_settings_import" => {
+                self.refresh_bundle_live()?;
                 let summary = self
                     .api
                     .apply_settings_import(
@@ -2358,6 +2563,7 @@ impl SemanticApp for ShellApp {
                         now,
                     )
                     .map_err(err)?;
+                self.persist_bundle(true)?;
                 undoable(
                     Json::obj(vec![("summary", Json::s(summary))]),
                     "Roll back the settings import".into(),
@@ -2365,16 +2571,19 @@ impl SemanticApp for ShellApp {
                 )
             }
             "rollback_settings_import" => {
+                self.refresh_bundle_live()?;
                 let summary = self
                     .api
                     .rollback_settings_import(confirmed, now)
                     .map_err(err)?;
+                self.persist_bundle(true)?;
                 mutated(
                     Json::obj(vec![("summary", Json::s(summary))]),
                     "import again to redo",
                 )
             }
             "apply_profile_migration" => {
+                self.refresh_bundle_live()?;
                 let summary = self
                     .api
                     .apply_profile_migration(
@@ -2384,6 +2593,7 @@ impl SemanticApp for ShellApp {
                         now,
                     )
                     .map_err(err)?;
+                self.persist_bundle(false)?;
                 mutated(
                     Json::obj(vec![("summary", Json::s(summary))]),
                     "delete imported profiles to undo",
@@ -2439,7 +2649,9 @@ impl SemanticApp for ShellApp {
                 Ok(Json::obj(vec![("name", Json::s(new_name))]))
             }
             Some("rollback_settings_import") => {
+                self.refresh_bundle_live()?;
                 let summary = self.api.rollback_settings_import(true, now).map_err(err)?;
+                self.persist_bundle(true)?;
                 Ok(Json::obj(vec![("summary", Json::s(summary))]))
             }
             Some("set_workspace_layout_hotkey") => {
@@ -2466,30 +2678,75 @@ impl SemanticApp for ShellApp {
 pub struct SettingsApp {
     api: crabby_shell::settings::AgentApi,
     persist: bool,
+    /// Core config as of the last load/persist in persisting
+    /// mode. Persist writes only keys that changed against
+    /// this baseline, merged onto the current on-disk
+    /// document, so GUI/import changes to other core keys
+    /// between agent calls are never clobbered by a stale
+    /// in-memory model.
+    persist_baseline: Option<foundation::Config>,
+    /// Server-side undo stash for sensitive settings: the
+    /// previous value never rides in the undo token
+    /// description/payload the agent can read.
+    undo_settings: Vec<(u64, String, String)>,
+    next_undo_key: u64,
 }
 
 impl SettingsApp {
     pub fn new(mut api: crabby_shell::settings::AgentApi) -> SettingsApp {
         // The bus host does not apply system writes (rfkill,
         // mimeapps, autostart) or persist on the agent's behalf;
-        // sets land in the adapter's settings model only.
+        // sets land in the adapter's settings model only, and
+        // extension rows refuse rather than writing the
+        // settings file behind the adapter's back.
         api.apply_system_writes = false;
+        api.persist_ext_writes = false;
         SettingsApp {
             api,
             persist: false,
+            persist_baseline: None,
+            undo_settings: Vec::new(),
+            next_undo_key: 1,
         }
     }
 
     /// Live stored settings + system snapshot, persisted back
-    /// to the shared settings file after every mutation/undo
-    /// (merge-save: other writers' keys are preserved). System
-    /// writes (rfkill/mimeapps/autostart) stay off — the host
+    /// to the shared settings file after every mutation/undo.
+    /// Only dirty core keys are merge-saved onto the current
+    /// on-disk document (GUI/import changes survive), and
+    /// stored extension rows may persist their override.
+    /// System/backend writes (rfkill/mimeapps/autostart and
+    /// backend-write ext rows) stay off and refuse — the host
     /// persists the model, the shell applies it. Writes still
-    /// refuse until the user enables Privacy > Agent access.
+    /// refuse until the user enables Privacy > Agent access
+    /// (and no Disabled agent.access policy).
     pub fn live_persisting() -> SettingsApp {
         let mut app = SettingsApp::live();
         app.persist = true;
+        app.api.persist_ext_writes = true;
+        app.persist_baseline = Some(app.api.settings.to_config());
         app
+    }
+
+    fn read_gate(&self, what: &str) -> Result<(), BusError> {
+        if self.api.permissions.can_read {
+            Ok(())
+        } else {
+            Err(err(format!(
+                "permission denied: agent may not read {what}"
+            )))
+        }
+    }
+
+    fn stash_undo_setting(&mut self, id: &str, previous: &str) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_settings
+            .push((key, id.to_string(), previous.to_string()));
+        if self.undo_settings.len() > 64 {
+            self.undo_settings.remove(0);
+        }
+        key
     }
 
     /// Live stored settings + system snapshot. Writes still
@@ -2505,6 +2762,24 @@ impl SettingsApp {
             },
         ))
     }
+}
+
+/// Keys whose value differs between `baseline` and `current`
+/// (added/changed leaves; the core settings config always
+/// carries the same key set, so there are no deletions to
+/// propagate). This is the only part of the in-memory model a
+/// persist may overlay onto disk.
+fn dirty_config(
+    baseline: &foundation::Config,
+    current: &foundation::Config,
+) -> foundation::Config {
+    let mut dirty = foundation::Config::new();
+    for (key, value) in current.flatten() {
+        if baseline.get(&key) != Some(&value) {
+            dirty.set(&key, value);
+        }
+    }
+    dirty
 }
 
 fn setting_json(d: &crabby_shell::settings::SettingDescriptor) -> Json {
@@ -2528,19 +2803,34 @@ impl SemanticApp for SettingsApp {
     }
 
     fn descriptors(&self) -> Vec<ActionDescriptor> {
+        // Copy matches this adapter's actual persistence:
+        // non-persisting sets land in the model only and ext
+        // rows refuse; live-persisting merge-saves dirty core
+        // keys and stored ext overrides, while backend-write
+        // ext rows refuse (system writes stay off here).
+        let set_desc = if self.persist {
+            "Set one setting (core or ext.* extension row; stored ext rows persist as stored preferences, backend-write ext rows refuse because system writes are off in this adapter); refuses while Privacy > Agent access is off or agent.access policy is disabled; sensitive and extension keys always need host confirmation"
+        } else {
+            "Set one core setting in the adapter model only (not persisted; extension rows refuse in this non-persisting adapter and never write the settings file); refuses while Privacy > Agent access is off or agent.access policy is disabled; sensitive keys always need host confirmation"
+        };
+        let reset_desc = if self.persist {
+            "Reset one setting, a category, or all; stored ext overrides clear, backend-write ext rows refuse because system writes are off in this adapter; sensitive/category/all resets need host confirmation"
+        } else {
+            "Reset one core setting, a category, or all in the adapter model only (not persisted; extension override clear refuses in this non-persisting adapter); sensitive/category/all resets need host confirmation"
+        };
         vec![
             desc("settings", "list", "List core settings (16 categories, 59 core pages) with sensitive classification; extension rows are reachable via settings.search/get; secret values are never returned", false, false, schema(&[("category", "string", false)])),
             desc("settings", "get", "Get one setting by id (core or ext.<module>.<native> extension row); unknown id is an explicit error", false, false, schema(&[("id", "string", true)])),
-            desc("settings", "plan_set", "Plan a set without mutating; sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
-            desc("settings", "set", "Set one setting (core or ext.* extension row; dispatched ext rows apply through the core backend, other ext rows persist as stored preferences and say so); refuses while Privacy > Agent access is off; sensitive and extension keys always need host confirmation", true, true, schema(&[("id", "string", true), ("value", "string", true)])),
-            desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating", false, false, schema(&[("target", "string", false)])),
-            desc("settings", "reset", "Reset one setting, a category, or all; sensitive/category/all resets need host confirmation", true, true, schema(&[("target", "string", false)])),
+            desc("settings", "plan_set", "Plan a set without mutating (returns the current value); sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
+            desc("settings", "set", set_desc, true, true, schema(&[("id", "string", true), ("value", "string", true)])),
+            desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating (returns the current value)", false, false, schema(&[("target", "string", false)])),
+            desc("settings", "reset", reset_desc, true, true, schema(&[("target", "string", false)])),
             desc("settings", "audit", "Recent settings agent audit entries, including denials", false, false, schema(&[])),
             desc("settings", "search", "Ranked multi-token search over core + extension settings (keywords, accent-folded); returns deep-links", false, false, schema(&[("query", "string", true)])),
             desc("settings", "history", "Recent local settings changes (sensitive values redacted at write time)", false, false, schema(&[("limit", "integer", false)])),
             desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
             desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys) without writing", false, false, schema(&[("text", "string", true)])),
-            desc("settings", "import", "Apply a validated settings import as a merge; sensitive keys refused; host confirmation required", true, true, schema(&[("text", "string", true)])),
+            desc("settings", "import", "Apply a validated settings import as a merge; sensitive keys refused; refuses while Privacy > Agent access is off or agent.access policy is disabled; host confirmation required", true, true, schema(&[("text", "string", true)])),
         ]
     }
 
@@ -2615,18 +2905,38 @@ impl SemanticApp for SettingsApp {
                     .api
                     .set(&id, arg_str(args, "value")?, confirmed)
                     .map_err(err)?;
+                let result = Json::obj(vec![
+                    ("status", Json::s(status)),
+                    ("effect", Json::s(format!("{effect:?}"))),
+                ]);
+                // Undo-token redaction: a sensitive previous
+                // value is stashed server-side (payload carries
+                // only the stash key); a secret previous value
+                // is never retained at all, so no undo token.
+                if crabby_shell::settings::is_secret_id(&id) {
+                    return mutated(
+                        result,
+                        "no undo: secret previous value is not retained",
+                    );
+                }
+                if crabby_shell::settings::is_sensitive(&id) {
+                    let key = self.stash_undo_setting(&id, &previous);
+                    let undo = UndoToken {
+                        description: format!(
+                            "restore {id} to its previous value (redacted)"
+                        ),
+                        payload: Json::obj(vec![
+                            ("id", Json::s(&id)),
+                            ("key", Json::Num(key as f64)),
+                        ]),
+                    };
+                    return Ok(CallOutcome::mutated(result, Some(undo), None));
+                }
                 let undo = UndoToken {
                     description: format!("restore {id} to {previous:?}"),
                     payload: Json::obj(vec![("id", Json::s(&id)), ("previous", Json::s(previous))]),
                 };
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![
-                        ("status", Json::s(status)),
-                        ("effect", Json::s(format!("{effect:?}"))),
-                    ]),
-                    Some(undo),
-                    None,
-                ))
+                Ok(CallOutcome::mutated(result, Some(undo), None))
             }
             "plan_reset" => {
                 let plan = self.api.plan_reset(opt_str(args, "target")).map_err(err)?;
@@ -2643,6 +2953,7 @@ impl SemanticApp for SettingsApp {
                 )
             }
             "search" => {
+                self.read_gate("settings search")?;
                 let query = arg_str(args, "query")?;
                 let snapshot = crabby_shell::settings::snapshot();
                 let mut all = Vec::new();
@@ -2683,6 +2994,7 @@ impl SemanticApp for SettingsApp {
                 )]))
             }
             "history" => {
+                self.read_gate("settings history")?;
                 let limit = opt_u64(args, "limit").unwrap_or(20).min(200) as usize;
                 read(Json::obj(vec![(
                     "entries",
@@ -2701,6 +3013,7 @@ impl SemanticApp for SettingsApp {
                 )]))
             }
             "export" => {
+                self.read_gate("settings export")?;
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
                 read(Json::obj(vec![(
                     "text",
@@ -2708,6 +3021,7 @@ impl SemanticApp for SettingsApp {
                 )]))
             }
             "plan_import" => {
+                self.read_gate("settings import plan")?;
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
                 let preview =
                     crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
@@ -2729,11 +3043,30 @@ impl SemanticApp for SettingsApp {
                     return Err(err("settings.import requires host confirmation".to_string()));
                 }
                 let current = crabby_shell::settings::load_config_file_checked().map_err(err)?;
+                // Same write gate as set/reset, against the
+                // on-disk document being merged (authoritative
+                // for Privacy > Agent access) plus the
+                // agent.access policy.
+                self.api
+                    .check_agent_write(
+                        current
+                            .get_bool("privacy.agent_access")
+                            .unwrap_or(false),
+                    )
+                    .map_err(err)?;
                 let (merged, preview) =
                     crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
                         .map_err(err)?;
                 crabby_shell::settings::write_config_document(&merged)
                     .map_err(|e| err(format!("save settings: {e}")))?;
+                // Reload the model from the merged document so
+                // a following persist() cannot clobber the
+                // just-imported core keys with stale in-memory
+                // values. The persist baseline stays at the
+                // pre-import state, so persist's dirty diff is
+                // exactly the imported core changes (idempotent
+                // merge onto the already-written document).
+                self.api.settings = crabby_shell::settings::Settings::from_config(&merged);
                 let _ = crabby_shell::settings_bundle::record_history(
                     "settings.import",
                     &format!("{} keys (agent)", preview.changed.len()),
@@ -2746,23 +3079,26 @@ impl SemanticApp for SettingsApp {
                     "no undo for import; re-import the previous export",
                 )
             }
-            "audit" => read(Json::obj(vec![(
-                "entries",
-                Json::Arr(
-                    self.api
-                        .audit()
-                        .iter()
-                        .map(|a| {
-                            Json::obj(vec![
-                                ("action", Json::s(&a.action)),
-                                ("id", Json::s(&a.id)),
-                                ("detail", Json::s(&a.detail)),
-                                ("ok", Json::Bool(a.ok)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            )])),
+            "audit" => {
+                self.read_gate("settings audit")?;
+                read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(
+                        self.api
+                            .audit()
+                            .iter()
+                            .map(|a| {
+                                Json::obj(vec![
+                                    ("action", Json::s(&a.action)),
+                                    ("id", Json::s(&a.id)),
+                                    ("detail", Json::s(&a.detail)),
+                                    ("ok", Json::Bool(a.ok)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
             other => Err(unknown("settings", other)),
         }
     }
@@ -2771,12 +3107,43 @@ impl SemanticApp for SettingsApp {
         if !self.persist {
             return Ok(());
         }
-        self.api
-            .settings
-            .save()
-            .map_err(|e| format!("save settings: {e}"))
+        // Dirty-key merge-save: only core keys changed since
+        // the baseline are overlaid onto the current on-disk
+        // document, so GUI/import changes to other keys made
+        // between agent calls survive. Then reload the model
+        // from the merged document so later reads/gates see
+        // those external changes instead of a stale copy.
+        let current = self.api.settings.to_config();
+        let dirty = match &self.persist_baseline {
+            Some(baseline) => dirty_config(baseline, &current),
+            None => current.clone(),
+        };
+        let mut disk = crabby_shell::settings::load_config_file_checked()
+            .map_err(|e| format!("save settings: {e}"))?;
+        if !dirty.flatten().is_empty() {
+            crabby_shell::settings::write_config_merged(&dirty)
+                .map_err(|e| format!("save settings: {e}"))?;
+            disk.merge(&dirty);
+        }
+        self.api.settings = crabby_shell::settings::Settings::from_config(&disk);
+        self.persist_baseline = Some(self.api.settings.to_config());
+        Ok(())
     }
     fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        // Sensitive undo: previous value comes from the
+        // server-side stash, never from the token payload.
+        if let Some(key) = token.payload.get("key").and_then(Json::as_u64) {
+            let pos = self
+                .undo_settings
+                .iter()
+                .position(|(k, _, _)| *k == key)
+                .ok_or_else(|| BusError::Failed {
+                    reason: "settings undo snapshot expired (too many later mutations)".into(),
+                })?;
+            let (_, id, previous) = self.undo_settings.remove(pos);
+            let (_, status) = self.api.set(&id, &previous, true).map_err(err)?;
+            return Ok(Json::obj(vec![("status", Json::s(status))]));
+        }
         let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
         let previous = token
             .payload
@@ -7463,10 +7830,11 @@ impl SemanticApp for RecoveryApp {
 /// shell-adjacent apps. Grants are *not* added here: the
 /// registry stays deny-by-default until the host grants.
 /// Live variant: settings load from and persist to the real
-/// shared settings file; everything else matches
-/// [`register_shell_suite`].
+/// shared settings file, and the shell settings-bundle verbs
+/// load/persist the checked document + profiles; everything
+/// else matches [`register_shell_suite`].
 pub fn register_shell_suite_live(registry: &mut Registry, actor: &str, search: &SearchScope) {
-    registry.register(Box::new(ShellApp::empty()));
+    registry.register(Box::new(ShellApp::live()));
     registry.register(Box::new(SettingsApp::live_persisting()));
     registry.register(Box::new(DevmgrApp::system(actor)));
     registry.register(Box::new(DiskmgrApp::live(actor)));
@@ -7786,8 +8154,27 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("no such setting"), "{err}");
-        // Host-confirmed (trusted client confirmation) lands.
+        // settings.set is host-confirmation-only: even trusted
+        // client-asserted confirmation does not suffice.
         registry.set_trust_client_confirmation(true);
+        let err = registry
+            .call(
+                "agent",
+                "settings.set",
+                &Json::obj(vec![
+                    ("id", Json::s("privacy.camera")),
+                    ("value", Json::s("on")),
+                ]),
+                CallOptions {
+                    dry_run: false,
+                    confirmed: true,
+                },
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "needs_confirmation");
+        // Host prompt approval lands.
+        registry.set_prompt(Box::new(|_| true));
         registry
             .call(
                 "agent",
@@ -8199,5 +8586,146 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code(), "invalid_input");
+    }
+
+    fn settings_app(can_read: bool) -> SettingsApp {
+        let mut settings = crabby_shell::settings::Settings::default();
+        settings.agent_access = true;
+        SettingsApp::new(crabby_shell::settings::AgentApi::new(
+            settings,
+            crabby_shell::settings::Snapshot::default(),
+            crabby_shell::settings::AgentPermissions {
+                can_read,
+                can_write: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+
+    #[test]
+    fn settings_gates_classification_and_read_refusals() {
+        // plan_set/plan_reset are sensitive reads; set/reset/
+        // import and shell bundle mutations are
+        // host-confirmation-only, and copy says so.
+        for name in ["plan_set", "plan_reset"] {
+            assert!(is_sensitive("settings", name), "{name}");
+        }
+        for (app, name) in [
+            ("settings", "set"),
+            ("settings", "reset"),
+            ("settings", "import"),
+            ("shell", "apply_settings_import"),
+            ("shell", "rollback_settings_import"),
+            ("shell", "apply_profile_migration"),
+        ] {
+            assert!(is_host_confirmation_only(app, name), "{app}.{name}");
+        }
+        let app = settings_app(true);
+        let set = app
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "set")
+            .unwrap();
+        assert!(set.host_confirmation_only);
+        assert!(set.description.contains("host confirmation only"), "{}", set.description);
+        assert!(
+            set.description.contains("non-persisting"),
+            "{}",
+            set.description
+        );
+
+        // can_read=false refuses search/history/export/audit/
+        // plan_import before touching disk state.
+        let mut app = settings_app(false);
+        for (action, args) in [
+            ("search", Json::obj(vec![("query", Json::s("theme"))])),
+            ("history", Json::obj(vec![])),
+            ("export", Json::obj(vec![])),
+            ("audit", Json::obj(vec![])),
+            (
+                "plan_import",
+                Json::obj(vec![("text", Json::s("personalization.theme = \"dark\"\n"))]),
+            ),
+        ] {
+            let err = app.call(action, &args, false, 1).err().unwrap();
+            assert_eq!(err.code(), "permission_denied", "{action}: {err}");
+        }
+    }
+
+    #[test]
+    fn settings_sensitive_undo_token_redacted_and_restores() {
+        let mut app = settings_app(true);
+        let outcome = app
+            .call(
+                "set",
+                &Json::obj(vec![
+                    ("id", Json::s("privacy.camera")),
+                    ("value", Json::s("on")),
+                ]),
+                true,
+                1,
+            )
+            .unwrap();
+        let token = outcome.undo.unwrap();
+        assert!(token.description.contains("redacted"), "{}", token.description);
+        assert!(!token.description.contains("off"), "{}", token.description);
+        assert!(token.payload.get("previous").is_none());
+        assert!(token.payload.get("key").is_some());
+        // Undo still restores via the server-side stash.
+        app.undo(&token, 2).unwrap();
+        assert!(!app.api.settings.camera);
+    }
+
+    #[test]
+    fn dirty_persist_preserves_gui_and_import_changes() {
+        // Baseline at adapter load; GUI then changes volume on
+        // disk, agent changes theme in memory. Dirty diff is
+        // theme only, so merging onto the GUI document keeps
+        // the GUI volume instead of clobbering it with the
+        // stale in-memory value.
+        let mut baseline_settings = crabby_shell::settings::Settings::default();
+        baseline_settings.agent_access = true;
+        let baseline = baseline_settings.to_config();
+        let mut current_settings = baseline_settings.clone();
+        current_settings.theme = "dark".into();
+        let dirty = dirty_config(&baseline, &current_settings.to_config());
+        let dirty_keys: Vec<String> =
+            dirty.flatten().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(dirty_keys, ["personalization.theme"]);
+        let mut gui_doc = baseline.clone();
+        gui_doc.set("sound.volume_pct", foundation::ConfigValue::Integer(80));
+        gui_doc.set(
+            "ext.gaming.game.mode",
+            foundation::ConfigValue::String("on".into()),
+        );
+        gui_doc.merge(&dirty);
+        assert_eq!(gui_doc.get_int("sound.volume_pct"), Some(80));
+        assert_eq!(gui_doc.get_string("personalization.theme"), Some("dark"));
+        assert_eq!(gui_doc.get_string("ext.gaming.game.mode"), Some("on"));
+    }
+
+    #[test]
+    fn shell_empty_bundle_verbs_unavailable_not_empty_document() {
+        let mut app = ShellApp::empty();
+        for name in [
+            "export_settings_bundle",
+            "plan_settings_import",
+            "apply_settings_import",
+            "rollback_settings_import",
+            "apply_profile_migration",
+        ] {
+            let d = app
+                .descriptors()
+                .into_iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            assert!(!d.available, "{name}");
+            assert!(d.description.contains("unavailable"), "{name}: {}", d.description);
+        }
+        let err = app
+            .call("export_settings_bundle", &Json::obj(vec![]), false, 1)
+            .err()
+            .unwrap();
+        assert_eq!(err.code(), "not_available");
     }
 }

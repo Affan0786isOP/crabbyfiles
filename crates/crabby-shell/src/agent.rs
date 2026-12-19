@@ -227,6 +227,12 @@ pub struct AgentApi {
     pub settings_config: foundation::Config,
     pub settings_profiles: crate::settings_profiles::ProfileStore,
     pub settings_rollback: Option<crate::settings_migration::RollbackSnapshot>,
+    /// Policy backend roots for the `agent.access` policy gate
+    /// on settings-bundle verbs. `None` (default) reads the
+    /// live roots; hosts/tests may pin explicit roots. An
+    /// explicitly Disabled policy refuses bundle verbs even
+    /// when Privacy > Agent access is on.
+    pub policy_roots: Option<crate::settings_applet_backends::BackendRoots>,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -248,6 +254,7 @@ impl AgentApi {
             settings_config: foundation::Config::new(),
             settings_profiles: crate::settings_profiles::ProfileStore::new(),
             settings_rollback: None,
+            policy_roots: None,
             privacy: crate::settings_privacy_security::PrivacySecuritySettings::default(),
             permissions,
             audit: Vec::new(),
@@ -306,6 +313,35 @@ impl AgentApi {
         } else {
             Err(format!("permission denied: agent may not read {what}"))
         }
+    }
+
+    /// Settings-bundle gate: bundle verbs carry/apply whole
+    /// settings values, so beyond read/control they require
+    /// Privacy > Agent access on in the shared settings
+    /// document and no Disabled `agent.access` policy. The
+    /// policy refusal wins even with the privacy switch on.
+    fn bundle_gate(&self) -> Result<(), String> {
+        if !self
+            .settings_config
+            .get_bool("privacy.agent_access")
+            .unwrap_or(false)
+        {
+            return Err(
+                "agent access is off: enable Privacy > Agent access in Settings first".into(),
+            );
+        }
+        let roots = match &self.policy_roots {
+            Some(roots) => roots.clone(),
+            None => crate::settings_applet_backends::default_roots(),
+        };
+        if !crate::settings_applet_consumers::agent_access_allowed(&roots) {
+            return Err(
+                "agent access is disabled by policy (agent.access): \
+                 an administrator policy overrides Privacy > Agent access"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -413,25 +449,30 @@ impl AgentApi {
             v.last_mut().unwrap().name = name;
         }
         v.push(read(
-            "Export a versioned settings bundle (sensitive keys excluded)",
+            "Export a versioned settings bundle (sensitive keys excluded); refuses while Privacy > Agent access is off or agent.access policy is disabled",
         ));
         v.last_mut().unwrap().name = "export_settings_bundle";
         v.push(read(
-            "Dry-run plan for importing a settings bundle (no changes)",
+            "Dry-run plan for importing a settings bundle (no changes); refuses while Privacy > Agent access is off or agent.access policy is disabled",
         ));
         v.last_mut().unwrap().name = "plan_settings_import";
-        v.push(read("Dry-run plan for migrating bundle profiles"));
+        v.push(read(
+            "Dry-run plan for migrating bundle profiles; refuses while Privacy > Agent access is off or agent.access policy is disabled",
+        ));
         v.last_mut().unwrap().name = "plan_profile_migration";
         for (name, desc) in [
             (
                 "apply_settings_import",
-                "Apply a settings bundle import (rollback snapshot kept)",
+                "Apply a settings bundle import (rollback snapshot kept); host confirmation only, refuses while Privacy > Agent access is off or agent.access policy is disabled",
             ),
             (
                 "rollback_settings_import",
-                "Roll back the last applied settings import",
+                "Roll back the last applied settings import; host confirmation only, refuses while Privacy > Agent access is off or agent.access policy is disabled",
             ),
-            ("apply_profile_migration", "Apply bundle profile migration"),
+            (
+                "apply_profile_migration",
+                "Apply bundle profile migration; host confirmation only, refuses while Privacy > Agent access is off or agent.access policy is disabled",
+            ),
         ] {
             v.push(control(desc));
             v.last_mut().unwrap().name = name;
@@ -1306,6 +1347,7 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.read_gate("settings bundle")?;
+        self.bundle_gate()?;
         let selected = if pages.is_empty() {
             None
         } else {
@@ -1343,6 +1385,7 @@ impl AgentApi {
         allow_deletions: bool,
     ) -> Result<crate::settings_migration::MigrationPlan, String> {
         self.read_gate("settings bundle")?;
+        self.bundle_gate()?;
         let policy = crate::settings_migration::MergePolicy::from_id(policy)
             .ok_or_else(|| format!("unknown merge policy {policy:?}"))?;
         let parsed = crate::settings_migration::parse_bundle(text)?;
@@ -1367,6 +1410,10 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.gate("apply_settings_import", confirmed, now)?;
+        if let Err(e) = self.bundle_gate() {
+            self.log(now, "apply_settings_import", e.clone(), false, "no state changed");
+            return Err(e);
+        }
         let plan = match self.plan_settings_import(text, policy, allow_deletions) {
             Ok(plan) => plan,
             Err(e) => {
@@ -1418,6 +1465,16 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.gate("rollback_settings_import", confirmed, now)?;
+        if let Err(e) = self.bundle_gate() {
+            self.log(
+                now,
+                "rollback_settings_import",
+                e.clone(),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
         let Some(snapshot) = self.settings_rollback.take() else {
             let e = "no settings import to roll back".to_string();
             self.log(
@@ -1462,6 +1519,7 @@ impl AgentApi {
         policy: &str,
     ) -> Result<crate::settings_migration::ProfileMigrationPlan, String> {
         self.read_gate("settings profiles")?;
+        self.bundle_gate()?;
         let policy = crate::settings_migration::ProfileConflictPolicy::from_id(policy)
             .ok_or_else(|| format!("unknown profile conflict policy {policy:?}"))?;
         let parsed = crate::settings_migration::parse_bundle(text)?;
@@ -1480,6 +1538,10 @@ impl AgentApi {
         now: i64,
     ) -> Result<String, String> {
         self.gate("apply_profile_migration", confirmed, now)?;
+        if let Err(e) = self.bundle_gate() {
+            self.log(now, "apply_profile_migration", e.clone(), false, "no state changed");
+            return Err(e);
+        }
         let parsed = match crate::settings_migration::parse_bundle(text) {
             Ok(parsed) => parsed,
             Err(e) => {
@@ -2137,10 +2199,56 @@ mod tests {
         }
     }
 
+    fn bundle_ready(api: &mut AgentApi) {
+        // Bundle verbs require Privacy > Agent access on in
+        // the shared document and no Disabled policy; pin
+        // empty policy roots so the test is hermetic.
+        api.settings_config
+            .set("privacy.agent_access", foundation::ConfigValue::Bool(true));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "crabby-agent-bundle-{}-{nanos}",
+            std::process::id()
+        ));
+        api.policy_roots = Some(crate::settings_applet_backends::BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        });
+    }
+
     #[test]
     fn settings_bundle_verbs_gate_audit_and_rollback() {
+        // Agent access off: every bundle verb refuses.
+        let mut api = demo(AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        });
+        bundle_ready(&mut api);
+        api.settings_config
+            .set("privacy.agent_access", foundation::ConfigValue::Bool(false));
+        assert!(api
+            .export_settings_bundle(&[], false, 399)
+            .unwrap_err()
+            .contains("agent access is off"));
+        assert!(api
+            .apply_settings_import("x", "prefer-incoming", false, true, 399)
+            .unwrap_err()
+            .contains("agent access is off"));
+        assert!(api
+            .rollback_settings_import(true, 399)
+            .unwrap_err()
+            .contains("agent access is off"));
+        assert!(api
+            .apply_profile_migration("x", "skip-existing", true, 399)
+            .unwrap_err()
+            .contains("agent access is off"));
+
         // Read-only: export/plan allowed, apply refused + audited.
         let mut api = demo(AgentPermissions::default());
+        bundle_ready(&mut api);
         api.settings_config.set(
             "display.brightness_pct",
             foundation::ConfigValue::Integer(70),
@@ -2167,6 +2275,7 @@ mod tests {
             ..AgentPermissions::default()
         };
         let mut api = demo(perms);
+        bundle_ready(&mut api);
         api.settings_config.set(
             "display.brightness_pct",
             foundation::ConfigValue::Integer(70),
@@ -2209,6 +2318,34 @@ mod tests {
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
+
+        // Disabled agent.access policy refuses even with
+        // Privacy > Agent access on.
+        let roots = api.policy_roots.clone().unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        let mut policy = crate::settings_policy::PolicySettings::default();
+        policy
+            .set
+            .set(
+                crate::settings_policy::PolicyScope::Computer,
+                "agent.access",
+                crate::settings_policy::PolicyState::Disabled,
+            )
+            .unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "policy"),
+            policy.to_text(),
+        )
+        .unwrap();
+        assert!(api
+            .export_settings_bundle(&[], false, 406)
+            .unwrap_err()
+            .contains("disabled by policy"));
+        assert!(api
+            .apply_settings_import(&bundle, "prefer-incoming", false, true, 406)
+            .unwrap_err()
+            .contains("disabled by policy"));
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
     }
     #[test]
     fn start_federation_verb_read_gated_and_private_safe() {

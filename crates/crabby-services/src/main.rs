@@ -1333,12 +1333,22 @@ fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    std::fs::write(path, png).expect("write screenshot png");
+    if let Err(e) = write_render_png(path, &png) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     println!("rendered {path} ({w}x{h})");
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-services: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-services: {e}");

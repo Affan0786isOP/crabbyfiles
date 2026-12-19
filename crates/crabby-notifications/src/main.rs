@@ -63,6 +63,11 @@ struct App {
     collapsed_groups: std::collections::HashSet<String>,
     locale: Locale,
     store_mtime: Option<std::time::SystemTime>,
+    /// Local UTC offset (minutes) for quiet hours/schedules.
+    offset_min: i32,
+    /// Shared-store reload failed; retry next tick and never
+    /// persist over a store we could not read.
+    store_reload_failed: bool,
 }
 
 impl App {
@@ -71,6 +76,7 @@ impl App {
         demo: bool,
         store_path: Option<PathBuf>,
         focus: Option<FocusMode>,
+        offset_min: i32,
     ) -> Self {
         let mut center = Center::default();
         let mut status: String;
@@ -99,6 +105,14 @@ impl App {
             status =
                 "Session only. Start with --store PATH to persist, --demo for sample data.".into();
         }
+        center.set_clock_from_unix(
+            if demo {
+                DEMO_NOW_UNIX
+            } else {
+                crabby_notifications::now_unix()
+            },
+            offset_min,
+        );
         if let Some(mode) = focus {
             center.focus = mode;
             if mode != FocusMode::Off {
@@ -151,6 +165,8 @@ impl App {
             collapsed_groups: std::collections::HashSet::new(),
             locale: Locale::En,
             store_mtime,
+            offset_min,
+            store_reload_failed: false,
         }
     }
 
@@ -162,7 +178,9 @@ impl App {
     }
 
     fn persist(&mut self) {
-        if self.demo {
+        if self.demo || self.store_reload_failed {
+            // Never clobber a shared store whose reload failed;
+            // tick retries the load first.
             return;
         }
         if let Some(path) = &self.store_path {
@@ -182,24 +200,31 @@ impl App {
         }
         // Shared-store merge: --serve-dbus and --post write the
         // same file; reload when it changes under us.
-        if let Some(path) = &self.store_path {
+        if let Some(path) = &self.store_path.clone() {
             let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             if mtime.is_some() && mtime != self.store_mtime {
-                if self.store_mtime.is_some() {
-                    if let Ok(loaded) = crabby_notifications::load(path) {
+                match crabby_notifications::load(path) {
+                    Ok(loaded) => {
                         self.center = loaded;
                         self.status = "Reloaded shared notification store.".into();
+                        self.store_reload_failed = false;
+                        // Only a successful load advances the
+                        // mtime; a failure retries next tick
+                        // instead of silently dropping the update.
+                        self.store_mtime = mtime;
+                    }
+                    Err(e) => {
+                        self.store_reload_failed = true;
+                        self.status = format!("Shared store reload failed ({e}); will retry.");
                     }
                 }
-                self.store_mtime = mtime;
             }
         }
         let now = self.now();
-        // Weekday + minute-of-day for quiet hours/schedules.
-        // Offset 0 (UTC) until the suite shares a local-offset
-        // helper; labelled in UI. set_clock_from_unix takes
-        // the real offset once one exists.
-        self.center.set_clock_from_unix(now, 0);
+        // Weekday + minute-of-day for quiet hours/schedules at
+        // the discovered/explicit local offset (fixed offset,
+        // no DST database).
+        self.center.set_clock_from_unix(now, self.offset_min);
         let expired = self.center.expire_due(now);
         let woken = self.center.wake_due(now);
         if expired > 0 || !woken.is_empty() {
@@ -1926,6 +1951,7 @@ struct Args {
     post: Option<PostArgs>,
     summary: bool,
     dump_a11y: bool,
+    offset_min: Option<i32>,
 }
 
 #[derive(Default)]
@@ -1939,7 +1965,7 @@ struct PostArgs {
     category: Option<String>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         serve_dbus: false,
         theme: None,
@@ -1954,6 +1980,7 @@ fn parse_args() -> Result<Args, String> {
         post: None,
         summary: false,
         dump_a11y: false,
+        offset_min: None,
     };
     // Bounded argv: count and per-argument length caps, and
     // error messages never echo a hostile value wholesale.
@@ -1965,11 +1992,25 @@ fn parse_args() -> Result<Args, String> {
             format!("{capped:?}")
         }
     }
-    let mut it = std::env::args().skip(1);
-    let mut seen = 0usize;
+    fn flag(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {}", echo(v))),
+            None => Ok(()),
+        }
+    }
+    fn dup(seen: bool, name: &str) -> Result<(), String> {
+        if seen {
+            Err(format!("{name} given more than once"))
+        } else {
+            Ok(())
+        }
+    }
+    let mut seen_post_fields: Vec<&'static str> = Vec::new();
+    let mut count = 0usize;
+    let mut it = args.into_iter().peekable();
     while let Some(arg) = it.next() {
-        seen += 1;
-        if seen > 64 {
+        count += 1;
+        if count > 64 {
             return Err("too many arguments (try --help)".into());
         }
         if arg.len() > 16_384 {
@@ -1979,34 +2020,87 @@ fn parse_args() -> Result<Args, String> {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
-                    .and_then(|v| {
-                        if v.len() > 16_384 {
-                            Err(format!("{name} value too long"))
-                        } else {
-                            Ok(v)
-                        }
-                    })
+        let value = |it: &mut std::iter::Peekable<std::vec::IntoIter<String>>,
+                     name: &str,
+                     neg: bool|
+         -> Result<String, String> {
+            let v = match &inline {
+                Some(v) => v.clone(),
+                None => match it.peek() {
+                    Some(n)
+                        if !n.starts_with('-')
+                            || n.as_str() == "-"
+                            || (neg
+                                && n.len() > 1
+                                && n[1..].chars().all(|c| c.is_ascii_digit())) =>
+                    {
+                        it.next().unwrap()
+                    }
+                    _ => return Err(format!("{name} needs a value")),
+                },
             };
+            if v.is_empty() {
+                return Err(format!("{name} needs a non-empty value"));
+            }
+            if v.len() > 16_384 {
+                return Err(format!("{name} value too long"));
+            }
+            Ok(v)
+        };
+        // Post sub-fields: each at most once.
+        macro_rules! post_field {
+            ($name:literal) => {{
+                dup(seen_post_fields.contains(&$name), $name)?;
+                seen_post_fields.push($name);
+                value(&mut it, $name, false)?
+            }};
+        }
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--serve-dbus" => a.serve_dbus = true,
-            "--demo" => a.demo = true,
+            "--help" | "-h" => {
+                flag(&inline, "--help")?;
+                dup(a.help, "--help")?;
+                a.help = true;
+            }
+            "--serve-dbus" => {
+                flag(&inline, "--serve-dbus")?;
+                dup(a.serve_dbus, "--serve-dbus")?;
+                a.serve_dbus = true;
+            }
+            "--demo" => {
+                flag(&inline, "--demo")?;
+                dup(a.demo, "--demo")?;
+                a.demo = true;
+            }
+            "--summary" => {
+                flag(&inline, "--summary")?;
+                dup(a.summary, "--summary")?;
+                a.summary = true;
+            }
+            "--dump-a11y" => {
+                flag(&inline, "--dump-a11y")?;
+                dup(a.dump_a11y, "--dump-a11y")?;
+                a.dump_a11y = true;
+            }
+            "--post" => {
+                flag(&inline, "--post")?;
+                dup(a.post.is_some(), "--post")?;
+                a.post = Some(PostArgs::default());
+            }
             "--theme" => {
-                let v = value(&mut it, "--theme")?;
+                dup(a.theme.is_some(), "--theme")?;
+                let v = value(&mut it, "--theme", false)?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {} (light|dark|glass)", echo(&v)))?,
                 );
             }
-            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--render" => {
+                dup(a.render.is_some(), "--render")?;
+                a.render = Some(value(&mut it, "--render", false)?);
+            }
             "--tab" => {
-                let v = value(&mut it, "--tab")?;
+                dup(a.tab.is_some(), "--tab")?;
+                let v = value(&mut it, "--tab", false)?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
                     "inbox" => 0,
                     "history" => 1,
@@ -2015,65 +2109,145 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(format!("unknown tab {}", echo(&v))),
                 });
             }
-            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--store" => {
+                dup(a.store.is_some(), "--store")?;
+                a.store = Some(PathBuf::from(value(&mut it, "--store", false)?));
+            }
             "--focus" => {
-                let v = value(&mut it, "--focus")?;
+                dup(a.focus.is_some(), "--focus")?;
+                let v = value(&mut it, "--focus", false)?;
                 a.focus = Some(
                     FocusMode::parse(&v)
                         .ok_or_else(|| format!("unknown focus {} (off|dnd|focus)", echo(&v)))?,
                 );
             }
             "--dialog" => {
-                let v = value(&mut it, "--dialog")?;
+                dup(a.dialog.is_some(), "--dialog")?;
+                let v = value(&mut it, "--dialog", false)?;
                 match v.to_ascii_lowercase().as_str() {
                     "details" | "clear" => a.dialog = Some(v.to_ascii_lowercase()),
                     _ => return Err(format!("unknown dialog {} (details|clear)", echo(&v))),
                 }
             }
             "--locale" => {
-                let v = value(&mut it, "--locale")?;
+                dup(a.locale.is_some(), "--locale")?;
+                let v = value(&mut it, "--locale", false)?;
                 a.locale = Some(
                     Locale::parse(&v)
                         .ok_or_else(|| format!("unknown locale {} (en|fr|de|es)", echo(&v)))?,
                 );
             }
-            "--summary" => a.summary = true,
-            "--dump-a11y" => a.dump_a11y = true,
-            "--post" => a.post = Some(PostArgs::default()),
+            "--offset-min" => {
+                dup(a.offset_min.is_some(), "--offset-min")?;
+                let v = value(&mut it, "--offset-min", true)?;
+                let n: i32 = v
+                    .parse()
+                    .map_err(|_| format!("--offset-min needs minutes, got {}", echo(&v)))?;
+                if !(-840..=840).contains(&n) {
+                    return Err(format!("--offset-min out of range -840..=840, got {n}"));
+                }
+                a.offset_min = Some(n);
+            }
             "--app-id" => {
-                let v = value(&mut it, "--app-id")?;
+                let v = post_field!("--app-id");
                 a.post.get_or_insert_with(PostArgs::default).app_id = v;
             }
             "--app-name" => {
-                let v = value(&mut it, "--app-name")?;
+                let v = post_field!("--app-name");
                 a.post.get_or_insert_with(PostArgs::default).app_name = Some(v);
             }
             "--title" => {
-                let v = value(&mut it, "--title")?;
+                let v = post_field!("--title");
                 a.post.get_or_insert_with(PostArgs::default).title = v;
             }
             "--body" => {
-                let v = value(&mut it, "--body")?;
+                let v = post_field!("--body");
                 a.post.get_or_insert_with(PostArgs::default).body = v;
             }
             "--urgency" => {
-                let v = value(&mut it, "--urgency")?;
+                let v = post_field!("--urgency");
                 a.post.get_or_insert_with(PostArgs::default).urgency = Some(
                     Urgency::parse(&v).ok_or_else(|| format!("unknown urgency {}", echo(&v)))?,
                 );
             }
             "--group" => {
-                let v = value(&mut it, "--group")?;
+                let v = post_field!("--group");
                 a.post.get_or_insert_with(PostArgs::default).group = Some(v);
             }
             "--category" => {
-                let v = value(&mut it, "--category")?;
+                let v = post_field!("--category");
                 a.post.get_or_insert_with(PostArgs::default).category = Some(v);
             }
             other => return Err(format!("unknown argument {} (try --help)", echo(other))),
         }
     }
+    if a.help && count > 1 {
+        return Err("--help cannot be combined with other arguments".into());
+    }
     Ok(a)
+}
+
+fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
 }
 
 const HELP: &str = "\
@@ -2112,6 +2286,10 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
   --summary        Print store counts (no bodies) and exit
   --dump-a11y      Print semantic accessibility tree and exit
   --locale <name>  Chrome locale en|fr|de|es (content untranslated)
+  --offset-min <n> Local UTC offset in minutes for quiet
+                   hours/focus schedules (default: env
+                   CRABBY_TZ_OFFSET_SECS, else system date,
+                   else UTC; fixed offset, no DST database)
   --help           This text
 
 GUI, --serve-dbus and --post share one store file (last writer
@@ -2121,7 +2299,7 @@ stubs with tested payload conversion; see the Platform tab.
 
 /// `--serve-dbus`: headless freedesktop notification server.
 #[cfg(unix)]
-fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
+fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
     use crabby_notifications::dbus_server::transport;
     let mut conn = match transport::connect_and_own() {
         Ok(conn) => conn,
@@ -2170,8 +2348,13 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
             }
         }
     });
-    let store = store.unwrap_or_else(crabby_notifications::default_store_path);
-    let center = match crabby_notifications::load(&store) {
+    let Some(store) = store.or_else(crabby_notifications::default_store_path) else {
+        eprintln!(
+            "crabby-notifications: no shared store path (set --store, CRABBY_NOTIFICATIONS_STORE, or an absolute XDG_DATA_HOME/HOME)"
+        );
+        return 1;
+    };
+    let mut center = match crabby_notifications::load(&store) {
         Ok(center) => center,
         Err(e) if store.exists() => {
             eprintln!("crabby-notifications: refusing to overwrite unreadable store: {e}");
@@ -2179,6 +2362,7 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
         }
         Err(_) => Center::default(),
     };
+    center.set_clock_from_unix(crabby_notifications::now_unix(), offset_min);
     let mut server = crabby_notifications::NotificationServer::new(center);
     let save_store = |server: &crabby_notifications::NotificationServer| {
         if let Some(parent) = store.parent() {
@@ -2232,6 +2416,7 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
             }
         }
         let now = crabby_notifications::now_unix();
+        server.center.set_clock_from_unix(now, offset_min);
         match transport::serve_once(
             &mut server,
             &mut conn,
@@ -2259,14 +2444,21 @@ fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
 }
 
 #[cfg(not(unix))]
-fn run_serve_dbus(store: Option<PathBuf>) -> i32 {
+fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
     eprintln!("crabby-notifications: --serve-dbus is Linux/Unix only");
     1
 }
 
 fn main() {
     platform::enable_dpi_awareness();
-    let args = match parse_args() {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-notifications: {e}");
@@ -2277,14 +2469,35 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    let offset_min = args
+        .offset_min
+        .unwrap_or_else(crabby_notifications::discover_offset_min);
     if args.serve_dbus {
-        std::process::exit(run_serve_dbus(args.store.clone()));
+        std::process::exit(run_serve_dbus(args.store.clone(), offset_min));
     }
-    let shared_store = args
+    // Explicit --store/env wins; otherwise the absolute-XDG
+    // default, or None (session-only GUI; --post/--summary
+    // then require --store rather than writing into the cwd).
+    let shared_store: Option<PathBuf> = args
         .store
         .clone()
-        .or_else(|| std::env::var_os("CRABBY_NOTIFICATIONS_STORE").map(PathBuf::from))
-        .unwrap_or_else(crabby_notifications::default_store_path);
+        .or_else(|| {
+            std::env::var_os("CRABBY_NOTIFICATIONS_STORE")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .or_else(crabby_notifications::default_store_path);
+    let require_store = |shared: &Option<PathBuf>| -> PathBuf {
+        match shared {
+            Some(p) => p.clone(),
+            None => {
+                eprintln!(
+                    "crabby-notifications: no shared store path (set --store, CRABBY_NOTIFICATIONS_STORE, or an absolute XDG_DATA_HOME/HOME)"
+                );
+                std::process::exit(2);
+            }
+        }
+    };
     if let Some(post) = &args.post {
         if post.app_id.is_empty() || post.title.is_empty() {
             eprintln!("crabby-notifications: --post needs --app-id and --title");
@@ -2305,10 +2518,11 @@ fn main() {
         if let Some(c) = &post.category {
             new = new.category(c);
         }
-        match crabby_notifications::post_to_store(
-            &shared_store,
+        match crabby_notifications::post_to_store_with_offset(
+            &require_store(&shared_store),
             new,
             crabby_notifications::now_unix(),
+            offset_min,
         ) {
             Ok(out) => {
                 println!(
@@ -2328,9 +2542,10 @@ fn main() {
         }
     }
     if args.summary {
-        match crabby_notifications::store_summary_line(
-            &shared_store,
+        match crabby_notifications::store_summary_line_with_offset(
+            &require_store(&shared_store),
             crabby_notifications::now_unix(),
+            offset_min,
         ) {
             Ok(line) => {
                 println!("{line}");
@@ -2343,6 +2558,7 @@ fn main() {
         }
     }
     if args.dump_a11y {
+        let shared_store = require_store(&shared_store);
         let center = match crabby_notifications::load(&shared_store) {
             Ok(center) => center,
             Err(e) if shared_store.exists() => {
@@ -2368,19 +2584,21 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_NOTIFICATIONS_RENDER").ok());
+    let render = args.render.clone().or_else(|| {
+        std::env::var("CRABBY_NOTIFICATIONS_RENDER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
     let demo = args.demo || render.is_some();
     // GUI shares the default store with --post/--serve-dbus
     // unless demo/render (seeded, never persisted).
-    let store = if demo {
-        None
+    let store = if demo { None } else { shared_store.clone() };
+    let app_offset = if demo && args.offset_min.is_none() {
+        -300
     } else {
-        Some(shared_store.clone())
+        offset_min
     };
-    let mut app = App::new(kind, demo, store, args.focus);
+    let mut app = App::new(kind, demo, store, args.focus, app_offset);
     if let Some(locale) = args.locale {
         app.locale = locale;
     }
@@ -2416,14 +2634,9 @@ fn main() {
         let mut fb = Framebuffer::new(w, h);
         draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
         let png = encode_png_argb(fb.pixels(), w, h);
-        if let Some(parent) = PathBuf::from(&path).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        if let Err(e) = std::fs::write(&path, png) {
-            eprintln!("crabby-notifications: could not write screenshot: {e}");
-            std::process::exit(1);
+        if let Err(e) = write_render_png(&path, &png) {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
         }
         println!("rendered {path} ({w}x{h})");
         return;
@@ -2527,7 +2740,7 @@ mod tests {
     use super::*;
 
     fn demo() -> App {
-        App::new(ThemeKind::Light, true, None, None)
+        App::new(ThemeKind::Light, true, None, None, -300)
     }
 
     #[test]
@@ -2586,5 +2799,89 @@ mod tests {
         assert_eq!(app.toast, toast);
         assert_eq!(app.center.items().len(), items);
         assert_eq!(app.center.focus, FocusMode::Off);
+    }
+
+    #[test]
+    fn strict_args_offset_utf8_render_guard() {
+        let p = |v: &[&str]| parse_args(v.iter().map(|s| s.to_string()).collect());
+        assert!(p(&["--offset-min", "-300"]).is_ok());
+        assert!(p(&["--post", "--app-id", "a", "--title", "t"]).is_ok());
+        for bad in [
+            vec!["--demo", "--demo"],
+            vec!["--summary=x"],
+            vec!["--post", "--post"],
+            vec!["--title", "a", "--title", "b"],
+            vec!["--store", "a", "--store", "b"],
+            vec!["--render", "--demo"],
+            vec!["--render="],
+            vec!["--offset-min", "9999"],
+            vec!["--help", "--demo"],
+            vec!["--bogus"],
+        ] {
+            assert!(p(&bad).is_err(), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(utf8_args([std::ffi::OsString::from_vec(vec![0xff])].into_iter()).is_err());
+            let base = std::env::temp_dir().join(format!(
+                "crabby-notifications-render-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("real")).unwrap();
+            std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"x").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"x").is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn shared_store_reload_retries_after_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-notifications-reload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        crabby_notifications::save(&Center::default(), &store).unwrap();
+        let mut app = App::new(ThemeKind::Light, false, Some(store.clone()), None, -300);
+        // External writer corrupts the store; reload fails and
+        // the mtime must NOT advance, so the next tick retries.
+        std::fs::write(&store, "not a store").unwrap();
+        app.store_mtime = None;
+        app.tick();
+        assert!(app.store_reload_failed);
+        assert_eq!(app.store_mtime, None, "failure must not consume the change");
+        // Persist must not clobber the unreadable store.
+        app.persist();
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "not a store");
+        // Writer repairs it with a marker notification; the
+        // retry reloads it.
+        let mut center = Center::default();
+        center
+            .post(
+                NewNotification::new("app", "App", "Marker", "body"),
+                crabby_notifications::now_unix(),
+            )
+            .unwrap();
+        crabby_notifications::save(&center, &store).unwrap();
+        app.tick();
+        assert!(!app.store_reload_failed);
+        assert!(app.store_mtime.is_some());
+        assert_eq!(app.center.items().len(), 1);
+        assert_eq!(app.center.items()[0].title, "Marker");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

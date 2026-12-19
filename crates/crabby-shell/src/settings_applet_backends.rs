@@ -137,6 +137,13 @@ fn refuse_symlinked_components(dir: &Path) -> Result<(), String> {
 /// is refused, never opened-and-blocked-on or followed.
 pub(crate) fn read_bounded_regular(path: &Path) -> Result<Option<String>, String> {
     use std::io::Read;
+    // A symlinked parent component redirects the read just
+    // as surely as a symlinked final component.
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            refuse_symlinked_components(parent)?;
+        }
+    }
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
             if md.file_type().is_symlink() {
@@ -222,16 +229,14 @@ pub(crate) fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
             ));
         }
     }
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}-{nonce}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+    // Temp name carries pid + a process-wide counter + a
+    // time nonce, and creation is create_new with retry on
+    // collision: a colliding temp belongs to another writer
+    // and is never deleted or truncated by us. Only a temp
+    // we created is ever removed, and only on our failure.
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let tmp = temp_path(dir, path);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -239,24 +244,84 @@ pub(crate) fn write_atomic_0600(path: &Path, text: &str) -> Result<(), String> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()
-    };
-    if let Err(e) = write_tmp(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("could not write {}: {e}", tmp.display()));
+        let mut f = match opts.open(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => return Err(format!("could not write {}: {e}", tmp.display())),
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            // Pin 0600 after open as well: mode() is masked
+            // by umask on some paths and ignored entirely
+            // where the platform does not honour it.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("could not write {}: {e}", tmp.display()));
+        }
+        drop(f);
+        return match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                // Fsync the parent so the rename itself is
+                // durable, not just the file contents.
+                #[cfg(unix)]
+                {
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(format!("could not rename onto {}: {e}", path.display()))
+            }
+        };
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("could not rename onto {}: {e}", path.display())
-    })
+    Err(format!(
+        "could not create a temp file beside {}: {}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+fn temp_path(dir: &Path, path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dir.join(format!(
+        ".{}.tmp-{}-{nonce}-{n}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ))
 }
 
 /// Guarded removal for stale generated files (scheduler units,
 /// empty fontconfig conf): only a plain regular file is removed;
 /// a symlink or anything else is left alone and reported.
 pub(crate) fn remove_regular(path: &Path) -> Result<bool, String> {
+    // Refuse through a symlinked parent: the file that
+    // would be removed is the victim at the end of the
+    // link, not a generated file of ours. A missing parent
+    // is fine (nothing to remove).
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && parent.exists() {
+            refuse_symlinked_components(parent)?;
+        }
+    }
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.is_file() && !md.file_type().is_symlink() => std::fs::remove_file(path)
             .map(|()| true)
@@ -300,8 +365,11 @@ fn default_text(module: &str) -> Option<String> {
 fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
     macro_rules! plain {
         ($t:ty) => {{
-            let s = <$t>::from_text(text);
-            (s.to_text(), 0)
+            // Counted parse: oversize is corrupt (Err), and
+            // skipped/corrupt lines are reported, never
+            // collapsed into clean defaults.
+            let (s, skipped) = <$t>::from_text_counted(text)?;
+            (s.to_text(), skipped)
         }};
     }
     macro_rules! counted {
@@ -339,16 +407,52 @@ pub fn state_file(roots: &BackendRoots, module: &str) -> PathBuf {
     roots.state_dir.join(format!("{module}.txt"))
 }
 
-/// Canonical backend state text, when a state file exists and
-/// parses. Missing/corrupt/hostile state reads as `None` (the
-/// panel falls back to model defaults + overrides; a corrupt
-/// file is never silently treated as authoritative).
-pub fn load_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
+/// Tri-state backend state load. The distinction matters:
+/// *missing* means "never configured" (defaults are the
+/// honest answer), while *corrupt* means a state file exists
+/// but cannot be trusted (hostile symlink/fifo, oversize,
+/// non-UTF-8, or a parser refusal). Collapsing corrupt into
+/// missing is how a damaged `family.txt` became "no profile,
+/// unrestricted" and a damaged `policy.txt` became
+/// "unconfigured, agent access allowed" — gates must match
+/// on this type and fail closed on `Corrupt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateLoad {
+    Missing,
+    Present {
+        canonical: String,
+        /// Lines the module parser dropped. Non-zero means
+        /// the file was only partially understood; safety
+        /// consumers must treat that as corrupt, and sync
+        /// refuses to overwrite it (see `sync_module`).
+        skipped: usize,
+    },
+    Corrupt(String),
+}
+
+pub fn load_state(roots: &BackendRoots, module: &str) -> StateLoad {
     if !has_backend(module) {
-        return None;
+        return StateLoad::Corrupt(format!("{module} has no applet backend"));
     }
-    let text = read_bounded_regular(&state_file(roots, module)).ok()??;
-    canonical_text(module, &text).ok().map(|(c, _)| c)
+    match read_bounded_regular(&state_file(roots, module)) {
+        Ok(None) => StateLoad::Missing,
+        Ok(Some(text)) => match canonical_text(module, &text) {
+            Ok((canonical, skipped)) => StateLoad::Present { canonical, skipped },
+            Err(reason) => StateLoad::Corrupt(reason),
+        },
+        Err(reason) => StateLoad::Corrupt(reason),
+    }
+}
+
+/// Canonical backend state text when present and parseable.
+/// Lossy convenience for display/overlay paths only: corrupt
+/// and missing both read as `None`. Anything making a
+/// safety decision must use [`load_state`] instead.
+pub fn load_state_text(roots: &BackendRoots, module: &str) -> Option<String> {
+    match load_state(roots, module) {
+        StateLoad::Present { canonical, .. } => Some(canonical),
+        StateLoad::Missing | StateLoad::Corrupt(_) => None,
+    }
 }
 
 /// Scalar `key=value` pairs from the canonical backend state,
@@ -361,6 +465,18 @@ pub fn state_scalars(roots: &BackendRoots, module: &str) -> Vec<(String, String)
         .filter_map(|line| line.split_once('='))
         .map(|(k, v)| (k.trim().to_string(), v.to_string()))
         .collect()
+}
+
+/// Explicit reset: remove a module's backend state file
+/// (guarded: plain regular file, no symlinked parent) so
+/// the next sync starts from defaults. This is the only
+/// sanctioned way past a corrupt state file — sync itself
+/// refuses to overwrite one.
+pub fn reset_module_state(roots: &BackendRoots, module: &str) -> Result<bool, String> {
+    if !has_backend(module) {
+        return Err(format!("{module} has no applet backend"));
+    }
+    remove_regular(&state_file(roots, module))
 }
 
 // ------------------------------------------------------------ sync
@@ -403,6 +519,22 @@ impl SyncReport {
 /// Merge confirmed overrides (native key -> stored value) into
 /// the module's backend state, validate through the module
 /// parser, persist atomically, and sync external consumers.
+///
+/// Integrity rules:
+/// * Corrupt existing state (unreadable, oversize, hostile
+///   symlink/fifo, parser refusal, or any skipped line) is
+///   never overwritten: sync fails and the file is preserved
+///   byte-for-byte. Recovery is the explicit
+///   [`reset_module_state`], then sync from defaults.
+/// * Override keys are deduped (last wins, duplicates noted).
+/// * Keys/values carrying control characters are refused as
+///   unmerged — CR/tab/etc. could forge extra state lines.
+///   The one documented allowance is tab inside a *value*
+///   (env/config values legitimately contain tabs and their
+///   parsers escape them); keys allow no controls at all.
+/// * `merged` counts only overrides whose value survives
+///   canonicalization (see `override_survives`), not merely
+///   keys that happen to exist in the canonical text.
 pub fn sync_module(
     roots: &BackendRoots,
     module: &str,
@@ -411,52 +543,90 @@ pub fn sync_module(
     if !has_backend(module) {
         return Err(format!("{module} has no applet backend"));
     }
-    let base = load_state_text(roots, module)
-        .or_else(|| default_text(module))
-        .ok_or_else(|| format!("{module} has no applet backend"))?;
-    let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
-    let mut merged_keys: Vec<String> = Vec::new();
+    let base = match load_state(roots, module) {
+        StateLoad::Missing => {
+            default_text(module).ok_or_else(|| format!("{module} has no applet backend"))?
+        }
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => canonical,
+        StateLoad::Present { skipped, .. } => {
+            return Err(format!(
+                "{module} backend state is partially corrupt ({skipped} line(s) the parser                  drops); refusing to overwrite it — reset the module state explicitly to recover"
+            ));
+        }
+        StateLoad::Corrupt(reason) => {
+            return Err(format!(
+                "{module} backend state is corrupt ({reason}); refusing to overwrite it —                  reset the module state explicitly to recover"
+            ));
+        }
+    };
+    // Dedupe override keys, last occurrence wins.
+    let mut deduped: Vec<(String, String)> = Vec::new();
+    let mut duplicates = 0usize;
     for (key, value) in overrides {
-        if key.contains('=') || key.contains('\n') || value.contains('\n') {
+        if let Some(slot) = deduped.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = value.clone();
+            duplicates += 1;
+        } else {
+            deduped.push((key.clone(), value.clone()));
+        }
+    }
+    let base_lines: Vec<String> = base.lines().map(str::to_string).collect();
+    let mut lines = base_lines.clone();
+    // (key, translated value) for overrides actually applied
+    // to the merged text; refused ones never enter it.
+    let mut applied: Vec<(String, String)> = Vec::new();
+    for (key, value) in &deduped {
+        if key.is_empty()
+            || key.contains('=')
+            || key.chars().any(|c| c.is_control())
+            || value.chars().any(|c| c.is_control() && c != '\t')
+        {
             continue;
         }
         let pos = lines
             .iter()
             .position(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()));
-        // Toggle overrides store on/off; model text stores
-        // true/false. Translate only when the existing line is
-        // a boolean line, never guess for other kinds.
-        let translated = match (pos, value.as_str()) {
-            (Some(i), "on") if lines[i].ends_with("=true") || lines[i].ends_with("=false") => {
-                "true".to_string()
-            }
-            (Some(i), "off") if lines[i].ends_with("=true") || lines[i].ends_with("=false") => {
-                "false".to_string()
-            }
-            _ => value.clone(),
-        };
+        let existing = pos.map(|i| lines[i].clone());
+        let translated = translate_override(key, value, existing.as_deref());
         match pos {
             Some(i) => lines[i] = format!("{key}={translated}"),
             None => lines.push(format!("{key}={translated}")),
         }
-        merged_keys.push(key.clone());
+        applied.push((key.clone(), translated));
     }
     let (canonical, skipped) = canonical_text(module, &lines.join("\n"))?;
-    let canonical_keys: Vec<&str> = canonical
-        .lines()
-        .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
-        .collect();
-    let merged = merged_keys
+    // Probes canonicalize per override; bound that work
+    // for pathological override sets (exact-match counting
+    // still applies beyond the cap).
+    let allow_probes = applied.len() <= 256;
+    let merged = applied
         .iter()
-        .filter(|k| canonical_keys.contains(&k.as_str()))
+        .filter(|(key, translated)| {
+            override_survives(
+                module,
+                &base_lines,
+                &canonical,
+                key,
+                translated,
+                allow_probes,
+            )
+        })
         .count();
     let mut report = SyncReport {
         state_file: state_file(roots, module),
         merged,
-        unmerged: overrides.len() - merged,
+        unmerged: deduped.len() - merged,
         skipped_lines: skipped,
         ..Default::default()
     };
+    if duplicates > 0 {
+        report
+            .notes
+            .push(format!("{duplicates} duplicate override key(s) ignored"));
+    }
     write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
     match module {
         "advanced" => sync_env(roots, &canonical, &mut report)?,
@@ -475,6 +645,82 @@ pub fn sync_module(
     Ok(report)
 }
 
+/// Translate a stored override value into model-text form:
+/// toggle on/off -> true/false when the existing line is
+/// boolean, and a percent-stepper value ("50%") -> the bare
+/// number ("50") when the existing line is numeric or the
+/// key is a `_pct` key. Anything else passes through and
+/// the parser decides.
+fn translate_override(key: &str, value: &str, existing_line: Option<&str>) -> String {
+    let existing_value = existing_line.and_then(|l| l.split_once('=').map(|(_, v)| v));
+    match (existing_value, value) {
+        (Some("true" | "false"), "on") => return "true".to_string(),
+        (Some("true" | "false"), "off") => return "false".to_string(),
+        _ => {}
+    }
+    if let Some(bare) = value.strip_suffix('%') {
+        let numeric_existing = existing_value.is_some_and(|v| v.trim().parse::<f64>().is_ok());
+        if (numeric_existing || key.ends_with("_pct")) && bare.trim().parse::<f64>().is_ok() {
+            return bare.trim().to_string();
+        }
+    }
+    value.to_string()
+}
+
+fn canonical_value<'a>(canonical: &'a str, key: &str) -> Option<&'a str> {
+    canonical
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v)
+}
+
+/// Whether one applied override's value survived
+/// canonicalization into `canonical`:
+///
+/// * exact key=value present in the canonical text, or
+/// * a single-override probe (base + just this override)
+///   canonicalizes with zero skipped lines, contains the
+///   key, and yields the same canonical value as the full
+///   merge — covering parser normalization/escaping/clamping
+///   of an accepted value.
+///
+/// A garbage value the parser drops fails both: it is absent
+/// or reverted in the full merge, and its probe either
+/// skips the line or disagrees with the merged value. (The
+/// old key-presence count claimed such overrides merged
+/// whenever the key existed with a default value.)
+fn override_survives(
+    module: &str,
+    base_lines: &[String],
+    canonical: &str,
+    key: &str,
+    translated: &str,
+    allow_probe: bool,
+) -> bool {
+    if canonical_value(canonical, key) == Some(translated) {
+        return true;
+    }
+    if !allow_probe {
+        return false;
+    }
+    let Some(merged_value) = canonical_value(canonical, key) else {
+        return false;
+    };
+    let mut probe_lines: Vec<String> = base_lines.to_vec();
+    match probe_lines
+        .iter()
+        .position(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key))
+    {
+        Some(i) => probe_lines[i] = format!("{key}={translated}"),
+        None => probe_lines.push(format!("{key}={translated}")),
+    }
+    match canonical_text(module, &probe_lines.join("\n")) {
+        Ok((probe, 0)) => canonical_value(&probe, key) == Some(merged_value),
+        _ => false,
+    }
+}
+
 // ------------------------------------------------------------ external syncs
 
 fn sync_env(roots: &BackendRoots, canonical: &str, report: &mut SyncReport) -> Result<(), String> {
@@ -485,10 +731,13 @@ fn sync_env(roots: &BackendRoots, canonical: &str, report: &mut SyncReport) -> R
     );
     let mut refused = 0usize;
     for v in &settings.set.user {
+        // environment.d is line-based and systemd expands
+        // it: any control character in name or value (tab
+        // included here — the merge-time tab allowance does
+        // not extend to this file) refuses the variable.
         if !settings_env::valid_name(&v.name)
-            || v.value.contains('\n')
-            || v.value.contains('\r')
-            || v.value.contains('\0')
+            || v.name.chars().any(|c| c.is_control())
+            || v.value.chars().any(|c| c.is_control())
         {
             refused += 1;
             continue;
@@ -534,10 +783,23 @@ fn sync_env(roots: &BackendRoots, canonical: &str, report: &mut SyncReport) -> R
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    // Covers both quote kinds and control characters
+    // (invalid in XML 1.0 even as character references, so
+    // they become U+FFFD rather than breaking the document
+    // or smuggling markup through a font family name).
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn sync_fonts(
@@ -590,19 +852,69 @@ fn sync_fonts(
     Ok(())
 }
 
-fn systemd_quote(arg: &str) -> String {
-    // systemd ExecStart: % is a specifier introducer; quote
-    // arguments containing whitespace or quotes.
-    let arg = arg.replace('%', "%%");
-    if arg.is_empty()
-        || arg
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
-    {
+/// Quote one ExecStart token. systemd splits ExecStart on
+/// whitespace, treats `;` as a command separator (oneshot
+/// units may chain commands), expands `$VAR`/`${VAR}` and
+/// `%` specifiers, and honours prefix characters
+/// (`-`, `+`, `!`, `@`, `:`) on the program token. Any
+/// token carrying whitespace, controls, or shell/systemd
+/// metacharacters (`; & | < > ( ) $ \` " ' # ~ * ? [ ] { }
+/// ! ^`) is double-quoted with `\\`, `"` escaped and `$`
+/// doubled (literal dollar); `%` is always doubled.
+/// `is_program` additionally quotes a leading prefix char.
+fn systemd_quote(arg: &str, is_program: bool) -> String {
+    let needs_quote = arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    ';' | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '$'
+                        | '`'
+                        | '"'
+                        | '\''
+                        | '#'
+                        | '~'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '!'
+                        | '^'
+                        | '\\'
+                )
+        })
+        || (is_program && arg.starts_with(['-', '+', '!', '@', ':']));
+    // Controls cannot appear in a unit file line at all;
+    // validated tasks never carry them, and quoting alone
+    // would not neutralise a raw newline.
+    let cleaned: String = arg
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let arg = cleaned.replace('%', "%%").replace('$', "$$");
+    if needs_quote {
         format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
         arg
     }
+}
+
+/// Unit `Description=` value: every control character (not
+/// just newline) becomes a space, so a task name cannot
+/// forge extra unit directives.
+fn unit_description(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn on_calendar(trigger: settings_scheduler::Trigger) -> Option<String> {
@@ -638,6 +950,8 @@ fn sync_scheduler(
         for task in settings.scheduler.tasks.iter().filter(|t| t.enabled) {
             if !settings_scheduler::valid_task_id(&task.id)
                 || !settings_scheduler::valid_program(&task.program)
+                || task.name.chars().any(|c| c.is_control())
+                || task.args.iter().any(|a| a.chars().any(|c| c.is_control()))
             {
                 report
                     .notes
@@ -645,16 +959,15 @@ fn sync_scheduler(
                 continue;
             }
             let base = format!("crabby-task-{}", task.id);
-            let exec = std::iter::once(task.program.as_str())
-                .chain(task.args.iter().map(String::as_str))
-                .map(systemd_quote)
+            let exec = std::iter::once(systemd_quote(&task.program, true))
+                .chain(task.args.iter().map(|a| systemd_quote(a, false)))
                 .collect::<Vec<_>>()
                 .join(" ");
             let service = format!(
                 "# Generated by CrabbyFiles Settings (Task Scheduler).\n\
                  [Unit]\nDescription=CrabbyFiles task: {}\n\n\
                  [Service]\nType=oneshot\nExecStart={exec}\n",
-                task.name.replace('\n', " ")
+                unit_description(&task.name)
             );
             let service_path = unit_dir.join(format!("{base}.service"));
             write_atomic_0600(&service_path, &service)?;
@@ -663,6 +976,9 @@ fn sync_scheduler(
             let timer_body = match task.trigger {
                 Trigger::AtLogon => None,
                 Trigger::AtBoot => Some("[Timer]\nOnBootSec=1min\n".to_string()),
+                // minutes==0 is invalid (validate() refuses
+                // it); never emit OnUnitActiveSec=0min.
+                Trigger::Interval { minutes: 0, .. } => None,
                 Trigger::Interval { minutes, .. } => Some(format!(
                     "[Timer]\nOnBootSec=1min\nOnUnitActiveSec={minutes}min\n"
                 )),
@@ -681,7 +997,7 @@ fn sync_scheduler(
                         "# Generated by CrabbyFiles Settings (Task Scheduler).\n\
                          [Unit]\nDescription=CrabbyFiles task timer: {}\n\n{body}\n\
                          [Install]\nWantedBy=timers.target\n",
-                        task.name.replace('\n', " ")
+                        unit_description(&task.name)
                     );
                     let timer_path = unit_dir.join(format!("{base}.timer"));
                     write_atomic_0600(&timer_path, &timer)?;
@@ -696,7 +1012,7 @@ fn sync_scheduler(
                          [Unit]\nDescription=CrabbyFiles task: {}\n\n\
                          [Service]\nType=oneshot\nExecStart={exec}\n\n\
                          [Install]\nWantedBy=default.target\n",
-                        task.name.replace('\n', " ")
+                        unit_description(&task.name)
                     );
                     let service_path = unit_dir.join(format!("{base}.service"));
                     write_atomic_0600(&service_path, &service)?;
@@ -708,10 +1024,23 @@ fn sync_scheduler(
     // the scheduler master switch off). Only our own naming
     // pattern, only plain regular files.
     if let Ok(entries) = std::fs::read_dir(&unit_dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
+        // Cap the scan: a hostile/huge unit dir must not
+        // turn stale-unit cleanup into unbounded work.
+        const MAX_UNIT_SCAN: usize = 1024;
+        let mut names: Vec<String> = Vec::new();
+        let mut truncated = false;
+        for entry in entries.flatten() {
+            if names.len() >= MAX_UNIT_SCAN {
+                truncated = true;
+                break;
+            }
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        if truncated {
+            report.notes.push(format!(
+                "stale-unit scan capped at {MAX_UNIT_SCAN} entries; some stale units may remain"
+            ));
+        }
         names.sort();
         for name in names {
             let ours = name.starts_with("crabby-task-")
@@ -940,5 +1269,241 @@ mod tests {
     extern "C" {
         #[link_name = "mkfifo"]
         fn libc_mkfifo(path: *const std::os::raw::c_char, mode: u32) -> i32;
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn roots(tag: &str) -> BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-appletbe-int-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    fn seed(r: &BackendRoots, module: &str, text: &str) {
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(state_file(r, module), text).unwrap();
+    }
+
+    #[test]
+    fn tri_state_missing_present_corrupt() {
+        let r = roots("tri");
+        assert_eq!(load_state(&r, "family"), StateLoad::Missing);
+        seed(&r, "family", "family.child=Kid:under-13:-:-:true:true::\n");
+        match load_state(&r, "family") {
+            StateLoad::Present { skipped, .. } => assert_eq!(skipped, 0),
+            other => panic!("expected Present, got {other:?}"),
+        }
+        // Partially corrupt: present with skipped > 0.
+        seed(&r, "family", "garbage line\n");
+        match load_state(&r, "family") {
+            StateLoad::Present { skipped, .. } => assert!(skipped >= 1),
+            other => panic!("expected Present+skipped, got {other:?}"),
+        }
+        // Oversize plain-module state is Corrupt, not defaults.
+        seed(
+            &r,
+            "optimize",
+            &"x".repeat(settings_optimize::MAX_TEXT_BYTES + 1),
+        );
+        assert!(matches!(load_state(&r, "optimize"), StateLoad::Corrupt(_)));
+        assert!(load_state_text(&r, "optimize").is_none());
+    }
+
+    #[test]
+    fn sync_refuses_to_overwrite_corrupt_state_until_reset() {
+        let r = roots("corrupt-sync");
+        seed(&r, "fonts", "fonts.show_hidden=banana\n");
+        let before = std::fs::read_to_string(state_file(&r, "fonts")).unwrap();
+        let err = sync_module(&r, "fonts", &[]).expect_err("corrupt state preserved");
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(state_file(&r, "fonts")).unwrap(),
+            before,
+            "file preserved byte-for-byte"
+        );
+        // Explicit reset is the recovery path.
+        assert!(reset_module_state(&r, "fonts").unwrap());
+        sync_module(&r, "fonts", &[]).expect("sync after reset");
+        // Oversize corrupt too.
+        seed(&r, "policy", &"x".repeat(200_000));
+        assert!(sync_module(&r, "policy", &[]).is_err());
+    }
+
+    #[test]
+    fn merged_counting_only_surviving_values() {
+        let r = roots("merged");
+        // Garbage bool: key exists in canonical with the
+        // default value, but the override did not survive.
+        let report = sync_module(
+            &r,
+            "fonts",
+            &[("fonts.show_hidden".into(), "banana".into())],
+        )
+        .unwrap();
+        assert_eq!(report.merged, 0);
+        assert_eq!(report.unmerged, 1);
+        // Percent stepper translates to the bare number.
+        let report = sync_module(
+            &r,
+            "optimize",
+            &[("optimize.defrag_min_fragmentation_pct".into(), "50%".into())],
+        )
+        .unwrap();
+        assert_eq!(report.merged, 1);
+        assert!(state_scalars(&r, "optimize")
+            .contains(&("optimize.defrag_min_fragmentation_pct".into(), "50".into())));
+        // Normalized numeric (leading zero) survives via probe.
+        let report = sync_module(
+            &r,
+            "optimize",
+            &[("optimize.defrag_min_fragmentation_pct".into(), "050".into())],
+        )
+        .unwrap();
+        assert_eq!(report.merged, 1);
+        // Duplicate keys deduped, last wins, noted.
+        let report = sync_module(
+            &r,
+            "fonts",
+            &[
+                ("fonts.show_hidden".into(), "off".into()),
+                ("fonts.show_hidden".into(), "on".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(report.merged, 1);
+        assert_eq!(report.unmerged, 0);
+        assert!(report.notes.iter().any(|n| n.contains("duplicate")));
+        assert!(state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "true".into())));
+    }
+
+    #[test]
+    fn control_chars_in_override_keys_values_refused_tab_value_allowed() {
+        let r = roots("controls");
+        let report = sync_module(
+            &r,
+            "advanced",
+            &[
+                ("user.BAD\r".into(), "on".into()),
+                ("user.OK".into(), "a\rb".into()),
+                ("user.OK".into(), "a\tb".into()),
+            ],
+        )
+        .unwrap();
+        // CR key is refused; the two OK values dedupe to
+        // the tab one (documented value allowance), merging.
+        assert_eq!(report.merged, 1);
+        assert_eq!(report.unmerged, 1);
+        let report = sync_module(
+            &r,
+            "fonts",
+            &[("fonts.preview".into(), "a\nfonts.show_hidden=true".into())],
+        )
+        .unwrap();
+        assert_eq!(report.merged, 0, "newline forgery refused");
+    }
+
+    #[test]
+    fn systemd_quote_metachars_and_description_controls() {
+        assert_eq!(systemd_quote("--quiet", false), "--quiet");
+        assert_eq!(systemd_quote("a;b", false), "\"a;b\"");
+        assert_eq!(systemd_quote("a&b|c", false), "\"a&b|c\"");
+        assert_eq!(systemd_quote("$HOME/x", false), "\"$$HOME/x\"");
+        assert_eq!(systemd_quote("a b", false), "\"a b\"");
+        assert_eq!(systemd_quote("100%", false), "100%%");
+        assert_eq!(systemd_quote("-evil", true), "\"-evil\"");
+        assert_eq!(systemd_quote("-evil", false), "-evil");
+        assert_eq!(systemd_quote("/usr/bin/ok", true), "/usr/bin/ok");
+        assert_eq!(unit_description("a\nb\rc\td\u{7}e"), "a b c d e");
+    }
+
+    #[test]
+    fn xml_escape_quotes_and_controls() {
+        assert_eq!(
+            xml_escape("A'B\"C<D>&E\u{1}F"),
+            "A&apos;B&quot;C&lt;D&gt;&amp;E\u{fffd}F"
+        );
+    }
+
+    #[test]
+    fn env_sync_refuses_control_values() {
+        let r = roots("envctl");
+        let mut s = settings_env::EnvSettings::default();
+        // Tab is allowed by the model but refused for
+        // environment.d.
+        s.set
+            .set(settings_env::Scope::User, "TABBED", "a\tb")
+            .unwrap();
+        s.set.set(settings_env::Scope::User, "PLAIN", "ok").unwrap();
+        seed(&r, "advanced", &s.to_text());
+        let report = sync_module(&r, "advanced", &[]).unwrap();
+        let conf =
+            std::fs::read_to_string(r.config_home.join("environment.d/50-crabby.conf")).unwrap();
+        assert!(conf.contains("PLAIN=ok"), "{conf}");
+        assert!(!conf.contains("TABBED"), "{conf}");
+        assert!(report.notes.iter().any(|n| n.contains("refused")));
+    }
+
+    #[test]
+    fn temp_paths_unique() {
+        let dir = Path::new("/tmp");
+        let target = Path::new("/tmp/state.txt");
+        assert_ne!(temp_path(dir, target), temp_path(dir, target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_regular_refuses_symlinked_parent_victim_intact() {
+        let r = roots("rmsymlink");
+        let victim_dir = r.config_home.join("victim");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::write(victim_dir.join("crabby-task-x.timer"), "keep").unwrap();
+        let unit_dir = r.config_home.join("systemd/user");
+        std::fs::create_dir_all(unit_dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, &unit_dir).unwrap();
+        let err = remove_regular(&unit_dir.join("crabby-task-x.timer"))
+            .expect_err("symlinked parent refused");
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(victim_dir.join("crabby-task-x.timer")).unwrap(),
+            "keep"
+        );
+        // Scheduler sync through the symlinked unit dir also
+        // leaves the victim alone (stale removal refused).
+        let report = sync_module(&r, "scheduler", &[]).unwrap();
+        assert!(victim_dir.join("crabby-task-x.timer").exists());
+        assert!(report.notes.iter().any(|n| n.contains("symlink")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_collision_does_not_delete_other_temp() {
+        // Pre-create a pile of plausible temp names is not
+        // feasible; instead verify a foreign temp-like file
+        // beside the target survives our write untouched and
+        // the target lands 0600.
+        let r = roots("tmpkeep");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        let foreign = r.state_dir.join(".fonts.txt.tmp-999-1-0");
+        std::fs::write(&foreign, "other writer").unwrap();
+        sync_module(&r, "fonts", &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "other writer");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(state_file(&r, "fonts"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

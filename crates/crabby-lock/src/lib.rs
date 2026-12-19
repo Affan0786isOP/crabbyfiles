@@ -34,8 +34,8 @@ pub use model::{
     PlaybackState, SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 pub use persist::{
-    IdleDecision, IdleTracker, LockInhibitor, LockPrefs, MAX_INHIBITORS, MAX_INHIBITOR_SECS,
-    WARN_BEFORE_LOCK_SECS,
+    default_path, default_path_from, IdleDecision, IdleTracker, LockInhibitor, LockPrefs,
+    MAX_INHIBITORS, MAX_INHIBITOR_SECS, WARN_BEFORE_LOCK_SECS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use shell::{
