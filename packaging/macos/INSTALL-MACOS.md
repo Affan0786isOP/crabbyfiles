@@ -2,8 +2,15 @@
 
 Pre-release build. Read the honest status first:
 
-- **Apple Silicon (arm64) only** in this zip; macOS 11 or newer.
-  There is no Intel/universal build yet.
+- **One architecture per zip; there is no universal build.**
+  The zip filename names the architecture it contains:
+  `crabbyfiles-macos-arm64.zip` is for Apple Silicon Macs,
+  `crabbyfiles-macos-x86_64.zip` is for Intel Macs (the suite
+  zips are `crabby-suite-macos-arm64.zip` /
+  `crabby-suite-macos-x86_64.zip`). Check the filename matches
+  your Mac before installing -- an arm64 build will not run on
+  an Intel Mac, and an x86_64 build on Apple Silicon needs
+  Rosetta. macOS 11 or newer.
 - **Not Developer ID signed and not notarized.** macOS Gatekeeper
   will warn, and may refuse a plain double-click. That is expected
   for now, not a sign the download is corrupt — but do verify the
@@ -22,11 +29,14 @@ Pre-release build. Read the honest status first:
    GitHub release:
 
    ```sh
-   shasum -a 256 crabbyfiles-macos-arm64.zip
+   shasum -a 256 crabbyfiles-macos-<arch>.zip
    ```
 
-   The hash must match the `crabbyfiles-macos-arm64.zip` line in
-   `SHA256SUMS.txt`. If it does not, delete the zip and re-download
+   (using the exact filename you downloaded, e.g.
+   `crabbyfiles-macos-arm64.zip` on Apple Silicon or
+   `crabbyfiles-macos-x86_64.zip` on Intel). The hash must match
+   that filename's line in `SHA256SUMS.txt`. If it does not,
+   delete the zip and re-download
    from https://github.com/crabbyfiles/crabbyfiles/releases — do
    not run it.
 2. Unzip and drag `CrabbyFiles.app` to `/Applications`.
@@ -49,7 +59,7 @@ To uninstall, delete the app; delete that folder too if you want
 your settings gone. License: MIT (see `LICENSE` in this zip and
 inside the app bundle).
 
-## Suite zip (`crabby-suite-macos-*.zip`)
+## Suite zip (`crabby-suite-macos-<arch>.zip`)
 
 The suite zip contains one `.app` bundle per Crabby suite app
 (CrabbyFiles core plus everyday apps and system tools; the

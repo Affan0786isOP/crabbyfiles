@@ -24,8 +24,10 @@ before submitting: see docs/PRIVACY_STORE.md).
 import os
 import stat
 import json
+import re
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 
@@ -70,11 +72,108 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 
 
+MAX_PNG_BYTES = 64 * 1024 * 1024
+
+
 def png_size(path):
-    data = read_head_bounded(Path(path), 24)
-    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+    """(width, height) of a structurally sound PNG, else None.
+
+    A 24-byte signature+dimensions header is not a PNG: walk the
+    chunk stream (bounded, regular files only), verify every
+    chunk CRC, require IHDR first (13 bytes), at least one IDAT,
+    and IEND exactly at EOF with nothing trailing. This still
+    does not decode pixels -- a CRC-valid but undecodable IDAT
+    passes -- but a truncated/header-only fake cannot.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
         return None
-    return struct.unpack(">II", data[16:24])
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        total = 0
+
+        def read_exact(count):
+            nonlocal total
+            chunks = []
+            while count:
+                chunk = os.read(fd, min(65536, count))
+                if not chunk:
+                    return None
+                chunks.append(chunk)
+                total += len(chunk)
+                count -= len(chunk)
+                if total > MAX_PNG_BYTES:
+                    return None
+            return b"".join(chunks)
+
+        if read_exact(8) != b"\x89PNG\r\n\x1a\n":
+            return None
+        size = None
+        seen_idat = False
+        first = True
+        while True:
+            header = read_exact(8)
+            if header is None:
+                return None
+            length, tag = struct.unpack(">I", header[:4])[0], header[4:]
+            if length > MAX_PNG_BYTES or not tag.isalpha():
+                return None
+            if first and (tag != b"IHDR" or length != 13):
+                return None
+            crc = zlib.crc32(tag)
+            remaining = length
+            ihdr = b""
+            while remaining:
+                chunk = read_exact(min(65536, remaining))
+                if chunk is None:
+                    return None
+                crc = zlib.crc32(chunk, crc)
+                if first:
+                    ihdr += chunk
+                remaining -= len(chunk)
+            stored = read_exact(4)
+            if stored is None or struct.unpack(">I", stored)[0] != \
+                    crc & 0xFFFFFFFF:
+                return None
+            if first:
+                size = struct.unpack(">II", ihdr[:8])
+                if size[0] == 0 or size[1] == 0:
+                    return None
+                first = False
+            elif tag == b"IDAT":
+                seen_idat = True
+            elif tag == b"IEND":
+                if length != 0 or not seen_idat:
+                    return None
+                # Nothing may trail IEND.
+                return size if os.read(fd, 1) == b"" else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _repo_path(repo, rel):
+    """Listing asset path contained in the repo, else None.
+
+    Absolute paths, ``..`` escapes, and symlinks resolving
+    outside the repo must not let an external PNG stand in for a
+    checked-in screenshot/icon (false submittable verdict).
+    """
+    if not isinstance(rel, str) or not rel:
+        return None
+    candidate = Path(rel)
+    if candidate.is_absolute():
+        return None
+    base = Path(repo).resolve()
+    resolved = (base / candidate).resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        return None
+    return resolved
 
 
 def validate(listing, repo=REPO):
@@ -84,11 +183,28 @@ def validate(listing, repo=REPO):
         if not cond:
             problems.append(msg)
 
+    if not isinstance(listing, dict):
+        return ["listing must be a JSON object"]
+    # Type-shape first: a string where a list belongs would
+    # otherwise iterate character by character and pass the
+    # count/length limits; a non-string where text belongs
+    # crashed with a traceback instead of a listed problem.
+    # Problem messages never echo field values (a listing that
+    # accidentally carries a secret must not print it).
     for field in ("app_name", "publisher_display_name", "category",
                   "privacy_url", "support_email", "short_description",
-                  "description", "features", "keywords",
-                  "screenshots", "icons"):
-        need(bool(listing.get(field)), f"missing/empty field: {field}")
+                  "description"):
+        need(isinstance(listing.get(field), str)
+             and bool(listing[field].strip()),
+             f"missing/empty/non-string field: {field}")
+    for field in ("features", "keywords", "screenshots"):
+        value = listing.get(field)
+        need(isinstance(value, list) and bool(value)
+             and all(isinstance(v, str) and v for v in value),
+             f"missing/empty/non-string-list field: {field}")
+    need(isinstance(listing.get("icons"), dict)
+         and bool(listing["icons"]),
+         "missing/empty/non-object field: icons")
     if problems:
         return problems
 
@@ -100,17 +216,23 @@ def validate(listing, repo=REPO):
     need(1 <= len(listing["features"]) <= 20,
          f"{len(listing['features'])} features (want 1..20)")
     for f in listing["features"]:
-        need(len(f) <= 200, f"feature over 200 chars: {f[:40]}...")
+        need(len(f) <= 200, "feature over 200 chars")
     need(len(listing["keywords"]) <= 7,
          f"{len(listing['keywords'])} keywords (max 7)")
     for k in listing["keywords"]:
-        need(len(k) <= 30, f"keyword over 30 chars: {k}")
+        need(len(k) <= 30, "keyword over 30 chars")
 
     for field in ("privacy_url", "support_url"):
         url = listing.get(field, "")
         if url:
-            need(url.startswith("https://"), f"{field} must be https: {url}")
-    need("@" in listing["support_email"], "support_email looks invalid")
+            need(isinstance(url, str)
+                 and re.fullmatch(
+                     r"https://[A-Za-z0-9.-]+(?::[0-9]+)?"
+                     r"(?:/[^\s]*)?", url) is not None,
+                 f"{field} must be an https URL with a host")
+    need(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",
+                      listing["support_email"]) is not None,
+         "support_email looks invalid")
 
     # Declarations must match docs/PRIVACY.md reality. Flipping
     # any of these requires updating the privacy docs first.
@@ -125,15 +247,24 @@ def validate(listing, repo=REPO):
     # sharing). internetClient is deliberately absent (offline,
     # no telemetry); adding any capability needs manifest + cert
     # notes justification first.
-    need(set(listing.get("capabilities", [])) ==
-         {"runFullTrust", "privateNetworkClientServer"},
-         f"capabilities {listing.get('capabilities')} != manifest set "
+    caps = listing.get("capabilities")
+    need(isinstance(caps, list)
+         and all(isinstance(c, str) for c in caps)
+         and len(caps) == len(set(caps))
+         and set(caps) == {"runFullTrust", "privateNetworkClientServer"},
+         "capabilities != manifest set "
          "runFullTrust + privateNetworkClientServer")
 
     shots = listing["screenshots"]
     need(1 <= len(shots) <= 10, f"{len(shots)} screenshots (want 1..10)")
+    need(len(shots) == len(set(shots)),
+         "screenshots contain duplicates")
     for shot in shots:
-        path = Path(repo) / shot
+        path = _repo_path(repo, shot)
+        if path is None:
+            problems.append(
+                f"screenshot path escapes the repo: {shot}")
+            continue
         if not path.is_file():
             problems.append(f"screenshot missing: {shot}")
             continue
@@ -147,13 +278,16 @@ def validate(listing, repo=REPO):
              "screenshots must be 1366x768..3840x2160 "
              "(recapture at a larger window size)")
 
-    logo = Path(repo) / listing["icons"].get("store_logo_300", "")
-    need(png_size(logo) == (300, 300) if logo.is_file() else False,
-         f"store logo must be an existing 300x300 PNG: {logo}")
-    icon = Path(repo) / listing["icons"].get("app_icon_512", "")
-    size = png_size(icon) if icon.is_file() else None
+    logo_rel = listing["icons"].get("store_logo_300", "")
+    logo = _repo_path(repo, logo_rel)
+    need(logo is not None and logo.is_file()
+         and png_size(logo) == (300, 300),
+         f"store logo must be an existing 300x300 PNG: {logo_rel}")
+    icon_rel = listing["icons"].get("app_icon_512", "")
+    icon = _repo_path(repo, icon_rel)
+    size = png_size(icon) if icon is not None and icon.is_file() else None
     need(size is not None and size[0] >= 512 and size[1] >= 512,
-         f"app icon must be an existing PNG >=512x512: {icon}")
+         f"app icon must be an existing PNG >=512x512: {icon_rel}")
     return problems
 
 
