@@ -145,6 +145,7 @@ pub mod leap14;
 pub mod leap15;
 pub mod leap16;
 pub mod leap17;
+pub mod leap18;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -427,4 +428,22 @@ pub use leap17::{
     MAX_MDP_STATES, MAX_MDP_TRANSITIONS, MAX_MDP_WORK, MAX_PERSISTENCE_BARS,
     MAX_PERSISTENCE_SIMPLICES, MAX_RIPS_DIM, MAX_RIPS_POINTS, MAX_SAT_CLAUSES, MAX_SAT_CLAUSE_LEN,
     MAX_SAT_LITERALS, MAX_SAT_MODELS, MAX_SAT_NODE_BUDGET, MAX_SAT_VARS, MAX_SAT_WORK,
+};
+
+pub use leap18::{
+    barycentric_coordinates, bfgs_minimize, bfgs_minimize_numeric, bivariate_normal_cdf,
+    brownian_bridge, brownian_motion_path, cheb_barycentric_eval, cheb_collocation_bvp,
+    cheb_differentiation_matrix, cheb_lobatto_grid, cir_path, circumcircle,
+    clenshaw_curtis_integrate, clenshaw_curtis_weights, clip_polygon_convex, delaunay_is_valid,
+    delaunay_triangulation, ear_clip_triangulation, finite_difference_gradient,
+    fourier_advection_evolve, fourier_exponential_filter, fourier_heat_evolve,
+    fourier_poisson_solve, fourier_spectral_derivative, fourier_wavenumbers, gbm_exact_path,
+    gbm_mean_variance, gev_fit_pwm, gpd_fit_pwm, hill_tail_index, ito_integral_approx,
+    lbfgs_minimize, levenberg_marquardt, ou_exact_path, ou_transition_moments, polygon_is_simple,
+    powell_minimize, sde_euler_maruyama, sde_milstein, sde_strong_convergence_gbm,
+    sde_terminal_ensemble, spectral_matvec, voronoi_cells, CollocationSolution, Copula, GevParams,
+    GpdParams, LevenbergResult, QuasiNewtonResult, SdeEnsemble, MAX_CHEB_ORDER, MAX_COORDINATE,
+    MAX_EVT_OBSERVATIONS, MAX_FOURIER_LEN, MAX_GEOM_POINTS, MAX_NLOPT_DIM, MAX_NLOPT_ITERATIONS,
+    MAX_OPT_WORK, MAX_POLYGON_VERTICES, MAX_SAMPLES, MAX_SDE_PATHS, MAX_SDE_STEPS, MAX_SDE_WORK,
+    MAX_VORONOI_POINTS,
 };
