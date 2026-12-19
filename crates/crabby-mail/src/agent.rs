@@ -2225,6 +2225,213 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// ManageSieve authentication plan (Leap-29, RFC 5804)
+    /// from a caller-supplied CAPABILITY/banner text and a
+    /// channel description (`tls`, `starttls_available`,
+    /// `plain_loopback`, `plain_remote`). Plan only: no
+    /// server is contacted, no credential is accepted,
+    /// stored, or logged; PLAIN/LOGIN are refused over
+    /// plaintext remote channels.
+    pub fn managesieve_plan(
+        &mut self,
+        capability_text: &str,
+        channel: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::sieve::ManageSieveCaps,
+            crate::managesieve_client::AuthPlan,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "managesieve_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let channel = match channel {
+            "tls" => crate::managesieve_client::ChannelSecurity::Tls,
+            "starttls_available" => crate::managesieve_client::ChannelSecurity::StartTlsAvailable,
+            "plain_loopback" => crate::managesieve_client::ChannelSecurity::PlainLoopback,
+            "plain_remote" => crate::managesieve_client::ChannelSecurity::PlainRemote,
+            other => {
+                let msg = format!(
+                    "unknown channel {other:?} (want tls|starttls_available|plain_loopback|plain_remote)"
+                );
+                self.log(
+                    now,
+                    "managesieve_plan",
+                    format!("refused: {msg}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(msg);
+            }
+        };
+        let caps = crate::sieve::parse_managesieve_capabilities(capability_text);
+        let plan =
+            crate::managesieve_client::plan_managesieve_auth(&caps, channel).map_err(|e| {
+                self.log(
+                    now,
+                    "managesieve_plan",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "managesieve_plan",
+            format!(
+                "ManageSieve {} planned over {} ({} step(s)); nothing contacted, no credential held",
+                plan.mechanism,
+                channel.as_str(),
+                plan.steps.len()
+            ),
+            true,
+            "read-only plan",
+        );
+        Ok((caps, plan))
+    }
+
+    /// Parse a caller-supplied ManageSieve reply (Leap-29):
+    /// capabilities, LISTSCRIPTS rows with the active badge,
+    /// and the final OK/NO/BYE classification. Read-only;
+    /// script bodies in literals are not returned.
+    pub fn managesieve_parse(
+        &mut self,
+        text: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::sieve::ManageSieveCaps,
+            Vec<crate::sieve::ManageSieveScriptInfo>,
+            Option<crate::sieve::ManageSieveResponse>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "managesieve_parse",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if text.len() > crate::managesieve_client::MAX_MANAGESIEVE_LITERAL_BYTES {
+            let msg = "ManageSieve reply exceeds the parse size cap".to_string();
+            self.log(
+                now,
+                "managesieve_parse",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let caps = crate::sieve::parse_managesieve_capabilities(text);
+        let scripts = crate::sieve::parse_managesieve_listscripts(text);
+        let response = text
+            .lines()
+            .rev()
+            .find_map(crate::sieve::parse_managesieve_response);
+        self.log(
+            now,
+            "managesieve_parse",
+            format!(
+                "ManageSieve reply parsed ({} script(s), {} SASL mechanism(s))",
+                scripts.len(),
+                caps.sasl.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok((caps, scripts, response))
+    }
+
+    /// Conversation grouping (Leap-29): flattened threaded
+    /// rows with depth and unread/flagged/attachment rollups
+    /// over one folder or the whole store, using the
+    /// persisted collapse state. Read-only; headers/metadata
+    /// only, never bodies.
+    pub fn thread_grouping(
+        &mut self,
+        folder_id: Option<&str>,
+        now: i64,
+    ) -> Result<crate::thread_view::ThreadView, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "thread_grouping",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let messages: Vec<&Message> = self
+            .store
+            .messages
+            .iter()
+            .filter(|m| folder_id.is_none_or(|f| m.folder_id == f))
+            .collect();
+        let view = crate::thread_view::build_thread_view(&messages, &self.store.conversation_view);
+        self.log(
+            now,
+            "thread_grouping",
+            view.summary.clone(),
+            true,
+            "read-only",
+        );
+        Ok(view)
+    }
+
+    /// Duplicate assessment (Leap-29): exact Message-ID and
+    /// near-duplicate (subject+sender+body hash) groups with
+    /// a keep recommendation. Assess-only: nothing is moved
+    /// or deleted by this verb; the GUI review dialog owns
+    /// the confirmed move-to-Trash plan.
+    pub fn duplicate_assess(
+        &mut self,
+        folder_id: Option<&str>,
+        now: i64,
+    ) -> Result<crate::duplicates::DuplicateReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "duplicate_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let messages: Vec<Message> = self
+            .store
+            .messages
+            .iter()
+            .filter(|m| folder_id.is_none_or(|f| m.folder_id == f))
+            .cloned()
+            .collect();
+        let report = crate::duplicates::detect_duplicates(&messages);
+        self.log(
+            now,
+            "duplicate_assess",
+            report.summary(),
+            true,
+            "read-only assessment; nothing deleted",
+        );
+        Ok(report)
+    }
+
     /// CardDAV configuration status (Leap-26). Status only:
     /// this facade holds no password and no transport, so
     /// live sync stays in the GUI Contacts dialog. The
@@ -2690,6 +2897,34 @@ impl AgentApi {
             info(
                 "smime_assess",
                 "Assess caller-supplied S/MIME CMS bytes (signature verification vs embedded certificates; chain not validated; encrypted data never decrypted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "managesieve_plan",
+                "Plan ManageSieve AUTHENTICATE (PLAIN/LOGIN) from caller-supplied capabilities and channel security; refused over plaintext remote; no credential accepted or server contacted",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "managesieve_parse",
+                "Parse a caller-supplied ManageSieve capability/LISTSCRIPTS/final-response reply (script bodies not returned)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "thread_grouping",
+                "Flattened conversation rows with depth and unread/flagged/attachment rollups for a folder or the whole store (metadata only)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "duplicate_assess",
+                "Assess exact and near-duplicate message groups with a keep recommendation (assess-only; nothing moved or deleted)",
                 p.can_read,
                 false,
                 read_reason.clone(),

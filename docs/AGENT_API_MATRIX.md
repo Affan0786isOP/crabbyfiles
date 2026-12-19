@@ -349,3 +349,22 @@ sensitive; nothing contacted or sent), and
 confirm, sensitive; feed fetching stays in the GUI).
 P1 registry catalog pin 325 -> 334 (measured: +3 Mail,
 +6 Calendar).
+
+## Update: ManageSieve/threading/duplicates + VTIMEZONE/conflicts/import (2026-12-19)
+
+Eight facade verbs joined the bus (Mail/Calendar
+Leap-29): `mail.managesieve_plan`, `mail.managesieve_parse`
+(reads, audited, sensitive; capability text in, auth plan /
+parsed inventory out, credentials never accepted, stored
+or logged, nothing contacted), `mail.thread_grouping`,
+`mail.duplicate_assess` (reads, audited, sensitive;
+counts/rollups only, duplicate assessment never deletes),
+`calendar.timezone_convert`, `calendar.vtimezone_generate`
+(readonly; no personal data), and
+`calendar.conflict_assess`, `calendar.import_classify`
+(reads, audited, sensitive; assess/plan only, applying a
+suggestion or an import choice stays in the GUI).
+P1 registry catalog pin 334 -> 342 (measured: +4 Mail,
++4 Calendar). Set equality still fails only on other
+lanes' unwired backup/store verbs; mail and calendar
+catalogs are fully registered.

@@ -162,7 +162,22 @@ pub use transition_planner::{
     TravelOverride, TravelSource, MAX_LOCATION_CHARS, MAX_PREP_MINUTES, MAX_TRANSITION_EVENTS,
     MAX_TRANSITION_GAP_MINUTES, MAX_TRAVEL_MINUTES, MAX_TRAVEL_MODE_CHARS, MAX_TRAVEL_OVERRIDES,
 };
+pub mod editor_conflicts;
+pub use editor_conflicts::{
+    assess_proposed, ConflictAssessment, ConflictHit, ProposedEvent, SlotSuggestion,
+    MAX_CONFLICT_SUGGESTIONS,
+};
+pub mod import_preview;
+pub use import_preview::{
+    apply_import, classify_import, ImportApplyReport, ImportChoice, ImportClass, ImportPreview,
+    ImportPreviewItem, MAX_IMPORT_PREVIEW_ITEMS,
+};
 pub mod tz;
+pub mod tz_generate;
+pub use tz_generate::{
+    generatable_zone_ids, generate_vtimezone, local_to_utc, utc_to_local, zone_label_at,
+    zone_offset_at_utc, REQUIRED_ZONES,
+};
 pub mod vavailability;
 pub use vavailability::{
     combined_free_spans, parse_vavailability, write_vavailability_ics, AvailabilityDoc,

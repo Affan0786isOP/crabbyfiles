@@ -274,3 +274,44 @@ owed (TESTING_BACKLOG Calendar section).
   `webcal_subscriptions` (sensitive read),
   `add_webcal_subscription` / `remove_webcal_subscription`
   (sensitive, always confirm; fetching stays in the GUI).
+
+## Leap-29: VTIMEZONE generation, conflicts, import dedupe (2026-12-19)
+
+- **VTIMEZONE generation + observance engine**
+  (`src/tz_generate.rs`): STANDARD/DAYLIGHT observances
+  are generated for UTC, America/New_York/Chicago/Denver/
+  Los_Angeles, Europe/London/Paris/Berlin, Asia/Kolkata/
+  Tokyo/Shanghai, Australia/Sydney and Pacific/Auckland
+  (current civil rules projected from 1970, like the
+  embedded table; no tz authority is fetched). Offset
+  lookup documents and makes selectable the wall-time
+  policies: a spring-forward gap shifts forward by
+  default, a fall-back overlap resolves to the earlier
+  instant by default. Local<->UTC conversion is wired to
+  the event editor timezone picker. Export now includes a
+  generated VTIMEZONE for non-UTC named zones; import
+  parses foreign observances and keeps them attached,
+  while a definition identical to the generated one
+  canonicalizes back to the named zone so round-trips are
+  stable. DST transitions are tested for 2024-2027.
+- **Conflict detection + reschedule suggestions**
+  (`src/editor_conflicts.rs`): overlap is assessed per
+  calendar and per attendee, with all-day events and
+  TRANSP:TRANSPARENT handled explicitly. The editor shows
+  a conflict banner; the suggestion engine proposes
+  ranked alternative slots that preserve duration, stay
+  inside working hours, honour free-busy data when
+  present, and say so honestly when no slot fits. The GUI
+  panel applies a chosen suggestion; the agent verb is
+  assess/plan only.
+- **Import dedupe + conflict resolution**
+  (`src/import_preview.rs`): an ICS import is previewed
+  and each item classified new, duplicate (same
+  UID+SEQUENCE), updated (higher SEQUENCE) or conflicting.
+  Per item the user chooses keep existing, replace, or
+  keep both (the incoming copy gets a new UID); bulk
+  choices apply to a whole class, and applying produces a
+  report summary. Nothing is silently overwritten.
+- **Agent facade**: `timezone_convert`,
+  `vtimezone_generate` (readonly), `conflict_assess`,
+  `import_classify` (sensitive reads, assess/plan only).

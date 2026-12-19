@@ -2122,7 +2122,7 @@ pub struct GeneratedSieve {
     pub unmapped: Vec<String>,
 }
 
-fn sieve_quote(s: &str) -> String {
+pub(crate) fn sieve_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -2327,6 +2327,12 @@ pub struct ManageSieveCaps {
     pub version: Option<String>,
     pub notify: Vec<String>,
     pub owner: Option<String>,
+    /// `MAXREDIRECTS` (RFC 5804 section 2.4): server cap on
+    /// redirect actions per script, when advertised.
+    pub max_redirects: Option<u32>,
+    /// `LANGUAGE` capability values (RFC 5804 section 2.4):
+    /// languages the server can use in response text.
+    pub language: Vec<String>,
 }
 
 fn unquote(s: &str) -> Option<String> {
@@ -2386,6 +2392,14 @@ pub fn parse_managesieve_capabilities(text: &str) -> ManageSieveCaps {
                     .collect()
             }
             "OWNER" => caps.owner = value,
+            "MAXREDIRECTS" => caps.max_redirects = value.and_then(|v| v.trim().parse::<u32>().ok()),
+            "LANGUAGE" => {
+                caps.language = value
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect()
+            }
             _ => {}
         }
     }

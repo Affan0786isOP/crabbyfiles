@@ -371,6 +371,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "tnef_inspect"
                 | "smime_assess"
                 | "carddav_status"
+                // Leap-29: server script names/owner, the
+                // conversation graph, and duplicate subjects/
+                // senders are personal metadata. (Bus returns
+                // counts/rollups for thread/duplicate verbs.)
+                | "managesieve_plan"
+                | "managesieve_parse"
+                | "thread_grouping"
+                | "duplicate_assess"
         ) | (
             "calendar",
             "get_event"
@@ -441,6 +449,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "webcal_subscriptions"
                 | "add_webcal_subscription"
                 | "remove_webcal_subscription"
+                // Leap-29: conflict titles/attendees and
+                // import titles/UIDs are schedule metadata.
+                // (Timezone conversion/generation name no
+                // personal data and stay readonly.)
+                | "conflict_assess"
+                | "import_classify"
         ) | (
             "notes",
             "read_note"
@@ -3561,6 +3575,21 @@ impl SemanticApp for MailApp {
                     ],
                 ),
                 verb("carddav_status", false, &[]),
+                // Leap-29 ManageSieve plan/parse, conversation
+                // grouping and duplicate assessment: all
+                // read-only; thread/duplicate bus replies are
+                // counts/rollups only.
+                verb(
+                    "managesieve_plan",
+                    false,
+                    &[
+                        ("capability_text", "string", true),
+                        ("channel", "string", true),
+                    ],
+                ),
+                verb("managesieve_parse", false, &[("text", "string", true)]),
+                verb("thread_grouping", false, &[("folder_id", "string", false)]),
+                verb("duplicate_assess", false, &[("folder_id", "string", false)]),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -5854,6 +5883,159 @@ impl SemanticApp for MailApp {
                     ),
                 ]))
             }
+            "managesieve_plan" => {
+                let (caps, plan) = self
+                    .api
+                    .managesieve_plan(
+                        arg_str(args, "capability_text")?,
+                        arg_str(args, "channel")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("mechanism", Json::s(&plan.mechanism)),
+                    (
+                        "steps",
+                        Json::Arr(
+                            plan.steps
+                                .iter()
+                                .map(|step| Json::s(step.as_str()))
+                                .collect(),
+                        ),
+                    ),
+                    ("notes", strs_json(&plan.notes)),
+                    ("sasl", strs_json(&caps.sasl)),
+                    ("sieve_capabilities", strs_json(&caps.sieve_capabilities)),
+                    ("starttls", Json::Bool(caps.starttls)),
+                    (
+                        "implementation",
+                        caps.implementation
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("plan only; no server contacted and no credential accepted, stored, or logged"),
+                    ),
+                ]))
+            }
+            "managesieve_parse" => {
+                let (caps, scripts, response) = self
+                    .api
+                    .managesieve_parse(arg_str(args, "text")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("sasl", strs_json(&caps.sasl)),
+                    ("sieve_capabilities", strs_json(&caps.sieve_capabilities)),
+                    ("starttls", Json::Bool(caps.starttls)),
+                    ("notify", strs_json(&caps.notify)),
+                    ("language", strs_json(&caps.language)),
+                    (
+                        "max_redirects",
+                        caps.max_redirects
+                            .map(|v| Json::Num(v as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "scripts",
+                        Json::Arr(
+                            scripts
+                                .iter()
+                                .map(|script| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&script.name)),
+                                        ("active", Json::Bool(script.active)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "response_code",
+                        response
+                            .as_ref()
+                            .and_then(|r| r.code.as_deref())
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("parsed locally; script bodies are not returned"),
+                    ),
+                ]))
+            }
+            "thread_grouping" => {
+                let view = self
+                    .api
+                    .thread_grouping(opt_str(args, "folder_id"), now)
+                    .map_err(classify)?;
+                // Counts/rollups only at the bus: no subjects,
+                // participants, or message ids.
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&view.summary)),
+                    ("thread_count", Json::Num(view.thread_count as f64)),
+                    ("message_count", Json::Num(view.message_count as f64)),
+                    (
+                        "placeholder_count",
+                        Json::Num(view.placeholder_count as f64),
+                    ),
+                    (
+                        "threads",
+                        Json::Arr(
+                            view.rows
+                                .iter()
+                                .filter(|row| row.is_thread_header)
+                                .map(|row| {
+                                    Json::obj(vec![
+                                        ("count", Json::Num(row.thread_count as f64)),
+                                        ("unread", Json::Num(row.unread as f64)),
+                                        ("flagged", Json::Num(row.flagged as f64)),
+                                        ("attachments", Json::Num(row.attachments as f64)),
+                                        ("latest_unix", Json::Num(row.latest_unix as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "duplicate_assess" => {
+                let report = self
+                    .api
+                    .duplicate_assess(opt_str(args, "folder_id"), now)
+                    .map_err(classify)?;
+                // Counts/kinds only at the bus: no subjects,
+                // senders, or message ids.
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&report.summary())),
+                    ("scanned", Json::Num(report.scanned as f64)),
+                    ("exact_groups", Json::Num(report.exact_groups as f64)),
+                    ("near_groups", Json::Num(report.near_groups as f64)),
+                    (
+                        "redundant_messages",
+                        Json::Num(report.redundant_messages as f64),
+                    ),
+                    ("truncated", Json::Bool(report.truncated)),
+                    (
+                        "groups",
+                        Json::Arr(
+                            report
+                                .groups
+                                .iter()
+                                .map(|group| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(group.kind.as_str())),
+                                        ("copies", Json::Num(group.members.len() as f64)),
+                                        ("rationale", Json::s(&group.rationale)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess-only; nothing moved or deleted")),
+                ]))
+            }
             "carddav_status" => {
                 let config = self.api.carddav_status(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
@@ -7082,6 +7264,36 @@ impl SemanticApp for CalendarApp {
                     "remove_webcal_subscription",
                     &[("calendar_id", "string", true)],
                 ),
+                // Leap-29 timezone conversion / VTIMEZONE
+                // generation (readonly), conflict assessment
+                // and import classification (sensitive reads;
+                // plan/classify only, nothing mutated).
+                verb(
+                    "timezone_convert",
+                    false,
+                    &[
+                        ("zone_id", "string", true),
+                        ("unix", "integer", true),
+                        ("direction", "string", true),
+                        ("gap_policy", "string", false),
+                        ("overlap_policy", "string", false),
+                    ],
+                ),
+                verb("vtimezone_generate", false, &[("zone_id", "string", true)]),
+                verb(
+                    "conflict_assess",
+                    false,
+                    &[
+                        ("calendar_id", "string", false),
+                        ("title", "string", false),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                        ("all_day", "boolean", false),
+                        ("busy", "boolean", false),
+                        ("attendees", "array", false),
+                    ],
+                ),
+                verb("import_classify", false, &[("ics_text", "string", true)]),
                 // Leap-26 tasks / journal / presence mutations.
                 verb("list_tasks", false, &[("at_unix", "integer", false)]),
                 verb(
@@ -8829,6 +9041,158 @@ impl SemanticApp for CalendarApp {
                     )]),
                     "webcal subscription removed",
                 )
+            }
+            "timezone_convert" => {
+                let (converted, label) = self
+                    .api
+                    .timezone_convert(
+                        arg_str(args, "zone_id")?,
+                        arg_i64(args, "unix")?,
+                        arg_str(args, "direction")?,
+                        opt_str(args, "gap_policy").unwrap_or_default(),
+                        opt_str(args, "overlap_policy").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    (
+                        "converted_unix",
+                        Json::Num(converted.epoch_seconds_as_utc() as f64),
+                    ),
+                    ("converted_iso", Json::s(&converted.iso())),
+                    ("label", Json::s(&label)),
+                    (
+                        "note",
+                        Json::s("embedded civil rules; no tz-authority fetch"),
+                    ),
+                ]))
+            }
+            "vtimezone_generate" => {
+                let text = self
+                    .api
+                    .vtimezone_generate(arg_str(args, "zone_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("vtimezone", Json::s(&text)),
+                    ("note", Json::s("current civil rules projected from 1970")),
+                ]))
+            }
+            "conflict_assess" => {
+                let attendees = if args.get("attendees").is_some() {
+                    str_arr(args, "attendees")?
+                } else {
+                    Vec::new()
+                };
+                let assessment = self
+                    .api
+                    .conflict_assess(
+                        opt_str(args, "calendar_id").unwrap_or_default(),
+                        opt_str(args, "title").unwrap_or_default(),
+                        arg_i64(args, "start_unix")?,
+                        arg_i64(args, "end_unix")?,
+                        opt_bool(args, "all_day", false),
+                        opt_bool(args, "busy", true),
+                        &attendees,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("banner", Json::s(&assessment.banner())),
+                    ("has_conflicts", Json::Bool(assessment.has_conflicts())),
+                    (
+                        "conflicts",
+                        Json::Arr(
+                            assessment
+                                .conflicts
+                                .iter()
+                                .map(|hit| {
+                                    Json::obj(vec![
+                                        ("title", Json::s(&hit.title)),
+                                        (
+                                            "start_unix",
+                                            Json::Num(hit.start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        (
+                                            "end_unix",
+                                            Json::Num(hit.end.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        ("overlap_minutes", Json::Num(hit.overlap_minutes as f64)),
+                                        ("all_day", Json::Bool(hit.all_day)),
+                                        ("tentative", Json::Bool(hit.tentative)),
+                                        ("shared_attendees", strs_json(&hit.shared_attendees)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "suggestions",
+                        Json::Arr(
+                            assessment
+                                .suggestions
+                                .iter()
+                                .map(|slot| {
+                                    Json::obj(vec![
+                                        (
+                                            "start_unix",
+                                            Json::Num(slot.start.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        (
+                                            "end_unix",
+                                            Json::Num(slot.end.epoch_seconds_as_utc() as f64),
+                                        ),
+                                        (
+                                            "displacement_minutes",
+                                            Json::Num(slot.displacement_minutes as f64),
+                                        ),
+                                        ("same_day", Json::Bool(slot.same_day)),
+                                        ("rationale", Json::s(&slot.rationale)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s(&assessment.note)),
+                ]))
+            }
+            "import_classify" => {
+                let preview = self
+                    .api
+                    .import_classify(arg_str(args, "ics_text")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&preview.summary())),
+                    ("new_count", Json::Num(preview.new_count as f64)),
+                    ("duplicate_count", Json::Num(preview.duplicate_count as f64)),
+                    ("updated_count", Json::Num(preview.updated_count as f64)),
+                    (
+                        "conflicting_count",
+                        Json::Num(preview.conflicting_count as f64),
+                    ),
+                    ("truncated", Json::Bool(preview.truncated)),
+                    (
+                        "items",
+                        Json::Arr(
+                            preview
+                                .items
+                                .iter()
+                                .map(|item| {
+                                    Json::obj(vec![
+                                        ("uid", Json::s(&item.uid)),
+                                        ("title", Json::s(&item.title)),
+                                        ("class", Json::s(item.class.as_str())),
+                                        ("choice", Json::s(item.choice.as_str())),
+                                        ("detail", Json::s(&item.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("classify only; applying stays in the GUI import preview"),
+                    ),
+                ]))
             }
             "presence_focus_audit" => {
                 let from = crabby_calendar::DateTime::from_epoch_seconds_utc(

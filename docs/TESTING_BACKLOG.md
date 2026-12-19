@@ -342,6 +342,25 @@ app, the testing still owed before the app can be called done.
       proof: scripted-transport/unit tests and
       Light/Dark/Glass screenshots only.
 
+- [ ] Mail/Calendar Leap-29 live proof: ManageSieve
+      against a real server (Dovecot/Cyrus: capability
+      variants, STARTTLS, AUTHENTICATE PLAIN/LOGIN,
+      PUTSCRIPT/CHECKSCRIPT refusals, quota HAVESPACE,
+      active-script semantics), conversation threading
+      against a real threaded mailbox (deep References
+      chains, missing parents, subject-only senders),
+      duplicate review on a real mailbox copy, VTIMEZONE
+      generation against a live tz authority and
+      Google/Apple/Outlook import of generated observances
+      (incl. southern-hemisphere zones), conflict
+      suggestions against real CalDAV free-busy, import
+      dedupe against real provider ICS exports, and the
+      Server Scripts / duplicates / threaded list /
+      conflict panel / import preview surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: scripted/unit tests and
+      Light/Dark/Glass screenshots only.
+
 ### Calendar (chief)
 
 - [ ] Mail/Calendar Leap-22 live proof: real Microsoft

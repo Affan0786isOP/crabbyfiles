@@ -322,7 +322,14 @@ fn every_facade_action_registered_exactly_once() {
     // above still fails only on other lanes' unwired
     // backup x9 / store x8 verbs; mail and calendar
     // catalogs are fully registered.
-    assert_eq!(actual.len(), 334);
+    // +8 Leap-29 facade verbs (mail managesieve_plan/parse,
+    // thread_grouping, duplicate_assess; calendar
+    // timezone_convert, vtimezone_generate, conflict_assess,
+    // import_classify; Mail/Calendar chief lane): measured
+    // 342. Set equality above still fails only on other
+    // lanes' unwired backup/store verbs; mail and calendar
+    // catalogs are fully registered.
+    assert_eq!(actual.len(), 342);
 }
 
 #[test]

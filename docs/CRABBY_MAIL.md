@@ -427,3 +427,43 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   (base64 part, summarised only), `smime_assess` (base64
   DER, optional detached content). All sensitive reads,
   audited with verdict/counts only.
+
+## Leap-29: ManageSieve, conversation threading, duplicates (2026-12-19)
+
+- **ManageSieve** (`src/managesieve_client.rs`, RFC 5804):
+  capability/banner parsing (SASL mechanisms, SIEVE
+  extensions, implementation, version, STARTTLS), an
+  AUTHENTICATE plan that only offers PLAIN/LOGIN over TLS
+  or loopback (credentials are session-only, never stored
+  or logged; LOGIN challenge prompts are classified, never
+  echoed), and builders + response parsers for
+  LISTSCRIPTS, GETSCRIPT, PUTSCRIPT, SETACTIVE,
+  DELETESCRIPT, RENAMESCRIPT, CHECKSCRIPT and HAVESPACE,
+  including literal framing, the NO/BYE error taxonomy,
+  script name/size validation, and active-script tracking.
+  The Server Scripts dialog (`src/leap29_gui.rs`) lists
+  scripts with an active badge, supports view/edit,
+  activate/deactivate-all, two-click delete, and a check
+  result line; when no server session exists it says so
+  plainly instead of implying a connection. No live
+  ManageSieve server proof is claimed (TESTING_BACKLOG).
+- **Conversation threading** (`src/thread_view.rs`, JWZ):
+  the References/In-Reply-To graph is built with
+  missing-parent placeholder nodes, cycles broken
+  deterministically, and subject-based grouping used only
+  when a message carries no threading headers. Threads
+  flatten with depth and roll up unread, flagged and
+  attachment counts; collapse/expand persists in the
+  store. The message list gains a conversation toggle,
+  threaded rows with message-count badges, and a thread
+  summary header.
+- **Duplicates** (`src/duplicates.rs`): exact Message-ID
+  groups plus near-duplicates by normalized
+  subject/sender/body hash, each group carrying a keep
+  recommendation (the most complete copy). Nothing is
+  ever auto-deleted: the review dialog lets the user pick
+  the keeper per group and only a confirmed plan moves
+  the rest to Trash. The agent verb is assess-only.
+- **Agent facade**: `managesieve_plan`, `managesieve_parse`,
+  `thread_grouping`, `duplicate_assess` (sensitive reads;
+  thread/duplicate replies carry counts/rollups only).

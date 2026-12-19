@@ -8,6 +8,47 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-29, chief)
+
+- Mail: ManageSieve RFC 5804 client
+  (`src/managesieve_client.rs`: capability/banner parsing,
+  AUTHENTICATE planning with PLAIN/LOGIN refused off
+  TLS/loopback and session-only credentials,
+  LISTSCRIPTS/GETSCRIPT/PUTSCRIPT/SETACTIVE/DELETESCRIPT/
+  RENAMESCRIPT/CHECKSCRIPT/HAVESPACE builders + parsers
+  incl. literals, NO/BYE taxonomy, name/size validation,
+  active tracking) with a Server Scripts dialog (active
+  badge, view/edit, activate/deactivate, two-click delete,
+  check result, honest not-connected states); JWZ
+  conversation threading (`src/thread_view.rs`: References/
+  In-Reply-To graph, missing-parent placeholders, cycle
+  breaking, subject fallback only without headers, depth
+  flattening, unread/flagged/attachment rollups, persisted
+  collapse) with conversation toggle, threaded rows, count
+  badges and a thread summary header; duplicate detection
+  (`src/duplicates.rs`: exact Message-ID + near-duplicate
+  normalized subject/sender/body hash, keep recommendation,
+  never auto-delete) with a review dialog and confirmed
+  move-to-trash plan. Calendar: VTIMEZONE generation +
+  observance engine (`src/tz_generate.rs`: required zone
+  set UTC/Americas/Europe/Asia/Sydney/Auckland, selectable
+  DST gap/overlap policies, editor timezone picker
+  conversion, export VTIMEZONE for non-UTC, foreign
+  observance import with canonicalization of generated
+  definitions, 2024-2027 transition tests); conflict
+  detection + reschedule suggestions
+  (`src/editor_conflicts.rs`: per-calendar/attendee overlap,
+  all-day/TRANSP, working-hours-aware ranked suggestions,
+  editor banner + apply panel); import dedupe/conflict
+  resolution (`src/import_preview.rs`: new/duplicate/
+  updated/conflicting classification by UID+SEQUENCE,
+  per-item keep/replace/keep-both, bulk choices, report,
+  preview dialog, never silent overwrite). Eight agent
+  verbs (Mail 4, Calendar 4; sensitive where personal;
+  P1 pin 334 -> 342). Still open: live ManageSieve server,
+  real threaded mailbox, live tz authority, real CalDAV
+  conflicts, plus real-desktop proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-28, chief)
 
 - Mail: TNEF (`winmail.dat`, MS-OXTNEF) decoding

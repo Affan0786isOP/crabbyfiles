@@ -143,6 +143,25 @@ pub use sieve::{
     VacationLedger, VacationReplyDraft, VacationSuppression, VacationTriggerReport,
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
+pub mod thread_view;
+pub use thread_view::{
+    build_thread_view, build_thread_view_from_plan, ConversationViewState, ThreadRow, ThreadView,
+};
+pub mod duplicates;
+pub use duplicates::{
+    detect_duplicates, normalized_body_hash, DuplicateGroup as DuplicateMessageGroup,
+    DuplicateKind, DuplicateMember, DuplicateReport, DuplicateReviewState, DuplicateTrashPlan,
+    MAX_DUPLICATE_GROUPS, MAX_DUPLICATE_SCAN,
+};
+pub mod managesieve_client;
+pub use managesieve_client::{
+    check_script_local, classify_managesieve_response, extract_literal,
+    login_challenge_is_username, managesieve_authenticate_login_command,
+    managesieve_havespace_command, managesieve_login_response, parse_literal_header,
+    plan_managesieve_auth, AuthPlan, AuthStep, ChannelSecurity, LiteralHeader,
+    ManageSieveErrorKind, ScriptCheck, ScriptInventory, ServerScriptsConnection,
+    ServerScriptsState, MAX_MANAGESIEVE_LITERAL_BYTES, MAX_SERVER_SCRIPTS,
+};
 pub mod trust_reporting;
 pub use trust_reporting::{
     mta_sts_mx_matches, mta_sts_policy_url, parse_bimi_record, parse_mta_sts_policy,
@@ -1917,6 +1936,11 @@ pub struct MailStore {
     /// CardDAV account config/state (never the password).
     pub address_book: AddressBook,
     pub carddav: Option<crate::carddav_sync::CardDavConfig>,
+    /// Leap-29 conversation-view preference (enabled +
+    /// collapsed thread roots), serialized by
+    /// [`ConversationViewState`]. Absent in older stores:
+    /// flat list.
+    pub conversation_view: ConversationViewState,
     next_id: u64,
 }
 
@@ -6047,6 +6071,10 @@ impl MailStore {
                 Json::Str(SavedSearch::list_to_text(&self.saved_searches)),
             ),
             (
+                "conversation_view".into(),
+                Json::Str(self.conversation_view.serialize()),
+            ),
+            (
                 "address_book".into(),
                 Json::Str(write_vcards(&self.address_book.contacts)),
             ),
@@ -6540,6 +6568,9 @@ impl MailStore {
             // searches rather than inventing some (the rest
             // of the mailbox still loads).
             store.saved_searches = SavedSearch::list_from_text(text).unwrap_or_default();
+        }
+        if let Some(text) = j.get("conversation_view").and_then(Json::as_str) {
+            store.conversation_view = ConversationViewState::deserialize(text);
         }
         if let Some(text) = j.get("address_book").and_then(Json::as_str) {
             let (contacts, _report) = parse_vcards(text);
@@ -7104,6 +7135,14 @@ pub enum ViewChoice {
     /// (Leap-28; render/demo seeds summaries, nothing
     /// contacted).
     Trust,
+    /// Server Scripts (ManageSieve) dialog (Leap-29;
+    /// render/demo seeds demo scripts, not connected).
+    Scripts,
+    /// Duplicate review dialog (Leap-29; render/demo seeds
+    /// duplicate copies in memory).
+    Duplicates,
+    /// Conversation (threaded) message list (Leap-29).
+    Threads,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7187,9 +7226,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "contacts" => ViewChoice::Contacts,
                     "delivery" => ViewChoice::Delivery,
                     "trust" => ViewChoice::Trust,
+                    "scripts" => ViewChoice::Scripts,
+                    "duplicates" => ViewChoice::Duplicates,
+                    "threads" => ViewChoice::Threads,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads)"
                     ))
                     }
                 };
@@ -7229,9 +7271,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "rules" => ViewChoice::Rules,
                     "contacts" => ViewChoice::Contacts,
                     "delivery" => ViewChoice::Delivery,
+                    "trust" => ViewChoice::Trust,
+                    "scripts" => ViewChoice::Scripts,
+                    "duplicates" => ViewChoice::Duplicates,
+                    "threads" => ViewChoice::Threads,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads)"
                     ))
                     }
                 };
@@ -7246,7 +7292,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

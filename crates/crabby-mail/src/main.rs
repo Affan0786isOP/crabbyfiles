@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -25,10 +25,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crabby_mail::*;
+
+mod leap29_gui;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
+use leap29_gui::*;
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
@@ -1010,6 +1013,10 @@ struct App {
     contacts: Option<ContactsState>,
     /// Leap-26 delivery center dialog, when open.
     delivery: Option<DeliveryState>,
+    /// Leap-29 Server Scripts (ManageSieve) dialog.
+    server_scripts: Option<ServerScriptsState>,
+    /// Leap-29 duplicate review dialog.
+    duplicates: Option<DuplicateReviewState>,
     /// Background CardDAV sync result: updated store +
     /// report (the password never comes back).
     carddav_rx: Option<
@@ -1156,6 +1163,8 @@ impl App {
             saved_search_delete_armed: None,
             contacts: None,
             delivery: None,
+            server_scripts: None,
+            duplicates: None,
             carddav_rx: None,
         }
     }
@@ -4604,13 +4613,13 @@ fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
         l.sidebar.width() - 28.0,
         34.0 + app.store.rules.len() as f32 * 24.0,
     );
-    (card.bottom() < l.sidebar.bottom() - 236.0).then_some(card)
+    (card.bottom() < l.sidebar.bottom() - 284.0).then_some(card)
 }
 
 fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
     let y = match rules_card_rect(app, l) {
         Some(card) => card.bottom() + 12.0,
-        None => l.sidebar.bottom() - 228.0,
+        None => l.sidebar.bottom() - 276.0,
     };
     Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 40.0)
 }
@@ -5157,6 +5166,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.delivery.is_some() {
         draw_delivery_dialog(app, text, &mut p, w, h);
     }
+    if app.server_scripts.is_some() {
+        draw_server_scripts_dialog(app, text, &mut p, w, h);
+    }
+    if app.duplicates.is_some() {
+        draw_duplicates_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -5668,6 +5683,9 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
 
+    // Leap-29: Server Scripts + Duplicates doors.
+    draw_leap29_doors(app, text, p, l);
+
     // Rules + queue summary pinned to the bottom of the
     // pane (one line since Leap-26 added the Contacts /
     // Delivery row above it).
@@ -5797,6 +5815,26 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
             12.5,
             if on { Color::WHITE } else { t.text_muted },
         );
+    }
+
+    // Leap-29 conversation-view toggle chip.
+    {
+        let r = thread_toggle_rect(l);
+        let on = app.store.conversation_view.enabled;
+        p.rounded_rect(r, 15.0, if on { NAVY } else { t.control });
+        p.border(r, 15.0, 1.0, if on { NAVY } else { t.border });
+        text.draw_center(
+            p,
+            &text.fit(app.t("threads"), 12.5, r.width() - 8.0),
+            r.center().x,
+            r.center().y + 4.5,
+            12.5,
+            if on { Color::WHITE } else { t.text_muted },
+        );
+    }
+    if app.store.conversation_view.enabled {
+        draw_threaded_list(app, text, p, l, now);
+        return;
     }
 
     // Thread sizes for badges.
@@ -11189,6 +11227,76 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         );
         return hits;
     }
+    if app.server_scripts.is_some() {
+        let card = scripts_card(w, h);
+        let count = app
+            .server_scripts
+            .as_ref()
+            .map(|state| state.inventory.scripts.len())
+            .unwrap_or(0);
+        let (rows, _editor, footer) = scripts_rects(card, count);
+        for (i, r) in rows.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("script-{i}"),
+                format!("Server script {}", i + 1),
+            );
+        }
+        for (i, r) in footer.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("scripts-btn-{i}"),
+                format!("Server scripts action {}", i + 1),
+            );
+        }
+        return hits;
+    }
+    if app.duplicates.is_some() {
+        let card = duplicates_card(w, h);
+        let (groups, members) = app
+            .duplicates
+            .as_ref()
+            .map(|state| {
+                (
+                    state.report.groups.len(),
+                    state
+                        .report
+                        .groups
+                        .get(state.selected_group)
+                        .map(|g| g.members.len())
+                        .unwrap_or(0),
+                )
+            })
+            .unwrap_or((0, 0));
+        let (group_rows, member_rows, footer) = duplicates_rects(card, groups, members);
+        for (i, r) in group_rows.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("duplicate-group-{i}"),
+                format!("Duplicate group {}", i + 1),
+            );
+        }
+        for (i, r) in member_rows.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("duplicate-copy-{i}"),
+                format!("Duplicate copy {}", i + 1),
+            );
+        }
+        for (i, r) in footer.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("duplicates-btn-{i}"),
+                format!("Duplicates action {}", i + 1),
+            );
+        }
+        return hits;
+    }
     if app.contacts.is_some() {
         let card = contacts_card(w, h);
         let visible = app.contacts_visible();
@@ -11459,6 +11567,26 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "delivery".into(),
         app.t("delivery").into(),
     );
+    btn(
+        &mut hits,
+        scripts_btn_rect(app, &l),
+        "server-scripts".into(),
+        app.t("server_scripts").into(),
+    );
+    btn(
+        &mut hits,
+        duplicates_btn_rect(app, &l),
+        "duplicates".into(),
+        app.t("duplicates_title").into(),
+    );
+    hits.push_semantic(
+        thread_toggle_rect(&l),
+        "conversation-view",
+        HitMeta::button(app.t("conversation_view"))
+            .role(Role::Tab)
+            .selected(app.store.conversation_view.enabled)
+            .group("filters"),
+    );
     if let Some(card) = rules_card_rect(app, &l) {
         for (i, rule) in app.store.rules.iter().enumerate() {
             let row = Rect::new(
@@ -11618,6 +11746,13 @@ impl App {
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
+
+    if click_server_scripts(app, pt, w, h) {
+        return;
+    }
+    if click_duplicates(app, pt, w, h) {
+        return;
+    }
 
     if app.contacts.is_some() {
         let card = contacts_card(w, h);
@@ -12449,6 +12584,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.open_delivery();
         return;
     }
+    if scripts_btn_rect(app, &l).contains(pt) {
+        app.open_server_scripts();
+        return;
+    }
+    if duplicates_btn_rect(app, &l).contains(pt) {
+        app.open_duplicates();
+        return;
+    }
+    if click_threaded(app, pt, &l) {
+        return;
+    }
     if let Some(card) = rules_card_rect(app, &l) {
         for i in 0..app.store.rules.len() {
             let row = Rect::new(
@@ -12574,7 +12720,17 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.contacts.is_some() {
+    if app.server_scripts.is_some() {
+        let filtered: String = s
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+            .collect();
+        if let Some(state) = &mut app.server_scripts {
+            let mut editor = state.editor.clone();
+            editor.push_str(&filtered);
+            state.edit(editor);
+        }
+    } else if app.contacts.is_some() {
         let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
         if let Some(state) = &mut app.contacts {
             state.field_mut().push_str(&filtered);
@@ -12666,7 +12822,13 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.contacts.is_some() {
+    if app.server_scripts.is_some() {
+        if let Some(state) = &mut app.server_scripts {
+            let mut editor = state.editor.clone();
+            editor.pop();
+            state.edit(editor);
+        }
+    } else if app.contacts.is_some() {
         if let Some(state) = &mut app.contacts {
             state.field_mut().pop();
             if state.field == 0 {
@@ -12945,6 +13107,16 @@ fn main() {
         }
         if args.view == ViewChoice::Trust {
             app.seed_demo_trust();
+        }
+        if args.view == ViewChoice::Scripts {
+            app.seed_demo_server_scripts();
+        }
+        if args.view == ViewChoice::Duplicates {
+            app.seed_demo_duplicates();
+        }
+        if args.view == ViewChoice::Threads {
+            app.store.conversation_view.enabled = true;
+            app.status = "Conversation view - threaded message list (screenshot demo)".into();
         }
         if args.view == ViewChoice::Invite {
             // Select the demo calendar invite so the RSVP card
@@ -13269,7 +13441,11 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.contacts.is_some() {
+                    if app.server_scripts.is_some() {
+                        app.server_scripts = None;
+                    } else if app.duplicates.is_some() {
+                        app.duplicates = None;
+                    } else if app.contacts.is_some() {
                         app.contacts = None;
                     } else if app.delivery.is_some() {
                         app.delivery = None;
@@ -13329,7 +13505,11 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.contacts.is_some() {
+                    if app.server_scripts.is_some() {
+                        handle_text(&mut app, "\n");
+                    } else if app.duplicates.is_some() {
+                        app.duplicates_apply();
+                    } else if app.contacts.is_some() {
                         app.contacts_save();
                     } else if app.delivery.is_some() {
                         app.delivery_open_message();

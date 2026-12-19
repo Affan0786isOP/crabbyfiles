@@ -53,6 +53,9 @@ use platform::{create_window, Event as WindowEvent, Key, Modifiers, MouseButton,
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
+mod leap29_gui;
+use leap29_gui::*;
+
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const NAVY_2: Color = Color::rgb(0x1e, 0x3a, 0x5f);
@@ -847,6 +850,7 @@ enum Dialog {
         occurrence_start: DateTime,
     },
     CalDav(CalDavForm),
+    ImportPreview(Box<ImportForm>),
 }
 
 /// Leap-24 timeline drag state (week/day). A press on a
@@ -2728,6 +2732,7 @@ impl App {
                 true
             }
             "calform:name" => matches!(self.dialog, Some(Dialog::Calendar(_))),
+            "import:path" => matches!(self.dialog, Some(Dialog::ImportPreview(_))),
             "subscriptions:name" | "subscriptions:url" => {
                 if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
                     form.field = if id == "subscriptions:name" { 0 } else { 1 };
@@ -3115,6 +3120,16 @@ impl App {
                     self.editing = true;
                 }
             }
+            "import:path" => {
+                if let Some(Dialog::ImportPreview(form)) = &mut self.dialog {
+                    form.path = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(2048)
+                        .collect();
+                    self.editing = true;
+                }
+            }
             "subscriptions:name" | "subscriptions:url" => {
                 if let Some(Dialog::Subscriptions(form)) = &mut self.dialog {
                     let clean: String = text
@@ -3406,6 +3421,27 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        if let Some(rest) = id.strip_prefix("import:row:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                if let Some(Dialog::ImportPreview(form)) = &mut self.dialog {
+                    form.selected = index;
+                    if let Some(preview) = &mut form.preview {
+                        if let Some(item) = preview.items.get_mut(index) {
+                            item.choice = item.choice.next();
+                        }
+                    }
+                }
+            }
+            self.editing = false;
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("form:conflict:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                self.apply_conflict_suggestion(index);
+            }
+            self.editing = false;
+            return;
+        }
         if let Some(rest) = id.strip_prefix("presence:weekday:") {
             if let Ok(index) = rest.parse::<usize>() {
                 self.presence_cycle_weekday(index);
@@ -4054,6 +4090,31 @@ impl App {
                 self.editing = true;
                 self.pending_focus = Some("subscriptions:url".into());
             }
+            "import-open" if self.dialog.is_none() => {
+                self.open_import_preview();
+            }
+            "import:path" => self.sync_edit_focus(id),
+            "import:preview" => self.import_preview_load(),
+            "import:bulk-keep" | "import:bulk-replace" | "import:bulk-both" => {
+                let choice = match id {
+                    "import:bulk-keep" => ImportChoice::KeepExisting,
+                    "import:bulk-replace" => ImportChoice::Replace,
+                    _ => ImportChoice::KeepBoth,
+                };
+                if let Some(Dialog::ImportPreview(form)) = &mut self.dialog {
+                    if let Some(preview) = &mut form.preview {
+                        preview.set_bulk_choice(None, choice);
+                        form.notice = preview.summary();
+                    }
+                }
+                self.editing = false;
+            }
+            "import:apply" => self.import_preview_apply(),
+            "import:close" => {
+                if matches!(self.dialog, Some(Dialog::ImportPreview(_))) {
+                    self.close_dialog();
+                }
+            }
             "subscriptions:name" | "subscriptions:url" => self.sync_edit_focus(id),
             "subscriptions:add" => self.subscriptions_add(),
             "subscriptions:refresh" => self.subscriptions_refresh_selected(),
@@ -4276,6 +4337,7 @@ struct Layout {
     prev_btn: Rect,
     next_btn: Rect,
     view_btns: [Rect; 5],
+    import_btn: Rect,
     new_btn: Rect,
     sidebar: Rect,
     main: Rect,
@@ -4298,6 +4360,7 @@ fn layout(w: f32, h: f32) -> Layout {
     let new_btn = Rect::new(w - pad - 132.0, bar_y, 132.0, 36.0);
     let view_w = 68.0 * 5.0;
     let vx = new_btn.x() - 12.0 - view_w;
+    let import_btn = Rect::new(vx - 92.0, bar_y, 80.0, 36.0);
     let view_btns = [
         Rect::new(vx, bar_y, 68.0, 36.0),
         Rect::new(vx + 68.0, bar_y, 68.0, 36.0),
@@ -4320,6 +4383,7 @@ fn layout(w: f32, h: f32) -> Layout {
         prev_btn,
         next_btn,
         view_btns,
+        import_btn,
         new_btn,
         sidebar,
         main,
@@ -4381,7 +4445,8 @@ fn search_results_rect(l: &Layout, count: usize) -> Rect {
 
 fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
     let (dw, dh) = match app.dialog {
-        Some(Dialog::New(_)) => (560.0, 740.0),
+        Some(Dialog::New(_)) => (560.0, 784.0),
+        Some(Dialog::ImportPreview(_)) => (720.0, 640.0),
         Some(Dialog::CalDav(_)) => (560.0, 584.0),
         Some(Dialog::Calendar(_)) => (480.0, 440.0),
         Some(Dialog::Sharing(_)) => (640.0, 680.0),
@@ -4878,7 +4943,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let period = app.period_title();
     text.draw(
         &mut p,
-        &text.fit(&period, 19.0, l.view_btns[0].x() - period_x - 10.0),
+        &text.fit(&period, 19.0, l.import_btn.x() - period_x - 10.0),
         period_x,
         l.today_btn.center().y + 7.0,
         19.0,
@@ -4888,6 +4953,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         .iter()
         .position(|v| *v == app.view)
         .unwrap_or(0);
+    button(
+        app,
+        text,
+        &mut p,
+        l.import_btn,
+        app.locale.import_btn,
+        false,
+    );
     segmented(
         app,
         text,
@@ -4991,6 +5064,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 .disabled(blocked),
             );
         }
+        app.hits.push_semantic(
+            l.import_btn,
+            "import-open",
+            HitMeta::button(app.locale.import_title)
+                .access_key('i')
+                .disabled(blocked),
+        );
         app.hits.push_semantic(
             l.new_btn,
             "new-event",
@@ -6674,7 +6754,7 @@ fn dialog_field_rects(r: Rect) -> Vec<Rect> {
     // 14 rows on the Event page (Reminders uses the first 7),
     // pitch fitted between the subtitle and the hint line.
     let top = r.y() + 78.0;
-    let pitch = ((r.bottom() - 92.0) - top) / 14.0;
+    let pitch = ((r.bottom() - 150.0) - top) / 14.0;
     (0..14)
         .map(|i| {
             Rect::new(
@@ -7400,12 +7480,17 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Some(Dialog::Tasks(_)) => app.locale.tasks_title,
             Some(Dialog::Journal(_)) => app.locale.journal_title,
             Some(Dialog::Subscriptions(_)) => app.locale.subscriptions_title,
+            Some(Dialog::ImportPreview(_)) => app.locale.import_title,
             None => app.locale.dialog_word,
         })
         .role(ui::Role::Dialog)
         .disabled(true),
     );
 
+    let conflict_assessment = match &app.dialog {
+        Some(Dialog::New(form)) if form.page == 0 => Some(app.form_conflicts(form)),
+        _ => None,
+    };
     match &app.dialog {
         Some(Dialog::New(form)) => {
             text.draw(
@@ -7579,7 +7664,10 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     ),
                     (
                         app.locale.timezone_label.into(),
-                        form.event_timezone.label(),
+                        zone_label_at(
+                            &form.event_timezone.id,
+                            DateTime::at(form.date, form.start_hour, form.start_minute),
+                        ),
                         "form:timezone",
                         false,
                     ),
@@ -7909,18 +7997,33 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     false,
                 )
             };
-            text.draw(
-                p,
-                &text.fit(&hint, 12.5, r.width() - 48.0),
-                r.x() + 24.0,
-                r.bottom() - 76.0,
-                12.5,
-                if hint_is_error {
-                    t.danger
-                } else {
-                    t.text_muted
-                },
-            );
+            if let Some(assessment) = &conflict_assessment {
+                draw_conflict_panel(
+                    &mut app.hits,
+                    app.theme,
+                    app.locale,
+                    app.hover,
+                    text,
+                    p,
+                    r,
+                    assessment,
+                    blocked,
+                );
+            }
+            if form.page == 1 {
+                text.draw(
+                    p,
+                    &text.fit(&hint, 12.5, r.width() - 48.0),
+                    r.x() + 24.0,
+                    r.bottom() - 76.0,
+                    12.5,
+                    if hint_is_error {
+                        t.danger
+                    } else {
+                        t.text_muted
+                    },
+                );
+            }
             button(app, text, p, cancel, app.locale.cancel, false);
             button(
                 app,
@@ -8868,6 +8971,21 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             button(app, text, p, primary, app.locale.close, true);
             let _ = cancel;
+        }
+        Some(Dialog::ImportPreview(form)) => {
+            draw_import_dialog(
+                &mut app.hits,
+                app.theme,
+                app.locale,
+                app.hover,
+                text,
+                p,
+                r,
+                form,
+                cancel,
+                primary,
+                blocked,
+            );
         }
         Some(Dialog::Subscriptions(form)) => {
             text.draw(
@@ -10410,6 +10528,8 @@ CRABBY_CAL_RENDER_STATE=a11y-focus renders keyboard focus;
 caldav-auth renders the CalDAV auth-mode dialog;
 graph-queue renders a Microsoft account with queued writes;
 drag renders a week timeline mid-drag;
+--dialog import renders the ICS import preview;
+--dialog conflict renders the editor conflict panel.
 detail-invite renders an event with attendees (Invite via
 Crabby Mail) for screenshots. Scheduling replies and
 invitations are handed to Crabby Mail (Scheduling replies
@@ -10951,6 +11071,30 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some("caldav") => app.open_caldav(),
         Some("subscriptions") => app.seed_demo_subscriptions(),
+        Some("import") => app.seed_demo_import_preview(),
+        Some("conflict") => {
+            // Screenshot QA: new-event form on a slot that
+            // overlaps the first timed demo event of the focus
+            // day, so the conflict banner + suggestions render.
+            let from = DateTime::midnight(app.focus);
+            let occ = app
+                .store
+                .occurrences_between(from, from.add_days(1))
+                .into_iter()
+                .find(|o| !o.all_day);
+            app.open_new_event();
+            if let (Some(occ), Some(Dialog::New(form))) = (occ, &mut app.dialog) {
+                form.title = "Planning session".into();
+                form.date = occ.start.date;
+                form.start_hour = occ.start.time.hour;
+                form.start_minute = occ.start.time.minute;
+                form.duration_minutes = 60;
+                form.all_day = false;
+                form.busy = true;
+                form.event_timezone = TimeZone::named("America/New_York");
+            }
+            app.status = "Conflict panel (screenshot demo)".into();
+        }
         Some("reminder") => {
             // Screenshot QA: surface the next upcoming reminder.
             let from = DateTime::midnight(app.focus);
@@ -11102,7 +11246,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some(other) => {
             return Err(format!(
-                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder|calendar|sharing|presence|tasks|journal)"
+                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder|calendar|sharing|presence|tasks|journal|subscriptions|import|conflict)"
             ))
         }
         None => {}
@@ -11583,6 +11727,10 @@ fn main() {
                     form.grantee
                         .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
                 }
+                Some(Dialog::ImportPreview(form)) => {
+                    form.path
+                        .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+                }
                 Some(Dialog::Subscriptions(form)) => {
                     let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
                     if form.field == 0 {
@@ -11695,6 +11843,9 @@ fn main() {
                     Some(Dialog::Detail { .. }) => {}
                     Some(Dialog::Sharing(form)) => {
                         form.grantee.pop();
+                    }
+                    Some(Dialog::ImportPreview(form)) => {
+                        form.path.pop();
                     }
                     Some(Dialog::Subscriptions(form)) => {
                         if form.field == 0 {
@@ -11821,6 +11972,8 @@ fn main() {
                         app.journal_add();
                     } else if matches!(app.dialog, Some(Dialog::Presence(_))) {
                         app.presence_add_ooo();
+                    } else if matches!(app.dialog, Some(Dialog::ImportPreview(_))) {
+                        app.import_preview_load();
                     } else if matches!(app.dialog, Some(Dialog::Subscriptions(_))) {
                         app.subscriptions_add();
                     } else if app.dialog.is_some() {

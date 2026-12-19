@@ -2192,6 +2192,249 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Timezone conversion (Leap-29): convert a UTC instant
+    /// to wall time in a named zone, or a wall time to UTC
+    /// under selectable DST gap/overlap policies (defaults:
+    /// gap shifts forward, overlap takes the earlier
+    /// instant). Embedded civil rules only; no tz-authority
+    /// fetch. Unknown zones are refused, never guessed.
+    pub fn timezone_convert(
+        &mut self,
+        zone_id: &str,
+        unix: i64,
+        direction: &str,
+        gap_policy: &str,
+        overlap_policy: &str,
+        now: i64,
+    ) -> Result<(DateTime, String), String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "timezone_convert",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let instant = DateTime::from_epoch_seconds_utc(unix);
+        let result = match direction {
+            "utc_to_local" => crate::tz_generate::utc_to_local(zone_id, instant)
+                .map(|(wall, off)| {
+                    (
+                        wall,
+                        format!(
+                            "{} ({}, UTC{:+03}:{:02})",
+                            zone_id,
+                            off.abbr,
+                            off.minutes / 60,
+                            off.minutes.abs() % 60
+                        ),
+                    )
+                })
+                .ok_or_else(|| format!("unknown timezone {zone_id:?}")),
+            "local_to_utc" => {
+                let gap = match gap_policy {
+                    "" | "shift_forward" => crate::datetime::GapPolicy::ShiftForward,
+                    "shift_backward" => crate::datetime::GapPolicy::ShiftBackward,
+                    "reject" => crate::datetime::GapPolicy::Reject,
+                    other => return Err(format!("unknown gap_policy {other:?}")),
+                };
+                let overlap = match overlap_policy {
+                    "" | "earlier" => crate::datetime::OverlapPolicy::Earlier,
+                    "later" => crate::datetime::OverlapPolicy::Later,
+                    "reject" => crate::datetime::OverlapPolicy::Reject,
+                    other => return Err(format!("unknown overlap_policy {other:?}")),
+                };
+                crate::tz_generate::local_to_utc(zone_id, instant, gap, overlap)
+                    .map(|utc| (utc, crate::tz_generate::zone_label_at(zone_id, instant)))
+                    .ok_or_else(|| {
+                        format!(
+                            "wall time in {zone_id:?} is in a DST gap/overlap rejected by policy, or the zone is unknown"
+                        )
+                    })
+            }
+            other => Err(format!(
+                "unknown direction {other:?} (want utc_to_local|local_to_utc)"
+            )),
+        };
+        let converted = result.map_err(|e| {
+            self.log(
+                now,
+                "timezone_convert",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "timezone_convert",
+            format!("converted instant in {zone_id} ({direction})"),
+            true,
+            "read-only",
+        );
+        Ok(converted)
+    }
+
+    /// Generate a VTIMEZONE component (Leap-29) for a
+    /// built-in zone: STANDARD/DAYLIGHT observances with
+    /// yearly RRULE onsets (RDATE for fixed zones), encoding
+    /// current civil rules projected from 1970. Unknown
+    /// zones are refused.
+    pub fn vtimezone_generate(&mut self, zone_id: &str, now: i64) -> Result<String, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "vtimezone_generate",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let definition = crate::tz_generate::generate_vtimezone(zone_id).ok_or_else(|| {
+            let msg = format!("no built-in VTIMEZONE definition for {zone_id:?}");
+            self.log(
+                now,
+                "vtimezone_generate",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        })?;
+        let text = crate::ics::write_vtimezone(&definition);
+        self.log(
+            now,
+            "vtimezone_generate",
+            format!(
+                "VTIMEZONE generated for {zone_id} ({} observance(s))",
+                definition.observances.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(text)
+    }
+
+    /// Conflict assessment (Leap-29): assess a proposed
+    /// interval against the store (all-day and TRANSP rules
+    /// applied) and rank next-free-slot suggestions with
+    /// duration preserved. Assess/plan only: nothing is
+    /// created, moved, or sent.
+    pub fn conflict_assess(
+        &mut self,
+        calendar_id: &str,
+        title: &str,
+        start_unix: i64,
+        end_unix: i64,
+        all_day: bool,
+        busy: bool,
+        attendees: &[String],
+        now: i64,
+    ) -> Result<crate::editor_conflicts::ConflictAssessment, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "conflict_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let proposed = crate::editor_conflicts::ProposedEvent {
+            exclude_event_id: None,
+            calendar_id: calendar_id.to_string(),
+            title: title.to_string(),
+            start: DateTime::from_epoch_seconds_utc(start_unix),
+            end: DateTime::from_epoch_seconds_utc(end_unix),
+            all_day,
+            busy,
+            attendees: attendees.to_vec(),
+        };
+        let assessment = crate::editor_conflicts::assess_proposed(
+            &self.store,
+            &proposed,
+            &[],
+            &ConflictPlannerConfig::default(),
+        );
+        self.log(
+            now,
+            "conflict_assess",
+            format!(
+                "{} conflict(s), {} suggestion(s); nothing changed",
+                assessment.conflicts.len(),
+                assessment.suggestions.len()
+            ),
+            true,
+            "read-only assessment",
+        );
+        Ok(assessment)
+    }
+
+    /// ICS import classification (Leap-29): classify
+    /// caller-supplied ICS components against the store as
+    /// new / duplicate / updated / conflicting with safe
+    /// default choices. Classify only: applying an import
+    /// stays in the GUI preview dialog, so nothing is ever
+    /// silently overwritten through this verb.
+    pub fn import_classify(
+        &mut self,
+        ics_text: &str,
+        now: i64,
+    ) -> Result<crate::import_preview::ImportPreview, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "import_classify",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if ics_text.len() > crate::ics::MAX_ICS_BYTES {
+            let msg = "ICS text exceeds the import size cap".to_string();
+            self.log(
+                now,
+                "import_classify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let target = self
+            .store
+            .calendars
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_else(|| "personal".into());
+        let parsed = parse_ics(ics_text, &target, "Imported", "#2563EB").map_err(|e| {
+            let msg = e.to_string();
+            self.log(
+                now,
+                "import_classify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        })?;
+        let preview = crate::import_preview::classify_import(&self.store, &parsed.events);
+        self.log(
+            now,
+            "import_classify",
+            preview.summary(),
+            true,
+            "read-only classification; nothing imported",
+        );
+        Ok(preview)
+    }
+
     /// Preview VAVAILABILITY documents from ICS text
     /// (Leap-15, RFC 7953): parse bounded, expand AVAILABLE
     /// periods (RRULE/EXDATE/RDATE) to merged free spans in
@@ -3104,6 +3347,34 @@ impl AgentApi {
                 p.can_control,
                 true,
                 control_reason.clone(),
+            ),
+            info(
+                "timezone_convert",
+                "Convert between UTC and a named zone's wall time with selectable DST gap/overlap policies (embedded rules; unknown zones refused)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "vtimezone_generate",
+                "Generate a VTIMEZONE component (STANDARD/DAYLIGHT observances, RRULE/RDATE onsets) for a built-in zone",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "conflict_assess",
+                "Assess a proposed interval for conflicts (all-day/TRANSP aware) with ranked next-free-slot suggestions; plan only, nothing changed",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "import_classify",
+                "Classify caller-supplied ICS as new/duplicate/updated/conflicting with safe default choices; classify only, applying stays in the GUI preview",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "list_tasks",
@@ -4291,7 +4562,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 62); // +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 66); // +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]

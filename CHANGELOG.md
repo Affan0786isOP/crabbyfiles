@@ -7,6 +7,53 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail ManageSieve/threading/duplicates; Calendar VTIMEZONE/conflicts/import dedupe (2026-12-19)
+- **ManageSieve client (RFC 5804)**: capability/banner
+  parsing, AUTHENTICATE planning (PLAIN/LOGIN only over
+  TLS or loopback, credentials session-only, never stored
+  or logged), LISTSCRIPTS/GETSCRIPT/PUTSCRIPT/SETACTIVE/
+  DELETESCRIPT/RENAMESCRIPT/CHECKSCRIPT/HAVESPACE command
+  builders + response parsers incl. literals, NO/BYE
+  taxonomy, name/size validation, active tracking. Server
+  Scripts dialog lists scripts with the active badge,
+  view/edit, activate/deactivate, two-click delete, check
+  result, and honest not-connected states. No live server
+  proof is claimed.
+- **Conversation threading (JWZ)**: References/In-Reply-To
+  graph with missing-parent placeholders, cycle breaking,
+  subject fallback only when headers are absent, flatten
+  with depth, unread/flagged/attachment rollups, and
+  persisted collapse/expand. Conversation toggle, threaded
+  rows with count badges, thread summary header.
+- **Duplicate detection**: exact Message-ID plus
+  near-duplicate (normalized subject/sender/body hash)
+  groups with a keep recommendation; never auto-deletes.
+  Review dialog with keep selection and a confirmed
+  move-to-trash plan; agent verb is assess-only.
+- **VTIMEZONE generation + observance engine**:
+  STANDARD/DAYLIGHT observances for UTC, America/New_York/
+  Chicago/Denver/Los_Angeles, Europe/London/Paris/Berlin,
+  Asia/Kolkata/Tokyo/Shanghai, Australia/Sydney and
+  Pacific/Auckland; offset lookup with documented,
+  selectable DST gap (shift forward) / overlap (earlier)
+  policies; local<->UTC conversion wired to the editor
+  timezone picker; export includes VTIMEZONE for non-UTC
+  named zones, import parses foreign observances (a
+  definition identical to the generated one canonicalizes
+  back to the named zone); DST transitions tested
+  2024-2027.
+- **Conflict detection + reschedule suggestions**: overlap
+  per calendar/attendee with all-day and TRANSP handling,
+  editor conflict banner, working-hours-aware suggestion
+  engine (duration preserved, free-busy honoured when
+  present, ranked, honest when none), GUI panel with
+  apply. Agent verb is assess/plan only.
+- **Import dedupe + conflict resolution**: ICS preview
+  classifying new/duplicate (UID+SEQUENCE)/updated/
+  conflicting, per-item keep existing/replace/keep both
+  (new UID), bulk choices, report summary, preview dialog.
+  Nothing is silently overwritten.
+
 ### Mail TNEF/DKIM/S-MIME; Calendar CalDAV scheduling/WebCal (2026-12-19)
 - **TNEF (winmail.dat) decoding**: `application/ms-tnef`
   parts expand at import into the real attachments and
