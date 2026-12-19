@@ -9,15 +9,24 @@ verified honestly without it, and fails on drift:
   exactly the three files winget expects (version, defaultLocale,
   installer), all agreeing on PackageIdentifier, PackageVersion and
   ManifestVersion, with DefaultLocale == PackageLocale;
-- InstallerType/Scope agree across sets (inno, user);
-- a draft-* set's version matches crates/app/Cargo.toml and its
-  InstallerUrl/InstallerSha256 stay REPLACE_WITH placeholders --
-  the draft installer asset does not exist yet, so a real-looking
-  URL or hash there would be a fake claim;
-- the top-level set's InstallerUrl is the https GitHub release URL
-  for its own version, and its InstallerSha256 is either the
-  REPLACE_WITH placeholder or a full 64-hex digest, never a
-  truncated/invented value.
+- InstallerType/Scope agree across sets (inno, user), every
+  installer entry declares Architecture: x64 and InstallModes
+  covering silent + silentWithProgress, and no set forces the
+  opt-in folderassoc task via InstallerSwitches.Custom;
+- every file in every set carries a DO NOT SUBMIT header and
+  REPLACE_WITH InstallerUrl/InstallerSha256 placeholders: no
+  setup.exe release asset exists yet (the top-level set is a
+  quarantined stale 0.1.3 draft, draft-*/ is the current
+  shape), so a real-looking URL or hash would be a fake claim.
+  Publishing a real asset means regenerating a set without the
+  header and updating this checker in the same change;
+- a draft-* set's version matches crates/app/Cargo.toml;
+- no YAML file repeats a mapping key (a duplicate key silently
+  shadows the first value in most parsers);
+- suite counts in the draft locale description and README
+  match packaging/suite-apps.tsv (apps/tools/extra), and
+  neither claims every program gets a Start Menu entry (the
+  headless nodisplay tools do not).
 
 Still owed before any winget submission: publish the release asset,
 fill the real URL/SHA256, and run `winget validate` on Windows.
@@ -76,6 +85,32 @@ def field(text, name):
     return m.group(1) if m else None
 
 
+def duplicate_keys(text):
+    """Mapping keys repeated at the same indent. A list item
+    (- Key:) starts a fresh mapping at its indent, so repeated
+    keys across separate Installers entries stay legal."""
+    seen = {}
+    dupes = []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+        if body.startswith("- "):
+            seen = {k: v for k, v in seen.items() if k < indent}
+            body = body[2:]
+            indent += 2
+        m = re.match(r"([A-Za-z][A-Za-z0-9]*):", body)
+        if not m:
+            continue
+        seen = {k: v for k, v in seen.items() if k <= indent}
+        keys = seen.setdefault(indent, set())
+        if m.group(1) in keys:
+            dupes.append(m.group(1))
+        keys.add(m.group(1))
+    return dupes
+
+
 def check_set(directory, problems):
     files = sorted(directory.glob("*.yaml"))
     if len(files) != 3:
@@ -85,6 +120,12 @@ def check_set(directory, problems):
     parsed = {}
     for f in files:
         text = read_text_bounded(f)
+        if "DO NOT SUBMIT" not in text:
+            problems.append(f"{directory.name}/{f.name}: missing "
+                            "DO NOT SUBMIT quarantine header")
+        for key in duplicate_keys(text):
+            problems.append(f"{directory.name}/{f.name}: duplicate "
+                            f"YAML key {key}")
         mtype = field(text, "ManifestType")
         if mtype in parsed:
             problems.append(f"{directory.name}: duplicate ManifestType {mtype}")
@@ -102,7 +143,25 @@ def check_set(directory, problems):
             != field(parsed["defaultLocale"][1], "PackageLocale")):
         problems.append(f"{directory.name}: DefaultLocale != PackageLocale")
     installer = parsed["installer"][1]
+    if not re.search(r"^\s*-?\s*Architecture:\s*x64\s*$",
+                     installer, re.M):
+        problems.append(f"{directory.name}: installer lacks "
+                        "Architecture: x64")
+    modes = re.search(r"^InstallModes:[ ]*(.*)$", installer, re.M)
+    modes_text = modes.group(1) if modes else ""
+    if not modes_text.strip():
+        block = re.search(r"^InstallModes:[ ]*\n((?:[ ]*-[ ]*\S+\n?)+)",
+                          installer, re.M)
+        modes_text = block.group(1) if block else ""
+    for mode in ("silent", "silentWithProgress"):
+        if not re.search(rf"\b{mode}\b", modes_text):
+            problems.append(f"{directory.name}: InstallModes "
+                            f"missing {mode}")
+    if "folderassoc" in installer:
+        problems.append(f"{directory.name}: installer forces the "
+                        "opt-in folderassoc task")
     return {
+        "locale_text": parsed["defaultLocale"][1],
         "version": field(parsed["version"][1], "PackageVersion"),
         "type": field(installer, "InstallerType"),
         "scope": field(installer, "Scope"),
@@ -124,31 +183,49 @@ def check(root):
     for draft in drafts:
         info = check_set(draft, problems)
         sets.append((draft.name, info))
-        if info is None:
-            continue
-        if info["version"] != app_version:
+        if info is not None and info["version"] != app_version:
             problems.append(f"{draft.name}: version {info['version']} != "
                             f"crates/app {app_version}")
+    for name, info in sets:
+        if info is None:
+            continue
         for key in ("url", "sha"):
             if not (info[key] or "").startswith("REPLACE_WITH"):
-                problems.append(f"{draft.name}: {key} must stay a "
-                                "REPLACE_WITH placeholder until the "
-                                "release asset exists")
+                problems.append(f"{name}: {key} must stay a "
+                                "REPLACE_WITH placeholder until a "
+                                "setup.exe release asset exists")
     kinds = {(i["type"], i["scope"]) for _, i in sets if i}
     if kinds != {("inno", "user")}:
         problems.append(f"InstallerType/Scope desync: {sorted(str(k) for k in kinds)}")
-    if top:
-        want = (f"https://github.com/crabbyfiles/crabbyfiles/releases/"
-                f"download/v{top['version']}/")
-        if not (top["url"] or "").startswith(want) \
-                or top["version"] not in top["url"].rsplit("/", 1)[-1]:
-            problems.append(f"top-level InstallerUrl {top['url']} is not "
-                            f"the v{top['version']} release asset URL")
-        sha = top["sha"] or ""
-        if not sha.startswith("REPLACE_WITH") \
-                and not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
-            problems.append("top-level InstallerSha256 is neither the "
-                            "placeholder nor a full 64-hex digest")
+    # Suite counts pinned to the catalog: the draft locale and
+    # the README describe the Full default, so their numbers
+    # must move with suite-apps.tsv, not by hand.
+    catalog = read_text_bounded(root / "packaging/suite-apps.tsv")
+    groups = {}
+    for line in catalog.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) > 3 and cols[0] != "id":
+            groups[cols[3]] = groups.get(cols[3], 0) + 1
+    apps, tools = groups.get("apps", 0), groups.get("tools", 0)
+    readme = read_text_bounded(winget / "README.md")
+    texts = [("README.md", readme)]
+    for name, info in sets:
+        if info is not None and name != "top-level":
+            texts.append((f"{name} locale", info["locale_text"]))
+    for label, text in texts:
+        flat = re.sub(r"\s+", " ", text)
+        for needle in (f"{apps} suite apps",
+                       f"{tools} system tools",
+                       f"{apps + tools} extra"):
+            if needle not in flat:
+                problems.append(f"{label}: missing catalog count "
+                                f"{needle!r} (apps={apps} tools={tools})")
+        if "each with its own Start Menu entry" in flat:
+            problems.append(f"{label}: false claim that each "
+                            "program has a Start Menu entry "
+                            "(nodisplay tools do not)")
     return problems
 
 

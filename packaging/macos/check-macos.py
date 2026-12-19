@@ -13,10 +13,12 @@ Pins the macOS bundle surface against drift:
 - Info-suite.plist.in keeps its __DISPLAY__/__BINARY__/
   __BUNDLE_ID__/__VERSION__ tokens and agrees with the core
   plist on icon and minimum system version;
-- make-app.sh reads the version from crates/app/Cargo.toml,
-  its hardcoded fallback matches that version, it substitutes
-  __VERSION__ for the core bundle too, derives suite bundle
-  ids under com.crabbyfiles., and keeps the honest
+- make-app.sh reads the version from crates/app/Cargo.toml
+  and refuses (no hardcoded fallback) when it cannot parse
+  one, substitutes __VERSION__ for the core bundle too with
+  XML/sed escaping, gates bundled binaries on Mach-O
+  magic/CPU (stub escape is explicit opt-in), derives suite
+  bundle ids under com.crabbyfiles., and keeps the honest
   unsigned/unnotarized note (signing needs Roshan's Developer
   ID account);
 - package-zip.sh only accepts arm64/x86_64, ships
@@ -149,14 +151,16 @@ def main():
     make_app = read_text_bounded((macos / "make-app.sh"))
     check("crates/app/Cargo.toml" in make_app,
           "make-app.sh reads the version from crates/app/Cargo.toml")
-    fallback = re.search(r'VERSION=([0-9][0-9A-Za-z.\-]*)', make_app)
-    check(fallback is not None and fallback.group(1) == version,
-          f"make-app.sh fallback version matches Cargo ({version})"
-          + ("" if fallback and fallback.group(1) == version
-             else f" -- desync: fallback="
-                  f"{fallback.group(1) if fallback else 'missing'}"))
-    check(make_app.count('s/__VERSION__/$VERSION/g') >= 2,
+    check(not re.search(r'VERSION=[0-9]', make_app)
+          and "refusing to guess" in make_app,
+          "make-app.sh has no hardcoded version fallback; an "
+          "unparseable Cargo version refuses")
+    check(make_app.count('s/__VERSION__/$(plist_value "$VERSION")/g') >= 2,
           "make-app.sh substitutes __VERSION__ for core and suite")
+    check("CRABBY_ALLOW_STUB_BINARIES" in make_app
+          and "check_macho" in make_app,
+          "make-app.sh gates binaries on Mach-O magic/CPU with "
+          "an explicit stub escape")
     check('bundle_id="com.crabbyfiles.' in make_app,
           "suite bundle ids derive under com.crabbyfiles.")
     check("NOT Developer ID signed or notarized" in make_app,
