@@ -98,6 +98,50 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
     if version != 2 && version != 3 {
         return None;
     }
+    // Spec field validation: a header outside these bounds is
+    // not a usable qcow2, however good the magic looks.
+    // cluster_bits 9..=21, crypt_method 0/1/2 only.
+    let cluster_bits = be_u32(bytes, 20)?;
+    if !(9..=21).contains(&cluster_bits) {
+        return None;
+    }
+    let crypt_method = be_u32(bytes, 32)?;
+    if crypt_method > 2 {
+        return None;
+    }
+    // v3 fixed header is 104 bytes with header_length at 100
+    // and incompatible_features at 72: a truncated v3 header,
+    // a short/oversized header_length, or any incompatible
+    // feature (dirty/corrupt/external-data/...) is refused --
+    // this reader supports none of them, and the spec requires
+    // refusing unknown incompatible bits.
+    let header_len = if version == 3 {
+        if bytes.len() < 104 {
+            return None;
+        }
+        let incompatible = be_u64(bytes, 72)?;
+        if incompatible != 0 {
+            return None;
+        }
+        let header_length = be_u32(bytes, 100)? as u64;
+        if header_length < 104 || header_length > (1u64 << cluster_bits) {
+            return None;
+        }
+        header_length
+    } else {
+        72
+    };
+    // nb_snapshots is at 60 (56 is refcount_table_clusters);
+    // a snapshot count without a cluster-aligned snapshot
+    // table offset, or an offset with no snapshots, is forged.
+    let nb_snapshots = be_u32(bytes, 60)?;
+    let snapshots_offset = be_u64(bytes, 64)?;
+    let cluster_size = 1u64 << cluster_bits;
+    if (nb_snapshots == 0) != (snapshots_offset == 0)
+        || (snapshots_offset != 0 && snapshots_offset % cluster_size != 0)
+    {
+        return None;
+    }
     let backing_offset = be_u64(bytes, 8)?;
     let backing_size = be_u32(bytes, 16)?;
     // Strict backing reference: offset and size are either both
@@ -109,7 +153,14 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
     // reference (which would make a chain look standalone).
     let backing_file = match (backing_offset, backing_size) {
         (0, 0) => None,
-        (offset, size) if offset > 72 && size > 0 && size <= 1023 => {
+        (offset, size)
+            if offset >= header_len
+                && size > 0
+                && size <= 1023
+                && offset
+                    .checked_add(size as u64)
+                    .is_some_and(|end| end <= cluster_size) =>
+        {
             let start = usize::try_from(offset).ok()?;
             let end = start.checked_add(size as usize)?;
             let raw = bytes.get(start..end)?;
@@ -124,10 +175,10 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
     Some(Qcow2Header {
         version,
         virtual_size_bytes: be_u64(bytes, 24)?,
-        cluster_bits: be_u32(bytes, 20)?,
+        cluster_bits,
         backing_file,
-        internal_snapshots: be_u32(bytes, 56)?,
-        encrypted: be_u32(bytes, 32)? != 0,
+        internal_snapshots: nb_snapshots,
+        encrypted: crypt_method != 0,
     })
 }
 
@@ -1913,7 +1964,9 @@ mod tests {
         b[4..8].copy_from_slice(&3u32.to_be_bytes());
         b[20..24].copy_from_slice(&16u32.to_be_bytes()); // cluster_bits
         b[24..32].copy_from_slice(&(virtual_gib * 1024 * 1024 * 1024).to_be_bytes());
-        b[56..60].copy_from_slice(&2u32.to_be_bytes()); // snapshots
+        b[60..64].copy_from_slice(&2u32.to_be_bytes()); // nb_snapshots
+        b[64..72].copy_from_slice(&65536u64.to_be_bytes()); // snapshots_offset
+        b[100..104].copy_from_slice(&104u32.to_be_bytes()); // header_length
         if let Some(backing) = backing {
             let off = 512usize;
             b[8..16].copy_from_slice(&(off as u64).to_be_bytes());
@@ -2773,5 +2826,64 @@ mod tests {
         assert!(save_image_registry_file(&target, &small).is_err());
         assert_eq!(std::fs::read(&tmp).unwrap(), b"planted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    fn header() -> Vec<u8> {
+        let mut b = vec![0u8; 1024];
+        b[0..4].copy_from_slice(b"QFI\xfb");
+        b[4..8].copy_from_slice(&3u32.to_be_bytes());
+        b[20..24].copy_from_slice(&16u32.to_be_bytes()); // cluster_bits
+        b[24..32].copy_from_slice(&(64u64 << 30).to_be_bytes());
+        b[56..60].copy_from_slice(&7u32.to_be_bytes()); // refcount_table_clusters
+        b[60..64].copy_from_slice(&2u32.to_be_bytes()); // nb_snapshots
+        b[64..72].copy_from_slice(&65536u64.to_be_bytes()); // snapshots_offset
+        b[100..104].copy_from_slice(&104u32.to_be_bytes()); // header_length
+        b
+    }
+    #[test]
+    fn qcow2_snapshot_count_reads_nb_snapshots_field() {
+        let h = parse_qcow2_header(&header()).unwrap();
+        assert_eq!(h.internal_snapshots, 2);
+    }
+    #[test]
+    fn qcow2_hostile_header_fields_refused() {
+        let mut b = header();
+        b[20..24].copy_from_slice(&8u32.to_be_bytes());
+        assert!(parse_qcow2_header(&b).is_none(), "cluster_bits 8");
+        let mut b = header();
+        b[20..24].copy_from_slice(&22u32.to_be_bytes());
+        assert!(parse_qcow2_header(&b).is_none(), "cluster_bits 22");
+        let mut b = header();
+        b[32..36].copy_from_slice(&3u32.to_be_bytes());
+        assert!(parse_qcow2_header(&b).is_none(), "crypt_method 3");
+        // v3 header truncated before header_length/incompatible fields.
+        assert!(
+            parse_qcow2_header(&header()[..72]).is_none(),
+            "v3 truncated"
+        );
+        let mut b = header();
+        b[100..104].copy_from_slice(&72u32.to_be_bytes());
+        assert!(parse_qcow2_header(&b).is_none(), "v3 header_length 72");
+        // Unknown/dirty incompatible feature: reader must refuse.
+        let mut b = header();
+        b[72..80].copy_from_slice(&1u64.to_be_bytes());
+        assert!(parse_qcow2_header(&b).is_none(), "incompatible dirty bit");
+        // Snapshots claimed with no snapshot table.
+        let mut b = header();
+        b[64..72].copy_from_slice(&0u64.to_be_bytes());
+        assert!(
+            parse_qcow2_header(&b).is_none(),
+            "nb_snapshots without offset"
+        );
+        // Backing name overlapping the v3 fixed header.
+        let mut b = header();
+        b[8..16].copy_from_slice(&80u64.to_be_bytes());
+        b[16..20].copy_from_slice(&4u32.to_be_bytes());
+        b[80..84].copy_from_slice(b"base");
+        assert!(parse_qcow2_header(&b).is_none(), "backing inside header");
     }
 }
