@@ -3313,6 +3313,107 @@ def test_session_services_unit(tmp):
           "dropping RuntimeDirectory from the unit is caught")
 
 
+def _foreground_producer_unit_problems(text):
+    """Pin the packaged foreground-app producer user unit.
+
+    The unit is opt-in (packaging/installing enables
+    nothing, mirroring crabby-session-services.service):
+    publishing a foreground identity turns the family gate
+    from unchecked-unknown into a per-app verdict based on
+    app-asserted WM_CLASS, so auto-enabling it would be a
+    safety regression. ExecStart must publish to the exact
+    seam the session-services loop reads by default, in
+    watch mode at the planned cadence (15s, also pinned as
+    foreground_producer::DEFAULT_WATCH_SECS in crabby-shell).
+    """
+    problems = []
+    exec_lines = [line for line in text.splitlines()
+                  if line.startswith("ExecStart=")]
+    if len(exec_lines) != 1:
+        problems.append(f"expected one ExecStart, got {len(exec_lines)}")
+    else:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        expected = ["/usr/local/bin/crabby-wm",
+                    "--publish-foreground-app",
+                    "%h/.config/crabby/applets/foreground-app.txt",
+                    "--watch-secs", "15"]
+        if argv != expected:
+            problems.append(
+                f"ExecStart argv {argv} != planned {expected}")
+    for needle in ("ExecStartPre=/usr/bin/mkdir -p "
+                   "%h/.config/crabby/applets",
+                   "After=graphical-session.target",
+                   "PartOf=graphical-session.target",
+                   "Restart=on-failure",
+                   "NoNewPrivileges=true",
+                   "ProtectSystem=strict",
+                   "ProtectHome=read-only",
+                   "ReadWritePaths=%h/.config/crabby",
+                   "WantedBy=graphical-session.target"):
+        if needle not in text:
+            problems.append(f"unit missing {needle}")
+    # PrivateTmp would hide the X11 filesystem socket in
+    # /tmp/.X11-unix; its absence is deliberate and pinned.
+    if "PrivateTmp=true" in text:
+        problems.append("unit must not set PrivateTmp=true "
+                        "(hides the X11 socket)")
+    # The opt-in enable step and the plan/status surface
+    # must stay documented in the unit so an operator can
+    # discover them without reading source.
+    for needle in ("systemctl --user enable --now "
+                   "crabby-foreground-app.service",
+                   "does not\n# install or enable",
+                   "crabby-shell foreground-producer --plan",
+                   "crabby-shell foreground-producer --status",
+                   "CRABBY_SETTINGS_FILE",
+                   "Wayland"):
+        if needle not in text:
+            problems.append(f"unit missing producer note {needle}")
+    return problems
+
+
+def test_foreground_producer_unit(tmp):
+    """Foreground-producer packaged unit pins + mutations.
+
+    Fixture evidence only -- no systemd user session run,
+    no live X producer run."""
+    unit = (ROOT / "packaging/linux/systemd"
+            / "crabby-foreground-app.service")
+    check(unit.is_file(), "foreground-producer unit is packaged")
+    if not unit.is_file():
+        return
+    text = unit.read_text()
+    problems = _foreground_producer_unit_problems(text)
+    check(not problems,
+          f"foreground-producer unit pins hold ({problems})")
+    mutated = text.replace("--watch-secs 15", "--watch-secs 16")
+    check(_foreground_producer_unit_problems(mutated),
+          "desyncing the watch cadence is caught")
+    mutated = text.replace(" --watch-secs 15", "")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping watch mode (one-shot publish) is caught")
+    mutated = text.replace("applets/foreground-app.txt",
+                           "applets/other.txt")
+    check(_foreground_producer_unit_problems(mutated),
+          "desyncing the seam path is caught")
+    mutated = text.replace("WantedBy=graphical-session.target\n", "")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping the graphical-session install target is caught")
+    mutated = text.replace("NoNewPrivileges=true",
+                           "NoNewPrivileges=true\nPrivateTmp=true")
+    check(_foreground_producer_unit_problems(mutated),
+          "adding PrivateTmp=true is caught")
+    mutated = text.replace("enable --now", "enable")
+    check(_foreground_producer_unit_problems(mutated),
+          "dropping the opt-in enable note is caught")
+    # Nothing in the Linux installer may install or enable
+    # the unit: enabling stays an explicit operator choice.
+    install = (ROOT / "packaging/linux/install.sh").read_text()
+    check("crabby-foreground-app" not in install,
+          "linux installer does not install/enable the "
+          "foreground-producer unit")
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -3353,6 +3454,7 @@ def main():
         test_release_dry_run()
         test_guest_agent(tmp)
         test_session_services_unit(tmp)
+        test_foreground_producer_unit(tmp)
         test_release_gate()
     if FAILURES:
         print(f"\ntest-packaging: {len(FAILURES)} FAILURE(S)")

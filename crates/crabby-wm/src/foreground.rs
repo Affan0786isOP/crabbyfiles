@@ -39,9 +39,13 @@
 //! generic active-window readout (see
 //! `docs/WINDOW_MANAGEMENT.md`), so on Wayland this producer
 //! can only publish `none` via the snapshot-error path.
-//! Nothing here is auto-started: an operator or session
-//! component runs `crabby-wm --publish-foreground-app FILE
-//! [--watch-secs N]`.
+//! Auto-start is the packaged opt-in systemd user unit
+//! `packaging/linux/systemd/crabby-foreground-app.service`
+//! (packaging enables nothing; an operator enables it
+//! explicitly), supervised by `crabby-shell
+//! foreground-producer --plan|--status`; an operator or
+//! session component may also run `crabby-wm
+//! --publish-foreground-app FILE [--watch-secs N]` directly.
 
 use std::path::{Path, PathBuf};
 

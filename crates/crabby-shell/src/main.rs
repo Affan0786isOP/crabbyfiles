@@ -128,8 +128,23 @@
 //!   backend roots. A publish is a stamped snapshot: refresh
 //!   it while the app stays foregrounded, or it ages out
 //!   (600s) into unknown identity, never a pinned stale app.
-//!   No compositor/launcher producer writes this seam yet;
-//!   this CLI is the operator producer until one does.
+//!   The real producer is `crabby-wm
+//!   --publish-foreground-app`, auto-started only when an
+//!   operator enables the packaged opt-in
+//!   `crabby-foreground-app.service` user unit (packaging
+//!   enables nothing); this CLI remains the operator
+//!   producer/reader. Producer supervision (strict args,
+//!   exit 2 on unknown/repeated/conflicting flags):
+//!   crabby-shell foreground-producer [--plan] [--file PATH]
+//!     [--watch-secs N] [--display NAME] [--unit-file PATH]
+//!     (dry-run default: print the exact producer argv, seam
+//!     parent/target state, and opt-in enable step; writes,
+//!     enables, and starts nothing)
+//!   crabby-shell foreground-producer --status [--file PATH]
+//!     [--max-age-secs N]
+//!     (metadata-only status from seam stamp + writer pid,
+//!     never the app identity; exit 0 only when live, file
+//!     presence alone is not live)
 //!
 //! Honest limits: user activity is the --activity-file
 //! mtime seam and/or, only when explicitly opted in with
@@ -12698,6 +12713,7 @@ fn print_help() {
          \x20 crabby-shell session-services --status --status-file PATH\n\
          \x20 crabby-shell family-gate --child NAME [--publish] ...\n\
          \x20 crabby-shell foreground-app --app NAME|--none|--show ...\n\
+         \x20 crabby-shell foreground-producer [--plan|--status] ...\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
@@ -12738,6 +12754,11 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("foreground-app") {
         std::process::exit(foreground_app_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("foreground-producer") {
+        std::process::exit(
+            crabby_shell::foreground_producer::foreground_producer_cli(&args[1..]),
+        );
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
