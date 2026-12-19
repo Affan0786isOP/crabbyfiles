@@ -207,9 +207,11 @@ enum Dialog {
     Totp(totp_gui::TotpEntryForm),
     /// In-window vault create/unlock (see `vault_gui`): masked
     /// master-password fields; once unlocked the same dialog
-    /// shows entry summaries only (never secrets) plus the
-    /// add-entry fields and a Lock button. Dropping the form
-    /// (cancel/Escape/close) wipes its secret fields.
+    /// shows entry summaries (secrets masked unless explicitly
+    /// revealed for 15 seconds), reveal/edit/delete actions,
+    /// add-entry fields and a Lock button, and auto-locks
+    /// after 5 minutes idle. Dropping the form (close, or
+    /// Escape with nothing layered open) wipes its secrets.
     Vault(vault_gui::VaultForm),
 }
 
@@ -247,19 +249,33 @@ struct App {
 /// vault file exists there. Asks for no password and decrypts
 /// nothing; used at startup and to refresh the vault page
 /// after a create/unlock re-seals the file.
+///
+/// Existence is judged by `symlink_metadata`, never
+/// `Path::exists` (which follows links): a dangling symlink,
+/// directory, FIFO, or other non-regular file at the vault
+/// path is present-but-unreadable — reported through
+/// `load_sealed`'s refusal wording, consistent with the vault
+/// core — not absent. Only a genuinely missing path is `None`
+/// ("no vault yet"); an inspection error is likewise reported
+/// rather than treated as absence, so the page never offers a
+/// fresh create over something it could not inspect.
 fn read_vault_header(
     state_dir: Option<&std::path::Path>,
 ) -> Option<Result<vault::VaultHeader, String>> {
     state_dir.and_then(|dir| {
         let path = dir.join("vault.crabvault");
-        if !path.exists() {
-            return None;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Some(
+                vault::load_sealed(&path)
+                    .and_then(|bytes| vault::parse_header(&bytes))
+                    .map_err(|e| e.to_string()),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(Err(format!(
+                "cannot stat {}: {e}; refusing to treat it as absent",
+                path.display()
+            ))),
         }
-        Some(
-            vault::load_sealed(&path)
-                .and_then(|bytes| vault::parse_header(&bytes))
-                .map_err(|e| e.to_string()),
-        )
     })
 }
 
@@ -527,25 +543,135 @@ impl App {
             self.vault_header = read_vault_header(self.state_dir.as_deref());
         }
     }
-    /// Add one entry from the unlocked panel. Success keeps
-    /// the panel open with the refreshed summaries; the audit
-    /// entry names only the new entry id and a fixed label.
+    /// Add one entry from the unlocked panel, or save the
+    /// in-progress edit when one is loaded into the fields.
+    /// Success keeps the panel open with refreshed summaries;
+    /// the audit entry names only the entry id and a fixed
+    /// label — never a title or secret.
     fn add_vault_entry(&mut self) {
         let Some(Dialog::Vault(form)) = &mut self.dialog else {
             return;
         };
-        let message = form.add_entry(self.state_dir.as_deref(), now_unix());
+        let editing = form.editing_id().is_some();
+        let message = if editing {
+            form.save_edit(self.state_dir.as_deref(), now_unix())
+        } else {
+            form.add_entry(self.state_dir.as_deref(), now_unix())
+        };
         let target = match &message {
-            vault_gui::VaultFormMessage::Added(id) => format!("entry {id}"),
+            vault_gui::VaultFormMessage::Added(id) | vault_gui::VaultFormMessage::Edited(id) => {
+                format!("entry {id}")
+            }
             _ => "vault".into(),
         };
-        self.audit
-            .append_local("security.vault.add", &target, message.audit_label());
+        self.audit.append_local(
+            if editing {
+                "security.vault.edit"
+            } else {
+                "security.vault.add"
+            },
+            &target,
+            message.audit_label(),
+        );
         self.persist();
         self.status = vault_message_text(&message);
         if message.is_success() {
             self.vault_header = read_vault_header(self.state_dir.as_deref());
         }
+    }
+    /// Reveal or re-mask the selected entry's secret. The
+    /// audit entry carries only the entry id and the fixed
+    /// revealed/hidden label; the secret itself is rendered
+    /// for 15 seconds and never logged or announced.
+    fn toggle_vault_reveal(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let now = now_unix();
+        let Some(id) = form.selected_id() else {
+            return;
+        };
+        let message = if form.is_revealed(id, now) {
+            form.hide_secret()
+        } else {
+            Some(form.reveal_entry(id, now))
+        };
+        if let Some(message) = message {
+            self.audit.append_local(
+                "security.vault.reveal",
+                &format!("entry {id}"),
+                message.audit_label(),
+            );
+            self.persist();
+            self.status = vault_message_text(&message);
+        }
+    }
+    fn begin_edit_vault_entry(&mut self) {
+        if let Some(Dialog::Vault(form)) = &mut self.dialog {
+            if let Some(id) = form.selected_id() {
+                form.begin_edit(id, now_unix());
+            }
+        }
+    }
+    fn request_delete_vault_entry(&mut self) {
+        if let Some(Dialog::Vault(form)) = &mut self.dialog {
+            if let Some(id) = form.selected_id() {
+                form.request_delete(id, now_unix());
+            }
+        }
+    }
+    /// Confirm the armed deletion. The audit entry names
+    /// only the entry id and a fixed label.
+    fn confirm_delete_vault_entry(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let pending = form.pending_delete_id();
+        let message = form.confirm_delete(self.state_dir.as_deref(), now_unix());
+        let target = pending
+            .map(|id| format!("entry {id}"))
+            .unwrap_or_else(|| "vault".into());
+        self.audit
+            .append_local("security.vault.delete", &target, message.audit_label());
+        self.persist();
+        self.status = vault_message_text(&message);
+        if message.is_success()
+            || !matches!(&self.dialog, Some(Dialog::Vault(f)) if f.is_unlocked())
+        {
+            self.vault_header = read_vault_header(self.state_dir.as_deref());
+        }
+    }
+    /// Drive vault time-based state on every event-loop wake:
+    /// reveal re-mask at 15 seconds and idle auto-lock at
+    /// 5 minutes, even if the dialog was left untouched.
+    /// Returns whether anything changed (so the frame
+    /// redraws). Auto-lock keeps the dialog open as a fresh
+    /// unlock form; both events audit fixed labels only.
+    fn vault_tick(&mut self) -> bool {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return false;
+        };
+        let Some(message) = form.tick(now_unix()) else {
+            return false;
+        };
+        match &message {
+            vault_gui::VaultFormMessage::AutoLocked => {
+                self.audit
+                    .append_local("security.vault.auto_lock", "vault", message.audit_label());
+                self.vault_header = read_vault_header(self.state_dir.as_deref());
+            }
+            vault_gui::VaultFormMessage::SecretHidden(id) => {
+                self.audit.append_local(
+                    "security.vault.reveal",
+                    &format!("entry {id}"),
+                    message.audit_label(),
+                );
+            }
+            _ => {}
+        }
+        self.persist();
+        self.status = vault_message_text(&message);
+        true
     }
     /// Lock the open vault and close its dialog. Dropping the
     /// form wipes its secret fields; the header refresh makes
@@ -621,29 +747,43 @@ fn vault_message_text(message: &vault_gui::VaultFormMessage) -> String {
     use vault_gui::VaultFormMessage as M;
     match message {
         M::Created => {
-            "Vault created and unlocked. Only entry summaries are shown; secrets stay sealed."
+            "Vault created and unlocked. Secrets stay masked unless you reveal one; it auto-locks after 5 minutes idle."
                 .into()
         }
         M::Unlocked(count) => format!(
-            "Vault unlocked. {} stored; only summaries are shown, never secrets.",
+            "Vault unlocked. {} stored; secrets stay masked unless you reveal one, and it auto-locks after 5 minutes idle.",
             if *count == 1 {
                 "1 entry".to_string()
             } else {
                 format!("{count} entries")
             }
         ),
-        M::Added(id) => format!("Entry {id} added and sealed. Its secret is not shown."),
+        M::Added(id) => format!("Entry {id} added and sealed. Its secret is masked."),
+        M::Revealed(id) => {
+            format!("Secret for entry {id} shown for 15 seconds, then re-masked.")
+        }
+        M::SecretHidden(id) => format!("Secret for entry {id} hidden again."),
+        M::Edited(id) => format!("Entry {id} edited and sealed."),
+        M::Deleted(id) => format!("Entry {id} deleted and the vault re-sealed."),
         M::Locked => "Vault locked.".into(),
+        M::AutoLocked => {
+            "Vault auto-locked after 5 minutes idle. Enter the master password to unlock."
+                .into()
+        }
         M::PasswordRequired => "Enter the master password.".into(),
         M::PasswordTooShort => "That master password is too short; use a longer passphrase.".into(),
         M::PasswordMismatch => "The two master passwords do not match.".into(),
-        M::TitleRequired => "Enter a title for the new entry.".into(),
-        M::SecretRequired => "Enter the secret for the new entry.".into(),
+        M::TitleRequired => "Enter a title for the entry.".into(),
+        M::SecretRequired => "Enter the secret for the entry.".into(),
         M::NoStateDir => {
             "No private state directory is available, so the vault cannot be opened here.".into()
         }
         M::AlreadyExists => {
             "A vault already exists here; unlock it instead of creating over it.".into()
+        }
+        M::LockedElsewhere => {
+            "This vault is open in another CrabbyFiles window; nothing was read or changed here. Lock or close it there, then retry."
+                .into()
         }
         M::Failed(e) => format!("Vault refused: {e}"),
     }
@@ -1082,15 +1222,79 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
             }
             let (cancel, confirm) = buttons_for(d);
             if form.is_unlocked() {
+                // Entry rows and actions: labels name entry
+                // ids only — never titles, usernames, and
+                // above all never a revealed secret.
+                for (id, rect) in vault_entry_row_rects(form, d) {
+                    app.hits.push_semantic(
+                        rect,
+                        format!("vault:entry:{id}"),
+                        HitMeta::button(format!("Select entry {id}"))
+                            .selected(form.selected_id() == Some(id)),
+                    );
+                }
+                let now = now_unix();
+                let selected = form.selected_id();
+                let (reveal, edit, delete) = vault_action_rects(d);
+                let revealed = selected.is_some_and(|id| form.is_revealed(id, now));
+                app.hits.push_semantic(
+                    reveal,
+                    "vault:reveal",
+                    HitMeta::button(tr(
+                        app.locale,
+                        if revealed {
+                            "vault.hide"
+                        } else {
+                            "vault.reveal"
+                        },
+                    ))
+                    .disabled(selected.is_none()),
+                );
+                app.hits.push_semantic(
+                    edit,
+                    "vault:edit",
+                    HitMeta::button(tr(app.locale, "vault.edit")).disabled(selected.is_none()),
+                );
+                app.hits.push_semantic(
+                    delete,
+                    "vault:delete",
+                    HitMeta::button(tr(app.locale, "vault.delete")).disabled(selected.is_none()),
+                );
+                if form.pending_delete_id().is_some() {
+                    let (keep, confirm_delete) = vault_delete_confirm_rects(d);
+                    app.hits.push_semantic(
+                        keep,
+                        "vault:delete-keep",
+                        HitMeta::button(tr(app.locale, "vault.keep_entry")),
+                    );
+                    app.hits.push_semantic(
+                        confirm_delete,
+                        "vault:delete-confirm",
+                        HitMeta::button(tr(app.locale, "vault.delete_entry")),
+                    );
+                }
                 app.hits.push_semantic(
                     vault_close_rect(d),
                     "vault:close",
-                    HitMeta::button("Close vault panel"),
+                    HitMeta::button(tr(app.locale, "vault.close")),
                 );
-                app.hits
-                    .push_semantic(cancel, "vault:lock", HitMeta::button("Lock vault"));
-                app.hits
-                    .push_semantic(confirm, "vault:add", HitMeta::button("Add entry"));
+                app.hits.push_semantic(
+                    cancel,
+                    "vault:lock",
+                    HitMeta::button(tr(app.locale, "vault.lock")),
+                );
+                app.hits.push_semantic(
+                    confirm,
+                    "vault:add",
+                    HitMeta::button(tr(
+                        app.locale,
+                        if form.editing_id().is_some() {
+                            "vault.save_entry"
+                        } else {
+                            "vault.add_entry"
+                        },
+                    )),
+                );
             } else {
                 app.hits.push_semantic(
                     cancel,
@@ -1100,10 +1304,13 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
                 app.hits.push_semantic(
                     confirm,
                     "dialog:confirm",
-                    HitMeta::button(match form.mode() {
-                        vault_gui::VaultFormMode::Create => "Create vault",
-                        vault_gui::VaultFormMode::Unlock => "Unlock vault",
-                    }),
+                    HitMeta::button(tr(
+                        app.locale,
+                        match form.mode() {
+                            vault_gui::VaultFormMode::Create => "vault.create",
+                            vault_gui::VaultFormMode::Unlock => "vault.unlock",
+                        },
+                    )),
                 );
             }
             app.a11y.sync_hits(&app.hits);
@@ -2126,7 +2333,8 @@ fn vault_field_rects(
 ) -> Vec<(vault_gui::VaultFormField, Rect)> {
     use vault_gui::VaultFormField as F;
     if form.is_unlocked() {
-        // Below the summaries list (see draw_vault_dialog).
+        // Below the entry rows and action buttons (see
+        // draw_vault_dialog).
         return [F::Title, F::Username, F::Secret]
             .iter()
             .enumerate()
@@ -2135,7 +2343,7 @@ fn vault_field_rects(
                     *field,
                     Rect::new(
                         d.x() + 28.0,
-                        d.y() + 342.0 + i as f32 * 66.0,
+                        d.y() + 348.0 + i as f32 * 66.0,
                         d.width() - 56.0,
                         42.0,
                     ),
@@ -2170,14 +2378,67 @@ fn vault_close_rect(d: Rect) -> Rect {
     Rect::new(d.x() + 28.0, d.bottom() - 64.0, 132.0, 42.0)
 }
 
+/// Visible entry rows on the unlocked panel: at most five,
+/// windowed so the selected entry stays visible. Shared by
+/// drawing, clicking and accessibility registration so the
+/// three can never disagree about which row is which entry.
+fn vault_entry_row_rects(form: &vault_gui::VaultForm, d: Rect) -> Vec<(u64, Rect)> {
+    let range = form.visible_entry_range(5);
+    form.entries()[range]
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            (
+                entry.id,
+                Rect::new(
+                    d.x() + 20.0,
+                    d.y() + 140.0 + i as f32 * 26.0,
+                    d.width() - 40.0,
+                    24.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Reveal/Hide, Edit and Delete buttons for the selected
+/// entry, under the entry rows.
+fn vault_action_rects(d: Rect) -> (Rect, Rect, Rect) {
+    let w = (d.width() - 56.0 - 16.0) / 3.0;
+    let y = d.y() + 294.0;
+    (
+        Rect::new(d.x() + 28.0, y, w, 34.0),
+        Rect::new(d.x() + 36.0 + w, y, w, 34.0),
+        Rect::new(d.x() + 44.0 + 2.0 * w, y, w, 34.0),
+    )
+}
+
+/// Delete-confirmation bar above the button row, and its
+/// Keep / Delete entry buttons. Shown instead of the
+/// message line while a deletion is armed.
+fn vault_delete_bar_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 28.0, d.bottom() - 116.0, d.width() - 56.0, 40.0)
+}
+
+fn vault_delete_confirm_rects(d: Rect) -> (Rect, Rect) {
+    let bar = vault_delete_bar_rect(d);
+    (
+        Rect::new(bar.right() - 236.0, bar.y() + 5.0, 110.0, 30.0),
+        Rect::new(bar.right() - 118.0, bar.y() + 5.0, 110.0, 30.0),
+    )
+}
+
 fn vault_field_label(locale: Locale, field: vault_gui::VaultFormField) -> &'static str {
-    match field {
-        vault_gui::VaultFormField::Password => tr(locale, "totp.master_password"),
-        vault_gui::VaultFormField::Confirm => "Confirm master password",
-        vault_gui::VaultFormField::Title => "Entry title",
-        vault_gui::VaultFormField::Username => "Username",
-        vault_gui::VaultFormField::Secret => "Secret",
-    }
+    tr(
+        locale,
+        match field {
+            vault_gui::VaultFormField::Password => "totp.master_password",
+            vault_gui::VaultFormField::Confirm => "vault.confirm_password",
+            vault_gui::VaultFormField::Title => "vault.entry_title",
+            vault_gui::VaultFormField::Username => "vault.username",
+            vault_gui::VaultFormField::Secret => "vault.secret",
+        },
+    )
 }
 
 // ---------- vault & sign-in page ----------
@@ -2289,7 +2550,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let body = match &app.vault_header {
         Some(Ok(header)) => format!(
-            "A sealed vault file exists in the Security Center state folder ({}). Unlock it here to see entry summaries and add entries; secrets are never revealed or exported in this window. Key derivation: {}.{}",
+            "A sealed vault file exists in the Security Center state folder ({}). Unlock it here to add, reveal, edit or delete entries; secrets stay masked unless you reveal one for 15 seconds, and there is no export. Key derivation: {}.{}",
             human_bytes(header.file_len as u64),
             header.kdf_label(),
             if header.needs_rehash() {
@@ -2320,7 +2581,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(
-            "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  locks on close (idle auto-lock not wired yet)",
+            "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  auto-locks after 5 minutes idle",
             12.5,
             card.width() - 48.0,
         ),
@@ -2338,15 +2599,23 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text,
         p,
         vl.create_btn,
-        "Create vault",
+        tr(app.locale, "vault.create"),
         !has_vault,
         true,
     );
-    button(app, text, p, vl.unlock_btn, "Unlock vault", has_vault, true);
+    button(
+        app,
+        text,
+        p,
+        vl.unlock_btn,
+        tr(app.locale, "vault.unlock"),
+        has_vault,
+        true,
+    );
     text.draw(
         p,
         &text.fit(
-            "Summaries only once unlocked; no secret reveal or export.",
+            "Masked by default once unlocked; reveal is 15 seconds, no export.",
             12.5,
             card.right() - 24.0 - (vl.unlock_btn.right() + 20.0),
         ),
@@ -2679,10 +2948,11 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 }
 
 /// Vault dialog: masked master-password fields for create /
-/// unlock; once unlocked, entry summaries (id, kind, title,
-/// username — never secrets) above masked add-entry fields,
-/// with Lock and Close. No secret reveal, export, edit, or
-/// delete is offered here.
+/// unlock; once unlocked, selectable entry rows (id, kind,
+/// title, username, masked secret) with Reveal/Edit/Delete
+/// for the selected entry above the add/edit fields, plus
+/// Lock and Close. A revealed secret shows for 15 seconds
+/// in its row and is never exported, logged, or announced.
 fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let Some(Dialog::Vault(form)) = &app.dialog else {
         return;
@@ -2704,23 +2974,23 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
     let unlocked = form.is_unlocked();
     let title = if unlocked {
-        "Vault unlocked"
+        tr(app.locale, "vault.unlocked")
     } else {
         match form.mode() {
-            vault_gui::VaultFormMode::Create => "Create vault",
-            vault_gui::VaultFormMode::Unlock => "Unlock vault",
+            vault_gui::VaultFormMode::Create => tr(app.locale, "vault.create"),
+            vault_gui::VaultFormMode::Unlock => tr(app.locale, "vault.unlock"),
         }
     };
     text.draw(p, title, d.x() + 76.0, d.y() + 51.0, 19.0, t.text);
     let intro = if unlocked {
-        "Summaries only: id, kind, title and username. Secrets are never revealed or exported here, and entries cannot be edited or deleted in this window yet."
+        "Select an entry to reveal its secret for 15 seconds, edit it, or delete it. Secrets are masked by default and never exported. Auto-locks after 5 minutes idle."
     } else {
         match form.mode() {
             vault_gui::VaultFormMode::Create => {
                 "Choose a master password and confirm it. There is no recovery backdoor: lose it and the vault stays sealed. The password fields are cleared after every attempt."
             }
             vault_gui::VaultFormMode::Unlock => {
-                "Enter the master password to unlock. You will see entry summaries only; secrets are never shown. The password field is cleared after every attempt."
+                "Enter the master password to unlock. Secrets stay masked unless you reveal one for 15 seconds. The password field is cleared after every attempt."
             }
         }
     };
@@ -2741,66 +3011,134 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     if unlocked {
         text.draw(
             p,
-            "ENTRIES (SUMMARIES ONLY)",
+            "ENTRIES",
             d.x() + 28.0,
-            d.y() + 140.0,
+            d.y() + 132.0,
             11.5,
             t.text_faint,
         );
         let entries = form.entries();
+        let now = now_unix();
         if entries.is_empty() {
             text.draw(
                 p,
                 "No entries yet. Add the first one below.",
                 d.x() + 28.0,
-                d.y() + 164.0,
+                d.y() + 160.0,
                 13.0,
                 t.text_muted,
             );
         } else {
-            // At most six rows fit above the add-entry fields;
-            // beyond that, five rows plus a counted remainder
-            // line, so nothing is silently dropped.
-            let shown = if entries.len() > 6 { 5 } else { entries.len() };
-            for (i, entry) in entries.iter().take(shown).enumerate() {
+            // Five selectable rows, windowed around the
+            // selection; the hint line counts the rest so
+            // nothing is silently dropped.
+            let range = form.visible_entry_range(5);
+            for (entry, (_, rect)) in entries[range.clone()]
+                .iter()
+                .zip(vault_entry_row_rects(form, d))
+            {
+                let selected = form.selected_id() == Some(entry.id);
+                if selected {
+                    p.rounded_rect(rect, 8.0, t.control);
+                    p.border(rect, 8.0, 1.0, accent);
+                }
                 let row = if entry.username.is_empty() {
-                    format!("#{} · {} · {}", entry.id, entry.kind, entry.title)
+                    format!("#{} \u{b7} {} \u{b7} {}", entry.id, entry.kind, entry.title)
                 } else {
                     format!(
-                        "#{} · {} · {} · {}",
+                        "#{} \u{b7} {} \u{b7} {} \u{b7} {}",
                         entry.id, entry.kind, entry.title, entry.username
                     )
                 };
                 text.draw(
                     p,
-                    &text.fit(&row, 13.0, d.width() - 56.0),
-                    d.x() + 28.0,
-                    d.y() + 164.0 + i as f32 * 24.0,
+                    &text.fit(&row, 13.0, rect.width() - 190.0),
+                    rect.x() + 8.0,
+                    rect.center().y + 4.5,
                     13.0,
                     t.text,
                 );
-            }
-            if entries.len() > shown {
+                // Masked by default; the revealed secret is
+                // drawn only inside its 15-second window and
+                // fitted to the row (a longer secret is
+                // ellipsized here, never exported to read it).
+                let (secret_shown, secret_color) = match form
+                    .revealed_secret(now)
+                    .filter(|_| form.is_revealed(entry.id, now))
+                {
+                    Some(secret) => (text.fit(secret, 13.0, 170.0), t.text),
+                    None => ("********".to_string(), t.text_faint),
+                };
                 text.draw(
                     p,
-                    &format!(
-                        "…and {} more (summaries beyond the first five are not shown here)",
-                        entries.len() - shown
-                    ),
-                    d.x() + 28.0,
-                    d.y() + 164.0 + shown as f32 * 24.0,
-                    12.5,
-                    t.text_faint,
+                    &secret_shown,
+                    rect.right() - 8.0 - text.width(&secret_shown, 13.0),
+                    rect.center().y + 4.5,
+                    13.0,
+                    secret_color,
                 );
             }
         }
+        let hint = if let Some(id) = form.editing_id() {
+            format!(
+                "Editing entry #{id} \u{b7} blank secret keeps the current secret \u{b7} Esc cancels"
+            )
+        } else if entries.len() > 5 {
+            let range = form.visible_entry_range(5);
+            format!(
+                "Showing {}-{} of {} \u{b7} Up/Down select \u{b7} Alt+R reveal \u{b7} Alt+E edit \u{b7} Alt+D delete",
+                range.start + 1,
+                range.end,
+                entries.len()
+            )
+        } else {
+            "Up/Down select \u{b7} Alt+R reveal/hide \u{b7} Alt+E edit \u{b7} Alt+D delete"
+                .to_string()
+        };
         text.draw(
             p,
-            "ADD ENTRY",
+            &text.fit(&hint, 12.0, d.width() - 56.0),
             d.x() + 28.0,
-            d.y() + 318.0,
-            11.5,
+            d.y() + 286.0,
+            12.0,
             t.text_faint,
+        );
+        let (reveal, edit, delete) = vault_action_rects(d);
+        let selected = form.selected_id();
+        let revealed = selected.is_some_and(|id| form.is_revealed(id, now));
+        button(
+            app,
+            text,
+            p,
+            reveal,
+            tr(
+                app.locale,
+                if revealed {
+                    "vault.hide"
+                } else {
+                    "vault.reveal"
+                },
+            ),
+            false,
+            selected.is_some(),
+        );
+        button(
+            app,
+            text,
+            p,
+            edit,
+            tr(app.locale, "vault.edit"),
+            false,
+            selected.is_some(),
+        );
+        button(
+            app,
+            text,
+            p,
+            delete,
+            tr(app.locale, "vault.delete"),
+            false,
+            selected.is_some(),
         );
     }
     for (field, rect) in vault_field_rects(form, d) {
@@ -2811,7 +3149,14 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             vault_gui::VaultFormField::Username => {
                 (form.username().to_string(), "Username (optional)")
             }
-            vault_gui::VaultFormField::Secret => (form.masked_secret(), ""),
+            vault_gui::VaultFormField::Secret => (
+                form.masked_secret(),
+                if form.editing_id().is_some() {
+                    "Leave blank to keep the current secret"
+                } else {
+                    ""
+                },
+            ),
         };
         text.draw(
             p,
@@ -2843,7 +3188,43 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             color,
         );
     }
-    if let Some(message) = form.message() {
+    if let Some(id) = form.pending_delete_id() {
+        // Explicit confirmation, naming only the entry id.
+        let bar = vault_delete_bar_rect(d);
+        p.rounded_rect(bar, 10.0, t.control);
+        p.border(bar, 10.0, 1.0, RED);
+        text.draw(
+            p,
+            &text.fit(
+                &format!("Delete entry #{id}? This cannot be undone."),
+                13.0,
+                bar.width() - 260.0,
+            ),
+            bar.x() + 14.0,
+            bar.center().y + 4.5,
+            13.0,
+            t.text,
+        );
+        let (keep, confirm_delete) = vault_delete_confirm_rects(d);
+        button(
+            app,
+            text,
+            p,
+            keep,
+            tr(app.locale, "vault.keep_entry"),
+            false,
+            true,
+        );
+        button(
+            app,
+            text,
+            p,
+            confirm_delete,
+            tr(app.locale, "vault.delete_entry"),
+            true,
+            true,
+        );
+    } else if let Some(message) = form.message() {
         let color = if message.is_success() { GREEN } else { RED };
         for (i, line) in text
             .wrap(&vault_message_text(message), 12.5, d.width() - 56.0, 2)
@@ -2862,9 +3243,40 @@ fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     }
     let (cancel, confirm) = buttons_for(d);
     if unlocked {
-        button(app, text, p, vault_close_rect(d), "Close", false, true);
-        button(app, text, p, cancel, "Lock vault", false, true);
-        button(app, text, p, confirm, "Add entry", true, true);
+        button(
+            app,
+            text,
+            p,
+            vault_close_rect(d),
+            tr(app.locale, "vault.close"),
+            false,
+            true,
+        );
+        button(
+            app,
+            text,
+            p,
+            cancel,
+            tr(app.locale, "vault.lock"),
+            false,
+            true,
+        );
+        button(
+            app,
+            text,
+            p,
+            confirm,
+            tr(
+                app.locale,
+                if form.editing_id().is_some() {
+                    "vault.save_entry"
+                } else {
+                    "vault.add_entry"
+                },
+            ),
+            true,
+            true,
+        );
     } else {
         button(
             app,
@@ -2974,8 +3386,32 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         if let Some(Dialog::Vault(form)) = &app.dialog {
             let d = vault_dialog_rect(form, w, h);
             let unlocked = form.is_unlocked();
+            let pending_delete = form.pending_delete_id().is_some();
             let (cancel, confirm) = buttons_for(d);
-            if confirm.contains(pt) {
+            let (reveal, edit, delete) = vault_action_rects(d);
+            let (keep, confirm_delete) = vault_delete_confirm_rects(d);
+            let rows = vault_entry_row_rects(form, d);
+            let fields = vault_field_rects(form, d);
+            // Any click in the dialog is activity for the
+            // 5-minute idle auto-lock.
+            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                form.note_activity(now_unix());
+            }
+            if pending_delete {
+                // The confirmation is modal inside the dialog:
+                // only Keep / Delete entry (or closing the
+                // whole panel) act; other clicks do nothing.
+                if confirm_delete.contains(pt) {
+                    app.confirm_delete_vault_entry();
+                } else if keep.contains(pt) {
+                    if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                        form.cancel_delete();
+                    }
+                    app.status = "Deletion cancelled; the entry was kept.".into();
+                } else if !d.contains(pt) {
+                    app.dialog = None;
+                }
+            } else if confirm.contains(pt) {
                 if unlocked {
                     app.add_vault_entry();
                 } else {
@@ -2989,11 +3425,25 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     app.dialog = None;
                 }
             } else if (unlocked && vault_close_rect(d).contains(pt)) || !d.contains(pt) {
-                // Close/Escape/outside: dropping the form wipes
-                // its secret fields and ends the unlocked panel.
+                // Close/outside: dropping the form wipes its
+                // secret fields and ends the unlocked panel.
                 app.dialog = None;
+            } else if unlocked && reveal.contains(pt) {
+                app.toggle_vault_reveal();
+            } else if unlocked && edit.contains(pt) {
+                app.begin_edit_vault_entry();
+            } else if unlocked && delete.contains(pt) {
+                app.request_delete_vault_entry();
+            } else if unlocked && rows.iter().any(|(_, rect)| rect.contains(pt)) {
+                let id = rows
+                    .iter()
+                    .find(|(_, rect)| rect.contains(pt))
+                    .map(|(id, _)| *id);
+                if let (Some(id), Some(Dialog::Vault(form))) = (id, &mut app.dialog) {
+                    form.select_entry(id, now_unix());
+                }
             } else {
-                for (field, rect) in vault_field_rects(form, d) {
+                for (field, rect) in fields {
                     if rect.contains(pt) {
                         if let Some(Dialog::Vault(form)) = &mut app.dialog {
                             form.focus_field(field);
@@ -3542,17 +3992,60 @@ fn main() {
                 } else if matches!(app.dialog, Some(Dialog::Vault(_))) {
                     // Vault dialog owns the keyboard while open,
                     // same contract as TOTP: typing goes to the
-                    // focused field, Tab cycles fields, Enter
-                    // submits (or adds an entry once unlocked),
-                    // Escape closes and wipes.
+                    // focused field, Tab/Shift+Tab cycle fields,
+                    // Enter submits (adds, or saves the edit,
+                    // or confirms an armed deletion). Up/Down
+                    // select an entry; Alt+R reveals/re-masks,
+                    // Alt+E edits, Alt+D arms deletion. Escape
+                    // peels one layer — revealed secret, pending
+                    // deletion, in-progress edit — and only then
+                    // closes and wipes, so it never leaves a
+                    // secret on screen. Any key is activity for
+                    // the 5-minute idle auto-lock.
+                    if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                        form.note_activity(now_unix());
+                    }
                     match key {
-                        Key::Escape => app.dialog = None,
+                        Key::Escape => {
+                            let revealed_id = match &app.dialog {
+                                Some(Dialog::Vault(form)) => form.selected_id(),
+                                _ => None,
+                            };
+                            let outcome = match &mut app.dialog {
+                                Some(Dialog::Vault(form)) => form.escape(now_unix()),
+                                _ => vault_gui::VaultEscape::CloseDialog,
+                            };
+                            match outcome {
+                                vault_gui::VaultEscape::CloseDialog => app.dialog = None,
+                                vault_gui::VaultEscape::HidSecret => {
+                                    if let Some(id) = revealed_id {
+                                        app.audit.append_local(
+                                            "security.vault.reveal",
+                                            &format!("entry {id}"),
+                                            "hidden",
+                                        );
+                                        app.persist();
+                                    }
+                                    app.status = "Secret hidden again.".into();
+                                }
+                                vault_gui::VaultEscape::CancelledDelete => {
+                                    app.status = "Deletion cancelled; the entry was kept.".into();
+                                }
+                                vault_gui::VaultEscape::CancelledEdit => {
+                                    app.status = "Edit cancelled.".into();
+                                }
+                            }
+                        }
                         Key::Enter => {
-                            let unlocked = matches!(
-                                &app.dialog,
-                                Some(Dialog::Vault(form)) if form.is_unlocked()
-                            );
-                            if unlocked {
+                            let (unlocked, pending_delete) = match &app.dialog {
+                                Some(Dialog::Vault(form)) => {
+                                    (form.is_unlocked(), form.pending_delete_id().is_some())
+                                }
+                                _ => (false, false),
+                            };
+                            if pending_delete {
+                                app.confirm_delete_vault_entry();
+                            } else if unlocked {
                                 app.add_vault_entry();
                             } else {
                                 app.submit_vault_form();
@@ -3560,7 +4053,29 @@ fn main() {
                         }
                         Key::Tab => {
                             if let Some(Dialog::Vault(form)) = &mut app.dialog {
-                                form.focus_next();
+                                if modifiers.shift {
+                                    form.focus_prev();
+                                } else {
+                                    form.focus_next();
+                                }
+                            }
+                        }
+                        Key::Up => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.select_prev(now_unix());
+                            }
+                        }
+                        Key::Down => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.select_next(now_unix());
+                            }
+                        }
+                        Key::Char(c) if modifiers.alt && !modifiers.ctrl && !modifiers.meta => {
+                            match c.to_ascii_lowercase() {
+                                'r' => app.toggle_vault_reveal(),
+                                'e' => app.begin_edit_vault_entry(),
+                                'd' => app.request_delete_vault_entry(),
+                                _ => {}
                             }
                         }
                         Key::Backspace => {
@@ -3624,6 +4139,12 @@ fn main() {
                 }
             }
             _ => dirty = false,
+        }
+        // Vault reveal re-mask / idle auto-lock, driven on
+        // every wake (the 250ms event timeout included) so
+        // both fire even if the dialog is left untouched.
+        if app.vault_tick() {
+            dirty = true;
         }
         if dirty {
             let scale = window.scale_factor();

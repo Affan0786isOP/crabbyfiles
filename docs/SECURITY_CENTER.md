@@ -121,7 +121,7 @@ DEPENDENCY_AUDIT.md for the honest audit status of each):
 | Encryption | ChaCha20-Poly1305 AEAD (RFC 8439, RustCrypto `chacha20poly1305`), fresh 96-bit nonce per save, full file header (magic, version, KDF id, KDF parameters, salt, nonce) as AEAD additional data so KDF-parameter tampering fails authentication; header KDF parameters are also range-capped before derivation so a hostile file cannot force unbounded CPU/memory work |
 | Randomness | OS RNG (`/dev/urandom`, `BCryptGenRandom` on Windows) via `foundation::tls::fill_random`; generation refuses to proceed without it |
 | Entries | Logins, secure notes, passkey references (no secret — the private key stays on the authenticator), optional TOTP secret with explicit parameters (algorithm/digits/period; versioned payload-v2 block, strict parsing, payload-v1 secret-only entries mean the otpauth defaults SHA-1/6/30s and stay byte-compatible), favorites, timestamps; strict length-prefixed payload parser with caps |
-| Behavior | Lock/auto-lock model (5 min default), master-password change re-salts and upgrades the work factor, `needs_rehash` flags below-default vaults, reuse/weak/stale/no-TOTP health counts, case-insensitive search (never over secrets), CSV import (browser/manager shape), atomic `0600` save, header readable without the password for the locked UI |
+| Behavior | Lock/idle auto-lock (5 min), master-password change re-salts and upgrades the work factor, `needs_rehash` flags below-default vaults, reuse/weak/stale/no-TOTP health counts, case-insensitive search (never over secrets), CSV import (browser/manager shape), atomic `0600` save under an inter-process advisory session lock (below), header readable without the password for the locked UI |
 | Generator | OS-RNG passwords with rejection sampling (no modulo bias), per-class guarantee + shuffle, approximate entropy readout; heuristic strength estimator labeled as an estimate |
 
 Honest limits:
@@ -143,17 +143,80 @@ Honest limits:
 - The GUI page shows locked-vault header metadata, a live TOTP
   demo and the real generator. **Creating a vault, unlocking it,
   browsing entry summaries (id/kind/title/username — never
-  secrets) and adding a login entry in the window are wired**
+  secrets), adding a login entry, revealing one entry's secret,
+  and editing/deleting entries in the window are wired**
   (`vault_gui.rs` form over the same vault core; masked fields
   wiped after every attempt, create is create-exclusive and
-  refuses to overwrite any existing vault file, add-entry rolls
-  back in memory if the re-seal save fails). Honest limits: no
-  secret reveal/export, no edit/delete UI yet, and idle
-  auto-lock is a model only — the window locks on
-  close/Escape/Lock, it does not yet enforce the 5-minute idle
-  timer. TOTP enroll/verify entry is likewise wired (masked
-  fields, cleared after every attempt) over the same core as
-  the headless path.
+  refuses to overwrite any existing vault file in any form —
+  regular file, dangling symlink, directory, FIFO — and a
+  non-regular or symlinked vault path is reported as
+  unreadable/tampered, never as "no vault yet"):
+  - **Idle auto-lock is enforced**, not just modeled: 5 minutes
+    without a key/click/operation in the dialog locks the form
+    (fields, summaries and any reveal wiped, session lock
+    released) even if the dialog is left open untouched; the
+    window also locks on close/Escape/Lock. A backwards clock
+    neither locks early nor extends the deadline.
+  - **Reveal is explicit and brief**: secrets are masked by
+    default and in summaries; revealing one entry shows it for
+    15 seconds, then it re-masks (also on navigation, typing,
+    Escape, edit/delete, and lock). The secret is borrowed from
+    the vault's own copy and never enters a message, summary,
+    or audit label (fixed labels only). There is still no
+    secret export.
+  - **Edit/delete persist before claiming success**: edit
+    (title/username, secret replaced only if typed — blank
+    keeps the current secret; kind/URL/notes/TOTP/favorite/
+    creation time preserved) rolls memory back to the original
+    entry if sealing/saving fails. Delete needs an explicit
+    request-then-confirm pair; if its save fails the form
+    fails closed and locks rather than claiming a deletion
+    disk may not have, so re-unlocking shows what is stored.
+    Add-entry likewise rolls back in memory on save failure.
+    One named ambiguity: a parent-directory sync failure after
+    the atomic rename reports failure even though the new file
+    is already in place (the error says so); no success is
+    claimed either way.
+  - **Inter-process session lock**: create/unlock acquire an
+    advisory OS file lock on `vault.crabvault.lock` beside the
+    vault before touching the file, hold it for the whole
+    unlocked session, and save only through the locked save
+    paths under it. A second CrabbyFiles window/process
+    unlocking or creating the same vault waits a bounded
+    5 seconds, then fails closed with a fixed "open in another
+    window" message (no path or secret in the message or audit
+    label) instead of racing or silently overwriting entries.
+    Manual lock, auto-lock, and closing/dropping the dialog
+    release it (after wiping). The lock file itself is left in
+    place — the kernel releases the lock when the holder's
+    handle closes, including on process death, so a leftover
+    lock file is not a stale lock. **Advisory-only limit**: a
+    hostile process running as the same user can ignore or
+    unlink the lock; it prevents accidental lost updates
+    between cooperating CrabbyFiles processes and is not a
+    security boundary against same-uid malware. Read-only
+    header display takes no lock (atomic-rename saves mean it
+    always sees a complete old or new vault).
+  - **File hardening on Unix**: vault and lock files are
+    `0600` (created so and verified/tightened before use),
+    saves stage a unique `create_new` temp (`0600`, fsync,
+    rename, parent-directory fsync; a planted temp symlink is
+    never followed), and symlinked/non-regular/multi-hardlink/
+    group-or-other-accessible vault or lock files, symlinked
+    parent-directory components, and other-writable vault
+    directories are refused rather than followed or silently
+    replaced. `O_NOFOLLOW` open is used on Linux/macOS; on
+    other Unix targets a stat/open swap race remains.
+  - **Still owed / not claimed**: live-window proof of the
+    dialog flows (evidence so far is the form state machine's
+    unit tests over real files, not a driven window), a dialog
+    screenshot, and Windows proof — on non-Unix targets there
+    is no `0600` mode or `O_NOFOLLOW` here (the created file
+    inherits the directory's ACLs; `create_new` exclusivity
+    and the OS file lock still apply), so Windows ACL behavior
+    is unverified. TOTP enroll/verify entry is likewise wired
+    (masked fields, cleared after every attempt) over the same
+    core as the headless path.
 
 ### Authenticator codes (`crates/crabby-security/src/totp.rs`)
 

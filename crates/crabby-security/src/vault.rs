@@ -58,8 +58,29 @@
 //!   PBKDF2 vaults at/above the floor still unlock and migrate
 //!   to Argon2id; they are flagged by `needs_rehash` until
 //!   then.
+//! - Inter-process locking ([`VaultLock`]) is advisory: it
+//!   serializes cooperating CrabbyFiles processes across the
+//!   unlock-load → edit → save read-modify-write sequence so
+//!   two windows cannot silently overwrite each other's
+//!   entries. It is an OS file lock (`flock`/`LockFileEx` via
+//!   `File::try_lock`) on `<vault>.lock`, released by the
+//!   kernel when the holder's handle closes, including on
+//!   process death — a leftover lock *file* is therefore not
+//!   a stale lock and is never deleted (deleting it under a
+//!   holder would split the lock domain). A hostile process
+//!   running as the same user can ignore or unlink it; this
+//!   lock prevents accidental lost updates between our own
+//!   processes, it is not a security boundary against
+//!   same-uid malware. While a session lock is held, a second
+//!   process's unlock-for-edit/save fails closed after a
+//!   bounded wait; read-only [`load_sealed`] snapshots remain
+//!   possible because saves rename atomically. Vault paths
+//!   whose parent chain contains a symlink, whose parent
+//!   directory is other-writable, or whose vault file
+//!   is group/other-accessible are refused rather than
+//!   silently trusted (see the file I/O section).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use foundation::crypto::{chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hmac_sha256};
 
@@ -1664,37 +1685,700 @@ pub struct VaultHealth {
 }
 
 // ------------------------------------------------------------ file I/O
+//
+// Inter-process locking + hardened save/load.
+//
+// The lost-update hazard: process A unlocks (loads), process B
+// unlocks (loads the same bytes), A adds an entry and saves,
+// B adds an entry and saves over A's vault — A's entry is
+// silently gone even though every individual rename was
+// atomic. The fix is an advisory OS file lock held across the
+// whole read-modify-write sequence, mirroring the
+// notifications store lock (`crabby-notifications` persist):
+// `<vault>.lock` beside the vault, created 0600, opened
+// no-follow/non-blocking so a planted symlink/FIFO is refused
+// instead of followed or blocked on, inode re-verified after
+// locking so a swapped lock path cannot split the lock
+// domain, bounded wait then fail closed. The kernel releases
+// the lock when the holder's handle closes (including on
+// process death), so there is no stale-lock breaking and the
+// lock file is never deleted by us.
+//
+// Entry points:
+// - [`unlock_vault_file`] / [`create_vault_file`] acquire the
+//   session lock and return it with the unlocked vault; hold
+//   it until lock/drop of the vault, and persist edits with
+//   [`UnlockedVault::add_entry_and_save_locked`] /
+//   [`UnlockedVault::save_to_file_locked`] /
+//   [`save_sealed_locked`].
+// - [`save_sealed`] acquires the lock itself for the duration
+//   of the write, so even a caller that never took a session
+//   lock cannot clobber a session another process holds — it
+//   waits boundedly, then errors. (Calling plain `save_sealed`
+//   for a vault whose session lock *this* process already
+//   holds therefore times out: use the `_locked` form.)
+// - [`load_sealed`] takes no lock: it is a read-only snapshot,
+//   and atomic-rename saves mean it always sees a complete
+//   old or new vault. It must not be used as the load half of
+//   a read-modify-write without holding [`VaultLock`].
 
-/// Atomically write sealed vault bytes: unique `create_new`
-/// temp file in the same directory (`0600` at creation on
-/// Unix), fsync, rename over the target, parent-directory
-/// fsync. A crash mid-write leaves the previous vault intact,
-/// and a symlink planted at a guessed temp path is never
-/// followed (the temp name is unpredictable and `create_new`
-/// refuses pre-existing paths).
-pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
-    // Never atomically replace a good vault with bytes this
-    // build could not even parse/load back.
+/// How long a writer waits for the vault lock before failing
+/// closed (no read-for-edit, no write) instead of clobbering.
+/// A session holder may keep the lock while its vault is
+/// unlocked, so this is not "the holder is wedged" detection;
+/// it bounds how long a second window waits before telling
+/// the user the vault is open elsewhere.
+pub const VAULT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The advisory lock file beside a vault: `<vault>.lock`.
+/// Never read, written, renamed, or deleted by us.
+pub fn vault_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// RAII guard for the vault session lock; dropping it (closing
+/// the handle) releases the OS lock. Hold it from
+/// unlock-load/create until the vault is locked/dropped.
+pub struct VaultLock {
+    _file: std::fs::File,
+    vault_path: PathBuf,
+}
+
+impl std::fmt::Debug for VaultLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultLock")
+            .field("vault_path", &self.vault_path)
+            .finish()
+    }
+}
+
+impl VaultLock {
+    /// The vault path this lock was acquired for.
+    pub fn vault_path(&self) -> &Path {
+        &self.vault_path
+    }
+    fn check_path(&self, path: &Path) -> VaultResult<()> {
+        // Exact-path comparison, fail closed: a lock taken for
+        // one spelling of a path does not prove exclusion for
+        // another spelling (relative vs absolute, `..`, …), so
+        // `_locked` saves must use the path the lock names.
+        if self.vault_path != path {
+            return Err(VaultError::Io(format!(
+                "vault lock was acquired for {}, not {}; refusing to save under the wrong lock",
+                self.vault_path.display(),
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Every existing component of `parent` must be a plain
+/// directory (macOS canonical /tmp, /var, /etc links exempt),
+/// so lock/temp/rename cannot be redirected through a symlink
+/// planted in the vault's directory chain. Mirrors the
+/// notifications store check. Honest cost: a vault under a
+/// legitimately symlinked home/state directory is refused
+/// with this error rather than followed; point the state
+/// directory at the real path.
+fn check_parent_components(parent: &Path) -> VaultResult<()> {
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue; // does not exist yet; creation is checked after
+        };
+        if md.file_type().is_symlink() {
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && std::fs::read_link(&cur)
+                    .map(|t| {
+                        matches!(
+                            t.to_str(),
+                            Some("private/tmp" | "private/var" | "private/etc")
+                        )
+                    })
+                    .unwrap_or(false);
+            if exempt {
+                continue;
+            }
+            return Err(VaultError::Io(format!(
+                "vault directory component is a symlink: {}; refusing to follow it",
+                cur.display()
+            )));
+        }
+        if !md.is_dir() {
+            return Err(VaultError::Io(format!(
+                "vault directory component is not a directory: {}",
+                cur.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The directory a vault path lives in (`.` for a bare file
+/// name), with the component and writability checks applied.
+/// An other-writable parent lets any local user swap the
+/// vault/lock/temp entries between our checks and the rename,
+/// so it is refused. Group-writable is *not* refused: umask
+/// 002 with a user-private group is a standard setup (and the
+/// directories we create ourselves are 0700 anyway), so
+/// refusing it would break ordinary installs; the residual
+/// risk in a genuinely shared group, and in ancestors above
+/// the parent (not mode-checked), is documented rather than
+/// silently claimed away.
+fn checked_parent_dir(path: &Path) -> VaultResult<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    check_parent_components(&parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = std::fs::symlink_metadata(&parent) {
+            if md.is_dir() && md.permissions().mode() & 0o002 != 0 {
+                return Err(VaultError::Io(format!(
+                    "vault directory {} is other-writable; refusing to trust it (chmod 700 it)",
+                    parent.display()
+                )));
+            }
+        }
+    }
+    Ok(parent)
+}
+
+/// Acquire the exclusive vault lock with [`VAULT_LOCK_TIMEOUT`].
+pub fn acquire_vault_lock(path: &Path) -> VaultResult<VaultLock> {
+    acquire_vault_lock_with_timeout(path, VAULT_LOCK_TIMEOUT)
+}
+
+/// Acquire the exclusive vault lock, waiting at most `timeout`
+/// for a current holder. Fail-closed: on timeout, a symlinked
+/// or non-regular lock file, a hardlinked or
+/// group/other-accessible lock file that cannot be tightened
+/// to 0600, or a symlinked/writable vault parent, this errors
+/// and the caller must not read-for-edit or write. A zero
+/// timeout is a single non-blocking attempt.
+pub fn acquire_vault_lock_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> VaultResult<VaultLock> {
+    checked_parent_dir(path)?;
+    // Create the parent (0700 for directories we create) the
+    // same way the atomic writer does, then re-check: creation
+    // must not have followed a component swapped in meanwhile.
+    crate::ensure_parent_dir(path).map_err(VaultError::Io)?;
+    checked_parent_dir(path)?;
+    let lock_path = vault_lock_path(path);
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        // Pre-checks give precise errors; the no-follow open
+        // below closes the race for the final component.
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(VaultError::Io(format!(
+                    "vault lock {} is a symlink; refusing to follow it",
+                    lock_path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(VaultError::Io(format!(
+                    "vault lock {} is not a regular file; refusing",
+                    lock_path.display()
+                )));
+            }
+            _ => {}
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            // O_NOFOLLOW | O_NONBLOCK (same flag values as the
+            // notifications store lock): never follow a planted
+            // symlink, never block opening a planted FIFO.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x0004;
+            opts.custom_flags(flags);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| VaultError::Io(format!("open vault lock {}: {e}", lock_path.display())))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| VaultError::Io(format!("stat vault lock {}: {e}", lock_path.display())))?;
+        if !meta.is_file() {
+            return Err(VaultError::Io(format!(
+                "vault lock {} is not a regular file; refusing",
+                lock_path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.nlink() > 1 {
+                return Err(VaultError::Io(format!(
+                    "vault lock {} has multiple hard links; refusing",
+                    lock_path.display()
+                )));
+            }
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                // A pre-existing lock file with wider (or
+                // owner-locked-out) permissions: tighten via the
+                // open handle, or fail closed. If it is owned by
+                // another user this fails, as it should — we do
+                // not lock through someone else's file.
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        VaultError::Io(format!(
+                            "vault lock {} is not owner-only (0600) and cannot be tightened: {e}; refusing",
+                            lock_path.display()
+                        ))
+                    })?;
+                let mode = file
+                    .metadata()
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0);
+                if mode != 0o600 {
+                    return Err(VaultError::Io(format!(
+                        "vault lock {} could not be made owner-only (0600); refusing",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+        match file.try_lock() {
+            Ok(()) => {
+                // The path must still name the inode we locked.
+                // If it was unlinked/replaced while we waited, a
+                // writer opening the new path would lock a
+                // different inode and neither of us would exclude
+                // the other; drop and retry on the current path.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let still_ours = std::fs::symlink_metadata(&lock_path)
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && m.dev() == meta.dev()
+                                && m.ino() == meta.ino()
+                        })
+                        .unwrap_or(false);
+                    if !still_ours {
+                        drop(file);
+                        if std::time::Instant::now() >= deadline {
+                            return Err(VaultError::Io(format!(
+                                "vault lock {} kept being replaced; retry",
+                                lock_path.display()
+                            )));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                }
+                return Ok(VaultLock {
+                    _file: file,
+                    vault_path: path.to_path_buf(),
+                });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                drop(file);
+                if std::time::Instant::now() >= deadline {
+                    return Err(VaultError::Io(format!(
+                        "vault {} is locked by another process (it is open in another CrabbyFiles window); not reading or modifying it — lock or close it there, then retry",
+                        path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(VaultError::Io(format!("lock {}: {e}", lock_path.display())));
+            }
+        }
+    }
+}
+
+/// Structural minimum for sealed bytes: header + smallest
+/// possible payload (version + next_id + count = 13 bytes) +
+/// AEAD tag. Anything shorter cannot be a vault this build
+/// sealed, whatever its header claims.
+fn validate_sealed_structure(sealed: &[u8]) -> VaultResult<VaultHeader> {
     if sealed.len() > MAX_VAULT_FILE_LEN {
         return Err(VaultError::Validation(
-            "sealed vault exceeds the maximum file size; refusing to save".into(),
+            "sealed vault exceeds the maximum file size; refusing".into(),
         ));
     }
     let header = parse_header(sealed)?;
-    // Never persist a downgraded vault: below-floor stored
-    // parameters are refused here too, not just at unlock.
-    header.kdf_params().validate_policy()?;
-    crate::write_atomic_private(path, sealed).map_err(VaultError::Io)
+    if sealed.len() < header.header_len + 13 + 16 {
+        return Err(VaultError::Malformed(
+            "sealed vault is too short to contain a payload; refusing".into(),
+        ));
+    }
+    Ok(header)
 }
 
+/// Full pre-save validation: structure plus KDF policy floor.
+/// Never atomically replace a good vault with bytes this build
+/// could not load back or would refuse to unlock. (AEAD
+/// validity cannot be checked without the key; callers that
+/// seal in-process should use
+/// [`UnlockedVault::save_to_file_locked`] so hand-carried
+/// bytes never enter the picture.)
+fn validate_sealed_for_save(sealed: &[u8]) -> VaultResult<()> {
+    let header = validate_sealed_structure(sealed)?;
+    header.kdf_params().validate_policy()
+}
+
+/// Refuse to save over a target that is not exactly the kind
+/// of file a vault should be. Rename would safely replace a
+/// symlink itself (never write through it), but a vault path
+/// that has become a symlink/FIFO/directory/hardlink or
+/// group/other-accessible since unlock is evidence of
+/// tampering or a bad restore; silently replacing it would
+/// hide that. Fail closed and say so.
+fn check_existing_vault_target(path: &Path) -> VaultResult<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(VaultError::Io(format!(
+                "cannot stat {}: {e}",
+                path.display()
+            )))
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VaultError::Io(format!(
+            "{} is not a regular file; refusing to replace it with the vault",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() > 1 {
+            return Err(VaultError::Io(format!(
+                "{} has multiple hard links; refusing to replace it as the vault",
+                path.display()
+            )));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(VaultError::Io(format!(
+                "{} is group/other-accessible; refusing to save over it (chmod 600 it first)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The write itself, lock already held: unique `create_new`
+/// temp in the same directory (0600 at creation on Unix,
+/// verified/tightened before rename so a hostile umask cannot
+/// produce a saved-but-unreadable or group-readable vault),
+/// fsync, rename over the target, parent-directory fsync. A
+/// crash mid-write leaves the previous vault intact; a
+/// symlink planted at a guessed temp path is never followed.
+/// The one unavoidable ambiguity is named in the error: if
+/// the rename succeeded but the directory sync failed, the
+/// new vault *is* in place and only its crash-durability is
+/// unconfirmed — callers must not report "not saved".
+fn save_sealed_locked_inner(path: &Path, sealed: &[u8]) -> VaultResult<()> {
+    checked_parent_dir(path)?;
+    check_existing_vault_target(path)?;
+    let tmp = crate::stage_private_temp(path, sealed).map_err(VaultError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let staged_ok = std::fs::symlink_metadata(&tmp)
+            .map(|m| {
+                m.is_file()
+                    && !m.file_type().is_symlink()
+                    && m.permissions().mode() & 0o777 == 0o600
+            })
+            .unwrap_or(false);
+        if !staged_ok {
+            // Tighten our own unique temp (never the target
+            // path) and re-verify; anything else is refused
+            // with the temp removed and the old vault intact.
+            let tightened = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .is_ok()
+                && std::fs::symlink_metadata(&tmp)
+                    .map(|m| {
+                        m.is_file()
+                            && !m.file_type().is_symlink()
+                            && m.permissions().mode() & 0o777 == 0o600
+                    })
+                    .unwrap_or(false);
+            if !tightened {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(VaultError::Io(format!(
+                    "staged vault temp {} is not owner-only (0600); not saving",
+                    tmp.display()
+                )));
+            }
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(VaultError::Io(format!(
+            "cannot replace {}: {e}",
+            path.display()
+        )));
+    }
+    crate::sync_parent_dir(path).map_err(|e| {
+        VaultError::Io(format!(
+            "vault {} was replaced, but syncing its directory failed ({e}); the new vault is saved, only its crash-durability is unconfirmed — re-unlock to verify",
+            path.display()
+        ))
+    })
+}
+
+/// Atomically write sealed vault bytes under the vault lock,
+/// acquired here for the write. See the section docs: if
+/// another process holds a session lock this waits
+/// [`VAULT_LOCK_TIMEOUT`] and then fails closed without
+/// touching the vault.
+pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
+    validate_sealed_for_save(sealed)?;
+    let _lock = acquire_vault_lock(path)?;
+    save_sealed_locked_inner(path, sealed)
+}
+
+/// [`save_sealed`] with the session lock already held by the
+/// caller (the unlock-load → edit → save sequence). The lock
+/// must have been acquired for exactly `path`.
+pub fn save_sealed_locked(path: &Path, sealed: &[u8], lock: &VaultLock) -> VaultResult<()> {
+    validate_sealed_for_save(sealed)?;
+    lock.check_path(path)?;
+    save_sealed_locked_inner(path, sealed)
+}
+
+/// Create-exclusive write of a brand-new sealed vault, lock
+/// already held: refuses if anything at all (including a
+/// dangling symlink) already exists at `path`, writes 0600,
+/// fsyncs file and parent directory. On any failure the
+/// partial file we created is removed (inode-verified on
+/// Unix, so a path swapped in meanwhile is never deleted) and
+/// no success is claimed.
+pub fn create_new_sealed_locked(path: &Path, sealed: &[u8], lock: &VaultLock) -> VaultResult<()> {
+    validate_sealed_for_save(sealed)?;
+    lock.check_path(path)?;
+    checked_parent_dir(path)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(VaultError::Io(format!(
+            "vault file {} already exists; refusing to overwrite it",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            VaultError::Io(format!(
+                "vault file {} already exists; refusing to overwrite it",
+                path.display()
+            ))
+        } else {
+            VaultError::Io(format!("could not create {}: {e}", path.display()))
+        }
+    })?;
+    use std::io::Write;
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Exact 0600 regardless of umask, via the handle.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(sealed)?;
+        file.sync_all()?;
+        crate::sync_parent_dir(path).map_err(std::io::Error::other)
+    })();
+    if let Err(e) = result {
+        // Remove only the file we created: if the path no
+        // longer names our inode, leave whatever is there.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ours = match (file.metadata(), std::fs::symlink_metadata(path)) {
+                (Ok(open), Ok(at_path)) => {
+                    !at_path.file_type().is_symlink()
+                        && open.dev() == at_path.dev()
+                        && open.ino() == at_path.ino()
+                }
+                _ => false,
+            };
+            drop(file);
+            if ours {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(VaultError::Io(format!(
+            "could not write the new vault file {}: {e}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Read sealed vault bytes: bounded (64 MiB cap enforced on
+/// stat and again while reading), regular-file-only,
+/// no-symlink, single-hardlink, not group/other-writable (all
+/// via `crate::read_bounded`), plus vault-specific refusals:
+/// a group/other-*readable* vault (sealed bytes and KDF
+/// parameters exposed to other local users for offline attack
+/// is never silently accepted), a symlinked/writable parent
+/// chain, and bytes that are not even a structurally valid
+/// sealed vault. Read-only snapshot; see the section docs for
+/// why this takes no lock and must not anchor a
+/// read-modify-write by itself.
 pub fn load_sealed(path: &Path) -> VaultResult<Vec<u8>> {
-    // Same bounded, regular-file-only, no-symlink read as durable
-    // state: a planted symlink/FIFO at the vault path must not be
-    // followed or hang the unlock path.
-    match crate::read_bounded(path, MAX_VAULT_FILE_LEN as u64) {
-        Ok(Some(bytes)) => Ok(bytes),
-        Ok(None) => Err(VaultError::Io("vault file does not exist".into())),
-        Err(e) => Err(VaultError::Io(e)),
+    checked_parent_dir(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+                return Err(VaultError::Io(format!(
+                    "{} is group/other-accessible; refusing to unlock it (chmod 600 it first)",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let bytes = match crate::read_bounded(path, MAX_VAULT_FILE_LEN as u64) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(VaultError::Io("vault file does not exist".into())),
+        Err(e) => return Err(VaultError::Io(e)),
+    };
+    validate_sealed_structure(&bytes)?;
+    Ok(bytes)
+}
+
+/// Unlock a vault file for editing: acquire the session lock
+/// first, then load and decrypt under it, returning the lock
+/// with the vault. Hold the lock until the vault is
+/// locked/dropped and save edits via the `_locked` paths; a
+/// second process attempting the same fails closed after
+/// [`VAULT_LOCK_TIMEOUT`] instead of racing the first.
+pub fn unlock_vault_file(
+    path: &Path,
+    password: &[u8],
+    now_unix: u64,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    unlock_vault_file_with_timeout(path, password, now_unix, VAULT_LOCK_TIMEOUT)
+}
+
+pub(crate) fn unlock_vault_file_with_timeout(
+    path: &Path,
+    password: &[u8],
+    now_unix: u64,
+    timeout: std::time::Duration,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    let lock = acquire_vault_lock_with_timeout(path, timeout)?;
+    let sealed = load_sealed(path)?;
+    let vault = UnlockedVault::unlock(&sealed, password, now_unix)?;
+    Ok((vault, lock))
+}
+
+/// Create a brand-new vault file: session lock first, refuse
+/// if anything already exists at `path`, create + seal +
+/// create-exclusive write under the lock, returning the lock
+/// with the unlocked vault. On failure nothing is claimed
+/// created and no partial vault is left behind.
+pub fn create_vault_file(
+    path: &Path,
+    password: &[u8],
+    rng: &mut dyn RandomSource,
+    now_unix: u64,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    create_vault_file_with_timeout(path, password, rng, now_unix, VAULT_LOCK_TIMEOUT)
+}
+
+/// [`create_vault_file`] with a caller-chosen lock wait, so
+/// the GUI form's tests can exercise contention without
+/// waiting out [`VAULT_LOCK_TIMEOUT`]. Production callers use
+/// [`create_vault_file`].
+pub(crate) fn create_vault_file_with_timeout(
+    path: &Path,
+    password: &[u8],
+    rng: &mut dyn RandomSource,
+    now_unix: u64,
+    timeout: std::time::Duration,
+) -> VaultResult<(UnlockedVault, VaultLock)> {
+    // Refuse a bad password before creating the parent
+    // directory or lock file as a side effect.
+    validate_master_password(password)?;
+    let lock = acquire_vault_lock_with_timeout(path, timeout)?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(VaultError::Io(format!(
+            "vault file {} already exists; refusing to overwrite it",
+            path.display()
+        )));
+    }
+    let mut vault = UnlockedVault::create(password, rng, now_unix)?;
+    let sealed = vault.seal(rng)?;
+    create_new_sealed_locked(path, &sealed, &lock)?;
+    Ok((vault, lock))
+}
+
+impl UnlockedVault {
+    /// Seal and persist under the held session lock. This is
+    /// the save half of every edit path (add/update/remove,
+    /// password change, migration): the lock the caller holds
+    /// from [`unlock_vault_file`]/[`create_vault_file`] is what
+    /// makes the read-modify-write sequence exclusive.
+    pub fn save_to_file_locked(
+        &mut self,
+        path: &Path,
+        lock: &VaultLock,
+        rng: &mut dyn RandomSource,
+    ) -> VaultResult<()> {
+        let sealed = self.seal(rng)?;
+        save_sealed_locked(path, &sealed, lock)
+    }
+
+    /// Add an entry and persist it under the held session lock
+    /// before claiming success. If sealing/saving fails, the
+    /// entry is rolled back out of memory so memory matches
+    /// the vault on disk (with the one named ambiguity: a
+    /// post-rename directory-sync failure reports that the new
+    /// vault *is* saved; the rollback then leaves memory
+    /// behind disk and the caller should re-unlock).
+    pub fn add_entry_and_save_locked(
+        &mut self,
+        entry: VaultEntry,
+        now_unix: u64,
+        path: &Path,
+        lock: &VaultLock,
+        rng: &mut dyn RandomSource,
+    ) -> VaultResult<u64> {
+        let id = self.add(entry, now_unix)?;
+        if let Err(e) = self.save_to_file_locked(path, lock, rng) {
+            self.remove(id, now_unix);
+            return Err(e);
+        }
+        Ok(id)
     }
 }
 
@@ -3019,5 +3703,280 @@ mod tests {
         );
         // The pre-existing secret-only entry reads as defaults.
         assert_eq!(unlocked.entries()[0].totp_params, Some(TotpParams::DEFAULT));
+    }
+
+    // ---- inter-process lock + hostile save/load regressions ----
+
+    /// Unique test dir under the workspace (not /tmp).
+    fn vault_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target-lock/vault-test-tmp")
+            .join(format!("{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sealed_fixture() -> Vec<u8> {
+        let mut rng = SeqRandom(5);
+        let mut vault = UnlockedVault::create(b"master pw", &mut rng, 100).unwrap();
+        vault
+            .add(VaultEntry::new_login("Mail", "u", "hunter2!", 100), 100)
+            .unwrap();
+        vault.seal(&mut rng).unwrap()
+    }
+
+    #[test]
+    fn vault_lock_contention_release_and_save_under_lock() {
+        let dir = vault_test_dir("lock-contention");
+        let path = dir.join("vault.crabvault");
+        let sealed = sealed_fixture();
+        let lock = acquire_vault_lock(&path).unwrap();
+        assert_eq!(lock.vault_path(), path.as_path());
+        // Second acquisition (as another process would attempt)
+        // is refused while held, with a clear error.
+        let err = acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("locked by another process"), "{err}");
+        // Plain save_sealed (no session lock of its own) must
+        // not clobber while the session lock is held: it waits,
+        // then succeeds once the holder releases.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let save_path = path.clone();
+        let save_sealed_bytes = sealed.clone();
+        let saver = std::thread::spawn(move || {
+            let r = save_sealed(&save_path, &save_sealed_bytes);
+            let _ = tx.send(r.map_err(|e| e.to_string()));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "save_sealed must wait for the session lock, not write through it"
+        );
+        // Save under the held lock works and roundtrips.
+        save_sealed_locked(&path, &sealed, &lock).unwrap();
+        assert_eq!(load_sealed(&path).unwrap(), sealed);
+        // A lock for a different path proves nothing here.
+        let other = dir.join("other.crabvault");
+        assert!(save_sealed_locked(&other, &sealed, &lock).is_err());
+        drop(lock);
+        // The waiting saver now completes; lock file remains
+        // (never deleted) but is immediately re-acquirable —
+        // a leftover lock file is not a stale lock.
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        saver.join().unwrap();
+        assert!(vault_lock_path(&path).exists());
+        let lock2 = acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).unwrap();
+        drop(lock2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_lock_refuses_symlink_fifo_dir_and_hardlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = vault_test_dir("lock-hostile");
+        let path = dir.join("vault.crabvault");
+        let lock_path = vault_lock_path(&path);
+        // Symlink lock -> victim: refused, victim untouched.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"important").unwrap();
+        std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        std::fs::remove_file(&lock_path).unwrap();
+        // FIFO lock: refused without blocking.
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&lock_path)
+            .status()
+            .unwrap()
+            .success());
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        std::fs::remove_file(&lock_path).unwrap();
+        // Directory at the lock path: refused.
+        std::fs::create_dir(&lock_path).unwrap();
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        std::fs::remove_dir(&lock_path).unwrap();
+        // Hardlinked lock file: refused.
+        std::fs::write(&lock_path, b"").unwrap();
+        std::fs::hard_link(&lock_path, dir.join("alias")).unwrap();
+        assert!(acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).is_err());
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        // Pre-existing group/other-readable lock file is
+        // tightened to 0600, not silently used as-is.
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let lock = acquire_vault_lock_with_timeout(&path, std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_unlock_session_lock_excludes_second_process() {
+        let dir = vault_test_dir("session");
+        let path = dir.join("vault.crabvault");
+        let mut rng = SeqRandom(9);
+        let (mut vault, lock) = create_vault_file(&path, b"master pw", &mut rng, 100).unwrap();
+        // Add-entry save under the session lock.
+        let id = vault
+            .add_entry_and_save_locked(
+                VaultEntry::new_login("Mail", "u", "hunter2!", 100),
+                100,
+                &path,
+                &lock,
+                &mut rng,
+            )
+            .unwrap();
+        // A second unlock-for-edit while the session is held
+        // fails closed instead of racing the first.
+        let err =
+            unlock_vault_file_with_timeout(&path, b"master pw", 100, std::time::Duration::ZERO)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("locked by another process"), "{err}");
+        // Read-only snapshot still works under the session lock.
+        assert!(load_sealed(&path).is_ok());
+        // Create over an existing vault is refused.
+        assert!(create_vault_file(&path, b"master pw", &mut rng, 100).is_err());
+        drop(lock);
+        vault.lock();
+        // After release, unlock sees the saved entry.
+        let (reopened, lock2) = unlock_vault_file(&path, b"master pw", 200).unwrap();
+        assert_eq!(reopened.entries().len(), 1);
+        assert_eq!(reopened.entries()[0].id, id);
+        drop(lock2);
+        // Wrong password: error, and the lock is released with
+        // the failed attempt (next unlock is not blocked).
+        assert!(unlock_vault_file(&path, b"wrong password", 200).is_err());
+        let (_v, lock3) =
+            unlock_vault_file_with_timeout(&path, b"master pw", 200, std::time::Duration::ZERO)
+                .unwrap();
+        drop(lock3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_and_load_refuse_hostile_targets_and_parents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = vault_test_dir("hostile-targets");
+        let sealed = sealed_fixture();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"important").unwrap();
+        // Symlink target: save refuses (does not silently
+        // replace the link), victim untouched; load refuses.
+        let path = dir.join("vault.crabvault");
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        assert!(save_sealed(&path, &sealed).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"important");
+        assert!(load_sealed(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+        // Group/other-readable vault: load and save both refuse
+        // until chmod 600.
+        save_sealed(&path, &sealed).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_sealed(&path).unwrap_err().to_string();
+        assert!(err.contains("group/other-accessible"), "{err}");
+        assert!(save_sealed(&path, &sealed).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(load_sealed(&path).unwrap(), sealed);
+        // Hardlinked vault: load and save refuse.
+        std::fs::hard_link(&path, dir.join("alias")).unwrap();
+        assert!(load_sealed(&path).is_err());
+        assert!(save_sealed(&path, &sealed).is_err());
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        // FIFO vault: load refuses without hanging.
+        let fifo = dir.join("fifo.crabvault");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(load_sealed(&fifo).is_err());
+        // Symlinked parent component: refused, nothing written
+        // through it.
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(save_sealed(&link.join("vault.crabvault"), &sealed).is_err());
+        assert!(!real.join("vault.crabvault").exists());
+        assert!(load_sealed(&link.join("vault.crabvault")).is_err());
+        // Other-writable parent: refused. (Group-writable is
+        // allowed: umask 002 + user-private group is standard.)
+        let open_dir = dir.join("open");
+        std::fs::create_dir(&open_dir).unwrap();
+        std::fs::set_permissions(&open_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(save_sealed(&open_dir.join("vault.crabvault"), &sealed).is_err());
+        assert!(!open_dir.join("vault.crabvault").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_load_refuse_truncated_or_garbage_sealed_bytes() {
+        let dir = vault_test_dir("truncated");
+        let path = dir.join("vault.crabvault");
+        let sealed = sealed_fixture();
+        save_sealed(&path, &sealed).unwrap();
+        // Header-valid but payload-truncated bytes (header +
+        // tag only) must not replace the good vault.
+        let header = parse_header(&sealed).unwrap();
+        let truncated = &sealed[..header.header_len + 16];
+        assert!(save_sealed(&path, truncated).is_err());
+        assert_eq!(load_sealed(&path).unwrap(), sealed);
+        // Garbage at the vault path: load refuses structurally
+        // instead of handing callers bytes that look sealed.
+        let garbage = dir.join("garbage.crabvault");
+        std::fs::write(&garbage, b"not a vault at all, honestly").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&garbage, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(load_sealed(&garbage).is_err());
+        // No temp files left behind by refused saves.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_entry_and_save_locked_rolls_back_on_save_failure() {
+        let dir = vault_test_dir("rollback");
+        // Vault path is a directory: the save must refuse, and
+        // the in-memory entry must be rolled back so memory
+        // matches disk.
+        let path = dir.join("vault.crabvault");
+        std::fs::create_dir(&path).unwrap();
+        let lock = acquire_vault_lock(&path).unwrap();
+        let mut rng = SeqRandom(3);
+        let mut vault = UnlockedVault::create(b"master pw", &mut rng, 100).unwrap();
+        let err = vault
+            .add_entry_and_save_locked(
+                VaultEntry::new_login("Mail", "u", "hunter2!", 100),
+                100,
+                &path,
+                &lock,
+                &mut rng,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(vault.entries().is_empty());
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
