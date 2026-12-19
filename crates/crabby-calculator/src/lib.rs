@@ -44,7 +44,19 @@
 //! and conjugate Bayesian posteriors, ridge/logistic/Huber/
 //! k-NN regression with classification metrics, SI
 //! dimensional analysis, and Kalman/alpha-beta trackers
-//! with PCA and singular values.
+//! with PCA and singular values. Leap-10 adds `leap10`:
+//! graph depth (max flow/min cut, bipartite matching,
+//! Hungarian assignment, PageRank, SCCs, Eulerian circuits,
+//! articulation points/bridges, Held-Karp TSP, colouring),
+//! Markov depth (n-step, communicating classes, absorbing
+//! chains, hitting times/probabilities, exact stationary
+//! laws, CTMC uniformisation, entropy rate), queueing
+//! theory (Erlang B/C, M/M/1, M/M/c, M/M/c/K, M/G/1,
+//! priority queues, birth-death laws, staffing), continued
+//! fractions and Pell equations, and amortisation depth
+//! (extra payments, balloon/graduated/adjustable/
+//! interest-only schedules, APR with fees, biweekly
+//! payoff, refinance NPV).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -57,6 +69,7 @@ pub mod calc;
 pub mod convert;
 pub mod engine;
 pub mod graph;
+pub mod leap10;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -198,4 +211,25 @@ pub use leap9::{
     SiDimension, Window, MAX_FIR_TAPS, MAX_LEAP9_VALUES, MAX_ODE_DIM, MAX_ODE_STEPS, MAX_OPT_DIM,
     MAX_OPT_ITERATIONS, MAX_RATIONAL_ROOT_SCAN, MAX_RATPOLY_DEGREE, MAX_REGRESSION_FEATURES,
     MAX_REGRESSION_ROWS, MAX_SIGNAL_LEN, MAX_TRACKER_STEPS,
+};
+
+pub use leap10::{
+    adjustable_rate_schedule, apr_with_fees, articulation_and_bridges, balance_after_payments,
+    balloon_amount, balloon_schedule, bipartite_coloring, bipartite_matching,
+    bipartite_matching_size, birth_death_stationary, biweekly_payoff, cf_convergents, cf_value,
+    ctmc_distribution, ctmc_stationary, erlang_b, erlang_c, eulerian_circuit,
+    graduated_initial_payment, graduated_schedule, greedy_coloring, hungarian_assignment,
+    interest_only_schedule, level_payment, littles_law_mean_number, markov_absorbing_analysis,
+    markov_communicating_classes, markov_entropy_rate, markov_hit_probability_before,
+    markov_mean_hitting_times, markov_n_step_distribution, markov_recurrent_transient,
+    markov_stationary_exact, markov_transition_power, max_flow, md1_queue, mg1_queue,
+    min_cut_edges, mm1_queue, mm1_sojourn_cdf, mm1_wait_cdf, mmc_queue, mmck_queue, negative_pell,
+    negative_pell_solvable, pagerank, pagerank_personalized, pell_fundamental,
+    pell_generalized_search, pell_solutions, periodic_cf_value, priority_queue_waits,
+    rational_continued_fraction, refinance_npv, required_servers, sqrt_best_approximation,
+    sqrt_continued_fraction, strongly_connected_components, tsp_held_karp, AbsorbingChain,
+    ExtendedAmortRow, ExtendedSchedule, FlowEdge, MaxFlow, PriorityClass, QuadraticIrrational,
+    QueueMetrics, MAX_AMORT_MONTHS, MAX_ASSIGNMENT_DIM, MAX_CF_TERMS, MAX_FLOW_EDGES,
+    MAX_FLOW_NODES, MAX_MARKOV_STATES, MAX_MARKOV_STEPS, MAX_PELL_D, MAX_PELL_SOLUTIONS,
+    MAX_PRIORITY_CLASSES, MAX_QUEUE_CAPACITY, MAX_SCHEDULE_EVENTS, MAX_SERVERS, MAX_TSP_CITIES,
 };

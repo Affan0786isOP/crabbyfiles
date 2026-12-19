@@ -1344,6 +1344,138 @@ impl AgentApi {
         result
     }
 
+    /// Pell equation (Leap-10): fundamental solution `(x, y)`
+    /// of `x^2 - d*y^2 = 1`.
+    pub fn pell_solution(&mut self, d: u64, now: i64) -> Result<(i128, i128), String> {
+        self.read_gate("pell_solution", now)?;
+        let result = crate::leap10::pell_fundamental(d).ok_or_else(|| {
+            "d must be a non-square in range with an i128 fundamental unit".to_string()
+        });
+        self.log(
+            now,
+            "pell_solution",
+            format!("d {d}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// M/M/c queue metrics (Leap-10): arrival rate, per-server
+    /// service rate, server count.
+    pub fn mmc_queue(
+        &mut self,
+        lambda: f64,
+        mu: f64,
+        servers: u32,
+        now: i64,
+    ) -> Result<crate::leap10::QueueMetrics, String> {
+        self.read_gate("mmc_queue", now)?;
+        let result = crate::leap10::mmc_queue(lambda, mu, servers).ok_or_else(|| {
+            "queue needs positive finite rates, servers >= 1, lambda < servers*mu".to_string()
+        });
+        self.log(
+            now,
+            "mmc_queue",
+            format!("servers {servers}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Max flow (Leap-10): edges as `from>to:capacity`
+    /// separated by `;`, node count inferred. Returns
+    /// `(value, min_cut_capacity)` — equal by max-flow/min-cut.
+    pub fn max_flow(
+        &mut self,
+        edges: &str,
+        source: usize,
+        sink: usize,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("max_flow", now)?;
+        let result = (|| {
+            if edges.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut parsed = Vec::new();
+            let mut nodes = source.max(sink) + 1;
+            for part in edges.split(';').filter(|p| !p.trim().is_empty()) {
+                let (ends, cap) = part
+                    .split_once(':')
+                    .ok_or_else(|| "edges must be from>to:capacity;...".to_string())?;
+                let (from, to) = ends
+                    .split_once('>')
+                    .ok_or_else(|| "edges must be from>to:capacity;...".to_string())?;
+                let from: usize = from
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad node index".to_string())?;
+                let to: usize = to
+                    .trim()
+                    .parse()
+                    .map_err(|_| "bad node index".to_string())?;
+                let capacity: f64 = cap.trim().parse().map_err(|_| "bad capacity".to_string())?;
+                nodes = nodes.max(from + 1).max(to + 1);
+                parsed.push(crate::leap10::FlowEdge { from, to, capacity });
+            }
+            let flow = crate::leap10::max_flow(nodes, &parsed, source, sink)
+                .ok_or_else(|| "invalid flow network".to_string())?;
+            let cut = crate::leap10::min_cut_edges(&parsed, &flow)
+                .ok_or_else(|| "invalid flow network".to_string())?;
+            let cut_capacity: f64 = cut.iter().map(|&i| parsed[i].capacity).sum();
+            Ok((flow.value, cut_capacity))
+        })();
+        self.log(
+            now,
+            "max_flow",
+            format!("edges text len {}", edges.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Mean hitting times (Leap-10) for a Markov chain given
+    /// as rows of comma-separated probabilities separated
+    /// by `;`.
+    pub fn markov_hitting_times(
+        &mut self,
+        matrix: &str,
+        target: usize,
+        now: i64,
+    ) -> Result<Vec<f64>, String> {
+        self.read_gate("markov_hitting_times", now)?;
+        let result = (|| {
+            if matrix.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut rows = Vec::new();
+            for row in matrix.split(';').filter(|r| !r.trim().is_empty()) {
+                let mut values = Vec::new();
+                for part in row.split(',') {
+                    values.push(part.trim().parse::<f64>().map_err(|_| {
+                        "matrix must be rows of comma-separated probabilities separated by ;"
+                            .to_string()
+                    })?);
+                }
+                rows.push(values);
+            }
+            crate::leap10::markov_mean_hitting_times(&rows, target).ok_or_else(|| {
+                "chain must be row-stochastic and reach the target almost surely".to_string()
+            })
+        })();
+        self.log(
+            now,
+            "markov_hitting_times",
+            format!("matrix text len {}", matrix.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -1776,6 +1908,50 @@ impl AgentApi {
             ActionInfo::new(
                 "units_compatible",
                 "Dimensional compatibility of two unit expressions",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "pell_solution",
+                "Fundamental solution of x^2 - d*y^2 = 1",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "mmc_queue",
+                "M/M/c queue steady-state metrics",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "max_flow",
+                "Max flow and min-cut capacity of from>to:capacity edges",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "markov_hitting_times",
+                "Mean hitting times for a row-stochastic matrix",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -2472,5 +2648,48 @@ mod tests {
         assert!(denied.spectral_peak("0,1,0,-1", 4.0, 2).is_err());
         assert!(denied.entropy("0.5,0.5", 3).is_err());
         assert!(denied.units_compatible("m", "m", 4).is_err());
+    }
+
+    #[test]
+    fn leap10_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(api.pell_solution(2, 1).unwrap(), (3, 2));
+        assert!(api.pell_solution(4, 2).is_err());
+        let m = api.mmc_queue(1.0, 1.0, 2, 3).unwrap();
+        assert!((m.prob_wait - 1.0 / 3.0).abs() < 1e-12);
+        assert!(api.mmc_queue(2.0, 1.0, 2, 4).is_err());
+        let (value, cut) = api
+            .max_flow(
+                "0>1:16;0>2:13;1>3:12;2>4:14;3>5:20;4>5:4;1>2:10;2>1:4;3>2:9;4>3:7",
+                0,
+                5,
+                5,
+            )
+            .unwrap();
+        assert!((value - 23.0).abs() < 1e-9 && (cut - 23.0).abs() < 1e-9);
+        assert!(api.max_flow("0-1:5", 0, 1, 6).is_err());
+        let h = api
+            .markov_hitting_times("0,1,0;0.25,0,0.75;0,0,1", 2, 7)
+            .unwrap();
+        assert!((h[1] - 5.0 / 3.0).abs() < 1e-12);
+        assert!(api.markov_hitting_times("0.5,0.6;0.5,0.5", 0, 8).is_err());
+        assert_eq!(api.audit().len(), 8);
+        let actions = api.actions();
+        for name in [
+            "pell_solution",
+            "mmc_queue",
+            "max_flow",
+            "markov_hitting_times",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.pell_solution(2, 1).is_err());
+        assert!(denied.mmc_queue(1.0, 1.0, 2, 2).is_err());
+        assert!(denied.max_flow("0>1:1", 0, 1, 3).is_err());
+        assert!(denied.markov_hitting_times("1,0;0,1", 0, 4).is_err());
     }
 }
