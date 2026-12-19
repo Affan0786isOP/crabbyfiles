@@ -140,6 +140,12 @@ pub struct SessionState {
     /// on start unless the QA env override names one. Files
     /// saved before this field existed parse to Dark.
     pub theme: ChromeTheme,
+    /// Cursor blink (settings panel). Files saved before this
+    /// field existed parse to blinking.
+    pub cursor_blink: bool,
+    /// Desktop notifications from program output (OSC 9/777/
+    /// 99, settings panel). Legacy files parse to enabled.
+    pub notifications: bool,
 }
 
 impl SessionState {
@@ -150,6 +156,8 @@ impl SessionState {
             split: None,
             font_size: crate::FONT_SIZE,
             theme: ChromeTheme::default(),
+            cursor_blink: true,
+            notifications: true,
         }
     }
 
@@ -167,6 +175,15 @@ impl SessionState {
             format_points(clamp_font_size(self.font_size))
         ));
         out.push_str(&format!("theme {}\n", self.theme.key()));
+        // Written only when off, so a default file stays
+        // byte-for-byte what older builds wrote (and an older
+        // build skips the unknown lines, keeping the rest).
+        if !self.cursor_blink {
+            out.push_str("cursor-blink off\n");
+        }
+        if !self.notifications {
+            out.push_str("notifications off\n");
+        }
         for tab in tabs {
             out.push_str(&format!(
                 "tab\t{}\t{}\t{}\n",
@@ -376,9 +393,12 @@ impl SessionState {
             split: None,
             font_size: crate::FONT_SIZE,
             theme: ChromeTheme::default(),
+            cursor_blink: true,
+            notifications: true,
         };
         let (mut seen_active, mut seen_font, mut seen_theme, mut seen_split) =
             (false, false, false, false);
+        let (mut seen_blink, mut seen_notifications) = (false, false);
         // Leap-2 custom-title records, applied after the whole
         // file is read (record order in a hand-edited file must
         // not matter). First record per index wins, like the
@@ -428,6 +448,36 @@ impl SessionState {
                         }
                     }
                 }
+                continue;
+            }
+            // Boolean settings: exactly `on`/`off`, first
+            // record wins, anything else is a malformed line
+            // (skipped, never guessed).
+            for (prefix, seen, slot) in [
+                ("cursor-blink ", &mut seen_blink, &mut state.cursor_blink),
+                (
+                    "notifications ",
+                    &mut seen_notifications,
+                    &mut state.notifications,
+                ),
+            ] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    if !*seen {
+                        match rest.trim() {
+                            "on" => {
+                                *slot = true;
+                                *seen = true;
+                            }
+                            "off" => {
+                                *slot = false;
+                                *seen = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if line.starts_with("cursor-blink ") || line.starts_with("notifications ") {
                 continue;
             }
             let fields: Vec<&str> = line.split('\t').collect();
@@ -783,6 +833,8 @@ mod tests {
             active: 1,
             font_size: 16.0,
             theme: ChromeTheme::Glass,
+            cursor_blink: false,
+            notifications: false,
             split: Some(SplitState {
                 layout,
                 secondary: TabState {
@@ -804,6 +856,8 @@ mod tests {
         assert_eq!(back.active, 1);
         assert_eq!(back.font_size, 16.0);
         assert_eq!(back.theme, ChromeTheme::Glass);
+        assert!(!back.cursor_blink);
+        assert!(!back.notifications);
         assert_eq!(back.tabs[0], state.tabs[0]);
         assert_eq!(back.tabs[1].cwd, PathBuf::from("/home/roshan/my dir"));
         let split = back.split.unwrap();
@@ -823,6 +877,24 @@ mod tests {
         let back = SessionState::parse(&text).unwrap();
         assert_eq!(back.tabs.len(), 2);
         assert_eq!(back.tabs[0].title, "weird\t title line");
+    }
+
+    #[test]
+    fn boolean_settings_legacy_and_malformed() {
+        // Legacy file: both default on; default file writes
+        // neither line (older builds read it unchanged).
+        let legacy =
+            SessionState::parse("crabby-terminal-session 1\nactive 0\ntab\tbash\t/tmp\t\n")
+                .unwrap();
+        assert!(legacy.cursor_blink && legacy.notifications);
+        assert!(!legacy.serialize().contains("cursor-blink"));
+        // Malformed values are skipped, first valid wins.
+        let s = SessionState::parse(
+            "crabby-terminal-session 1\ncursor-blink banana\ncursor-blink off\ncursor-blink on\nnotifications off extra\ntab\tbash\t/tmp\t\n",
+        )
+        .unwrap();
+        assert!(!s.cursor_blink);
+        assert!(s.notifications, "trailing junk is not a value");
     }
 
     #[test]

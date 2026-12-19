@@ -1013,6 +1013,22 @@ impl App {
             .map(|cue| cue.text.clone())
     }
 
+    /// Truncation notice for the active subtitle sheet, when
+    /// the cached sheet is the current track's active track
+    /// and a cap dropped cues/text. Surfaced in the now-bar
+    /// subtitle label, the subtitle panel and the CC status
+    /// so a capped sheet is never presented as complete.
+    fn cue_truncation_notice(&self) -> Option<String> {
+        let track = self.player.current(&self.library)?;
+        let active = self.player.subtitles.active?;
+        let cache = self.cue_sheet.borrow();
+        let (id, idx, sheet) = cache.as_ref()?;
+        if (*id, *idx) != (track.id, active) {
+            return None;
+        }
+        sheet.truncation_notice()
+    }
+
     /// Active lyric line at the transport position (synced
     /// sheets), or the first line of a plain sheet. Sidecar
     /// first, embedded tags as fallback; cached per track.
@@ -1032,13 +1048,19 @@ impl App {
         let cache = self.lyrics_cache.borrow();
         let (_, sheet) = cache.as_ref()?;
         let sheet = sheet.as_ref()?;
-        if sheet.is_synced() {
+        let line = if sheet.is_synced() {
             sheet
                 .active_index(self.player.position_secs)
                 .and_then(|i| sheet.lines.get(i))
                 .map(|l| l.text.clone())
         } else {
             sheet.lines.first().map(|l| l.text.clone())
+        };
+        // A capped lyric sheet says so next to the line it
+        // shows, instead of looking complete.
+        match (line, sheet.truncation_notice()) {
+            (Some(line), Some(notice)) => Some(format!("{line}  [{notice}]")),
+            (line, _) => line,
         }
     }
 
@@ -2829,9 +2851,17 @@ fn draw_right(
                 },
                 Color::WHITE,
             );
+            let row_label = if active {
+                match app.cue_truncation_notice() {
+                    Some(notice) => format!("{} - {notice}", sub.label),
+                    None => sub.label.clone(),
+                }
+            } else {
+                sub.label.clone()
+            };
             text.draw_fit(
                 p,
-                &sub.label,
+                &row_label,
                 x + 6.0 * v + pill_w(text, "CC") + 10.0 * v,
                 y + 20.0 * v,
                 13.0,
@@ -3103,7 +3133,13 @@ fn draw_nowbar(
     // Right cluster: subtitles, volume, output honesty
     let rx = w - 300.0 * v;
     let sub_label = match &current {
-        Some(t) if !t.subtitles.is_empty() => app.player.subtitles.label(&t.subtitles),
+        Some(t) if !t.subtitles.is_empty() => {
+            let label = app.player.subtitles.label(&t.subtitles);
+            match app.cue_truncation_notice() {
+                Some(notice) => format!("{label} - {notice}"),
+                None => label,
+            }
+        }
         _ => "Subtitles: none for this track".to_string(),
     };
     pill(
@@ -3321,7 +3357,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 .current(&app.library)
                 .map(|t| app.player.subtitles.label(&t.subtitles))
                 .unwrap_or_default();
-            app.status = label;
+            // Load the newly selected sheet now so a capped
+            // track is named in the status immediately, not
+            // only once a cue happens to be on screen.
+            let _ = app.current_cue();
+            app.status = match app.cue_truncation_notice() {
+                Some(notice) => format!("{label} - {notice}"),
+                None => label,
+            };
         }
         return;
     }
@@ -3437,6 +3480,25 @@ fn probe(
                                     path.display()
                                 );
                             }
+                            if extraction.cues_truncated {
+                                println!(
+                                    "{}: embedded subtitle cues truncated at cap ({} cue(s) dropped in total)",
+                                    path.display(),
+                                    extraction.dropped_cues
+                                );
+                            } else if extraction.dropped_cues > 0 {
+                                println!(
+                                    "{}: embedded subtitle cue(s) dropped instead of shown ({})",
+                                    path.display(),
+                                    extraction.dropped_cues
+                                );
+                            }
+                            for warning in &extraction.warnings {
+                                println!(
+                                    "{}: embedded subtitle warning: {warning}",
+                                    path.display()
+                                );
+                            }
                         }
                         Err(e) => {
                             println!(
@@ -3487,6 +3549,13 @@ fn probe(
                                 println!(
                                     "{}: embedded subtitle extraction truncated (buffer ended inside the container)",
                                     path.display()
+                                );
+                            }
+                            if extraction.dropped_cues > 0 {
+                                println!(
+                                    "{}: embedded subtitle cue(s) dropped instead of shown ({})",
+                                    path.display(),
+                                    extraction.dropped_cues
                                 );
                             }
                         }

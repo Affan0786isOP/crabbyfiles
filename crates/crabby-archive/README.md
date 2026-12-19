@@ -9,8 +9,17 @@ new dependencies). Container/codec work is reused read-only from
 
 ## What works (P1)
 
-- Open/list: ZIP, TAR, TAR.GZ, ar (.a/.deb; GNU/BSD names, thin
-  archives refused by name), cpio (newc/070702-checksum/odc;
+- Open/list: ZIP, TAR, TAR.GZ, ar (.a; GNU/BSD names, thin
+  archives refused by name), DEB (payload tree listed;
+  control metadata and maintainer scripts shown in Inspect,
+  scripts never executed, `_gpg*` signatures reported
+  unverified), RPM (cpio payload listed; header SHA-1/SHA-256/
+  size digests verified when present, OpenPGP/RSA/etc.
+  signatures reported unverified), CAB (stored/MSZIP folders
+  read, backslash names normalized; Quantum/LZX and
+  continued-across-cabinets entries list only with the named
+  refusal), LZ4 (single-file or tar-wrapping, like
+  gzip/xz/bzip2/zstd), cpio (newc/070702-checksum/odc;
   hardlink/special entries named, links listed with target and
   refused on read/extract), ISO 9660 (Joliet preferred, Rock
   Ridge NM/PX, multi-extent merged; UDF-only refused),
@@ -44,7 +53,7 @@ new dependencies). Container/codec work is reused read-only from
   before any earlier entry is written.
 - Integrity test: fully decodes every entry (CRC checks inside
   core) and reports OK / FAILED / password-protected per archive.
-- Create ZIP / TAR / TAR.GZ / TAR.XZ / 7Z from a drag-and-drop
+- Create ZIP / TAR / TAR.GZ / TAR.XZ / TAR.BZ2 / 7Z from a drag-and-drop
   queue (TAR.XZ via core's own LZMA2/xz writer; Store emits
   uncompressed LZMA2 chunks inside a valid xz stream) (folders
   walk recursively, symlinks skipped with a warning), with format
@@ -103,7 +112,8 @@ new dependencies). Container/codec work is reused read-only from
   decrypt-for-compatibility only.
 - Convert / repack (Leap 3): the Convert button (key `C`,
   Alt+C) opens a modal dialog that repacks all entries or the
-  current selection into ZIP / TAR / TAR.GZ / TAR.XZ / 7Z at
+  current selection into ZIP / TAR / TAR.GZ / TAR.XZ /
+  TAR.BZ2 / 7Z at
   the chosen level, written beside the source as
   `<stem>-converted.<ext>` (collision-suffixed, never
   overwriting anything, least of all the source). A
@@ -196,8 +206,14 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert|edit`,
   verb inside `allowed_root` with path-confined add/replace
   sources; encrypted kept entries refuse there.
 - RAR writing and encrypted-archive writing are not offered
-  (proprietary format / legacy-cipher policy). ar/cpio/ISO are
-  read-only; the xz writer is a greedy LZMA2 encoder (correct,
+  (proprietary format / legacy-cipher policy). ar/cpio/ISO,
+  DEB/RPM/CAB packages and LZ4 streams are read-only (no
+  TAR.ZST/TAR.LZ4 writer either — core has no zstd/LZ4
+  encoder, and a stored-blocks-only stream under a
+  compression level would mislabel the effort); CAB
+  Quantum/LZX folders list only. Package signatures are
+  never verified (no keyring) and maintainer scripts are
+  never executed; the xz writer is a greedy LZMA2 encoder (correct,
   ratios trail liblzma/7-Zip). Pre-AES RAR4
   unpack versions 15/20/26 and RAR 7.0 algorithm-version-1
   entries list only. Streaming create/extract for very large
@@ -216,7 +232,8 @@ shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert|edit`,
 `src/agent.rs` is a semantic agent facade (suite pattern):
 default read-only list/integrity; entry contents need a
 separate `can_read_content` grant (size-capped, audited);
-extract/create/convert only inside a host-granted `allowed_root`,
+extract/create/convert only inside a host-granted `allowed_root`
+(package metadata via the read-only `package_info` verb),
 with confirmation, and `Overwrite::Replace` needs a separate
 `can_overwrite` grant. Extraction preflights path-slip,
 link entries, duplicates, planted symlinks/junctions, and

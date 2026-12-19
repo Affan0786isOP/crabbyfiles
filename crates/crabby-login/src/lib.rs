@@ -7,18 +7,24 @@
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is
 //! a greeter preview window on the shared Crabby UI engine.
 //!
-//! SECURITY: **Preview only: does not log you in.** This crate
-//! does not handle, store or verify real credentials (entry is
-//! length-only; characters are discarded at the input boundary),
-//! does not start any session, and never executes a power action
-//! or a session `Exec` line. The default authenticator fails
-//! closed; the demo authenticator verifies nothing and is
-//! labelled everywhere it appears. Real login belongs to
-//! greetd/PAM, Winlogon credential providers and loginwindow —
+//! SECURITY: by default this is a preview that does not log you
+//! in: entry is length-only (characters discarded at the input
+//! boundary), no session is started, power actions are planned
+//! only, and the default authenticator fails closed while the
+//! demo stub verifies nothing and is labelled everywhere. The
+//! binary's explicit `--greetd` mode (requires `GREETD_SOCK`)
+//! is the real greeter path: typed answers live in a wiped
+//! secure buffer, are relayed to greetd/PAM, and on success the
+//! selected session's `Exec` argv is handed to greetd
+//! `start_session`; power actions then go to logind after
+//! confirmation. Live (non-demo) accessibility toggles launch
+//! allowlisted tools and keyboard changes apply via
+//! `setxkbmap`. Winlogon/loginwindow paths remain future work —
 //! see `docs/LOGIN_SCREEN.md`.
 
 pub mod agent;
 pub mod discover;
+pub mod live;
 pub mod model;
 pub mod persist;
 pub mod shell;
@@ -30,12 +36,17 @@ pub use discover::{
     discover_sessions, discover_sessions_in, discover_users, parse_desktop_session, parse_passwd,
     session_dirs,
 };
+pub use live::{
+    a11y_command, apply_keyboard, build_session_env, logind_power, parse_exec_argv,
+    parse_xkb_query, resolve_program, xkb_args, A11yLauncher, A11yTool, GreetdSession, GreetdStep,
+};
 pub use model::{
     caps_lock_hint, sample_sessions, sample_users, shake_offset_ms, AccessibilitySettings,
     AuthOutcome, CredentialEntry, CredentialKind, DemoAuthenticator, DesktopSession, EntryFeedback,
     GreeterController, GreeterPhase, KeyboardLayout, LocaleOption, LocalePicker, LockoutPolicy,
-    LockoutState, LoginAuthenticator, LoginUser, PowerAction, PowerMenu, PowerPhase, SessionKind,
-    SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES, POWER_CONFIRM_TIMEOUT_SECS,
+    LockoutState, LoginAuthenticator, LoginUser, PowerAction, PowerMenu, PowerPhase, SecureEntry,
+    SessionKind, SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES,
+    POWER_CONFIRM_TIMEOUT_SECS,
 };
 pub use persist::{default_path, default_path_from, GreeterPrefs};
 pub use png::{encode_png_argb, encode_png_rgba};

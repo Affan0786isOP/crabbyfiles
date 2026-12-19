@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod a11y_input;
 pub mod agent;
 pub mod capture;
 pub mod config_watch;

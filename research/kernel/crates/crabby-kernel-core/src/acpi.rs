@@ -127,9 +127,16 @@ pub fn parse_sdt(bytes: &[u8]) -> Result<SdtHeader, AcpiError> {
 /// Entry count of an XSDT (8-byte pointers after the 36-byte
 /// header). A length that is not a whole number of entries is a
 /// malformed table: count 0 rather than a partial inventory.
+/// Real XSDT/RSDT tables name at most a few dozen tables. The
+/// cap also bounds the per-entry checksum verification in
+/// `xsdt_entry`/`rsdt_entry`: without it, enumerating a forged
+/// megabyte table re-checksums it per entry (quadratic work
+/// from one firmware-supplied length).
+const MAX_SDT_ENTRIES: usize = 1024;
+
 pub fn xsdt_entry_count(header: &SdtHeader) -> usize {
     let body = (header.length as usize).saturating_sub(36);
-    if &header.signature != b"XSDT" || body % 8 != 0 {
+    if &header.signature != b"XSDT" || body % 8 != 0 || body / 8 > MAX_SDT_ENTRIES {
         return 0;
     }
     body / 8
@@ -148,7 +155,7 @@ pub fn xsdt_entry(bytes: &[u8], i: usize) -> Option<u64> {
 /// same malformed-length rule as [`xsdt_entry_count`].
 pub fn rsdt_entry_count(header: &SdtHeader) -> usize {
     let body = (header.length as usize).saturating_sub(36);
-    if &header.signature != b"RSDT" || body % 4 != 0 {
+    if &header.signature != b"RSDT" || body % 4 != 0 || body / 4 > MAX_SDT_ENTRIES {
         return 0;
     }
     body / 4
@@ -167,8 +174,8 @@ fn sdt_entry(bytes: &[u8], signature: &[u8; 4], entry_size: usize, i: usize) -> 
         return None;
     }
     let table_len = header.length as usize;
-    if (table_len - 36) % entry_size != 0 {
-        return None; // trailing partial entry: malformed table
+    if (table_len - 36) % entry_size != 0 || (table_len - 36) / entry_size > MAX_SDT_ENTRIES {
+        return None; // trailing partial entry / implausible count
     }
     // Checked: a hostile/huge index must yield None, not overflow.
     // The entry must lie inside the table's own declared length,
@@ -464,12 +471,24 @@ fn gas_at(
     }
     let gas = decode_gas(raw).ok_or(AcpiError::BadLength)?;
     if !gas.is_present() {
-        return Ok(None);
+        // Non-zero encoding naming address 0 is present-but-bogus,
+        // not "absent": falling back to the legacy block would
+        // silently drive a register firmware superseded.
+        return Err(AcpiError::BadLength);
     }
+    // Checked end: an I/O GAS near u64::MAX overflowed the port
+    // bound (panic in debug, wrap-accept in release), and a
+    // system-memory GAS wrapping the address space is not a
+    // register window at all. An access wider than the block
+    // would touch adjacent registers.
+    let end = gas.address.checked_add(block_len as u64);
+    let access_bits = [0u16, 8, 16, 32, 64][gas.access_size as usize];
     if gas.address_space > 1
         || gas.bit_offset != 0
         || gas.bit_width != block_len.saturating_mul(8)
-        || (gas.is_system_io() && gas.address + block_len as u64 > 0x1_0000)
+        || access_bits > block_len as u16 * 8
+        || end.is_none()
+        || (gas.is_system_io() && end.is_some_and(|e| e > 0x1_0000))
     {
         return Err(AcpiError::BadLength);
     }
@@ -590,9 +609,12 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
         if port == 0 {
             continue;
         }
+        // Upper bounds too: PM1 event/control lengths synthesize
+        // a GAS below, and a length past 8 bytes would claim a
+        // bit_width > 64 that decode_gas itself rejects.
         let len_ok = match i {
-            0 | 1 => block_len >= 4 && block_len % 2 == 0,
-            2 | 3 => block_len >= 2,
+            0 | 1 => (4..=8).contains(&block_len) && block_len % 2 == 0,
+            2 | 3 => (2..=8).contains(&block_len),
             4 => (3..=4).contains(&block_len),
             _ => block_len >= 2 && block_len % 2 == 0,
         };
@@ -618,6 +640,10 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
                     && gas.address_space <= 1
                     && gas.bit_width == 8
                     && gas.bit_offset == 0
+                    // Byte register: a wider encoded access would
+                    // write adjacent registers on reset.
+                    && gas.access_size <= 1
+                    && gas.address.checked_add(1).is_some()
                     && (!gas.is_system_io() || gas.address <= 0xFFFF) =>
             {
                 Some((gas, bytes[128]))
@@ -648,8 +674,12 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
         for &(b, b_len) in &resolved[..i] {
             if let (Some(a), Some(b)) = (a, b) {
                 if a.address_space == b.address_space
-                    && a.address < b.address + b_len as u64
-                    && b.address < a.address + a_len as u64
+                    && b.address
+                        .checked_add(b_len as u64)
+                        .is_some_and(|b_end| a.address < b_end)
+                    && a.address
+                        .checked_add(a_len as u64)
+                        .is_some_and(|a_end| b.address < a_end)
                 {
                     return Err(AcpiError::BadLength);
                 }
@@ -746,6 +776,9 @@ pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
     if !base.is_system_memory()
         || base.address == 0
         || base.address % 8 != 0
+        // The register block is at least 1 KiB; a base whose
+        // block wraps the address space is not mappable.
+        || base.address.checked_add(0x400).is_none()
         || base.bit_width != 64
         || base.bit_offset != 0
         || u16::from_le_bytes(bytes[53..55].try_into().unwrap()) == 0
@@ -1597,5 +1630,150 @@ mod proof_kc_tests {
             }
             let _ = parse_hpet_capabilities((next() as u64) << 32 | next() as u64);
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    fn fix(b: &mut [u8]) {
+        b[9] = 0;
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+    }
+    fn fadt(len: usize) -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(b"FACP");
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 6;
+        b[36..40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[56..60].copy_from_slice(&0x600u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        fix(&mut b[..len]);
+        b
+    }
+    fn set_gas(b: &mut [u8; 276], off: usize, space: u8, width: u8, addr: u64) {
+        b[off] = space;
+        b[off + 1] = width;
+        b[off + 2] = 0;
+        b[off + 3] = 0;
+        b[off + 4..off + 12].copy_from_slice(&addr.to_le_bytes());
+    }
+
+    #[test]
+    fn fadt_io_gas_near_u64_max_rejected_without_overflow() {
+        let mut b = fadt(276);
+        set_gas(&mut b, 148, 1, 32, u64::MAX); // X_PM1a_EVT, I/O space
+        fix(&mut b[..276]);
+        assert!(parse_fadt(&b[..276]).is_err());
+    }
+
+    #[test]
+    fn fadt_wrapping_system_memory_gas_rejected() {
+        let mut b = fadt(276);
+        set_gas(&mut b, 148, 0, 32, u64::MAX - 1); // wraps with len 4
+        set_gas(&mut b, 172, 0, 16, 0x1000);
+        fix(&mut b[..276]);
+        assert!(parse_fadt(&b[..276]).is_err());
+        // Alone (no overlap partner) it is still a wrapping window.
+        let mut b = fadt(276);
+        set_gas(&mut b, 148, 0, 32, u64::MAX - 1);
+        fix(&mut b[..276]);
+        assert!(parse_fadt(&b[..276]).is_err());
+    }
+
+    #[test]
+    fn fadt_legacy_block_len_cannot_exceed_gas_width() {
+        // pm1_event_len 16 would synthesize a GAS with bit_width
+        // 128, which decode_gas itself rejects.
+        let mut b = fadt(116);
+        b[56..60].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x1100u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x1200u32.to_le_bytes());
+        b[88] = 16;
+        fix(&mut b[..116]);
+        assert!(parse_fadt(&b[..116]).is_err());
+        let mut b = fadt(116);
+        b[56..60].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x1100u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x1200u32.to_le_bytes());
+        b[89] = 16; // pm1_control_len
+        fix(&mut b[..116]);
+        assert!(parse_fadt(&b[..116]).is_err());
+    }
+
+    #[test]
+    fn fadt_nonzero_x_gas_with_zero_address_is_not_silent_fallback() {
+        let mut b = fadt(276);
+        set_gas(&mut b, 148, 1, 32, 0); // present-but-bogus X_ form
+        fix(&mut b[..276]);
+        assert!(parse_fadt(&b[..276]).is_err());
+    }
+
+    #[test]
+    fn hpet_wrapping_base_rejected() {
+        let mut b = [0u8; 56];
+        b[0..4].copy_from_slice(b"HPET");
+        b[4..8].copy_from_slice(&56u32.to_le_bytes());
+        b[8] = 1;
+        // block id: rev 1, num_tim_cap 2, vendor 0x8086
+        b[36..40].copy_from_slice(&0x8086_0201u32.to_le_bytes());
+        b[40] = 0; // system memory
+        b[41] = 64;
+        b[44..52].copy_from_slice(&(u64::MAX - 7).to_le_bytes());
+        b[53..55].copy_from_slice(&1u16.to_le_bytes());
+        fix(&mut b);
+        assert!(parse_hpet(&b).is_err());
+    }
+
+    #[test]
+    fn fadt_access_wider_than_block_rejected() {
+        // X_PM1a_CNT is a 16-bit block; a qword access size would
+        // touch adjacent registers.
+        let mut b = fadt(276);
+        set_gas(&mut b, 172, 1, 16, 0x1000);
+        b[172 + 3] = 4; // access_size qword
+        fix(&mut b[..276]);
+        assert!(parse_fadt(&b[..276]).is_err());
+        // Access narrower than the block stays valid (PM1 words).
+        let mut b = fadt(276);
+        set_gas(&mut b, 148, 1, 32, 0x1000);
+        b[148 + 3] = 2;
+        fix(&mut b[..276]);
+        assert!(parse_fadt(&b[..276]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof3_xsdt_tests {
+    extern crate std;
+    use super::*;
+
+    #[test]
+    fn implausibly_large_xsdt_is_malformed_not_quadratic() {
+        // 2000-entry XSDT with a valid checksum: entry access and
+        // count both refuse it instead of re-checksumming ~16 KiB
+        // per entry during enumeration.
+        let entries = 2000usize;
+        let len = 36 + entries * 8;
+        let mut b = std::vec![0u8; len];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 1;
+        for i in 0..entries {
+            b[36 + i * 8..36 + i * 8 + 8].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        assert_eq!(xsdt_entry(&b, 0), None);
+        let header = parse_sdt(&b).unwrap();
+        assert_eq!(xsdt_entry_count(&header), 0);
     }
 }
