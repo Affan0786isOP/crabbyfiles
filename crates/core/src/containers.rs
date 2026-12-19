@@ -151,8 +151,9 @@ fn validate_name(name: &str) -> Result<()> {
 /// List an `ar` archive: System V/GNU variant (symbol table `/`
 /// and string table `//` consumed, `/offset` long names, trailing
 /// `/` stripped) and BSD variant (`#1/len` name prefix). A `.deb`
-/// is an ar archive and lists as its three members; the nested
-/// tar members are opened separately, not silently recursed.
+/// is an ar archive; this lists its raw members, while the
+/// archive facade routes packages through [`crate::deb`] so
+/// users see the payload, not the three members.
 pub fn list_ar(data: &[u8]) -> Result<Vec<ContainerEntry>> {
     if data.starts_with(b"!<thin>\n") {
         return Err(ArchiveError::Unsupported(

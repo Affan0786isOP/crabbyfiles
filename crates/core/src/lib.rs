@@ -66,6 +66,10 @@
 //! - [`rpm`]: RPM package reader (lead/signature/main headers,
 //!   header SHA-256/SHA-1 verified, cpio payload in any codec
 //!   this crate decodes; OpenPGP blobs reported, not verified)
+//! - [`deb`]: Debian package reader (ar members, deb822 control
+//!   metadata, md5sums verification, tar payload in any codec
+//!   this crate decodes; maintainer scripts listed, never run,
+//!   `_gpg*` signatures reported, not verified)
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
 //! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
 //!   RAR4 stored + unpack-version-29 compressed entries
@@ -152,6 +156,7 @@ pub mod checksum;
 pub mod cleanup;
 pub mod clipboard_formats;
 pub mod containers;
+pub mod deb;
 pub mod detail_columns;
 pub mod drag_drop;
 pub mod dup_detect;

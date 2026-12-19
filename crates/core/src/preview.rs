@@ -1042,6 +1042,7 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
         || crate::cab::is_cab(data)
         || crate::lz4::is_lz4(data)
         || crate::rpm::is_rpm(data)
+        || crate::deb::is_deb(data)
     {
         return H::Archive;
     }
@@ -1252,6 +1253,27 @@ pub fn preview_document_file(path: &Path, max_lines: usize) -> Option<PreviewDoc
 }
 
 fn archive_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    // Package metadata first when the archive is a package:
+    // name/version/architecture are what a user previewing a
+    // .deb/.rpm actually wants, ahead of the payload listing.
+    if crate::deb::is_deb(data) {
+        if let Ok(info) = crate::deb::deb_info(data) {
+            doc.field("Package", info.file_stem());
+            if let Some(maintainer) = &info.maintainer {
+                doc.field("Maintainer", maintainer.clone());
+            }
+            if let Some(description) = &info.description {
+                doc.field("Description", description.clone());
+            }
+        }
+    } else if crate::rpm::is_rpm(data) {
+        if let Ok(info) = crate::rpm::rpm_info(data) {
+            doc.field("Package", info.nevra());
+            if let Some(summary) = &info.summary {
+                doc.field("Summary", summary.clone());
+            }
+        }
+    }
     match crate::archive::list_archive(data) {
         Ok(entries) => {
             let total: u64 = entries

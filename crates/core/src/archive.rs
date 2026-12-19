@@ -2299,7 +2299,9 @@ pub enum ArchiveFormat {
 /// Detect the archive format from magic bytes (tar via ustar magic or a
 /// valid first-header checksum). Returns `None` for unrecognized data.
 ///
-/// Cabinet (`.cab`), LZ4 (`.lz4`/`.tar.lz4`), and RPM (`.rpm`) are deliberately not
+/// Cabinet (`.cab`), LZ4 (`.lz4`/`.tar.lz4`), RPM (`.rpm`), and Debian
+/// packages (`.deb`, an `ar` archive with a `debian-binary` first
+/// member) are deliberately not
 /// variants yet: [`ArchiveFormat`] is matched exhaustively by the
 /// Archive app, so adding variants is that lane's integration step.
 /// The list/read/extract facade below handles both by magic today;
@@ -2499,6 +2501,20 @@ pub fn list_archive_with_password(
     if crate::cab::is_cab(data) {
         return cab_entries(data);
     }
+    if crate::deb::is_deb(data) {
+        return Ok(crate::deb::list_deb(data)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                is_dir: e.is_dir(),
+                name: e.name,
+                size: e.size,
+                modified_unix: Some(e.mtime),
+                mode: Some(e.mode),
+                encrypted: false,
+                decryptable: false,
+            })
+            .collect());
+    }
     if crate::rpm::is_rpm(data) {
         return Ok(crate::rpm::list_rpm(data)?
             .into_iter()
@@ -2630,6 +2646,9 @@ pub fn read_archive_entry_with_password(
     }
     if crate::rpm::is_rpm(data) {
         return crate::rpm::read_rpm_entry(data, index);
+    }
+    if crate::deb::is_deb(data) {
+        return crate::deb::read_deb_entry(data, index);
     }
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => {
@@ -2901,6 +2920,13 @@ pub fn extract_archive_with_password_progress_and_report(
     if crate::lz4::is_lz4(data) {
         let inner = unwrap_lz4(data)?;
         return extract_single_file(&inner, None, None, dest, progress);
+    }
+    if crate::deb::is_deb(data) {
+        // Payload tar extraction: regular files/dirs written
+        // contained, links/devices skipped (tar semantics).
+        // Maintainer scripts are never extracted or run.
+        let payload = crate::deb::deb_payload(data)?;
+        return crate::tar::extract_tar_progress_with_report(&payload, dest, progress);
     }
     if crate::rpm::is_rpm(data) {
         let payload = crate::rpm::rpm_payload(data)?;

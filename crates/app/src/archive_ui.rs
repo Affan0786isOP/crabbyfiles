@@ -143,6 +143,9 @@ pub(crate) fn archive_format_label(data: &[u8]) -> Option<&'static str> {
     if crabby_core::rpm::is_rpm(data) {
         return Some("RPM");
     }
+    if crabby_core::deb::is_deb(data) {
+        return Some("DEB");
+    }
     detect_format(data).map(format_label)
 }
 
@@ -2905,6 +2908,9 @@ mod tests {
         assert_eq!(archive_format_label(b"MSCF...."), Some("CAB"));
         assert_eq!(archive_format_label(&[0x04, 0x22, 0x4D, 0x18]), Some("LZ4"));
         assert_eq!(archive_format_label(b"plain text"), None);
+        let mut deb = b"!<arch>\ndebian-binary/  ".to_vec();
+        deb.resize(8 + 60, b' ');
+        assert_eq!(archive_format_label(&deb), Some("DEB"));
     }
 
     #[test]
