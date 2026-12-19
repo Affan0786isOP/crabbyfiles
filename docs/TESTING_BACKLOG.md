@@ -1702,6 +1702,21 @@ app, the testing still owed before the app can be called done.
       Bedtime, fixed-offset control stays allowed.
       Fixture evidence only; live real-tzdata proof stays
       in the applet-backends live-session item below
+- [x] Session input-device activity, metadata-only opt-in
+      (2026-12-18, glint): `SysfsProbe::with_input_activity_dir`
+      builder + CLI `--activity-input-dir PATH` (e.g.
+      `/dev/input`, strict rc2: duplicate/missing/empty value,
+      conflicts with `--touch-activity` producer mode).
+      Activity is seam-file mtime OR input-dir activity:
+      bounded scan of `event<digits>` entries' mtime metadata
+      only — input devices are never opened and no input
+      events are read; a missing/unreadable directory counts
+      as no activity. Packaged unit default unchanged
+      (seam-only, `--dry-run`; input dir is a drop-in opt-in,
+      documented in unit comments). Fixture-only evidence;
+      live-session proof (real `/dev/input` mtimes advancing
+      on actual keyboard/mouse use) stays owed in the
+      live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
       timer enable/fire, colord assignment, agent facade
@@ -1713,8 +1728,13 @@ app, the testing still owed before the app can be called done.
       `session_services` with real input-device activity
       and blank/lock/suspend on a live session (runner +
       CLI landed round 7, packaged dry-run unit + touch
-      producer round 8, activity is seam-file only;
-      `--tz-file` DST offset resolution is synthetic-TZif
+      producer round 8, activity is the seam file and/or
+      the opt-in `--activity-input-dir` `event<digits>`
+      mtime metadata (devices never opened, no events read;
+      missing/unreadable dir = no activity) with fixture
+      evidence only — real `/dev/input` mtimes advancing on
+      actual keyboard/mouse use in a live session is still
+      owed; `--tz-file` DST offset resolution is synthetic-TZif
       fixture evidence only — a real system tzdata file
       across a live DST transition, incl. tzdata-update/
       zone-change restart behavior, is still owed), family session

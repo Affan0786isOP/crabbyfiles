@@ -216,9 +216,17 @@ seam is `%t/crabby-session/activity.seam`, produced by
 --activity-file <seam>` (guarded touch: symlink/non-regular
 refusal, 0600 create). Family child and timezone (fixed
 `--tz-offset-secs` or `--tz-file` TZif database) are
-drop-in choices. Input-device activity capture,
-family-block enforcement, and live proof (including DST
-behavior against real system tzdata) owed),
+drop-in choices. Input-device activity is opt-in via
+`--activity-input-dir PATH` (e.g. `/dev/input`): a bounded
+scan of `event<digits>` entries' mtime metadata counts as
+user activity alongside or instead of the seam file —
+input devices are never opened and no input events are
+read, and a missing/unreadable directory counts as no
+activity; the packaged unit default stays seam-only
+`--dry-run`. Family-block enforcement and live proof
+(including real `/dev/input` mtimes advancing on actual
+keyboard/mouse use, and DST behavior against real system
+tzdata) owed),
 with lid/button/
 processor settings reported not-applied (privileged helper);
 explorer-options is read through `explorer_view_defaults`
