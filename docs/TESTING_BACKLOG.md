@@ -1141,9 +1141,23 @@ app, the testing still owed before the app can be called done.
       ignored, missing shows nothing, resume disabled
       until identity re-probed verified, execution stays
       gate-refused; Light/Dark/Glass renders (gallery
-      2139); installer 235 lib + 17 bin tests, offline.
-      Fixture evidence only; identity re-probe wiring and
-      real-execution item below stay owed
+      2139); installer lib + bin tests, offline.
+      Identity re-probe wiring landed 2026-12-18 (glint):
+      `--recovery-notice` and the GUI launch probe live
+      disks (`probe_live_system`) and classify against the
+      re-probed identity, and the new `--recovery-manifest
+      PATH` modifier (GUI + `--recovery-notice` only,
+      strict rc2 conflicts mirroring `--recovery-journal`)
+      presents a sealed manifest whose digest is checked
+      against the journal — bounded 1 MiB regular-file
+      read, symlink/fifo/non-regular refused, unreadable
+      or unverifiable manifest exits 1 with no notice on
+      the CLI and shows a corrupt-style refusal banner in
+      the GUI, never a silent unverified fallback; strict
+      arg-parser + manifest-read fixture tests, offline.
+      Fixture evidence only; real-execution item below
+      (QEMU gate 3 / real-hardware gate 5, incl. swapped-
+      disk identity refusal) stays owed
 - [ ] Helper writes the recovery journal during real
       execution + real recovery resume proof: journal
       placement (target vs live medium) settled, resume

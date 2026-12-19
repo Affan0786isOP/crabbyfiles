@@ -7,6 +7,26 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Installer recovery identity re-probe (2026-12-18)
+- **Recovery identity is re-probed, not trusted from the
+  journal**: `--recovery-notice PATH` and the installer GUI
+  launch now probe live disks read-only and classify the
+  journal against that re-probed identity, so the Welcome
+  banner / CLI notice can show a verified match or a
+  swapped-disk identity mismatch instead of always
+  reporting identity as not re-probed. New
+  `--recovery-manifest PATH` modifier (installer GUI and
+  `--recovery-notice` only; strict rc2 argument conflicts
+  mirroring `--recovery-journal`) presents the sealed
+  install manifest so its digest is checked against the
+  journal: the read is bounded (1 MiB, regular file only,
+  symlink/fifo refused) and an unreadable or unverifiable
+  manifest is refused — exit 1 with no notice on the CLI,
+  a corrupt-style refusal banner in the GUI — never
+  silently ignored. Resume execution remains gate-refused;
+  fixture evidence only, real-hardware/QEMU recovery proof
+  still owed.
+
 ### Installer recovery surface (2026-12-18)
 - **Interrupted installs are surfaced in the wizard**: new
   `recovery_surface` module probes an install journal
