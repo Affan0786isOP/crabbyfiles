@@ -22,6 +22,7 @@ pub mod graphics;
 pub mod history_analytics;
 pub mod host_osc;
 pub mod i18n;
+pub mod image_plan;
 pub mod input;
 pub mod keybindings;
 pub mod keyboard;
@@ -38,6 +39,7 @@ pub mod profiles;
 pub mod prompt_theme;
 pub mod recording;
 pub mod regex;
+pub mod remote_session;
 pub mod search;
 pub mod selection;
 pub mod session;
@@ -45,10 +47,12 @@ pub mod shell_integration;
 pub mod snippets;
 pub mod ssh_config;
 pub mod tabs;
+pub mod terminfo;
 pub mod triggers;
 pub mod vt;
 pub mod width;
 pub mod window_ops;
+pub mod workspace_restore;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
