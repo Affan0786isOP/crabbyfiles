@@ -334,7 +334,10 @@ fn parse_str(b: &[u8], pos: &mut usize) -> JsCalResult<String> {
 pub fn parse_local_datetime(s: &str) -> JsCalResult<DateTime> {
     let bad = || JsCalError::Malformed(format!("LocalDateTime {s}"));
     let b = s.as_bytes();
+    // Fixed-offset slicing below is only safe on ASCII: a
+    // multibyte char straddling an offset would panic.
     if b.len() < 19
+        || !b[..19].is_ascii()
         || b[4] != b'-'
         || b[7] != b'-'
         || b[10] != b'T'
