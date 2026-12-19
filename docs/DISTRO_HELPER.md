@@ -282,8 +282,19 @@ real partitioning, or booting; the QEMU install harness
   (`recovery_surface`, `--recovery-journal` /
   `CRABBY_INSTALL_JOURNAL`, read-only `--recovery-notice`),
   with resume disabled until identity is re-probed
-  verified; real-execution journaling, journal placement
-  and recovery proof are likewise gates 4–5 work.
+  verified. Journal placement is canonical
+  (`journal_placement`): discovery is explicit flag, then
+  `CRABBY_INSTALL_JOURNAL`, then
+  `/var/lib/crabby-installer/install-journal.txt`
+  (relocatable via `CRABBY_INSTALL_STATE_DIR`, absolute
+  only); the wizard probes the canonical journal by
+  default on GUI launch (missing = no notice; renders
+  never probe it), and the helper journals there in
+  sandbox form via `--journal-state-dir PATH` (conflicts
+  with `--journal`, `--resume` allowed), preparing the
+  parent directory guarded (0700 creation, symlinked
+  components refused). Real-execution journaling and
+  recovery proof remain gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.
 
@@ -473,14 +484,18 @@ Honest limits: the helper does not yet write this journal
 during a real run, and resume does not run against a real
 disk — destructive execution is still gate-refused, so
 today the journal, classifier, status CLI and sandbox
-resume are fixture-proven only. Where the journal lives
-is unresolved design work for gates 3/5: it must survive the
-interruption it describes, yet the target root does not
-exist until after the first destructive jobs, and the
-live medium may be read-only or gone at recovery time;
-placement on the target versus the live medium (and how
-the earliest phases are recorded before either is
-writable) must be settled before any resume is real.
+resume are fixture-proven only. Placement is settled as
+canonical state (`journal_placement`, above): not on the
+target disk being partitioned, findable by both helper
+and wizard without an operator naming it. The remaining
+honest limit is persistence: on a live session
+`/var/lib/crabby-installer` may be tmpfs, so the journal
+survives a crash of the installer but not necessarily a
+reboot or power loss without live persistence — that is
+reported (`persistence_warning`), never claimed away,
+and how the earliest phases are recorded before the
+state directory is writable on real media is gate 3/5
+proof work.
 Power-loss proof — especially mid-destructive-job
 classifying as manual intervention on QEMU (gate 3) and
 real hardware (gate 5) — is owed, and until then no
