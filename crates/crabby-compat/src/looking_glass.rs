@@ -67,11 +67,20 @@ impl Default for LookingGlassRequest {
 /// (the device requires it). Matches the documented table:
 /// 1920x1080 -> 32, 2560x1440 -> 64, 3840x2160 -> 128.
 pub fn shm_size_mib(width: u32, height: u32) -> u32 {
-    let frames = u64::from(width) * u64::from(height) * 4 * 2;
-    let needed = frames + 10 * 1024 * 1024;
+    // Saturating throughout: plan-time validation bounds the
+    // dimensions, but direct callers and spec probes may hand
+    // in hostile values, and sizing must never panic or wrap
+    // to a small file that then matches the expected size.
+    let frames = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(8);
+    let needed = frames.saturating_add(10 * 1024 * 1024);
     let mut mib = 32u64;
-    while mib * 1024 * 1024 < needed {
-        mib *= 2;
+    while mib.saturating_mul(1024 * 1024) < needed {
+        mib = mib.saturating_mul(2);
+        if mib > u64::from(u32::MAX) {
+            return u32::MAX;
+        }
     }
     mib as u32
 }
@@ -897,6 +906,17 @@ mod tests {
         assert_eq!(shm_size_mib(3840, 2160), 128);
         assert_eq!(shm_size_mib(1280, 720), 32);
         assert_eq!(shm_size_mib(7680, 4320), 512);
+    }
+
+    #[test]
+    fn shm_size_hostile_dimensions_saturate_not_overflow() {
+        // Direct API / hand-built spec dimensions bypass the
+        // plan-time range check (vm_status probes a spec as-is):
+        // sizing must saturate, never panic or wrap to a small
+        // file that then looks like the expected size.
+        assert_eq!(shm_size_mib(u32::MAX, u32::MAX), u32::MAX);
+        assert_eq!(shm_size_mib(u32::MAX, 4320), 268_435_456);
+        assert_eq!(shm_size_mib(0, 0), 32);
     }
 
     #[test]

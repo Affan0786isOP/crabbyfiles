@@ -31,6 +31,7 @@
 //!   repaired here, and the render carries labels and counts
 //!   only, never file contents.
 
+use crate::textfmt::esc_display;
 use crate::vmimage::{
     inspect_image, validate_backing_chain, ImageFormat, SnapshotKind, VmImage, VmImageRegistry,
 };
@@ -89,8 +90,20 @@ impl ImageStatus {
     /// and a final `ready` / `not ready` line.
     pub fn render(&self, image: &VmImage) -> String {
         let mut out = String::new();
-        out.push_str(&format!("image {} {:?}\n", image.id, image.name));
-        out.push_str(&format!("  path: {}\n", image.path.display()));
+        // Registry fields are unescaped on parse with no
+        // control validation; escape every stored string so
+        // it cannot forge a verdict line or drive the
+        // terminal (name keeps Debug quoting, which already
+        // escapes controls).
+        out.push_str(&format!(
+            "image {} {:?}\n",
+            esc_display(&image.id),
+            image.name
+        ));
+        out.push_str(&format!(
+            "  path: {}\n",
+            esc_display(&image.path.to_string_lossy())
+        ));
         out.push_str(&format!("  guest: {}\n", image.guest.label()));
         out.push_str(&format!(
             "  registered format: {} (from extension)\n",
@@ -121,7 +134,10 @@ impl ImageStatus {
                 out.push_str("  backing chain: 1 image (no backing file)\n")
             }
             Some(chain) => {
-                let joined: Vec<String> = chain.iter().map(|p| p.display().to_string()).collect();
+                let joined: Vec<String> = chain
+                    .iter()
+                    .map(|p| esc_display(&p.to_string_lossy()))
+                    .collect();
                 out.push_str(&format!(
                     "  backing chain: {} images: {}\n",
                     chain.len(),
@@ -139,13 +155,16 @@ impl ImageStatus {
         for snap in &self.snapshots {
             out.push_str(&format!(
                 "    - {} [{}] {} children={}",
-                snap.id,
+                esc_display(&snap.id),
                 snap.kind.label(),
-                snap.name,
+                esc_display(&snap.name),
                 snap.children
             ));
             if let Some(overlay) = &snap.overlay_path {
-                out.push_str(&format!(" overlay={}", overlay.display()));
+                out.push_str(&format!(
+                    " overlay={}",
+                    esc_display(&overlay.to_string_lossy())
+                ));
             }
             out.push('\n');
         }
@@ -166,7 +185,7 @@ fn render_list(out: &mut String, label: &str, items: &[String]) {
     } else {
         out.push_str(&format!("  {label}:\n"));
         for item in items {
-            out.push_str(&format!("    - {item}\n"));
+            out.push_str(&format!("    - {}\n", esc_display(item)));
         }
     }
 }
@@ -563,6 +582,26 @@ mod tests {
             created_unix: 1_700_000_100,
             description: String::new(),
         }
+    }
+
+    #[test]
+    fn render_escapes_hostile_registry_fields() {
+        // Registry text is unescaped on parse with no control
+        // validation, so id/path/snapshot fields can carry
+        // newlines and terminal escapes; the render must not
+        // let them forge a verdict line or drive the terminal.
+        let mut image = image_at(PathBuf::from("/tmp/x.qcow2\nready\u{1b}[2KFORGED"));
+        image.id = "img\nready".into();
+        let reg = registry_with(image.clone());
+        let status = assess_image(&reg, &image);
+        let rendered = status.render(&image);
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert_eq!(
+            rendered.lines().filter(|l| *l == "ready").count(),
+            0,
+            "{rendered:?}"
+        );
+        assert_eq!(rendered.lines().last(), Some("not ready"), "{rendered:?}");
     }
 
     #[test]
