@@ -53,6 +53,12 @@
 //! planning and roster expansion, TAI/GPS/NTP and other
 //! alternative time scales, and harmonic tide prediction.
 //!
+//! Leap-9 adds `leap9`: TZif timezone-database parsing and
+//! POSIX TZ rules, iCalendar import with busy/free analysis,
+//! schedule optimisation (weighted intervals, Moore-Hodgson,
+//! WSPT, preemptive EDF, focus packing, CPM), and habit
+//! strength / focus analytics.
+//!
 //! Leap-8 adds `leap8`: world-calendar conversion (Julian,
 //! Coptic, Ethiopic, tabular Islamic, Hebrew, arithmetic
 //! Jalali, Maya Long Count, sexagenary years), computing-
@@ -73,6 +79,7 @@ pub mod dst;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
+pub mod leap9;
 pub mod model;
 pub mod persist;
 pub mod planner;
@@ -198,4 +205,19 @@ pub use leap8::{
     RepeatingInterval, SexagenaryYear, Timecode, WorldCalendar, COCOA_EPOCH_UNIX,
     EXCEL_1900_EPOCH_UNIX, FILETIME_EPOCH_UNIX, MAC_EPOCH_UNIX, MAX_ISO_INTERVAL_CHARS,
     MAX_QUIET_BATCH, MAX_REPEATING_INTERVALS, MAX_TIMECODE_CHARS, OLE_EPOCH_UNIX,
+};
+
+pub use leap9::{
+    critical_path, edf_schedule, focus_analytics, habit_days_to_target, habit_lapse_report,
+    habit_strength, habit_strength_series, habit_weekday_profile, ics_busy_intervals,
+    ics_busy_secs, ics_escape_text, ics_event_occurrences, ics_fold_line, ics_free_slots,
+    ics_unescape_text, moore_hodgson, pack_focus_blocks, parse_ics, parse_posix_tz, parse_tzif,
+    posix_dst_days_in_year, posix_offset_at, posix_transitions_for_year, recommend_focus_cycle,
+    resolve_local_tzif, smith_rule_order, weighted_completion_sum, weighted_interval_scheduling,
+    CpmEntry, DagTask, EdfOutcome, FocusAnalytics, FocusBlock, FocusCycleAdvice, FocusPacking,
+    FocusSample, HabitDay, IcsCalendar, IcsEvent, LapseReport, LocalTimeResolution, OnTimePlan,
+    PosixDst, PosixRule, PosixRuleDay, PosixTz, SchedJob, TzTransition, TzType, TzifZone,
+    WeekdayHabit, WeightedInterval, WeightedSchedule, MAX_FOCUS_SAMPLES, MAX_HABIT_DAYS,
+    MAX_ICS_CHARS, MAX_ICS_EVENTS, MAX_ICS_LINE_CHARS, MAX_POSIX_TZ_CHARS, MAX_SCHEDULE_JOBS,
+    MAX_TZIF_BYTES, MAX_TZIF_LEAPS, MAX_TZIF_TRANSITIONS, MAX_TZIF_TYPES,
 };
