@@ -3318,6 +3318,45 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 app.submit_archive_prompt();
             }
         }
+        "cleanup" => {
+            // Cleanup recommendations over a seeded fixture:
+            // temp + cache + old log preselected, installer and
+            // old-large review-first (unticked).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-cleanup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let write = |rel: &str, bytes: usize| {
+                let path = dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, vec![b'x'; bytes]);
+                path
+            };
+            write("partial-download.crdownload", 48 * 1024 * 1024);
+            write("scratch.tmp", 2 * 1024 * 1024);
+            write(".cache/thumbnails/blob.bin", 120 * 1024 * 1024);
+            let log = write("app-old.log", 8 * 1024 * 1024);
+            write("Downloads/setup.msi", 64 * 1024 * 1024);
+            write("empty.txt", 0);
+            let _ = std::fs::create_dir_all(dir.join("hollow"));
+            // Age the log past the 30-day horizon.
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&log) {
+                let when = std::time::SystemTime::now() - Duration::from_secs(90 * 86_400);
+                let _ = file.set_times(std::fs::FileTimes::new().set_modified(when));
+            }
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.tab().status.clear();
+            app.open_cleanup();
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(10) {
+                if app.poll_cleanup() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         "empty-folder" => {
             let dir =
                 std::env::temp_dir().join(format!("crabby-render-empty-{}", std::process::id()));

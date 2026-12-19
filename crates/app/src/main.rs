@@ -125,6 +125,7 @@ use ui::{
 
 mod a11y;
 mod archive_ui;
+mod cleanup_ui;
 mod crash;
 mod explorer_depth;
 mod features;
@@ -147,12 +148,13 @@ mod shell_integration;
 mod speedtest;
 mod terminal;
 mod trash_ui;
-mod volumes_ui;
 mod update_ui;
 mod views;
+mod volumes_ui;
 mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
+use cleanup_ui::CleanupDlg;
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use folder_tools::{CompareDlg, OrganizeDlg};
@@ -167,8 +169,8 @@ use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
 use trash_ui::TrashDlg;
-use volumes_ui::VolumesDlg;
 use views::Column;
+use volumes_ui::VolumesDlg;
 
 /// Case-insensitive substring match for folder search. `query` is
 /// already lowercased. ASCII names/queries avoid allocation entirely.
@@ -874,6 +876,7 @@ struct App {
     open_with_dlg: Option<OpenWithDlg>,
     trash_dlg: Option<TrashDlg>,
     volumes_dlg: Option<VolumesDlg>,
+    cleanup_dlg: Option<CleanupDlg>,
     associations: crabby_core::AssociationStore,
     associations_path: PathBuf,
     file_tools: Option<explorer_depth::FileToolsDlg>,
@@ -1083,6 +1086,7 @@ impl App {
             open_with_dlg: None,
             trash_dlg: None,
             volumes_dlg: None,
+            cleanup_dlg: None,
             associations: crabby_core::AssociationStore::load_from(&settings::associations_path()),
             associations_path: settings::associations_path(),
             file_tools: None,
@@ -5837,6 +5841,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_archive_job() {
+            dirty = true;
+        }
+        if app.poll_cleanup() {
             dirty = true;
         }
         if app.poll_update() {
