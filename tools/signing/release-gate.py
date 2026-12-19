@@ -43,6 +43,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -71,7 +72,8 @@ class _OnceTrue(_Once):
 
 
 _SECRET_KEY_RE = re.compile(
-    r"SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|KEY", re.I)
+    r"SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|KEY|AUTH|"
+    r"BEARER|SESSION|COOKIE|DSN|DATABASE_URL", re.I)
 
 
 def secret_values(env=None):
@@ -221,12 +223,31 @@ def gate_defs(root, with_setup, with_tests):
     return gates
 
 
+MAX_GATE_TAIL_BYTES = 256 * 1024
+_PASSED_RE = re.compile(r"test result: ok\. (\d{1,9}) passed")
+
+
+def count_passed_tests(output):
+    """Sum `test result: ok. N passed` lines from cargo output.
+
+    The digit cap matters: an unbounded \\d+ over hostile gate
+    output (a several-thousand-digit count) trips Python's
+    int-string conversion limit as an uncaught ValueError.
+    """
+    return sum(int(n) for n in _PASSED_RE.findall(output))
+
+
 def run_gate(argv, root, timeout):
-    """Run one gate; return (status, seconds, detail, tail).
+    """Run one gate; (status, seconds, detail, tail, passed).
 
     The gate runs in its own session/process group so a timeout
     kills the whole tree (a gate that spawned a sleeper must not
-    leave it running past the report).
+    leave it running past the report). Output is drained by a
+    reader thread retaining only a bounded tail: communicate()
+    loaded a gate's entire output, so a checker printing
+    gigabytes exhausted memory long before the timeout. The
+    passed-test total is counted streaming, line by line, so
+    bounding the tail cannot lose earlier cargo results.
     """
     env = dict(os.environ)
     env["CARGO_TERM_COLOR"] = "never"
@@ -235,42 +256,71 @@ def run_gate(argv, root, timeout):
     try:
         proc = subprocess.Popen(
             argv, cwd=root, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, errors="replace",
-            start_new_session=True)
+            stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as exc:
         return ("fail", time.monotonic() - start,
-                f"could not start: {exc}", "")
+                f"could not start: {exc}", "", 0)
+    tail = bytearray()
+    passed = [0]
+
+    def drain():
+        pending = b""
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                tail.extend(chunk)
+                if len(tail) > MAX_GATE_TAIL_BYTES:
+                    del tail[:len(tail) - MAX_GATE_TAIL_BYTES]
+                pending += chunk
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    passed[0] += count_passed_tests(
+                        line.decode("utf-8", "replace"))
+                if len(pending) > 65536:
+                    # A result line is short; a huge unterminated
+                    # line is discarded, not buffered whole.
+                    pending = b""
+        except (OSError, ValueError):
+            pass
+        finally:
+            if pending:
+                passed[0] += count_passed_tests(
+                    pending.decode("utf-8", "replace"))
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    timed_out = False
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        timed_out = True
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except (OSError, AttributeError):
             proc.kill()
         try:
-            out, _ = proc.communicate(timeout=10)
+            proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
-            out = ""
-        return ("fail", time.monotonic() - start,
-                f"timed out after {timeout}s", out or "")
+            pass
+    reader.join(timeout=10)
+    out = bytes(tail).decode("utf-8", "replace")
     secs = time.monotonic() - start
+    if timed_out:
+        return ("fail", secs, f"timed out after {timeout}s",
+                out, passed[0])
     if proc.returncode == 0:
-        return ("pass", secs, "", out or "")
-    return ("fail", secs, f"exit {proc.returncode}", out or "")
-
-
-def count_passed_tests(output):
-    """Sum `test result: ok. N passed` lines from cargo output."""
-    return sum(int(n) for n in
-               re.findall(r"test result: ok\. (\d+) passed", output))
+        return ("pass", secs, "", out, passed[0])
+    return ("fail", secs, f"exit {proc.returncode}", out, passed[0])
 
 
 def parse_id_list(value, known, flag):
     if value is None:
         return None
-    ids = [part.strip() for part in value.split(",") if part.strip()]
+    ids = [part.strip() for part in value.split(",")]
     unknown = [i for i in ids if i not in known]
-    if unknown or not ids:
+    if unknown or not ids or len(set(ids)) != len(ids):
         raise ValueError(
             f"{flag}: unknown gate id(s): {', '.join(unknown) or '(empty)'}"
             f" (known: {', '.join(sorted(known))})")
@@ -281,7 +331,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Offline RELEASE_CHECKLIST quality gates, one report.",
         allow_abbrev=False)
-    parser.add_argument("--root", action=_Once, type=Path, default=None,
+    parser.add_argument("--root", action=_Once, type=str, default=None,
                         help="checkout root (default: two levels up)")
     parser.add_argument("--with-setup", action=_OnceTrue,
                         help="dry run expects the setup.exe asset too")
@@ -298,6 +348,14 @@ def main(argv=None):
                         metavar="PATH",
                         help="write JSON report to PATH ('-' = stdout)")
     args = parser.parse_args(argv)
+    # Explicit empty values refuse: --json "" used to silently
+    # write no report and still exit 0; --root "" checked cwd.
+    for flag, value in (("--root", args.root), ("--only", args.only),
+                        ("--skip", args.skip), ("--json", args.json)):
+        if value == "":
+            print(f"release-gate: {flag} must not be empty",
+                  file=sys.stderr)
+            return 2
 
     if not 1 <= args.timeout <= MAX_TIMEOUT:
         print(f"release-gate: --timeout must be between 1 and "
@@ -308,7 +366,8 @@ def main(argv=None):
         if problem:
             print(f"release-gate: {problem}", file=sys.stderr)
             return 2
-    root = (args.root or Path(__file__).resolve().parents[2]).resolve()
+    root = (Path(args.root) if args.root is not None
+            else Path(__file__).resolve().parents[2]).resolve()
     if not (root / "Cargo.toml").is_file() or \
             not (root / "packaging").is_dir():
         print(f"release-gate: {root} is not a CrabbyFiles checkout "
@@ -342,14 +401,15 @@ def main(argv=None):
                             "status": "skip", "seconds": 0.0,
                             "detail": skip_reason or "unavailable"})
             continue
-        status, secs, detail, output = run_gate(cmd, root, args.timeout)
+        status, secs, detail, output, passed_count = run_gate(
+            cmd, root, args.timeout)
         secrets = secret_values()
         detail = scrub(detail, secrets)
         output = scrub(output, secrets)
         entry = {"id": gate_id, "label": label, "status": status,
                  "seconds": round(secs, 2), "detail": detail}
         if gate_id == "workspace-tests" and status == "pass":
-            entry["detail"] = f"{count_passed_tests(output)} tests passed"
+            entry["detail"] = f"{passed_count} tests passed"
         if status == "fail" and output.strip():
             entry["tail"] = output.strip()[-TAIL_CHARS:]
         results.append(entry)
@@ -382,7 +442,12 @@ def main(argv=None):
         print(f"release-gate: {len(passed)} passed, {len(failed)} failed, "
               f"{len(skipped)} skipped, {len(manual)} manual")
         if args.json:
-            problem = write_json_report(args.json, report_text)
+            # Re-check at write time: the destination was vetted
+            # before the gates ran, and a parent component swapped
+            # for a symlink during a long gate must not redirect
+            # the report.
+            problem = check_json_destination(args.json) or \
+                write_json_report(args.json, report_text)
             if problem:
                 print(f"release-gate: {problem}", file=sys.stderr)
                 return 2

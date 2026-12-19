@@ -31,7 +31,9 @@ repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 # as before. File contents are never printed.
 grep_bounded() { # $1=pattern $2=file $3=cap-bytes
   [ -f "$2" ] || return 2
-  _size=$(wc -c < "$2" 2>/dev/null | tr -d ' \t')
+  # Prove the cap by reading cap+1 bytes only: `wc -c < file`
+  # streamed the whole (possibly huge/growing) file first.
+  _size=$(head -c "$(($3 + 1))" "$2" 2>/dev/null | wc -c | tr -d ' \t')
   case "$_size" in ''|*[!0-9]*) return 2 ;; esac
   [ "$_size" -le "$3" ] || return 2
   head -c "$3" "$2" 2>/dev/null | grep -Eq "$1"
@@ -43,7 +45,7 @@ grep_bounded() { # $1=pattern $2=file $3=cap-bytes
 # count of 0, not an error.
 count_bounded() { # $1=pattern $2=file $3=cap-bytes
   [ -f "$2" ] || return 2
-  _size=$(wc -c < "$2" 2>/dev/null | tr -d ' \t')
+  _size=$(head -c "$(($3 + 1))" "$2" 2>/dev/null | wc -c | tr -d ' \t')
   case "$_size" in ''|*[!0-9]*) return 2 ;; esac
   [ "$_size" -le "$3" ] || return 2
   _n=$(head -c "$3" "$2" 2>/dev/null | grep -Ec "$1")
@@ -76,7 +78,10 @@ check_key() { # $1=file $2=const $3=label $4=seed-kind
   # Anchored to a non-comment declaration at line start: a
   # commented-out `// pub const ... = Some([...])` (or a doc
   # mention) must never read as pinned.
-  if grep_bounded "^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+$2:[[:space:]]*Option<\[u8; 32\]>[[:space:]]*=[[:space:]]*Some\(\[" "$1" 1048576; then
+  # Some([ alone also matched Some([999]) / Some([garbage]:
+  # require 32 byte values (0-255) or the [byte; 32] repeat.
+  _byte='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+  if grep_bounded "^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+$2:[[:space:]]*Option<\[u8; 32\]>[[:space:]]*=[[:space:]]*Some\(\[(${_byte}[[:space:]]*,[[:space:]]*){31}${_byte}[[:space:]]*,?\]\);|^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+$2:[[:space:]]*Option<\[u8; 32\]>[[:space:]]*=[[:space:]]*Some\(\[${_byte};[[:space:]]*32\]\);" "$1" 1048576; then
     ok "$3 $2 is pinned"
   elif grep_bounded "^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+$2:[[:space:]]*Option<\[u8; 32\]>[[:space:]]*=[[:space:]]*None;" "$1" 1048576; then
     no "$3 $2 is None (no $4 seed generated/pinned)"
@@ -97,8 +102,11 @@ if env_set CRABBY_SIGNING_SEED_FILE; then
     no "CRABBY_SIGNING_SEED_FILE is set but the file does not exist"
   elif [ ! -s "$seed" ]; then
     no "CRABBY_SIGNING_SEED_FILE exists but is empty (not a seed)"
-  elif [ "$(ls -ld -- "$seed" 2>/dev/null | cut -c5-10)" != "------" ]; then
-    no "CRABBY_SIGNING_SEED_FILE is group/world-accessible (chmod 600 it; seed is key material)"
+  elif [ "$(ls -ld -- "$seed" 2>/dev/null | cut -c2-10)" != "rw-------" ] && \
+       [ "$(ls -ld -- "$seed" 2>/dev/null | cut -c2-10)" != "r--------" ]; then
+    # Owner must be able to read it too: a 000/200 seed passed
+    # the old group/world-only check as ready but is unusable.
+    no "CRABBY_SIGNING_SEED_FILE is not owner-read-only or is group/world-accessible (chmod 600 it; seed is key material)"
   else
     ok "CRABBY_SIGNING_SEED_FILE is set, non-empty, owner-only (value not read)"
   fi
@@ -146,12 +154,23 @@ say "4. winget"
 winget_dir="$repo_root/packaging/windows/winget"
 winget_problem=""
 installer_yaml=""; locale_yaml=""; version_yaml=""
+yaml_count=0
 for f in "$winget_dir"/*.yaml; do
-  [ -e "$f" ] || continue
+  # A dangling symlink is present-but-broken, not absent: the
+  # old [ -e ] skip let an extra dangling .yaml (or a second
+  # installer/locale file, last-wins) pass as a clean 3-set.
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi
+  yaml_count=$((yaml_count + 1))
   case "$f" in
-    *.installer.yaml) installer_yaml=$f ;;
-    *.locale.*.yaml) locale_yaml=$f ;;
-    *) version_yaml=$f ;;
+    *.installer.yaml)
+      [ -n "$installer_yaml" ] && winget_problem="duplicate installer YAML in winget set"
+      installer_yaml=$f ;;
+    *.locale.*.yaml)
+      [ -n "$locale_yaml" ] && winget_problem="duplicate locale YAML in winget set"
+      locale_yaml=$f ;;
+    *)
+      [ -n "$version_yaml" ] && winget_problem="duplicate version YAML in winget set"
+      version_yaml=$f ;;
   esac
   grep_bounded 'REPLACE_WITH|DO[ -]NOT[ -]SUBMIT' "$f" 262144
   case "$?" in
@@ -159,7 +178,9 @@ for f in "$winget_dir"/*.yaml; do
     2) winget_problem="${f##*/} is not a regular file or is over 262144 bytes" ;;
   esac
 done
-if [ -z "$installer_yaml" ] || [ -z "$locale_yaml" ] || [ -z "$version_yaml" ]; then
+if [ "$yaml_count" -ne 3 ]; then
+  winget_problem="incomplete 3-file set (expected exactly 3 YAML files, found $yaml_count)"
+elif [ -z "$installer_yaml" ] || [ -z "$locale_yaml" ] || [ -z "$version_yaml" ]; then
   winget_problem="incomplete 3-file set (need version + installer + locale YAML)"
 elif [ -z "$winget_problem" ]; then
   # Exactly one InstallerSha256 and one InstallerUrl line: a

@@ -434,7 +434,7 @@ def test_checker(rows, tmp):
                    for line in proc.stdout.splitlines()
                    if line.strip().startswith("FAIL: "))
     known = sorted(
-        f"screenshot {path} is {size}; Store desktop "
+        f"screenshot {path!r} is {size}; Store desktop "
         "screenshots must be 1366x768..3840x2160 (recapture "
         "at a larger window size)"
         for path, size in [
@@ -3414,6 +3414,189 @@ def test_foreground_producer_unit(tmp):
           "foreground-producer unit")
 
 
+def test_checker_hostile_round3(tmp):
+    # Remaining hostile escapes: type-confusion tracebacks,
+    # append/outside-tree false-ready, count-substring passes.
+    # check-dependencies: unhashable lockfile source tracebacked.
+    dep = tmp / "hostile-deps"
+    (dep / "crates/tls-rustls").mkdir(parents=True)
+    (dep / ".github/workflows").mkdir(parents=True)
+    (dep / "docs").mkdir()
+    (dep / "Cargo.lock").write_text(
+        '[[package]]\nname="a"\nversion="1"\nsource=["x"]\n')
+    (dep / "crates/tls-rustls/Cargo.lock").write_text(
+        '[[package]]\nname="b"\nversion="1"\n')
+    (dep / ".github/workflows/ci.yml").write_text(
+        "allow = {\n}\nallow = {\n}\n")
+    (dep / "docs/DEPENDENCY_AUDIT.md").write_text(
+        "**0 external crates** in `Cargo.lock` "
+        "(1 packages total, 1 workspace crates)\n"
+        "Prototype lockfile: 0 external crates\n")
+    r = run([sys.executable, str(ROOT / "packaging/check-dependencies.py"),
+             "--root", str(dep)])
+    check(r.returncode == 1 and "Traceback" not in r.stderr,
+          "check-dependencies refuses list source rc1, no traceback")
+    # check-workspace: list package name tracebacked; ../ member
+    # loaded a manifest outside the repo.
+    ws = tmp / "hostile-ws"
+    (ws / "crates/app").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text(
+        '[workspace]\nmembers=["crates/app"]\n')
+    (ws / "crates/app/Cargo.toml").write_text(
+        '[package]\nname=["x"]\nversion="0.2.0"\n'
+        'license="MIT"\nedition="2021"\n')
+    r = run([sys.executable, str(ROOT / "packaging/check-workspace.py"),
+             "--root", str(ws)])
+    check(r.returncode == 1 and "Traceback" not in r.stderr,
+          "check-workspace refuses list package name rc1")
+    (ws / "Cargo.toml").write_text(
+        '[workspace]\nmembers=["../outside"]\n')
+    r = run([sys.executable, str(ROOT / "packaging/check-workspace.py"),
+             "--root", str(ws)])
+    check(r.returncode == 1 and "plain repo-relative" in r.stdout,
+          "check-workspace refuses ../ member")
+    # check-aur: depends+= append bypassed the duplicate guard.
+    aur = tmp / "hostile-aur"
+    for rel in ("packaging/aur/PKGBUILD", "packaging/aur/.SRCINFO",
+                "packaging/linux/crabbyfiles.desktop",
+                "crates/app/Cargo.toml", "LICENSE", "assets/icon.svg"):
+        dest = aur / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    (aur / "assets/icons").mkdir(parents=True)
+    for size in (16, 24, 32, 48, 64, 128, 256, 512):
+        (aur / f"assets/icons/crabbyfiles-{size}.png").write_bytes(b"x")
+    with open(aur / "packaging/aur/PKGBUILD", "a") as fh:
+        fh.write("\ndepends+=('vulkan-icd-loader')\n")
+    r = run([sys.executable, str(ROOT / "packaging/aur/check-aur.py"),
+             "--root", str(aur)])
+    check(r.returncode == 1 and "append" in r.stdout,
+          "check-aur refuses depends+= append")
+    # check-nix: absolute postInstall source passed exists check.
+    nix = tmp / "hostile-nix"
+    for rel in ("packaging/nix/package.nix", "flake.nix",
+                "crates/app/Cargo.toml", "LICENSE", "Cargo.lock",
+                "assets/icon.svg"):
+        dest = nix / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    shutil.copytree(ROOT / "packaging/linux", nix / "packaging/linux")
+    (nix / "assets/icons").mkdir(parents=True)
+    for icon in (ROOT / "assets/icons").glob("*.png"):
+        shutil.copyfile(icon, nix / "assets/icons" / icon.name)
+    pkg = nix / "packaging/nix/package.nix"
+    pkg.write_text(pkg.read_text().replace(
+        "install -Dm644 LICENSE",
+        "install -Dm644 /etc/hostname\n    install -Dm644 LICENSE", 1))
+    r = run([sys.executable, str(ROOT / "packaging/nix/check-nix.py"),
+             "--root", str(nix)])
+    check(r.returncode == 1 and "repo-relative" in r.stdout,
+          "check-nix refuses absolute install source")
+    # check-winget: "115 suite apps" contains "15 suite apps".
+    wg = tmp / "hostile-winget"
+    shutil.copytree(ROOT / "packaging/windows/winget",
+                    wg / "packaging/windows/winget")
+    (wg / "crates/app").mkdir(parents=True)
+    shutil.copyfile(ROOT / "crates/app/Cargo.toml",
+                    wg / "crates/app/Cargo.toml")
+    (wg / "packaging/suite-apps.tsv").parent.mkdir(
+        parents=True, exist_ok=True)
+    shutil.copyfile(ROOT / "packaging/suite-apps.tsv",
+                    wg / "packaging/suite-apps.tsv")
+    locale = next((wg / "packaging/windows/winget").rglob(
+        "*.locale.en-US.yaml"))
+    # Mutate the draft locale (the checked text), not top-level.
+    draft_locale = (wg / "packaging/windows/winget/draft-0.2.0"
+                    / locale.name)
+    draft_locale.write_text(draft_locale.read_text().replace(
+        "15 suite apps", "115 suite apps", 1))
+    r = run([sys.executable,
+             str(ROOT / "packaging/windows/winget/check-winget.py"),
+             "--root", str(wg)])
+    check(r.returncode == 1 and "catalog count" in r.stdout,
+          "check-winget refuses 115-for-15 count substring")
+    # Shell template escapes decode as Rust does.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "shell_integration",
+        ROOT / "packaging/linux/check-shell-integration.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    got = mod.rust_template(
+        r'pub fn x() { format!("a\tb\rc\u{41}d") }', "x")
+    check(got == "a\tb\rcAd",
+          f"shell template escapes decode ({got!r})")
+    # MSIX fixture: nameless Capability tracebacked sorted();
+    # 140-binary contains 40-binary; version >65535 passed.
+    msix = tmp / "hostile-msix"
+    shutil.copytree(ROOT / "packaging/windows/msix",
+                    msix / "packaging/windows/msix")
+    for rel in ("assets/icons/crabbyfiles-512.png",
+                "crates/app/Cargo.toml",
+                ".github/workflows/msix.yml"):
+        dest = msix / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    manifest = msix / "packaging/windows/msix/AppxManifest.xml.in"
+    manifest.write_text(manifest.read_text().replace(
+        '<Capability Name="privateNetworkClientServer" />',
+        "<Capability />", 1))
+    r = run([sys.executable,
+             str(msix / "packaging/windows/msix/test-msix.py")])
+    check(r.returncode == 1 and "Traceback" not in r.stderr,
+          "test-msix refuses nameless Capability, no traceback")
+    # Install plan without home:rest / with root user passed.
+    plan = tmp / "hostile-plan.conf"
+    plan.write_text(
+        (ROOT / "packaging/distro/fixtures/install/plan.conf")
+        .read_text().replace("layout=efi:512,root:12288,home:rest",
+                             "layout=efi:512,root:12288")
+        .replace("username=crabby", "username=root"))
+    r = run([sys.executable,
+             str(ROOT / "packaging/distro/check-install-plan.py"),
+             str(plan)])
+    check(r.returncode == 1 and "home:rest" in r.stderr
+          and "reserved" in r.stderr,
+          "check-install-plan refuses no-home layout + root user")
+    # Explicit empty --root checked cwd (or the script's own
+    # repo) instead of refusing.
+    for rel in ("packaging/aur/check-aur.py",
+                "packaging/check-dependencies.py",
+                "packaging/check-suite-catalog.py",
+                "packaging/check-workspace.py",
+                "packaging/distro/check-doc-drift.py",
+                "packaging/guest-agent/check-guest-agent.py",
+                "packaging/linux/check-shell-integration.py",
+                "packaging/macos/check-macos.py",
+                "packaging/nix/check-nix.py",
+                "packaging/windows/validate-iss.py",
+                "packaging/windows/winget/check-winget.py"):
+        r = run([sys.executable, str(ROOT / rel), "--root", ""])
+        check(r.returncode == 2 and "Traceback" not in r.stderr,
+              f"{rel} refuses empty --root rc2")
+    # doc-drift --self-test: fifo surface hung copyfile.
+    drift = tmp / "hostile-drift"
+    for rel in ("packaging/suite-apps.tsv", "docs/DISTRO.md",
+                "docs/DISTRO_INSTALLER.md"):
+        dest = drift / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, dest)
+    (drift / "packaging/distro").mkdir(parents=True)
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(drift / "packaging/distro/README.md")
+        try:
+            r = subprocess.run(
+                [sys.executable,
+                 str(ROOT / "packaging/distro/check-doc-drift.py"),
+                 "--root", str(drift), "--self-test"],
+                capture_output=True, text=True, timeout=10)
+            check(r.returncode == 1 and "Traceback" not in r.stderr,
+                  "doc-drift self-test refuses fifo surface, no hang")
+        except subprocess.TimeoutExpired:
+            check(False, "doc-drift self-test refuses fifo surface, "
+                         "no hang")
+
+
 def main():
     if len(sys.argv) != 1:
         print("usage: test-packaging.py (no arguments; a typoed "
@@ -3434,6 +3617,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="crabby-packaging-") as td:
         tmp = pathlib.Path(td)
         test_checker(rows, tmp)
+        test_checker_hostile_round3(tmp)
         test_release_facts_secondary_counts(tmp)
         test_checker_strict_args(tmp)
         test_workflow_wiring()

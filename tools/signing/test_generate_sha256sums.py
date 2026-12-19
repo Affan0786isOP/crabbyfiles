@@ -298,5 +298,26 @@ class GenerateSha256SumsTests(unittest.TestCase):
         self.assertNotIn("Traceback", proc.stderr)
 
 
+    def test_empty_dir_out_and_symlink_loop_refused(self):
+        # --dir "" hashed the cwd and wrote sums there; --out ""
+        # silently used the default. Both refuse rc2 now.
+        for args in (("--dir", ""), ("--out", "", str(self.zip))):
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), *args],
+                cwd=self.dir, text=True, capture_output=True,
+                timeout=30)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("must not be empty", proc.stderr)
+        self.assertFalse(self.sums.exists())
+        # Symlink loop: Path.resolve() RuntimeError tracebacked.
+        loop = pathlib.Path(self.tmp.name) / "loop.zip"
+        loop.symlink_to(loop)
+        proc = self.run_gen("--out",
+                            str(pathlib.Path(self.tmp.name) / "s.txt"),
+                            str(loop))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

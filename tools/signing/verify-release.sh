@@ -63,6 +63,7 @@ fi
 
 fail=0
 listed=""
+listed_lower=""
 entries=0
 # Parse strictly, at parity with generate-sha256sums.py: a sums
 # file that generator would refuse to write or --check must not
@@ -81,8 +82,8 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$sep" in '  '|' *') ;; *)
     echo "MALFORMED $line"; fail=1; continue ;;
   esac
-  case "$name" in ''|.|..|*/*|*\\*|*' '*|*"$(printf '\t')"*)
-    echo "MALFORMED $line"; fail=1; continue ;;
+  case "$name" in ''|.|..|*/*|*\\*|*' '*|*"$(printf '\t')"*|*[[:cntrl:]]*)
+    echo "MALFORMED (bad asset name)"; fail=1; continue ;;
   esac
   # Entry cap before the duplicate scan: a release lists dozens
   # of assets, and the listed-set scan is quadratic in entries.
@@ -95,7 +96,16 @@ while IFS= read -r line || [ -n "$line" ]; do
   case " $listed " in
     *" $name "*) echo "DUPLICATE $name"; fail=1; continue ;;
   esac
+  # Case-folded duplicates collide on the case-insensitive
+  # filesystems most downloaders extract on; the generator
+  # refuses them, so the verifier must not pass them either.
+  name_lower=$(printf '%s' "$name" | tr 'A-Z' 'a-z')
+  case " $listed_lower " in
+    *" $name_lower "*)
+      echo "DUPLICATE $name (differs only by case)"; fail=1; continue ;;
+  esac
   listed="$listed $name"
+  listed_lower="$listed_lower $name_lower"
   # A symlinked (or non-regular) asset is not in the release dir:
   # hashing through the link would pass a dir that ships dangling.
   if [ -L "$dir/$name" ]; then
@@ -105,6 +115,13 @@ while IFS= read -r line || [ -n "$line" ]; do
   fi
   if [ ! -f "$dir/$name" ]; then
     echo "MISSING  $name"
+    fail=1
+    continue
+  fi
+  # A zero-byte asset hashes to the well-known empty digest and
+  # would verify cleanly; the generator refuses empty assets.
+  if [ ! -s "$dir/$name" ]; then
+    echo "EMPTY    $name (zero-byte release asset)"
     fail=1
     continue
   fi
@@ -125,6 +142,13 @@ fi
 # Dotfiles too: an unlisted .hidden file or .fifo in the release
 # dir is present-but-unaccounted, exactly like a visible stray.
 for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+  # Never echo a control-char filename raw into the report
+  # (terminal escape injection from a planted asset name).
+  case "$(basename "$path")" in
+    *[[:cntrl:]]*)
+      echo "UNLISTED (control-char filename not in $sums_name)"
+      fail=1; continue ;;
+  esac
   # Symlinks (even dangling) and non-regular entries are present in
   # the dir and must be accounted for, never silently skipped.
   if [ -L "$path" ]; then

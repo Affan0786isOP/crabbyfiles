@@ -82,9 +82,12 @@ def lock_sets(root, rel):
             isinstance(p, dict)
             and isinstance(p.get("name"), str)
             and isinstance(p.get("version"), str)
+            # A list/dict source is unhashable and crashed the
+            # duplicate scan below with a TypeError traceback.
+            and isinstance(p.get("source", ""), str)
             for p in packages):
         return None, [f"{rel}: [[package]] entries must be tables "
-                      "with string name/version"]
+                      "with string name/version/source"]
     seen = [(p["name"], p["version"], p.get("source"))
             for p in packages]
     if len(seen) != len(set(seen)):
@@ -157,7 +160,7 @@ def problems(root):
 
 def main(argv):
     root = Path(__file__).resolve().parent.parent
-    if (argv[:1] == ["--root"] and len(argv) == 2
+    if (argv[:1] == ["--root"] and len(argv) == 2 and argv[1]
             and not argv[1].startswith("-")):
         root = Path(argv[1])
     elif argv:

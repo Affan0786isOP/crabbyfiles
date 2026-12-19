@@ -55,9 +55,21 @@ class DryRunTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 2, argv)
 
     def test_timeout_is_fail_not_traceback_and_keep_prints_path(self):
-        with mock.patch.object(
-                dry.subprocess, "run",
-                side_effect=subprocess.TimeoutExpired("sh", 120)):
+        class FakeProc:
+            stdout = io.BytesIO(b"")
+            stderr = io.BytesIO(b"")
+            returncode = None
+
+            def wait(self, timeout=None):
+                if timeout == 120:
+                    raise subprocess.TimeoutExpired("sh", 120)
+                return -9
+
+            def kill(self):
+                pass
+
+        with mock.patch.object(dry.subprocess, "Popen",
+                               return_value=FakeProc()):
             rc, out, err = self.run_main("--keep")
         self.assertEqual(rc, 1)
         self.assertIn("FAIL", err)
@@ -69,7 +81,7 @@ class DryRunTests(unittest.TestCase):
         shutil.rmtree(kept)
 
     def test_oserror_is_fail_not_traceback(self):
-        with mock.patch.object(dry.subprocess, "run",
+        with mock.patch.object(dry.subprocess, "Popen",
                                side_effect=OSError("no sh")):
             rc, out, err = self.run_main()
         self.assertEqual(rc, 1)
@@ -122,6 +134,38 @@ class DryRunTests(unittest.TestCase):
             (dist / linux).write_bytes(b"not a zip")
             self.assertIn("not a readable zip", dry.check_zip_assets(
                 dist, [linux], "0.2.0"))
+
+
+    def test_zip_backslash_casefold_and_deep_copy_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp)
+            linux = "crabbyfiles-linux-x86_64.zip"
+            good = {
+                "crabbyfiles": (b"bin", 0o755),
+                "LICENSE": (b"mit", 0o644),
+                "README.md": (b"readme", 0o644),
+            }
+            for extra in ("..\\..\\evil.exe", "C:\\evil.exe",
+                          "license"):
+                bad = dict(good)
+                bad[extra] = (b"x", 0o644)
+                make_zip(dist / linux, bad)
+                self.assertIsNotNone(
+                    dry.check_zip_assets(dist, [linux], "0.2.0"),
+                    extra)
+            # Deeply nested fixture: RecursionError before.
+            deep = dist / "deep"
+            path = deep
+            for _ in range(80):
+                path = path / "d"
+            path.mkdir(parents=True)
+            (path / "f.txt").write_text("x")
+            with self.assertRaises(dry.DryRunError):
+                dry.copy_tree_checked(deep, dist / "copy",
+                                      dry._CopyBudget())
+        rc, _out, err = self.run_main("--root", "")
+        self.assertEqual(rc, 1)
+        self.assertIn("must not be empty", err)
 
 
 if __name__ == "__main__":
