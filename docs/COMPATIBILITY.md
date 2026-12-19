@@ -231,11 +231,16 @@ refuse to launch, and `assoc decide` stays decision-only.
   so a ready prefix is structurally sound, not proven to launch
   any particular program. Recorded
   prefix lifecycles persist the same way (`prefix lifecycle
-  list|register|remove|reconcile|adopt <ledger.txt> [registry.txt]`:
-  capped load, atomic 0600 save, symlink refused; reconcile is a
-  read-only drift report against re-inspection, and adopting the
-  observed state after external drift is an explicit step, never
-  silent). Create/delete/drive-mapping
+  list|register|remove|reconcile|adopt|status <ledger.txt>
+  [registry.txt] [id]`: capped load, atomic 0600 save, symlink
+  refused; reconcile is a read-only drift report against
+  re-inspection, adopting the observed state after external drift
+  is an explicit step, never silent, and status resolves one id
+  (recorded vs observed state, drift, and which operations are
+  allowed) read-only, refusing a symlinked registered path
+  without inspecting through it; a consistent status is
+  structural fixture evidence only, not proof a launch would
+  succeed). Create/delete/drive-mapping
   start as plans with hard refusals (shallow paths, foreign
   directories, remapping `c:`), and drive mappings also have a
   guarded executor (`prefix drive list|add|remove <prefix-dir>

@@ -44,6 +44,7 @@ pub mod image_status;
 pub mod launch;
 pub mod learning;
 pub mod lifecycle;
+pub mod lifecycle_status;
 pub mod looking_glass;
 pub mod media;
 pub mod prefix;
