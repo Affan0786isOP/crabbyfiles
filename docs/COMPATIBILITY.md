@@ -56,6 +56,8 @@ gaming import <settings.txt> [--program <exe>] |
   vm firmware <registry.txt> <name> plan|status|
   init-vars --template FILE [--execute]|
   reset-vars --template FILE --state stopped [--execute] |
+  vm resources <registry.txt> <name> plan|status
+  [--meminfo PATH] [--kvm-path PATH] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -1334,6 +1336,40 @@ refuse to launch, and `assoc decide` stays decision-only.
   verified, and a ready status does not prove the guest
   will boot. Evidence is fixture-file CLI tests; a live
   QEMU boot against real OVMF firmware is still owed.
+  Host resource fit has the same managed bridge:
+  `vm resources <registry.txt> <name> plan|status
+  [--meminfo PATH] [--kvm-path PATH]` resolves the
+  registered spec and assesses its saved vCPUs, RAM,
+  and KVM want (`--no-kvm` honoured) against a probed
+  host snapshot (`vm_resources.rs`): CPU count, total
+  and available RAM from a bounded `/proc/meminfo`
+  read, and KVM presence from the device path's
+  metadata only — `/dev/kvm` is never opened, a symlink
+  there is refused rather than followed, and a regular
+  file is reported as not a character device, so the
+  plan shows the software-emulation (`tcg`) QEMU argv
+  fragments instead of `accel=kvm`. `--meminfo` and
+  `--kvm-path` inject fixture or operator-chosen probe
+  paths in place of the `/proc/meminfo` and `/dev/kvm`
+  defaults; arguments are validated strictly (exit 2)
+  before the registry is read, and an unknown VM or
+  missing registry is refused (exit 1). `plan` prints
+  the full report — host snapshot, per-resource fit,
+  argv fragments, problems and warnings — and exits 0
+  even when the spec does not fit; `status` prints the
+  assessment ending in `verdict: fit`/`verdict: unfit`
+  and exits 0 only when the spec fits. Both are
+  read-only: nothing is created, connected to, or
+  spawned. Honest limits: this is a snapshot probe, not
+  a reservation — `MemAvailable` fluctuates with host
+  load and other VMs, the CPU count says nothing about
+  cgroup quotas or current load, and KVM device
+  presence is not permission (the path is never opened,
+  so an unopenable `/dev/kvm` still reports present;
+  only a real QEMU start proves acceleration works).
+  Evidence is fixture CLI tests (injected meminfo and a
+  regular-file KVM stand-in, fit/unfit/strict-args);
+  live QEMU proof on KVM hardware is still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
