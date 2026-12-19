@@ -7,6 +7,47 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Session-services status seam (2026-12-18)
+- **Counts-only loop status, publishable and readable**:
+  `crabby-shell session-services --status-file PATH` now
+  publishes a counts-only status seam (state
+  starting/running/finished, tick/executed/refusal/failure/
+  family-block/family-gate/audit/status-error counts, next
+  wake, dry-run and family-child flags, epoch stamps; no
+  names, paths, or command text) on start, each tick, and
+  finish. Publishing errors are counted (`status-errors=` on
+  the done line) and never fatal. New reader mode
+  `session-services --status --status-file PATH` prints one
+  summary line (strict rc2 args: conflicts with every loop
+  flag except `--status-file`; load/parse failure exits 1).
+  The packaged systemd user unit publishes to
+  `%t/crabby-session/status.txt` under its runtime directory,
+  still defaulting to `--dry-run`. Fixture/model evidence
+  only; a live UI consumer and live-session proof are owed.
+
+### Sandbox resume execution (2026-12-18)
+- **Interrupted journaled sandbox runs can resume**: new
+  `execute_sandbox_resume` and helper
+  `--execute-sandbox ... --journal <path> --resume`
+  (strict rc2 args: `--resume` requires `--execute-sandbox`
+  and `--journal`, no repeats, refused with
+  `--validate`/`--execute`; the `journal` event carries
+  `resume=true`). Resume runs only on a `Resume` verdict
+  identity-bound to the presented manifest (sealed digest,
+  device/serial, job sequence); missing, unreadable,
+  identity-mismatched and not-started/completed/
+  manual-intervention journals refuse
+  (`journal-missing`/`journal-unreadable`/
+  `journal-identity-mismatch`/`journal-not-resumable`)
+  with the journal untouched. `Done` jobs are skipped —
+  the GPT is not rewritten when `partition` is already
+  done — the partial target tree is accepted only under
+  `--resume`, and the journal transitions back to running,
+  saving per job start/done/failure to `Completed`.
+  Sandbox form only; real execution stays gate-refused,
+  and journal placement plus QEMU power-loss and
+  real-hardware recovery proof remain owed (gates 3/5).
+
 ### Release-facts secondary-count pin (2026-12-18)
 - **Checker drift sweep on fresh main found no count drift**
   (catalog 691, suite 40, screenshots 2127 exact
