@@ -165,6 +165,7 @@ pub mod leap17;
 pub mod leap18;
 pub mod leap19;
 pub mod leap20;
+pub mod leap21;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -531,4 +532,20 @@ pub use leap20::{
     MAX_LEAP20_LISTED, MAX_LEAP20_PARSE_BYTES, MAX_LEAP20_SCAN_BYTES,
     MAX_LEAP20_SENSITIVITY_SCAN_BYTES, MAX_RANGE_ALTERNATIVES, MAX_RANGE_COMPARATORS,
     MAX_SPDX_CHOICES, MAX_SPDX_NODES, MAX_SVG_ELEMENTS, MAX_SVG_PATH_COMMANDS,
+};
+
+pub use leap21::{
+    crontab_census_history, crontab_report_entry, crontab_report_text, crontab_summary_lines,
+    csv_census_history, csv_report_entry, csv_report_text, csv_summary_lines, email_census_history,
+    email_report_entry, email_report_text, email_summary_lines, qr_census_history, qr_report_entry,
+    qr_report_text, qr_summary_lines, schema_census_history, schema_summary_lines,
+    schema_validate_entry, schema_validate_text, systemd_census_history, systemd_report_entry,
+    systemd_report_text, systemd_summary_lines, CrontabCensus, CrontabFindingKind, CrontabHit,
+    CrontabReport, CsvCensus, CsvColumn, CsvColumnType, CsvFindingKind, CsvHit, CsvReport,
+    EmailCensus, EmailFindingKind, EmailHeaderReport, EmailHit, QrCensus, QrFindingKind, QrHit,
+    QrPayloadKind, QrReport, SchemaCensus, SchemaError, SchemaHit, SchemaValidationReport,
+    SystemdCensus, SystemdFindingKind, SystemdHit, SystemdReport, MAX_CRONTAB_JOBS,
+    MAX_CSV_COLUMNS, MAX_CSV_ROWS, MAX_EMAIL_HEADERS, MAX_LEAP21_ENTRIES, MAX_LEAP21_EXAMINED,
+    MAX_LEAP21_LISTED, MAX_LEAP21_PARSE_BYTES, MAX_LEAP21_SCAN_BYTES,
+    MAX_LEAP21_SENSITIVITY_SCAN_BYTES, MAX_QR_FIELDS, MAX_SCHEMA_ERRORS, MAX_SYSTEMD_DIRECTIVES,
 };
