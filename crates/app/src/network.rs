@@ -9,10 +9,23 @@
 //! (`NetworkState::session_passwords`), so reconnecting after a restart
 //! asks for the password again.
 //!
-//! Honest limits: operations run synchronously on the UI thread (a slow
-//! server will pause the window; core timeouts bound this), HTTP(S)
-//! listings are read-only autoindex parsing, and uploads/downloads
-//! are whole-file in memory. Folder paste-upload and Ctrl+D folder
+//! Every operation (connect, browse, transfer, delete, rename,
+//! new folder) runs on a worker thread behind a modal progress
+//! dialog (shared `JobWorker` machinery with File Tools and
+//! archive jobs): the live session moves to the worker and back,
+//! input is gated while it runs (Esc/Cancel only), tree walks
+//! report per-item progress and stop between items, and single
+//! transfers / connects / listings — which the protocols cannot
+//! interrupt mid-flight — check cancellation before and after,
+//! discarding a result the user cancelled during the wait (core
+//! timeouts bound the wait; the dialog says so). Host-key
+//! prompts stay modal on the UI thread after the worker reports
+//! the presented key; session passwords move with the job, are
+//! scrubbed on failure/cancel, and are never logged or saved.
+//! Remote delete is confirmation-gated (permanent, no trash).
+//!
+//! Honest limits: HTTP(S) listings are read-only autoindex
+//! parsing, and uploads/downloads are whole-file in memory. Folder paste-upload and Ctrl+D folder
 //! download recurse on every protocol (FTP via the core
 //! MKD/STOR and LIST/RETR walks; WebDAV/SFTP/SMB/HTTP-download via
 //! the protocol-neutral tree walker below, each with per-item
@@ -24,10 +37,13 @@
 //! used whenever the server enables/requires them; Settings →
 //! System can additionally require them for every share.
 
+use crate::explorer_depth::{
+    draw_job_progress, spawn_job, wrap_two_lines, JobPoll, JobWorker, ProgressUnit,
+};
 use crate::*;
 use crabby_core::net::{
     percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpDownloadReport, FtpEntry,
-    FtpUploadReport,
+    FtpUploadReport, NetError,
 };
 use crabby_core::sftp::{
     assess_known_host, format_known_host_line, parse_ed25519_private_key, parse_known_hosts,
@@ -463,6 +479,9 @@ pub(crate) struct RemoteUploadReport {
     pub dirs_existing: usize,
     pub bytes_uploaded: u64,
     pub errors: Vec<String>,
+    /// Cancellation stopped the walk between items; counts
+    /// describe what was already transferred.
+    pub cancelled: bool,
 }
 
 impl From<FtpUploadReport> for RemoteUploadReport {
@@ -473,6 +492,7 @@ impl From<FtpUploadReport> for RemoteUploadReport {
             dirs_existing: r.dirs_existing,
             bytes_uploaded: r.bytes_uploaded,
             errors: r.errors,
+            cancelled: r.cancelled,
         }
     }
 }
@@ -486,6 +506,8 @@ pub(crate) struct RemoteDownloadReport {
     pub dirs_existing: usize,
     pub bytes_downloaded: u64,
     pub errors: Vec<String>,
+    /// See [`RemoteUploadReport::cancelled`].
+    pub cancelled: bool,
 }
 
 impl From<FtpDownloadReport> for RemoteDownloadReport {
@@ -496,6 +518,7 @@ impl From<FtpDownloadReport> for RemoteDownloadReport {
             dirs_existing: r.dirs_existing,
             bytes_downloaded: r.bytes_downloaded,
             errors: r.errors,
+            cancelled: r.cancelled,
         }
     }
 }
@@ -507,6 +530,9 @@ pub(crate) struct RemoteDeleteReport {
     pub files_deleted: usize,
     pub dirs_deleted: usize,
     pub errors: Vec<String>,
+    /// See [`RemoteUploadReport::cancelled`]; parents of
+    /// remaining contents are never removed.
+    pub cancelled: bool,
 }
 
 const REMOTE_WALK_MAX_DEPTH: usize = 64;
@@ -549,6 +575,7 @@ fn upload_tree(
     rel: &str,
     local: &Path,
     reject_backslash: bool,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<RemoteUploadReport, String> {
     if rel.is_empty() || rel.contains(['\0', '\r', '\n']) {
         return Err(format!("bad remote upload path: {rel:?}"));
@@ -567,6 +594,7 @@ fn upload_tree(
         reject_backslash,
         &mut budget,
         &mut report,
+        progress,
     );
     Ok(report)
 }
@@ -579,7 +607,11 @@ fn upload_tree_inner(
     reject_backslash: bool,
     budget: &mut RemoteWalkBudget,
     report: &mut RemoteUploadReport,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
 ) {
+    if report.cancelled {
+        return;
+    }
     if depth > REMOTE_WALK_MAX_DEPTH {
         report.errors.push(format!(
             "{rel}: skipped, deeper than {REMOTE_WALK_MAX_DEPTH} levels"
@@ -611,6 +643,13 @@ fn upload_tree_inner(
     let mut entries: Vec<_> = entries.collect();
     entries.sort_by_key(|e| e.as_ref().map(|e| e.file_name()).unwrap_or_default());
     for entry in entries {
+        if !progress(
+            (report.files_uploaded + report.dirs_created + report.dirs_existing) as u64,
+            0,
+        ) {
+            report.cancelled = true;
+            return;
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
@@ -660,6 +699,7 @@ fn upload_tree_inner(
                 reject_backslash,
                 budget,
                 report,
+                progress,
             );
         } else if file_type.is_file() {
             match std::fs::read(entry.path()) {
@@ -684,6 +724,7 @@ fn download_tree(
     ops: &mut dyn RemoteTreeOps,
     rel: &str,
     local: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<RemoteDownloadReport, String> {
     if rel.is_empty() || rel.contains(['\0', '\r', '\n']) {
         return Err(format!("bad remote download path: {rel:?}"));
@@ -695,7 +736,7 @@ fn download_tree(
     }
     let mut report = RemoteDownloadReport::default();
     let mut budget = RemoteWalkBudget::default();
-    download_tree_inner(ops, rel, local, 0, &mut budget, &mut report);
+    download_tree_inner(ops, rel, local, 0, &mut budget, &mut report, progress);
     Ok(report)
 }
 
@@ -706,7 +747,11 @@ fn download_tree_inner(
     depth: usize,
     budget: &mut RemoteWalkBudget,
     report: &mut RemoteDownloadReport,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
 ) {
+    if report.cancelled {
+        return;
+    }
     if depth > REMOTE_WALK_MAX_DEPTH {
         report.errors.push(format!(
             "{rel}: skipped, deeper than {REMOTE_WALK_MAX_DEPTH} levels"
@@ -736,6 +781,13 @@ fn download_tree_inner(
         if entry.name == "." || entry.name == ".." {
             continue;
         }
+        if !progress(
+            (report.files_downloaded + report.dirs_created + report.dirs_existing) as u64,
+            0,
+        ) {
+            report.cancelled = true;
+            return;
+        }
         if !budget.take() {
             report.errors.push(format!(
                 "{rel}: stopped, more than {REMOTE_WALK_MAX_ENTRIES} entries"
@@ -764,7 +816,15 @@ fn download_tree_inner(
                 .errors
                 .push(format!("{child_rel}: skipped, symlink not followed"));
         } else if entry.is_dir {
-            download_tree_inner(ops, &child_rel, &child_local, depth + 1, budget, report);
+            download_tree_inner(
+                ops,
+                &child_rel,
+                &child_local,
+                depth + 1,
+                budget,
+                report,
+                progress,
+            );
         } else if child_local.exists() {
             // Never overwrite a local file with a download.
             report.errors.push(format!(
@@ -793,14 +853,18 @@ fn download_tree_inner(
     }
 }
 
-fn delete_tree(ops: &mut dyn RemoteTreeOps, rel: &str) -> Result<RemoteDeleteReport, String> {
+fn delete_tree(
+    ops: &mut dyn RemoteTreeOps,
+    rel: &str,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<RemoteDeleteReport, String> {
     let trimmed = rel.trim_matches('/');
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." || rel.contains(['\0', '\r', '\n']) {
         return Err(format!("bad remote delete path: {rel:?}"));
     }
     let mut report = RemoteDeleteReport::default();
     let mut budget = RemoteWalkBudget::default();
-    delete_tree_inner(ops, trimmed, 0, &mut budget, &mut report);
+    delete_tree_inner(ops, trimmed, 0, &mut budget, &mut report, progress);
     Ok(report)
 }
 
@@ -810,7 +874,11 @@ fn delete_tree_inner(
     depth: usize,
     budget: &mut RemoteWalkBudget,
     report: &mut RemoteDeleteReport,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
 ) {
+    if report.cancelled {
+        return;
+    }
     if depth > REMOTE_WALK_MAX_DEPTH {
         report.errors.push(format!(
             "{rel}: skipped, deeper than {REMOTE_WALK_MAX_DEPTH} levels"
@@ -851,10 +919,14 @@ fn delete_tree_inner(
             ));
             continue;
         }
+        if !progress((report.files_deleted + report.dirs_deleted) as u64, 0) {
+            report.cancelled = true;
+            return;
+        }
         seen.push(entry.name.clone());
         let child = join_remote(rel, &entry.name);
         if entry.is_dir && !entry.is_symlink {
-            delete_tree_inner(ops, &child, depth + 1, budget, report);
+            delete_tree_inner(ops, &child, depth + 1, budget, report, progress);
         } else {
             // Files and links: the link itself is removed, never
             // followed. A directory reparse point still needs the
@@ -864,6 +936,9 @@ fn delete_tree_inner(
                 Err(e) => report.errors.push(format!("{child}: {e}")),
             }
         }
+    }
+    if report.cancelled {
+        return;
     }
     if report.errors.len() > errors_before {
         report
@@ -965,6 +1040,114 @@ enum Client {
     Http { client: HttpClient, base: Url },
 }
 
+/// A listing failure with its typed cause, so connect can
+/// report unreachable / auth-refused distinctly instead of a
+/// generic message. `message` is the user-facing text either
+/// way.
+pub(crate) struct OpError {
+    pub message: String,
+    pub auth_refused: bool,
+    pub unreachable: bool,
+}
+
+impl OpError {
+    fn classified(message: String, auth_refused: bool, unreachable: bool) -> Self {
+        OpError {
+            message,
+            auth_refused,
+            unreachable,
+        }
+    }
+}
+
+fn io_unreachable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::TimedOut
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NotConnected
+    )
+}
+
+/// (auth_refused, unreachable) for a core network error.
+fn classify_net(e: &NetError) -> (bool, bool) {
+    match e {
+        NetError::Io(io) => (false, io_unreachable(io)),
+        NetError::Ftp { code, .. } => (*code == 530, false),
+        NetError::Http { status, .. } => (matches!(status, 401 | 403), false),
+        _ => (false, false),
+    }
+}
+
+fn classify_sftp(e: &SftpError) -> (bool, bool) {
+    match e {
+        SftpError::Io(io) => (false, io_unreachable(io)),
+        SftpError::Auth(_) => (true, false),
+        SftpError::Status { code, .. } => (*code == 3, false),
+        _ => (false, false),
+    }
+}
+
+fn classify_smb(e: &crabby_core::smb::SmbError) -> (bool, bool) {
+    use crabby_core::smb::SmbError;
+    match e {
+        SmbError::Io(io) => (false, io_unreachable(io)),
+        SmbError::Status(code) => (
+            matches!(
+                *code,
+                crabby_core::smb::STATUS_LOGON_FAILURE | crabby_core::smb::STATUS_ACCESS_DENIED
+            ),
+            false,
+        ),
+        _ => (false, false),
+    }
+}
+
+/// Result of a remote delete: fully/partially done (detail
+/// text, empty when clean), or cancelled between items with
+/// the count already deleted.
+pub(crate) enum DeleteOutcome {
+    Done(String),
+    Cancelled { deleted: usize },
+}
+
+fn delete_report_outcome(
+    files_deleted: usize,
+    dirs_deleted: usize,
+    errors: Vec<String>,
+    cancelled: bool,
+) -> Result<DeleteOutcome, String> {
+    if cancelled {
+        return Ok(DeleteOutcome::Cancelled {
+            deleted: files_deleted + dirs_deleted,
+        });
+    }
+    if errors.is_empty() {
+        Ok(DeleteOutcome::Done(String::new()))
+    } else if files_deleted + dirs_deleted == 0 {
+        Err(i18n::tf(
+            "net.delete_failed",
+            &[("error", &errors.join("; "))],
+        ))
+    } else {
+        Ok(DeleteOutcome::Done(i18n::tf(
+            "net.deleted_partial",
+            &[
+                (
+                    "count",
+                    &i18n::fmt_int((files_deleted + dirs_deleted) as i64),
+                ),
+                ("errors", &errors.join("; ")),
+            ],
+        )))
+    }
+}
+
 pub(crate) struct RemoteSession {
     pub name: String,
     pub protocol: Protocol,
@@ -996,14 +1179,19 @@ impl RemoteSession {
         }
     }
 
-    fn list(&mut self, dir: &str) -> Result<Vec<RemoteEntry>, String> {
+    fn list(&mut self, dir: &str) -> Result<Vec<RemoteEntry>, OpError> {
         let full_dir = self.full(dir);
         let mut entries = match &mut self.client {
             Client::Dav(dav) => {
                 let raw = dav.propfind(dir, 1).map_err(|e| {
-                    i18n::tf(
-                        "net.list_failed",
-                        &[("protocol", "WebDAV"), ("error", &e.to_string())],
+                    let (auth, unreachable) = classify_net(&e);
+                    OpError::classified(
+                        i18n::tf(
+                            "net.list_failed",
+                            &[("protocol", "WebDAV"), ("error", &e.to_string())],
+                        ),
+                        auth,
+                        unreachable,
                     )
                 })?;
                 dav_to_remote(&raw, dir)
@@ -1011,9 +1199,14 @@ impl RemoteSession {
             Client::Ftp(ftp) => {
                 let path = full_dir.clone();
                 let raw = ftp.list(Some(&format!("/{path}"))).map_err(|e| {
-                    i18n::tf(
-                        "net.list_failed",
-                        &[("protocol", "FTP"), ("error", &e.to_string())],
+                    let (auth, unreachable) = classify_net(&e);
+                    OpError::classified(
+                        i18n::tf(
+                            "net.list_failed",
+                            &[("protocol", "FTP"), ("error", &e.to_string())],
+                        ),
+                        auth,
+                        unreachable,
                     )
                 })?;
                 ftp_to_remote(&raw)
@@ -1021,18 +1214,28 @@ impl RemoteSession {
             Client::Smb(smb) => {
                 let path = full_dir.replace('/', "\\");
                 let raw = smb.list(&path).map_err(|e| {
-                    i18n::tf(
-                        "net.list_failed",
-                        &[("protocol", "SMB"), ("error", &e.to_string())],
+                    let (auth, unreachable) = classify_smb(&e);
+                    OpError::classified(
+                        i18n::tf(
+                            "net.list_failed",
+                            &[("protocol", "SMB"), ("error", &e.to_string())],
+                        ),
+                        auth,
+                        unreachable,
                     )
                 })?;
                 smb_to_remote(&raw)
             }
             Client::Sftp(sftp) => {
                 let raw = sftp.list(&full_dir).map_err(|e| {
-                    i18n::tf(
-                        "net.list_failed",
-                        &[("protocol", "SFTP"), ("error", &e.to_string())],
+                    let (auth, unreachable) = classify_sftp(&e);
+                    OpError::classified(
+                        i18n::tf(
+                            "net.list_failed",
+                            &[("protocol", "SFTP"), ("error", &e.to_string())],
+                        ),
+                        auth,
+                        unreachable,
                     )
                 })?;
                 sftp_to_remote(&raw)
@@ -1047,13 +1250,22 @@ impl RemoteSession {
                 };
                 let url_string = format!("{}://{}{}", url.scheme, url.host_header(), url.path);
                 let resp = client.get(&url_string).map_err(|e| {
-                    i18n::tf(
-                        "net.list_failed",
-                        &[("protocol", "HTTP"), ("error", &e.to_string())],
+                    let (auth, unreachable) = classify_net(&e);
+                    OpError::classified(
+                        i18n::tf(
+                            "net.list_failed",
+                            &[("protocol", "HTTP"), ("error", &e.to_string())],
+                        ),
+                        auth,
+                        unreachable,
                     )
                 })?;
                 if !resp.is_success() {
-                    return Err(format!("HTTP {} {}", resp.status, resp.reason));
+                    return Err(OpError::classified(
+                        format!("HTTP {} {}", resp.status, resp.reason),
+                        matches!(resp.status, 401 | 403),
+                        false,
+                    ));
                 }
                 parse_http_listing(&resp.text())
             }
@@ -1070,7 +1282,7 @@ impl RemoteSession {
                 self.selected = None;
                 self.scroll = 0.0;
             }
-            Err(e) => self.status = e,
+            Err(e) => self.status = e.message,
         }
     }
 
@@ -1132,7 +1344,12 @@ impl RemoteSession {
     /// MKD + STOR walk, WebDAV/SFTP/SMB via the protocol-neutral
     /// tree walker. HTTP is read-only. The report carries
     /// per-file errors for partial uploads.
-    fn upload_dir(&mut self, rel: &str, local: &Path) -> Result<RemoteUploadReport, String> {
+    fn upload_dir(
+        &mut self,
+        rel: &str,
+        local: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<RemoteUploadReport, String> {
         if self.protocol == Protocol::Http {
             return Err(i18n::t("net.http_read_only"));
         }
@@ -1140,7 +1357,7 @@ impl RemoteSession {
             let full = self.full(rel);
             return match &mut self.client {
                 Client::Ftp(ftp) => ftp
-                    .upload_dir(local, &format!("/{}", full))
+                    .upload_dir_progress(local, &format!("/{}", full), progress)
                     .map(RemoteUploadReport::from)
                     .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
                 _ => unreachable!("protocol/client mismatch"),
@@ -1149,25 +1366,30 @@ impl RemoteSession {
         // Backslash is a path separator on SMB, so a local name
         // containing one cannot be represented there.
         let reject_backslash = self.protocol == Protocol::Smb;
-        upload_tree(self, rel, local, reject_backslash)
+        upload_tree(self, rel, local, reject_backslash, progress)
     }
 
     /// Recursively download a remote folder tree into `local`:
     /// FTP via the core LIST + RETR walk, every other protocol
     /// (HTTP autoindex included) via the tree walker. The report
     /// carries per-file errors for partial downloads.
-    fn download_dir(&mut self, rel: &str, local: &Path) -> Result<RemoteDownloadReport, String> {
+    fn download_dir(
+        &mut self,
+        rel: &str,
+        local: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<RemoteDownloadReport, String> {
         if self.protocol == Protocol::Ftp {
             let full = self.full(rel);
             return match &mut self.client {
                 Client::Ftp(ftp) => ftp
-                    .download_dir(&format!("/{}", full), local)
+                    .download_dir_progress(&format!("/{}", full), local, progress)
                     .map(RemoteDownloadReport::from)
                     .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
                 _ => unreachable!("protocol/client mismatch"),
             };
         }
-        download_tree(self, rel, local)
+        download_tree(self, rel, local, progress)
     }
 
     /// Delete `rel`. Ok carries a status detail when the delete
@@ -1177,35 +1399,28 @@ impl RemoteSession {
     /// (tree walker; their single operations only remove empty
     /// folders); WebDAV DELETE is recursive server-side. A
     /// symlink/reparse folder is deleted as a link, never walked.
-    fn delete(&mut self, rel: &str, is_dir: bool, is_symlink: bool) -> Result<String, String> {
+    fn delete(
+        &mut self,
+        rel: &str,
+        is_dir: bool,
+        is_symlink: bool,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<DeleteOutcome, String> {
         if is_dir && !is_symlink && matches!(self.protocol, Protocol::Sftp | Protocol::Smb) {
-            let report = delete_tree(self, rel)
+            let report = delete_tree(self, rel, progress)
                 .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e)]))?;
-            return if report.errors.is_empty() {
-                Ok(String::new())
-            } else if report.files_deleted + report.dirs_deleted == 0 {
-                Err(i18n::tf(
-                    "net.delete_failed",
-                    &[("error", &report.errors.join("; "))],
-                ))
-            } else {
-                Ok(i18n::tf(
-                    "net.deleted_partial",
-                    &[
-                        (
-                            "count",
-                            &i18n::fmt_int((report.files_deleted + report.dirs_deleted) as i64),
-                        ),
-                        ("errors", &report.errors.join("; ")),
-                    ],
-                ))
-            };
+            return Ok(delete_report_outcome(
+                report.files_deleted,
+                report.dirs_deleted,
+                report.errors,
+                report.cancelled,
+            )?);
         }
         let full = self.full(rel);
         match &mut self.client {
             Client::Dav(dav) => dav
                 .delete(rel)
-                .map(|()| String::new())
+                .map(|()| DeleteOutcome::Done(String::new()))
                 .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Ftp(ftp) => {
                 if is_dir {
@@ -1214,45 +1429,30 @@ impl RemoteSession {
                     // server refuses stay behind and are named
                     // in the detail, never claimed deleted.
                     let report = ftp
-                        .remove_dir_recursive(&format!("/{}", full))
+                        .remove_dir_recursive_progress(&format!("/{}", full), progress)
                         .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))?;
-                    if report.errors.is_empty() {
-                        Ok(String::new())
-                    } else if report.files_deleted + report.dirs_deleted == 0 {
-                        Err(i18n::tf(
-                            "net.delete_failed",
-                            &[("error", &report.errors.join("; "))],
-                        ))
-                    } else {
-                        Ok(i18n::tf(
-                            "net.deleted_partial",
-                            &[
-                                (
-                                    "count",
-                                    &i18n::fmt_int(
-                                        (report.files_deleted + report.dirs_deleted) as i64,
-                                    ),
-                                ),
-                                ("errors", &report.errors.join("; ")),
-                            ],
-                        ))
-                    }
+                    delete_report_outcome(
+                        report.files_deleted,
+                        report.dirs_deleted,
+                        report.errors,
+                        report.cancelled,
+                    )
                 } else {
                     ftp.delete(&format!("/{}", full))
-                        .map(|()| String::new())
+                        .map(|()| DeleteOutcome::Done(String::new()))
                         .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))
                 }
             }
             Client::Smb(smb) => smb
                 .delete_path(&full.replace('/', "\\"), is_dir)
-                .map(|()| String::new())
+                .map(|()| DeleteOutcome::Done(String::new()))
                 .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Sftp(sftp) => if is_dir {
                 sftp.rmdir(&full)
             } else {
                 sftp.remove(&full)
             }
-            .map(|()| String::new())
+            .map(|()| DeleteOutcome::Done(String::new()))
             .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
@@ -1314,7 +1514,7 @@ impl RemoteSession {
 
 impl RemoteTreeOps for RemoteSession {
     fn tree_list(&mut self, rel: &str) -> Result<Vec<RemoteEntry>, String> {
-        self.list(rel)
+        self.list(rel).map_err(|e| e.message)
     }
     fn tree_download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
         self.download(rel)
@@ -1358,6 +1558,11 @@ impl RemoteTreeOps for RemoteSession {
 /// and retries.
 pub(crate) enum ConnectError {
     Message(String),
+    /// Server could not be reached (refused / timed out / no
+    /// route): distinct from a refusal by the server itself.
+    Unreachable(String),
+    /// Server refused the credentials.
+    AuthRefused(String),
     HostKeyUnknown {
         info: HostKeyInfo,
         host: String,
@@ -1371,6 +1576,8 @@ impl ConnectError {
     pub(crate) fn message(&self) -> String {
         match self {
             ConnectError::Message(m) => m.clone(),
+            ConnectError::Unreachable(m) => i18n::tf("net.unreachable", &[("error", m)]),
+            ConnectError::AuthRefused(m) => i18n::tf("net.auth_refused", &[("error", m)]),
             ConnectError::HostKeyUnknown {
                 info,
                 host,
@@ -1401,6 +1608,35 @@ impl From<String> for ConnectError {
 impl From<&str> for ConnectError {
     fn from(m: &str) -> Self {
         ConnectError::Message(m.to_string())
+    }
+}
+
+impl ConnectError {
+    /// Classify a typed core error into the distinct connect
+    /// outcomes; `message` is the already-formatted detail.
+    fn classified(message: String, auth_refused: bool, unreachable: bool) -> Self {
+        if auth_refused {
+            ConnectError::AuthRefused(message)
+        } else if unreachable {
+            ConnectError::Unreachable(message)
+        } else {
+            ConnectError::Message(message)
+        }
+    }
+    fn from_net(message: String, e: &NetError) -> Self {
+        let (auth, unreachable) = classify_net(e);
+        Self::classified(message, auth, unreachable)
+    }
+    fn from_smb(message: String, e: &crabby_core::smb::SmbError) -> Self {
+        let (auth, unreachable) = classify_smb(e);
+        Self::classified(message, auth, unreachable)
+    }
+    fn from_sftp(message: String, e: &SftpError) -> Self {
+        let (auth, unreachable) = classify_sftp(e);
+        Self::classified(message, auth, unreachable)
+    }
+    fn from_op(e: OpError) -> Self {
+        Self::classified(e.message, e.auth_refused, e.unreachable)
     }
 }
 
@@ -1569,9 +1805,12 @@ fn connect(
         }
         Protocol::Ftp => {
             let mut ftp = FtpClient::connect(&parsed.host, parsed.port).map_err(|e| {
-                i18n::tf(
-                    "net.connect_failed",
-                    &[("protocol", "FTP"), ("error", &e.to_string())],
+                ConnectError::from_net(
+                    i18n::tf(
+                        "net.connect_failed",
+                        &[("protocol", "FTP"), ("error", &e.to_string())],
+                    ),
+                    &e,
                 )
             })?;
             let user = if username.is_empty() {
@@ -1585,9 +1824,12 @@ fn connect(
                 password
             };
             ftp.login(&user, pass).map_err(|e| {
-                i18n::tf(
-                    "net.login_failed",
-                    &[("protocol", "FTP"), ("error", &e.to_string())],
+                ConnectError::from_net(
+                    i18n::tf(
+                        "net.login_failed",
+                        &[("protocol", "FTP"), ("error", &e.to_string())],
+                    ),
+                    &e,
                 )
             })?;
             (Client::Ftp(ftp), parsed.path.trim_matches('/').to_string())
@@ -1607,13 +1849,20 @@ fn connect(
             };
             let mut smb = SmbClient::connect_with_options(&parsed.host, port, smb_options)
                 .map_err(|e| {
-                    i18n::tf(
-                        "net.connect_failed",
-                        &[("protocol", "SMB"), ("error", &e.to_string())],
+                    ConnectError::from_smb(
+                        i18n::tf(
+                            "net.connect_failed",
+                            &[("protocol", "SMB"), ("error", &e.to_string())],
+                        ),
+                        &e,
                     )
                 })?;
-            smb.negotiate()
-                .map_err(|e| i18n::tf("net.smb_negotiate_failed", &[("error", &e.to_string())]))?;
+            smb.negotiate().map_err(|e| {
+                ConnectError::from_smb(
+                    i18n::tf("net.smb_negotiate_failed", &[("error", &e.to_string())]),
+                    &e,
+                )
+            })?;
             let (domain, user) = match username.split_once('\\') {
                 Some((d, u)) => (d.to_string(), u.to_string()),
                 None => (String::new(), username.clone()),
@@ -1625,13 +1874,21 @@ fn connect(
                 workstation: "CRABBY".to_string(),
             })
             .map_err(|e| {
-                i18n::tf(
-                    "net.login_failed",
-                    &[("protocol", "SMB"), ("error", &e.to_string())],
+                ConnectError::from_smb(
+                    i18n::tf(
+                        "net.login_failed",
+                        &[("protocol", "SMB"), ("error", &e.to_string())],
+                    ),
+                    &e,
                 )
             })?;
             smb.tree_connect(&format!("\\\\{}\\{}", parsed.host, share))
-                .map_err(|e| i18n::tf("net.smb_share_failed", &[("error", &e.to_string())]))?;
+                .map_err(|e| {
+                    ConnectError::from_smb(
+                        i18n::tf("net.smb_share_failed", &[("error", &e.to_string())]),
+                        &e,
+                    )
+                })?;
             (Client::Smb(Box::new(smb)), sub)
         }
         Protocol::Sftp => {
@@ -1680,10 +1937,13 @@ fn connect(
                         port,
                         mismatch: *verdict.borrow() == HostKeyAssessment::Mismatch,
                     },
-                    other => ConnectError::Message(i18n::tf(
-                        "net.connect_failed",
-                        &[("protocol", "SFTP"), ("error", &other.to_string())],
-                    )),
+                    other => ConnectError::from_sftp(
+                        i18n::tf(
+                            "net.connect_failed",
+                            &[("protocol", "SFTP"), ("error", &other.to_string())],
+                        ),
+                        &other,
+                    ),
                 })?;
             // Root: URL path is absolute, /~/ is home-relative, and
             // an empty path is the login home directory.
@@ -1731,7 +1991,7 @@ fn connect(
         rename: None,
         root_prefix,
     };
-    let entries = session.list("")?;
+    let entries = session.list("").map_err(ConnectError::from_op)?;
     session.status = if security.is_empty() {
         String::new()
     } else {
@@ -1745,6 +2005,476 @@ fn connect(
     };
     session.entries = entries;
     Ok(session)
+}
+
+// ---- worker jobs -----------------------------------------------------------
+//
+// Connect and every session operation run on a named worker
+// thread (`crabby-network`) behind a modal progress dialog,
+// using the shared `JobWorker` machinery. The live session
+// moves to the worker and back in the outcome (a listing
+// snapshot keeps the folder visible behind the dialog); a
+// connect's password moves with the job and returns only on
+// success or for the host-key prompt — on failure/cancel the
+// worker scrubs it. Typed outcomes keep unreachable,
+// auth-refused, host-key, cancelled, and plain failures
+// distinct; nothing is reported as success that did not happen.
+
+/// Listing snapshot shown behind the job dialog while the live
+/// session is on the worker.
+pub(crate) struct RemoteListingSnapshot {
+    pub name: String,
+    pub protocol: Protocol,
+    pub url: String,
+    pub dir: String,
+    pub entries: Vec<RemoteEntry>,
+    pub selected: Option<usize>,
+    pub scroll: f32,
+    pub status: String,
+}
+
+impl RemoteListingSnapshot {
+    pub(crate) fn of(session: &RemoteSession) -> Self {
+        RemoteListingSnapshot {
+            name: session.name.clone(),
+            protocol: session.protocol,
+            url: session.url.clone(),
+            dir: session.dir.clone(),
+            entries: session.entries.clone(),
+            selected: session.selected,
+            scroll: session.scroll,
+            status: session.status.clone(),
+        }
+    }
+}
+
+/// Read-only view of the network listing (live session, or the
+/// snapshot behind a running job) for header/status/drawing.
+pub(crate) struct NetworkView<'a> {
+    pub name: &'a str,
+    pub protocol: Protocol,
+    pub url: &'a str,
+    pub dir: &'a str,
+    pub entries: &'a [RemoteEntry],
+    pub selected: Option<usize>,
+    pub scroll: f32,
+    pub status: &'a str,
+    pub rename: Option<&'a TextField>,
+}
+
+/// The modal progress dialog for a running network job.
+pub(crate) struct NetworkJobDlg {
+    pub title: String,
+    pub detail: String,
+    pub hint: String,
+    pub worker: JobWorker<NetworkOutcome>,
+    pub unit: ProgressUnit,
+    pub snapshot: Option<RemoteListingSnapshot>,
+    /// The user navigated away mid-job: the outcome's session
+    /// is dropped (disconnected) instead of reappearing.
+    pub abandoned: bool,
+}
+
+/// Worker result, applied on the UI thread by
+/// `poll_network_job`.
+pub(crate) enum NetworkOutcome {
+    Connected {
+        conn: SavedConnection,
+        password: String,
+        save: bool,
+        remember_password: bool,
+        session: RemoteSession,
+    },
+    HostKey {
+        conn: SavedConnection,
+        password: String,
+        save: bool,
+        from_dialog: bool,
+        host: String,
+        port: u16,
+        info: HostKeyInfo,
+        mismatch: bool,
+    },
+    ConnectFailed {
+        conn: SavedConnection,
+        message: String,
+        from_dialog: bool,
+    },
+    ConnectCancelled {
+        from_dialog: bool,
+    },
+    /// Session operation finished; `status` becomes the session
+    /// status and `open_path` (downloaded temp copy) is handed
+    /// to the OS handler.
+    Session {
+        session: RemoteSession,
+        status: String,
+        open_path: Option<PathBuf>,
+    },
+    /// The worker died with the session (panic/disconnect):
+    /// the connection is gone and is reported as such.
+    SessionLost {
+        message: String,
+    },
+}
+
+fn scrub_string(password: String) {
+    let mut bytes = password.into_bytes();
+    crabby_core::password_prompt::scrub_password(&mut bytes);
+}
+
+/// Connect on the worker. Cancellation is checked before the
+/// attempt and after it: a cancel requested while the server
+/// was answering drops the fresh session and scrubs the
+/// password instead of connecting.
+fn run_connect_job(
+    conn: SavedConnection,
+    password: String,
+    save: bool,
+    from_dialog: bool,
+    remember_password: bool,
+    smb_options: SmbOptions,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> NetworkOutcome {
+    if !progress(0, 0) {
+        scrub_string(password);
+        return NetworkOutcome::ConnectCancelled { from_dialog };
+    }
+    let result = connect(&conn, &password, smb_options);
+    if !progress(0, 0) {
+        scrub_string(password);
+        return NetworkOutcome::ConnectCancelled { from_dialog };
+    }
+    match result {
+        Ok(session) => NetworkOutcome::Connected {
+            conn,
+            password,
+            save,
+            remember_password,
+            session,
+        },
+        Err(ConnectError::HostKeyUnknown {
+            info,
+            host,
+            port,
+            mismatch,
+        }) => NetworkOutcome::HostKey {
+            conn,
+            password,
+            save,
+            from_dialog,
+            host,
+            port,
+            info,
+            mismatch,
+        },
+        Err(e) => {
+            scrub_string(password);
+            NetworkOutcome::ConnectFailed {
+                conn,
+                message: e.message(),
+                from_dialog,
+            }
+        }
+    }
+}
+
+/// One session operation, fully owned for the worker thread.
+enum SessionOp {
+    Browse {
+        dir: String,
+    },
+    OpenFile {
+        rel: String,
+        name: String,
+        size: u64,
+    },
+    Download {
+        rel: String,
+        name: String,
+        is_dir: bool,
+        size: u64,
+        dest: PathBuf,
+    },
+    Upload {
+        paths: Vec<PathBuf>,
+    },
+    Delete {
+        rel: String,
+        name: String,
+        is_dir: bool,
+        is_symlink: bool,
+    },
+    Rename {
+        rel: String,
+        new_name: String,
+    },
+    NewFolder {
+        name: String,
+    },
+}
+
+impl SessionOp {
+    fn unit(&self) -> ProgressUnit {
+        match self {
+            SessionOp::OpenFile { .. } => ProgressUnit::Bytes,
+            SessionOp::Download { is_dir: false, .. } => ProgressUnit::Bytes,
+            _ => ProgressUnit::Files,
+        }
+    }
+
+    /// Run the operation (worker thread) and return the session
+    /// with its new status. Cancellation lands between items
+    /// on tree walks; a single listing/transfer checks before
+    /// and after, discarding a cancelled download's bytes and
+    /// never claiming a completed upload did not happen.
+    fn run(
+        self,
+        mut session: RemoteSession,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> NetworkOutcome {
+        let mut open_path = None;
+        let status = match self {
+            SessionOp::Browse { dir } => {
+                if !progress(0, 0) {
+                    i18n::t("net.cancelled")
+                } else {
+                    match session.list(&dir) {
+                        Ok(entries) => {
+                            if progress(0, 0) {
+                                session.dir = dir;
+                                session.entries = entries;
+                                session.selected = None;
+                                session.scroll = 0.0;
+                                String::new()
+                            } else {
+                                i18n::t("net.cancelled")
+                            }
+                        }
+                        Err(e) => e.message,
+                    }
+                }
+            }
+            SessionOp::OpenFile { rel, name, size } => {
+                if !progress(0, size) {
+                    i18n::t("net.cancelled")
+                } else {
+                    match session.download(&rel) {
+                        Ok(bytes) => {
+                            if !progress(size, size) {
+                                i18n::t("net.cancelled")
+                            } else {
+                                let dir = std::env::temp_dir().join("crabbyfiles-network");
+                                let _ = std::fs::create_dir_all(&dir);
+                                let path = dir.join(&name);
+                                match std::fs::write(&path, &bytes) {
+                                    Ok(()) => {
+                                        open_path = Some(path);
+                                        i18n::tf(
+                                            "net.downloaded_opening",
+                                            &[
+                                                ("name", &name),
+                                                ("size", &i18n::fmt_size(bytes.len() as u64)),
+                                            ],
+                                        )
+                                    }
+                                    Err(e) => {
+                                        i18n::tf("common.save_failed", &[("error", &e.to_string())])
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            SessionOp::Download {
+                rel,
+                name,
+                is_dir,
+                size,
+                dest,
+            } => {
+                if is_dir {
+                    match session.download_dir(&rel, &dest, progress) {
+                        Ok(report) => {
+                            let count = report.files_downloaded
+                                + report.dirs_created
+                                + report.dirs_existing;
+                            if report.cancelled {
+                                i18n::tf(
+                                    "net.download_cancelled",
+                                    &[
+                                        ("count", &i18n::fmt_int(count as i64)),
+                                        ("path", &dest.display().to_string()),
+                                    ],
+                                )
+                            } else if report.errors.is_empty() {
+                                i18n::tf(
+                                    "net.downloaded_to",
+                                    &[("name", &name), ("path", &dest.display().to_string())],
+                                )
+                            } else {
+                                i18n::tf(
+                                    "net.downloaded_errors",
+                                    &[
+                                        ("count", &i18n::fmt_int(count as i64)),
+                                        ("errors", &report.errors.join("; ")),
+                                    ],
+                                )
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                } else if !progress(0, size) {
+                    i18n::t("net.cancelled")
+                } else {
+                    match session.download(&rel) {
+                        Ok(bytes) => {
+                            if !progress(size, size) {
+                                i18n::t("net.cancelled")
+                            } else {
+                                match std::fs::write(&dest, &bytes) {
+                                    Ok(()) => i18n::tf(
+                                        "net.downloaded_to",
+                                        &[("name", &name), ("path", &dest.display().to_string())],
+                                    ),
+                                    Err(e) => {
+                                        i18n::tf("common.save_failed", &[("error", &e.to_string())])
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            SessionOp::Upload { paths } => {
+                let mut done = 0usize;
+                let mut errors = Vec::new();
+                let mut cancelled = false;
+                for src in &paths {
+                    if !progress(done as u64, 0) {
+                        cancelled = true;
+                        break;
+                    }
+                    let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned())
+                    else {
+                        continue;
+                    };
+                    if src.is_dir() {
+                        let rel = join_remote(&session.dir, &name);
+                        let base = done;
+                        let mut walk_progress = |n: u64, _total: u64| progress(base as u64 + n, 0);
+                        match session.upload_dir(&rel, src, &mut walk_progress) {
+                            Ok(report) => {
+                                done += report.files_uploaded
+                                    + report.dirs_created
+                                    + report.dirs_existing;
+                                errors.extend(report.errors);
+                                if report.cancelled {
+                                    cancelled = true;
+                                    break;
+                                }
+                            }
+                            Err(e) => errors.push(e),
+                        }
+                        continue;
+                    }
+                    match std::fs::read(src) {
+                        Ok(bytes) => {
+                            let rel = join_remote(&session.dir, &name);
+                            match session.upload(&rel, &bytes) {
+                                Ok(()) => done += 1,
+                                Err(e) => errors.push(e),
+                            }
+                        }
+                        Err(e) => errors.push(format!("{name}: {e}")),
+                    }
+                }
+                session.refresh();
+                if cancelled {
+                    i18n::tf(
+                        "net.upload_cancelled",
+                        &[("count", &i18n::fmt_int(done as i64))],
+                    )
+                } else if errors.is_empty() {
+                    i18n::tf("net.uploaded", &[("count", &i18n::fmt_int(done as i64))])
+                } else {
+                    i18n::tf(
+                        "net.uploaded_errors",
+                        &[
+                            ("count", &i18n::fmt_int(done as i64)),
+                            ("errors", &errors.join("; ")),
+                        ],
+                    )
+                }
+            }
+            SessionOp::Delete {
+                rel,
+                name,
+                is_dir,
+                is_symlink,
+            } => {
+                if !progress(0, 0) {
+                    i18n::t("net.cancelled")
+                } else {
+                    match session.delete(&rel, is_dir, is_symlink, progress) {
+                        Ok(DeleteOutcome::Cancelled { deleted }) => {
+                            session.refresh();
+                            i18n::tf(
+                                "net.delete_cancelled",
+                                &[("count", &i18n::fmt_int(deleted as i64))],
+                            )
+                        }
+                        Ok(DeleteOutcome::Done(detail)) => {
+                            session.refresh();
+                            if detail.is_empty() {
+                                i18n::tf("net.deleted", &[("name", &name)])
+                            } else {
+                                detail
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            SessionOp::Rename { rel, new_name } => {
+                if !progress(0, 0) {
+                    i18n::t("net.cancelled")
+                } else {
+                    match session.rename(&rel, &new_name) {
+                        Ok(()) => {
+                            session.refresh();
+                            session.selected =
+                                session.entries.iter().position(|e| e.name == new_name);
+                            i18n::tf("net.renamed", &[("name", &new_name)])
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            SessionOp::NewFolder { name } => {
+                if !progress(0, 0) {
+                    i18n::t("net.cancelled")
+                } else {
+                    let rel = join_remote(&session.dir, &name);
+                    match session.mkdir(&rel) {
+                        Ok(()) => {
+                            session.refresh();
+                            i18n::tf("net.created", &[("name", &name)])
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+        };
+        NetworkOutcome::Session {
+            session,
+            status,
+            open_path,
+        }
+    }
 }
 
 // ---- app state + dialog ----------------------------------------------------
@@ -1779,6 +2509,22 @@ pub(crate) struct NetworkState {
     pub session: Option<RemoteSession>,
     pub dialog: Option<ConnectDlg>,
     pub pending_host_key: Option<PendingHostKey>,
+    /// Modal progress dialog while a network worker runs.
+    /// While set, it owns keyboard/clicks/text (Esc or Cancel
+    /// requests cancellation; nothing else reaches the listing,
+    /// the connect dialog, or another network operation).
+    pub job: Option<NetworkJobDlg>,
+    /// Remote delete waiting on its confirmation dialog
+    /// (permanent, no trash — always confirmed).
+    pub confirm_delete: Option<PendingRemoteDelete>,
+}
+
+/// A remote delete the user has not confirmed yet.
+pub(crate) struct PendingRemoteDelete {
+    pub rel: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
 }
 
 impl NetworkState {
@@ -1789,12 +2535,18 @@ impl NetworkState {
             session: None,
             dialog: None,
             pending_host_key: None,
+            job: None,
+            confirm_delete: None,
         }
     }
 }
 
 impl App {
     pub(crate) fn open_network_dialog(&mut self, preset: Option<&SavedConnection>) {
+        if self.network.job.is_some() {
+            self.tab().status = i18n::t("net.already_running");
+            return;
+        }
         let (protocol, url, username) = match preset {
             Some(c) => (c.protocol, c.url.clone(), c.username.clone()),
             None => {
@@ -1854,33 +2606,10 @@ impl App {
             url: clean_url,
             username,
         };
-        match connect(&conn, &password, self.settings.smb_options()) {
-            Ok(session) => self.network_connected(conn, password, save, session),
-            Err(ConnectError::HostKeyUnknown {
-                info,
-                host,
-                port,
-                mismatch,
-            }) => {
-                if let Some(d) = &mut self.network.dialog {
-                    d.error = String::new();
-                }
-                self.network.pending_host_key = Some(PendingHostKey {
-                    conn,
-                    password,
-                    save,
-                    host,
-                    port,
-                    info,
-                    mismatch,
-                });
-            }
-            Err(e) => {
-                if let Some(d) = &mut self.network.dialog {
-                    d.error = e.message();
-                }
-            }
+        if let Some(d) = &mut self.network.dialog {
+            d.error = String::new();
         }
+        self.start_network_connect(conn, password, save, true, true);
     }
 
     fn network_connected(
@@ -1888,9 +2617,14 @@ impl App {
         conn: SavedConnection,
         password: String,
         save: bool,
+        remember_password: bool,
         session: RemoteSession,
     ) {
-        self.network.session_passwords.insert(conn.key(), password);
+        if remember_password {
+            self.network.session_passwords.insert(conn.key(), password);
+        } else {
+            scrub_string(password);
+        }
         if save && !self.network.saved.iter().any(|c| c.key() == conn.key()) {
             self.network.saved.push(conn);
             store_saved(&self.network.saved);
@@ -1916,22 +2650,14 @@ impl App {
             }
             return;
         }
-        match connect(
-            &pending.conn,
-            &pending.password,
-            self.settings.smb_options(),
-        ) {
-            Ok(session) => {
-                self.network_connected(pending.conn, pending.password, pending.save, session)
-            }
-            Err(e) => {
-                if let Some(d) = &mut self.network.dialog {
-                    d.error = e.message();
-                } else {
-                    self.tab().status = e.message();
-                }
-            }
-        }
+        let from_dialog = self.network.dialog.is_some();
+        self.start_network_connect(
+            pending.conn,
+            pending.password,
+            pending.save,
+            from_dialog,
+            true,
+        );
     }
 
     fn network_reject_host_key(&mut self) {
@@ -1944,38 +2670,16 @@ impl App {
     /// Clicking a saved connection: reconnect directly if we still hold
     /// its password for this session, else open the dialog for it.
     pub(crate) fn network_open_saved(&mut self, idx: usize) {
+        if self.network.job.is_some() {
+            self.tab().status = i18n::t("net.already_running");
+            return;
+        }
         let Some(conn) = self.network.saved.get(idx).cloned() else {
             return;
         };
         if let Some(password) = self.network.session_passwords.get(&conn.key()).cloned() {
-            match connect(&conn, &password, self.settings.smb_options()) {
-                Ok(session) => {
-                    self.tab().status = i18n::tf("common.connected_to", &[("url", &session.url)]);
-                    self.archive.session = None;
-                    self.network.session = Some(session);
-                    self.dual = false;
-                    return;
-                }
-                Err(ConnectError::HostKeyUnknown {
-                    info,
-                    host,
-                    port,
-                    mismatch,
-                }) => {
-                    self.open_network_dialog(Some(&conn));
-                    self.network.pending_host_key = Some(PendingHostKey {
-                        conn,
-                        password,
-                        save: true,
-                        host,
-                        port,
-                        info,
-                        mismatch,
-                    });
-                    return;
-                }
-                Err(e) => self.tab().status = e.message(),
-            }
+            self.start_network_connect(conn, password, true, false, true);
+            return;
         }
         self.open_network_dialog(Some(&conn));
     }
@@ -2002,14 +2706,7 @@ impl App {
         // Debug hook only: password from the environment so SFTP
         // screenshots/tests can connect without typing. Never saved.
         let password = std::env::var("CRABBY_NETWORK_PASSWORD").unwrap_or_default();
-        match connect(&conn, &password, self.settings.smb_options()) {
-            Ok(session) => {
-                self.tab().status = i18n::tf("common.connected_to", &[("url", &session.url)]);
-                self.archive.session = None;
-                self.network.session = Some(session);
-            }
-            Err(e) => self.tab().status = e.message(),
-        }
+        self.start_network_connect(conn, password, false, false, false);
     }
 
     pub(crate) fn network_disconnect(&mut self) {
@@ -2018,8 +2715,478 @@ impl App {
         }
     }
 
+    /// Listing view for header/status/drawing: the live
+    /// session, or the snapshot behind a running job.
+    pub(crate) fn network_view(&self) -> Option<NetworkView<'_>> {
+        if let Some(s) = &self.network.session {
+            return Some(NetworkView {
+                name: &s.name,
+                protocol: s.protocol,
+                url: &s.url,
+                dir: &s.dir,
+                entries: &s.entries,
+                selected: s.selected,
+                scroll: s.scroll,
+                status: &s.status,
+                rename: s.rename.as_ref(),
+            });
+        }
+        let dlg = self.network.job.as_ref().filter(|d| !d.abandoned)?;
+        let s = dlg.snapshot.as_ref()?;
+        Some(NetworkView {
+            name: &s.name,
+            protocol: s.protocol,
+            url: &s.url,
+            dir: &s.dir,
+            entries: &s.entries,
+            selected: s.selected,
+            scroll: s.scroll,
+            status: &s.status,
+            rename: None,
+        })
+    }
+
+    pub(crate) fn network_listing_active(&self) -> bool {
+        self.network_view().is_some()
+    }
+
+    /// Start a connect job. The dialog (when `from_dialog`)
+    /// stays open behind the progress dialog so a failure or
+    /// host-key prompt returns to it.
+    fn start_network_connect(
+        &mut self,
+        conn: SavedConnection,
+        password: String,
+        save: bool,
+        from_dialog: bool,
+        remember_password: bool,
+    ) {
+        if self.network.job.is_some() {
+            scrub_string(password);
+            self.tab().status = i18n::t("net.already_running");
+            return;
+        }
+        if self.archive.job.is_some() {
+            scrub_string(password);
+            self.tab().status = i18n::t("archive.already_running");
+            return;
+        }
+        let detail = conn.url.clone();
+        let smb_options = self.settings.smb_options();
+        let spawned = spawn_job(
+            "crabby-network",
+            move |progress| {
+                run_connect_job(
+                    conn,
+                    password,
+                    save,
+                    from_dialog,
+                    remember_password,
+                    smb_options,
+                    progress,
+                )
+            },
+            move || NetworkOutcome::ConnectFailed {
+                conn: SavedConnection {
+                    name: String::new(),
+                    protocol: Protocol::Http,
+                    url: String::new(),
+                    username: String::new(),
+                },
+                message: i18n::t("tools.worker_failed"),
+                from_dialog,
+            },
+        );
+        match spawned {
+            Ok(worker) => {
+                self.menu = None;
+                self.network.job = Some(NetworkJobDlg {
+                    title: i18n::t("net.connecting_title"),
+                    detail,
+                    hint: i18n::t("net.connect_hint"),
+                    worker,
+                    unit: ProgressUnit::Files,
+                    snapshot: None,
+                    abandoned: false,
+                });
+            }
+            Err(e) => {
+                self.tab().status = i18n::tf("tools.failed", &[("error", &e.to_string())]);
+            }
+        }
+    }
+
+    /// Start a session operation job: the live session moves to
+    /// the worker, a snapshot keeps the listing visible.
+    fn start_network_session_op(&mut self, title: String, detail: String, op: SessionOp) {
+        if self.network.job.is_some() {
+            self.tab().status = i18n::t("net.already_running");
+            return;
+        }
+        let Some(session) = self.network.session.take() else {
+            return;
+        };
+        let snapshot = RemoteListingSnapshot::of(&session);
+        let unit = op.unit();
+        let spawned = spawn_job(
+            "crabby-network",
+            move |progress| op.run(session, progress),
+            || NetworkOutcome::SessionLost {
+                message: i18n::t("tools.worker_failed"),
+            },
+        );
+        match spawned {
+            Ok(worker) => {
+                self.menu = None;
+                self.network.job = Some(NetworkJobDlg {
+                    title,
+                    detail,
+                    hint: i18n::t("net.job_hint"),
+                    worker,
+                    unit,
+                    snapshot: Some(snapshot),
+                    abandoned: false,
+                });
+            }
+            Err(e) => {
+                // Session was moved into the failed spawn; it is
+                // lost. Report honestly instead of pretending the
+                // connection survived.
+                self.tab().status = i18n::tf("tools.failed", &[("error", &e.to_string())]);
+            }
+        }
+    }
+
+    /// Request cancellation of the running network job
+    /// (Esc / Cancel button).
+    pub(crate) fn cancel_network_job(&mut self) {
+        if let Some(dlg) = &mut self.network.job {
+            dlg.worker.request_cancel();
+        }
+    }
+
+    /// UI-tick entry point (beside `poll_archive_job`): drain
+    /// worker progress and apply the outcome when it finishes.
+    pub(crate) fn poll_network_job(&mut self) -> bool {
+        let Some(dlg) = &mut self.network.job else {
+            return false;
+        };
+        let outcome = match dlg.worker.poll() {
+            JobPoll::Running { redraw } => return redraw,
+            JobPoll::Done(outcome) => outcome,
+            JobPoll::Disconnected => NetworkOutcome::SessionLost {
+                message: i18n::t("tools.worker_failed"),
+            },
+        };
+        let dlg = self.network.job.take().expect("job present");
+        self.apply_network_outcome(dlg, outcome);
+        true
+    }
+
+    fn apply_network_outcome(&mut self, dlg: NetworkJobDlg, outcome: NetworkOutcome) {
+        match outcome {
+            NetworkOutcome::Connected {
+                conn,
+                password,
+                save,
+                remember_password,
+                session,
+                ..
+            } => {
+                if dlg.abandoned {
+                    scrub_string(password);
+                    self.tab().status =
+                        i18n::tf("common.disconnected_from", &[("url", &session.url)]);
+                    return;
+                }
+                self.network_connected(conn, password, save, remember_password, session);
+            }
+            NetworkOutcome::HostKey {
+                conn,
+                password,
+                save,
+                from_dialog,
+                host,
+                port,
+                info,
+                mismatch,
+            } => {
+                if dlg.abandoned {
+                    scrub_string(password);
+                    return;
+                }
+                if !from_dialog {
+                    self.open_network_dialog(Some(&conn));
+                } else if let Some(d) = &mut self.network.dialog {
+                    d.error = String::new();
+                }
+                self.network.pending_host_key = Some(PendingHostKey {
+                    conn,
+                    password,
+                    save,
+                    host,
+                    port,
+                    info,
+                    mismatch,
+                });
+            }
+            NetworkOutcome::ConnectFailed {
+                conn,
+                message,
+                from_dialog,
+            } => {
+                if from_dialog {
+                    if let Some(d) = &mut self.network.dialog {
+                        d.error = message;
+                    } else {
+                        self.tab().status = message;
+                    }
+                } else {
+                    self.tab().status = message;
+                    if !conn.url.is_empty() {
+                        self.open_network_dialog(Some(&conn));
+                    }
+                }
+            }
+            NetworkOutcome::ConnectCancelled { from_dialog } => {
+                let message = i18n::t("net.connect_cancelled");
+                if from_dialog {
+                    if let Some(d) = &mut self.network.dialog {
+                        d.error = message;
+                    } else {
+                        self.tab().status = message;
+                    }
+                } else {
+                    self.tab().status = message;
+                }
+            }
+            NetworkOutcome::Session {
+                mut session,
+                status,
+                open_path,
+            } => {
+                if dlg.abandoned {
+                    self.tab().status =
+                        i18n::tf("common.disconnected_from", &[("url", &session.url)]);
+                    return;
+                }
+                session.status = status;
+                self.network.session = Some(session);
+                if let Some(path) = open_path {
+                    let _ = platform::shell::open_path(&path);
+                }
+            }
+            NetworkOutcome::SessionLost { message } => {
+                self.network.session = None;
+                self.tab().status = message;
+            }
+        }
+    }
+
+    /// Block until the running network job lands (render
+    /// scenes and debug hooks only).
+    pub(crate) fn wait_network_job(&mut self) {
+        let started = Instant::now();
+        while self.network.job.is_some() && started.elapsed() < Duration::from_secs(15) {
+            self.poll_network_job();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Modal job keyboard: Esc cancels; everything else is
+    /// swallowed so keys never reach the listing underneath.
+    pub(crate) fn network_job_key(&mut self, key: Key) -> bool {
+        if self.network.job.is_none() {
+            return false;
+        }
+        if key == Key::Escape {
+            self.cancel_network_job();
+        }
+        true
+    }
+
+    /// Modal job clicks: Cancel requests cancellation; clicks
+    /// anywhere else are swallowed.
+    pub(crate) fn network_job_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.network.job.is_none() {
+            return false;
+        }
+        let (_r, cancel) = Self::network_job_rects(w, h);
+        if cancel.contains(Point::new(x, y)) {
+            self.cancel_network_job();
+        }
+        true
+    }
+
+    /// Typed/pasted text is swallowed while the job dialog is
+    /// modal.
+    pub(crate) fn network_job_text(&mut self) -> bool {
+        self.network.job.is_some()
+    }
+
+    fn network_job_rects(w: f32, h: f32) -> (Rect, Rect) {
+        let bw = 520.0f32.min(w - 32.0);
+        let bh = 248.0;
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        let cancel = Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0);
+        (r, cancel)
+    }
+
+    pub(crate) fn draw_network_job(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(dlg) = &self.network.job else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let (r, cancel) = Self::network_job_rects(w, h);
+        p.shadow(
+            r,
+            8.0,
+            Point::new(0.0, 12.0),
+            32.0,
+            Color::from_argb_u32(0x4000_0000),
+        );
+        p.rounded_rect(r, 8.0, t.dialog_surface());
+        p.border(r, 8.0, 1.0, t.border);
+        let rtl = i18n::is_rtl();
+        let draw_line = |p: &mut Painter, s: &str, y: f32, size: f32, color: Color| {
+            let s = text.fit(s, size, r.width() - 48.0);
+            let x = if rtl {
+                r.right() - 24.0 - text.width(&s, size)
+            } else {
+                r.left() + 24.0
+            };
+            text.draw(p, &s, x, y, size, color);
+        };
+        draw_line(p, &dlg.title, r.top() + 42.0, 17.0, t.text);
+        draw_line(p, &dlg.detail, r.top() + 70.0, 13.0, t.text_muted);
+        let (hint1, hint2) = wrap_two_lines(text, &dlg.hint, 12.5, r.width() - 48.0);
+        draw_line(p, &hint1, r.top() + 92.0, 12.5, t.text_muted);
+        if !hint2.is_empty() {
+            draw_line(p, &hint2, r.top() + 112.0, 12.5, t.text_muted);
+        }
+        let bar = Rect::new(r.left() + 24.0, r.top() + 140.0, r.width() - 48.0, 10.0);
+        draw_job_progress(
+            p,
+            text,
+            t,
+            bar,
+            dlg.worker.done,
+            dlg.worker.total,
+            dlg.unit,
+            dlg.worker.started,
+            dlg.worker.cancelling,
+            t.accent,
+        );
+        let label = if dlg.worker.cancelling {
+            i18n::t("tools.cancelling_plain")
+        } else {
+            format!("{} (Esc)", i18n::t("dialog.cancel"))
+        };
+        self.draw_segment(p, text, cancel, &label, false);
+    }
+
+    // ---- remote delete confirmation -------------------------------------
+    fn confirm_delete_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
+        let bw = 520.0f32.min(w - 32.0);
+        let bh = 252.0;
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        let cancel = Rect::new(r.left() + 24.0, r.bottom() - 60.0, 160.0, 36.0);
+        let delete = Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0);
+        (r, cancel, delete)
+    }
+
+    pub(crate) fn draw_network_confirm_delete(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        w: f32,
+        h: f32,
+    ) {
+        let Some(pending) = &self.network.confirm_delete else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let (r, cancel, delete) = Self::confirm_delete_rects(w, h);
+        p.shadow(
+            r,
+            8.0,
+            Point::new(0.0, 12.0),
+            32.0,
+            Color::from_argb_u32(0x4000_0000),
+        );
+        p.rounded_rect(r, 8.0, t.dialog_surface());
+        p.border(r, 8.0, 1.0, t.danger);
+        let rtl = i18n::is_rtl();
+        let draw_line = |p: &mut Painter, s: &str, y: f32, size: f32, color: Color| {
+            let s = text.fit(s, size, r.width() - 48.0);
+            let x = if rtl {
+                r.right() - 24.0 - text.width(&s, size)
+            } else {
+                r.left() + 24.0
+            };
+            text.draw(p, &s, x, y, size, color);
+        };
+        draw_line(
+            p,
+            &i18n::t("net.delete_confirm_title"),
+            r.top() + 44.0,
+            17.0,
+            t.text,
+        );
+        let detail = if pending.is_dir && !pending.is_symlink {
+            i18n::tf("net.delete_confirm_folder", &[("name", &pending.name)])
+        } else {
+            i18n::tf("net.delete_confirm_detail", &[("name", &pending.name)])
+        };
+        draw_line(p, &detail, r.top() + 78.0, 13.5, t.text_muted);
+        draw_line(
+            p,
+            &i18n::t("net.delete_confirm_permanent"),
+            r.top() + 104.0,
+            13.5,
+            t.danger,
+        );
+        self.draw_segment(
+            p,
+            text,
+            cancel,
+            &format!("{} (Esc)", i18n::t("dialog.cancel")),
+            false,
+        );
+        p.rounded_rect(delete, 6.0, t.danger);
+        let label = i18n::t("net.delete_button");
+        let tw = text.width(&label, 13.0);
+        text.draw(
+            p,
+            &label,
+            delete.left() + (delete.width() - tw) / 2.0,
+            delete.center().y + 5.0,
+            13.0,
+            t.accent_text,
+        );
+    }
+
+    fn network_confirm_delete(&mut self) {
+        let Some(pending) = self.network.confirm_delete.take() else {
+            return;
+        };
+        let detail = pending.name.clone();
+        self.start_network_session_op(
+            i18n::t("net.deleting_title"),
+            detail,
+            SessionOp::Delete {
+                rel: pending.rel,
+                name: pending.name,
+                is_dir: pending.is_dir,
+                is_symlink: pending.is_symlink,
+            },
+        );
+    }
+
     fn network_open_entry(&mut self, idx: usize) {
-        let Some(session) = &mut self.network.session else {
+        let Some(session) = &self.network.session else {
             return;
         };
         let Some(entry) = session.entries.get(idx).cloned() else {
@@ -2027,60 +3194,43 @@ impl App {
         };
         if entry.is_dir {
             let dir = join_remote(&session.dir, &entry.name);
-            match session.list(&dir) {
-                Ok(entries) => {
-                    session.dir = dir;
-                    session.status = String::new(); // status bar shows the count
-                    session.entries = entries;
-                    session.selected = None;
-                    session.scroll = 0.0;
-                }
-                Err(e) => session.status = e,
-            }
+            let detail = format!("/{dir}");
+            self.start_network_session_op(
+                i18n::t("net.loading_title"),
+                detail,
+                SessionOp::Browse { dir },
+            );
         } else {
-            // Download to a temp file and open it with the OS handler.
+            // Download to a temp file and open it with the OS
+            // handler, on completion of the worker job.
             let rel = join_remote(&session.dir, &entry.name);
-            match session.download(&rel) {
-                Ok(bytes) => {
-                    let dir = std::env::temp_dir().join("crabbyfiles-network");
-                    let _ = std::fs::create_dir_all(&dir);
-                    let path = dir.join(&entry.name);
-                    match std::fs::write(&path, &bytes) {
-                        Ok(()) => {
-                            session.status = i18n::tf(
-                                "net.downloaded_opening",
-                                &[
-                                    ("name", &entry.name),
-                                    ("size", &i18n::fmt_size(bytes.len() as u64)),
-                                ],
-                            );
-                            let _ = platform::shell::open_path(&path);
-                        }
-                        Err(e) => {
-                            session.status =
-                                i18n::tf("common.save_failed", &[("error", &e.to_string())])
-                        }
-                    }
-                }
-                Err(e) => session.status = e,
-            }
+            self.start_network_session_op(
+                i18n::t("net.downloading_title"),
+                entry.name.clone(),
+                SessionOp::OpenFile {
+                    rel,
+                    name: entry.name.clone(),
+                    size: entry.size,
+                },
+            );
         }
     }
 
     fn network_up(&mut self) {
-        if let Some(session) = &mut self.network.session {
-            if let Some(parent) = parent_remote(&session.dir.clone()) {
-                match session.list(&parent) {
-                    Ok(entries) => {
-                        session.dir = parent;
-                        session.status = String::new(); // status bar shows the count
-                        session.entries = entries;
-                        session.selected = None;
-                        session.scroll = 0.0;
-                    }
-                    Err(e) => session.status = e,
-                }
-            }
+        let Some(session) = &self.network.session else {
+            return;
+        };
+        if let Some(parent) = parent_remote(&session.dir.clone()) {
+            let detail = if parent.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{parent}")
+            };
+            self.start_network_session_op(
+                i18n::t("net.loading_title"),
+                detail,
+                SessionOp::Browse { dir: parent },
+            );
         }
     }
 
@@ -2088,7 +3238,7 @@ impl App {
     /// (never overwriting: a taken name gets a " (2)" suffix).
     /// Files and folders (recursively) work on every protocol.
     fn network_download_selected(&mut self) {
-        let Some(session) = &mut self.network.session else {
+        let Some(session) = &self.network.session else {
             return;
         };
         let Some(entry) = session
@@ -2098,55 +3248,31 @@ impl App {
             return;
         };
         let Some(home) = crabby_core::home_dir() else {
-            session.status = i18n::t("net.no_downloads_dir");
+            if let Some(s) = &mut self.network.session {
+                s.status = i18n::t("net.no_downloads_dir");
+            }
             return;
         };
         let downloads = home.join("Downloads");
         if let Err(e) = std::fs::create_dir_all(&downloads) {
-            session.status = i18n::tf("common.save_failed", &[("error", &e.to_string())]);
+            if let Some(s) = &mut self.network.session {
+                s.status = i18n::tf("common.save_failed", &[("error", &e.to_string())]);
+            }
             return;
         }
         let dest = unique_download_path(&downloads, &entry.name, entry.is_dir);
         let rel = join_remote(&session.dir, &entry.name);
-        if entry.is_dir {
-            match session.download_dir(&rel, &dest) {
-                Ok(report) => {
-                    let count =
-                        report.files_downloaded + report.dirs_created + report.dirs_existing;
-                    session.status = if report.errors.is_empty() {
-                        i18n::tf(
-                            "net.downloaded_to",
-                            &[("name", &entry.name), ("path", &dest.display().to_string())],
-                        )
-                    } else {
-                        i18n::tf(
-                            "net.downloaded_errors",
-                            &[
-                                ("count", &i18n::fmt_int(count as i64)),
-                                ("errors", &report.errors.join("; ")),
-                            ],
-                        )
-                    };
-                }
-                Err(e) => session.status = e,
-            }
-        } else {
-            match session.download(&rel) {
-                Ok(bytes) => match std::fs::write(&dest, &bytes) {
-                    Ok(()) => {
-                        session.status = i18n::tf(
-                            "net.downloaded_to",
-                            &[("name", &entry.name), ("path", &dest.display().to_string())],
-                        );
-                    }
-                    Err(e) => {
-                        session.status =
-                            i18n::tf("common.save_failed", &[("error", &e.to_string())]);
-                    }
-                },
-                Err(e) => session.status = e,
-            }
-        }
+        self.start_network_session_op(
+            i18n::t("net.downloading_title"),
+            entry.name.clone(),
+            SessionOp::Download {
+                rel,
+                name: entry.name.clone(),
+                is_dir: entry.is_dir,
+                size: entry.size,
+                dest,
+            },
+        );
     }
 
     /// Screenshot scene (`network-ftp`): connect to an in-process
@@ -2252,6 +3378,7 @@ impl App {
             }
         });
         self.network_connect_url(&format!("ftp://{addr}/pub"));
+        self.wait_network_job();
         if let Some(session) = &mut self.network.session {
             // Select the folder Ctrl+D / Del would act on.
             session.selected = session.entries.iter().position(|e| e.name == "Photos");
@@ -2259,6 +3386,8 @@ impl App {
         }
     }
 
+    /// Del: remote delete is permanent (no trash), so it is
+    /// always confirmation-gated before the worker starts.
     fn network_delete_selected(&mut self) {
         if let Some(session) = &mut self.network.session {
             if !session.protocol.writable() {
@@ -2270,17 +3399,12 @@ impl App {
                 .and_then(|i| session.entries.get(i).cloned())
             {
                 let rel = join_remote(&session.dir, &entry.name);
-                match session.delete(&rel, entry.is_dir, entry.is_symlink) {
-                    Ok(detail) => {
-                        session.refresh();
-                        session.status = if detail.is_empty() {
-                            i18n::tf("net.deleted", &[("name", &entry.name)])
-                        } else {
-                            detail
-                        };
-                    }
-                    Err(e) => session.status = e,
-                }
+                self.network.confirm_delete = Some(PendingRemoteDelete {
+                    rel,
+                    name: entry.name.clone(),
+                    is_dir: entry.is_dir,
+                    is_symlink: entry.is_symlink,
+                });
             }
         }
     }
@@ -2321,45 +3445,45 @@ impl App {
             return;
         }
         let rel = join_remote(&session.dir, &entry.name);
-        match session.rename(&rel, &new_name) {
-            Ok(()) => {
-                session.refresh();
-                session.status = i18n::tf("net.renamed", &[("name", &new_name)]);
-                session.selected = session.entries.iter().position(|e| e.name == new_name);
-            }
-            Err(e) => session.status = e,
-        }
+        let detail = format!("{} \u{2192} {}", entry.name, new_name);
+        self.start_network_session_op(
+            i18n::t("net.loading_title"),
+            detail,
+            SessionOp::Rename { rel, new_name },
+        );
     }
 
     fn network_new_folder(&mut self) {
-        if let Some(session) = &mut self.network.session {
-            if !session.protocol.writable() {
-                session.status = i18n::t("net.http_read_only");
-                return;
-            }
-            let mut name = i18n::t("common.new_folder");
-            let mut n = 2;
-            while session.entries.iter().any(|e| e.name == name) {
-                name = i18n::tf(
-                    "common.new_folder_n",
-                    &[("count", &i18n::fmt_int(n as i64))],
-                );
-                n += 1;
-            }
-            let rel = join_remote(&session.dir, &name);
-            match session.mkdir(&rel) {
-                Ok(()) => {
-                    session.refresh();
-                    session.status = i18n::tf("net.created", &[("name", &name)]);
-                }
-                Err(e) => session.status = e,
-            }
+        let Some(session) = &mut self.network.session else {
+            return;
+        };
+        if !session.protocol.writable() {
+            session.status = i18n::t("net.http_read_only");
+            return;
         }
+        let mut name = i18n::t("common.new_folder");
+        let mut n = 2;
+        while session.entries.iter().any(|e| e.name == name) {
+            name = i18n::tf(
+                "common.new_folder_n",
+                &[("count", &i18n::fmt_int(n as i64))],
+            );
+            n += 1;
+        }
+        let detail = name.clone();
+        self.start_network_session_op(
+            i18n::t("net.loading_title"),
+            detail,
+            SessionOp::NewFolder { name },
+        );
     }
 
     /// Paste local files into the remote folder (upload). Returns true
     /// when a network session consumed the paste.
     pub(crate) fn network_paste(&mut self, text: &str) -> bool {
+        if self.network.job.is_some() || self.network.confirm_delete.is_some() {
+            return true; // modal owns the paste; never fall through to local paste
+        }
         if self.network.session.is_none() {
             return false;
         }
@@ -2368,62 +3492,42 @@ impl App {
         let Some(clip) = crabby_core::parse_clipboard_text(text) else {
             return false;
         };
-        let lines: Vec<String> = clip.paths.iter().map(|p| p.display().to_string()).collect();
+        let paths: Vec<PathBuf> = clip.paths.clone();
+        if paths.is_empty() {
+            return false;
+        }
         let session = self.network.session.as_mut().unwrap();
         if !session.protocol.writable() {
             session.status = i18n::t("net.http_read_only");
             return true;
         }
-        let mut done = 0usize;
-        let mut errors = Vec::new();
-        for line in &lines {
-            let src = PathBuf::from(line);
-            let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            if src.is_dir() {
-                // Recursive folder upload on every writable
-                // protocol; partial failures come back as
-                // per-file errors, never as success.
-                let rel = join_remote(&session.dir, &name);
-                match session.upload_dir(&rel, &src) {
-                    Ok(report) => {
-                        done += report.files_uploaded + report.dirs_created + report.dirs_existing;
-                        errors.extend(report.errors);
-                    }
-                    Err(e) => errors.push(e),
-                }
-                continue;
-            }
-            match std::fs::read(&src) {
-                Ok(bytes) => {
-                    let rel = join_remote(&session.dir, &name);
-                    match session.upload(&rel, &bytes) {
-                        Ok(()) => done += 1,
-                        Err(e) => errors.push(e),
-                    }
-                }
-                Err(e) => errors.push(format!("{name}: {e}")),
-            }
-        }
-        session.refresh();
-        session.status = if errors.is_empty() {
-            i18n::tf("net.uploaded", &[("count", &i18n::fmt_int(done as i64))])
-        } else {
-            i18n::tf(
-                "net.uploaded_errors",
-                &[
-                    ("count", &i18n::fmt_int(done as i64)),
-                    ("errors", &errors.join("; ")),
-                ],
-            )
-        };
+        let detail = i18n::tf(
+            "net.upload_detail",
+            &[("count", &i18n::fmt_int(paths.len() as i64))],
+        );
+        self.start_network_session_op(
+            i18n::t("net.uploading_title"),
+            detail,
+            SessionOp::Upload { paths },
+        );
         true
     }
 
     // ---- input -------------------------------------------------------------
     /// Some(quit) if the connect dialog or remote listing consumed it.
     pub(crate) fn network_key(&mut self, key: Key, mods: Modifiers) -> Option<bool> {
+        if self.network.job.is_some() {
+            self.network_job_key(key);
+            return Some(false);
+        }
+        if self.network.confirm_delete.is_some() {
+            match key {
+                Key::Enter => self.network_confirm_delete(),
+                Key::Escape => self.network.confirm_delete = None,
+                _ => {}
+            }
+            return Some(false);
+        }
         if self.network.pending_host_key.is_some() {
             match key {
                 Key::Enter => self.network_trust_host_key(),
@@ -2515,8 +3619,18 @@ impl App {
                     return Some(false);
                 }
                 Key::F(5) => {
-                    if let Some(s) = &mut self.network.session {
-                        s.refresh();
+                    if let Some(s) = &self.network.session {
+                        let dir = s.dir.clone();
+                        let detail = if dir.is_empty() {
+                            "/".to_string()
+                        } else {
+                            format!("/{dir}")
+                        };
+                        self.start_network_session_op(
+                            i18n::t("net.loading_title"),
+                            detail,
+                            SessionOp::Browse { dir },
+                        );
                     }
                     return Some(false);
                 }
@@ -2535,6 +3649,9 @@ impl App {
     }
 
     pub(crate) fn network_text(&mut self, s: &str) -> bool {
+        if self.network.job.is_some() || self.network.confirm_delete.is_some() {
+            return true;
+        }
         if self.network.pending_host_key.is_some() {
             return true; // swallow typing while the prompt is up
         }
@@ -2631,6 +3748,9 @@ impl App {
     }
 
     pub(crate) fn network_sidebar_click(&mut self, x: f32, y: f32, h: f32) -> bool {
+        if self.network.job.is_some() || self.network.confirm_delete.is_some() {
+            return true;
+        }
         let (_, rows) = self.network_sidebar_rows(h);
         for (r, idx) in rows {
             if r.contains(Point::new(x, y)) {
@@ -2645,6 +3765,19 @@ impl App {
     }
 
     pub(crate) fn network_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.network.job.is_some() {
+            return self.network_job_click(x, y, w, h);
+        }
+        if self.network.confirm_delete.is_some() {
+            let (r, cancel, delete) = Self::confirm_delete_rects(w, h);
+            let pt = Point::new(x, y);
+            if delete.contains(pt) {
+                self.network_confirm_delete();
+            } else if cancel.contains(pt) || !r.contains(pt) {
+                self.network.confirm_delete = None;
+            }
+            return true;
+        }
         if self.network.pending_host_key.is_some() {
             let r = Self::hostkey_rect(w, h);
             let pt = Point::new(x, y);
@@ -2824,7 +3957,7 @@ impl App {
         top: f32,
         content_h: f32,
     ) {
-        let Some(s) = &self.network.session else {
+        let Some(s) = self.network_view() else {
             return;
         };
         let t = &self.theme;
@@ -2865,7 +3998,7 @@ impl App {
                 },
             );
             if s.selected == Some(i) {
-                if let Some(field) = &s.rename {
+                if let Some(field) = s.rename {
                     self.draw_field(
                         p,
                         text,
@@ -3659,7 +4792,7 @@ mod tests {
         fake.fail_upload.insert("Photos/sub/b.txt".to_string());
 
         // reject_backslash = the SMB form.
-        let report = upload_tree(&mut fake, "Photos", &local, true).unwrap();
+        let report = upload_tree(&mut fake, "Photos", &local, true, &mut |_, _| true).unwrap();
         assert_eq!(report.files_uploaded, 1);
         assert_eq!(report.bytes_uploaded, 5);
         assert_eq!(report.dirs_existing, 1, "Photos merged, not recreated");
@@ -3707,7 +4840,7 @@ mod tests {
             vec![row("../evil.txt"), row("x/y.txt"), row("a.txt")],
         );
 
-        let report = download_tree(&mut fake, "Photos", &local).unwrap();
+        let report = download_tree(&mut fake, "Photos", &local, &mut |_, _| true).unwrap();
         assert_eq!(report.files_downloaded, 1);
         assert_eq!(report.dirs_existing, 1);
         assert_eq!(report.dirs_created, 1, "sub");
@@ -3746,7 +4879,7 @@ mod tests {
         );
         fake.fail_delete.insert("Photos/sub/b.txt".to_string());
 
-        let report = delete_tree(&mut fake, "Photos").unwrap();
+        let report = delete_tree(&mut fake, "Photos", &mut |_, _| true).unwrap();
         assert_eq!(report.files_deleted, 3, "a.txt, c.txt, linkdir");
         assert_eq!(report.dirs_deleted, 1, "sub2 only");
         assert!(!fake.nodes.contains_key("Photos/a.txt"));
@@ -3764,9 +4897,9 @@ mod tests {
         assert!(errors.contains("Photos: not removed"), "{errors}");
 
         // The connection root is never a recursive-delete target.
-        assert!(delete_tree(&mut fake, "").is_err());
-        assert!(delete_tree(&mut fake, "/").is_err());
-        assert!(delete_tree(&mut fake, "..").is_err());
+        assert!(delete_tree(&mut fake, "", &mut |_, _| true).is_err());
+        assert!(delete_tree(&mut fake, "/", &mut |_, _| true).is_err());
+        assert!(delete_tree(&mut fake, "..", &mut |_, _| true).is_err());
     }
 
     #[test]
@@ -3775,9 +4908,9 @@ mod tests {
         let file = local.join("plain.txt");
         std::fs::write(&file, b"x").unwrap();
         let mut fake = FakeTree::default();
-        assert!(upload_tree(&mut fake, "Photos", &file, false).is_err());
-        assert!(download_tree(&mut fake, "Photos", &file).is_err());
-        assert!(upload_tree(&mut fake, "", &local, false).is_err());
+        assert!(upload_tree(&mut fake, "Photos", &file, false, &mut |_, _| true).is_err());
+        assert!(download_tree(&mut fake, "Photos", &file, &mut |_, _| true).is_err());
+        assert!(upload_tree(&mut fake, "", &local, false, &mut |_, _| true).is_err());
         let _ = std::fs::remove_dir_all(&local);
 
         // Symlink flags reach the walker from every protocol that
@@ -3804,6 +4937,175 @@ mod tests {
             file_id: None,
         }];
         assert!(smb_to_remote(&smb)[0].is_symlink);
+    }
+
+    #[test]
+    fn tree_walks_cancel_between_items() {
+        // Upload: cancel after the first item; the rest never
+        // reach the fake server and the report says cancelled.
+        let local = tree_tempdir("cancel-upload");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(local.join(name), b"x").unwrap();
+        }
+        let mut fake = FakeTree::default();
+        let mut calls = 0;
+        let report = upload_tree(&mut fake, "Photos", &local, false, &mut |_, _| {
+            calls += 1;
+            calls <= 1
+        })
+        .unwrap();
+        assert!(report.cancelled);
+        assert!(report.files_uploaded < 3, "{report:?}");
+        let _ = std::fs::remove_dir_all(&local);
+
+        // Download: cancel immediately; no files written.
+        let local = tree_tempdir("cancel-download");
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/a.txt", b"alpha");
+        fake.file("Photos/b.txt", b"beta");
+        let report = download_tree(&mut fake, "Photos", &local, &mut |_, _| false).unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.files_downloaded, 0);
+        assert!(!local.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(&local);
+
+        // Delete: cancel after one file; parents and remaining
+        // contents stay, never claimed deleted.
+        let mut fake = FakeTree::default();
+        fake.dir("Photos");
+        fake.file("Photos/a.txt", b"alpha");
+        fake.file("Photos/b.txt", b"beta");
+        let mut calls = 0;
+        let report = delete_tree(&mut fake, "Photos", &mut |_, _| {
+            calls += 1;
+            calls <= 1
+        })
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.dirs_deleted, 0);
+        assert!(fake.nodes.contains_key("Photos"));
+    }
+
+    #[test]
+    fn connect_error_classification_is_typed() {
+        let refused = NetError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(classify_net(&refused), (false, true));
+        let ftp_auth = NetError::Ftp {
+            code: 530,
+            message: "login incorrect".into(),
+        };
+        assert_eq!(classify_net(&ftp_auth), (true, false));
+        let http_auth = NetError::Http {
+            status: 401,
+            reason: "Unauthorized".into(),
+        };
+        assert_eq!(classify_net(&http_auth), (true, false));
+        assert_eq!(
+            classify_sftp(&SftpError::Auth("password".into())),
+            (true, false)
+        );
+        assert_eq!(
+            classify_smb(&crabby_core::smb::SmbError::Status(
+                crabby_core::smb::STATUS_LOGON_FAILURE
+            )),
+            (true, false)
+        );
+        // Distinct user-facing wording per outcome.
+        let unreachable = ConnectError::Unreachable("refused".into()).message();
+        let auth = ConnectError::AuthRefused("denied".into()).message();
+        assert_ne!(unreachable, auth);
+        assert!(unreachable.contains("refused"));
+        assert!(auth.contains("denied"));
+    }
+
+    fn poll_network_until_done(app: &mut App) {
+        let started = Instant::now();
+        while app.network.job.is_some() {
+            app.poll_network_job();
+            assert!(started.elapsed() < Duration::from_secs(30), "worker hung");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn network_connect_unreachable_reports_typed_failure() {
+        // Closed loopback port: connect job fails as
+        // unreachable, dialog keeps the error for retry.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut app = App::new();
+        app.open_network_dialog(None);
+        let conn = SavedConnection {
+            name: "closed".into(),
+            protocol: Protocol::Ftp,
+            url: format!("ftp://127.0.0.1:{port}/"),
+            username: String::new(),
+        };
+        app.start_network_connect(conn, "secret".into(), false, true, true);
+        assert!(app.network.job.is_some(), "progress dialog up");
+        // Modal gating while the worker runs.
+        assert!(app.network_job_key(Key::Enter));
+        assert!(app.network_job_click(2.0, 2.0, 1280.0, 820.0));
+        assert!(app.network_job_text());
+        poll_network_until_done(&mut app);
+        assert!(app.network.session.is_none());
+        let dlg = app.network.dialog.as_ref().expect("dialog kept");
+        assert!(
+            dlg.error.contains("unreachable") || dlg.error.contains("refused"),
+            "{}",
+            dlg.error
+        );
+        assert!(!dlg.error.contains("secret"), "password never in errors");
+    }
+
+    #[test]
+    fn network_session_ops_and_delete_confirmation() {
+        let mut app = App::new();
+        app.seed_network_ftp_scene();
+        assert!(app.network.session.is_some(), "mock FTP session");
+        // Browse into Photos on the worker; listing returns.
+        let idx = app
+            .network
+            .session
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .position(|e| e.name == "Photos")
+            .unwrap();
+        app.network_open_entry(idx);
+        assert!(app.network.job.is_some());
+        assert!(app.network.session.is_none(), "session on worker");
+        assert!(app.network_listing_active(), "snapshot behind dialog");
+        poll_network_until_done(&mut app);
+        let session = app.network.session.as_ref().expect("session back");
+        assert_eq!(session.dir, "Photos");
+        // Delete is confirmation-gated: Esc cancels, nothing sent.
+        // A file, not the folder: the mock answers every listing
+        // with the same tree, so a recursive folder delete would
+        // walk the mock until the entry budget; recursive delete
+        // cancel is covered by the core mock test instead.
+        if let Some(s) = &mut app.network.session {
+            s.selected = s.entries.iter().position(|e| e.name == "notes.txt");
+        }
+        app.network_delete_selected();
+        assert!(app.network.confirm_delete.is_some());
+        assert!(app.network.job.is_none());
+        app.network_key(Key::Escape, Modifiers::NONE);
+        assert!(app.network.confirm_delete.is_none());
+        // Confirm: worker runs, mock refuses (502), honest status.
+        app.network_delete_selected();
+        app.network_key(Key::Enter, Modifiers::NONE);
+        assert!(app.network.job.is_some());
+        poll_network_until_done(&mut app);
+        let session = app.network.session.as_ref().expect("session back");
+        assert!(
+            session.status.contains("Delete failed") || session.status.contains("502"),
+            "{}",
+            session.status
+        );
     }
 
     #[test]

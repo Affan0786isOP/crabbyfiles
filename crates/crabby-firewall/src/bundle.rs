@@ -13,9 +13,30 @@ use std::path::{Path, PathBuf};
 /// Read a whole text file with a hard size cap (hostile/oversized
 /// files are refused by name instead of being loaded unbounded).
 pub fn read_text_bounded(path: &Path, cap: u64) -> Result<String, String> {
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    // Refuse symlinks/non-regular files (a FIFO would block the
+    // open; a symlink could redirect a prefs/audit read), open
+    // nonblocking on unix, and saturate cap+1 so cap=u64::MAX
+    // cannot wrap to 0.
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "{} is not a regular file (symlinks refused)",
+            path.display()
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let f = opts.open(path).map_err(|e| e.to_string())?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let mut buf = Vec::new();
-    f.take(cap + 1)
+    f.take(cap.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
     if buf.len() as u64 > cap {
@@ -207,9 +228,16 @@ impl Default for Prefs {
 }
 impl Prefs {
     pub fn to_text(&self) -> String {
+        // Only known theme tokens are ever written: a hostile theme
+        // string must not inject extra prefs lines (e.g. a second
+        // profile=/locale=) into the file.
+        let theme = match self.theme.as_str() {
+            "light" | "dark" | "glass" => self.theme.as_str(),
+            _ => "glass",
+        };
         format!(
             "theme={}\nprofile={}\nlocale={}\n",
-            self.theme,
+            theme,
             match self.profile {
                 Profile::All => "all",
                 Profile::Home => "home",
@@ -239,18 +267,7 @@ impl Prefs {
         p
     }
     pub fn path() -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("CRABBY_FW_PREFS") {
-            return Some(PathBuf::from(p));
-        }
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })?;
-        Some(base.join("crabby-firewall").join("prefs.txt"))
+        config_file("CRABBY_FW_PREFS", "prefs.txt")
     }
     pub fn load() -> Prefs {
         Self::path()
@@ -265,6 +282,33 @@ impl Prefs {
         write_atomic(&path, &self.to_text())?;
         Ok(path)
     }
+}
+
+/// Config file path: explicit env override must be absolute, and
+/// a relative XDG_CONFIG_HOME / HOME is refused (per XDG spec a
+/// relative value is invalid and would write relative to cwd).
+fn config_file(env_key: &str, name: &str) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var(env_key) {
+        let p = PathBuf::from(p);
+        return p.is_absolute().then_some(p);
+    }
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".config"))
+        })?;
+    Some(base.join("crabby-firewall").join(name))
+}
+
+/// Where the GUI persists its hash-chained audit log.
+pub fn audit_path() -> Option<PathBuf> {
+    config_file("CRABBY_FW_AUDIT", "audit.txt")
 }
 
 // ------------------------------------------------------- audit persistence
@@ -317,39 +361,108 @@ pub fn audit_to_text(entries: &[AuditEntry]) -> String {
         .join("\n")
 }
 pub fn audit_from_text(s: &str) -> Result<Vec<AuditEntry>, String> {
+    Ok(audit_from_text_checkpoint(s)?.0)
+}
+
+/// Checkpoint header line: `#checkpoint\t<dropped>\t<anchor_seq>\t<anchor_hash>`
+/// recording entries dropped by the retention cap, so a capped log
+/// still verifies from its anchor instead of "genesis".
+pub fn audit_to_text_checkpoint(
+    entries: &[AuditEntry],
+    dropped: u64,
+    anchor_seq: u64,
+    anchor_hash: &str,
+) -> String {
+    let body = audit_to_text(entries);
+    if dropped == 0 && anchor_seq == 0 {
+        body
+    } else if body.is_empty() {
+        format!("#checkpoint\t{dropped}\t{anchor_seq}\t{anchor_hash}")
+    } else {
+        format!("#checkpoint\t{dropped}\t{anchor_seq}\t{anchor_hash}\n{body}")
+    }
+}
+
+pub fn audit_from_text_checkpoint(
+    s: &str,
+) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+    let mut dropped = 0u64;
+    let mut anchor_seq = 0u64;
+    let mut anchor_hash = "genesis".to_string();
     let mut out = Vec::new();
     for (i, line) in s.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        if let Some(rest) = line.strip_prefix("#checkpoint\t") {
+            if i != 0 {
+                return Err("audit checkpoint must be the first line".into());
+            }
+            let f: Vec<&str> = rest.split('\t').collect();
+            if f.len() != 3 {
+                return Err("bad audit checkpoint line".into());
+            }
+            dropped = f[0].parse().map_err(|_| "bad checkpoint dropped")?;
+            anchor_seq = f[1].parse().map_err(|_| "bad checkpoint anchor seq")?;
+            if f[2].is_empty() || f[2].chars().count() > 128 {
+                return Err("bad checkpoint anchor hash".into());
+            }
+            anchor_hash = f[2].to_string();
+            continue;
+        }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() != 9 {
             return Err(format!("audit line {}: {} fields, want 9", i + 1, f.len()));
         }
+        if out.len() >= crate::AUDIT_CAP {
+            return Err("audit log exceeds entry cap".into());
+        }
         out.push(AuditEntry {
             seq: f[0].parse().map_err(|_| "bad seq")?,
             unix: f[1].parse().map_err(|_| "bad unix")?,
-            actor: unesc(f[2]),
-            action: unesc(f[3]),
-            target: unesc(f[4]),
-            outcome: unesc(f[5]),
-            detail: unesc(f[6]),
+            actor: unesc(f[2]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
+            action: unesc(f[3]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
+            target: unesc(f[4]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
+            outcome: unesc(f[5]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
+            detail: unesc(f[6]).chars().take(crate::AUDIT_FIELD_CAP).collect(),
             prev_hash: f[7].into(),
             hash: f[8].into(),
         });
     }
-    Ok(out)
+    Ok((out, dropped, anchor_seq, anchor_hash))
 }
 pub fn save_audit(path: &Path, entries: &[AuditEntry]) -> Result<(), String> {
     write_atomic(path, &audit_to_text(entries))
+}
+pub fn save_audit_checkpoint(
+    path: &Path,
+    entries: &[AuditEntry],
+    dropped: u64,
+    anchor_seq: u64,
+    anchor_hash: &str,
+) -> Result<(), String> {
+    write_atomic(
+        path,
+        &audit_to_text_checkpoint(entries, dropped, anchor_seq, anchor_hash),
+    )
 }
 /// Load and verify the hash chain (seq from 1, prev-hash linkage,
 /// recomputed entry hashes): a tampered, reordered, or mid-log-
 /// truncated file is refused instead of silently trusted. Tail
 /// truncation still needs an externally anchored head hash.
 pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
-    let entries = audit_from_text(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
-    let mut prev = "genesis".to_string();
+    Ok(load_audit_checkpoint(path)?.0)
+}
+
+/// Load + verify, returning (entries, dropped, anchor_seq, anchor_hash).
+/// Verification starts from the checkpoint anchor, so a capped log
+/// verifies without its dropped prefix.
+pub fn load_audit_checkpoint(
+    path: &Path,
+) -> Result<(Vec<AuditEntry>, u64, u64, String), String> {
+    let (entries, dropped, anchor_seq, anchor_hash) =
+        audit_from_text_checkpoint(&read_text_bounded(path, 16 * 1024 * 1024)?)?;
+    let mut prev = anchor_hash.clone();
     for (i, e) in entries.iter().enumerate() {
-        if e.seq != i as u64 + 1 {
-            return Err(format!("audit seq gap at entry {}", i + 1));
+        if e.seq != anchor_seq + i as u64 + 1 {
+            return Err(format!("audit seq gap at entry {}", e.seq));
         }
         if e.prev_hash != prev {
             return Err(format!("audit chain broken at seq {}", e.seq));
@@ -359,7 +472,7 @@ pub fn load_audit(path: &Path) -> Result<Vec<AuditEntry>, String> {
         }
         prev = e.hash.clone();
     }
-    Ok(entries)
+    Ok((entries, dropped, anchor_seq, anchor_hash))
 }
 
 // ---------------------------------------------------------------- log view
@@ -658,5 +771,49 @@ mod tests {
             Backend::Ufw,
         );
         assert!(rule_a11y_label(&r, Locale::En).contains("Allow Inbound port 22"));
+    }
+
+    #[test]
+    fn read_text_bounded_refuses_symlink_fifo_and_cap_overflow() {
+        let dir = std::env::temp_dir().join(format!("crabby-fw-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("real.txt"), "hello").unwrap();
+        assert_eq!(read_text_bounded(&dir.join("real.txt"), u64::MAX).unwrap(), "hello");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
+            assert!(read_text_bounded(&dir.join("link.txt"), 1024).is_err());
+            let fifo = dir.join("fifo");
+            if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+                assert!(read_text_bounded(&fifo, 1024).is_err());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn prefs_to_text_cannot_inject_lines() {
+        let p = Prefs { theme: "glass\nprofile=public\nlocale=fr".into(), ..Prefs::default() };
+        let text = p.to_text();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert_eq!(Prefs::from_text(&text).profile, Profile::All);
+    }
+    #[test]
+    fn audit_checkpoint_roundtrip_verifies_from_anchor() {
+        let dir = std::env::temp_dir().join(format!("crabby-fw-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.txt");
+        let mut e = AuditEntry {
+            seq: 10, unix: 42, actor: "a".into(), action: "firewall.status".into(),
+            target: "-".into(), outcome: "read".into(), detail: "x".into(),
+            prev_hash: "anchorhash".into(), hash: String::new(),
+        };
+        e.hash = crate::audit_hash(&e);
+        save_audit_checkpoint(&path, &[e.clone()], 9, 9, "anchorhash").unwrap();
+        let (entries, dropped, anchor_seq, anchor_hash) = load_audit_checkpoint(&path).unwrap();
+        assert_eq!(entries, vec![e]);
+        assert_eq!((dropped, anchor_seq, anchor_hash.as_str()), (9, 9, "anchorhash"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

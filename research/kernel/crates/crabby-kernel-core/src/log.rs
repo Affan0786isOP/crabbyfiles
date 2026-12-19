@@ -30,7 +30,7 @@ impl<const N: usize> RingLog<N> {
         }
         self.buf[self.head] = b;
         self.head = (self.head + 1) % N;
-        self.written += 1;
+        self.written = self.written.saturating_add(1);
     }
 
     pub fn write_str(&mut self, s: &str) {

@@ -123,6 +123,7 @@ pub struct RecoveryNotice {
 /// target. Anything unprobed is unverified, never assumed.
 fn identity_verified(journal: &InstallJournal, facts: &RecoveryFacts) -> bool {
     facts.target_present
+        && !facts.target_ambiguous
         && facts.manifest_digest.as_deref() == Some(journal.manifest_digest.as_str())
         && (journal.disk_serial.is_empty()
             || facts.disk_serial.as_deref() == Some(journal.disk_serial.as_str()))
@@ -235,27 +236,58 @@ pub fn notice_for_journal(journal: &InstallJournal, facts: &RecoveryFacts) -> Re
 /// `crate::manifest::rendered_digest`; `None` when no
 /// manifest was presented or it did not verify).
 ///
-/// The target is the disk whose `device` *exactly* equals
-/// the journal's sealed `disk_device` — no basename or
-/// alias guessing, so a disk that merely looks like the
-/// target never counts as the target. `target_present` is
-/// whether such a disk was found, and `disk_serial` is that
-/// disk's own reported serial, cloned as-is: `None` when
-/// the target is absent or the disk exposes no serial. A
-/// serial is never invented or echoed back from the
-/// journal; if the sealed serial cannot be confirmed by
-/// the disk actually present, classification sees the
-/// mismatch. `manifest_digest` is passed through unchanged.
+/// Matching is serial-first when the journal sealed a
+/// serial: device nodes renumber across reboots (sdX
+/// ordering is not stable), so the disk reporting the
+/// sealed serial *is* the target even at a different node.
+/// Exactly one serial match is present with that serial;
+/// more than one is `target_ambiguous` (manual
+/// intervention, never a guessed first match); no serial
+/// match falls back only to reporting the disk at the
+/// sealed path, if any, so classification sees the serial
+/// mismatch — a path match never overrides a sealed
+/// serial. With no sealed serial (unprobed/virtual disk),
+/// matching is exact device path, and duplicate path
+/// entries are ambiguous rather than first-wins. A serial
+/// is never invented or echoed back from the journal;
+/// `disk_serial` is always the matched disk's own reported
+/// serial. `manifest_digest` is passed through unchanged.
 pub fn reprobe_facts(
     journal: &InstallJournal,
     disks: &[crate::model::Disk],
     manifest_digest: Option<String>,
 ) -> RecoveryFacts {
-    let target = disks.iter().find(|disk| disk.device == journal.disk_device);
+    let (target_present, disk_serial, target_ambiguous) = if journal.disk_serial.is_empty() {
+        let mut path_matches = disks
+            .iter()
+            .filter(|disk| disk.device == journal.disk_device);
+        match (path_matches.next(), path_matches.next()) {
+            (Some(disk), None) => (true, disk.serial.clone(), false),
+            (Some(_), Some(_)) => (true, None, true),
+            _ => (false, None, false),
+        }
+    } else {
+        let mut serial_matches = disks
+            .iter()
+            .filter(|disk| disk.serial.as_deref() == Some(journal.disk_serial.as_str()));
+        match (serial_matches.next(), serial_matches.next()) {
+            (Some(disk), None) => (true, disk.serial.clone(), false),
+            (Some(_), Some(_)) => (true, None, true),
+            _ => match disks.iter().find(|disk| disk.device == journal.disk_device) {
+                // No disk reports the sealed serial; report
+                // the disk now at the sealed path (if any) so
+                // classification refuses on serial mismatch
+                // instead of treating the path as identity.
+                Some(disk) => (true, disk.serial.clone(), false),
+                None => (false, None, false),
+            },
+        }
+    };
     RecoveryFacts {
         manifest_digest,
-        disk_serial: target.and_then(|disk| disk.serial.clone()),
-        target_present: target.is_some(),
+        disk_serial,
+        target_present,
+        target_ambiguous,
     }
 }
 
@@ -316,6 +348,7 @@ pub fn probe_recovery_path(path: &Path) -> Option<RecoveryNotice> {
             Some(journal.disk_serial.clone())
         },
         target_present: true,
+        target_ambiguous: false,
     })
 }
 
@@ -463,6 +496,7 @@ mod tests {
             manifest_digest: Some(journal.manifest_digest.clone()),
             disk_serial: Some(journal.disk_serial.clone()),
             target_present: true,
+            target_ambiguous: false,
         }
     }
 
@@ -541,6 +575,7 @@ mod tests {
             manifest_digest: None,
             disk_serial: Some(journal.disk_serial.clone()),
             target_present: true,
+            target_ambiguous: false,
         };
         let notice = notice_for_journal(&journal, &facts);
         assert_eq!(notice.kind, RecoveryKind::ResumeAvailable);
@@ -562,6 +597,7 @@ mod tests {
             manifest_digest: Some(journal.manifest_digest.clone()),
             disk_serial: None,
             target_present: true,
+            target_ambiguous: false,
         };
         let notice = notice_for_journal(&journal, &facts);
         assert_eq!(notice.kind, RecoveryKind::ResumeAvailable);
@@ -606,6 +642,7 @@ mod tests {
             manifest_digest: Some("b".repeat(64)),
             disk_serial: Some(journal.disk_serial.clone()),
             target_present: true,
+            target_ambiguous: false,
         };
         let notice = notice_for_journal(&journal, &facts);
         assert_eq!(notice.kind, RecoveryKind::IdentityMismatch);
@@ -615,6 +652,66 @@ mod tests {
         let text = notice.lines.join("\n");
         assert!(text.contains("manifest-digest-mismatch"), "{text}");
         assert!(text.contains("has not been re-probed"), "{text}");
+    }
+
+    #[test]
+    fn reprobe_serial_match_survives_node_renumbering() {
+        let journal = resumable();
+        // Sealed /dev/sda SERIAL123 now enumerates as /dev/sdb.
+        let disks = vec![
+            disk("/dev/sda", Some("OTHER999")),
+            disk("/dev/sdb", Some("SERIAL123")),
+        ];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(facts.target_present && !facts.target_ambiguous);
+        let notice = notice_for_journal(&journal, &facts);
+        assert!(notice.identity_verified);
+        assert!(notice.resume_enabled);
+    }
+
+    #[test]
+    fn reprobe_duplicate_serial_is_ambiguous_never_first_wins() {
+        let journal = resumable();
+        let disks = vec![
+            disk("/dev/sda", Some("SERIAL123")),
+            disk("/dev/sdb", Some("SERIAL123")),
+        ];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(facts.target_ambiguous);
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::ManualIntervention);
+        assert!(!notice.resume_enabled && !notice.identity_verified);
+        assert!(notice.lines.join("\n").contains("target-ambiguous"));
+    }
+
+    #[test]
+    fn reprobe_sealed_serial_never_falls_back_to_path_match() {
+        let journal = resumable();
+        // A different disk now sits at the sealed path.
+        let disks = vec![disk("/dev/sda", Some("OTHER999"))];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(facts.target_present && !facts.target_ambiguous);
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::IdentityMismatch);
+        assert!(!notice.resume_enabled);
+        // And with nothing at the path either: target-absent.
+        let facts = reprobe_facts(&journal, &[], Some(journal.manifest_digest.clone()));
+        assert!(!facts.target_present);
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::ManualIntervention);
+        assert!(notice.lines.join("\n").contains("target-absent"));
+    }
+
+    #[test]
+    fn reprobe_unsealed_serial_duplicate_path_is_ambiguous() {
+        let mut journal = resumable();
+        journal.disk_serial.clear();
+        let disks = vec![disk("/dev/sda", None), disk("/dev/sda", None)];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(facts.target_ambiguous);
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::ManualIntervention);
+        assert!(!notice.resume_enabled && !notice.identity_verified);
     }
 
     #[test]
@@ -718,14 +815,16 @@ mod tests {
     #[test]
     fn reprobe_target_absent_is_manual_intervention() {
         let journal = resumable();
-        // No exact device match: a basename lookalike and a
-        // different disk with the sealed serial do not count.
+        // Serial-first matching: two disks reporting the
+        // sealed serial (one at a basename-lookalike node)
+        // are ambiguous, never a guessed match.
         let disks = vec![
             disk("sda", Some("SERIAL123")),
             disk("/dev/sdb", Some("SERIAL123")),
         ];
         let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
-        assert!(!facts.target_present);
+        assert!(facts.target_present);
+        assert!(facts.target_ambiguous);
         assert_eq!(facts.disk_serial, None);
         let notice = notice_for_journal(&journal, &facts);
         assert_eq!(notice.kind, RecoveryKind::ManualIntervention);
@@ -733,7 +832,7 @@ mod tests {
         assert!(!notice.resume_enabled);
         assert!(!notice.start_over_enabled);
         let text = notice.lines.join("\n");
-        assert!(text.contains("target-absent"), "{text}");
+        assert!(text.contains("target-ambiguous"), "{text}");
     }
 
     #[test]

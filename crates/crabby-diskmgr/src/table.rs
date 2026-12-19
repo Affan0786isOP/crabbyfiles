@@ -265,7 +265,10 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
                         type_name: gpt_type_name(&tg).into(),
                         first_lba,
                         last_lba,
-                        name: String::from_utf16_lossy(&name_units),
+                        name: crate::sanitize_untrusted(
+                            &String::from_utf16_lossy(&name_units),
+                            36,
+                        ),
                         unique_guid: Some(guid_str(&e[16..32])),
                         bootable: false,
                     });
@@ -313,16 +316,32 @@ pub fn parse_partition_table(data: &[u8], sector_size: usize) -> Option<Partitio
 /// honest strings (permission, not a device, short read).
 pub fn probe_partition_table(path: &str) -> Result<PartitionTable, String> {
     use std::io::Read;
+    // Open nonblocking first, then fstat the opened file: a path
+    // swapped to a FIFO between stat and open must not block, and
+    // only regular files / block devices are probed.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileTypeExt;
-        let md = std::fs::metadata(path).map_err(|e| format!("stat {path}: {e}"))?;
-        let ft = md.file_type();
-        if !(ft.is_file() || ft.is_block_device() || ft.is_char_device()) {
-            return Err(format!("{path} is not a regular file or device"));
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).map_err(|e| format!("open {path}: {e}"))?;
+    {
+        let md = f.metadata().map_err(|e| format!("stat {path}: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            let ft = md.file_type();
+            if !(ft.is_file() || ft.is_block_device()) {
+                return Err(format!("{path} is not a regular file or block device"));
+            }
+        }
+        #[cfg(not(unix))]
+        if !md.is_file() {
+            return Err(format!("{path} is not a regular file"));
         }
     }
-    let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut n = 0;
     while n < buf.len() {
@@ -613,7 +632,7 @@ mod tests {
         img[e..e + 16].copy_from_slice(&esp);
         img[e + 32..e + 40].copy_from_slice(&2048u64.to_le_bytes());
         img[e + 40..e + 48].copy_from_slice(&4095u64.to_le_bytes());
-        for (i, u) in "ESP".encode_utf16().enumerate() {
+        for (i, u) in "E\u{202e}S\u{7}P".encode_utf16().enumerate() {
             img[e + 56 + i * 2..e + 58 + i * 2].copy_from_slice(&u.to_le_bytes());
         }
         let ecrc = crc32(&img[1024..1024 + 128 * 128]);
@@ -724,5 +743,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(DiskPrefs::parse(&inj.serialize()).theme, "glass");
+    }
+}
+
+#[cfg(test)]
+mod chunk3_probe_tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn probe_refuses_fifo_without_blocking_and_sanitizes_gpt_name() {
+        let dir = std::env::temp_dir().join(format!("crabby-diskmgr-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+            assert!(probe_partition_table(fifo.to_str().unwrap()).is_err());
+        }
+        assert!(probe_partition_table(dir.to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

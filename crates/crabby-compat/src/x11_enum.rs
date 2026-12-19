@@ -338,6 +338,43 @@ impl From<XReadError> for String {
     }
 }
 
+/// Why a request failed. An aligned X error reply (the
+/// server answered this exact request with an error, e.g.
+/// BadWindow for a window that vanished) leaves the stream
+/// aligned and may be skipped per-window during enumeration.
+/// Everything else — sequence mismatch, oversized extra
+/// length, timeout/partial read, closed connection, write
+/// failure — is a transport/protocol failure: the stream can
+/// no longer be trusted to be aligned, so it is fatal to the
+/// whole operation and must never be skipped as if one
+/// window merely vanished.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum XRequestError {
+    XError(String),
+    Fatal(String),
+}
+
+#[cfg(unix)]
+impl XRequestError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::XError(m) | Self::Fatal(m) => m,
+        }
+    }
+    fn fatal(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+#[cfg(unix)]
+impl From<XReadError> for XRequestError {
+    fn from(err: XReadError) -> Self {
+        // Timeout/partial/closed: fatal, never skippable.
+        Self::Fatal(err.into())
+    }
+}
+
 /// One server message that is not a reply: the events the
 /// selection protocol runs on, plus anything else by code.
 #[cfg(unix)]
@@ -460,25 +497,37 @@ impl XConn {
     /// additional data. Events interleaved before the reply
     /// are skipped (bounded); error replies are errors.
     pub(crate) fn request(&mut self, req: &[u8]) -> Result<(u8, Vec<u8>), String> {
+        self.request_typed(req).map_err(XRequestError::message)
+    }
+
+    /// [`Self::request`] keeping the failure class: only an
+    /// X error reply whose sequence matches this request is
+    /// [`XRequestError::XError`] (aligned, skippable by the
+    /// caller); a sequence mismatch, an oversized extra
+    /// length, or a timeout/partial/failed read is
+    /// [`XRequestError::Fatal`].
+    pub(crate) fn request_typed(&mut self, req: &[u8]) -> Result<(u8, Vec<u8>), XRequestError> {
         self.seq = self.seq.wrapping_add(1);
         let want_seq = (self.seq & 0xffff) as u16;
-        self.write_all(req)?;
+        self.write_all(req).map_err(XRequestError::fatal)?;
         for _ in 0..1024 {
             let mut head = [0u8; 32];
             self.read_exact(&mut head)?;
             let seq = u16::from_le_bytes([head[2], head[3]]);
-            match head[0] {
+            // The high bit marks synthetic (SendEvent) events;
+            // mask it so a synthetic GenericEvent is still
+            // recognised and its extra payload skipped instead
+            // of misaligning every following message.
+            match head[0] & 0x7f {
                 1 => {
                     if seq != want_seq {
-                        return Err(format!(
+                        return Err(XRequestError::fatal(format!(
                             "X reply sequence {seq} does not match request {want_seq}"
-                        ));
+                        )));
                     }
-                    let extra_len =
-                        u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
-                    if extra_len > MAX_SETUP_BYTES {
-                        return Err("X reply is implausibly large".into());
-                    }
+                    let extra_len = extra_len(&head).ok_or_else(|| {
+                        XRequestError::fatal("X reply is implausibly large".into())
+                    })?;
                     let mut body = head.to_vec();
                     let start = body.len();
                     body.resize(start + extra_len, 0);
@@ -486,26 +535,31 @@ impl XConn {
                     return Ok((head[1], body));
                 }
                 0 => {
-                    return Err(format!(
+                    if seq != want_seq {
+                        return Err(XRequestError::fatal(format!(
+                            "X error sequence {seq} does not match request {want_seq}"
+                        )));
+                    }
+                    return Err(XRequestError::XError(format!(
                         "X error {} on request opcode {}",
                         head[1], head[10]
-                    ));
+                    )));
                 }
                 35 => {
                     // GenericEvent: length field counts extra
                     // 4-byte units beyond the 32-byte head.
-                    let extra_len =
-                        u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize * 4;
-                    if extra_len > MAX_SETUP_BYTES {
-                        return Err("X event is implausibly large".into());
-                    }
+                    let extra_len = extra_len(&head).ok_or_else(|| {
+                        XRequestError::fatal("X event is implausibly large".into())
+                    })?;
                     let mut skip = vec![0u8; extra_len];
                     self.read_exact(&mut skip)?;
                 }
                 _ => {} // ordinary 32-byte event; skip
             }
         }
-        Err("X display sent over 1024 events without a reply".into())
+        Err(XRequestError::fatal(
+            "X display sent over 1024 events without a reply".into(),
+        ))
     }
 
     pub(crate) fn intern_atom(&mut self, name: &str) -> Result<u32, String> {
@@ -520,6 +574,15 @@ impl XConn {
         name: &str,
         only_if_exists: bool,
     ) -> Result<u32, String> {
+        self.intern_atom_mode_typed(name, only_if_exists)
+            .map_err(XRequestError::message)
+    }
+
+    fn intern_atom_mode_typed(
+        &mut self,
+        name: &str,
+        only_if_exists: bool,
+    ) -> Result<u32, XRequestError> {
         let mut req = Vec::with_capacity(8 + pad4(name.len()));
         req.push(OP_INTERN_ATOM);
         req.push(u8::from(only_if_exists));
@@ -528,7 +591,7 @@ impl XConn {
         req.extend_from_slice(&[0, 0]);
         req.extend_from_slice(name.as_bytes());
         req.resize(req.len() + pad4(name.len()) - name.len(), 0);
-        let (_, body) = self.request(&req)?;
+        let (_, body) = self.request_typed(&req)?;
         Ok(u32::from_le_bytes([body[8], body[9], body[10], body[11]]))
     }
 
@@ -541,8 +604,18 @@ impl XConn {
         property: u32,
         max_bytes: u32,
     ) -> Result<(u8, u32, Vec<u8>), String> {
+        self.get_property_typed(window, property, max_bytes)
+            .map_err(XRequestError::message)
+    }
+
+    fn get_property_typed(
+        &mut self,
+        window: u32,
+        property: u32,
+        max_bytes: u32,
+    ) -> Result<(u8, u32, Vec<u8>), XRequestError> {
         let (format, ty, _bytes_after, value) =
-            self.get_property_full(window, property, max_bytes, 0, false)?;
+            self.get_property_full_typed(window, property, max_bytes, 0, false)?;
         Ok((format, ty, value))
     }
 
@@ -559,6 +632,18 @@ impl XConn {
         offset_bytes: u32,
         delete: bool,
     ) -> Result<(u8, u32, u32, Vec<u8>), String> {
+        self.get_property_full_typed(window, property, max_bytes, offset_bytes, delete)
+            .map_err(XRequestError::message)
+    }
+
+    fn get_property_full_typed(
+        &mut self,
+        window: u32,
+        property: u32,
+        max_bytes: u32,
+        offset_bytes: u32,
+        delete: bool,
+    ) -> Result<(u8, u32, u32, Vec<u8>), XRequestError> {
         let mut req = Vec::with_capacity(24);
         req.push(OP_GET_PROPERTY);
         req.push(u8::from(delete));
@@ -568,7 +653,7 @@ impl XConn {
         req.extend_from_slice(&0u32.to_le_bytes()); // AnyPropertyType
         req.extend_from_slice(&(offset_bytes / 4).to_le_bytes()); // long-offset
         req.extend_from_slice(&(max_bytes.div_ceil(4)).to_le_bytes());
-        let (format, body) = self.request(&req)?;
+        let (format, body) = self.request_typed(&req)?;
         let ty = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
         let value_len = u32::from_le_bytes([body[16], body[17], body[18], body[19]]) as usize;
         let byte_len = match format {
@@ -576,13 +661,19 @@ impl XConn {
             8 => value_len,
             16 => value_len * 2,
             32 => value_len * 4,
-            other => return Err(format!("X property has unknown format {other}")),
+            other => {
+                return Err(XRequestError::fatal(format!(
+                    "X property has unknown format {other}"
+                )))
+            }
         };
         if byte_len > max_bytes as usize {
-            return Err("X property value exceeds the requested bound".into());
+            return Err(XRequestError::fatal(
+                "X property value exceeds the requested bound".into(),
+            ));
         }
         if body.len() < 32 + byte_len {
-            return Err("X property reply is truncated".into());
+            return Err(XRequestError::fatal("X property reply is truncated".into()));
         }
         let bytes_after = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
         Ok((format, ty, bytes_after, body[32..32 + byte_len].to_vec()))
@@ -660,10 +751,12 @@ impl XConn {
                 property: u32at(20),
             })),
             35 => {
-                let extra_len = u32at(4) as usize * 4;
-                if extra_len > MAX_SETUP_BYTES {
+                // GenericEvent (synthetic bit already masked
+                // above): skip its extra payload so the next
+                // event stays aligned.
+                let Some(extra_len) = extra_len(&head) else {
                     return Err("X event is implausibly large".into());
-                }
+                };
                 let mut skip = vec![0u8; extra_len];
                 self.read_exact(&mut skip)?;
                 Ok(Some(XEvent::Other(35)))
@@ -672,11 +765,11 @@ impl XConn {
         }
     }
 
-    fn atom_list(&mut self, window: u32, property: u32) -> Result<Vec<u32>, String> {
+    fn atom_list(&mut self, window: u32, property: u32) -> Result<Vec<u32>, XRequestError> {
         if property == 0 {
             return Ok(Vec::new());
         }
-        let (format, _ty, value) = self.get_property(window, property, MAX_ATOM_LIST * 4)?;
+        let (format, _ty, value) = self.get_property_typed(window, property, MAX_ATOM_LIST * 4)?;
         if format != 32 {
             return Ok(Vec::new());
         }
@@ -734,24 +827,38 @@ impl XConn {
         let mut windows = Vec::new();
         for id in ids {
             // A window can vanish mid-enumeration; its
-            // property reads then error (BadWindow). That is
-            // a race, not a failure of the whole list: skip
-            // it and keep the rest exact.
+            // property reads then get an X error reply
+            // (BadWindow). That is a race, not a failure of
+            // the whole list: skip it and keep the rest exact.
+            // Only an aligned X error reply (BadWindow: the
+            // window vanished) skips this window. A transport
+            // or protocol failure (sequence mismatch,
+            // oversized extra length, timeout/partial read)
+            // means the stream is no longer trustworthy and
+            // fails the whole enumeration — never a silently
+            // truncated window list.
             let title = match self.window_title(id, wm_name_atom) {
                 Ok(t) => t,
-                Err(_) => continue,
+                Err(XRequestError::XError(_)) => continue,
+                Err(XRequestError::Fatal(message)) => return Err(message),
             };
             let Some(title) = title else { continue };
-            if hidden_atom != 0
-                && self
-                    .atom_list(id, state_atom)
-                    .map(|states| states.contains(&hidden_atom))
-                    .unwrap_or(false)
-            {
-                continue;
+            if hidden_atom != 0 {
+                let hidden = match self.atom_list(id, state_atom) {
+                    Ok(states) => states.contains(&hidden_atom),
+                    Err(XRequestError::XError(_)) => false,
+                    Err(XRequestError::Fatal(message)) => return Err(message),
+                };
+                if hidden {
+                    continue;
+                }
             }
             if type_atom != 0 {
-                let types = self.atom_list(id, type_atom).unwrap_or_default();
+                let types = match self.atom_list(id, type_atom) {
+                    Ok(types) => types,
+                    Err(XRequestError::XError(_)) => Vec::new(),
+                    Err(XRequestError::Fatal(message)) => return Err(message),
+                };
                 if (desktop_atom != 0 && types.contains(&desktop_atom))
                     || (dock_atom != 0 && types.contains(&dock_atom))
                 {
@@ -767,10 +874,14 @@ impl XConn {
         validate_windows(windows)
     }
 
-    fn window_title(&mut self, window: u32, wm_name_atom: u32) -> Result<Option<String>, String> {
+    fn window_title(
+        &mut self,
+        window: u32,
+        wm_name_atom: u32,
+    ) -> Result<Option<String>, XRequestError> {
         if wm_name_atom != 0 {
             let (format, _ty, value) =
-                self.get_property(window, wm_name_atom, MAX_TITLE_READ_BYTES)?;
+                self.get_property_typed(window, wm_name_atom, MAX_TITLE_READ_BYTES)?;
             if format == 8 && !value.is_empty() {
                 // _NET_WM_NAME is UTF8_STRING by spec; lossy
                 // conversion keeps a broken title readable
@@ -781,7 +892,8 @@ impl XConn {
                 }
             }
         }
-        let (format, ty, value) = self.get_property(window, XA_WM_NAME, MAX_TITLE_READ_BYTES)?;
+        let (format, ty, value) =
+            self.get_property_typed(window, XA_WM_NAME, MAX_TITLE_READ_BYTES)?;
         if format == 8 && !value.is_empty() {
             // WM_NAME is STRING (Latin-1) unless typed
             // otherwise; map bytes 1:1 so nothing is lost.
@@ -794,6 +906,15 @@ impl XConn {
         }
         Ok(None)
     }
+}
+
+/// Extra payload length of a reply/GenericEvent head, in
+/// bytes, or `None` when it overflows or exceeds the cap
+/// (a fatal protocol error — the payload is never read).
+#[cfg(unix)]
+fn extra_len(head: &[u8; 32]) -> Option<usize> {
+    let units = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+    units.checked_mul(4).filter(|len| *len <= MAX_SETUP_BYTES)
 }
 
 fn pad4(len: usize) -> usize {
@@ -894,6 +1015,12 @@ mod tests {
         atoms: Vec<(String, u32)>,
         props: Vec<((u32, u32), (u8, u32, Vec<u8>))>,
         root: u32,
+        /// (window, property) reads answered with an aligned
+        /// X error reply (BadWindow).
+        error_props: Vec<(u32, u32)>,
+        /// (window, property) reads answered with a reply
+        /// whose sequence does not match the request.
+        bad_seq_props: Vec<(u32, u32)>,
     }
 
     fn run_fake_x(
@@ -967,6 +1094,18 @@ mod tests {
                     OP_GET_PROPERTY => {
                         let window = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
                         let property = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
+                        if fake.error_props.contains(&(window, property)) {
+                            out[0] = 0; // X error reply, aligned
+                            out[1] = 3; // BadWindow
+                            out[10] = OP_GET_PROPERTY;
+                            stream.write_all(&out).unwrap();
+                            continue;
+                        }
+                        if fake.bad_seq_props.contains(&(window, property)) {
+                            out[2..4].copy_from_slice(&seq.wrapping_add(99).to_le_bytes());
+                            stream.write_all(&out).unwrap();
+                            continue;
+                        }
                         match fake
                             .props
                             .iter()
@@ -1041,6 +1180,8 @@ mod tests {
                 ((0x204, 102), (8, 999, b"Desktop".to_vec())),
                 ((0x204, 105), (32, XA_ATOM, u32s(&[106]))),
             ],
+            error_props: Vec::new(),
+            bad_seq_props: Vec::new(),
         };
         let server = run_fake_x(listener, fake);
         let windows =
@@ -1080,11 +1221,190 @@ mod tests {
             root: 0x100,
             atoms: vec![],
             props: vec![],
+            error_props: Vec::new(),
+            bad_seq_props: Vec::new(),
         };
         let server = run_fake_x(listener, fake);
         let err = enumerate_x11_windows_at(&socket, 0, None, Duration::from_secs(5)).unwrap_err();
         assert!(err.contains("_NET_CLIENT_LIST"), "{err}");
         let _ = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pair_conn(timeout: Duration) -> (UnixStream, XConn) {
+        let (peer, stream) = UnixStream::pair().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        (
+            peer,
+            XConn {
+                stream,
+                seq: 0,
+                rid_base: 0,
+                rid_mask: 0,
+                rid_next: 0,
+                pending: Vec::new(),
+            },
+        )
+    }
+
+    fn head32(code: u8, seq: u16) -> [u8; 32] {
+        let mut head = [0u8; 32];
+        head[0] = code;
+        head[2..4].copy_from_slice(&seq.to_le_bytes());
+        head
+    }
+
+    #[test]
+    fn request_masks_synthetic_and_skips_generic_extra() {
+        let (mut peer, mut conn) = pair_conn(Duration::from_secs(5));
+        // Synthetic ordinary event, then a synthetic
+        // GenericEvent carrying 8 extra bytes, then the reply.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&head32(0x80 | 28, 0));
+        let mut generic = head32(0x80 | 35, 0);
+        generic[4..8].copy_from_slice(&2u32.to_le_bytes());
+        wire.extend_from_slice(&generic);
+        wire.extend_from_slice(&[0xaa; 8]);
+        wire.extend_from_slice(&head32(1, 1));
+        peer.write_all(&wire).unwrap();
+        let (_format, body) = conn.request(&[OP_GET_PROPERTY, 0, 1, 0]).unwrap();
+        assert_eq!(body.len(), 32);
+        // read_event path: synthetic GenericEvent extra is
+        // skipped there too, keeping the next event aligned.
+        let mut wire = Vec::new();
+        let mut generic = head32(0x80 | 35, 0);
+        generic[4..8].copy_from_slice(&1u32.to_le_bytes());
+        wire.extend_from_slice(&generic);
+        wire.extend_from_slice(&[0xbb; 4]);
+        let mut clear = head32(29, 0);
+        clear[12..16].copy_from_slice(&0x1234u32.to_le_bytes());
+        wire.extend_from_slice(&clear);
+        peer.write_all(&wire).unwrap();
+        assert_eq!(conn.read_event().unwrap(), Some(XEvent::Other(35)));
+        assert_eq!(
+            conn.read_event().unwrap(),
+            Some(XEvent::SelectionClear { selection: 0x1234 })
+        );
+    }
+
+    #[test]
+    fn request_distinguishes_x_errors_from_fatal() {
+        // Aligned X error reply: skippable class.
+        let (mut peer, mut conn) = pair_conn(Duration::from_secs(5));
+        let mut err = head32(0, 1);
+        err[1] = 3; // BadWindow
+        err[10] = OP_GET_PROPERTY;
+        peer.write_all(&err).unwrap();
+        assert!(matches!(
+            conn.request_typed(&[OP_GET_PROPERTY, 0, 1, 0]),
+            Err(XRequestError::XError(_))
+        ));
+        // X error with a mismatched sequence: fatal.
+        let (mut peer, mut conn) = pair_conn(Duration::from_secs(5));
+        peer.write_all(&head32(0, 9)).unwrap();
+        assert!(matches!(
+            conn.request_typed(&[OP_GET_PROPERTY, 0, 1, 0]),
+            Err(XRequestError::Fatal(_))
+        ));
+        // Reply sequence mismatch: fatal.
+        let (mut peer, mut conn) = pair_conn(Duration::from_secs(5));
+        peer.write_all(&head32(1, 9)).unwrap();
+        assert!(matches!(
+            conn.request_typed(&[OP_GET_PROPERTY, 0, 1, 0]),
+            Err(XRequestError::Fatal(_))
+        ));
+        // Oversized reply extra length: fatal, payload unread.
+        let (mut peer, mut conn) = pair_conn(Duration::from_secs(5));
+        let mut reply = head32(1, 1);
+        reply[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        peer.write_all(&reply).unwrap();
+        assert!(matches!(
+            conn.request_typed(&[OP_GET_PROPERTY, 0, 1, 0]),
+            Err(XRequestError::Fatal(_))
+        ));
+        // Oversized GenericEvent extra length: fatal.
+        let (mut peer, mut conn) = pair_conn(Duration::from_secs(5));
+        let mut generic = head32(35, 0);
+        generic[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        peer.write_all(&generic).unwrap();
+        assert!(matches!(
+            conn.request_typed(&[OP_GET_PROPERTY, 0, 1, 0]),
+            Err(XRequestError::Fatal(_))
+        ));
+        // Timeout on a partial head: fatal, never skippable.
+        let (mut peer, mut conn) = pair_conn(Duration::from_millis(100));
+        peer.write_all(&head32(1, 1)[..10]).unwrap();
+        assert!(matches!(
+            conn.request_typed(&[OP_GET_PROPERTY, 0, 1, 0]),
+            Err(XRequestError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    fn enumerate_skips_bad_window_but_not_protocol_failure() {
+        let atoms = || {
+            vec![
+                ("_NET_CLIENT_LIST".to_string(), 100),
+                ("_NET_ACTIVE_WINDOW".to_string(), 101),
+                ("_NET_WM_NAME".to_string(), 102),
+                ("_NET_WM_STATE".to_string(), 103),
+                ("_NET_WM_STATE_HIDDEN".to_string(), 104),
+                ("_NET_WM_WINDOW_TYPE".to_string(), 105),
+                ("_NET_WM_WINDOW_TYPE_DESKTOP".to_string(), 106),
+                ("_NET_WM_WINDOW_TYPE_DOCK".to_string(), 107),
+            ]
+        };
+        let props = || {
+            vec![
+                ((0x100, 100), (32, XA_WINDOW, u32s(&[0x201, 0x202]))),
+                ((0x201, 102), (8, 999, b"Gone".to_vec())),
+                ((0x202, 102), (8, 999, b"Editor".to_vec())),
+            ]
+        };
+        // 0x201 vanished: aligned BadWindow on its title read
+        // skips it, the rest enumerate exactly.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-x11enum-badwin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("X0");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = run_fake_x(
+            listener,
+            FakeX {
+                root: 0x100,
+                atoms: atoms(),
+                props: props(),
+                error_props: vec![(0x201, 102)],
+                bad_seq_props: Vec::new(),
+            },
+        );
+        let windows = enumerate_x11_windows_at(&socket, 0, None, Duration::from_secs(5)).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, 0x202);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Same shape but a sequence mismatch on the title
+        // read: fatal to the whole enumeration, not a skip.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-x11enum-badseq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("X0");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = run_fake_x(
+            listener,
+            FakeX {
+                root: 0x100,
+                atoms: atoms(),
+                props: props(),
+                error_props: Vec::new(),
+                bad_seq_props: vec![(0x201, 102)],
+            },
+        );
+        let err = enumerate_x11_windows_at(&socket, 0, None, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("sequence"), "{err}");
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
