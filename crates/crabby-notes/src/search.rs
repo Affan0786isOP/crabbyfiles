@@ -786,6 +786,7 @@ impl SearchIndex {
                     word_count: meta.word_count,
                     reminder_at: meta.reminder_at,
                     reminder_done: meta.reminder_done,
+                    reminder_repeating: meta.reminder_repeating,
                 };
                 let field_ok = |f: &FieldFilter| f.matches(&ctx);
                 if !parsed.field_filters.iter().all(&field_ok)

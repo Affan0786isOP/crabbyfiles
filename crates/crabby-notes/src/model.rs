@@ -2354,7 +2354,7 @@ mod tests {
         // Civil conversion round-trips across the sane range.
         for at in [0, 86_400, jan31, MAX_REMINDER_AT] {
             let (y, m, d, secs) = civil_from_unix(at);
-            assert_eq!(unix_from_civil(y, m, d, secs), Some(at));
+            assert_eq!(unix_from_civil(y, m, u32::from(d), secs), Some(at));
         }
     }
 

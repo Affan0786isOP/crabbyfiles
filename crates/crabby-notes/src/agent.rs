@@ -251,7 +251,6 @@ impl AgentApi {
                 .take(MAX_RESULTS)
                 .filter_map(|hit| {
                     self.store.note(hit.note_id).map(|n| SearchHit {
-                        repeat: n.reminder.and_then(|r| r.repeat).map(|rep| rep.label()),
                         summary: self.summary(n),
                         snippet: hit.snippet,
                     })
@@ -1763,6 +1762,7 @@ impl AgentApi {
                     }
                     _ => "upcoming",
                 },
+                repeat: n.reminder.and_then(|r| r.repeat).map(|rep| rep.label()),
                 summary: self.summary(n),
             })
             .collect())
