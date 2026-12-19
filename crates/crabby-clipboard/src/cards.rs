@@ -523,6 +523,13 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 /// the calendar date (including leap years).
 pub fn parse_card_datetime(value: &str) -> Result<CardDateTime, String> {
     let v = value.trim();
+    // The fixed byte-index slicing below is only sound on
+    // ASCII: multibyte input of the right byte length would
+    // otherwise panic on a non-char-boundary slice before
+    // the digit check runs.
+    if !v.is_ascii() {
+        return Err("date-time must be YYYYMMDD or YYYYMMDDTHHMMSS[Z]".into());
+    }
     let digits = |s: &str| -> Result<i64, String> {
         if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
             return Err("date-time has non-digit fields".into());
@@ -550,7 +557,7 @@ pub fn parse_card_datetime(value: &str) -> Result<CardDateTime, String> {
         Some(b) => (b, true),
         None => (v, false),
     };
-    if body.len() != 15 || !body.is_char_boundary(8) || &body[8..9] != "T" {
+    if body.len() != 15 || &body[8..9] != "T" {
         return Err("date-time must be YYYYMMDD or YYYYMMDDTHHMMSS[Z]".into());
     }
     let year = digits(&body[0..4])?;
@@ -1026,6 +1033,26 @@ mod tests {
         let a = parse_card_datetime("20261220T150000Z").unwrap();
         let b = parse_card_datetime("20261221T150000Z").unwrap();
         assert_eq!(a.seconds_until(&b), 86_400);
+    }
+
+    #[test]
+    fn datetime_multibyte_input_errors_not_panics() {
+        // 8-byte and 15-byte values whose multibyte chars
+        // straddle the fixed slice boundaries: these used
+        // to panic on non-char-boundary slicing.
+        assert_eq!("aaaéaaa".len(), 8);
+        assert!(parse_card_datetime("aaaéaaa").is_err());
+        assert_eq!("20261220T150é0".len(), 15);
+        assert!(parse_card_datetime("20261220T150é0").is_err());
+        assert!(parse_card_datetime("20261220T150é0Z").is_err());
+        assert!(parse_card_datetime("éééé").is_err());
+        // Reachable paths: DTSTART/DTEND and RRULE UNTIL.
+        let bad_start = ICS.replace("DTSTART:20261220T150000Z", "DTSTART:aaaéaaa");
+        assert!(parse_icalendar(&bad_start).is_err());
+        let bad_end = ICS.replace("DTEND:20261220T163000Z", "DTEND:20261220T150é0Z");
+        assert!(parse_icalendar(&bad_end).is_err());
+        assert!(parse_rrule("FREQ=DAILY;UNTIL=aaaéaaa").is_err());
+        assert!(parse_rrule("FREQ=DAILY;UNTIL=20261220T150é0").is_err());
     }
 
     #[test]
