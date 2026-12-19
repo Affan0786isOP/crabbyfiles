@@ -199,7 +199,19 @@ refuse to launch, and `assoc decide` stays decision-only.
   refused, and removal unlinks only a real mapping symlink —
   never `c:`, never a regular file squatting on the letter,
   never the target directory. Proton compatdata mappings land
-  in `pfx/dosdevices`. Evidence is fixture prefixes only; no
+  in `pfx/dosdevices`. The same drive surface is also reachable
+  by managed registry id (`prefix drive <registry.txt> <id>
+  list|add <letter> <abs-target> [--execute]|remove <letter>
+  [--execute]`): the argument shape is validated strictly
+  before the registry file is read, a missing registry file is
+  refused and never created, corrupt registry lines are warned
+  about and skipped, and resolution refuses an unknown id or a
+  registered path that is a symlink, missing, or not a
+  directory, so mappings are never added to or removed from a
+  link target. Add/remove stay dry-run unless `--execute`, with
+  the same plan/executor refusals as the raw form, which is
+  unchanged (`prefix drive list|add|remove <prefix-dir> ...`).
+  Evidence is fixture prefixes only; no
   real Wine prefix drive has been remapped on this VM. Proton compatdata honestly has no
   init command — it initializes on first launch. Creation also
   has a guarded executor (`prefix create <base> <name>
