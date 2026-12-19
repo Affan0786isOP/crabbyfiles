@@ -205,6 +205,12 @@ enum Dialog {
     /// masked fields, wiped on submit/cancel/drop, verified
     /// through the same core as the headless path.
     Totp(totp_gui::TotpEntryForm),
+    /// In-window vault create/unlock (see `vault_gui`): masked
+    /// master-password fields; once unlocked the same dialog
+    /// shows entry summaries only (never secrets) plus the
+    /// add-entry fields and a Lock button. Dropping the form
+    /// (cancel/Escape/close) wipes its secret fields.
+    Vault(vault_gui::VaultForm),
 }
 
 struct App {
@@ -235,6 +241,26 @@ struct App {
     /// Last password from the generator card (in memory only,
     /// never persisted).
     generated_password: Option<String>,
+}
+
+/// Read only the sealed vault header from the state dir, if a
+/// vault file exists there. Asks for no password and decrypts
+/// nothing; used at startup and to refresh the vault page
+/// after a create/unlock re-seals the file.
+fn read_vault_header(
+    state_dir: Option<&std::path::Path>,
+) -> Option<Result<vault::VaultHeader, String>> {
+    state_dir.and_then(|dir| {
+        let path = dir.join("vault.crabvault");
+        if !path.exists() {
+            return None;
+        }
+        Some(
+            vault::load_sealed(&path)
+                .and_then(|bytes| vault::parse_header(&bytes))
+                .map_err(|e| e.to_string()),
+        )
+    })
 }
 
 impl App {
@@ -268,17 +294,7 @@ impl App {
             &report.hostname,
             "session audit started; agent scopes deny-by-default unless granted",
         );
-        let vault_header = state_dir.as_ref().and_then(|dir| {
-            let path = dir.join("vault.crabvault");
-            if !path.exists() {
-                return None;
-            }
-            Some(
-                vault::load_sealed(&path)
-                    .and_then(|bytes| vault::parse_header(&bytes))
-                    .map_err(|e| e.to_string()),
-            )
-        });
+        let vault_header = read_vault_header(state_dir.as_deref());
         Self {
             theme,
             locale: Locale::from_env(),
@@ -483,6 +499,69 @@ impl App {
             self.dialog = None;
         }
     }
+    /// Submit the open vault create/unlock form. Unlike TOTP,
+    /// success keeps the dialog open: it becomes the unlocked
+    /// panel (entry summaries, add-entry fields, Lock). The
+    /// audit entry carries only a fixed action and the form's
+    /// fixed label — never a password, secret, or entry title.
+    /// The page header is refreshed after a create (and after
+    /// an unlock, which may have re-sealed with upgraded KDF
+    /// parameters) so the vault card reflects the file on disk.
+    fn submit_vault_form(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let mode = form.mode();
+        let message = form.submit(self.state_dir.as_deref(), now_unix());
+        self.audit.append_local(
+            match mode {
+                vault_gui::VaultFormMode::Create => "security.vault.create",
+                vault_gui::VaultFormMode::Unlock => "security.vault.unlock",
+            },
+            "vault",
+            message.audit_label(),
+        );
+        self.persist();
+        self.status = vault_message_text(&message);
+        if message.is_success() {
+            self.vault_header = read_vault_header(self.state_dir.as_deref());
+        }
+    }
+    /// Add one entry from the unlocked panel. Success keeps
+    /// the panel open with the refreshed summaries; the audit
+    /// entry names only the new entry id and a fixed label.
+    fn add_vault_entry(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let message = form.add_entry(self.state_dir.as_deref(), now_unix());
+        let target = match &message {
+            vault_gui::VaultFormMessage::Added(id) => format!("entry {id}"),
+            _ => "vault".into(),
+        };
+        self.audit
+            .append_local("security.vault.add", &target, message.audit_label());
+        self.persist();
+        self.status = vault_message_text(&message);
+        if message.is_success() {
+            self.vault_header = read_vault_header(self.state_dir.as_deref());
+        }
+    }
+    /// Lock the open vault and close its dialog. Dropping the
+    /// form wipes its secret fields; the header refresh makes
+    /// the vault card show the sealed file as locked again.
+    fn lock_vault(&mut self) {
+        let Some(Dialog::Vault(form)) = &mut self.dialog else {
+            return;
+        };
+        let message = form.lock();
+        self.audit
+            .append_local("security.vault.lock", "vault", message.audit_label());
+        self.persist();
+        self.status = vault_message_text(&message);
+        self.dialog = None;
+        self.vault_header = read_vault_header(self.state_dir.as_deref());
+    }
     fn confirm_dialog(&mut self) {
         if let Some(Dialog::ConfirmGrant(scope)) = self.dialog.take() {
             match self.policy.set_granted(scope, true) {
@@ -532,6 +611,41 @@ fn totp_message_text(message: &totp_gui::TotpFormMessage) -> String {
             "No private state directory is available, so the vault cannot be opened here.".into()
         }
         M::Failed(e) => format!("TOTP refused: {e}"),
+    }
+}
+
+/// Display text for a vault form outcome. Detail text stays
+/// English like the probe evidence (see `i18n`); it never
+/// contains a password, an entry secret, or an entry title.
+fn vault_message_text(message: &vault_gui::VaultFormMessage) -> String {
+    use vault_gui::VaultFormMessage as M;
+    match message {
+        M::Created => {
+            "Vault created and unlocked. Only entry summaries are shown; secrets stay sealed."
+                .into()
+        }
+        M::Unlocked(count) => format!(
+            "Vault unlocked. {} stored; only summaries are shown, never secrets.",
+            if *count == 1 {
+                "1 entry".to_string()
+            } else {
+                format!("{count} entries")
+            }
+        ),
+        M::Added(id) => format!("Entry {id} added and sealed. Its secret is not shown."),
+        M::Locked => "Vault locked.".into(),
+        M::PasswordRequired => "Enter the master password.".into(),
+        M::PasswordTooShort => "That master password is too short; use a longer passphrase.".into(),
+        M::PasswordMismatch => "The two master passwords do not match.".into(),
+        M::TitleRequired => "Enter a title for the new entry.".into(),
+        M::SecretRequired => "Enter the secret for the new entry.".into(),
+        M::NoStateDir => {
+            "No private state directory is available, so the vault cannot be opened here.".into()
+        }
+        M::AlreadyExists => {
+            "A vault already exists here; unlock it instead of creating over it.".into()
+        }
+        M::Failed(e) => format!("Vault refused: {e}"),
     }
 }
 
@@ -942,6 +1056,56 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
                     },
                 )),
             );
+            app.a11y.sync_hits(&app.hits);
+            return;
+        }
+        if let Some(Dialog::Vault(form)) = &app.dialog {
+            let d = vault_dialog_rect(form, w, h);
+            for (field, rect) in vault_field_rects(form, d) {
+                let id = match field {
+                    vault_gui::VaultFormField::Password => "vault:password",
+                    vault_gui::VaultFormField::Confirm => "vault:confirm",
+                    vault_gui::VaultFormField::Title => "vault:title",
+                    vault_gui::VaultFormField::Username => "vault:username",
+                    vault_gui::VaultFormField::Secret => "vault:secret",
+                };
+                // Label only: field values (above all the
+                // password and secret) never enter the
+                // accessibility tree.
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(vault_field_label(app.locale, field))
+                        .role(Role::TextField)
+                        .selected(form.focus() == field),
+                );
+            }
+            let (cancel, confirm) = buttons_for(d);
+            if form.is_unlocked() {
+                app.hits.push_semantic(
+                    vault_close_rect(d),
+                    "vault:close",
+                    HitMeta::button("Close vault panel"),
+                );
+                app.hits
+                    .push_semantic(cancel, "vault:lock", HitMeta::button("Lock vault"));
+                app.hits
+                    .push_semantic(confirm, "vault:add", HitMeta::button("Add entry"));
+            } else {
+                app.hits.push_semantic(
+                    cancel,
+                    "dialog:cancel",
+                    HitMeta::button(tr(app.locale, "totp.cancel")),
+                );
+                app.hits.push_semantic(
+                    confirm,
+                    "dialog:confirm",
+                    HitMeta::button(match form.mode() {
+                        vault_gui::VaultFormMode::Create => "Create vault",
+                        vault_gui::VaultFormMode::Unlock => "Unlock vault",
+                    }),
+                );
+            }
             app.a11y.sync_hits(&app.hits);
             return;
         }
@@ -1940,6 +2104,82 @@ fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::Tot
         .collect()
 }
 
+/// Vault dialog geometry, mirroring the TOTP dialog: locked
+/// create/unlock forms are as tall as their fields need; the
+/// unlocked panel is taller and wider to fit the entry
+/// summaries above the add-entry fields.
+fn vault_dialog_rect(form: &vault_gui::VaultForm, w: f32, h: f32) -> Rect {
+    if form.is_unlocked() {
+        let height = 664.0_f32.min(h - 32.0);
+        return Rect::new(w / 2.0 - 300.0, h / 2.0 - height / 2.0, 600.0, height);
+    }
+    let height = match form.mode() {
+        vault_gui::VaultFormMode::Create => 396.0,
+        vault_gui::VaultFormMode::Unlock => 318.0,
+    };
+    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+}
+
+fn vault_field_rects(
+    form: &vault_gui::VaultForm,
+    d: Rect,
+) -> Vec<(vault_gui::VaultFormField, Rect)> {
+    use vault_gui::VaultFormField as F;
+    if form.is_unlocked() {
+        // Below the summaries list (see draw_vault_dialog).
+        return [F::Title, F::Username, F::Secret]
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                (
+                    *field,
+                    Rect::new(
+                        d.x() + 28.0,
+                        d.y() + 342.0 + i as f32 * 66.0,
+                        d.width() - 56.0,
+                        42.0,
+                    ),
+                )
+            })
+            .collect();
+    }
+    let fields: &[F] = match form.mode() {
+        vault_gui::VaultFormMode::Create => &[F::Password, F::Confirm],
+        vault_gui::VaultFormMode::Unlock => &[F::Password],
+    };
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            (
+                *field,
+                Rect::new(
+                    d.x() + 28.0,
+                    d.y() + 144.0 + i as f32 * 78.0,
+                    d.width() - 56.0,
+                    42.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Third button slot on the unlocked panel (Close), opposite
+/// the Lock / Add entry pair from `buttons_for`.
+fn vault_close_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 28.0, d.bottom() - 64.0, 132.0, 42.0)
+}
+
+fn vault_field_label(locale: Locale, field: vault_gui::VaultFormField) -> &'static str {
+    match field {
+        vault_gui::VaultFormField::Password => tr(locale, "totp.master_password"),
+        vault_gui::VaultFormField::Confirm => "Confirm master password",
+        vault_gui::VaultFormField::Title => "Entry title",
+        vault_gui::VaultFormField::Username => "Username",
+        vault_gui::VaultFormField::Secret => "Secret",
+    }
+}
+
 // ---------- vault & sign-in page ----------
 
 struct VaultLayout {
@@ -2029,10 +2269,15 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         18.0,
         t.text,
     );
-    let (pill_label, pill_color) = match &app.vault_header {
-        Some(Ok(_)) => ("Locked", AMBER),
-        Some(Err(_)) => ("Unreadable file", RED),
-        None => ("No vault yet", GREY),
+    let vault_open = matches!(&app.dialog, Some(Dialog::Vault(form)) if form.is_unlocked());
+    let (pill_label, pill_color) = if vault_open {
+        ("Unlocked", GREEN)
+    } else {
+        match &app.vault_header {
+            Some(Ok(_)) => ("Locked", AMBER),
+            Some(Err(_)) => ("Unreadable file", RED),
+            None => ("No vault yet", GREY),
+        }
     };
     pill(
         text,
@@ -2044,7 +2289,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     let body = match &app.vault_header {
         Some(Ok(header)) => format!(
-            "A sealed vault file exists in the Security Center state folder ({}). It stays locked: this page read only the header, asked for no password and decrypted nothing. Key derivation: {}.{}",
+            "A sealed vault file exists in the Security Center state folder ({}). Unlock it here to see entry summaries and add entries; secrets are never revealed or exported in this window. Key derivation: {}.{}",
             human_bytes(header.file_len as u64),
             header.kdf_label(),
             if header.needs_rehash() {
@@ -2056,7 +2301,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         Some(Err(e)) => format!(
             "A vault file exists but its header could not be read ({e}). It was left untouched; investigate before creating a new vault over it."
         ),
-        None => "No vault file exists yet. When created, entries (logins, secure notes, TOTP secrets, passkey references) are encrypted at rest and unlocked with one master password. There is no plaintext export and no recovery backdoor: lose the master password and the vault stays sealed.".to_string(),
+        None => "No vault file exists yet. Create one here: entries (logins, secure notes, TOTP secrets, passkey references) are encrypted at rest and unlocked with one master password. There is no plaintext export and no recovery backdoor: lose the master password and the vault stays sealed.".to_string(),
     };
     for (i, line) in text
         .wrap(&body, 13.0, card.width() - 96.0, 3)
@@ -2075,7 +2320,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(
-            "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  auto-lock 5 min",
+            "ChaCha20-Poly1305 AEAD  ·  Argon2id, 19 MiB / t=2 / p=1  ·  128-bit salt  ·  fresh nonce per save  ·  locks on close (idle auto-lock not wired yet)",
             12.5,
             card.width() - 48.0,
         ),
@@ -2084,12 +2329,24 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         12.5,
         t.text_faint,
     );
-    button(app, text, p, vl.create_btn, "Create vault", true, true);
-    button(app, text, p, vl.unlock_btn, "Unlock vault", false, true);
+    // Emphasise the action that matches the file on disk; both
+    // stay enabled so the form itself can refuse honestly
+    // (already-exists / no-vault) instead of a dead button.
+    let has_vault = matches!(app.vault_header, Some(Ok(_)));
+    button(
+        app,
+        text,
+        p,
+        vl.create_btn,
+        "Create vault",
+        !has_vault,
+        true,
+    );
+    button(app, text, p, vl.unlock_btn, "Unlock vault", has_vault, true);
     text.draw(
         p,
         &text.fit(
-            "Vault browsing is not wired yet; TOTP entry below is.",
+            "Summaries only once unlocked; no secret reveal or export.",
             12.5,
             card.right() - 24.0 - (vl.unlock_btn.right() + 20.0),
         ),
@@ -2421,9 +2678,214 @@ fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     button(app, text, p, confirm, title, true, true);
 }
 
+/// Vault dialog: masked master-password fields for create /
+/// unlock; once unlocked, entry summaries (id, kind, title,
+/// username — never secrets) above masked add-entry fields,
+/// with Lock and Close. No secret reveal, export, edit, or
+/// delete is offered here.
+fn draw_vault_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(Dialog::Vault(form)) = &app.dialog else {
+        return;
+    };
+    let t = &app.theme;
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let d = vault_dialog_rect(form, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(d, 16.0, t.dialog_surface());
+    p.border(d, 16.0, 1.0, t.border);
+    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    let unlocked = form.is_unlocked();
+    let title = if unlocked {
+        "Vault unlocked"
+    } else {
+        match form.mode() {
+            vault_gui::VaultFormMode::Create => "Create vault",
+            vault_gui::VaultFormMode::Unlock => "Unlock vault",
+        }
+    };
+    text.draw(p, title, d.x() + 76.0, d.y() + 51.0, 19.0, t.text);
+    let intro = if unlocked {
+        "Summaries only: id, kind, title and username. Secrets are never revealed or exported here, and entries cannot be edited or deleted in this window yet."
+    } else {
+        match form.mode() {
+            vault_gui::VaultFormMode::Create => {
+                "Choose a master password and confirm it. There is no recovery backdoor: lose it and the vault stays sealed. The password fields are cleared after every attempt."
+            }
+            vault_gui::VaultFormMode::Unlock => {
+                "Enter the master password to unlock. You will see entry summaries only; secrets are never shown. The password field is cleared after every attempt."
+            }
+        }
+    };
+    for (i, line) in text
+        .wrap(intro, 13.0, d.width() - 56.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 28.0,
+            d.y() + 88.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    if unlocked {
+        text.draw(
+            p,
+            "ENTRIES (SUMMARIES ONLY)",
+            d.x() + 28.0,
+            d.y() + 140.0,
+            11.5,
+            t.text_faint,
+        );
+        let entries = form.entries();
+        if entries.is_empty() {
+            text.draw(
+                p,
+                "No entries yet. Add the first one below.",
+                d.x() + 28.0,
+                d.y() + 164.0,
+                13.0,
+                t.text_muted,
+            );
+        } else {
+            // At most six rows fit above the add-entry fields;
+            // beyond that, five rows plus a counted remainder
+            // line, so nothing is silently dropped.
+            let shown = if entries.len() > 6 { 5 } else { entries.len() };
+            for (i, entry) in entries.iter().take(shown).enumerate() {
+                let row = if entry.username.is_empty() {
+                    format!("#{} · {} · {}", entry.id, entry.kind, entry.title)
+                } else {
+                    format!(
+                        "#{} · {} · {} · {}",
+                        entry.id, entry.kind, entry.title, entry.username
+                    )
+                };
+                text.draw(
+                    p,
+                    &text.fit(&row, 13.0, d.width() - 56.0),
+                    d.x() + 28.0,
+                    d.y() + 164.0 + i as f32 * 24.0,
+                    13.0,
+                    t.text,
+                );
+            }
+            if entries.len() > shown {
+                text.draw(
+                    p,
+                    &format!(
+                        "…and {} more (summaries beyond the first five are not shown here)",
+                        entries.len() - shown
+                    ),
+                    d.x() + 28.0,
+                    d.y() + 164.0 + shown as f32 * 24.0,
+                    12.5,
+                    t.text_faint,
+                );
+            }
+        }
+        text.draw(
+            p,
+            "ADD ENTRY",
+            d.x() + 28.0,
+            d.y() + 318.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    for (field, rect) in vault_field_rects(form, d) {
+        let (value, placeholder) = match field {
+            vault_gui::VaultFormField::Password => (form.masked_password(), ""),
+            vault_gui::VaultFormField::Confirm => (form.masked_confirm(), ""),
+            vault_gui::VaultFormField::Title => (form.title().to_string(), "Entry title"),
+            vault_gui::VaultFormField::Username => {
+                (form.username().to_string(), "Username (optional)")
+            }
+            vault_gui::VaultFormField::Secret => (form.masked_secret(), ""),
+        };
+        text.draw(
+            p,
+            vault_field_label(app.locale, field),
+            rect.x(),
+            rect.y() - 8.0,
+            12.5,
+            t.text_muted,
+        );
+        p.rounded_rect(rect, 10.0, t.control);
+        let focused = form.focus() == field;
+        p.border(
+            rect,
+            10.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { accent } else { t.border },
+        );
+        let (shown, color) = if value.is_empty() {
+            (placeholder.to_string(), t.text_faint)
+        } else {
+            (value, t.text)
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 15.0, rect.width() - 32.0),
+            rect.x() + 16.0,
+            rect.center().y + 5.5,
+            15.0,
+            color,
+        );
+    }
+    if let Some(message) = form.message() {
+        let color = if message.is_success() { GREEN } else { RED };
+        for (i, line) in text
+            .wrap(&vault_message_text(message), 12.5, d.width() - 56.0, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                d.x() + 28.0,
+                d.bottom() - 92.0 + i as f32 * 18.0,
+                12.5,
+                color,
+            );
+        }
+    }
+    let (cancel, confirm) = buttons_for(d);
+    if unlocked {
+        button(app, text, p, vault_close_rect(d), "Close", false, true);
+        button(app, text, p, cancel, "Lock vault", false, true);
+        button(app, text, p, confirm, "Add entry", true, true);
+    } else {
+        button(
+            app,
+            text,
+            p,
+            cancel,
+            tr(app.locale, "totp.cancel"),
+            false,
+            true,
+        );
+        button(app, text, p, confirm, title, true, true);
+    }
+}
+
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     if matches!(app.dialog, Some(Dialog::Totp(_))) {
         draw_totp_dialog(app, text, p, w, h);
+        return;
+    }
+    if matches!(app.dialog, Some(Dialog::Vault(_))) {
+        draw_vault_dialog(app, text, p, w, h);
         return;
     }
     let t = &app.theme;
@@ -2451,6 +2913,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             "Grant scope",
         ),
         Some(Dialog::Totp(_)) => return, // drawn by draw_totp_dialog
+        Some(Dialog::Vault(_)) => return, // drawn by draw_vault_dialog
         None => return,
     };
     icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
@@ -2501,6 +2964,39 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     if rect.contains(pt) {
                         if let Some(Dialog::Totp(form)) = &mut app.dialog {
                             form.set_focus(field);
+                        }
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(Dialog::Vault(form)) = &app.dialog {
+            let d = vault_dialog_rect(form, w, h);
+            let unlocked = form.is_unlocked();
+            let (cancel, confirm) = buttons_for(d);
+            if confirm.contains(pt) {
+                if unlocked {
+                    app.add_vault_entry();
+                } else {
+                    app.submit_vault_form();
+                }
+            } else if cancel.contains(pt) {
+                if unlocked {
+                    app.lock_vault();
+                } else {
+                    // Dropping the form wipes its secret fields.
+                    app.dialog = None;
+                }
+            } else if (unlocked && vault_close_rect(d).contains(pt)) || !d.contains(pt) {
+                // Close/Escape/outside: dropping the form wipes
+                // its secret fields and ends the unlocked panel.
+                app.dialog = None;
+            } else {
+                for (field, rect) in vault_field_rects(form, d) {
+                    if rect.contains(pt) {
+                        if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                            form.focus_field(field);
                         }
                         break;
                     }
@@ -2640,11 +3136,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                         });
                     }
                 }
-            } else if vl.create_btn.contains(pt) || vl.unlock_btn.contains(pt) {
-                app.dialog = Some(Dialog::Info {
-                    title: "Vault browsing not wired yet".into(),
-                    body: "The encrypted vault format and model are implemented and tested (ChaCha20-Poly1305, Argon2id at 19 MiB/t=2/p=1 with legacy PBKDF2 vaults migrating on unlock, fresh salt and nonce, auto-lock, health checks). Creating a vault or browsing its entries from this window is not offered yet rather than simulated; the TOTP enroll/verify entry below does unlock the vault, only to read the one entry it checks.".into(),
-                });
+            } else if vl.create_btn.contains(pt) {
+                app.dialog = Some(Dialog::Vault(vault_gui::VaultForm::new(
+                    vault_gui::VaultFormMode::Create,
+                )));
+            } else if vl.unlock_btn.contains(pt) {
+                app.dialog = Some(Dialog::Vault(vault_gui::VaultForm::new(
+                    vault_gui::VaultFormMode::Unlock,
+                )));
             } else if vl.totp_enroll_btn.contains(pt) {
                 app.dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
                     totp_gui::TotpFormMode::Enroll,
@@ -3036,6 +3535,47 @@ fn main() {
                         Key::Char(c) if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
                             if let Some(Dialog::Totp(form)) = &mut app.dialog {
                                 form.push_char(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if matches!(app.dialog, Some(Dialog::Vault(_))) {
+                    // Vault dialog owns the keyboard while open,
+                    // same contract as TOTP: typing goes to the
+                    // focused field, Tab cycles fields, Enter
+                    // submits (or adds an entry once unlocked),
+                    // Escape closes and wipes.
+                    match key {
+                        Key::Escape => app.dialog = None,
+                        Key::Enter => {
+                            let unlocked = matches!(
+                                &app.dialog,
+                                Some(Dialog::Vault(form)) if form.is_unlocked()
+                            );
+                            if unlocked {
+                                app.add_vault_entry();
+                            } else {
+                                app.submit_vault_form();
+                            }
+                        }
+                        Key::Tab => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.focus_next();
+                            }
+                        }
+                        Key::Backspace => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.backspace();
+                            }
+                        }
+                        Key::Space => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.type_char(' ');
+                            }
+                        }
+                        Key::Char(c) if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                            if let Some(Dialog::Vault(form)) = &mut app.dialog {
+                                form.type_char(c);
                             }
                         }
                         _ => {}
