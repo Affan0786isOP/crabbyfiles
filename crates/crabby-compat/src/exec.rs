@@ -307,8 +307,21 @@ fn is_executable_file(p: &Path) -> bool {
 
 /// Probe one binary name in `path_dirs`. Pure filesystem check:
 /// an existing-but-not-executable file does not count.
+///
+/// Empty and relative PATH segments are skipped, never searched:
+/// an empty segment means "current directory" in PATH semantics
+/// and a relative segment resolves against whatever cwd the
+/// caller happens to have, so either would let a planted
+/// `./wine` in an untrusted directory be probed (and later
+/// executed) as the system tool. `searched` reports only the
+/// absolute dirs actually searched.
 pub fn probe_tool(kind: ToolKind, name: &str, path_dirs: &[PathBuf]) -> ToolProbe {
-    let found = path_dirs
+    let searched: Vec<PathBuf> = path_dirs
+        .iter()
+        .filter(|d| d.is_absolute())
+        .cloned()
+        .collect();
+    let found = searched
         .iter()
         .map(|d| d.join(name))
         .find(|cand| is_executable_file(cand));
@@ -319,7 +332,7 @@ pub fn probe_tool(kind: ToolKind, name: &str, path_dirs: &[PathBuf]) -> ToolProb
         kind,
         name: name.to_string(),
         path: found,
-        searched: path_dirs.to_vec(),
+        searched,
         version_argv,
     }
 }
@@ -493,8 +506,37 @@ pub fn decide_route(
                 Route::Unavailable
             }
         }
-        Sniffed::Elf { arch, .. } => {
-            if *arch == host_arch {
+        Sniffed::Elf {
+            arch,
+            bits,
+            little_endian,
+        } => {
+            // e_machine alone does not make a runnable binary:
+            // EI_CLASS and endianness must agree with the arch
+            // (a 32-bit or big-endian "x86_64" ELF, a 32-bit
+            // "aarch64", ... is not native-runnable and the
+            // qemu-<arch> user binary would not run it either).
+            // The known arches here are all little-endian in
+            // their standard ABI; anything else is refused
+            // rather than guessed at.
+            let expected_bits = match arch {
+                ElfArch::X86 | ElfArch::Arm => Some(32),
+                ElfArch::X86_64 | ElfArch::Arm64 | ElfArch::RiscV64 => Some(64),
+                ElfArch::Unknown(_) => None,
+            };
+            let inconsistent =
+                expected_bits.is_some_and(|expected| *bits != expected || !little_endian);
+            if inconsistent {
+                reasons.push(format!(
+                    "ELF e_machine {} with EI_CLASS {bits}-bit, {}-endian \
+                     is inconsistent with that arch's ABI (expected \
+                     {}-bit little-endian); refusing to guess",
+                    arch.label(),
+                    if *little_endian { "little" } else { "big" },
+                    expected_bits.unwrap_or(0)
+                ));
+                Route::Reject
+            } else if *arch == host_arch {
                 reasons.push(format!(
                     "ELF arch matches host ({}): run natively",
                     host_arch.label()
@@ -649,15 +691,33 @@ fn plan_env_key_allowed(key: &str) -> bool {
         "XAUTHORITY",
         "DBUS_SESSION_BUS_ADDRESS",
         "SSH_AUTH_SOCK",
+        // Driver/interpreter/toolkit loader substitution, same
+        // families the launch builder denies for profile env —
+        // a hand-built plan gets no wider door.
+        "VK_ICD_FILENAMES",
+        "VK_LAYER_PATH",
+        "LIBGL_DRIVERS_PATH",
+        "GCONV_PATH",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PERL5OPT",
+        "NODE_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "QT_PLUGIN_PATH",
+        "GTK_PATH",
     ];
-    !key.is_empty()
-        && key.len() <= 128
-        && key
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    const DENIED_PREFIXES: &[&str] = &[
+        "LD_", "DYLD_", "VK_", "PYTHON", "PERL", "NODE_", "RUBY", "QT_", "GTK_", "LIBGL_", "GCONV",
+    ];
+    let mut chars = key.chars();
+    key.len() <= 128
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && !DENIED.contains(&key)
-        && !key.starts_with("LD_")
-        && !key.starts_with("DYLD_")
+        && !DENIED_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
 fn validate_abs_no_parent(label: &str, path: &Path) -> Result<(), ExecError> {
@@ -1142,37 +1202,70 @@ impl ExecOutcome {
     }
 }
 
-/// Inherited env keys stripped before spawn, so an ambient
-/// `LD_PRELOAD` in Crabby's own environment cannot ride into a
-/// Wine/QEMU child. Plan env is applied on top.
+/// Whether an inherited env key may ride into a child. This is
+/// an *allowlist* of session keys a Wine/QEMU/native child
+/// legitimately needs — identity, display, locale, XDG dirs.
+/// Everything else is dropped, which by construction excludes
+/// credentials (`SSH_AUTH_SOCK`, `XAUTHORITY`, `*_TOKEN`,
+/// `*_API_KEY`, `*_SECRET`, the D-Bus session address), loader
+/// keys (`LD_*`/`DYLD_*`, `VK_*`), and interpreter hooks
+/// (`PYTHON*`, `NODE_OPTIONS`, ...) that an ambient environment
+/// might carry, without having to enumerate them. Plan env is
+/// applied on top of what survives.
+fn inherited_env_key_allowed(key: &str) -> bool {
+    matches!(
+        key,
+        "HOME"
+            | "PATH"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
+            | "XDG_RUNTIME_DIR"
+            | "XDG_SESSION_TYPE"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
+            | "LANG"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "TERM"
+            | "TMPDIR"
+    ) || key.starts_with("LC_")
+}
+
 fn inherited_env_filtered() -> Vec<(String, String)> {
     std::env::vars_os()
         .filter_map(|(k, v)| {
             let k = k.to_string_lossy().into_owned();
-            if k.starts_with("LD_")
-                || k.starts_with("DYLD_")
-                || matches!(
-                    k.as_str(),
-                    "WINELOADER" | "WINESERVER" | "WINEDLLPATH" | "WINEPATH"
-                )
-            {
-                None
-            } else {
+            if inherited_env_key_allowed(&k) {
                 Some((k, v.to_string_lossy().into_owned()))
+            } else {
+                None
             }
         })
         .collect()
 }
 
-/// Reader threads forward chunks over a channel instead of
-/// returning at EOF: a daemonized grandchild (wineserver is the
-/// canonical case) can hold the pipe open long after the direct
-/// child exits, and joining on EOF would hang the harness on a
-/// process it no longer owns. The collector caps what it keeps
-/// and drains/discards the rest so the child never blocks on a
-/// full pipe.
+/// Chunks buffered between a reader thread and the collector.
+/// Bounded so a flooding child cannot make the harness buffer
+/// unbounded output in the channel while the collector is
+/// between drains: at most this many 8 KiB chunks per stream are
+/// ever in flight, the reader blocks (applying pipe backpressure
+/// to the child) when the channel is full, and the collector
+/// drains/discards past its capture cap.
+const READER_CHANNEL_CHUNKS: usize = 16;
+
+/// Reader threads forward chunks over a bounded channel instead
+/// of returning at EOF: a daemonized grandchild (wineserver is
+/// the canonical case) can hold the pipe open long after the
+/// direct child exits, and joining on EOF would hang the harness
+/// on a process it no longer owns. The collector caps what it
+/// keeps and drains/discards the rest so the child never blocks
+/// on a full pipe while it runs; after the grace drain the
+/// receiver is dropped, the reader's next send fails, and the
+/// thread exits instead of buffering for a dead collector.
 fn spawn_reader(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(READER_CHANNEL_CHUNKS);
     std::thread::spawn(move || {
         if let Some(mut pipe) = pipe {
             let mut buf = [0u8; 8192];
@@ -1218,8 +1311,16 @@ impl Capture {
         }
     }
     fn drain(&mut self, rx: &std::sync::mpsc::Receiver<Vec<u8>>) {
-        while let Ok(chunk) = rx.try_recv() {
-            self.absorb(&chunk);
+        // Bounded per call: a child flooding faster than the
+        // collector drains must not starve the timeout check in
+        // the wait loop. Excess stays in the bounded channel /
+        // pipe (backpressure), never in unbounded memory, and is
+        // discarded by later drains once past the capture cap.
+        for _ in 0..(READER_CHANNEL_CHUNKS * 4) {
+            match rx.try_recv() {
+                Ok(chunk) => self.absorb(&chunk),
+                Err(_) => break,
+            }
         }
     }
     /// After the child exits, collect whatever is still in flight
@@ -1857,5 +1958,178 @@ mod tests {
             plan_wine_launch(&launch, None, false),
             Err(ExecError::Blocked(_))
         ));
+    }
+
+    #[test]
+    fn inherited_env_is_an_allowlist() {
+        for key in [
+            "HOME",
+            "PATH",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XDG_SESSION_TYPE",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TERM",
+            "TMPDIR",
+        ] {
+            assert!(inherited_env_key_allowed(key), "{key} should be inherited");
+        }
+        for key in [
+            "SSH_AUTH_SOCK",
+            "XAUTHORITY",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "GITHUB_TOKEN",
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "VK_ICD_FILENAMES",
+            "VK_LAYER_PATH",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "NODE_OPTIONS",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "WINELOADER",
+            "RANDOM_AMBIENT_KEY",
+        ] {
+            assert!(!inherited_env_key_allowed(key), "{key} must be dropped");
+        }
+        // The live filter agrees: nothing outside the allowlist.
+        assert!(inherited_env_filtered()
+            .iter()
+            .all(|(k, _)| inherited_env_key_allowed(k)));
+    }
+
+    #[test]
+    fn probe_tool_skips_empty_and_relative_path_segments() {
+        // Only empty/relative segments: nothing is searched, so a
+        // planted ./wine can never be probed as the system tool.
+        let probe = probe_tool(
+            ToolKind::Wine,
+            "wine",
+            &[PathBuf::new(), PathBuf::from("."), PathBuf::from("bin")],
+        );
+        assert!(probe.path.is_none());
+        assert!(probe.searched.is_empty(), "{:?}", probe.searched);
+
+        // Relative segments before a real absolute dir are skipped,
+        // not searched; the absolute dir still finds the tool.
+        #[cfg(unix)]
+        {
+            let dir = fixture_dir("exec-probe-relative");
+            make_exe(&dir.join("wine"), "#!/bin/sh\nexit 0\n");
+            let probe = probe_tool(
+                ToolKind::Wine,
+                "wine",
+                &[PathBuf::new(), PathBuf::from("relative"), dir.clone()],
+            );
+            assert_eq!(probe.path.as_deref(), Some(dir.join("wine").as_path()));
+            assert_eq!(probe.searched, vec![dir.clone()]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn elf_class_and_endianness_must_match_arch() {
+        let empty = probe_tools(&[]);
+        let route = |arch, bits, little, host| {
+            decide_route(
+                Sniffed::Elf {
+                    arch,
+                    bits,
+                    little_endian: little,
+                },
+                &[],
+                &empty,
+                host,
+            )
+            .route
+        };
+        // Consistent headers route as before.
+        assert_eq!(
+            route(ElfArch::X86_64, 64, true, ElfArch::X86_64),
+            Route::Native
+        );
+        assert_eq!(route(ElfArch::X86, 32, true, ElfArch::X86), Route::Native);
+        assert_eq!(
+            route(ElfArch::Arm64, 64, true, ElfArch::Arm64),
+            Route::Native
+        );
+        // e_machine matches the host but EI_CLASS/endianness do
+        // not: never native, never guessed at.
+        assert_eq!(
+            route(ElfArch::X86_64, 32, true, ElfArch::X86_64),
+            Route::Reject
+        );
+        assert_eq!(
+            route(ElfArch::X86_64, 64, false, ElfArch::X86_64),
+            Route::Reject
+        );
+        assert_eq!(
+            route(ElfArch::Arm64, 32, true, ElfArch::Arm64),
+            Route::Reject
+        );
+        assert_eq!(route(ElfArch::X86, 64, true, ElfArch::X86), Route::Reject);
+        // Inconsistent foreign ELF is rejected, not sent to qemu.
+        assert_eq!(
+            route(ElfArch::Arm64, 64, false, ElfArch::X86_64),
+            Route::Reject
+        );
+        assert_eq!(
+            route(ElfArch::RiscV64, 32, true, ElfArch::X86_64),
+            Route::Reject
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flooding_child_is_drained_and_discarded_past_cap() {
+        // Far more output than the bounded reader channel holds:
+        // the collector must keep draining/discarding so the child
+        // finishes instead of deadlocking on a full pipe/channel,
+        // while keeping only the capture cap.
+        let dir = fixture_dir("exec-flood");
+        let loud = dir.join("loud");
+        make_exe(
+            &loud,
+            "#!/bin/sh\ni=0; while [ $i -lt 50000 ]; do echo 0123456789; i=$((i+1)); done\n",
+        );
+        let mut cmd = plan_native_launch(loud, &[], None, Some(Duration::from_secs(20))).unwrap();
+        cmd.capture_cap_bytes = 1024;
+        // ETXTBSY flake: a parallel test's fork can briefly hold
+        // the just-written fixture open. Retry the spawn only.
+        let mut out = execute(&cmd, ExecMode::Execute);
+        for _ in 0..40 {
+            match &out {
+                Err(ExecError::SpawnFailed(m)) if m.contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    out = execute(&cmd, ExecMode::Execute);
+                }
+                _ => break,
+            }
+        }
+        let out = out.unwrap();
+        match &out {
+            ExecOutcome::Completed {
+                exit_code,
+                stdout,
+                stdout_truncated,
+                ..
+            } => {
+                assert_eq!(*exit_code, Some(0));
+                assert_eq!(stdout.len(), 1024);
+                assert!(*stdout_truncated);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

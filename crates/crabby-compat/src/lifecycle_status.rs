@@ -13,6 +13,7 @@
 
 use crate::lifecycle::{observed_state, LifecycleState, PrefixLifecycle};
 use crate::prefix::{ManagedPrefix, PrefixHealth, PrefixInspection};
+use crate::textfmt::esc_display;
 
 /// Assessed status of one managed prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,14 +202,21 @@ pub fn render(
 ) -> String {
     let recorded = status.recorded;
     let mut out = String::new();
-    out.push_str(&format!("id: {}\n", status.id));
-    out.push_str(&format!("name: {}\n", managed.name));
-    out.push_str(&format!("path: {}\n", managed.path.display()));
+    // Stored/observed strings are esc_display-escaped so a
+    // newline/ESC/bidi control in an id, name, path, runtime,
+    // health label, problem, or warning cannot forge extra
+    // lines (above all a fake `status: consistent`).
+    out.push_str(&format!("id: {}\n", esc_display(&status.id)));
+    out.push_str(&format!("name: {}\n", esc_display(&managed.name)));
+    out.push_str(&format!(
+        "path: {}\n",
+        esc_display(&managed.path.to_string_lossy())
+    ));
     out.push_str(&format!("kind: {}\n", managed.kind.label()));
     out.push_str(&format!("arch: {}\n", managed.arch.label()));
     out.push_str(&format!(
         "runtime: {}\n",
-        managed.runtime_id.as_deref().unwrap_or("none")
+        esc_display(managed.runtime_id.as_deref().unwrap_or("none"))
     ));
     out.push_str(&format!(
         "recorded: {}\n",
@@ -222,7 +230,7 @@ pub fn render(
             .unwrap_or_else(|| "none".into())
     ));
     out.push_str(&format!("observed: {}\n", status.observed.label()));
-    out.push_str(&format!("health: {}\n", status.health_label));
+    out.push_str(&format!("health: {}\n", esc_display(&status.health_label)));
     out.push_str(&format!(
         "can-launch: {}\n",
         yes_no(recorded.map(|s| s.can_launch()).unwrap_or(false))
@@ -236,10 +244,10 @@ pub fn render(
         yes_no(recorded.map(|s| s.can_initialize()).unwrap_or(false))
     ));
     for problem in &status.problems {
-        out.push_str(&format!("problem: {problem}\n"));
+        out.push_str(&format!("problem: {}\n", esc_display(problem)));
     }
     for warning in &status.warnings {
-        out.push_str(&format!("warning: {warning}\n"));
+        out.push_str(&format!("warning: {}\n", esc_display(warning)));
     }
     out.push_str("note: this status is read-only; consistent does not prove launch will succeed\n");
     out.push_str(if status.consistent() {
@@ -514,5 +522,34 @@ mod tests {
         assert!(text.contains("read-only"));
         assert!(text.contains("does not prove launch will succeed"));
         assert!(text.ends_with("status: consistent\n"));
+    }
+
+    #[test]
+    fn render_escapes_stored_text_cannot_forge_consistent() {
+        let evil = "evil\nstatus: consistent\u{1b}[2K\u{202e}\u{2028}status: consistent";
+        let mut managed = managed();
+        managed.id = evil.to_string();
+        managed.name = evil.to_string();
+        managed.path = PathBuf::from(format!("/tmp/{evil}"));
+        managed.runtime_id = Some(evil.to_string());
+        let status = LifecycleStatus {
+            id: evil.to_string(),
+            recorded: Some(LifecycleState::Ready),
+            updated_unix: Some(800),
+            observed: LifecycleState::Ready,
+            health_label: evil.to_string(),
+            problems: vec![evil.to_string()],
+            warnings: vec![evil.to_string()],
+        };
+        let text = render(&status, &managed, None);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains('\u{2028}'), "{text:?}");
+        assert!(
+            !text.lines().any(|line| line == "status: consistent"),
+            "forged consistent line: {text:?}"
+        );
+        assert!(text.contains("\\u{202e}"), "{text:?}");
+        assert!(text.ends_with("status: attention needed\n"), "{text:?}");
     }
 }
