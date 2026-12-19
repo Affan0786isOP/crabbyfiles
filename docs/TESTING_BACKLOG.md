@@ -2321,3 +2321,17 @@ app, the testing still owed before the app can be called done.
 - [ ] Slow-server cancel latency: single transfer/listing/
       connect cancel lands only when the server answers or
       the core timeout fires, by design
+
+## Explorer storage/links/organize/duplicates (2026-12-19, chief lane next11)
+- [ ] Real-volume proof: storage analyzer on a large real tree
+      (progress/cancel latency, hard-link/sparse accounting vs
+      `du`), snapshot growth across days, stale thresholds
+- [ ] Real-Windows/macOS proof: link creation (file/dir
+      symlink kinds, Developer Mode), hard links across
+      volumes, repoint replace semantics, organize moves
+      across volumes, duplicate trash via OS Recycle Bin/Trash
+- [ ] Screen-reader proof: storage/links dialog rows, buttons,
+      and actions under AT-SPI/UIA/NSAccessibility (headless
+      tree only so far)
+- [ ] Organize cycle/swap execution and undo on real folders
+      with open files; duplicate scan cancel on a slow disk

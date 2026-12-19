@@ -494,6 +494,12 @@ pub enum AgentRequest {
     /// suggestions. Credential-named entries are excluded and
     /// counted, never named; nothing is renamed.
     NameAudit { path: PathBuf, limit: Option<usize> },
+    /// Read-only broken/looping link scan of one folder tree
+    /// (`crate::links`): problem links with stored/final
+    /// targets. Credential-named links and links whose target
+    /// is credential-named are excluded and counted, never
+    /// named; nothing is repointed or removed.
+    LinkScan { path: PathBuf, limit: Option<usize> },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -533,6 +539,7 @@ impl AgentRequest {
             AgentRequest::CompareFolders { .. } => "compare_folders",
             AgentRequest::SyncPlan { .. } => "sync_plan",
             AgentRequest::NameAudit { .. } => "name_audit",
+            AgentRequest::LinkScan { .. } => "link_scan",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -564,6 +571,7 @@ impl AgentRequest {
                 | AgentRequest::CompareFolders { .. }
                 | AgentRequest::SyncPlan { .. }
                 | AgentRequest::NameAudit { .. }
+                | AgentRequest::LinkScan { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -588,6 +596,7 @@ impl AgentRequest {
             | AgentRequest::Preview { path, .. }
             | AgentRequest::TrashStatus { path, .. }
             | AgentRequest::NameAudit { path, .. }
+            | AgentRequest::LinkScan { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::CompareFolders { left, right, .. }
             | AgentRequest::SyncPlan { left, right, .. } => {
@@ -956,6 +965,17 @@ pub enum AgentResponse {
         excluded_entries: usize,
         counts_by_tag: Vec<(&'static str, usize)>,
     },
+    /// Outcome of `LinkScan` (read-only).
+    LinkScan {
+        path: PathBuf,
+        entries_seen: usize,
+        links_seen: usize,
+        ok_links: usize,
+        problems: Vec<crate::links::LinkInfo>,
+        total_problems: usize,
+        excluded_entries: usize,
+        truncated: bool,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -1163,6 +1183,10 @@ enum Validated {
         path: PathBuf,
         limit: usize,
     },
+    LinkScan {
+        path: PathBuf,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -1353,6 +1377,13 @@ impl Validated {
             Validated::NameAudit { path, .. } => (
                 format!(
                     "Audit filename portability under {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::LinkScan { path, .. } => (
+                format!(
+                    "Scan for broken or looping links under {} (read-only)",
                     path.display()
                 ),
                 vec![path.clone()],
@@ -2884,6 +2915,24 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::LinkScan { path, limit } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("link scan root is not a directory: {}", path.display()),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::LinkScan {
+                    path,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -3105,6 +3154,65 @@ impl Agent {
             excluded_entries: excluded,
             counts_by_tag,
         }
+    }
+
+    fn run_link_scan(&self, path: PathBuf, limit: usize) -> AgentResult<AgentResponse> {
+        let report = crate::links::scan_links(
+            &path,
+            &crate::links::ScanOptions {
+                max_entries: self.policy.max_entries.saturating_mul(20).max(1_000),
+                ..Default::default()
+            },
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|e| AgentError::Io {
+            reason: e.to_string(),
+        })?;
+        let mut excluded = 0usize;
+        let mut problems = Vec::new();
+        let mut total_problems = 0usize;
+        for info in report.broken.iter().chain(report.looping.iter()) {
+            let rel = info
+                .path
+                .strip_prefix(&path)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| {
+                    info.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                });
+            // A benign-named link pointing at a credential-named
+            // target would disclose that target's name and
+            // location; exclude and count it instead.
+            let target_sensitive = info
+                .final_target
+                .as_ref()
+                .is_some_and(|t| self.check_not_sensitive(t).is_err())
+                || info.stored_target.as_ref().is_some_and(|t| {
+                    t.components().any(|c| {
+                        crabby_agent_types::is_sensitive_file_name(&c.as_os_str().to_string_lossy())
+                    })
+                });
+            if Self::rel_is_sensitive(&rel) || target_sensitive {
+                excluded += 1;
+                continue;
+            }
+            total_problems += 1;
+            if problems.len() < limit {
+                problems.push(info.clone());
+            }
+        }
+        Ok(AgentResponse::LinkScan {
+            path,
+            entries_seen: report.entries_seen,
+            links_seen: report.links_seen,
+            ok_links: report.ok_links,
+            problems,
+            total_problems,
+            excluded_entries: excluded,
+            truncated: report.truncated,
+        })
     }
 
     fn cap(&self, requested: Option<usize>) -> usize {
@@ -3490,6 +3598,7 @@ impl Agent {
                 limit,
             } => Ok(self.run_sync_plan(left, right, mode, hash, include_hidden, limit)?),
             Validated::NameAudit { path, limit } => Ok(self.run_name_audit(path, limit)),
+            Validated::LinkScan { path, limit } => Ok(self.run_link_scan(path, limit)?),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -7021,6 +7130,53 @@ mod tests {
                 limit: None,
             })
             .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_scan_is_read_only_and_excludes_sensitive() {
+        let f = fixture("agent-link-scan");
+        fs::write(f.root.join("real.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(f.root.join("real.txt"), f.root.join("good.txt")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("missing.txt"), f.root.join("broken.txt")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("loop-b"), f.root.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(f.root.join("loop-a"), f.root.join("loop-b")).unwrap();
+        // Benign name, credential-named target: must be excluded.
+        std::os::unix::fs::symlink(f.root.join(".env"), f.root.join("innocent.txt")).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        let request = AgentRequest::LinkScan {
+            path: f.root.clone(),
+            limit: None,
+        };
+        assert!(!request.is_mutation());
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::LinkScan {
+                ok_links,
+                problems,
+                total_problems,
+                excluded_entries,
+                ..
+            } => {
+                assert_eq!(ok_links, 1);
+                assert_eq!(excluded_entries, 1, ".env target counted, never named");
+                assert_eq!(total_problems, 3, "broken + two looping");
+                assert!(problems.iter().all(|info| {
+                    !info.path.to_string_lossy().contains(".env")
+                        && info
+                            .final_target
+                            .as_ref()
+                            .is_none_or(|t| !t.to_string_lossy().contains(".env"))
+                }));
+                assert!(problems
+                    .iter()
+                    .any(|info| info.path.ends_with("broken.txt")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Nothing was repointed or removed.
+        assert!(f.root.join("broken.txt").symlink_metadata().is_ok());
     }
 
     #[test]

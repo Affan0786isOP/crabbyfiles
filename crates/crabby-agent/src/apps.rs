@@ -218,6 +218,10 @@ impl FilesApp {
                 path: path("path")?,
                 limit: opt_u64(args, "limit").map(|n| n as usize),
             },
+            "link_scan" => AgentRequest::LinkScan {
+                path: path("path")?,
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
                 dest: path("dest")?,
@@ -1861,6 +1865,65 @@ fn response_json(r: &AgentResponse) -> Json {
                 Json::s("read-only audit; nothing renamed, credential-named entries excluded and counted"),
             ),
         ]),
+        AgentResponse::LinkScan {
+            path,
+            entries_seen,
+            links_seen,
+            ok_links,
+            problems,
+            total_problems,
+            excluded_entries,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("entries_seen", Json::Num(*entries_seen as f64)),
+            ("links_seen", Json::Num(*links_seen as f64)),
+            ("ok_links", Json::Num(*ok_links as f64)),
+            ("total_problems", Json::Num(*total_problems as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "problems",
+                Json::Arr(
+                    problems
+                        .iter()
+                        .map(|info| {
+                            Json::obj(vec![
+                                ("path", Json::s(info.path.to_string_lossy())),
+                                (
+                                    "state",
+                                    Json::s(match info.state {
+                                        crabby_core::links::LinkState::Broken => "broken",
+                                        crabby_core::links::LinkState::Loop => "loop",
+                                        crabby_core::links::LinkState::Ok => "ok",
+                                        crabby_core::links::LinkState::NotALink => "not_a_link",
+                                    }),
+                                ),
+                                (
+                                    "stored_target",
+                                    info.stored_target
+                                        .as_ref()
+                                        .map(|t| Json::s(t.to_string_lossy()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "final_target",
+                                    info.final_target
+                                        .as_ref()
+                                        .map(|t| Json::s(t.to_string_lossy()))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("chain_hops", Json::Num(info.chain.len() as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only scan; nothing repointed or removed, credential-named links and targets excluded and counted, never named"),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -2133,6 +2196,14 @@ impl SemanticApp for FilesApp {
                 "files",
                 "name_audit",
                 "Audit filename portability under a folder (Windows reserved/invalid/trailing/collision issues with safe-rename suggestions); read-only, nothing renamed, credential-named entries excluded and counted",
+                false,
+                false,
+                p(&[("path", "string", true), ("limit", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "link_scan",
+                "Scan a folder tree for broken or looping symbolic links (stored/final targets, chain hops); read-only, nothing repointed or removed, credential-named links and targets excluded and counted, never named",
                 false,
                 false,
                 p(&[("path", "string", true), ("limit", "integer", false)]),
@@ -5938,5 +6009,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 727; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693 + 4 Explorer properties/preview/trash-status/drop-plan reads = 697 expected, but measured 724: the 693 pin was already stale by 27 verbs landed in the base tree, pin corrected to the measured count) + 3 Explorer compare/sync-plan/name-audit reads = 727
+    const CATALOG_PIN: usize = 728; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693 + 4 Explorer properties/preview/trash-status/drop-plan reads = 697 expected, but measured 724: the 693 pin was already stale by 27 verbs landed in the base tree, pin corrected to the measured count) + 3 Explorer compare/sync-plan/name-audit reads = 727 + 1 Explorer link-scan read = 728
 }

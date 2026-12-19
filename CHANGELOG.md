@@ -7,6 +7,46 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer depth: storage/links/organize/duplicates (2026-12-19)
+- **Storage analyzer dialog** (menu/palette): worker
+  `scan_storage_with` with cancel/progress replacing the
+  synchronous treemap-only view; categories, folder rollups
+  with share, extensions, largest, stale (30/90/365/1095-day
+  threshold), age buckets, include-hidden, logical-vs-unique
+  byte honesty, partial-scan note, copyable report, and growth
+  comparison against a per-root snapshot persisted in the
+  config dir. Enter opens the selected folder/file location.
+- **Links and shortcuts dialog**: create symbolic/hard links
+  for the selection (target style, conflict policy,
+  allow-broken; a real file is never replaced), inspect link
+  state/stored/final target/chain/hard-link count, and scan
+  the folder for broken/looping links with repair candidates
+  and two-step-confirmed repoint.
+- **Organize on the rules planner**: preview runs on a worker
+  over a bounded candidate/existing snapshot; collision policy
+  (block/skip/plan-time rename-suffix previewed, never silent
+  at execute time), per-rule matched/ready/shadowed/unused
+  diagnostics, blocked rows with reasons, folders-to-create,
+  optional date+sequence rename template, confirmation token
+  binding execution to the preview, two-step confirmation,
+  live re-validation with no-overwrite guard, temp staging for
+  cycles, one `RenameBatch` undo step. Blocked/truncated
+  plans never execute.
+- **Duplicate finder depth**: hashing moved to a worker with
+  cancel/progress (Esc cancels, partial results discarded);
+  the core detection plan over confirmed groups shows keeper
+  policy, name grouping (N cycles size+affinity/size+name/
+  size-only), safety gates, and confirmed reclaim; C copies
+  the detection report. Trash execution unchanged (two-step,
+  re-hash validated).
+- **Agent**: read-only `files.link_scan` (catalog 727 -> 728,
+  measured pin); credential-named links and credential-named
+  targets are excluded and counted, never named. Storage,
+  organize-plan, and duplicate-detect agent reads already
+  existed and are now matched by GUI surfaces. 87 new i18n
+  keys x 7 languages; a11y rows/buttons/actions for the
+  storage and links dialogs.
+
 ### Explorer depth: compare/sync + name audit dialogs (2026-12-19)
 - **Compare/Sync on the core model**: the dialog no longer runs
   the older library diff synchronously on the UI thread. Compare

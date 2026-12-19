@@ -1931,3 +1931,22 @@ archive gate. Agent `files.compare_folders` / `files.sync_plan`
 credential-named entries excluded and counted, never named).
 Remaining Explorer debt is real-hardware / real-OS proof only
 (TESTING_BACKLOG).
+
+## Closed 2026-12-19 (Explorer storage/links/organize/duplicates, chief lane next11)
+
+Audit of unwired core Explorer models found `storage`,
+`links`, `organize_plan`, and `dup_detect` with no GUI surface
+(`grouping`, `permissions`/`ntfs_acl`, `detail_columns`,
+`xattr`, `file_tools` were already wired; ACL editing is
+Windows-gated by design, sample preview elsewhere). Storage
+analyzer dialog (worker scan, categories/folders/extensions/
+largest/stale/age/growth-vs-snapshot), links dialog (create/
+inspect/broken-scan/repair/repoint), organize rewired onto
+the rules planner (collision policies, diagnostics, token-
+bound two-step execution, undo), duplicate finder on a worker
+with the detection plan (keeper/name-grouping/gates) shown.
+Agent `files.link_scan` read-only (catalog measured 728;
+credential-named links/targets excluded and counted).
+Remaining Explorer debt is real-hardware / real-OS proof only
+(TESTING_BACKLOG), plus `opjournal` recovery UI (journal is
+written by batch operations; no journal browser surface yet).

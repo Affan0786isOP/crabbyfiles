@@ -17,6 +17,14 @@ use std::sync::mpsc::channel;
 
 pub(crate) const PREVIEW_W: f32 = 304.0;
 
+/// Worker duplicate scan: the finder used to hash synchronously
+/// on the UI thread, freezing the window on large trees.
+pub(crate) struct DupJob {
+    rx: std::sync::mpsc::Receiver<crabby_core::duplicates::DuplicateReport>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
 pub(crate) struct PreviewData {
     pub path: PathBuf,
     pub title: String,
@@ -182,6 +190,8 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("migration", "cmd.migration", ""),
     ("compare", "cmd.compare", ""),
     ("organize", "cmd.organize", ""),
+    ("storage", "cmd.storage", ""),
+    ("links", "cmd.links", ""),
     ("pin", "cmd.pin", ""),
     ("speed-test", "cmd.speed_test", ""),
     ("toggle-reduce-motion", "cmd.toggle_reduce_motion", ""),
@@ -1462,6 +1472,12 @@ impl App {
         if self.organize_wheel(delta_y) {
             return;
         }
+        if self.storage_wheel(delta_y) {
+            return;
+        }
+        if self.links_wheel(delta_y) {
+            return;
+        }
         if self.archive.session.is_some()
             && self.hover.x >= self.content_left(w)
             && self.hover.x < self.content_right(w)
@@ -1603,6 +1619,8 @@ impl App {
             "duplicates" => self.open_duplicates(),
             "treemap" => self.open_treemap(),
             "name-audit" => self.open_name_audit(),
+            "storage" => self.open_storage(),
+            "links" => self.open_links(),
             "checksum-create" => self.run_checksum_create(),
             "checksum-verify" => self.run_checksum_verify(),
             "nearby" => self.open_nearby(),
@@ -2284,17 +2302,72 @@ impl App {
 
     // ---- duplicates / treemap -------------------------------------------
     pub(crate) fn open_duplicates(&mut self) {
-        let dir = self.tab_ref().current.clone();
+        if self.dup_job.is_some() {
+            return;
+        }
+        let dir = self
+            .selected_entries()
+            .into_iter()
+            .find(|e| e.is_dir)
+            .map(|e| e.path)
+            .unwrap_or_else(|| self.tab_ref().current.clone());
         self.tab().status = i18n::t("dup.scanning");
-        // Bounded scan with an honest partial note: a huge tree
-        // must not hang the dialog or present a capped scan as
-        // complete.
-        let report = find_duplicates_with(
-            std::slice::from_ref(&dir),
-            &DuplicateOptions::default(),
-            &std::sync::atomic::AtomicBool::new(false),
-            &mut |_, _| {},
-        );
+        // Bounded worker scan with cancel/progress and an honest
+        // partial note: a huge tree must not hang the dialog or
+        // present a capped scan as complete.
+        let (tx, rx) = channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (cancel_w, progress_w) = (cancel.clone(), progress.clone());
+        std::thread::spawn(move || {
+            let report = find_duplicates_with(
+                std::slice::from_ref(&dir),
+                &DuplicateOptions::default(),
+                &cancel_w,
+                &mut |done, _| progress_w.store(done, std::sync::atomic::Ordering::SeqCst),
+            );
+            let _ = tx.send(report);
+        });
+        self.dup_job = Some(DupJob {
+            rx,
+            cancel,
+            progress,
+        });
+        self.dup_view = Some(Vec::new());
+        self.dup_plan = None;
+        self.dup_detect = None;
+        self.dup_confirm = false;
+        self.overlay_scroll = 0.0;
+    }
+
+    /// Drain the duplicate worker. Called every frame.
+    pub(crate) fn poll_duplicates(&mut self) -> bool {
+        let report = match self.dup_job.as_ref() {
+            Some(job) => match job.rx.try_recv() {
+                Ok(report) => Some(report),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let done = job.progress.load(std::sync::atomic::Ordering::SeqCst);
+                    self.tab().status =
+                        i18n::tf("sto.scanning", &[("count", &i18n::fmt_int(done as i64))]);
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.dup_job = None;
+                    self.tab().status = i18n::t("cmp.worker_lost");
+                    return true;
+                }
+            },
+            None => None,
+        };
+        let Some(report) = report else { return false };
+        self.dup_job = None;
+        if report.cancelled {
+            self.dup_view = None;
+            self.dup_plan = None;
+            self.dup_detect = None;
+            self.tab().status = i18n::t("dup.cancelled");
+            return true;
+        }
         let groups = report.groups;
         let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
         let summary = i18n::tf(
@@ -2304,7 +2377,7 @@ impl App {
                 ("size", &i18n::fmt_size(wasted)),
             ],
         );
-        self.tab().status = if report.truncated || report.cancelled {
+        self.tab().status = if report.truncated {
             format!(
                 "{summary} — {}",
                 i18n::tf(
@@ -2315,17 +2388,55 @@ impl App {
         } else {
             summary
         };
-        self.dup_plan = Some(build_plan(
-            &groups,
-            &PlanOptions {
-                rule: self.dup_rule,
+        self.dup_view = Some(groups);
+        self.rebuild_dup_plan();
+        true
+    }
+
+    /// Core detection plan over the confirmed groups: full
+    /// hashes are already known, so every group is confirmed;
+    /// the planner contributes keeper selection under the
+    /// current rule, name-grouping analysis, hard-link and
+    /// protected/system safety gates, and confirmed-vs-potential
+    /// reclaim accounting shown above the group list.
+    fn rebuild_dup_detect(&mut self) {
+        let Some(groups) = &self.dup_view else {
+            self.dup_detect = None;
+            return;
+        };
+        let mut candidates = Vec::new();
+        for group in groups {
+            for path in &group.paths {
+                let modified = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64);
+                let mut candidate =
+                    crabby_core::dup_detect::DetectCandidate::new(path.clone(), group.size)
+                        .with_full_hash(group.sha256_hex.clone());
+                if let Some(modified) = modified {
+                    candidate = candidate.with_modified(modified);
+                }
+                candidates.push(candidate);
+            }
+        }
+        let keeper = match self.dup_rule {
+            crabby_core::KeepRule::Newest => crabby_core::dup_detect::KeeperPolicy::Newest,
+            crabby_core::KeepRule::Oldest => crabby_core::dup_detect::KeeperPolicy::Oldest,
+            _ => crabby_core::dup_detect::KeeperPolicy::ShortestPath,
+        };
+        self.dup_detect = Some(crabby_core::dup_detect::plan_duplicate_detection(
+            &candidates,
+            &crabby_core::dup_detect::DetectOptions {
+                keeper,
+                name_grouping: self.dup_name_grouping,
+                include_empty: true,
                 ..Default::default()
             },
         ));
-        self.dup_confirm = false;
-        self.dup_view = Some(groups);
-        self.overlay_scroll = 0.0;
     }
+
     /// Rebuild the duplicate cleanup plan under the current keep
     /// rule (Leap-9). Pure preview: touches nothing on disk, and
     /// disarms any pending confirmation because the plan the user
@@ -2341,6 +2452,7 @@ impl App {
             ));
         }
         self.dup_confirm = false;
+        self.rebuild_dup_detect();
     }
     /// Execute the confirmed duplicate plan (Leap-9): trash every
     /// `remove` copy, keep the rest. Linux goes through the core
@@ -2424,6 +2536,7 @@ impl App {
         }
         self.dup_view = None;
         self.dup_plan = None;
+        self.dup_detect = None;
         self.reload();
     }
     /// Create a `SHA256SUMS` manifest for the current folder
@@ -2627,25 +2740,85 @@ impl App {
                 text.draw(p, &line, r.left() + 20.0, r.top() + 82.0, 13.0, color);
             }
         }
-        if groups.is_empty() {
+        if let Some(detect) = &self.dup_detect {
+            let mut gates: Vec<&str> = Vec::new();
+            for group in &detect.groups {
+                for gate in &group.gates {
+                    if !gates.contains(&gate.label()) {
+                        gates.push(gate.label());
+                    }
+                }
+            }
+            let line = i18n::tf(
+                "dup.detect_line",
+                &[
+                    (
+                        "confirmed",
+                        &i18n::fmt_int(detect.summary.confirmed_groups as i64),
+                    ),
+                    ("size", &i18n::fmt_size(detect.summary.reclaimable_bytes)),
+                    ("gates", &gates.join(", ")),
+                ],
+            );
+            text.draw(
+                p,
+                &text.fit(&line, 12.5, r.width() - 40.0),
+                r.left() + 20.0,
+                r.top() + 104.0,
+                12.5,
+                t.text_muted,
+            );
+            let mode = i18n::t(match self.dup_name_grouping {
+                crabby_core::dup_detect::NameGrouping::SizeWithNameAffinity => "dup.name_affinity",
+                crabby_core::dup_detect::NameGrouping::SizeAndName => "dup.name_size_name",
+                crabby_core::dup_detect::NameGrouping::SizeOnly => "dup.name_size_only",
+            });
+            text.draw(
+                p,
+                &text.fit(
+                    &format!(
+                        "{} · {}",
+                        i18n::tf("dup.name_grouping", &[("mode", &mode)]),
+                        i18n::t("dup.hint2")
+                    ),
+                    11.5,
+                    r.width() - 40.0,
+                ),
+                r.left() + 20.0,
+                r.top() + 124.0,
+                11.5,
+                t.text_muted,
+            );
+        }
+        if self.dup_job.is_some() {
+            text.draw(
+                p,
+                &i18n::t("dup.scanning"),
+                r.left() + 20.0,
+                r.top() + 104.0,
+                13.5,
+                t.text_muted,
+            );
+        }
+        if groups.is_empty() && self.dup_job.is_none() {
             text.draw(
                 p,
                 &i18n::t("dup.none"),
                 r.left() + 20.0,
-                r.top() + 96.0,
+                r.top() + 148.0,
                 14.0,
                 t.text,
             );
         }
         p.push_clip(Rect::new(
             r.left(),
-            r.top() + 74.0,
+            r.top() + 130.0,
             r.width(),
             r.height() - 74.0,
         ));
-        let mut y = r.top() + 96.0 - self.overlay_scroll * 22.0;
+        let mut y = r.top() + 152.0 - self.overlay_scroll * 22.0;
         for g in groups {
-            if y > r.top() + 60.0 {
+            if y > r.top() + 130.0 {
                 text.draw(
                     p,
                     &i18n::tf(
@@ -2664,7 +2837,7 @@ impl App {
             }
             y += 22.0;
             for path in &g.paths {
-                if y > r.top() + 60.0 && y < r.bottom() {
+                if y > r.top() + 130.0 && y < r.bottom() {
                     // Keep/trash marker from the cleanup plan so
                     // the confirmation shows exactly what moves.
                     let (marker, color) = match &self.dup_plan {
@@ -4399,6 +4572,8 @@ impl App {
         self.draw_compare(p, text, w, h);
         self.draw_name_audit(p, text, w, h);
         self.draw_organize(p, text, w, h);
+        self.draw_storage(p, text, w, h);
+        self.draw_links(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
         self.draw_plugin_consent(p, text, w, h);
         self.draw_crash_prompt(p, text, w, h);
@@ -4481,6 +4656,12 @@ impl App {
             return Some(false);
         }
         if self.organize_key(key) {
+            return Some(false);
+        }
+        if self.storage_key(key, window) {
+            return Some(false);
+        }
+        if self.links_key(key, mods, window) {
             return Some(false);
         }
         if self.nearby_net.incoming.is_some() {
@@ -4778,6 +4959,30 @@ impl App {
                         self.rebuild_dup_plan();
                         return Some(false);
                     }
+                    Key::Char('n') | Key::Char('N') => {
+                        self.dup_name_grouping = match self.dup_name_grouping {
+                            crabby_core::dup_detect::NameGrouping::SizeWithNameAffinity => {
+                                crabby_core::dup_detect::NameGrouping::SizeAndName
+                            }
+                            crabby_core::dup_detect::NameGrouping::SizeAndName => {
+                                crabby_core::dup_detect::NameGrouping::SizeOnly
+                            }
+                            crabby_core::dup_detect::NameGrouping::SizeOnly => {
+                                crabby_core::dup_detect::NameGrouping::SizeWithNameAffinity
+                            }
+                        };
+                        self.rebuild_dup_detect();
+                        return Some(false);
+                    }
+                    Key::Char('c') | Key::Char('C') => {
+                        if let Some(detect) = &self.dup_detect {
+                            let text = crabby_core::dup_detect::format_detect_plan_text(detect);
+                            window.set_primary_text(text.clone());
+                            window.set_clipboard_text(text);
+                            self.tab().status = i18n::t("common.report_copied");
+                        }
+                        return Some(false);
+                    }
                     Key::Char(c @ '1'..='5') => {
                         self.dup_rule = crabby_core::KeepRule::ALL[(c as u8 - b'1') as usize];
                         self.rebuild_dup_plan();
@@ -4797,8 +5002,13 @@ impl App {
                 }
             }
             if key == Key::Escape {
+                if let Some(job) = &self.dup_job {
+                    job.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Some(false);
+                }
                 self.dup_view = None;
                 self.dup_plan = None;
+                self.dup_detect = None;
                 self.dup_confirm = false;
                 self.treemap = None;
             }
@@ -4842,6 +5052,12 @@ impl App {
             return true;
         }
         if self.organize.is_some() {
+            return true;
+        }
+        if self.storage_dlg.is_some() {
+            return true;
+        }
+        if self.links_text(s) {
             return true;
         }
         if self.nearby_net.incoming.is_some() {
@@ -4955,7 +5171,13 @@ impl App {
         if self.name_audit_click(x, y, w, h, window) {
             return true;
         }
-        if self.organize_click(x, y, w, h) {
+        if self.organize_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.storage_click(x, y, w, h, window) {
+            return true;
+        }
+        if self.links_click(x, y, w, h, window) {
             return true;
         }
         if self.nearby_net.incoming.is_some() {

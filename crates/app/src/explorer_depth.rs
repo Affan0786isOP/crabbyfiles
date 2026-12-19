@@ -3813,6 +3813,124 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             }
             app.tab().status.clear();
         }
+        "storage-analyzer" => {
+            // Storage analyzer over a seeded tree with a real
+            // worker scan (categories tab).
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-storage-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Photos"));
+            let _ = std::fs::create_dir_all(dir.join("Videos"));
+            let _ = std::fs::create_dir_all(dir.join("Documents"));
+            let _ = std::fs::write(dir.join("Photos/harbour.jpg"), vec![5u8; 240_000]);
+            let _ = std::fs::write(dir.join("Photos/peak.png"), vec![6u8; 120_000]);
+            let _ = std::fs::write(dir.join("Videos/trip.mp4"), vec![7u8; 900_000]);
+            let _ = std::fs::write(dir.join("Documents/report.pdf"), vec![3u8; 80_000]);
+            let _ = std::fs::write(dir.join("Documents/budget.xlsx"), vec![4u8; 40_000]);
+            let _ = std::fs::write(dir.join("backup.zip"), vec![8u8; 300_000]);
+            let _ = std::fs::write(dir.join("notes.txt"), vec![9u8; 2_000]);
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_storage();
+            app.storage_scan();
+            for _ in 0..500 {
+                app.poll_tools();
+                if app.storage_dlg.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "links" => {
+            // Links dialog, broken-link scan over a seeded tree.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-links-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Docs"));
+            let _ = std::fs::write(dir.join("Docs/report.pdf"), vec![3u8; 4096]);
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(
+                    dir.join("Docs/report.pdf"),
+                    dir.join("report-link.pdf"),
+                );
+                let _ = std::os::unix::fs::symlink(
+                    dir.join("Docs/missing.pdf"),
+                    dir.join("old-report.pdf"),
+                );
+                let _ = std::os::unix::fs::symlink(dir.join("loop-b"), dir.join("loop-a"));
+                let _ = std::os::unix::fs::symlink(dir.join("loop-a"), dir.join("loop-b"));
+            }
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            std::env::set_var("CRABBY_LINKS_MODE", "scan");
+            app.open_links();
+            std::env::remove_var("CRABBY_LINKS_MODE");
+            app.links_primary();
+            for _ in 0..500 {
+                app.poll_tools();
+                if app.links_dlg.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "organize-rules" => {
+            // Organize rules dialog with a real planner preview.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-organize-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("harbour.jpg"), vec![5u8; 8192]);
+            let _ = std::fs::write(dir.join("report.pdf"), vec![3u8; 4096]);
+            let _ = std::fs::write(dir.join("song.mp3"), vec![4u8; 2048]);
+            let _ = std::fs::write(dir.join("clip.mp4"), vec![7u8; 16384]);
+            let _ = std::fs::write(dir.join("backup.zip"), vec![8u8; 1024]);
+            let _ = std::fs::write(dir.join("Screenshot 2026.png"), vec![6u8; 512]);
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_organize();
+            // Preview through the same path the button uses.
+            if let Some(dlg) = &mut app.organize {
+                dlg.status.clear();
+            }
+            app.organize_preview();
+            for _ in 0..500 {
+                app.poll_organize();
+                if app.organize.as_ref().is_some_and(|d| d.job.is_none()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
+        "duplicate-finder" => {
+            // Duplicate finder with confirmed groups + detection
+            // plan header.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-dup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Copies"));
+            let _ = std::fs::write(dir.join("report.pdf"), vec![7u8; 8192]);
+            let _ = std::fs::write(dir.join("Copies/report.pdf"), vec![7u8; 8192]);
+            let _ = std::fs::write(dir.join("report (1).pdf"), vec![7u8; 8192]);
+            let _ = std::fs::write(dir.join("photo.jpg"), vec![5u8; 4096]);
+            let _ = std::fs::write(dir.join("Copies/photo.jpg"), vec![5u8; 4096]);
+            let _ = std::fs::write(dir.join("unique.txt"), b"only one");
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_duplicates();
+            for _ in 0..500 {
+                app.poll_duplicates();
+                if app.dup_job.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.tab().status.clear();
+        }
         _ => return false,
     }
     let mut fb = Framebuffer::new(w as u32, h as u32);

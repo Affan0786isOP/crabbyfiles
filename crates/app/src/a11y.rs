@@ -828,6 +828,8 @@ impl App {
             || self.compare.is_some()
             || self.name_audit.is_some()
             || self.organize.is_some()
+            || self.storage_dlg.is_some()
+            || self.links_dlg.is_some()
             || self.global.is_some()
             || self.tag_dlg.is_some()
             || self.batch.is_some()
@@ -1168,6 +1170,43 @@ impl App {
                 return true;
             }
             self.name_audit_action(id, window);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("sto:") {
+            if self.storage_dlg.is_none() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("row:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if let Some(dlg) = &mut self.storage_dlg {
+                    if index < dlg.rows.len() {
+                        dlg.selected = index;
+                    }
+                }
+                return true;
+            }
+            self.storage_action(id, window);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("lnk:") {
+            if self.links_dlg.is_none() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("row:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if let Some(dlg) = &mut self.links_dlg {
+                    if index < dlg.rows.len() {
+                        dlg.selected = index;
+                        dlg.confirm_repoint = false;
+                    }
+                }
+                return true;
+            }
+            self.links_action(id, window);
             return true;
         }
         if let Some(id) = action_id.strip_prefix("trash:") {
@@ -1914,6 +1953,90 @@ impl App {
                     focused: true,
                     ..Default::default()
                 }),
+            );
+        }
+        if let Some(dlg) = &self.storage_dlg {
+            let r = crate::migration::modal_rect(w, h);
+            let mut sto_children: Vec<A11yNode> = Vec::new();
+            for vis in 0..9 {
+                let row = dlg.scroll + vis;
+                let Some(entry) = dlg.rows.get(row) else {
+                    break;
+                };
+                sto_children.push(
+                    b.node(
+                        Role::ListItem,
+                        format!("{} {}", entry.label, entry.detail),
+                        Self::sto_row_rect(w, h, vis),
+                    )
+                    .action_id(format!("sto:row:{row}"))
+                    .state(A11yState {
+                        selected: row == dlg.selected,
+                        focused: row == dlg.selected,
+                        ..Default::default()
+                    }),
+                );
+            }
+            for id in crate::tools_depth::STO_BUTTONS {
+                sto_children.push(
+                    b.node(
+                        Role::Button,
+                        self.storage_button_label(id),
+                        self.sto_button_rect(w, h, id),
+                    )
+                    .action_id(format!("sto:{id}")),
+                );
+            }
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.storage"), r)
+                    .value(dlg.status.clone())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(sto_children),
+            );
+        }
+        if let Some(dlg) = &self.links_dlg {
+            let r = crate::migration::modal_rect(w, h);
+            let mut lnk_children: Vec<A11yNode> = Vec::new();
+            for vis in 0..9 {
+                let row = dlg.scroll + vis;
+                let Some(entry) = dlg.rows.get(row) else {
+                    break;
+                };
+                lnk_children.push(
+                    b.node(
+                        Role::ListItem,
+                        format!("{} {}", entry.label, entry.detail),
+                        Self::lnk_row_rect(w, h, vis),
+                    )
+                    .action_id(format!("lnk:row:{row}"))
+                    .state(A11yState {
+                        selected: row == dlg.selected,
+                        focused: row == dlg.selected,
+                        ..Default::default()
+                    }),
+                );
+            }
+            for id in crate::tools_depth::LNK_BUTTONS {
+                lnk_children.push(
+                    b.node(
+                        Role::Button,
+                        self.links_button_label(id),
+                        self.lnk_button_rect(w, h, id),
+                    )
+                    .action_id(format!("lnk:{id}")),
+                );
+            }
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.links"), r)
+                    .value(dlg.status.clone())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(lnk_children),
             );
         }
         if let Some(dlg) = &self.properties {
