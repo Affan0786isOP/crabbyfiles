@@ -394,7 +394,7 @@ done
 # Python syntax: every checker + the serial driver, compiled
 # in-memory (no __pycache__ written into the tree).
 for f in "$DISTRO"/check-*.py "$DISTRO/qemu-serial-driver.py"; do
-  python3 -c 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")' "$f" \
+  python3 -c 'import os,stat,sys; path=sys.argv[1]; fd=os.open(path,os.O_RDONLY|getattr(os,"O_NONBLOCK",0)); st=os.fstat(fd); assert stat.S_ISREG(st.st_mode) and st.st_size<=1048576, "non-regular/oversize"; data=os.read(fd,1048577); os.close(fd); assert len(data)<=1048576; compile(data,path,"exec")' "$f" \
     || err "python syntax: $f"
 done
 echo "syntax sweep: all distro shell scripts/hooks/wrappers + python checkers parse"
