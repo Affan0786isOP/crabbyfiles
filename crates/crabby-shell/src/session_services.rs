@@ -31,7 +31,21 @@
 //!    configured, ticks and its decision/events are surfaced.
 //!    A recording error is reported, not fatal: idle handling
 //!    in the same tick still stands, and the watcher's queued
-//!    events arrive with its next successful tick.
+//!    events arrive with its next successful tick. The tick's
+//!    decision is then published to the family-gate seam
+//!    ([`crate::family_gate`], `applets/family-gate.txt`) that
+//!    login/lock consult, unless publishing was opted out in
+//!    the config: publishing follows the family-child
+//!    configuration, so no family child or no roots means
+//!    nothing is published and that is not an error. An
+//!    unchanged rendered snapshot is not rewritten; a render
+//!    or write failure is reported in the tick report, never
+//!    fatal, and retried on the next tick. Gate publishing is
+//!    separate from actuator execution: it happens regardless
+//!    of any executor dry-run, because keeping the seam
+//!    current for login/lock enforcement is the point — the
+//!    opt-out is the config flag (and whatever CLI flag maps
+//!    to it), not dry-run.
 //! 5. Consequential outcomes are written to the policy audit
 //!    log when roots are configured: a family block
 //!    transition, and each idle lock/sleep/hibernate dispatch
@@ -53,22 +67,29 @@
 //! in [`TickInput`], and execution goes through the injected
 //! executor, so tests drive everything with a fake and never
 //! run a real `systemctl`/`loginctl`/`xset`. The only IO a tick
-//! can do is the family usage record and the audit append,
-//! both through the configured [`BackendRoots`].
+//! can do is the family usage record, the family-gate seam
+//! publish, and the audit append, all through the configured
+//! [`BackendRoots`].
 //!
 //! Honest limits: this is still a model/seam composition, not
 //! a running session service. Nothing calls it from the shell
 //! loop yet: activity detection, power-source observation, the
 //! loop's sleep/wake scheduling, and acting on family events
 //! (warning UI, ending or locking a blocked session) are the
-//! loop's job and are owed. Login/lock enforcement of family
-//! decisions is likewise owed — a `Blocked` event here is
-//! surfaced and audited, not enforced — and there is no
-//! live-session proof that a dispatched lock/sleep/hibernate
-//! or a family block does anything in a running Crabby
-//! session. Audit entries record outcomes after the fact; a
-//! failed audit write does not undo or block the action (see
-//! step 5), so this is a trace, not a gate.
+//! loop's job and are owed. The tick now keeps the family-gate
+//! seam current, but enforcement is login/lock reading that
+//! seam — a `Blocked` event here is surfaced, audited, and
+//! published, not itself enforced against the live session —
+//! and there is no live-session proof that a dispatched
+//! lock/sleep/hibernate or a family block does anything in a
+//! running Crabby session. The published snapshot also goes
+//! stale between ticks (and change dedup means an externally
+//! deleted seam file is not rewritten until the rendered
+//! snapshot next changes), so readers must check the
+//! date/hour it was computed for. Audit entries record
+//! outcomes after the fact; a failed audit write does not
+//! undo or block the action (see step 5), so this is a trace,
+//! not a gate.
 
 use crate::family_session::{FamilySessionWatcher, SessionEvent};
 use crate::idle_actuators::{
@@ -113,7 +134,12 @@ impl FamilyConfig {
 /// (seconds, 0 = never). `roots` enables the family usage
 /// record and the policy audit log; without it, a configured
 /// family child cannot tick (surfaced per tick, not silently
-/// dropped) and nothing is audited.
+/// dropped) and nothing is audited. `publish_family_gate`
+/// (default `true`) controls publishing each tick's family
+/// decision to the family-gate seam login/lock consult;
+/// publishing follows the family-child configuration, so it
+/// only ever writes when a family child and roots are both
+/// configured, and it is independent of actuator dry-run.
 #[derive(Clone, Debug)]
 pub struct SessionServicesConfig {
     pub timeouts_ac: EffectiveTimeouts,
@@ -124,12 +150,15 @@ pub struct SessionServicesConfig {
     pub actuator_options: ActuatorOptions,
     pub family: Option<FamilyConfig>,
     pub roots: Option<BackendRoots>,
+    pub publish_family_gate: bool,
 }
 
 impl SessionServicesConfig {
     /// A config with default actuator options (hibernate not
-    /// established as available), no family child, and no
-    /// roots; set the public fields to enable those.
+    /// established as available), no family child, no roots,
+    /// and family-gate publishing on (it writes only once a
+    /// family child and roots are set); set the public fields
+    /// to change those.
     pub fn new(
         timeouts_ac: EffectiveTimeouts,
         timeouts_dc: EffectiveTimeouts,
@@ -146,6 +175,7 @@ impl SessionServicesConfig {
             actuator_options: ActuatorOptions::default(),
             family: None,
             roots: None,
+            publish_family_gate: true,
         }
     }
 }
@@ -229,6 +259,17 @@ pub struct SessionTickReport {
     /// error, or a child configured without roots). Never
     /// fatal to the tick.
     pub family_error: Option<String>,
+    /// This tick wrote the family-gate seam
+    /// (`applets/family-gate.txt`). `false` when publishing
+    /// is opted out, no family child/roots/decision, the
+    /// rendered snapshot was unchanged since the last
+    /// publish (dedup), or publishing failed.
+    pub family_gate_published: bool,
+    /// Why the family-gate seam could not be published this
+    /// tick (render or write failure). Never fatal; the
+    /// publish is retried next tick. `None` when published,
+    /// deduped, opted out, or nothing was publishable.
+    pub family_gate_error: Option<String>,
     /// Audit writes that failed, as `policy_id: error`. The
     /// outcomes they would have recorded still stand; an
     /// empty vec with roots configured means every
@@ -251,6 +292,11 @@ pub struct SessionServices {
     session_kind: SessionKind,
     actuator_options: ActuatorOptions,
     roots: Option<BackendRoots>,
+    publish_family_gate: bool,
+    /// Rendered text of the last successful family-gate
+    /// publish, for change dedup. Only updated on success,
+    /// so a failed publish retries next tick.
+    last_family_gate_text: Option<String>,
     idle: IdleWatcher,
     family: Option<FamilySessionWatcher>,
 }
@@ -268,6 +314,8 @@ impl SessionServices {
             session_kind: config.session_kind,
             actuator_options: config.actuator_options,
             roots: config.roots,
+            publish_family_gate: config.publish_family_gate,
+            last_family_gate_text: None,
             idle: IdleWatcher::new(timeouts, config.lock_idle_timeout_secs, config.on_ac),
             family: config
                 .family
@@ -279,9 +327,11 @@ impl SessionServices {
     /// power sources via `effective_timeouts_now` (synced
     /// power plan, then backend state, then Balanced
     /// defaults), and the same roots retained for family usage
-    /// and policy audit. The lock timeout, session kind, and
-    /// actuator options remain the caller's to establish
-    /// (lock policy, session detection, hibernate probe).
+    /// and policy audit. Family-gate publishing is on, as in
+    /// [`SessionServicesConfig::new`]. The lock timeout,
+    /// session kind, and actuator options remain the caller's
+    /// to establish (lock policy, session detection, hibernate
+    /// probe).
     pub fn load(
         roots: BackendRoots,
         lock_idle_timeout_secs: i64,
@@ -432,6 +482,53 @@ impl SessionServices {
             (None, _) => {}
         }
 
+        // 4b. Publish the family decision to the gate seam
+        // login/lock consult, when configured. No family
+        // child, no roots, or no decision publishes nothing
+        // and is not an error; an unchanged snapshot is not
+        // rewritten; a failure is reported, never fatal, and
+        // leaves the dedup state untouched so the next tick
+        // retries. Independent of executor dry-run (see the
+        // module docs).
+        let mut family_gate_published = false;
+        let mut family_gate_error = None;
+        if self.publish_family_gate {
+            if let (Some(decision), Some(family), Some(roots)) =
+                (&family_decision, &self.family, &self.roots)
+            {
+                let child = family.child().to_string();
+                let category = family.category().map(str::to_string);
+                let decision = decision.clone();
+                let roots = roots.clone();
+                match crate::family_gate::render_family_gate(
+                    &child,
+                    input.date,
+                    input.hour,
+                    &decision,
+                    category.as_deref(),
+                ) {
+                    Ok(text) if self.last_family_gate_text.as_deref() == Some(text.as_str()) => {
+                        // Unchanged snapshot: dedup, no rewrite.
+                    }
+                    Ok(_) => match crate::family_gate::publish_family_gate_decision(
+                        &roots,
+                        &child,
+                        input.date,
+                        input.hour,
+                        &decision,
+                        category.as_deref(),
+                    ) {
+                        Ok(published_text) => {
+                            self.last_family_gate_text = Some(published_text);
+                            family_gate_published = true;
+                        }
+                        Err(error) => family_gate_error = Some(error.to_string()),
+                    },
+                    Err(error) => family_gate_error = Some(error),
+                }
+            }
+        }
+
         // 5. Audit consequential outcomes. Failures collect;
         // they never break the tick or undo an outcome.
         let mut audit_errors = Vec::new();
@@ -499,6 +596,8 @@ impl SessionServices {
             family_recorded_mins,
             family_events,
             family_error,
+            family_gate_published,
+            family_gate_error,
             audit_errors,
             next_wake_delay_secs,
         }
@@ -623,6 +722,14 @@ mod tests {
     }
 
     fn family_services(roots: BackendRoots) -> SessionServices {
+        family_services_with(roots, true, None)
+    }
+
+    fn family_services_with(
+        roots: BackendRoots,
+        publish_family_gate: bool,
+        category: Option<&str>,
+    ) -> SessionServices {
         let mut config = SessionServicesConfig::new(
             timeouts(0, 0, 0),
             timeouts(0, 0, 0),
@@ -630,8 +737,9 @@ mod tests {
             true,
             SessionKind::X11,
         );
-        config.family = Some(FamilyConfig::new("Jo", None));
+        config.family = Some(FamilyConfig::new("Jo", category));
         config.roots = Some(roots);
+        config.publish_family_gate = publish_family_gate;
         SessionServices::new(config)
     }
 
@@ -1099,5 +1207,202 @@ mod tests {
         assert_eq!(svc.idle_watcher().timeouts(), timeouts(1, 0, 0));
         let report = svc.tick(&TickInput::new(120, true), &mut exec);
         assert_eq!(report.idle_actions, vec![IdleAction::DisplayOff]);
+    }
+
+    #[test]
+    fn family_gate_published_first_tick_deduped_then_republished_on_change() {
+        // Publishing is on by default in a fresh config.
+        assert!(
+            SessionServicesConfig::new(
+                timeouts(0, 0, 0),
+                timeouts(0, 0, 0),
+                0,
+                true,
+                SessionKind::X11,
+            )
+            .publish_family_gate
+        );
+        let temp = TempRoots::new("gate-publish");
+        seed_family(&temp.roots);
+        let mut svc = family_services(temp.roots.clone());
+        let mut exec = FakeExecutor::default();
+        let gate = crate::family_gate::family_gate_file(&temp.roots);
+        assert!(!gate.exists());
+
+        // First tick publishes the exact seam snapshot.
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert!(report.family_gate_published);
+        assert_eq!(report.family_gate_error, None);
+        assert_eq!(
+            std::fs::read_to_string(&gate).unwrap(),
+            "crabby-family-gate 1\n\
+             child\tJo\n\
+             date\t2026-12-18\n\
+             hour\t12\n\
+             decision\tallowed\n\
+             remaining-mins\t15\n\
+             category\tnone\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&gate).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // Identical tick: deduped, no rewrite (proved by the
+        // externally deleted file staying deleted).
+        std::fs::remove_file(&gate).unwrap();
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert!(!report.family_gate_published);
+        assert_eq!(report.family_gate_error, None);
+        assert!(!gate.exists(), "unchanged snapshot is not rewritten");
+
+        // Hour change republishes even at the same instant.
+        let mut input = family_input(1_000_000);
+        input.hour = 13;
+        let report = svc.tick(&input, &mut exec);
+        assert!(report.family_gate_published);
+        assert_eq!(report.family_gate_error, None);
+        let text = std::fs::read_to_string(&gate).unwrap();
+        assert!(text.contains("hour\t13\n"), "{text:?}");
+        assert!(text.contains("decision\tallowed\n"), "{text:?}");
+
+        // Decision change republishes: 15 minutes of usage
+        // exhausts Jo's cap.
+        let mut input = family_input(1_000_000 + 15 * 60);
+        input.hour = 13;
+        let report = svc.tick(&input, &mut exec);
+        assert_eq!(
+            report.family_decision,
+            Some(FamilyDecision::ScreenTimeExhausted)
+        );
+        assert!(report.family_gate_published);
+        let text = std::fs::read_to_string(&gate).unwrap();
+        assert!(
+            text.contains("decision\tscreen-time-exhausted\n"),
+            "{text:?}"
+        );
+        assert!(text.contains("remaining-mins\tnone\n"), "{text:?}");
+    }
+
+    #[test]
+    fn family_gate_opt_out_writes_nothing() {
+        let temp = TempRoots::new("gate-opt-out");
+        seed_family(&temp.roots);
+        let mut svc = family_services_with(temp.roots.clone(), false, None);
+        let mut exec = FakeExecutor::default();
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        // The family decision still ticks and is surfaced;
+        // only the seam publish is off, and that is no error.
+        assert_eq!(
+            report.family_decision,
+            Some(FamilyDecision::Allowed {
+                remaining_mins: Some(15)
+            })
+        );
+        assert!(!report.family_gate_published);
+        assert_eq!(report.family_gate_error, None);
+        assert!(!crate::family_gate::family_gate_file(&temp.roots).exists());
+    }
+
+    #[test]
+    fn family_gate_no_family_or_no_roots_writes_nothing() {
+        // Roots but no family child: nothing publishable.
+        let temp = TempRoots::new("gate-no-family");
+        seed_family(&temp.roots);
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert_eq!(report.family_decision, None);
+        assert!(!report.family_gate_published);
+        assert_eq!(report.family_gate_error, None);
+        assert!(!crate::family_gate::family_gate_file(&temp.roots).exists());
+
+        // Family child without roots: the family error is
+        // surfaced as before, and the gate adds no error of
+        // its own.
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        let mut svc = SessionServices::new(config);
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert!(report.family_error.is_some());
+        assert!(!report.family_gate_published);
+        assert_eq!(report.family_gate_error, None);
+    }
+
+    #[test]
+    fn family_gate_render_error_surfaced_not_fatal() {
+        // Category "none" is reserved in the seam format, so
+        // rendering fails every tick: surfaced, not fatal,
+        // nothing written, decision still reported.
+        let temp = TempRoots::new("gate-render-error");
+        seed_family(&temp.roots);
+        let mut svc = family_services_with(temp.roots.clone(), true, Some("none"));
+        let mut exec = FakeExecutor::default();
+        for _ in 0..2 {
+            let report = svc.tick(&family_input(1_000_000), &mut exec);
+            assert!(report.family_decision.is_some());
+            assert!(!report.family_gate_published);
+            assert!(
+                report
+                    .family_gate_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("none")),
+                "{:?}",
+                report.family_gate_error
+            );
+            assert!(!crate::family_gate::family_gate_file(&temp.roots).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn family_gate_write_error_surfaced_retried_victim_intact() {
+        let temp = TempRoots::new("gate-write-error");
+        seed_family(&temp.roots);
+        // Symlinked gate target: the guarded write must
+        // refuse and leave the victim untouched.
+        let victim = temp.base.join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        let gate = crate::family_gate::family_gate_file(&temp.roots);
+        std::os::unix::fs::symlink(&victim, &gate).unwrap();
+
+        let mut svc = family_services(temp.roots.clone());
+        let mut exec = FakeExecutor::default();
+        // Two identical ticks both attempt and both fail:
+        // the failure is surfaced, never fatal, and does not
+        // update the dedup state.
+        for _ in 0..2 {
+            let report = svc.tick(&family_input(1_000_000), &mut exec);
+            assert!(report.family_decision.is_some());
+            assert!(!report.family_gate_published);
+            assert!(report.family_gate_error.is_some());
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        }
+        // Clearing the obstruction lets the next identical
+        // tick publish.
+        std::fs::remove_file(&gate).unwrap();
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert!(report.family_gate_published);
+        assert_eq!(report.family_gate_error, None);
+        assert!(std::fs::read_to_string(&gate)
+            .unwrap()
+            .contains("decision\tallowed\n"));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
     }
 }

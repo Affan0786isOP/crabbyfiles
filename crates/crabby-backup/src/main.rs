@@ -4559,8 +4559,30 @@ fn main() {
             }
             return;
         }
+        // Leap-24 bundle trust policy from the same trusted-key
+        // flags as --verify-signatures.
+        let bundle_policy = {
+            let mut trusted: Vec<[u8; 32]> = Vec::new();
+            for hexkey in &args.trusted_keys {
+                match parse_hex_32(hexkey, "trusted key") {
+                    Ok(k) => trusted.push(k),
+                    Err(e) => fail(e),
+                }
+            }
+            for key_path in &args.trusted_key_files {
+                match load_public_key(std::path::Path::new(key_path)) {
+                    Ok(k) => trusted.push(k),
+                    Err(e) => fail(e),
+                }
+            }
+            BundleTrustPolicy {
+                trusted_keys: trusted,
+                require_signed: args.require_signed,
+                require_trusted: args.require_trusted,
+            }
+        };
         if let Some(bundle) = &args.inspect_bundle {
-            match inspect_bundle(std::path::Path::new(bundle)) {
+            match inspect_bundle_with_trust(std::path::Path::new(bundle), &bundle_policy) {
                 Ok((_manifest, info)) => {
                     println!("{}: {}", tr(&locale, "bundle.inspect", &[]), info.summary())
                 }
@@ -4575,16 +4597,17 @@ fn main() {
             };
             let bundle = std::path::Path::new(bundle);
             let destination = std::path::Path::new(destination);
-            match plan_bundle_import(bundle, destination) {
+            match plan_bundle_import_with_trust(bundle, destination, &bundle_policy) {
                 Ok(plan) => {
                     println!("{}: {}", tr(&locale, "bundle.import", &[]), plan.summary());
-                    match execute_bundle_import(bundle, destination) {
+                    match execute_bundle_import_with_trust(bundle, destination, &bundle_policy) {
                         Ok(report) => println!(
-                            "imported snapshot {} ({} new chunk(s), {} reused, {} legacy file(s))",
+                            "imported snapshot {} ({} new chunk(s), {} reused, {} legacy file(s), {})",
                             report.snapshot_id,
                             report.new_chunks,
                             report.reused_chunks,
-                            report.legacy_files
+                            report.legacy_files,
+                            report.signature.label()
                         ),
                         Err(e) => fail(e),
                     }

@@ -136,6 +136,12 @@ pub use channels::{
     assess_channel_switch, evaluate_offer, evaluate_offers, plan_rollback, rollout_bucket, Channel,
     ChannelSwitch, OfferDecision, RollbackPlan, RollbackRefusal, UpdatePolicy, VersionHistory,
 };
+pub mod install_exec;
+pub use install_exec::{
+    execute_install_batch, install_batch_txn_path, recover_install_batch, BatchInstallItem,
+    InstallBatchReport, InstallBatchTxn, InstalledBatchApp, INSTALL_BATCH_TXN_FILE,
+    MAX_INSTALL_BATCH,
+};
 pub mod txn;
 pub mod uninstall_exec;
 pub use uninstall_exec::{

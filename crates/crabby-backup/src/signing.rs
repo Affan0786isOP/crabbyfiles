@@ -220,9 +220,10 @@ impl ManifestSignature {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SignatureVerdict {
     /// No sidecar: digest chain only, as before Leap-23.
+    #[default]
     Unsigned,
     /// Valid signature by a configured trusted key.
     Trusted { key_id: String, signed_unix: u64 },
@@ -318,46 +319,58 @@ pub fn sign_manifest(
     Ok(sig)
 }
 
-/// Verify one snapshot's sidecar against its manifest bytes
-/// and the trusted key set.
-pub fn verify_manifest_signature(snapshot_dir: &Path, trusted: &[[u8; 32]]) -> SignatureVerdict {
+/// Load a snapshot's exact `manifest.sig` text, if present
+/// (Leap-24: bundle export carries these exact bytes).
+/// Symlinked/oversized/non-UTF-8 sidecars are refused, never
+/// followed or truncated.
+pub fn load_signature_text(snapshot_dir: &Path) -> Result<Option<String>> {
+    let path = snapshot_dir.join(SIGNATURE_NAME);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(_) => return Ok(None),
+        Ok(m) => m,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return invalid("manifest.sig is not a regular file");
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&path)?
+        .take(MAX_SIGNATURE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SIGNATURE_BYTES {
+        return invalid("manifest.sig is oversized");
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| BackupError::Invalid("manifest.sig is not UTF-8".into()))
+}
+
+/// Verify a sidecar's exact text against exact manifest bytes
+/// (Leap-24: the same check for a snapshot directory and for
+/// a signature record inside a `.crabbundle`, so a bundle
+/// cannot claim a weaker verdict than the snapshot would).
+/// `None` is unsigned; with no trusted keys a valid signature
+/// is untrusted, never trusted.
+pub fn verify_signature_text(
+    manifest_text: &str,
+    signature_text: Option<&str>,
+    trusted: &[[u8; 32]],
+) -> SignatureVerdict {
     if trusted.len() > MAX_TRUSTED_KEYS {
         return SignatureVerdict::Invalid(format!(
             "more than {MAX_TRUSTED_KEYS} trusted keys configured"
         ));
     }
-    let path = snapshot_dir.join(SIGNATURE_NAME);
-    let meta = match fs::symlink_metadata(&path) {
-        Err(_) => return SignatureVerdict::Unsigned,
-        Ok(m) => m,
+    let Some(text) = signature_text else {
+        return SignatureVerdict::Unsigned;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return SignatureVerdict::Invalid("manifest.sig is not a regular file".into());
-    }
-    let mut bytes = Vec::new();
-    let read = fs::File::open(&path).and_then(|mut f| {
-        std::io::Read::by_ref(&mut f)
-            .take(MAX_SIGNATURE_BYTES + 1)
-            .read_to_end(&mut bytes)
-    });
-    if read.is_err() {
-        return SignatureVerdict::Invalid("manifest.sig could not be read".into());
-    }
-    if bytes.len() as u64 > MAX_SIGNATURE_BYTES {
+    if text.len() as u64 > MAX_SIGNATURE_BYTES {
         return SignatureVerdict::Invalid("manifest.sig is oversized".into());
     }
-    let Ok(text) = String::from_utf8(bytes) else {
-        return SignatureVerdict::Invalid("manifest.sig is not UTF-8".into());
-    };
-    let sig = match ManifestSignature::from_text(&text) {
+    let sig = match ManifestSignature::from_text(text) {
         Ok(s) => s,
         Err(e) => return SignatureVerdict::Invalid(e.to_string()),
     };
-    let manifest_text = match read_manifest_text(snapshot_dir) {
-        Ok(t) => t,
-        Err(e) => return SignatureVerdict::Invalid(format!("manifest unreadable: {e}")),
-    };
-    let manifest = match crate::SnapshotManifest::from_text(&manifest_text) {
+    let manifest = match crate::SnapshotManifest::from_text(manifest_text) {
         Ok(m) => m,
         Err(e) => return SignatureVerdict::Invalid(format!("manifest unparseable: {e}")),
     };
@@ -394,6 +407,25 @@ pub fn verify_manifest_signature(snapshot_dir: &Path, trusted: &[[u8; 32]]) -> S
             signed_unix: sig.signed_unix,
         }
     }
+}
+
+/// Verify one snapshot's sidecar against its manifest bytes
+/// and the trusted key set.
+pub fn verify_manifest_signature(snapshot_dir: &Path, trusted: &[[u8; 32]]) -> SignatureVerdict {
+    let text = match load_signature_text(snapshot_dir) {
+        Ok(t) => t,
+        Err(e) => return SignatureVerdict::Invalid(e.to_string()),
+    };
+    if text.is_none() {
+        // Preserve the oversized-trusted-set verdict even for
+        // unsigned snapshots (verify_signature_text checks it).
+        return verify_signature_text("", None, trusted);
+    }
+    let manifest_text = match read_manifest_text(snapshot_dir) {
+        Ok(t) => t,
+        Err(e) => return SignatureVerdict::Invalid(format!("manifest unreadable: {e}")),
+    };
+    verify_signature_text(&manifest_text, text.as_deref(), trusted)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

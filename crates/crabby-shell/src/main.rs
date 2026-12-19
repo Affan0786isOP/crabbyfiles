@@ -97,6 +97,7 @@
 //!     [--wake-cap-secs N]
 //!     [--tz-offset-secs N | --tz-file PATH]
 //!     [--lock-idle-secs N] [--dry-run] [--family-child NAME]
+//!     [--no-family-gate-publish]
 //!     [--activity-file PATH] [--power-root PATH]
 //!     [--session-kind x11|wayland|unknown]
 //!   crabby-shell session-services --touch-activity
@@ -110,7 +111,14 @@
 //! use the fixed --tz-offset-secs, or the DST-aware offset
 //! from a --tz-file TZif database loaded once at startup
 //! (never re-read; no system-zone discovery); a
-//! family block is surfaced and audited, not enforced; and
+//! family block is surfaced and audited, and with
+//! --family-child the loop also publishes the family-gate
+//! seam (applets/family-gate.txt) whenever the verdict
+//! changes, so crabby-login/crabby-lock can enforce it via
+//! CRABBY_FAMILY_GATE_FILE; publishing happens even under
+//! --dry-run (which only stops the idle actuators) unless
+//! --no-family-gate-publish is given, and the loop itself
+//! never locks or kills anything for a family block; and
 //! --dry-run is OFF by default — without it, idle deadlines
 //! run real systemctl/loginctl/xset commands. Backend roots
 //! follow the Settings applets, so CRABBY_SETTINGS_FILE
@@ -10418,6 +10426,7 @@ usage: crabby-shell session-services [--once | --max-ticks N]
          [--wake-cap-secs N]
          [--tz-offset-secs N | --tz-file PATH]
          [--lock-idle-secs N] [--dry-run] [--family-child NAME]
+         [--no-family-gate-publish]
          [--activity-file PATH] [--power-root PATH]
          [--session-kind x11|wayland|unknown]
        crabby-shell session-services --touch-activity
@@ -10436,8 +10445,18 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        --tz-offset-secs
   --lock-idle-secs N   lock after N idle seconds (N >= 0, default 0 = never)
   --dry-run            plan idle actions but execute none of them
+                       (family-gate publishing below still happens)
   --family-child NAME  follow this family profile (block is surfaced
-                       and audited, not enforced)
+                       and audited; the loop also publishes the
+                       applets/family-gate.txt seam whenever the
+                       verdict changes, for crabby-login/crabby-lock
+                       enforcement via CRABBY_FAMILY_GATE_FILE --
+                       even under --dry-run, which only stops the
+                       idle actuators)
+  --no-family-gate-publish
+                       with --family-child, do not publish the
+                       family-gate seam (the block is then only
+                       surfaced and audited, as before)
   --activity-file PATH activity seam: a file whose mtime advancing
                        counts as user activity (no input events read)
   --touch-activity     producer mode: touch the --activity-file seam
@@ -10447,7 +10466,8 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        --activity-file and conflicts with every
                        loop flag (--once/--max-ticks/--wake-cap-secs/
                        --tz-offset-secs/--tz-file/--lock-idle-secs/
-                       --dry-run/--family-child/--power-root/
+                       --dry-run/--family-child/
+                       --no-family-gate-publish/--power-root/
                        --session-kind)
   --power-root PATH    power-supply sysfs root
                        (default /sys/class/power_supply)
@@ -10470,6 +10490,10 @@ struct SessionServicesArgs {
     lock_idle_secs: i64,
     dry_run: bool,
     family_child: Option<String>,
+    /// Opt out of publishing the family-gate seam on verdict
+    /// change (only meaningful with `family_child`; harmless
+    /// without one, like the flag itself).
+    no_family_gate_publish: bool,
     activity_file: Option<std::path::PathBuf>,
     /// Producer mode: touch `activity_file` and exit instead
     /// of running the loop (parse guarantees the file is set
@@ -10512,6 +10536,7 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut lock_idle_secs: Option<i64> = None;
     let mut dry_run = false;
     let mut family_child: Option<String> = None;
+    let mut no_family_gate_publish = false;
     let mut activity_file: Option<std::path::PathBuf> = None;
     let mut touch_activity = false;
     let mut power_root: Option<std::path::PathBuf> = None;
@@ -10530,6 +10555,12 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--dry-run given more than once".into());
                 }
                 dry_run = true;
+            }
+            "--no-family-gate-publish" => {
+                if no_family_gate_publish {
+                    return Err("--no-family-gate-publish given more than once".into());
+                }
+                no_family_gate_publish = true;
             }
             "--touch-activity" => {
                 if touch_activity {
@@ -10672,6 +10703,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--dry-run")
         } else if family_child.is_some() {
             Some("--family-child")
+        } else if no_family_gate_publish {
+            Some("--no-family-gate-publish")
         } else if power_root.is_some() {
             Some("--power-root")
         } else if session_kind.is_some() {
@@ -10694,6 +10727,7 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         lock_idle_secs: lock_idle_secs.unwrap_or(0),
         dry_run,
         family_child,
+        no_family_gate_publish,
         activity_file,
         touch_activity,
         power_root: power_root
@@ -10893,6 +10927,12 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
             session_services_one_line(error)
         );
     }
+    if let Some(error) = &report.family_gate_error {
+        println!(
+            "session-services family-gate-error {}",
+            session_services_one_line(error)
+        );
+    }
     for error in &report.audit_errors {
         println!(
             "session-services audit-error {}",
@@ -10918,16 +10958,18 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// date/hour use the fixed `--tz-offset-secs` or, with
 /// `--tz-file`, the per-tick offset from that TZif database
 /// (loaded once at startup, never re-read, no system-zone
-/// discovery), a family block is surfaced and audited but not
-/// enforced, and without `--dry-run` idle deadlines execute
+/// discovery), a family block is surfaced and audited and,
+/// with `--family-child`, published to the family-gate seam
+/// on verdict change for login/lock enforcement (even under
+/// `--dry-run`; `--no-family-gate-publish` opts out; the loop
+/// itself never locks or kills for a block), and without
+/// `--dry-run` idle deadlines execute
 /// real `systemctl`/`loginctl`/`xset` commands. An unreadable
 /// or invalid `--tz-file` is a usage error (exit 2) before
 /// any service state is loaded.
 fn session_services_cli(args: &[String]) -> i32 {
-    use crabby_shell::idle_actuators::{
-        detect_session_kind_from_env, ActuatorOptions, CommandExecutor,
-    };
-    use crabby_shell::session_services::{FamilyConfig, SessionServices};
+    use crabby_shell::idle_actuators::{detect_session_kind_from_env, CommandExecutor};
+    use crabby_shell::session_services::{FamilyConfig, SessionServices, SessionServicesConfig};
     use crabby_shell::session_services_loop::{
         on_ac_from_sysfs, run_loop, DryRunExecutor, LoopOptions, SysfsProbe, SystemClock,
     };
@@ -10985,14 +11027,22 @@ fn session_services_cli(args: &[String]) -> i32 {
         .family_child
         .as_deref()
         .map(|child| FamilyConfig::new(child, None));
-    let mut services = SessionServices::load(
-        roots,
+    // Build the config explicitly (mirroring
+    // `SessionServices::load`: both power sources' timeouts
+    // from the roots, default actuator options, roots kept
+    // for family usage/audit) so the family-gate publish
+    // opt-out can be wired in.
+    let mut config = SessionServicesConfig::new(
+        crabby_shell::settings_applet_consumers::effective_timeouts_now(&roots, true),
+        crabby_shell::settings_applet_consumers::effective_timeouts_now(&roots, false),
         parsed.lock_idle_secs,
         on_ac,
         session_kind,
-        ActuatorOptions::default(),
-        family,
     );
+    config.family = family;
+    config.roots = Some(roots);
+    config.publish_family_gate = !parsed.no_family_gate_publish;
+    let mut services = SessionServices::new(config);
     let options = LoopOptions {
         max_ticks: parsed.max_ticks,
         wake_cap_secs: parsed.wake_cap_secs,
@@ -11029,7 +11079,8 @@ fn session_services_cli(args: &[String]) -> i32 {
     };
     println!(
         "session-services done ticks={} executed={} refusals={} \
-         failures={} family_blocks={} audit_errors={} dry_run={}",
+         failures={} family_blocks={} audit_errors={} dry_run={} \
+         family_gate_publishes={} family_gate_errors={}",
         summary.ticks,
         summary.executed,
         summary.refusals,
@@ -11037,6 +11088,8 @@ fn session_services_cli(args: &[String]) -> i32 {
         summary.family_blocks,
         summary.audit_errors,
         parsed.dry_run,
+        summary.family_gate_publishes,
+        summary.family_gate_errors,
     );
     0
 }
@@ -13229,6 +13282,7 @@ mod session_services_cli_tests {
             &["--lock-idle-secs", "0"],
             &["--dry-run"],
             &["--family-child", "kid"],
+            &["--no-family-gate-publish"],
             &["--power-root", "/tmp"],
             &["--session-kind", "x11"],
         ];
@@ -13244,6 +13298,37 @@ mod session_services_cli_tests {
             );
             assert!(err.contains(conflict[0]), "{conflict:?}: {err}");
         }
+    }
+
+    #[test]
+    fn session_services_no_family_gate_publish_parse() {
+        // Default: publishing on (opt-out flag absent), with or
+        // without a family child.
+        let parsed = parse_session_services_args(&ss_args(&["--once"])).expect("loop args parse");
+        assert!(!parsed.no_family_gate_publish);
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--once",
+            "--dry-run",
+            "--family-child",
+            "kid",
+            "--no-family-gate-publish",
+        ]))
+        .expect("opt-out parses alongside --family-child/--dry-run");
+        assert!(parsed.no_family_gate_publish);
+        assert_eq!(parsed.family_child.as_deref(), Some("kid"));
+        // Harmless without --family-child (nothing to publish).
+        let parsed = parse_session_services_args(&ss_args(&["--no-family-gate-publish"]))
+            .expect("opt-out alone parses");
+        assert!(parsed.no_family_gate_publish);
+        // Repeated flag is a strict rc2-style parse error,
+        // mirroring --dry-run.
+        let err = parse_session_services_args(&ss_args(&[
+            "--no-family-gate-publish",
+            "--no-family-gate-publish",
+        ]))
+        .err()
+        .expect("repeated --no-family-gate-publish is an error");
+        assert_eq!(err, "--no-family-gate-publish given more than once");
     }
 
     #[test]

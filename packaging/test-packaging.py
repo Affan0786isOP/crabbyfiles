@@ -3076,6 +3076,25 @@ def _session_services_unit_problems(text):
                    "WantedBy=graphical-session.target"):
         if needle not in text:
             problems.append(f"unit missing {needle}")
+    # The family-gate auto-publish behavior must stay
+    # documented in the unit: adding --family-child via
+    # drop-in publishes the seam even under --dry-run unless
+    # opted out, and login/lock need the env pointer. Pin
+    # the comment tokens so the note cannot silently rot.
+    for needle in ("--no-family-gate-publish",
+                   "CRABBY_FAMILY_GATE_FILE",
+                   "applets/family-gate.txt"):
+        if needle not in text:
+            problems.append(f"unit missing family-gate note {needle}")
+    # ...but the packaged default itself must not opt out or
+    # configure a child: publishing stays a drop-in choice.
+    if exec_lines:
+        argv = exec_lines[0].removeprefix("ExecStart=").split()
+        if "--family-child" in argv:
+            problems.append("packaged unit must not set --family-child")
+        if "--no-family-gate-publish" in argv:
+            problems.append(
+                "packaged unit must not set --no-family-gate-publish")
     return problems
 
 
@@ -3098,6 +3117,9 @@ def test_session_services_unit(tmp):
     mutated = text.replace("activity.seam", "other.seam")
     check(_session_services_unit_problems(mutated),
           "desyncing the activity seam path is caught")
+    mutated = text.replace("--no-family-gate-publish", "--bogus")
+    check(_session_services_unit_problems(mutated),
+          "dropping the family-gate opt-out note is caught")
 
 
 def main():

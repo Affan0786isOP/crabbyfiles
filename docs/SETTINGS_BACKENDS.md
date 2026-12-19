@@ -242,7 +242,12 @@ fail-closed stale evaluation, and crabby-login/crabby-lock
 consult it via `CRABBY_FAMILY_GATE_FILE`, refusing the model
 auth attempt with the family reason before lockout/authenticator
 (both remain previews — no secure-lock claim; a real greeter/
-session-lock consumer and live-session observation stay owed); troubleshooting runs observe-only host
+session-lock consumer and live-session observation stay owed).
+Publishing is no longer manual-only: `session-services
+--family-child NAME` auto-publishes the seam whenever the
+verdict changes (even under `--dry-run`, which only stops the
+idle actuators; `--no-family-gate-publish` opts out), while
+`family-gate --publish` remains the one-shot manual path; troubleshooting runs observe-only host
 probes and writes a probe report. Remote, speech, phone/modem,
 storage spaces, and optimize stay state-only and say so in the
 apply status; round 4 adds guarded planning/probe models for

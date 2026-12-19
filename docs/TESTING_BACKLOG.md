@@ -452,7 +452,19 @@ app, the testing still owed before the app can be called done.
       7-Zip binary not yet)
 - [ ] Crabby-written ZIP/TAR/7z extracted by third-party tools
       (7-Zip, WinRAR, libarchive, py7zr) with exact contents
-- [ ] Password-path mutation/truncation sweeps (KDF cost noted)
+- [x] Password-path mutation/truncation sweeps (KDF cost noted)
+      (2026-12-18: `password_sweep` tests sweep ZipCrypto,
+      WinZip AES AE-1/AE-2, 7z AES folder/header, RAR5
+      entry/headers and RAR4 entry/headers through the app
+      model — every truncation/offset for the cheap-KDF
+      formats, strided for RAR (fixed 262144-round RAR4 KDF,
+      RAR5 kdf_count-12 fixture), cycles=19 7z fixtures
+      excluded for KDF cost; structural salt/IV/check-value/
+      KDF-parameter mutations pin wrong-password vs corrupt
+      and the NumCyclesPower/kdf_count <= 24 caps refuse
+      before hashing. Still owed above: real WinRAR/7-Zip
+      binary interop; a hostile header can still force one
+      bounded 2^24 derivation at the cap)
 - [x] ZIP64 read/write: python zipfile + Info-ZIP unzip interop,
       saturated-field and extra-field edge cases (2026-12-17:
       python force_zip64 archive opens/tests clean; Crabby
@@ -1644,6 +1656,19 @@ app, the testing still owed before the app can be called done.
       attempt with the family reason before lockout/
       authenticator (no lockout penalty, preview honesty
       kept). Fixture/model evidence only
+- [x] Family-gate auto-publish wiring (2026-12-18, glint):
+      `session_services` tick publishes `applets/family-gate.txt`
+      on verdict change when a family child is configured
+      (`publish_family_gate` config, default on; CLI
+      `--no-family-gate-publish` strict rc2 opt-out, conflicts
+      with `--touch-activity`; publishing happens even under
+      `--dry-run`, which only stops idle actuators; summary
+      line gains `family_gate_publishes`/`family_gate_errors`);
+      packaged unit comment + test-packaging pins document the
+      drop-in behavior and the `CRABBY_FAMILY_GATE_FILE`
+      pointer login/lock need. Fixture/model evidence only —
+      live greeter/session enforcement stays owed in the
+      live-session item below
 - [x] Session-services DST timezone database (2026-12-18,
       glint): `LoopOptions.tz_database` resolves the family
       date/hour offset per tick via `TzDatabase::offset_at`

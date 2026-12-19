@@ -49,15 +49,15 @@ use crate::verify_plan::{
     VerificationPlan, VerifyEntry, VerifyPolicy,
 };
 use crate::{
-    apply_retention, compare_snapshots, execute_bundle_import, execute_restore,
-    execute_shared_store_gc, execute_shared_store_migration, export_bundle, inspect_bundle,
-    list_snapshots, load_history, plan_bundle_import, plan_gc, plan_restore,
-    plan_shared_store_for_jobs, plan_shared_store_gc, run_backup, verify_snapshot, BackupJob,
-    BundleImportPlan, BundleImportReport, BundleInfo, ChainHealth, Churn, ConflictPolicy,
-    DeletedFile, FileEntry, FileVersion, GcPlan, GfsDecision, HistoryEntry, JobDraft,
-    QuotaForecast, RestorePlan, RestoreReport, RunReport, SharedGcPlan, SharedGcReport,
-    SharedStorePlan, SharedStorePolicy, SnapshotDiff, SnapshotGrowth, Timeline,
-    TimelineRestorePlan, VerifyReport,
+    apply_retention, compare_snapshots, execute_bundle_import_with_trust, execute_restore,
+    execute_shared_store_gc, execute_shared_store_migration, export_bundle,
+    inspect_bundle_with_trust, list_snapshots, load_history, plan_bundle_import_with_trust,
+    plan_gc, plan_restore, plan_shared_store_for_jobs, plan_shared_store_gc, run_backup,
+    verify_snapshot, BackupJob, BundleImportPlan, BundleImportReport, BundleInfo,
+    BundleTrustPolicy, ChainHealth, Churn, ConflictPolicy, DeletedFile, FileEntry, FileVersion,
+    GcPlan, GfsDecision, HistoryEntry, JobDraft, QuotaForecast, RestorePlan, RestoreReport,
+    RunReport, SharedGcPlan, SharedGcReport, SharedStorePlan, SharedStorePolicy, SnapshotDiff,
+    SnapshotGrowth, Timeline, TimelineRestorePlan, VerifyReport,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -264,6 +264,9 @@ struct PendingBundleImport {
     bundle: PathBuf,
     destination: PathBuf,
     plan: BundleImportPlan,
+    /// Leap-24 trust policy the plan was approved under;
+    /// execute re-plans and runs under exactly this policy.
+    policy: BundleTrustPolicy,
 }
 
 /// Bounded view of a stored repair plan (Leap-17): exact
@@ -327,6 +330,27 @@ struct PendingSharedGc {
     job_ids: Vec<String>,
     shared_store: PathBuf,
     fingerprint: String,
+}
+
+/// Build a bundle trust policy from hex trusted keys
+/// (bounded like `verify_signatures`).
+fn bundle_policy(
+    trusted_keys_hex: &[String],
+    require_signed: bool,
+    require_trusted: bool,
+) -> Result<BundleTrustPolicy, String> {
+    if trusted_keys_hex.len() > MAX_TRUSTED_KEYS {
+        return Err(format!("more than {MAX_TRUSTED_KEYS} trusted keys"));
+    }
+    let mut trusted_keys = Vec::new();
+    for k in trusted_keys_hex {
+        trusted_keys.push(parse_hex_32(k, "trusted key").map_err(|e| e.to_string())?);
+    }
+    Ok(BundleTrustPolicy {
+        trusted_keys,
+        require_signed,
+        require_trusted,
+    })
 }
 
 pub struct AgentApi {
@@ -1624,8 +1648,30 @@ impl AgentApi {
     /// anything. Leap-6 bundle agent surface: bundles were
     /// CLI/library only. Read-only; audited.
     pub fn inspect_bundle(&mut self, bundle: &Path, now: i64) -> Result<BundleInfo, String> {
+        self.inspect_bundle_with_trust(bundle, &[], false, false, now)
+    }
+
+    /// [`Self::inspect_bundle`] under a Leap-24 trust policy:
+    /// trusted public keys (64 hex each, bounded) and
+    /// require-signed/trusted gates. The verdict rides in
+    /// `BundleInfo::signature`; an invalid signature refuses.
+    pub fn inspect_bundle_with_trust(
+        &mut self,
+        bundle: &Path,
+        trusted_keys_hex: &[String],
+        require_signed: bool,
+        require_trusted: bool,
+        now: i64,
+    ) -> Result<BundleInfo, String> {
         self.read_gate("inspect_bundle", now)?;
-        match inspect_bundle(bundle) {
+        let policy = match bundle_policy(trusted_keys_hex, require_signed, require_trusted) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log(now, "inspect_bundle", e.clone(), false, "no state changed");
+                return Err(e);
+            }
+        };
+        match inspect_bundle_with_trust(bundle, &policy) {
             Ok((_manifest, info)) => {
                 self.log(
                     now,
@@ -1661,8 +1707,36 @@ impl AgentApi {
         destination: &Path,
         now: i64,
     ) -> Result<BundleImportPlan, String> {
+        self.plan_bundle_import_with_trust(bundle, destination, &[], false, false, now)
+    }
+
+    /// [`Self::plan_bundle_import`] under a Leap-24 trust
+    /// policy, stored with the pending plan so execute runs
+    /// under exactly the policy that was approved.
+    pub fn plan_bundle_import_with_trust(
+        &mut self,
+        bundle: &Path,
+        destination: &Path,
+        trusted_keys_hex: &[String],
+        require_signed: bool,
+        require_trusted: bool,
+        now: i64,
+    ) -> Result<BundleImportPlan, String> {
         self.read_gate("plan_bundle_import", now)?;
-        match plan_bundle_import(bundle, destination) {
+        let policy = match bundle_policy(trusted_keys_hex, require_signed, require_trusted) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_bundle_import",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        match plan_bundle_import_with_trust(bundle, destination, &policy) {
             Ok(plan) => {
                 self.log(
                     now,
@@ -1675,6 +1749,7 @@ impl AgentApi {
                     bundle: bundle.to_path_buf(),
                     destination: destination.to_path_buf(),
                     plan: plan.clone(),
+                    policy,
                 });
                 Ok(plan)
             }
@@ -2691,7 +2766,8 @@ impl AgentApi {
     /// file. Control + confirmation: it writes a new file
     /// carrying backed-up content (the export itself refuses
     /// to overwrite an existing file and refuses an incomplete
-    /// snapshot). A bundle is not encrypted or signed.
+    /// snapshot). A signed snapshot's sidecar rides in the
+    /// bundle (Leap-24); a bundle is not encrypted.
     pub fn export_bundle(
         &mut self,
         job_id: &str,
@@ -2760,7 +2836,8 @@ impl AgentApi {
             );
             return Err("no pending bundle import plan; call plan_bundle_import first".into());
         };
-        match plan_bundle_import(&pending.bundle, &pending.destination) {
+        match plan_bundle_import_with_trust(&pending.bundle, &pending.destination, &pending.policy)
+        {
             Ok(fresh)
                 if fresh.info == pending.plan.info
                     && fresh.snapshot_dir == pending.plan.snapshot_dir => {}
@@ -2789,19 +2866,24 @@ impl AgentApi {
                 return Err(e.to_string());
             }
         }
-        match execute_bundle_import(&pending.bundle, &pending.destination) {
+        match execute_bundle_import_with_trust(
+            &pending.bundle,
+            &pending.destination,
+            &pending.policy,
+        ) {
             Ok(report) => {
                 self.log(
                     now,
                     "execute_bundle_import",
                     format!(
-                        "{} -> {}: snapshot {} ({} new chunk(s), {} reused, {} legacy file(s))",
+                        "{} -> {}: snapshot {} ({} new chunk(s), {} reused, {} legacy file(s), {})",
                         pending.bundle.display(),
                         pending.destination.display(),
                         report.snapshot_id,
                         report.new_chunks,
                         report.reused_chunks,
-                        report.legacy_files
+                        report.legacy_files,
+                        report.signature.label()
                     ),
                     true,
                     "the imported snapshot can be pruned by retention; existing snapshots were not overwritten",

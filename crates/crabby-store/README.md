@@ -399,6 +399,40 @@ facade still drives the state machine only (it has no store
 home); GUI batch uninstall and bus registration are still
 owed. Nothing executes an uninstaller binary.
 
+## On-disk batch install execution (Leap-24)
+
+`src/install_exec.rs` executes the Leap-20 unified plan
+against a real store home from local artifact files (CLI
+`--install-batch-execute --request <app>...
+--manifest-file <signed manifest> --pubkey <64 hex>
+--artifact <app>=<local-file>... [--depends ...]
+[--range-depends ...] [--opt-in ...] [--no-recommended]
+[--budget-bytes <n>] [--home <dir>]`): the plan is computed
+from persisted state (caller `--installed` overrides are
+refused), and the whole batch is preflighted before anything
+moves — exactly one artifact per app to install, each
+size+SHA-256 verified against the signed entry, no symlinked
+or unknown-file target directories, no mismatched bytes
+already at a target, known disk-space shortfall refuses, and
+any pending install/uninstall journal refuses. A journal
+(`install-batch-txn.txt`, fingerprint-checked, atomic +
+fsynced) records the ordered install set with pinned hashes
+before the first artifact moves; execution stages + installs
+dependencies first through the verified paths, records each
+install, saves state once, clears the journal last.
+Already-satisfied apps need no artifact; skipped
+recommendations/optionals ride in the report.
+`--recover-install-batch` rolls a pending journal forward
+when every item is recorded or its artifact verifies against
+the journal pin, otherwise rolls the unrecorded items back
+(the batch lands whole or not at all), and refuses with the
+journal kept on version drift, a recorded item whose
+artifact no longer verifies, or unknown files in a rollback
+target. The agent facade still drives the state machine only
+(it has no store home); GUI batch install and bus
+registration are still owed. Nothing downloads or executes
+an installer.
+
 ## Tests
 
 ```sh
