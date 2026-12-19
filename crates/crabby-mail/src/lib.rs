@@ -122,11 +122,25 @@ pub use sieve::{
     MAX_MANAGESIEVE_LINE, MAX_MANAGESIEVE_REPLY_LINES, MAX_VACATION_TRIGGER_BATCH,
 };
 pub mod arc;
+pub mod jmap;
 pub use arc::{
     arc_summary, parse_arc_header_block, parse_arc_headers, plan_arc_seal, plan_arc_trust,
     validate_arc_chain, ArcAuthResults, ArcChain, ArcError, ArcIssue, ArcMessageSignature,
     ArcResult, ArcSeal, ArcSealPlan, ArcSet, ArcTrust, ArcValidation, ArcVerdict, ChainValidation,
     MAX_ARC_HEADERS, MAX_ARC_HEADER_BYTES, MAX_ARC_INSTANCES, MAX_ARC_METHODS,
+};
+pub use jmap::{
+    build_request, expand_download_url, expand_event_source_url, expand_upload_url,
+    flags_from_keywords, keywords_from_flags, local_folder_for_role, negotiate, parse_changes,
+    parse_email_summary, parse_identity, parse_mailbox, parse_response, parse_search_snippet,
+    parse_session, parse_set_result, parse_state_change, parse_thread, plan_changes,
+    plan_email_patch, plan_email_query, plan_get, plan_push_subscription, plan_search_snippets,
+    plan_set, plan_submission, plan_sync_round, plan_upload, plan_vacation, result_reference,
+    validate_creation_id, validate_email_filter, validate_id, validate_keyword, Changes,
+    CoreLimits, JmapAccount, JmapEmailSummary, JmapError, JmapIdentity, JmapMailbox, JmapResult,
+    JmapThread, MethodCall, MethodResponse, Negotiation, Response, SearchSnippet, Session,
+    SetResult, StateChange, SyncStep, UploadPlan, CAP_CORE, CAP_MAIL, CAP_SUBMISSION, CAP_VACATION,
+    MAX_JMAP_BYTES,
 };
 pub mod dsn;
 pub use dsn::{
