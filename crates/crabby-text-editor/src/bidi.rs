@@ -320,6 +320,48 @@ pub fn resolve_levels(
 
     // X1-X10 subset: explicit levels + override, isolates.
     let mut classes: Vec<BidiClass> = chars.iter().map(|&c| bidi_class(c)).collect();
+    // FSI direction (first strong inside the isolate, skipping
+    // nested isolates) precomputed in O(n): a naive scan-ahead
+    // per FSI is O(n^2) on a run of FSI chars (20k FSI took
+    // ~7s). First match isolate initiators to their PDI with a
+    // stack (`B` is a barrier, as in the scan), then one reverse
+    // pass computes, for each position, the first strong class
+    // at the current nesting level before an unmatched PDI/`B`.
+    let fsi_rtl: Vec<bool> = {
+        let mut matching_pdi: Vec<Option<usize>> = vec![None; chars.len()];
+        let mut open: Vec<usize> = Vec::new();
+        for (i, &class) in classes.iter().enumerate() {
+            match class {
+                BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => open.push(i),
+                BidiClass::PDI => {
+                    if let Some(start) = open.pop() {
+                        matching_pdi[start] = Some(i);
+                    }
+                }
+                BidiClass::B => open.clear(),
+                _ => {}
+            }
+        }
+        // first_strong[i] = first strong at nesting level 0 when
+        // scanning from i (nested isolate contents skipped).
+        let mut first_strong: Vec<Option<BidiClass>> = vec![None; chars.len() + 1];
+        for i in (0..chars.len()).rev() {
+            first_strong[i] = match classes[i] {
+                BidiClass::B | BidiClass::PDI => None,
+                BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
+                    matching_pdi[i].map_or(None, |pdi| first_strong[pdi + 1])
+                }
+                class if class.is_strong() => Some(class),
+                _ => first_strong[i + 1],
+            };
+        }
+        (0..chars.len())
+            .map(|i| {
+                classes[i] == BidiClass::FSI
+                    && first_strong[i + 1].is_some_and(|c| c != BidiClass::L)
+            })
+            .collect()
+    };
     let mut levels = vec![base_level; chars.len()];
     let mut stack = vec![StackEntry {
         level: base_level,
@@ -355,34 +397,13 @@ pub fn resolve_levels(
             }
             BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
                 // Isolate initiator takes the current level (X5a);
-                // FSI direction = first strong inside (simplified:
-                // scan ahead to matching PDI / paragraph end).
+                // FSI direction = first strong inside, from the
+                // O(n) precompute above.
                 levels[i] = top.level;
                 let odd = match classes[i] {
                     BidiClass::RLI => true,
                     BidiClass::LRI => false,
-                    _ => {
-                        let mut depth = 0usize;
-                        let mut rtl = false;
-                        for &c in &chars[i + 1..] {
-                            match bidi_class(c) {
-                                BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => depth += 1,
-                                BidiClass::PDI => {
-                                    if depth == 0 {
-                                        break;
-                                    }
-                                    depth -= 1;
-                                }
-                                BidiClass::B => break,
-                                cl if depth == 0 && cl.is_strong() => {
-                                    rtl = cl != BidiClass::L;
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        rtl
-                    }
+                    _ => fsi_rtl[i],
                 };
                 match next_level(top.level, odd) {
                     Some(l) if overflow_isolate == 0 => {
@@ -535,6 +556,18 @@ pub fn resolve_levels(
         BidiClass::R | BidiClass::EN | BidiClass::AN => Some(BidiClass::R),
         _ => None,
     };
+    // Nearest strong direction on each side in O(n) total;
+    // searching per neutral run is O(n^2) when neutral runs are
+    // separated by non-strong non-neutrals (e.g. ON/BN repeats).
+    // `next_strong` is precomputed over unresolved classes;
+    // the "before" direction is tracked as runs resolve (a
+    // resolved run counts as strong context for the next run,
+    // matching a backward search over the mutated classes).
+    let mut next_strong: Vec<Option<BidiClass>> = vec![None; classes.len() + 1];
+    for j in (0..classes.len()).rev() {
+        next_strong[j] = strong_dir(classes[j]).or(next_strong[j + 1]);
+    }
+    let mut before_dir = sos;
     let mut i = 0;
     while i < classes.len() {
         if neutral(classes[i]) {
@@ -542,13 +575,8 @@ pub fn resolve_levels(
             while i < classes.len() && neutral(classes[i]) {
                 i += 1;
             }
-            let before = (0..start)
-                .rev()
-                .find_map(|j| strong_dir(classes[j]))
-                .unwrap_or(sos);
-            let after = (i..classes.len())
-                .find_map(|j| strong_dir(classes[j]))
-                .unwrap_or(sos);
+            let before = before_dir;
+            let after = next_strong[i].unwrap_or(sos);
             for j in start..i {
                 classes[j] = if before == after {
                     before
@@ -558,7 +586,13 @@ pub fn resolve_levels(
                     BidiClass::R
                 };
             }
+            if let Some(dir) = strong_dir(classes[i - 1]) {
+                before_dir = dir;
+            }
         } else {
+            if let Some(dir) = strong_dir(classes[i]) {
+                before_dir = dir;
+            }
             i += 1;
         }
     }
@@ -756,6 +790,52 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), items4.len());
+    }
+
+    #[test]
+    fn fsi_direction_from_first_strong_inside() {
+        // FSI + Hebrew: isolate level is odd (RTL).
+        let (resolved, _) = resolve_levels("\u{2068}אב\u{2069}", Some(BaseDirection::Ltr));
+        assert_eq!(resolved[1].1 % 2, 1, "{resolved:?}");
+        // FSI + Latin: isolate level is even (LTR).
+        let (resolved, _) = resolve_levels("\u{2068}ab\u{2069}", Some(BaseDirection::Ltr));
+        assert_eq!(resolved[1].1 % 2, 0, "{resolved:?}");
+        // Strong inside a nested isolate does not decide the
+        // outer FSI: Latin after the nested RLI decides (LTR).
+        let (resolved, _) = resolve_levels(
+            "\u{2068}\u{2067}אב\u{2069}ab\u{2069}",
+            Some(BaseDirection::Ltr),
+        );
+        assert_eq!(resolved[5].1 % 2, 0, "{resolved:?}");
+        // No strong inside: defaults LTR.
+        let (resolved, _) = resolve_levels("\u{2068}123\u{2069}", Some(BaseDirection::Ltr));
+        assert_eq!(resolved[1].1 % 2, 0, "{resolved:?}");
+    }
+
+    #[test]
+    fn fsi_flood_is_not_quadratic() {
+        // Regression: per-FSI scan-ahead made 20k FSI chars take
+        // ~7s (extrapolating to minutes at the 100k cap). The
+        // one-pass precompute resolves 50k FSI in milliseconds;
+        // the generous bound only fails on a quadratic relapse.
+        let text = "\u{2068}".repeat(50_000) + "א";
+        let start = std::time::Instant::now();
+        let (resolved, report) = resolve_levels(&text, Some(BaseDirection::Ltr));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "50k FSI took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(resolved.len(), 50_001);
+        assert_eq!(report.chars, 50_001);
+        assert!(report.max_level <= MAX_LEVEL + 2);
+        // Alternating neutral/BN runs (the other per-run search)
+        // also stay linear.
+        let text = "!\u{200b}".repeat(50_000);
+        let start = std::time::Instant::now();
+        let (items, _) = visual_order(&text, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(items.len(), 50_000); // BN chars removed (X9)
     }
 
     #[test]

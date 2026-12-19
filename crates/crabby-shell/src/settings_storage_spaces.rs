@@ -338,6 +338,9 @@ impl StoragePool {
                     match (pass, kind) {
                         (0, "disk") => {
                             let (bytes, health) = value.split_once(':')?;
+                            if health.contains(':') {
+                                return None;
+                            }
                             pool.add_disk(PoolDisk {
                                 id: name.to_string(),
                                 bytes: bytes.parse().ok()?,
@@ -355,6 +358,9 @@ impl StoragePool {
                                 "fixed" => false,
                                 _ => return None,
                             };
+                            if it.next().is_some() {
+                                return None;
+                            }
                             pool.add_space(Space {
                                 name: name.to_string(),
                                 resiliency,
@@ -367,11 +373,15 @@ impl StoragePool {
                         _ => Some(()), // other pass / unknown kind handled below
                     }
                 })();
-                if pass == 1 {
-                    let kind = line.split(['.', '=']).next().unwrap_or("");
-                    if ok.is_none() || !matches!(kind, "disk" | "space") {
-                        skipped += 1;
-                    }
+                // Count each corrupt line once, in the pass
+                // that owns its kind: disk failures in pass 0
+                // (previously never counted), space/unknown
+                // failures in pass 1.
+                let kind = line.split(['.', '=']).next().unwrap_or("");
+                match pass {
+                    0 if kind == "disk" && ok.is_none() => skipped += 1,
+                    1 if kind != "disk" && (ok.is_none() || kind != "space") => skipped += 1,
+                    _ => {}
                 }
             }
         }
@@ -409,21 +419,43 @@ impl StorageSpacesSettings {
         lines.join("\n")
     }
 
-    pub fn from_text(text: &str) -> StorageSpacesSettings {
+    /// Counted parse for the backend boundary: oversize is
+    /// an error (never silently defaults), an invalid
+    /// boolean is counted (never silently false), and pool
+    /// corruption adds to the count.
+    pub fn from_text_counted(text: &str) -> Result<(StorageSpacesSettings, usize), String> {
+        if text.len() > MAX_TEXT_BYTES + 4096 {
+            return Err(format!(
+                "storage spaces settings text is {} bytes (max {})",
+                text.len(),
+                MAX_TEXT_BYTES + 4096
+            ));
+        }
         let mut s = StorageSpacesSettings::default();
+        let mut skipped = 0usize;
         let mut rest = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
-                Some(("storage_spaces.warn_overcommit", v)) => {
-                    s.warn_overcommit = v == "true";
-                }
+                Some(("storage_spaces.warn_overcommit", v)) => match v.trim() {
+                    "true" => s.warn_overcommit = true,
+                    "false" => s.warn_overcommit = false,
+                    _ => skipped += 1,
+                },
                 _ => rest.push(line),
             }
         }
-        if let Ok((pool, _)) = StoragePool::from_text(&rest.join("\n")) {
-            s.pool = pool;
-        }
-        s
+        let (pool, pool_skipped) =
+            StoragePool::from_text(&rest.join("\n")).map_err(|e| e.to_string())?;
+        s.pool = pool;
+        skipped += pool_skipped;
+        Ok((s, skipped))
+    }
+
+    /// Lossy convenience parse; backend uses counted.
+    pub fn from_text(text: &str) -> StorageSpacesSettings {
+        Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default()
     }
 }
 
@@ -596,5 +628,26 @@ mod rows_tests {
             .iter()
             .any(|r| r.id == "storage_spaces.warn_overcommit"));
         assert!(rows.iter().any(|r| r.id == "storage_spaces.pool"));
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn counted_parse_garbage_bool_and_oversize() {
+        let (s, skipped) =
+            StorageSpacesSettings::from_text_counted("storage_spaces.warn_overcommit=banana\n")
+                .unwrap();
+        assert_eq!(skipped, 1);
+        assert!(s.warn_overcommit, "garbage keeps default true, counted");
+        assert!(
+            StorageSpacesSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 4097)).is_err()
+        );
+        // Extra field in a disk line is corrupt, counted.
+        let (_, skipped) =
+            StorageSpacesSettings::from_text_counted("disk.a=10737418240:healthy:extra\n").unwrap();
+        assert_eq!(skipped, 1);
     }
 }

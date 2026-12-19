@@ -634,6 +634,9 @@ struct App {
     script_dialogs: std::collections::VecDeque<String>,
     /// `location.href = ...` target waiting to be followed.
     pending_script_navigation: Option<String>,
+    /// Programmatic scroll waiting for the next page layout
+    /// (applied + clamped there, like `pending_anchor`).
+    pending_scroll_request: Option<ScrollRequest>,
     /// Script-navigation chain for loop protection.
     script_nav_chain: Vec<String>,
     following_script_nav: bool,
@@ -869,6 +872,7 @@ impl App {
             pending_download_attr: None,
             script_dialogs: std::collections::VecDeque::new(),
             pending_script_navigation: None,
+            pending_scroll_request: None,
             script_nav_chain: Vec::new(),
             following_script_nav: false,
             hover: Point::new(-100.0, -100.0),
@@ -905,7 +909,7 @@ impl App {
         } else if index >= self.a11y_control_start {
             let control_index = index - self.a11y_control_start;
             if let Some((rect, control)) = self.control_rects.get(control_index).cloned() {
-                self.apply_control(&control, 0.5, rect);
+                self.apply_control(&control, 0.5, 0.5, rect);
             }
         }
     }
@@ -1298,6 +1302,7 @@ impl App {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
+                let mut script_scroll = None;
                 let mut runtime = None;
                 self.apply_media_env(&mut doc);
                 if fetched.is_html {
@@ -1308,6 +1313,7 @@ impl App {
                     let (report, page_runtime) = run_document_scripts_with_runtime(&mut doc);
                     doc.load_images();
                     script_navigation = report.navigation;
+                    script_scroll = report.scroll_request;
                     self.script_dialogs.extend(report.alert_messages);
                     runtime = Some(page_runtime);
                 } else if is_image {
@@ -1347,6 +1353,9 @@ impl App {
                 if let Some(target) = script_navigation {
                     self.pending_script_navigation =
                         resolve_url(&fetched.final_url, &target).or(Some(target));
+                }
+                if script_scroll.is_some() {
+                    self.pending_scroll_request = script_scroll;
                 }
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage::new(
@@ -1630,6 +1639,9 @@ impl App {
         doc.load_webfonts();
         let (report, runtime) = run_document_scripts_with_runtime(&mut doc);
         self.script_dialogs.extend(report.alert_messages);
+        if report.scroll_request.is_some() {
+            self.pending_scroll_request = report.scroll_request;
+        }
         doc.load_images();
         let title = doc.title.clone();
         self.page = Some(LoadedPage::new(url.to_string(), doc, false, Some(runtime)));
@@ -1780,6 +1792,9 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
+        }
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -1907,6 +1922,9 @@ impl App {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
         }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
+        }
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
         }
@@ -1939,6 +1957,9 @@ impl App {
         if let Some(target) = &outcome.navigation {
             self.pending_script_navigation =
                 resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if outcome.scroll_request.is_some() {
+            self.pending_scroll_request = outcome.scroll_request.clone();
         }
         if let Some(first) = outcome.errors.first() {
             self.status = format!("Script error: {first}");
@@ -2506,9 +2527,16 @@ impl App {
         }
     }
 
-    /// Click on a form widget. `fraction` is the click x within
-    /// the control (range thumbs).
-    fn apply_control(&mut self, control: &ControlHit, fraction: f32, anchor: Rect) {
+    /// Click on a form widget. `fraction`/`fraction_y` are the
+    /// click position within the control (range thumbs, image
+    /// submit coordinates).
+    fn apply_control(
+        &mut self,
+        control: &ControlHit,
+        fraction: f32,
+        fraction_y: f32,
+        anchor: Rect,
+    ) {
         if control.disabled {
             self.status = "That control is disabled".into();
             return;
@@ -2557,11 +2585,27 @@ impl App {
                 self.form_state.focused = Some(control.key.clone());
                 self.address_focused = false;
             }
-            ControlKind::Button { submit, reset } => {
+            ControlKind::Button {
+                submit,
+                reset,
+                image,
+            } => {
                 if *reset {
                     self.reset_form(control);
                 } else if *submit {
-                    self.submit_form(control);
+                    // Image buttons report the click point in
+                    // CSS px from the border box (control size
+                    // is zoomed document px).
+                    let image_click = if *image {
+                        let zoom = self.session.active().zoom.max(0.01);
+                        Some((
+                            (fraction.clamp(0.0, 1.0) * control.w / zoom) as i32,
+                            (fraction_y.clamp(0.0, 1.0) * control.h / zoom) as i32,
+                        ))
+                    } else {
+                        None
+                    };
+                    self.submit_form(control, image_click);
                 } else {
                     self.status = "Button clicked".into();
                 }
@@ -2636,7 +2680,7 @@ impl App {
     /// as the backend specifies. The shell used to rebuild
     /// entries itself and silently dropped hidden fields, sent
     /// select labels, and downgraded multipart to urlencoded.
-    fn submit_form(&mut self, control: &ControlHit) {
+    fn submit_form(&mut self, control: &ControlHit, image_click: Option<(i32, i32)>) {
         // Page submit handlers can cancel the submission.
         if let Some(info) = &control.form {
             if let Some(path) = self.form_path(info.index) {
@@ -2678,6 +2722,7 @@ impl App {
                 ControlKind::Radio => Some(FormControlKind::Radio),
                 ControlKind::Select { .. } => Some(FormControlKind::Select),
                 ControlKind::TextArea { .. } => Some(FormControlKind::Textarea),
+                ControlKind::Button { image: true, .. } => Some(FormControlKind::Image),
                 ControlKind::Button { submit: true, .. } => Some(FormControlKind::Submit),
                 ControlKind::Text { .. } | ControlKind::Range { .. } | ControlKind::Color => {
                     Some(FormControlKind::Text)
@@ -2710,6 +2755,7 @@ impl App {
                 ControlKind::Button { .. } => {
                     if widget.key == control.key {
                         submitter = Some(idx);
+                        form.controls[idx].image_click = image_click;
                     }
                 }
                 ControlKind::File { .. } => {
@@ -2725,10 +2771,9 @@ impl App {
         // the form's default button, as in browsers.
         if submitter.is_none() && !matches!(control.kind, ControlKind::Button { submit: true, .. })
         {
-            submitter = form
-                .controls
-                .iter()
-                .position(|c| c.kind == FormControlKind::Submit && !c.disabled);
+            submitter = form.controls.iter().position(|c| {
+                matches!(c.kind, FormControlKind::Submit | FormControlKind::Image) && !c.disabled
+            });
         }
         let problems = form.validate_for_submitter(submitter);
         if !problems.is_empty() {
@@ -6763,6 +6808,34 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             app.status = format!("Anchor #{fragment} not found on this page");
         }
     }
+    // Programmatic scroll (window.scrollTo / scrollIntoView /
+    // scrollTop=) applies against this layout, then the same
+    // clamp below bounds it -- a propagated `hidden` axis
+    // locks at 0, exactly as browsers refuse the scroll.
+    if let Some(request) = app.pending_scroll_request.take() {
+        match request {
+            ScrollRequest::To { x, y } => {
+                app.page_scroll_x = x as f32 * zoom;
+                app.page_scroll = y as f32 * zoom;
+            }
+            ScrollRequest::IntoView { path, block } => {
+                if let Some(y) = layout.element_y(&path) {
+                    app.page_scroll = match block.as_str() {
+                        "center" => y - canvas.height() / 2.0,
+                        // Element height is not in the offset
+                        // table; end aligns near the bottom.
+                        "end" => y - canvas.height() + 40.0 * zoom,
+                        "nearest"
+                            if y >= app.page_scroll && y < app.page_scroll + canvas.height() =>
+                        {
+                            app.page_scroll
+                        }
+                        _ => y,
+                    };
+                }
+            }
+        }
+    }
     // Root overflow propagation decides whether the page
     // itself may scroll on each axis: a propagated `hidden`
     // (or `clip`, interpreted as `hidden`) locks the axis at
@@ -6775,6 +6848,13 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     app.page_scroll_x = app.page_scroll_x.clamp(0.0, max_scroll_x);
     let scroll = app.page_scroll;
     let scroll_x = app.page_scroll_x;
+    // Keep the page realm's scrollX/scrollY in sync with the
+    // clamped shell position (wheel/keyboard/programmatic).
+    if let Some(page) = &mut app.page {
+        if let Some(runtime) = &mut page.runtime {
+            runtime.set_scroll((scroll_x / zoom) as f64, (scroll / zoom) as f64);
+        }
+    }
     let ox = canvas.x() - scroll_x;
     let oy = canvas.y() - scroll;
     app.page_scroll_boxes = layout
@@ -9613,7 +9693,12 @@ fn main() {
                     } else {
                         0.0
                     };
-                    app.apply_control(&control, fraction, rect);
+                    let fraction_y = if rect.height() > 0.0 {
+                        (pt.y - rect.y()) / rect.height()
+                    } else {
+                        0.0
+                    };
+                    app.apply_control(&control, fraction, fraction_y, rect);
                     dirty = true;
                     // fall through to redraw below
                 } else {
@@ -9813,7 +9898,7 @@ fn main() {
                                 app.navigate_input(&input);
                             } else if let Some(control) = app.focused_control() {
                                 if matches!(control.kind, ControlKind::Text { .. }) {
-                                    app.submit_form(&control);
+                                    app.submit_form(&control, None);
                                 } else if matches!(control.kind, ControlKind::TextArea { .. }) {
                                     let mut value = control.value.clone();
                                     value.push('\n');

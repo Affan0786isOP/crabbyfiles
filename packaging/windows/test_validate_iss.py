@@ -149,6 +149,44 @@ class FixtureTests(unittest.TestCase):
         proc = run_validator(self.root, "--require-binaries")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_traversal_under_app_refused(self):
+        # {app}\..\..\evil starts with {app} but installs,
+        # launches, or recursively deletes outside the app dir.
+        self.mutate('Source: "{#RepoRoot}\\LICENSE"; '
+                    'DestDir: "{app}"',
+                    'Source: "{#RepoRoot}\\LICENSE"; '
+                    'DestDir: "{app}\\..\\..\\evil"')
+        self.assert_fails("escapes {app}")
+        self.mutate('Type: dirifempty; Name: "{app}\\docs"',
+                    'Type: filesandordirs; '
+                    'Name: "{app}\\..\\..\\*"')
+        self.assert_fails("recursive delete must stay")
+        self.mutate('Source: "{#RepoRoot}\\LICENSE"; '
+                    'DestDir: "{app}"; Flags: ignoreversion',
+                    'Source: "{#RepoRoot}\\LICENSE"; '
+                    'DestDir: "{app}"; '
+                    'DestName: "..\\..\\evil.exe"; '
+                    'Flags: ignoreversion')
+        self.assert_fails("DestName")
+
+    def test_duplicate_param_and_case_variant_setup_key(self):
+        self.mutate('Source: "{#RepoRoot}\\LICENSE"',
+                    'Source: "{#RepoRoot}\\LICENSE"; '
+                    'source: "{#RepoRoot}\\README.md"')
+        self.assert_fails("duplicate parameter")
+        self.iss.write_text(self.original.replace(
+            "[Setup]\n", "[Setup]\nappversion=9.9.9\n", 1))
+        self.assert_fails("duplicate key")
+
+    def test_malformed_catalog_row_is_clean_failure(self):
+        tsv = self.root / "packaging/suite-apps.tsv"
+        tsv.write_text(tsv.read_text() + "row-without-tabs\n")
+        proc = run_validator(self.root)
+        self.assertEqual(proc.returncode, 1,
+                         proc.stdout + proc.stderr)
+        self.assertIn("malformed catalog row", proc.stdout)
+        self.assertNotIn("Traceback", proc.stderr)
+
 
 class WingetDraftTests(unittest.TestCase):
     def test_draft_is_clearly_unsigned_unpublished_placeholder(self):

@@ -29,7 +29,9 @@
 //! listing, Preview shows a bounded text/hex preview of the
 //! selected entry, the overwrite mode (skip/replace/fail) is
 //! explicit, Ctrl+click multi-selects, queue rows have a remove
-//! control. Keys: E extract all, T test, I inspect, P preview, C convert,
+//! control. Keys: E extract all, T test, I inspect, P preview, C convert, D edit
+//! (rename/delete selected, add queued files; writes a new
+//! verified archive, original never overwritten),
 //! arrows move selection, Ctrl+F focuses the filter.
 //! Keyboard / assistive tech (issue #9): Tab and Shift+Tab move
 //! through every control (command bar, create-queue remove
@@ -55,7 +57,7 @@
 //! keyboard-focus state for screenshots; CRABBY_ARCHIVE_DEMO=1
 //! loads the labeled sample,
 //! queues two sample files, and runs the integrity test;
-//! CRABBY_ARCHIVE_DIALOG=preview|inspect|convert|password|password-error|none
+//! CRABBY_ARCHIVE_DIALOG=preview|inspect|convert|edit|password|password-error|none
 //! (password states preview the first entry, prompting if it is
 //! encrypted; a dummy masked value / rejected attempt is shown
 //! for screenshot QA only), CRABBY_ARCHIVE_FILTER=text,
@@ -80,11 +82,11 @@ use crabby_archive::password_prompt::{
     password_required, scrub_password, wrong_password, PasswordPrompt,
 };
 use crabby_archive::{
-    analyze_listing, converted_name, format_label, format_size, load_archive_prefs,
-    looks_like_archive, sample_archive, sample_deb_archive, sample_split_archive,
-    sample_zip64_archive, save_archive_prefs, ArchiveDoc, ArchivePrefs, ConvertPlan, CreateFormat,
-    CreateSpec, DropQueue, EntryPreview, EntryStatus, EntryView, Overwrite, QueueState,
-    Result as ArchiveResult, SortKey,
+    analyze_listing, converted_name, edit_spec_for, edited_name, format_label, format_size,
+    load_archive_prefs, looks_like_archive, sample_archive, sample_deb_archive,
+    sample_split_archive, sample_zip64_archive, save_archive_prefs, ArchiveDoc, ArchivePrefs,
+    ConvertPlan, CreateFormat, CreateSpec, DropQueue, EditOp, EntryPreview, EntryStatus, EntryView,
+    Overwrite, QueueState, Result as ArchiveResult, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
@@ -239,6 +241,11 @@ enum Pending {
         indices: Option<Vec<usize>>,
         label: String,
     },
+    Edit {
+        ops: Vec<EditOp>,
+        label: String,
+        clear_queue: bool,
+    },
 }
 
 struct App {
@@ -260,6 +267,9 @@ struct App {
     /// Modal convert/repack dialog open; scope toggle inside it.
     convert_dialog: bool,
     convert_selected_only: bool,
+    /// Modal edit dialog open; rename field text inside it.
+    edit_dialog: bool,
+    edit_rename: String,
     filter: String,
     filter_focused: bool,
     sort: SortKey,
@@ -320,6 +330,8 @@ impl App {
             inspect: false,
             convert_dialog: false,
             convert_selected_only: false,
+            edit_dialog: false,
+            edit_rename: String::new(),
             filter: String::new(),
             filter_focused: false,
             sort,
@@ -411,6 +423,9 @@ impl App {
             Pending::Convert { indices, .. } => {
                 self.try_convert(indices.as_deref(), Some(&password))
             }
+            Pending::Edit {
+                ops, clear_queue, ..
+            } => self.try_edit(ops, Some(&password), *clear_queue),
             Pending::Test => {
                 let report = self.doc.test_integrity_with_password(Some(&password));
                 let wrong = report.results.iter().any(
@@ -450,6 +465,7 @@ impl App {
                     }
                     Pending::Extract { .. } => format!("Extract failed: {e}"),
                     Pending::Convert { .. } => format!("Convert failed: {e}"),
+                    Pending::Edit { .. } => format!("Edit failed: {e}"),
                     Pending::Test => format!("Test failed: {e}"),
                 };
             }
@@ -475,6 +491,9 @@ impl App {
             }
             Pending::Convert { label, .. } => {
                 format!("Convert cancelled — {label} was not converted; nothing written.")
+            }
+            Pending::Edit { label, .. } => {
+                format!("Edit cancelled — {label} was not edited; nothing written.")
             }
             Pending::Test => "Test cancelled — password-protected entries were not tested.".into(),
         };
@@ -705,6 +724,163 @@ impl App {
         self.convert_dialog = false;
         self.status = format!("{}: {}", out.display(), report.summary(self.spec.format));
         Ok(())
+    }
+    /// Writable spec for an edit: keep the archive's format
+    /// where a writer exists (read-only containers edit into
+    /// ZIP, stated in the dialog), at the current level tier.
+    fn edit_spec(&self) -> CreateSpec {
+        let mut spec = edit_spec_for(self.doc.format, self.spec.level);
+        if spec.format == CreateFormat::TarGz && !spec.level.compresses() {
+            spec.level = crabby_archive::CompressionLevel::Normal;
+        }
+        spec
+    }
+    fn edit_out_path(&self) -> PathBuf {
+        let base = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let spec = self.edit_spec();
+        let name = edited_name(&self.doc.display_name, spec);
+        let ext = spec.format.extension();
+        let stem = name
+            .strip_suffix(&format!(".{ext}"))
+            .unwrap_or(&name)
+            .to_string();
+        let mut out = base.join(&name);
+        let mut n = 1;
+        while out.exists() {
+            out = base.join(format!("{stem}-{n}.{ext}"));
+            n += 1;
+        }
+        out
+    }
+    fn open_edit(&mut self) {
+        if self.doc.entries.is_empty() {
+            self.status = "Nothing to edit — this archive has no entries.".into();
+            return;
+        }
+        if self.return_focus.is_none() {
+            self.return_focus = self.a11y.focused_id().map(str::to_string);
+        }
+        self.inspect = false;
+        self.preview = None;
+        self.convert_dialog = false;
+        self.edit_dialog = true;
+        self.edit_rename = self
+            .selected
+            .first()
+            .and_then(|i| self.doc.entries.get(*i))
+            .map(|e| e.name.trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        self.status =
+            "Edit: rename or delete the selected entries, or add the queued files. Writes a new verified archive; the original is never overwritten. Esc closes."
+                .into();
+    }
+    /// Run one edit action from the dialog, prompting for the
+    /// password first when kept encrypted entries need it
+    /// (the dialog warns the output will not be encrypted).
+    fn run_edit(&mut self, ops: Vec<EditOp>, label: String, clear_queue: bool) {
+        match self.try_edit(&ops, None, clear_queue) {
+            Ok(()) => {}
+            Err(e) if password_required(&e) => {
+                let plan = self.doc.edit_plan(&ops);
+                let detail = format!(
+                    "{} in {} include {} password-protected. Enter the archive password to edit. The new {} archive will NOT be password-protected.",
+                    label,
+                    self.doc.display_name,
+                    plan.encrypted,
+                    self.edit_spec().format.label()
+                );
+                self.edit_dialog = false;
+                self.show_prompt(
+                    Pending::Edit {
+                        ops,
+                        label,
+                        clear_queue,
+                    },
+                    detail,
+                );
+            }
+            Err(e) => self.status = format!("Edit failed: {e}"),
+        }
+    }
+    fn try_edit(
+        &mut self,
+        ops: &[EditOp],
+        password: Option<&[u8]>,
+        clear_queue: bool,
+    ) -> ArchiveResult<()> {
+        let spec = self.edit_spec();
+        let out = self.edit_out_path();
+        let report = self.doc.edit_to_file(ops, spec, &out, password)?;
+        self.edit_dialog = false;
+        if clear_queue {
+            self.queue.clear();
+        }
+        self.status = format!("{}: {}", out.display(), report.summary(spec.format));
+        Ok(())
+    }
+    fn edit_rename_selected(&mut self) {
+        let Some(&index) = self.selected.first() else {
+            self.status = "Select an entry to rename first.".into();
+            return;
+        };
+        let new_name = self.edit_rename.trim().to_string();
+        if new_name.is_empty() {
+            self.status = "Rename: type the new entry name first.".into();
+            return;
+        }
+        let label = format!(
+            "rename of {}",
+            self.doc
+                .entries
+                .get(index)
+                .map(|e| e.name.as_str())
+                .unwrap_or("entry")
+        );
+        self.run_edit(vec![EditOp::Rename { index, new_name }], label, false);
+    }
+    fn edit_delete_selected(&mut self) {
+        if self.selected.is_empty() {
+            self.status = "Select entries to delete first.".into();
+            return;
+        }
+        let ops: Vec<EditOp> = self
+            .selected
+            .iter()
+            .map(|&index| EditOp::Delete { index })
+            .collect();
+        let label = format!(
+            "deletion of {} selected entr{}",
+            ops.len(),
+            if ops.len() == 1 { "y" } else { "ies" }
+        );
+        self.run_edit(ops, label, false);
+    }
+    fn edit_add_queued(&mut self) {
+        if self.queue.ready_count() == 0 {
+            self.status =
+                "Queue is empty: drop files onto the window first, then add them here.".into();
+            return;
+        }
+        match self.queue.expand() {
+            Ok((items, warnings)) => {
+                let count = items.len();
+                let ops: Vec<EditOp> = items.into_iter().map(EditOp::Add).collect();
+                let label = format!(
+                    "addition of {count} queued entr{}",
+                    if count == 1 { "y" } else { "ies" }
+                );
+                if !warnings.is_empty() {
+                    self.status = warnings.join("; ");
+                }
+                self.run_edit(ops, label, true);
+            }
+            Err(e) => self.status = format!("Edit failed: {e}"),
+        }
     }
     fn drop_files(&mut self, paths: Vec<PathBuf>) {
         self.drag_over = false;
@@ -1025,6 +1201,15 @@ impl App {
                 self.status = format!("Compression level: {}.", self.spec.level.label());
             }
             "convert-run" => self.run_convert(),
+            "edit" => self.open_edit(),
+            "edit-rename" => self.edit_rename_selected(),
+            "edit-delete" => self.edit_delete_selected(),
+            "edit-add-queued" => self.edit_add_queued(),
+            "edit-close" => {
+                self.edit_dialog = false;
+                self.status = "Edit closed — nothing written.".into();
+            }
+            "edit-rename-field" => {}
             "convert-cancel" => {
                 self.convert_dialog = false;
                 self.status = "Convert cancelled — nothing written.".into();
@@ -1139,6 +1324,9 @@ impl App {
                             prompt.replace(&text);
                         }
                     }
+                    "edit-rename-field" => {
+                        self.edit_rename = text.chars().take(512).collect();
+                    }
                     _ => {}
                 },
                 ui::A11yCommand::SelectChild {
@@ -1236,7 +1424,7 @@ impl App {
                 _ => return false,
             }
         }
-        if self.preview.is_some() || self.inspect || self.convert_dialog {
+        if self.preview.is_some() || self.inspect || self.convert_dialog || self.edit_dialog {
             match key {
                 Key::Escape => {
                     self.preview = None;
@@ -1245,6 +1433,14 @@ impl App {
                         self.convert_dialog = false;
                         self.status = "Convert cancelled — nothing written.".into();
                     }
+                    if self.edit_dialog {
+                        self.edit_dialog = false;
+                        self.status = "Edit closed — nothing written.".into();
+                    }
+                    return true;
+                }
+                Key::Backspace if self.edit_dialog => {
+                    self.edit_rename.pop();
                     return true;
                 }
                 Key::Tab => {
@@ -1257,6 +1453,18 @@ impl App {
                     return true;
                 }
                 Key::Enter | Key::Space => {
+                    // In the edit dialog, Enter in the rename
+                    // field renames and Space is name text
+                    // (arrives as a Text event); buttons still
+                    // activate when Tab-focused.
+                    if self.edit_dialog
+                        && matches!(self.a11y.focused_id(), None | Some("edit-rename-field"))
+                    {
+                        if key == Key::Enter {
+                            self.edit_rename_selected();
+                        }
+                        return true;
+                    }
                     if let A11yKeyOutcome::Activate(id) =
                         self.a11y.handle_key(if key == Key::Enter {
                             A11yKey::Enter
@@ -1267,6 +1475,13 @@ impl App {
                         self.activate(&id);
                     }
                     return true;
+                }
+                Key::Char(c) if self.edit_dialog && !modifiers.ctrl && !modifiers.alt => {
+                    // Rename-field typing arrives as Text
+                    // events; legacy letter shortcuts stay inert
+                    // behind the dialog.
+                    let _ = c;
+                    return false;
                 }
                 Key::Char(c) if !modifiers.ctrl && !modifiers.alt => {
                     // Legacy: I toggles inspect closed, P
@@ -1421,6 +1636,10 @@ impl App {
                         self.open_convert();
                         true
                     }
+                    'd' => {
+                        self.open_edit();
+                        true
+                    }
                     _ => false,
                 }
             }
@@ -1556,17 +1775,18 @@ fn table_rect(w: f32, h: f32) -> Rect {
 
 /// Listing controls row above the table: filter field, Sort,
 /// Preview, overwrite mode. (filter, sort, preview, overwrite)
-fn listing_controls(w: f32) -> (Rect, Rect, Rect, Rect) {
+fn listing_controls(w: f32) -> (Rect, Rect, Rect, Rect, Rect) {
     let x = side_w() + 14.0;
     let y = title_h() + cmd_h() + 12.0 * scale_s();
     let table_w = (w - side_w() - 28.0).max(200.0);
     let ch = 34.0 * scale_s();
     let cw = scale_s().sqrt();
-    let filter = Rect::new(x, y, (table_w - 560.0 * cw).max(160.0), ch);
+    let filter = Rect::new(x, y, (table_w - 656.0 * cw).max(140.0), ch);
     let sort = Rect::new(filter.right() + 8.0, y, 196.0 * cw, ch);
     let preview = Rect::new(sort.right() + 8.0, y, 104.0 * cw, ch);
-    let overwrite = Rect::new(preview.right() + 8.0, y, 220.0 * cw, ch);
-    (filter, sort, preview, overwrite)
+    let edit = Rect::new(preview.right() + 8.0, y, 88.0 * cw, ch);
+    let overwrite = Rect::new(edit.right() + 8.0, y, 220.0 * cw, ch);
+    (filter, sort, preview, edit, overwrite)
 }
 
 /// Sidebar geometry shared by draw + click (queue row remove).
@@ -1685,6 +1905,21 @@ fn convert_rects(w: f32, h: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
     let run = Rect::new(d.right() - 24.0 - 150.0, d.bottom() - 58.0, 150.0, 38.0);
     let cancel = Rect::new(run.x() - 10.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
     (d, scope, format, level, cancel, run)
+}
+
+/// Edit dialog geometry: (dialog, rename field, rename,
+/// delete, add-queued, close).
+fn edit_rects(w: f32, h: f32) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
+    let dw = (w - 80.0).clamp(460.0, 640.0);
+    let dh = 404.0;
+    let d = Rect::new((w - dw) / 2.0, ((h - dh) / 2.0).max(16.0), dw, dh);
+    let field = Rect::new(d.x() + 24.0, d.y() + 150.0, dw - 48.0, 38.0);
+    let half = (dw - 56.0) / 2.0;
+    let rename = Rect::new(d.x() + 24.0, d.y() + 198.0, half, 38.0);
+    let delete = Rect::new(rename.right() + 8.0, d.y() + 198.0, half, 38.0);
+    let add = Rect::new(d.x() + 24.0, d.y() + 246.0, dw - 48.0, 38.0);
+    let close = Rect::new(d.right() - 24.0 - 110.0, d.bottom() - 58.0, 110.0, 38.0);
+    (d, field, rename, delete, add, close)
 }
 
 /// Visible Close button in inspect/preview dialogs.
@@ -1818,6 +2053,60 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
         );
         return;
     }
+    if app.edit_dialog {
+        let (d, field, rename, delete, add, close) = edit_rects(w, h);
+        let selected_name = app
+            .selected
+            .first()
+            .and_then(|i| app.doc.entries.get(*i))
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "no entry selected".into());
+        app.hits.push_semantic(
+            d,
+            "edit-dialog",
+            HitMeta::button(format!(
+                "Edit {}: rename or delete selected entries, or add queued files. Writes {} as {}; the original is never overwritten.",
+                app.doc.display_name,
+                app.edit_out_path().display(),
+                app.edit_spec().format.label()
+            ))
+            .role(ui::Role::Dialog)
+            .disabled(true),
+        );
+        app.hits.push_semantic(
+            field,
+            "edit-rename-field",
+            HitMeta::button(format!("New name for {selected_name}: {}", app.edit_rename))
+                .role(ui::Role::TextField),
+        );
+        app.hits.push_semantic(
+            rename,
+            "edit-rename",
+            HitMeta::button("Rename selected entry").disabled(app.selected.is_empty()),
+        );
+        app.hits.push_semantic(
+            delete,
+            "edit-delete",
+            HitMeta::button(format!(
+                "Delete {} selected entr{}",
+                app.selected.len(),
+                if app.selected.len() == 1 { "y" } else { "ies" }
+            ))
+            .disabled(app.selected.is_empty()),
+        );
+        app.hits.push_semantic(
+            add,
+            "edit-add-queued",
+            HitMeta::button(format!(
+                "Add {} queued file(s) to the archive",
+                app.queue.ready_count()
+            ))
+            .disabled(app.queue.ready_count() == 0),
+        );
+        app.hits
+            .push_semantic(close, "edit-close", HitMeta::button("Close"));
+        return;
+    }
     if app.inspect {
         let d = inspect_rect(app, w, h);
         app.hits.push_semantic(
@@ -1897,7 +2186,7 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
     }
     // Listing controls.
     {
-        let (filter, sort_b, preview_b, overwrite_b) = listing_controls(w);
+        let (filter, sort_b, preview_b, edit_b, overwrite_b) = listing_controls(w);
         let filter_label = if app.filter.is_empty() {
             tr(app.locale, "filter_hint").to_string()
         } else {
@@ -1923,6 +2212,14 @@ fn build_hits(app: &mut App, w: f32, h: f32) {
                 .access_key('p')
                 .shortcut("P")
                 .disabled(app.selected.is_empty()),
+        );
+        app.hits.push_semantic(
+            edit_b,
+            "edit",
+            HitMeta::button(tr(app.locale, "edit"))
+                .access_key('d')
+                .shortcut("D")
+                .disabled(app.doc.entries.is_empty()),
         );
         app.hits.push_semantic(
             overwrite_b,
@@ -2270,7 +2567,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     // Listing controls: filter / sort / preview / overwrite.
     {
-        let (filter, sort_b, preview_b, overwrite_b) = listing_controls(w);
+        let (filter, sort_b, preview_b, edit_b, overwrite_b) = listing_controls(w);
         p.rounded_rect(filter, 8.0, t.content);
         p.border(
             filter,
@@ -2296,9 +2593,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             13.0,
             color,
         );
-        let controls: [(Rect, String, bool); 3] = [
+        let controls: [(Rect, String, bool); 4] = [
             (sort_b, format!("Sort: {}", app.sort_label()), false),
             (preview_b, "Preview".into(), !app.selected.is_empty()),
+            (edit_b, tr(app.locale, "edit").into(), false),
             (
                 overwrite_b,
                 format!("Extract: {}", app.overwrite_label()),
@@ -2699,6 +2997,155 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
 
+    if app.edit_dialog {
+        // Modal edit dialog: opaque panel over a dim backdrop
+        // in every theme (Glass included), matching convert.
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+        let (d, field, rename_b, delete_b, add_b, close_b) = edit_rects(w, h);
+        let spec = app.edit_spec();
+        p.shadow(
+            d,
+            16.0,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(d, 16.0, pal.paper);
+        p.border(d, 16.0, 1.0, pal.border);
+        p.fill_rect(Rect::new(d.x() + 16.0, d.y(), d.width() - 32.0, 4.0), CRAB);
+        text.draw(
+            &mut p,
+            &text.fit(
+                &format!("{}: {}", tr(app.locale, "edit"), app.doc.display_name),
+                19.0,
+                d.width() - 48.0,
+            ),
+            d.x() + 24.0,
+            d.y() + 42.0,
+            19.0,
+            pal.ink,
+        );
+        let selected_name = app
+            .selected
+            .first()
+            .and_then(|i| app.doc.entries.get(*i))
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "no entry selected".into());
+        let mut ly = d.y() + 70.0;
+        let lines = [
+            format!(
+                "Selected: {selected_name} ({} selected)",
+                app.selected.len()
+            ),
+            format!(
+                "Writes: {} as {} ({})",
+                app.edit_out_path().display(),
+                spec.format.label(),
+                spec.level.label()
+            ),
+            "Original archive is never overwritten; output is verified by reopening.".into(),
+        ];
+        for line in &lines {
+            for wrapped in wrap_two(text, line, 13.0, d.width() - 48.0) {
+                text.draw(&mut p, &wrapped, d.x() + 24.0, ly, 13.0, pal.ink);
+                ly += 19.0;
+            }
+        }
+        if app.doc.has_encrypted() {
+            let banner = Rect::new(d.x() + 24.0, ly + 2.0, d.width() - 48.0, 34.0);
+            p.rounded_rect(banner, 9.0, pal.danger.with_alpha(28));
+            p.border(banner, 9.0, 1.0, pal.danger.with_alpha(120));
+            text.draw(
+                &mut p,
+                &text.fit(
+                    "Password-protected entries: the new archive will NOT be encrypted.",
+                    12.5,
+                    banner.width() - 24.0,
+                ),
+                banner.x() + 12.0,
+                banner.center().y + 4.5,
+                12.5,
+                pal.ink,
+            );
+        }
+        // Rename field.
+        p.rounded_rect(field, 8.0, t.content);
+        p.border(field, 8.0, 1.5, CRAB);
+        let shown = if app.edit_rename.is_empty() {
+            "New entry name".to_string()
+        } else {
+            format!("{}|", app.edit_rename)
+        };
+        text.draw(
+            &mut p,
+            &text.fit(&shown, 13.0, field.width() - 20.0),
+            field.x() + 12.0,
+            field.center().y + 5.0,
+            13.0,
+            if app.edit_rename.is_empty() {
+                t.text_faint
+            } else {
+                t.text
+            },
+        );
+        let controls: [(Rect, String, bool, bool); 4] = [
+            (
+                rename_b,
+                "Rename selected".into(),
+                true,
+                app.selected.is_empty(),
+            ),
+            (
+                delete_b,
+                format!("Delete selected ({})", app.selected.len()),
+                false,
+                app.selected.is_empty(),
+            ),
+            (
+                add_b,
+                format!("Add queued files ({})", app.queue.ready_count()),
+                false,
+                app.queue.ready_count() == 0,
+            ),
+            (close_b, "Close".into(), false, false),
+        ];
+        for (r, label, primary, disabled) in controls {
+            let style = if primary {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            };
+            let (fg, _) = suite::button_surface(
+                &mut p,
+                r,
+                style,
+                &pal,
+                suite::BtnState {
+                    hover: r.contains(app.hover) && !disabled,
+                    ..Default::default()
+                },
+            );
+            let label = text.fit(&label, 13.0, r.width() - 14.0);
+            let lw = text.width(&label, 13.0);
+            text.draw(
+                &mut p,
+                &label,
+                r.center().x - lw / 2.0,
+                r.center().y + 4.5,
+                13.0,
+                fg,
+            );
+        }
+        text.draw(
+            &mut p,
+            "Type the new name, Enter renames · Esc closes",
+            d.x() + 24.0,
+            d.bottom() - 34.0,
+            11.5,
+            pal.faint,
+        );
+    }
+
     if let Some(prompt) = &app.prompt {
         // Modal password prompt: opaque panel over a dim
         // backdrop in every theme (Glass included), matching
@@ -2880,9 +3327,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         pal.accent.with_alpha(160),
     );
     let keys = if scale_s() > 1.3 {
-        "Tab · E extract · T test · I inspect · P preview · C convert"
+        "Tab · E extract · T test · I inspect · P preview · C convert · D edit"
     } else {
-        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  C convert  ·  Ctrl+F filter"
+        "Tab focus  ·  E extract  ·  T test  ·  I inspect  ·  P preview  ·  C convert  ·  D edit  ·  Ctrl+F filter"
     };
     let keys_w = text.width(keys, 12.0);
     let status = text.fit(&app.status, 12.0, (w - keys_w - 42.0).max(80.0));
@@ -3268,6 +3715,7 @@ fn main() {
         Ok("tar") => app.spec.format = CreateFormat::Tar,
         Ok("tar.gz") => app.spec.format = CreateFormat::TarGz,
         Ok("tar.xz") => app.spec.format = CreateFormat::TarXz,
+        Ok("tar.bz2") => app.spec.format = CreateFormat::TarBz2,
         Ok("7z") => app.spec.format = CreateFormat::SevenZip,
         _ => {}
     }
@@ -3294,6 +3742,7 @@ fn main() {
         }
         Ok("inspect") => app.inspect = true,
         Ok("convert") => app.open_convert(),
+        Ok("edit") => app.open_edit(),
         Ok("password") | Ok("password-error") => {
             // Screenshot QA: preview the first file entry so an
             // encrypted archive raises the real prompt, then show
@@ -3421,6 +3870,10 @@ fn main() {
             Some(Event::Text(s)) => {
                 if let Some(prompt) = &mut app.prompt {
                     prompt.push_str(&s);
+                } else if app.edit_dialog {
+                    if app.edit_rename.chars().count() < 512 {
+                        app.edit_rename.push_str(&s);
+                    }
                 } else if app.filter_focused && app.preview.is_none() && !app.inspect {
                     app.filter.push_str(&s);
                     app.scroll = 0;
