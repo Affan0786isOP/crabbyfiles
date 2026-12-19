@@ -186,6 +186,11 @@ impl ClientSession {
     /// guest offered (a host granting unoffered caps is refused,
     /// not silently enabled), and carry the clipboard ceiling.
     pub fn accept_ack(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        // Structural validation first, exactly as the wire
+        // decoder applies it: a constructed Error with control
+        // characters in its message must not ride into the
+        // refusal string (and from there into logs/terminals).
+        encode_message(msg)?;
         if self.closed {
             return Err("message after session closed".into());
         }
@@ -242,6 +247,14 @@ impl ClientSession {
     /// or drag-drop, window focus/close requests, `Error`) are
     /// refused outbound.
     pub fn check_outbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        // Structural validation before any state mutation,
+        // mirroring the host session: a codec-refused message
+        // (empty/oversize chunk, path-like name, window id 0)
+        // must leave the lifecycle exactly as it was. The
+        // outbound chunk path previously advanced `moved`
+        // before encoding, so a refused oversize chunk still
+        // consumed its offset and desynced the transfer.
+        encode_message(msg)?;
         if self.closed {
             return Err("message after session closed".into());
         }
@@ -504,6 +517,12 @@ impl ClientSession {
     /// replies, shutdown, and error are legitimate;
     /// guest-originated kinds arriving inbound are refused.
     pub fn accept_inbound(&mut self, msg: &AgentMessage) -> Result<(), String> {
+        // Structural validation before any state mutation,
+        // mirroring the host session: drag-drop/file-offer
+        // names, chunk size/offset bounds, and abort/shutdown/
+        // error text are held to the wire contract even for
+        // direct API consumers, not only decoded frames.
+        encode_message(msg)?;
         if self.closed {
             return Err("message after session closed".into());
         }

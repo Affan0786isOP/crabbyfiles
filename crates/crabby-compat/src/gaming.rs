@@ -18,7 +18,8 @@
 //! reported so the caller can register or resolve it).
 
 use crate::profile::{
-    validate_settings, AppProfile, CompatSettings, ProfileMatch, ProfileRuntime, ProfileStore,
+    validate_profile_store_for_save, validate_settings, AppProfile, CompatSettings, ProfileMatch,
+    ProfileRuntime, ProfileStore,
 };
 use crate::textfmt::{open_store_file, refuse_symlinked_store_parent};
 use std::path::{Path, PathBuf};
@@ -730,6 +731,10 @@ pub fn load_profile_store_for_merge(path: &Path) -> std::io::Result<(ProfileStor
 /// non-file target is refused: writing through it could clobber an
 /// unrelated file.
 pub fn save_merged_profile_store(path: &Path, store: &ProfileStore) -> std::io::Result<()> {
+    // Same save gate as the profile store itself: a merged
+    // store carrying invalid kept profiles must refuse here,
+    // not write a file the loader/plan then rejects.
+    let text = validate_profile_store_for_save(store)?;
     refuse_symlinked_store_parent(path, "profile store")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -765,7 +770,7 @@ pub fn save_merged_profile_store(path: &Path, store: &ProfileStore) -> std::io::
         }
         let mut file = opts.open(&tmp)?;
         created = true;
-        file.write_all(store.to_text().as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)

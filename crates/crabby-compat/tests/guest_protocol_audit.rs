@@ -60,15 +60,32 @@ fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
 }
 
 fn png_payload(width: u32, height: u32) -> Vec<u8> {
-    let mut data = Vec::with_capacity(33);
-    data.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    data.extend_from_slice(&13u32.to_be_bytes());
-    data.extend_from_slice(b"IHDR");
-    data.extend_from_slice(&width.to_be_bytes());
-    data.extend_from_slice(&height.to_be_bytes());
-    data.extend_from_slice(&[8, 6, 0, 0, 0]); // depth, colour, comp, filter, interlace
-    data.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder (decoder's job, not codec's)
-    assert_eq!(data.len(), 33);
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut input = kind.to_vec();
+        input.extend_from_slice(body);
+        out.extend_from_slice(&crc32(&input).to_be_bytes());
+    }
+    let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut data, b"IHDR", &ihdr);
+    chunk(&mut data, b"IDAT", b"placeholder");
+    chunk(&mut data, b"IEND", &[]);
     data
 }
 
